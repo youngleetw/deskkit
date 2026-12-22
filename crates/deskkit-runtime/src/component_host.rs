@@ -2120,7 +2120,7 @@ mod tests {
             "com.example.other",
             "com.example.other#2",
             "com.example.untrusted#1",
-            "com.example.untrusted#10",
+            "com.example.untrusted#1000",
             "com.example.untrusted#2/..",
         ] {
             let mut read = false;

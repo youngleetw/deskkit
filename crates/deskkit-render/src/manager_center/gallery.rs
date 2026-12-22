@@ -1098,7 +1098,7 @@ mod tests {
         let cases = [
             ("處理序排行", "hardware-performance", "processes", Some(0)),
             ("單一裝置電量", "power-devices", "single-device", Some(1)),
-            ("農曆", "date-time", "clock-lunar", Some(2)),
+            ("農曆", "date-time", "clock", Some(2)),
             ("GPU", "hardware-performance", "gpu", Some(3)),
             ("番茄鐘", "focus-tasks", "pomodoro", Some(4)),
         ];
@@ -1191,7 +1191,7 @@ mod tests {
             ids,
             [
                 ("overview", "系統總覽", vec![0]),
-                ("cpu-cores", "處理器核心", vec![1]),
+                ("cpu", "處理器核心", vec![1]),
                 ("memory", "記憶體", vec![2]),
                 ("gpu", "顯示卡監測", vec![3]),
                 ("processes", "處理序排行", vec![4]),

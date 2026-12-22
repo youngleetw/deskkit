@@ -11462,17 +11462,7 @@ fn field_visible_when(
     values: &BTreeMap<String, String>,
     field: &WidgetConfigField,
 ) -> bool {
-    let Some(cond) = field.visible_when.as_ref() else {
-        return true;
-    };
-    let current = values.get(&cond.key).cloned().or_else(|| {
-        manifest
-            .config
-            .iter()
-            .find(|f| f.key == cond.key)
-            .map(|f| f.default.clone())
-    });
-    current.is_some_and(|v| v == cond.equals)
+    deskkit_common::is_config_field_visible(&manifest.config, values, field)
 }
 
 /// 揭密列標籤（規格 B）：已有色調或字型覆寫時顯示「自訂」，否則顯示「跟隨全域」。

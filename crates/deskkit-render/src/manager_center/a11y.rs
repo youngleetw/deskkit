@@ -2597,7 +2597,7 @@ default = ""
         refresh(&mut library);
         let family = item(&library, "family:hardware-performance");
         assert_eq!(family.role, Role::TabItem);
-        assert_eq!(family.name, "硬體效能");
+        assert_eq!(family.name, "系統監測");
         assert!(family.focusable);
         assert_eq!(item(&ui, "theme:1").role, Role::Radio);
         assert_eq!(item(&ui, "theme:1").name, "深色");

@@ -767,7 +767,11 @@ pub fn connection_settings(
 
 /// `visible_when` 條件接受的值：控制欄位的目前值等於其中任一個時條件成立。
 fn accepted_values(cond: &VisibleWhen) -> impl Iterator<Item = &str> {
-    std::iter::once(cond.equals.as_str())
+    // 驗證保證兩者恰有一個有值；`any_of` 有值時 `equals` 為空字串，不可當成比較值
+    let single = cond.any_of.is_empty().then_some(cond.equals.as_str());
+    single
+        .into_iter()
+        .chain(cond.any_of.iter().map(String::as_str))
 }
 
 /// 依鍵名找出欄位（與 Manifest 驗證相同，忽略鍵名前後空白）。
@@ -827,6 +831,12 @@ pub fn check_config_visibility(fields: &[WidgetConfigField]) -> Result<(), Manif
                 cond.key.trim()
             )));
         };
+        if cond.equals.is_empty() == cond.any_of.is_empty() {
+            return Err(ManifestError::Validation(format!(
+                "config field '{}' visible_when must set exactly one of 'equals' or 'any_of'",
+                field.key
+            )));
+        }
         for value in accepted_values(cond) {
             if let Some(expected) = impossible_value_reason(controller, value) {
                 return Err(ManifestError::Validation(format!(
@@ -884,12 +894,20 @@ fn impossible_value_reason(controller: &WidgetConfigField, value: &str) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ConfigPresentation, ConfigTier};
 
     fn manifest(defaults: &str) -> WidgetManifest {
-        WidgetManifest::from_toml_str(&format!(
+        parse_schema(defaults).expect("manifest")
+    }
+
+    fn parse_schema(schema: &str) -> Result<WidgetManifest, ManifestError> {
+        WidgetManifest::from_toml_str(&manifest_toml(schema))
+    }
+
+    fn manifest_toml(defaults: &str) -> String {
+        format!(
             "[widget]\nid = \"com.example.cfg\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n{defaults}"
-        ))
-        .expect("manifest")
+        )
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1368,7 +1386,7 @@ visible_when = { key = "show_agenda", equals = "true" }
         let when = |key: &str, value: &str| {
             format!("visible_when = {{ key = \"{key}\", equals = \"{value}\" }}")
         };
-        let check = |schema: &str| check_config_visibility(&manifest(schema).config);
+        let check = |schema: &str| parse_schema(schema).map(|_| ());
         let choice = "type = \"choice\"\noptions = [{ value = \"a\", label = \"A\" }]";
         let number = "type = \"number\"\nmin = 1\nmax = 5";
         for (controller, good, bad) in [
@@ -1398,7 +1416,7 @@ visible_when = { key = "show_agenda", equals = "true" }
             let err = check(&cyclic).expect_err("cycle").to_string();
             assert!(err.contains("cycle"), "{err}");
             // 就算未經檢查，判斷函式也必須結束並視為隱藏
-            let m = manifest(&cyclic);
+            let m: WidgetManifest = toml::from_str(&manifest_toml(&cyclic)).expect("toml");
             let all_true = map(&[("a", "true"), ("b", "true")]);
             assert_eq!(visible_keys(&m, &all_true), Vec::<String>::new());
         }
@@ -1410,6 +1428,95 @@ visible_when = { key = "show_agenda", equals = "true" }
             .expect_err("unknown key")
             .to_string();
         assert!(err.contains("undeclared config key 'mode'"), "{err}");
+    }
+
+    #[test]
+    fn schema_fields_parse_default_and_round_trip() {
+        let m = manifest(
+            r#"
+[[config]]
+key = "mode"
+label = "模式"
+type = "choice"
+default = "a"
+options = [{ value = "a", label = "A" }, { value = "b", label = "B" }, { value = "c", label = "C" }]
+
+[[config]]
+key = "client_id"
+label = "ID"
+type = "text"
+tier = "advanced"
+group = "進階憑證"
+presentation = "account_source"
+visible_when = { key = "mode", any_of = ["a", "b"] }
+"#,
+        );
+        let [mode, id] = m.config.as_slice() else {
+            unreachable!("two fields")
+        };
+        assert_eq!((mode.tier, mode.presentation), (ConfigTier::Basic, None));
+        assert_eq!(mode.effective_presentation(), ConfigPresentation::Dropdown);
+        assert_eq!(id.tier, ConfigTier::Advanced);
+        assert_eq!(
+            id.effective_presentation(),
+            ConfigPresentation::AccountSource
+        );
+        for (value, count) in [("a", 2), ("b", 2), ("c", 1)] {
+            assert_eq!(visible_keys(&m, &map(&[("mode", value)])).len(), count);
+        }
+        let text = toml::to_string(&m).expect("serialize");
+        assert_eq!(WidgetManifest::from_toml_str(&text).expect("reparse"), m);
+        // 舊欄位的輸出不多出新鍵
+        let legacy = manifest("\n[[config]]\nkey = \"k\"\nlabel = \"K\"\n");
+        assert_eq!(
+            legacy.config[0].effective_presentation(),
+            ConfigPresentation::Toggle
+        );
+        let text = toml::to_string(&legacy).expect("serialize");
+        assert!(
+            !text.contains("tier") && !text.contains("presentation"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn schema_rejects_mismatched_presentation_and_ambiguous_conditions() {
+        let four = "options = [{ value = \"a\", label = \"A\" }, { value = \"b\", label = \"B\" }, { value = \"c\", label = \"C\" }, { value = \"d\", label = \"D\" }]";
+        for (rest, needle) in [
+            (
+                format!("type = \"choice\"\n{four}\npresentation = \"segmented\""),
+                "Segmented",
+            ),
+            (
+                "type = \"bool\"\npresentation = \"dropdown\"".to_string(),
+                "Dropdown",
+            ),
+            (
+                "type = \"number\"\npresentation = \"account_source\"".to_string(),
+                "AccountSource",
+            ),
+            ("tier = \"expert\"".to_string(), "expert"),
+            (
+                "visible_when = { key = \"ctl\" }".to_string(),
+                "exactly one",
+            ),
+            (
+                "visible_when = { key = \"ctl\", equals = \"true\", any_of = [\"false\"] }"
+                    .to_string(),
+                "exactly one",
+            ),
+            (
+                "visible_when = { key = \"ctl\", any_of = [\"true\", \"maybe\"] }".to_string(),
+                "'maybe'",
+            ),
+        ] {
+            let err = parse_schema(&format!(
+                "\n[[config]]\nkey = \"ctl\"\nlabel = \"C\"\n\n[[config]]\nkey = \"dep\"\nlabel = \"D\"\n{rest}\n"
+            ))
+            .expect_err(needle)
+            .to_string();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
     }
 
     #[test]
@@ -1456,8 +1563,7 @@ visible_when = { key = "show_agenda", equals = "true" }
                 continue;
             }
             let raw = fs::read_to_string(&path).expect("read manifest");
-            let result = WidgetManifest::from_toml_str(&raw)
-                .and_then(|m| check_config_visibility(&m.config));
+            let result = WidgetManifest::from_toml_str(&raw);
             assert!(result.is_ok(), "{}: {result:?}", path.display());
             checked += 1;
         }

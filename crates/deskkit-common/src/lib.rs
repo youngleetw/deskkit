@@ -108,7 +108,9 @@ pub use tone::{
     MIN_CARD_OPACITY_PCT, TINT_SWATCHES, TintSwatch, WidgetToneConfig, hsl_to_rgba,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use widget_config::{is_sensitive_config_key, sweep_plaintext_secrets};
+pub use widget_config::{
+    is_config_field_visible, is_sensitive_config_key, sweep_plaintext_secrets,
+};
 
 pub use consent::{
     ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
@@ -2199,6 +2201,45 @@ pub enum ConfigFieldType {
     Number,
 }
 
+/// 設定欄位的揭露層級（`[[config]] tier`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigTier {
+    /// 直接顯示在實例主設定頁
+    #[default]
+    Basic,
+    /// 收納於可摺疊的「進階設定」區塊
+    Advanced,
+}
+
+impl ConfigTier {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` 需要參照
+    fn is_basic(&self) -> bool {
+        *self == Self::Basic
+    }
+}
+
+/// 設定欄位的控制項樣式（`[[config]] presentation`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigPresentation {
+    /// 下拉選單（`choice`）
+    Dropdown,
+    /// 分段控制（`choice`，至多 [`MAX_SEGMENTED_OPTIONS`] 項）
+    Segmented,
+    /// 開關（`bool`）
+    Toggle,
+    /// 微調列（`number`）
+    Stepper,
+    /// 文字輸入（`text`）
+    Text,
+    /// 帳號／資料來源清單的一列（`number` 以外的型別）
+    AccountSource,
+}
+
+/// 分段控制最多容納的選項數。
+pub const MAX_SEGMENTED_OPTIONS: usize = 3;
+
 /// `ConfigFieldType::Choice` 的單一候選項目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigChoiceOption {
@@ -2244,16 +2285,68 @@ pub struct WidgetConfigField {
     /// 空＝不分組
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// 揭露層級；省略時為 [`ConfigTier::Basic`]
+    #[serde(default, skip_serializing_if = "ConfigTier::is_basic")]
+    pub tier: ConfigTier,
+    /// 指定的控制項樣式；繪製時請用 [`Self::effective_presentation`]（省略時依型別推導）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ConfigPresentation>,
 }
 
-/// `[[config]].visible_when` 的條件式顯示條件：僅當同一 Manifest 內指定鍵的值等於指定字串時，
-/// 管理中心才顯示該設定欄位。
+impl WidgetConfigField {
+    /// 實際使用的控制項樣式：未指定時依型別推導，3 項以上的 `choice` 為下拉選單、其餘為分段控制。
+    #[must_use]
+    pub fn effective_presentation(&self) -> ConfigPresentation {
+        self.presentation.unwrap_or(match self.field_type {
+            ConfigFieldType::Bool => ConfigPresentation::Toggle,
+            ConfigFieldType::Number => ConfigPresentation::Stepper,
+            ConfigFieldType::Text => ConfigPresentation::Text,
+            ConfigFieldType::Choice if self.options.len() >= 3 => ConfigPresentation::Dropdown,
+            ConfigFieldType::Choice => ConfigPresentation::Segmented,
+        })
+    }
+
+    /// 檢查指定的 `presentation` 是否適用於此欄位的型別與選項數。
+    fn check_presentation(&self) -> Result<(), ManifestError> {
+        let Some(presentation) = self.presentation else {
+            return Ok(());
+        };
+        let supported = match presentation {
+            ConfigPresentation::Dropdown => self.field_type == ConfigFieldType::Choice,
+            ConfigPresentation::Segmented => {
+                self.field_type == ConfigFieldType::Choice
+                    && self.options.len() <= MAX_SEGMENTED_OPTIONS
+            }
+            ConfigPresentation::Toggle => self.field_type == ConfigFieldType::Bool,
+            ConfigPresentation::Stepper => self.field_type == ConfigFieldType::Number,
+            ConfigPresentation::Text => self.field_type == ConfigFieldType::Text,
+            ConfigPresentation::AccountSource => self.field_type != ConfigFieldType::Number,
+        };
+        if supported {
+            return Ok(());
+        }
+        Err(ManifestError::Validation(format!(
+            "config field '{}' presentation {presentation:?} does not support type {:?} with {} option(s) \
+             (segmented allows at most {MAX_SEGMENTED_OPTIONS})",
+            self.key,
+            self.field_type,
+            self.options.len()
+        )))
+    }
+}
+
+/// `[[config]].visible_when` 的條件式顯示條件：指定鍵的值等於 `equals`，或為 `any_of` 其中之一時，
+/// 管理中心才顯示該設定欄位（兩者擇一填寫；判斷見 `widget_config::is_config_field_visible`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisibleWhen {
     /// 引用的設定鍵名（必須存在於同一 Manifest 的 `[[config]]` 清單）
     pub key: String,
-    /// 觸發顯示的比較值
+    /// 觸發顯示的單一比較值
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub equals: String,
+    /// 觸發顯示的多個比較值（任一相符即顯示）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any_of: Vec<String>,
 }
 
 /// `[[config]].group` 分組標籤的長度上限（字元）：管理中心帳號列的標籤寬度固定，過長會被截斷。
@@ -2565,19 +2658,13 @@ impl WidgetManifest {
                     field.key
                 )));
             }
-            if let Some(visible_when) = &field.visible_when {
-                let target = visible_when.key.trim();
-                if !self.config.iter().any(|f| f.key.trim() == target) {
-                    return Err(ManifestError::Validation(format!(
-                        "config field '{}' visible_when references undeclared config key '{target}'",
-                        field.key
-                    )));
-                }
-            }
+            field.check_presentation()?;
             if !field.group.is_empty() {
                 check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        widget_config::check_config_visibility(&self.config)?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(

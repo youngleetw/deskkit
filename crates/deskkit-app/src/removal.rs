@@ -179,7 +179,17 @@ pub fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
 /// 清除已移除（不在啟用清單中）的額外實例留下的設定檔與資料夾（`FP-30`：移除後可在管理中心
 /// 「復原」，所以等到下次啟動才清除）。回傳清除的實例鍵。
 pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<String> {
-    let mut stale: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stale = extra_instance_keys_on_disk(paths);
+    stale.retain(|key| !enabled.contains(key));
+    for key in &stale {
+        purge_instance_data(key, paths);
+    }
+    stale.into_iter().collect()
+}
+
+/// 掃描磁碟，列出留有設定檔或資料夾的額外實例鍵（`#2` 起；不含各套件的第一個實例）。
+fn extra_instance_keys_on_disk(paths: &RemovalPaths) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
     for dir in [&paths.configs_dir, &paths.data_root] {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -201,17 +211,11 @@ pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<
                 })
                 .unwrap_or(name.as_str());
             if let Some(key) = deskkit_common::InstanceKey::parse(key).filter(|k| !k.is_primary()) {
-                let key = key.to_string();
-                if !enabled.contains(&key) {
-                    stale.insert(key);
-                }
+                keys.insert(key.to_string());
             }
         }
     }
-    for key in &stale {
-        purge_instance_data(key, paths);
-    }
-    stale.into_iter().collect()
+    keys
 }
 
 /// 刪除小工具所有實例的設定檔與隔離資料夾，以及行事曆權杖與信任紀錄（任一步失敗只記錄，繼續其餘步驟）。
@@ -224,9 +228,10 @@ pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
         return;
     }
     purge_instance_data(widget_id, paths);
-    for index in 2..=deskkit_common::MAX_INSTANCES_PER_WIDGET {
-        if let Some(key) = deskkit_common::InstanceKey::new(widget_id, index) {
-            purge_instance_data(&key.to_string(), paths);
+    // 只處理磁碟上實際存在的實例，不逐一嘗試到實例數上限
+    for key in extra_instance_keys_on_disk(paths) {
+        if deskkit_common::package_of(&key) == widget_id {
+            purge_instance_data(&key, paths);
         }
     }
     if let Some(app_data) = paths.configs_dir.parent() {
@@ -385,6 +390,9 @@ mod tests {
         // 同一小工具的第二個實例（`FP-30`）也要一起清除
         fs::write(paths.configs_dir.join(format!("{id}#2.toml")), "x").expect("instance config");
         fs::create_dir_all(paths.data_root.join(format!("{id}#2"))).expect("instance data");
+        // 編號很大的實例也要清除；其他套件的額外實例不受影響
+        fs::write(paths.configs_dir.join(format!("{id}#500.toml")), "x").expect("high instance");
+        fs::write(paths.configs_dir.join("com.example.other#2.toml"), "y").expect("other #2");
 
         assert!(finalize_removal(
             &PendingRemoval::new(id, true, false, true),
@@ -403,6 +411,8 @@ mod tests {
         assert!(paths.configs_dir.join("com.example.other.toml").exists());
         assert!(!paths.configs_dir.join(format!("{id}#2.toml")).exists());
         assert!(!paths.data_root.join(format!("{id}#2")).exists());
+        assert!(!paths.configs_dir.join(format!("{id}#500.toml")).exists());
+        assert!(paths.configs_dir.join("com.example.other#2.toml").exists());
 
         // 等待期間重新安裝：只刪暫存資料夾，保留新安裝的設定
         fs::create_dir_all(&staged).expect("staged again");

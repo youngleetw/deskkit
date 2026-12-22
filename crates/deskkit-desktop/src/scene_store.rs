@@ -512,7 +512,7 @@ mod tests {
             r"com.deskkit.clock#..\..\x",
             "com.deskkit.clock#../../x",
             "..\\..\\evil",
-            "com.deskkit.clock#10",
+            "com.deskkit.clock#1000",
         ] {
             let file =
                 parse_scene_file(scene_file_with(ok_monitor, bad_key).as_bytes()).expect("parse");
