@@ -61,6 +61,14 @@ jobs:
 
       - name: Build and package (widgets AOT + no-JIT host + zip + SHA-256)
         shell: pwsh
+        # 瀏覽器登入用的用戶端（見 docs/RELEASING.md）：在 GitHub 的 Secrets 或 Variables 設定，沒有設定時是
+        # 空字串，程式視同沒有提供，該服務不顯示登入。值不可寫進這個檔案
+        env:
+          DESKKIT_GOOGLE_CLIENT_ID: ${{ secrets.DESKKIT_GOOGLE_CLIENT_ID || vars.DESKKIT_GOOGLE_CLIENT_ID }}
+          DESKKIT_GOOGLE_CLIENT_SECRET: ${{ secrets.DESKKIT_GOOGLE_CLIENT_SECRET }}
+          DESKKIT_MS_CLIENT_ID: ${{ secrets.DESKKIT_MS_CLIENT_ID || vars.DESKKIT_MS_CLIENT_ID }}
+          DESKKIT_HF_CLIENT_ID: ${{ secrets.DESKKIT_HF_CLIENT_ID || vars.DESKKIT_HF_CLIENT_ID }}
+          DESKKIT_POE_CLIENT_ID: ${{ secrets.DESKKIT_POE_CLIENT_ID || vars.DESKKIT_POE_CLIENT_ID }}
         run: ./scripts/package-release.ps1 -Version "${{ steps.version.outputs.version }}"
 
       - name: Smoke-test the packaged build

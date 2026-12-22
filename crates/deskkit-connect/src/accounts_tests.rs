@@ -210,23 +210,21 @@ fn services_without_a_client_are_not_available_but_saved_ids_still_work() {
         ("google_client_secret".to_string(), "secret".to_string()),
         ("ms_client_id".to_string(), "id".to_string()),
     ]);
+    // 發行流程沒有設定時傳入的是空字串：等於沒有提供
+    let provided = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+    let google = provided(option_env!("DESKKIT_GOOGLE_CLIENT_ID"))
+        && provided(option_env!("DESKKIT_GOOGLE_CLIENT_SECRET"));
+    let microsoft = provided(option_env!("DESKKIT_MS_CLIENT_ID"));
     for (account, built_in) in [
-        (
-            Account::CalendarGoogle,
-            option_env!("DESKKIT_GOOGLE_CLIENT_ID").is_some(),
-        ),
-        (
-            Account::TodoMicrosoft,
-            option_env!("DESKKIT_MS_CLIENT_ID").is_some(),
-        ),
+        (Account::CalendarGoogle, google),
+        (Account::TodoMicrosoft, microsoft),
     ] {
         assert_eq!(account.sign_in_available(&empty), built_in);
         assert!(account.sign_in_available(&saved));
     }
     assert!(Account::Ai("codex").sign_in_available(&empty));
     // 行事曆小工具由宿主告知能不能登入
-    let any = option_env!("DESKKIT_GOOGLE_CLIENT_ID").is_some()
-        || option_env!("DESKKIT_MS_CLIENT_ID").is_some();
+    let any = google || microsoft;
     let state = |package: &str, config| calendar_sign_in_state(package, config).map(|(_, v)| v);
     let built_in = if any { "available" } else { "none" };
     assert_eq!(state("com.deskkit.time", &empty), Some(built_in));
