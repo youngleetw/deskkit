@@ -218,7 +218,7 @@ pub fn sorted_by_name(names: &[&str], cmp: &dyn Fn(&str, &str) -> Ordering) -> V
 /// 側邊欄小工具清單的視圖。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SidebarView {
-    /// 桌面中：已啟用實例的平鋪清單（依家族順序排列；點擊→實例設定頁）
+    /// 桌面中：已啟用的實例，依類別分組（點擊→實例設定頁）
     #[default]
     OnDesktop,
     /// 小工具庫：類別清單（點擊→展示架只顯示該類別）
@@ -234,6 +234,26 @@ pub enum SidebarRow {
     Category(String),
 }
 
+/// 「桌面中」不同類別之間多留的間距（沒有類別標題，圖示已經說明種類）。
+const SIDEBAR_GROUP_GAP: f32 = 8.0;
+
+/// 側邊欄排版需要的實例資料。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarEntry<'a> {
+    /// 小工具名稱（不含序號）
+    pub name: &'a str,
+    /// 第幾個實例
+    pub index: u16,
+    /// 是否已加入桌面
+    pub enabled: bool,
+    /// 實例鍵
+    pub instance_key: &'a str,
+    /// 展示架類別
+    pub category: String,
+    /// 模式在套件中的順序（沒有模式時為 0）
+    pub mode: usize,
+}
+
 /// 側邊欄小工具清單的版面：每列與其相對於清單頂端的位置（未捲動）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SidebarLayout {
@@ -246,14 +266,13 @@ pub struct SidebarLayout {
 impl SidebarLayout {
     /// 依視圖建立側邊欄版面（類別清單與比對規則由呼叫端傳入）。
     ///
-    /// `entries` 為每個小工具實例的 `(顯示名, 是否已加入桌面, 實例鍵)`：
-    ///
-    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依「家族順序 → 款式順序 → 顯示名」排序
-    ///   （[`FAMILIES`] 的順序即顯示順序；無法對應官方家族的實例排最後）。無群組小標題。
+    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依 `categories` 的順序分組（不在其中的排最後），
+    ///   組與組之間多留一點間距、沒有標題。組內依「家族順序 → 小工具名稱 → 模式 → 第幾個」排序，
+    ///   同名的列排在一起。
     /// - [`SidebarView::Library`]：`categories` 的每個類別一列，依傳入的順序。
     #[must_use]
     pub fn build(
-        entries: &[(&str, bool, &str)],
+        entries: &[SidebarEntry<'_>],
         view: SidebarView,
         categories: &[String],
         cmp: &dyn Fn(&str, &str) -> Ordering,
@@ -262,15 +281,38 @@ impl SidebarLayout {
         let mut y = 0.0_f32;
         match view {
             SidebarView::OnDesktop => {
-                let mut order: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].1).collect();
-                // 排序鍵：家族順序 → 款式順序 → 顯示名 → 原索引（無法對應家族者排最後）
+                let rank = |i: usize| {
+                    categories
+                        .iter()
+                        .position(|c| *c == entries[i].category)
+                        .unwrap_or(usize::MAX)
+                };
+                let mut order: Vec<usize> =
+                    (0..entries.len()).filter(|&i| entries[i].enabled).collect();
                 order.sort_by(|&a, &b| {
-                    family_sort_key(entries[a].2)
-                        .cmp(&family_sort_key(entries[b].2))
-                        .then_with(|| cmp(entries[a].0, entries[b].0))
-                        .then(a.cmp(&b))
+                    let (ea, eb) = (&entries[a], &entries[b]);
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then_with(|| {
+                            family_sort_key(ea.instance_key).cmp(&family_sort_key(eb.instance_key))
+                        })
+                        .then_with(|| cmp(ea.name, eb.name))
+                        .then_with(|| {
+                            deskkit_common::package_of(ea.instance_key)
+                                .cmp(deskkit_common::package_of(eb.instance_key))
+                        })
+                        .then(ea.mode.cmp(&eb.mode))
+                        .then(ea.index.cmp(&eb.index))
                 });
+                let mut group: Option<usize> = None;
                 for i in order {
+                    let r = rank(i);
+                    if group != Some(r) {
+                        if group.is_some() {
+                            y += SIDEBAR_GROUP_GAP;
+                        }
+                        group = Some(r);
+                    }
                     layout.rows.push((SidebarRow::Widget(i), y));
                     y += super::SIDEBAR_ROW_PITCH;
                 }
@@ -1282,52 +1324,79 @@ mod tests {
         assert_eq!(count("cpu", small), 0);
     }
 
+    fn sidebar_entry<'a>(
+        name: &'a str,
+        index: u16,
+        instance_key: &'a str,
+        category: &str,
+    ) -> SidebarEntry<'a> {
+        SidebarEntry {
+            name,
+            index,
+            enabled: true,
+            instance_key,
+            category: category.to_string(),
+            mode: 0,
+        }
+    }
+
     #[test]
-    fn sidebar_on_desktop_lists_enabled_instances_sorted_by_family() {
+    fn sidebar_on_desktop_groups_enabled_instances_by_category() {
+        let categories = ["all", "system", "time", "life"].map(str::to_string);
+        let mut hidden = sidebar_entry("時鐘", 1, "com.deskkit.clock", "time");
+        hidden.enabled = false;
         let entries = [
-            ("時鐘", false, "com.deskkit.clock"),
-            ("天氣", true, "com.deskkit.weather"),
-            ("天氣 2", true, "com.deskkit.weather#2"),
-            ("處理器核心", true, "com.deskkit.cpu-cores"),
-            ("第三方", true, "com.example.unknown"),
+            hidden,
+            SidebarEntry {
+                mode: 1,
+                ..sidebar_entry("天氣", 3, "com.deskkit.weather#3", "life")
+            },
+            sidebar_entry("天氣", 10, "com.deskkit.weather#10", "life"),
+            sidebar_entry("天氣", 2, "com.deskkit.weather#2", "life"),
+            sidebar_entry("處理器核心", 1, "com.deskkit.cpu-cores", "system"),
+            sidebar_entry("第三方", 1, "com.example.unknown", "gone"),
+            sidebar_entry("天氣", 1, "com.deskkit.weather", "life"),
         ];
-        let layout = SidebarLayout::build(&entries, SidebarView::OnDesktop, &[], &code_point);
+        let layout =
+            SidebarLayout::build(&entries, SidebarView::OnDesktop, &categories, &code_point);
         let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
-        // 家族順序（硬體效能 → 日期與時間 → …）→ 顯示名；停用實例不列；無法對應家族者排最後
+        // 類別順序同小工具庫；同一小工具先依模式、再依序號（2 在 10 之前）
         assert_eq!(
             rows,
             [
-                SidebarRow::Widget(3),
-                SidebarRow::Widget(1),
-                SidebarRow::Widget(2),
                 SidebarRow::Widget(4),
+                SidebarRow::Widget(6),
+                SidebarRow::Widget(3),
+                SidebarRow::Widget(2),
+                SidebarRow::Widget(1),
+                SidebarRow::Widget(5),
             ]
         );
-        assert!(!rows.contains(&SidebarRow::Widget(0)));
-        assert!(layout.widget_y(3).is_some_and(|y| y.abs() < 0.01));
-        assert!(
-            layout
-                .widget_y(1)
-                .is_some_and(|y| (y - super::super::SIDEBAR_ROW_PITCH).abs() < 0.01)
-        );
-        assert!((layout.height - 4.0 * super::super::SIDEBAR_ROW_PITCH).abs() < 0.01);
-        assert!(layout.widget_y(9).is_none());
-        // 全部停用：清單為空（無任何列與小標）
+        // 同一類別的列等距，換類別時多留一點間距；總高度剛好包住最後一列
+        let pitch = super::super::SIDEBAR_ROW_PITCH;
+        let steps: Vec<f32> = layout.rows.windows(2).map(|w| w[1].1 - w[0].1).collect();
+        let wide = pitch + SIDEBAR_GROUP_GAP;
+        for (step, want) in steps.iter().zip([wide, pitch, pitch, pitch, wide]) {
+            assert!((step - want).abs() < 0.01, "{steps:?}");
+        }
+        assert!((layout.height - (6.0 * pitch + 2.0 * SIDEBAR_GROUP_GAP)).abs() < 0.01);
+        assert!(layout.widget_y(4).is_some_and(|y| y.abs() < 0.01));
+        assert!(layout.widget_y(0).is_none());
+        // 全部停用：清單為空（無任何列與標題）
         let all_hidden = SidebarLayout::build(
-            &[("A", false, "com.deskkit.weather")],
+            &entries[..1],
             SidebarView::OnDesktop,
-            &[],
+            &categories,
             &code_point,
         );
-        assert_eq!(all_hidden.rows.len(), 0);
-        assert!(all_hidden.height.abs() < 0.01);
+        assert_eq!(all_hidden, SidebarLayout::default());
         // 同名：顯示名相同時比對仍保留（此處以原索引定序）
         assert_eq!(sorted_by_name(&["X", "X"], &code_point), [0, 1]);
     }
 
     #[test]
     fn sidebar_library_view_lists_the_given_categories() {
-        let entries = [("天氣", true, "com.deskkit.weather")];
+        let entries = [sidebar_entry("天氣", 1, "com.deskkit.weather", "life")];
         let categories = ["all".to_string(), "system".to_string()];
         let layout = SidebarLayout::build(&entries, SidebarView::Library, &categories, &code_point);
         let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();

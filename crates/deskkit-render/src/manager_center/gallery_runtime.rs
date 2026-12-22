@@ -345,9 +345,6 @@ fn starts_search(ch: usize) -> bool {
     code > 0x20 && code != 0x7F && char::from_u32(code).is_some_and(|c| !c.is_control())
 }
 
-/// 「加入」連按的忽略間隔（Windows 預設雙擊間隔 500 ms）：連按兩下不會一次放兩個。
-const INSTANCE_ADD_DEBOUNCE: Duration = Duration::from_millis(500);
-
 /// 第 `w` 個小工具的套件 ID。
 fn entry_package(ui: &super::ManagerUiState, w: usize) -> String {
     ui.widgets
@@ -356,7 +353,10 @@ fn entry_package(ui: &super::ManagerUiState, w: usize) -> String {
         .unwrap_or_default()
 }
 
-/// 第一個實例還沒放到桌面時，以 `mode` 與 `size` 啟用它並回傳 `true`；已在桌面上時不改任何東西。
+/// 第一個實例還沒放到桌面時，以 `size` 啟用它並回傳 `true`；已在桌面上時不改任何東西。
+///
+/// 它的設定是使用者留下的：模式與要加入的相同才沿用。模式不同時，只有完全沒改過設定的才直接換模式，
+/// 其餘保留原狀並回傳 `false`（由宿主放一個新的）。
 fn enable_primary(
     ui: &mut super::ManagerUiState,
     w: usize,
@@ -366,22 +366,35 @@ fn enable_primary(
     let Some(entry) = ui.widgets.get_mut(w).filter(|e| !e.enabled) else {
         return false;
     };
-    entry.enabled = true;
-    entry.selected_size = size;
-    let key = deskkit_common::family::registry::MODE_CONFIG_KEY;
-    if let Some(mode) = mode.filter(|m| entry.config_values.get(key).map(String::as_str) != Some(m))
-    {
+    let current = gallery::instance_mode(&entry.manifest, &entry.config_values);
+    if let Some(mode) = mode.filter(|m| current.as_deref() != Some(m)) {
+        let untouched = entry
+            .manifest
+            .default_config_map()
+            .iter()
+            .all(|(key, default)| {
+                entry
+                    .config_values
+                    .get(key)
+                    .is_none_or(|value| value == default)
+            });
+        if !untouched {
+            return false;
+        }
+        let key = deskkit_common::family::registry::MODE_CONFIG_KEY;
         entry
             .config_values
             .insert(key.to_string(), mode.to_string());
         entry.card_changed_settings.retain(|k| k != key);
         ui.config_dirty_widgets.insert(entry.instance_key.clone());
     }
+    entry.enabled = true;
+    entry.selected_size = size;
     true
 }
 
 impl WindowRuntime<'_, '_> {
-    /// 展示架的控制項：類別、模式、尺寸、顯示方式、加入、設定、從桌面移除、搜尋欄。
+    /// 展示架的控制項：類別、模式、尺寸、顯示方式、加入、設定、搜尋欄。
     /// 回傳是否需要通知宿主（即時生效）。
     pub(super) fn handle_gallery_click(&mut self, hwnd: HWND, hit: &HitId) -> bool {
         match *hit {
@@ -408,20 +421,6 @@ impl WindowRuntime<'_, '_> {
             HitId::ShelfAdd(w, ref mode, size) => {
                 self.add_from_shelf(w, mode.as_deref(), size);
                 false
-            }
-            HitId::GalleryRemove(w) => {
-                let Some(entry) = self.ui.widgets.get_mut(w) else {
-                    return false;
-                };
-                entry.enabled = false;
-                let name = entry.display_name();
-                let copy = !entry.is_primary_instance();
-                self.ui.status_banner = Some(format!("已從桌面移除「{name}」"));
-                if copy {
-                    self.arm_instance_undo(w);
-                }
-                self.ui.animating = true;
-                true
             }
             HitId::GallerySettings(w) => {
                 self.switch_tab(MANAGER_FIRST_WIDGET_TAB + w);
@@ -486,7 +485,7 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 側邊欄清單捲到看得見第 `w` 個小工具的列。
-    fn reveal_sidebar_row(&mut self, w: usize) {
+    pub(super) fn reveal_sidebar_row(&mut self, w: usize) {
         let Some(top) = self.ui.sidebar.widget_y(w) else {
             return;
         };
@@ -790,72 +789,46 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// 「+ 加入」：以 `mode` 與 `size` 在桌面上放一個。第一個實例還沒放到桌面時直接啟用它
-    /// （沿用使用者先前的設定，只換模式與尺寸），否則新增一個實例（`FP-30`）；已在桌面上的一律不動。
+    /// 「+ 加入」：以 `mode` 與 `size` 在桌面上放一個。保留著的同模式小工具優先沿用（連同先前的設定），
+    /// 否則新增一個（`FP-30`）；已在桌面上的、以及設定不同的一律不動。
     /// 同一張卡片連按兩下（系統雙擊間隔內）只算一次。
     fn add_from_shelf(&mut self, w: usize, mode: Option<&str>, size: deskkit_common::WidgetSize) {
-        let now = Instant::now();
         let pressed = HitId::ShelfAdd(w, mode.map(str::to_string), size);
-        if self.ui.last_instance_add.as_ref().is_some_and(|(t, hit)| {
-            *hit == pressed && now.duration_since(*t) < INSTANCE_ADD_DEBOUNCE
-        }) {
+        let blocked = self
+            .ui
+            .widgets
+            .get(w)
+            .is_none_or(|e| e.load_failed || (e.enabled && e.safe_mode_paused));
+        if blocked || self.repeated_press(&pressed) {
             return;
         }
         let Some(entry) = self.ui.widgets.get(w) else {
             return;
         };
-        if entry.load_failed || (entry.enabled && entry.safe_mode_paused) {
-            return;
-        }
-        self.ui.last_instance_add = Some((now, pressed));
         let name = entry.manifest.widget.name.clone();
         let modes = gallery::shelf_modes(&entry.manifest);
         let detail = gallery_paint::card_detail(&modes, mode, size);
         let key = if enable_primary(&mut self.ui, w, mode, size) {
+            self.clear_all_undos();
             self.ui.animating = true;
             self.emit_live_change();
             self.ui.widgets.get(w).map(|e| e.instance_key.clone())
         } else {
             let package = entry_package(&self.ui, w);
-            if super::instance_count(&self.ui, &package)
-                >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
-            {
-                self.ui.status_banner = Some(format!(
-                    "「{name}」已達上限（{} 個）",
-                    deskkit_common::MAX_INSTANCES_PER_WIDGET
-                ));
-                return;
-            }
-            let before: Vec<String> = self
-                .ui
-                .widgets
-                .iter()
-                .map(|e| e.instance_key.clone())
-                .collect();
-            self.clear_all_undos();
-            self.ui.add_instances.push(ManagerInstanceAdd {
-                package,
-                size,
-                mode: mode.map(str::to_string),
-            });
-            self.ui.animating = true;
-            self.emit_live_change();
-            // 清單重新整理後多出來的那一個就是新實例
-            self.ui
-                .widgets
-                .iter()
-                .find(|e| !before.contains(&e.instance_key))
-                .map(|e| e.instance_key.clone())
+            self.request_instance(
+                &name,
+                ManagerInstanceAdd {
+                    package,
+                    size,
+                    mode: mode.map(str::to_string),
+                    copy_of: None,
+                },
+            )
         };
         // 套用後才知道桌面上放不放得下（宿主回報的說明）：回報放置結果
-        let added = key.and_then(|key| self.ui.widgets.iter().find(|e| e.instance_key == key));
-        self.ui.status_banner = Some(match added {
-            Some(e) => match &e.status_note {
-                Some(note) => format!("「{}」：{note}", e.display_name()),
-                None => format!("已加入「{}」（{detail}）", e.display_name()),
-            },
-            None => format!("無法加入「{name}」"),
-        });
+        if let Some(key) = key {
+            self.report_placed(&key, |name| format!("已加入「{name}」（{detail}）"));
+        }
     }
 
     /// 請宿主產生一張縮圖；宿主還在背景讀取時回傳 `None`（之後再問）。
@@ -960,16 +933,15 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
-    fn adding_reuses_a_hidden_primary_and_never_touches_a_shown_one() {
+    fn adding_reuses_a_hidden_primary_only_when_its_settings_stay_valid() {
         use deskkit_common::WidgetSize::{Medium4x2, Small2x2};
+        // 沒改過設定：直接換成要加入的模式
         let mut ui = shelf_ui();
         assert!(enable_primary(&mut ui, 0, Some("memory"), Medium4x2));
         let entry = &ui.widgets[0];
         assert!(entry.enabled);
         assert_eq!(entry.selected_size, Medium4x2);
         assert_eq!(entry.config_values["mode"], "memory");
-        // 使用者先前的其他設定保留；模式的改動要寫回
-        assert_eq!(entry.config_values["theme"], "mine");
         assert_eq!(entry.card_changed_settings, Vec::<String>::new());
         assert!(ui.config_dirty_widgets.contains("com.example.monitor"));
         // 已在桌面上：不改它（改由宿主新增一個實例）
@@ -977,6 +949,17 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert_eq!(ui.widgets[0].config_values["mode"], "memory");
         assert_eq!(ui.widgets[0].selected_size, Medium4x2);
         assert!(!enable_primary(&mut ui, 9, None, Small2x2));
+
+        // 使用者設成記憶體後移除：加入處理器時不覆蓋它，加入記憶體時沿用
+        ui.widgets[0].enabled = false;
+        ui.config_dirty_widgets.clear();
+        let kept = ui.widgets[0].clone();
+        assert!(!enable_primary(&mut ui, 0, Some("cpu"), Small2x2));
+        assert!(!ui.widgets[0].enabled);
+        assert_eq!(ui.widgets[0].config_values, kept.config_values);
+        assert!(enable_primary(&mut ui, 0, Some("memory"), Small2x2));
+        assert_eq!(ui.widgets[0].config_values, kept.config_values);
+        assert!(ui.config_dirty_widgets.is_empty());
     }
 
     #[test]
