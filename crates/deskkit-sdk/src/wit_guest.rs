@@ -9,7 +9,7 @@
 
 use crate::{
     AlignMode, AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot,
-    FlatNodeKind, FlatUiNode, FrameContext as SdkFrameContext, GpuSnapshot, JustifyMode,
+    FlatNodeKind, FlatUiNode, FrameContext as SdkFrameContext, GpuSnapshot, Hue, JustifyMode,
     MaskedTelemetryBatch as SdkMaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
     NetworkSnapshot, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, WidgetSize,
     WirelessDeviceBattery, WirelessDeviceKind,
@@ -286,6 +286,15 @@ fn to_wit_color(c: SemanticColor) -> wit_types::SemanticColor {
         SemanticColor::Purple => wit_types::SemanticColor::Purple,
         SemanticColor::Coral => wit_types::SemanticColor::Coral,
         SemanticColor::Teal => wit_types::SemanticColor::Teal,
+        SemanticColor::Hue(Hue::Sky) => wit_types::SemanticColor::HueSky,
+        SemanticColor::Hue(Hue::Cyan) => wit_types::SemanticColor::HueCyan,
+        SemanticColor::Hue(Hue::Indigo) => wit_types::SemanticColor::HueIndigo,
+        SemanticColor::Hue(Hue::Violet) => wit_types::SemanticColor::HueViolet,
+        SemanticColor::Hue(Hue::Pink) => wit_types::SemanticColor::HuePink,
+        SemanticColor::Hue(Hue::Leaf) => wit_types::SemanticColor::HueLeaf,
+        SemanticColor::Hue(Hue::Lime) => wit_types::SemanticColor::HueLime,
+        SemanticColor::Hue(Hue::Bronze) => wit_types::SemanticColor::HueBronze,
+        SemanticColor::Hue(Hue::Graphite) => wit_types::SemanticColor::HueGraphite,
     }
 }
 

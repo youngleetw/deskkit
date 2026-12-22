@@ -508,7 +508,7 @@ impl AccountDesk {
             }
             (ManagerAccountAction::CopyCode, Some(account)) => {
                 if let Some(code) = link::device_code(account) {
-                    let _ = super::write_clipboard_text(&code);
+                    let _ = super::write_clipboard_text(&code.text);
                 }
             }
             (ManagerAccountAction::SignOut, Some(account)) => {

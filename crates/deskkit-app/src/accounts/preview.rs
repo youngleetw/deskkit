@@ -83,8 +83,11 @@ fn shots() -> Vec<AccountShot> {
     let ai_some = view(AI, &[("codex", Linked), ("claude", Linked)]);
     let time_some = view(TIME, &[("calendar_google", Linked)]);
     let focus_some = view(FOCUS, &[("todo_google", Linked), ("todo_apple", Linked)]);
+    let ai_many = ["codex", "claude", "gemini", "openrouter", "kimi", "mistral"];
     let mut out = vec![
+        shot(AI, "ai_six", view(AI, &ai_many.map(|id| (id, Linked)))),
         shot(AI, "ai_none", view("", &[])),
+        shot(AI, "ai_one", view(AI, &[("codex", Linked)])),
         shot(AI, "ai_some", ai_some.clone()),
         shot(TIME, "time_none", view("", &[])),
         shot(FOCUS, "focus_none", view("", &[])),
@@ -116,15 +119,23 @@ fn shots() -> Vec<AccountShot> {
         v.signing_in = vec![package.to_string()];
         out.push(shot(package, name, v));
     }
-    // 要在瀏覽器輸入代碼的登入
-    let mut code = view(AI, &[("codex", Linked), ("openrouter", WaitingBrowser)]);
-    code.signing_in = vec![AI.to_string()];
-    for status in &mut code.statuses {
-        if status.state == WaitingBrowser {
-            status.code = Some("WDJB-MJHT".to_string());
+    // 要在瀏覽器輸入或核對代碼的登入
+    for (name, service, prefilled) in [
+        ("ai_waiting_code", "huggingface", false),
+        ("ai_waiting_check", "kimi", true),
+    ] {
+        let mut code = view(AI, &[("codex", Linked), (service, WaitingBrowser)]);
+        code.signing_in = vec![AI.to_string()];
+        for status in &mut code.statuses {
+            if status.state == WaitingBrowser {
+                status.code = Some(account_services::DeviceCode {
+                    text: "WDJB-MJHT".to_string(),
+                    prefilled,
+                });
+            }
         }
+        out.push(shot(AI, name, code));
     }
-    out.push(shot(AI, "ai_waiting_code", code));
     // 更新失敗與需要重新登入；下方是上一次登入失敗的原因
     let mut ai_failed = view(AI, &[("codex", Failed), ("claude", NeedsSignIn)]);
     ai_failed.notice = Some(notice(
@@ -168,6 +179,9 @@ fn shots() -> Vec<AccountShot> {
     for (name, service, about) in [
         ("ai_notice_claude", "claude", false),
         ("ai_notice_antigravity", "gemini", false),
+        ("ai_notice_codex", "codex", false),
+        ("ai_notice_kimi", "kimi", false),
+        ("ai_notice_poe", "poe", false),
         ("ai_about_claude", "claude", true),
     ] {
         let mut s = shot(AI, name, ai_some.clone());

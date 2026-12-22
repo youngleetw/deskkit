@@ -794,7 +794,11 @@ unsafe fn paint_menu_rows(
             }
             let surface = IconSurface {
                 high_contrast: colors.high_contrast,
-                light_surface: false,
+                // 淺色選單上要用標誌的深色配色；反白列是強調色底，用淺色配色
+                light_surface: !highlighted && {
+                    let ink = colors.text_primary;
+                    ink.r + ink.g + ink.b < 1.5
+                },
             };
             let mid = f32::midpoint(row.top, row.bottom);
             if item.checked {

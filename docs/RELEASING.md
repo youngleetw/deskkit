@@ -111,13 +111,16 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 ### 內建的登入用戶端（Google、Microsoft）
 
 行事曆與待辦的 Google／Microsoft 登入需要發行者自己註冊的 OAuth 用戶端。值在**編譯時**由環境變數提供，
-只有 `crates/deskkit-connect/src/calendar/oauth.rs` 會讀取；**不可寫進版本庫、設定檔或記錄**。
+Google 與 Microsoft 的值只有 `crates/deskkit-connect/src/calendar/oauth.rs` 會讀取，
+Hugging Face 與 Poe 的識別碼（AI 用量）由 `crates/deskkit-common/src/ai_providers.rs` 讀取；**不可寫進版本庫、設定檔或記錄**。
 
 | 環境變數 | 內容 |
 | :--- | :--- |
 | `DESKKIT_GOOGLE_CLIENT_ID` | Google Cloud Console「電腦版應用程式」用戶端的 ID |
 | `DESKKIT_GOOGLE_CLIENT_SECRET` | 同一個用戶端的密鑰（Google 的權杖端點要求；ID 與密鑰要一起提供） |
 | `DESKKIT_MS_CLIENT_ID` | Microsoft Entra 公用用戶端的應用程式 ID（重新導向 URI 為 `http://localhost`） |
+| `DESKKIT_HF_CLIENT_ID` | Hugging Face 的公開（沒有密鑰）OAuth 應用程式 ID；範圍只需要 `read-billing` |
+| `DESKKIT_POE_CLIENT_ID` | Poe 的 OAuth 應用程式 ID |
 
 - 沒有提供時照常編譯，但那個版本的「新增帳號」選單不會出現對應的服務。
 - 使用者以前在設定裡填過的值優先於內建值，已連結的帳號會繼續更新。

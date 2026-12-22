@@ -7,9 +7,67 @@
 
 use deskkit_common::design::{DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA};
 use deskkit_common::tone::{BorderStrength, MaterialStyle};
-use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig, hsl_to_rgba};
+use deskkit_common::{ColorRgba, Hue, SemanticColor, ThemeMode, WidgetToneConfig, hsl_to_rgba};
 
 use crate::manager_center::HighContrastPalette;
+
+/// [`Hue`] 的實際色值，順序與 [`Hue::ALL`] 相同。
+///
+/// 同一組內以色相與明度一起拉開；對卡面至少 3:1，並與警戒橘、危險紅保持距離（見測試）。
+type HueSet = [ColorRgba; Hue::ALL.len()];
+
+const fn rgb(r: f32, g: f32, b: f32) -> ColorRgba {
+    ColorRgba::new(r, g, b, 1.0)
+}
+
+/// 深色卡面。
+const HUES_DARK: HueSet = [
+    rgb(0.346, 0.751, 0.992),
+    rgb(0.320, 0.869, 0.926),
+    rgb(0.420, 0.473, 0.978),
+    rgb(0.714, 0.624, 0.999),
+    rgb(0.996, 0.454, 0.700),
+    rgb(0.312, 0.769, 0.353),
+    rgb(0.775, 0.844, 0.250),
+    rgb(0.646, 0.561, 0.408),
+    rgb(0.860, 0.870, 0.892),
+];
+/// 淺色卡面。
+const HUES_LIGHT: HueSet = [
+    rgb(0.028, 0.564, 0.807),
+    rgb(0.004, 0.537, 0.581),
+    rgb(0.282, 0.291, 0.844),
+    rgb(0.554, 0.384, 0.928),
+    rgb(0.871, 0.191, 0.549),
+    rgb(0.152, 0.600, 0.213),
+    rgb(0.490, 0.537, 0.088),
+    rgb(0.480, 0.399, 0.250),
+    rgb(0.197, 0.209, 0.234),
+];
+/// 著色後偏亮、改用深色字的卡面。
+const HUES_DARK_INK: HueSet = [
+    rgb(0.013, 0.472, 0.679),
+    rgb(0.000, 0.375, 0.407),
+    rgb(0.215, 0.220, 0.675),
+    rgb(0.469, 0.319, 0.795),
+    rgb(0.694, 0.168, 0.439),
+    rgb(0.117, 0.466, 0.163),
+    rgb(0.368, 0.404, 0.096),
+    rgb(0.356, 0.292, 0.174),
+    rgb(0.139, 0.151, 0.174),
+];
+/// 桌布著色卡面（粉彩）。
+const HUES_TINTED: HueSet = [
+    rgb(0.572, 0.830, 0.999),
+    rgb(0.574, 0.940, 0.982),
+    rgb(0.577, 0.640, 0.989),
+    rgb(0.781, 0.722, 0.996),
+    rgb(0.997, 0.646, 0.789),
+    rgb(0.563, 0.869, 0.572),
+    rgb(0.867, 0.924, 0.552),
+    rgb(0.732, 0.660, 0.531),
+    rgb(0.700, 0.700, 0.710),
+];
 
 /// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +115,8 @@ pub(crate) struct ThemePalette {
     pub coral: ColorRgba,
     /// 藍綠色
     pub teal: ColorRgba,
+    /// 分類用的具名色相（順序與 [`Hue::ALL`] 相同）
+    pub hues: HueSet,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
     /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
@@ -102,6 +162,7 @@ impl ThemePalette {
                 purple: ColorRgba::new(0.686, 0.322, 0.871, 1.0),
                 coral: ColorRgba::new(0.82, 0.42, 0.29, 1.0),
                 teal: ColorRgba::new(0.06, 0.56, 0.46, 1.0),
+                hues: HUES_LIGHT,
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -133,6 +194,7 @@ impl ThemePalette {
                 purple: ColorRgba::new(0.749, 0.353, 0.949, 1.0),
                 coral: ColorRgba::new(0.851, 0.467, 0.341, 1.0),
                 teal: ColorRgba::new(0.29, 0.64, 0.53, 1.0),
+                hues: HUES_DARK,
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -164,6 +226,7 @@ impl ThemePalette {
                     purple: ColorRgba::new(0.90, 0.80, 0.99, 0.94),
                     coral: ColorRgba::new(0.99, 0.82, 0.74, 0.94),
                     teal: ColorRgba::new(0.76, 0.95, 0.90, 0.94),
+                    hues: HUES_TINTED,
                     high_contrast: false,
                     text_shadow_alpha: 0.0,
                 }
@@ -210,6 +273,7 @@ impl ThemePalette {
             purple: sys.highlight,
             coral: sys.highlight,
             teal: sys.highlight,
+            hues: [sys.highlight; Hue::ALL.len()],
             high_contrast: true,
             text_shadow_alpha: 0.0,
         }
@@ -229,6 +293,7 @@ impl ThemePalette {
             SemanticColor::Purple => self.purple,
             SemanticColor::Coral => self.coral,
             SemanticColor::Teal => self.teal,
+            SemanticColor::Hue(hue) => self.hues[hue as usize],
         }
     }
 
@@ -249,7 +314,7 @@ impl ThemePalette {
             SemanticColor::Warning => (0.62, 0.62, 0.60),
             SemanticColor::Danger => (0.84, 0.30, 0.45),
             SemanticColor::Purple => (0.78, 0.78, 0.78),
-            SemanticColor::Coral => (0.80, 0.80, 0.80),
+            SemanticColor::Coral | SemanticColor::Hue(_) => (0.80, 0.80, 0.80),
             SemanticColor::Teal => (0.86, 0.86, 0.86),
             _ => return base,
         };
@@ -574,6 +639,7 @@ impl ThemePalette {
                     self.purple = ColorRgba::new(0.54, 0.24, 0.72, 1.0);
                     self.coral = ColorRgba::new(0.74, 0.34, 0.21, 1.0);
                     self.teal = ColorRgba::new(0.04, 0.48, 0.40, 1.0);
+                    self.hues = HUES_DARK_INK;
                     self.text_shadow_alpha = 0.0;
                 } else {
                     self.text_primary = white_ink;
@@ -650,6 +716,7 @@ impl ThemePalette {
             purple: desat(self.purple, 0.72),
             coral: desat(self.coral, 0.72),
             teal: desat(self.teal, 0.72),
+            hues: self.hues.map(|c| desat(c, 0.72)),
             ..self
         }
     }
@@ -965,6 +1032,98 @@ mod tests {
             for color in colors {
                 assert_eq!(pal.resolve_semantic(color), sys.highlight);
             }
+        }
+    }
+
+    /// 具名色相：圖形與文字都看得清楚、彼此分得開，也不會被看成警戒橘或危險紅。
+    #[test]
+    fn hues_are_legible_distinct_and_never_look_like_a_warning() {
+        /// 感知色差（`OKLab` 距離）
+        fn distance(a: ColorRgba, b: ColorRgba) -> f32 {
+            fn lab(c: ColorRgba) -> [f32; 3] {
+                let lin = |v: f32| {
+                    if v <= 0.040_45 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let rgb = [lin(c.r), lin(c.g), lin(c.b)];
+                let mul = |m: [[f32; 3]; 3], v: [f32; 3]| {
+                    m.map(|row| row.iter().zip(v).map(|(a, b)| a * b).sum::<f32>())
+                };
+                let lms = mul(
+                    [
+                        [0.412_22, 0.536_33, 0.051_45],
+                        [0.211_90, 0.680_70, 0.107_40],
+                        [0.088_30, 0.281_72, 0.629_98],
+                    ],
+                    rgb,
+                );
+                mul(
+                    [
+                        [0.210_45, 0.793_62, -0.004_07],
+                        [1.978_00, -2.428_59, 0.450_59],
+                        [0.025_90, 0.782_77, -0.808_68],
+                    ],
+                    lms.map(f32::cbrt),
+                )
+            }
+            let (a, b) = (lab(a), lab(b));
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt()
+        }
+        assert!(Hue::ALL.iter().enumerate().all(|(at, h)| *h as usize == at));
+        let vendors = deskkit_common::ai_providers::AI_PROVIDERS;
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        let dark_ink = ThemePalette {
+            hues: HUES_DARK_INK,
+            accent: ColorRgba::new(0.0, 0.44, 0.94, 1.0),
+            purple: ColorRgba::new(0.54, 0.24, 0.72, 1.0),
+            coral: ColorRgba::new(0.74, 0.34, 0.21, 1.0),
+            teal: ColorRgba::new(0.04, 0.48, 0.40, 1.0),
+            warning: ColorRgba::new(0.84, 0.45, 0.0, 1.0),
+            danger: ColorRgba::new(0.86, 0.16, 0.14, 1.0),
+            surface_bg_fallback: ColorRgba::new(0.80, 0.83, 0.88, 1.0),
+            ..light
+        };
+        // 粉彩的警戒色本來就淡：著色卡面的門檻較低
+        for (name, pal, alarm_gap) in [
+            ("light", light, 0.12),
+            ("dark", ThemePalette::for_mode(ThemeMode::Dark), 0.12),
+            ("dark ink", dark_ink, 0.12),
+            ("tinted", ThemePalette::for_mode(ThemeMode::Tinted), 0.07),
+        ] {
+            let card = pal.surface_bg_fallback;
+            for hue in Hue::ALL {
+                let color = SemanticColor::Hue(hue);
+                let shown = pal.resolve_semantic(color);
+                let ratio = wcag_contrast_ratio(shown, card);
+                assert!(ratio >= 3.0, "{name} {hue:?}: {ratio}");
+                let ratio = wcag_contrast_ratio(pal.resolve_text_semantic(color), card);
+                assert!(ratio >= 4.5, "{name} {hue:?} 文字: {ratio}");
+                for alarm in [pal.warning, pal.danger] {
+                    let gap = distance(shown, alarm);
+                    assert!(gap >= alarm_gap, "{name} {hue:?} 太像警戒色: {gap}");
+                }
+            }
+            for (at, a) in vendors.iter().enumerate() {
+                for b in &vendors[at + 1..] {
+                    let (x, y) = (pal.resolve_semantic(a.color), pal.resolve_semantic(b.color));
+                    let gap = distance(x, y);
+                    assert!(gap >= 0.05, "{name} {} / {}: {gap}", a.id, b.id);
+                }
+            }
+        }
+        for sys in [
+            HighContrastPalette::high_contrast_black(),
+            HighContrastPalette::high_contrast_white(),
+        ] {
+            let pal = ThemePalette::high_contrast_from(&sys);
+            assert!(pal.hues.iter().all(|c| *c == sys.highlight));
         }
     }
 

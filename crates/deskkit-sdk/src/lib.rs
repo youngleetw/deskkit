@@ -18,9 +18,10 @@ pub use deskkit_common::notify_policy::{ClickAction, Notification, NotifyError, 
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
-    GRID_MARGIN_DIP, GpuSnapshot, JustifyMode, MaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
-    NetworkSnapshot, NodeWidth, RingBuffer, SemanticColor, StyleProps, SystemSnapshot, ThemeMode,
-    UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    GRID_MARGIN_DIP, GpuSnapshot, Hue, JustifyMode, MaskedTelemetryBatch, MediaSnapshot,
+    MemorySnapshot, NetworkSnapshot, NodeWidth, RingBuffer, SemanticColor, StyleProps,
+    SystemSnapshot, ThemeMode, UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
+    WirelessDeviceKind,
 };
 /// 字級下限、卡片內距與間距常數（單位 DIP）。
 pub use deskkit_common::{
@@ -33,7 +34,7 @@ pub use deskkit_common::{
     GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
     ThermalZone,
 };
-pub use deskkit_common::{launcher, tile_icon};
+pub use deskkit_common::{ai_providers, launcher, tile_icon};
 
 /// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。
 ///

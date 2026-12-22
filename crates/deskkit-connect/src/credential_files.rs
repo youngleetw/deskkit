@@ -271,35 +271,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// 登出 AI 帳號：備份裡的權杖也刪除。名稱取自 `ai_login.rs` 本身，新增供應商時自動涵蓋。
+    /// 登出 AI 帳號：備份裡的權杖也刪除。名稱取自服務對照表，新增服務時自動涵蓋。
     #[test]
     fn 登出_ai_帳號也刪除備份裡的權杖() {
-        let source = include_str!("ai_login.rs");
-        let production = source.split("mod tests {").next().unwrap();
-        // 不是登入憑證：安裝識別碼、執行緒名稱
-        let others = ["ai-host-id", "ai-login", "ai-usage"];
-        let names: std::collections::BTreeSet<&str> = production
-            .split('"')
-            .filter(|text| {
-                text.strip_prefix("ai-").is_some_and(|rest| {
-                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-                }) && !others.contains(text)
-            })
-            .collect();
-        assert!(
-            names.contains("ai-codex") && names.contains("ai-openrouter") && names.len() >= 4,
-            "{names:?}"
-        );
-
-        // 設定頁列出的每一個服務都在內
-        for service in deskkit_common::account_services::groups()
+        use deskkit_common::ai_providers::AI_PROVIDERS;
+        // 目錄裡有的才能連結；開放登入的一定都在目錄裡
+        let services: Vec<&str> = AI_PROVIDERS
             .iter()
-            .filter(|group| group.package == "com.deskkit.ai-usage")
-            .flat_map(|group| group.services)
-        {
-            let name = format!("ai-{}", service.id);
-            assert!(names.contains(name.as_str()), "{name}");
-        }
+            .filter(|p| {
+                let listed = crate::accounts::Account::from_service(p.id).is_some();
+                assert!(listed || !p.offered, "{}", p.id);
+                listed
+            })
+            .map(|p| p.id)
+            .collect();
+        assert!(services.len() >= 11, "{services:?}");
 
         let dir = temp("ai");
         let bases = [
@@ -308,23 +294,36 @@ mod tests {
             "backups/before-widget-merge-2026-09-21-221320/superseded/0123456789ab",
             "backups/before-widget-merge-2026-09-22-080000",
         ];
-        let path =
-            |base: &str, name: &str| dir.join(base).join(SECRETS_DIR).join(format!("{name}.bin"));
-        for base in bases {
-            for name in names.iter().chain(&["ai-host-id"]) {
-                std::fs::create_dir_all(path(base, name).parent().unwrap()).unwrap();
-                std::fs::write(path(base, name), b"cipher").unwrap();
+        let folder = |base: &str| dir.join(base).join(SECRETS_DIR);
+        let path = |base: &str, id: &str| folder(base).join(format!("ai-{id}.bin"));
+        // `ai-host-id` 是安裝識別碼，不是登入憑證
+        let fill = || {
+            for base in bases {
+                std::fs::create_dir_all(folder(base)).unwrap();
+                for id in services.iter().chain(&["host-id"]) {
+                    std::fs::write(path(base, id), b"cipher").unwrap();
+                }
+            }
+        };
+        fill();
+        for (done, id) in services.iter().enumerate() {
+            crate::ai_login::logout(id, &dir).unwrap();
+            for base in bases {
+                assert!(!path(base, id).exists(), "{base}/{id}");
+                let left = &services[done + 1..];
+                assert!(left.iter().all(|other| path(base, other).exists()));
+                assert!(path(base, "host-id").exists());
             }
         }
-        let mut left = names.clone();
-        for name in &names {
-            crate::ai_login::delete_credential(&dir, name);
-            left.remove(name);
-            for base in bases {
-                assert!(!path(base, name).exists(), "{base}/{name}");
-                assert!(left.iter().all(|other| path(base, other).exists()));
-                assert!(path(base, "ai-host-id").exists());
-            }
+        // 全部登出
+        fill();
+        crate::ai_login::logout("all", &dir).unwrap();
+        for base in bases {
+            assert_eq!(
+                std::fs::read_dir(folder(base)).unwrap().count(),
+                1,
+                "{base}"
+            );
         }
         // 名稱不可用來跳出憑證資料夾
         std::fs::write(dir.join("keep.bin"), b"x").unwrap();

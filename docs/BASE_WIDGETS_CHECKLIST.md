@@ -235,7 +235,7 @@
 - **卡面內容**：每個服務顯示官方視窗的**已用量、剩餘量與重置倒數**（多數服務為 5 小時與每週兩個視窗；OpenRouter 只有點數額度一種指標，每週顯示「—」，標籤為「額度」）。大數字可選剩餘或已用，另一個以小字並列。所有數字與重置時間都來自官方回應；官方沒有回報的欄位顯示「—」或「重置時間未提供」，不以固定週期推估。
 - **尺寸與多帳號版面（`0.6.0` 起）**：`4×2`、`4×4` 與 `6×4` 一次顯示最多 3 個有資料的已登入服務（`MAX_ACCOUNTS = 3`，有資料者在前、依 `show_*` 設定順序）——`4×2` 與 `6×4` 為並列欄、`4×4` 為垂直堆疊組；`2×2` 維持單帳號聚焦與「切換服務」按鈕（`ai_display` 設定）。宿主每次喚醒推送全部四個供應商的狀態，小工具自行挑選顯示哪些。
 - **未登入時不顯示任何數字**：卡面顯示「尚未登入」與「登入 Codex／登入 Claude／登入 Gemini／登入 OpenRouter」按鈕（設定頁也有相同動作）。其他狀態：同步中、無法取得用量（附「重試」）；更新失敗時保留上一次的官方數值並標示「無法更新，為上次結果」。宿主狀態只有「同步成功」與「同步失敗」兩種。
-- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。Cursor、Copilot 仍沒有可用的官方登入同步。
+- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。另有 Kimi Code、OpenCode Go、Mistral、MiniMax、Kilo Code，以及編譯時提供用戶端識別碼才開放的 Hugging Face 與 Poe（皆尚未以真實帳號驗證）。Copilot 的公開 API 沒有額度上限、Grok 的用量服務只接受官方程式的標頭，兩者都不提供登入。
 - **運作方式**：宿主定期（預設 15 分鐘、最低 10 分鐘；宿主端另有一分鐘下限）直接在宿主程序中向各供應商的用量端點取得額度，寫入 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，再以 `ai_live_state` 回寫小工具。登入時宿主開啟**預設瀏覽器**完成 OAuth（PKCE S256），本機迴路接聽埠接收回呼（Codex `http://127.0.0.1:<port>/auth/callback`、Claude `http://localhost:<port>/callback`、Gemini `http://127.0.0.1:<port>/oauth2callback`、OpenRouter `http://127.0.0.1:<port>/callback`），等待上限 600 秒（與官方 Codex CLI 一致）；登入成功後立即抓取一次。**啟用此小工具即會產生對官方網站的網路呼叫，且本機會保存登入權杖。**
 - **無 WebView**：登入與抓取都在宿主程序中完成，全程式庫沒有任何 WebView 元件（原本的 `deskkit-login.exe` 輔助程式已刪除）。
 - **安全設計**：

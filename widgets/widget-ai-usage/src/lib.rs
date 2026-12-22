@@ -8,8 +8,10 @@
 //!   百分比、同色系底軌的細進度條與重置倒數；區塊之間以細分隔線隔開。
 //! - **放不下時先精簡**：依序省略次要額度的重置倒數、其餘重置倒數，最後才收起剩餘量最多的
 //!   額度並寫明「另有 N 項」；任何文字都不會被裁切。
-//! - **沒有資料就不顯示數字**：沒有任何服務登入時是同一套版面的空骨架，寫明「請登入帳號」並附
-//!   登入鈕；有服務登入時不列出未登入的服務，取得失敗或還沒有結果的服務合併為安靜的一列。
+//! - **只列出已連結的服務**，順序固定。四個以內是上述的區塊；更多時每張卡先精簡為一個服務一列，
+//!   仍放不下就分頁，並寫明「另有 N 個服務」。
+//! - **沒有資料就不顯示數字**：沒有任何服務登入時寫明「請登入帳號」並附一個「新增帳號」鈕
+//!   （開啟設定頁，不直接登入）；取得失敗或還沒有結果的服務合併為安靜的一列。
 //!   「更新中…」只在宿主確實正在同步時出現。
 //! - 「Google Antigravity」的內部識別碼沿用 `gemini`，使用者既有的設定不受影響。
 //! - 隱私：小工具本身不接觸帳號密碼、cookie 或權杖；它只會收到狀態、名稱、百分比與時間。
@@ -41,6 +43,8 @@ const DEFAULT_PROVIDER: &str = "codex";
 #[derive(Debug)]
 pub struct AiUsageWidget {
     active_idx: usize,
+    /// 較大的卡片目前翻到第幾頁（超過頁數時從頭算起）
+    page: usize,
     metric_mode: MetricMode,
     last_timestamp_ms: u64,
     last_minute_bucket: u64,
@@ -59,7 +63,8 @@ pub struct AiUsageWidget {
 impl Default for AiUsageWidget {
     fn default() -> Self {
         Self {
-            active_idx: data::provider_index(DEFAULT_PROVIDER).unwrap_or(0),
+            active_idx: data::ai_provider_index(DEFAULT_PROVIDER).unwrap_or(0),
+            page: 0,
             metric_mode: MetricMode::Remaining,
             last_timestamp_ms: 0,
             last_minute_bucket: 0,
@@ -95,7 +100,7 @@ impl AiUsageWidget {
                     };
                 }
                 "active_provider" => {
-                    if let Some(idx) = data::provider_index(val) {
+                    if let Some(idx) = data::ai_provider_index(val) {
                         self.active_idx = idx;
                     }
                 }
@@ -106,7 +111,7 @@ impl AiUsageWidget {
                 }
                 "ai_live_state" => self.usage.apply_wire(val),
                 key => {
-                    if let Some(idx) = key.strip_prefix("show_").and_then(data::provider_index) {
+                    if let Some(idx) = key.strip_prefix("show_").and_then(data::ai_provider_index) {
                         self.set_enabled(idx, val == "true");
                     }
                 }
@@ -127,17 +132,16 @@ impl AiUsageWidget {
         (0..PROVIDER_COUNT).filter(|idx| self.enabled[*idx])
     }
 
-    /// 卡面上的服務（依固定順序）：略過未登入的；全部未登入時才列出全部，用來引導登入。
+    /// 是否啟用了任何可以登入的服務。
+    fn any_enabled(&self) -> bool {
+        self.enabled_indices().any(|idx| PROVIDERS[idx].offered)
+    }
+
+    /// 卡面上的服務：已啟用而且已連結的，依固定順序。
     fn visible_indices(&self) -> Vec<usize> {
-        let signed_in: Vec<usize> = self
-            .enabled_indices()
-            .filter(|idx| self.usage.shown(*idx) != Shown::SignedOut)
-            .collect();
-        if signed_in.is_empty() {
-            self.enabled_indices().collect()
-        } else {
-            signed_in
-        }
+        self.enabled_indices()
+            .filter(|idx| !matches!(self.usage.shown(*idx), Shown::SignedOut | Shown::Absent))
+            .collect()
     }
 
     /// 2×2 顯示的服務：使用者選擇的服務不在卡面上時，改用第一個。
@@ -172,7 +176,7 @@ impl Widget for AiUsageWidget {
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
         self.last_timestamp_ms = timestamp_ms;
-        if self.enabled_indices().next().is_some() {
+        if self.any_enabled() {
             let interval_ms = u64::from(self.sync_interval_min.max(MIN_SYNC_INTERVAL_MIN)) * 60_000;
             if self.last_fetch_request_ms == 0
                 || timestamp_ms.saturating_sub(self.last_fetch_request_ms) >= interval_ms
@@ -209,6 +213,14 @@ impl Widget for AiUsageWidget {
                     _ => false,
                 }
             }
+            "next_page" => {
+                self.page = self.page.wrapping_add(1);
+                true
+            }
+            "open_accounts" => {
+                let _ = host_open_uri("deskkit-action://ai/accounts");
+                false
+            }
             "fetch_now" => {
                 self.request_fetch();
                 false
@@ -218,8 +230,11 @@ impl Widget for AiUsageWidget {
                 false
             }
             _ => {
-                if let Some(provider) = PROVIDERS.iter().find(|p| p.login_action == action_id) {
-                    let _ = host_open_uri(&format!("deskkit-action://ai/login?{}", provider.key));
+                if let Some(provider) = action_id
+                    .strip_prefix("login_")
+                    .and_then(|id| PROVIDERS.iter().find(|p| p.offered && p.id == id))
+                {
+                    let _ = host_open_uri(&format!("deskkit-action://ai/login?{}", provider.id));
                 }
                 false
             }
@@ -275,21 +290,27 @@ impl Widget for AiUsageWidget {
             },
             tz_offset_min: self.tz_offset_min,
         };
+        if !self.any_enabled() {
+            return view::empty_card();
+        }
         let visible = self.visible_indices();
         let Some(current) = self.current(&visible) else {
-            return view::empty_card();
+            return view::View::unlinked(self.usage.overall(), ctx.size);
         };
         if ctx.size == WidgetSize::Small2x2 {
-            return view.small(current, visible.len() > 1);
+            return view.small(current, visible.len());
         }
         let (data, rest): (Vec<usize>, Vec<usize>) = visible
             .into_iter()
             .partition(|idx| matches!(self.usage.shown(*idx), Shown::Data { .. }));
+        if data.is_empty() {
+            return view.skeleton(&rest, ctx.size);
+        }
+        let page = view::Page::new(&data, !rest.is_empty(), ctx.size, self.page);
         match ctx.size {
-            _ if data.is_empty() => view.skeleton(&rest, ctx.size),
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => view.medium(&data, &rest),
-            WidgetSize::Large4x4 => view.large(&data, &rest),
-            WidgetSize::XLarge6x4 => view.xlarge(&data, &rest),
+            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => view.medium(&page, &rest),
+            WidgetSize::Large4x4 => view.large(&page, &rest),
+            WidgetSize::XLarge6x4 => view.xlarge(&page, &rest),
         }
     }
 }

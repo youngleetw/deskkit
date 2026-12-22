@@ -42,12 +42,33 @@ pub struct AccountGroup {
     pub actions: &'static [&'static str],
 }
 
+/// 使用裝置授權登入時，授權頁上會出現的代碼（只顯示與複製）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCode {
+    /// 代碼
+    pub text: String,
+    /// 開啟的網址已經帶入代碼：使用者只要核對，不必輸入
+    pub prefilled: bool,
+}
+
 /// 登入前說明的標題。
 pub const NOTICE_TITLE: &str = "登入前請先了解";
+const CODEX_NOTICE: &str = "OpenAI 允許開放原始碼程式使用 ChatGPT 登入，但沒有公開查詢剩餘用量的方式。DeskKit 讀取的是未公開的資料來源，之後可能失效，或被 OpenAI 停用。\n\
+     登入後會定期在背景更新，只讀取用量與方案名稱，不會送出任何對話。登入資料加密保存在這台電腦。";
 const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式使用 Claude 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
 const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式使用個人 Antigravity 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量與方案名稱；帳號還沒開通 Antigravity 時，會先以預設方案替你開通。登入資料加密保存在這台電腦。";
+const KIMI_NOTICE: &str = "Kimi 的使用守則要求不要冒用用戶端身分，而 DeskKit 會使用 Kimi Code 的登入身分。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
+const OPENCODE_NOTICE: &str = "DeskKit 會使用 OpenCode 的登入身分，OpenCode 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
+const MISTRAL_NOTICE: &str = "DeskKit 會使用 Mistral Vibe 的登入身分，Mistral 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
+const MINIMAX_NOTICE: &str = "DeskKit 會使用 MiniMax CLI 的登入身分，MiniMax 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
+const POE_NOTICE: &str = "Poe 只提供可以使用點數的 API 金鑰，沒有只能讀取餘額的登入方式。DeskKit 只用這把金鑰讀取餘額，不會使用點數。\n\
+     金鑰加密保存在這台電腦；登出後請到 Poe 網站刪除金鑰。";
 
 const fn ai(
     id: &'static str,
@@ -95,7 +116,7 @@ const GROUPS: &[AccountGroup] = &[
                 "ChatGPT / Codex",
                 &["openai", "spark"],
                 "show_codex",
-                None,
+                Some(CODEX_NOTICE),
             ),
             ai(
                 "claude",
@@ -118,6 +139,50 @@ const GROUPS: &[AccountGroup] = &[
                 "show_openrouter",
                 None,
             ),
+            ai(
+                "kimi",
+                "Kimi Code",
+                &["kimi", "spark"],
+                "show_kimi",
+                Some(KIMI_NOTICE),
+            ),
+            ai(
+                "opencode",
+                "OpenCode",
+                &["opencode", "spark"],
+                "show_opencode",
+                Some(OPENCODE_NOTICE),
+            ),
+            ai(
+                "mistral",
+                "Mistral",
+                &["mistral", "spark"],
+                "show_mistral",
+                Some(MISTRAL_NOTICE),
+            ),
+            ai(
+                "minimax",
+                "MiniMax",
+                &["minimax", "spark"],
+                "show_minimax",
+                Some(MINIMAX_NOTICE),
+            ),
+            // Hugging Face 與 Poe：編譯時沒有提供用戶端識別碼的版本，選單不會列出
+            ai(
+                "huggingface",
+                "Hugging Face",
+                &["huggingface", "spark"],
+                "show_huggingface",
+                None,
+            ),
+            ai("kilo", "Kilo Code", &["kilo", "spark"], "show_kilo", None),
+            ai(
+                "poe",
+                "Poe",
+                &["poe", "spark"],
+                "show_poe",
+                Some(POE_NOTICE),
+            ),
         ],
         feeds_key: None,
         actions: &[
@@ -125,6 +190,13 @@ const GROUPS: &[AccountGroup] = &[
             "login_claude",
             "login_gemini",
             "login_openrouter",
+            "login_kimi",
+            "login_opencode",
+            "login_mistral",
+            "login_minimax",
+            "login_huggingface",
+            "login_kilo",
+            "login_poe",
             "fetch_now",
             "logout_all",
         ],
@@ -239,6 +311,23 @@ mod tests {
         }
     }
 
+    /// AI 服務清單與對照表一致：開放登入的都選得到，設定鍵與動作依識別碼命名。
+    #[test]
+    fn ai_services_match_the_provider_table() {
+        use crate::ai_providers::{ai_provider_index, offered_ai_providers};
+        let group = group_for(&official("widget-ai-usage")).expect("AI");
+        for provider in offered_ai_providers() {
+            assert!(group.service(provider.id).is_some(), "{}", provider.id);
+        }
+        for service in group.services {
+            assert!(ai_provider_index(service.id).is_some(), "{}", service.id);
+            let show = format!("show_{}", service.id);
+            assert_eq!(service.show_key, Some(show.as_str()));
+            let login = format!("login_{}", service.id);
+            assert!(group.actions.contains(&login.as_str()), "{login}");
+        }
+    }
+
     #[test]
     fn credentials_are_kept_but_never_asked_for() {
         // 鍵還在（舊值繼續有效），但設定頁不列出
@@ -272,16 +361,21 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_and_antigravity_need_a_notice() {
+    fn services_without_clear_permission_need_a_notice() {
         let ids: Vec<&str> = GROUPS
             .iter()
             .flat_map(|g| g.services)
             .filter(|s| s.notice.is_some())
             .map(|s| s.id)
             .collect();
-        assert_eq!(ids, ["claude", "gemini"]);
+        assert_eq!(
+            ids,
+            [
+                "codex", "claude", "gemini", "kimi", "opencode", "mistral", "minimax", "poe"
+            ]
+        );
         assert!(notice_for("claude").is_some_and(|t| t.starts_with("Anthropic 不允許")));
-        assert_eq!(notice_for("codex"), None);
+        assert_eq!(notice_for("openrouter"), None);
         assert_eq!(notice_for("unknown"), None);
     }
 

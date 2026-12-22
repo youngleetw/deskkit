@@ -29,11 +29,11 @@ fn configure(w: &mut AiUsageWidget, config: &str) {
 }
 
 fn usage<'a>(w: &'a AiUsageWidget, key: &str) -> &'a data::ProviderUsage {
-    &w.usage.providers[data::provider_index(key).unwrap_or(0)]
+    &w.usage.providers[data::ai_provider_index(key).unwrap_or(0)]
 }
 
 fn shown<'a>(w: &'a AiUsageWidget, key: &str) -> Shown<'a> {
-    w.usage.shown(data::provider_index(key).unwrap_or(0))
+    w.usage.shown(data::ai_provider_index(key).unwrap_or(0))
 }
 
 fn flat_for(w: &AiUsageWidget, size: WidgetSize) -> Vec<FlatUiNode> {
@@ -105,7 +105,7 @@ fn reference() -> String {
     )
 }
 
-/// Codex 已登入、Claude 未登入，其餘還在同步。
+/// Codex 已登入、Claude 未登入，宿主沒有提到其餘服務。
 fn codex_only() -> String {
     format!(
         "ai_live_state = v2|ok|{NOW_S}|codex;ok;;,18000,42,{};,604800,29,{}|claude;signed_out;",
@@ -117,7 +117,8 @@ fn codex_only() -> String {
 fn all_with_status(host: &str, status: &str) -> String {
     let entries: Vec<String> = PROVIDERS
         .iter()
-        .map(|p| format!("{};{status};", p.key))
+        .filter(|p| p.offered)
+        .map(|p| format!("{};{status};", p.id))
         .collect();
     format!("ai_live_state = v2|{host}|{NOW_S}|{}", entries.join("|"))
 }
@@ -340,8 +341,8 @@ fn large_card_matches_the_reference_content() {
 #[test]
 fn states_without_data_are_finished_at_every_size() {
     for (host, status, headline, action) in [
-        ("ok", "signed_out", "請登入帳號", Some("login_codex")),
-        ("failed", "signed_out", "請登入帳號", Some("login_codex")),
+        ("ok", "signed_out", "請登入帳號", Some("open_accounts")),
+        ("failed", "signed_out", "請登入帳號", Some("open_accounts")),
         ("syncing", "unknown", "更新中…", None),
         ("ok", "unknown", "無資料", Some("fetch_now")),
         ("ok", "ok", "無資料", Some("fetch_now")),
@@ -367,8 +368,17 @@ fn states_without_data_are_finished_at_every_size() {
                 Some(id) => assert!(found.iter().any(|(a, _)| a == id), "{size:?} {found:?}"),
                 None => assert!(found.iter().all(|(a, _)| a == "next_provider")),
             }
-            if size != WidgetSize::Small2x2 && status == "signed_out" {
-                assert_eq!(found.len(), 4, "每個服務都能登入");
+            if status == "signed_out" {
+                // 不逐一列出服務，只有一個「新增帳號」鈕
+                assert_eq!(
+                    found,
+                    [("open_accounts".to_string(), "新增帳號".to_string())]
+                );
+                assert!(
+                    !flat
+                        .iter()
+                        .any(|n| matches!(n.kind, FlatNodeKind::Image { .. }))
+                );
             }
         }
     }
@@ -593,14 +603,207 @@ fn every_quota_is_read_as_one_sentence() {
     );
 }
 
+/// 6×4 四個服務以上：兩個群組、各有相同時段的服務一欄一個群組，朗讀時仍說出群組。
+#[test]
+fn paired_groups_share_rows_on_the_wide_card() {
+    let at = NOW_S + DAY;
+    let mut wire = format!(
+        "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,7,{at};Gemini,18000,30,{at};\
+         Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
+    );
+    for id in ["claude", "codex", "openrouter"] {
+        let _ = write!(wire, "|{id};ok;;,604800,20,{at}");
+    }
+    let flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
+    for name in ["Gemini", "Claude/GPT"] {
+        assert_eq!(texts(&flat).iter().filter(|t| **t == name).count(), 1);
+    }
+    let spoken: Vec<&str> = flat
+        .iter()
+        .filter_map(|n| n.accessible_label.as_deref())
+        .collect();
+    for start in [
+        "Google Antigravity Gemini 每週 剩 93%",
+        "Google Antigravity Claude/GPT 每週 剩 58%",
+        "Google Antigravity Gemini 5 小時 剩 70%",
+        "Google Antigravity Claude/GPT 5 小時 剩 100%",
+    ] {
+        assert!(spoken.iter().any(|s| s.starts_with(start)), "{spoken:?}");
+    }
+}
+
+// ---- 許多服務 ----
+
+/// 前 `n` 個服務都有 5 小時與每週兩項額度。
+fn many(n: usize) -> String {
+    let mut out = format!("host_tz_offset_min=480\nai_live_state = v2|ok|{NOW_S}");
+    for (i, provider) in PROVIDERS.iter().take(n).enumerate() {
+        let _ = write!(
+            out,
+            "|{};ok;Pro;,18000,{i},{at};,604800,{},{at}",
+            provider.id,
+            i + 20,
+            at = NOW_S + DAY
+        );
+    }
+    out
+}
+
+/// 一頁裡看得到的服務（依圖示）。
+fn services(flat: &[FlatUiNode]) -> Vec<&'static str> {
+    flat.iter()
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::Image { asset_id, .. } => {
+                let icon = asset_id.strip_prefix("icon:")?.split(':').next()?;
+                PROVIDERS.iter().find(|p| p.icon == icon).map(|p| p.id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 每個尺寸在 1、2、3、4、6、10 個服務時一頁顯示幾個；翻頁後每個服務都看得到，順序不變。
+#[test]
+fn every_size_pages_through_all_linked_services() {
+    for (size, expected) in [
+        (WidgetSize::Medium4x2, [1, 2, 3, 4, 3, 3]),
+        (WidgetSize::Large4x4, [1, 2, 3, 4, 6, 8]),
+        (WidgetSize::XLarge6x4, [1, 2, 3, 4, 6, 10]),
+    ] {
+        for (n, per_page) in [1, 2, 3, 4, 6, 10].into_iter().zip(expected) {
+            let mut w = widget(&many(n));
+            let mut seen = Vec::new();
+            for _ in 0..n.div_ceil(per_page) {
+                let flat = flat_for(&w, size);
+                let mut page = services(&flat);
+                if size == WidgetSize::XLarge6x4 && n >= 4 {
+                    // 左右對齊的版面逐列排出（左、右、左、右…）；固定順序是先左欄再右欄
+                    let side = |odd: usize| page.iter().copied().skip(odd).step_by(2);
+                    page = side(0).chain(side(1)).collect();
+                }
+                assert!(page.len() <= per_page, "{size:?} {n}: {page:?}");
+                let others = n - page.len();
+                assert_eq!(
+                    has_text(&flat, &format!("另有 {others} 個服務")),
+                    others > 0,
+                    "{size:?} {n}: {:?}",
+                    texts(&flat)
+                );
+                let pager = buttons(&flat).iter().any(|(a, _)| a == "next_page");
+                assert_eq!(pager, others > 0);
+                seen.extend(page);
+                assert!(w.on_action("next_page"));
+            }
+            let order: Vec<&str> = PROVIDERS.iter().take(n).map(|p| p.id).collect();
+            assert_eq!(seen, order, "{size:?} {n}");
+            // 最後一頁之後回到第一頁
+            assert_eq!(services(&flat_for(&w, size))[0], order[0]);
+        }
+    }
+}
+
+/// 2×2 一次一個服務，切換鈕依固定順序走過全部服務。
+#[test]
+fn small_card_steps_through_every_linked_service() {
+    let mut w = widget(&format!("active_provider = gemini\n{}", many(6)));
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let flat = flat_for(&w, WidgetSize::Small2x2);
+        assert!(has_text(&flat, "另有 5 個服務"));
+        seen.extend(services(&flat));
+        assert!(w.on_action("next_provider"));
+    }
+    let order: Vec<&str> = PROVIDERS.iter().take(6).map(|p| p.id).collect();
+    assert_eq!(seen, order);
+}
+
+/// 線路順序與用量高低都不影響排列；沒有提到、未登入與不認得的服務不出現，也不影響其他服務。
+#[test]
+fn order_is_stable_and_unknown_services_are_skipped() {
+    let w = widget(
+        "ai_live_state = v2|ok|5|poe;ok;;,balance,,,1250,points|future-ai;ok;X;,18000,1,|kimi;signed_out;\
+         |copilot;ok;;,2592000,10,|codex;ok;;,18000,1,|;;;|grok",
+    );
+    for size in &ALL_SIZES[1..] {
+        let flat = flat_for(&w, *size);
+        // Grok 有提到但沒有狀態：是沒有資料的一列
+        assert_eq!(services(&flat), ["codex", "copilot", "poe", "grok"]);
+    }
+}
+
+/// 沒有上限的餘額只寫數量：沒有進度條與百分比；與其他額度並存時也看得到或計入收起的項數。
+#[test]
+fn balances_have_no_bar_and_no_percentage() {
+    let w = widget("ai_live_state = v2|ok|5|poe;ok;;,balance,,,1250,points");
+    for size in ALL_SIZES {
+        let flat = flat_for(&w, size);
+        assert!(
+            has_text(&flat, "餘額") && has_text(&flat, "1,250 點"),
+            "{size:?}"
+        );
+        assert_eq!(bars(&flat), []);
+        assert!(texts(&flat).iter().all(|t| !t.contains('%')));
+        let spoken = |n: &FlatUiNode| n.accessible_label.as_deref() == Some("Poe 餘額 1,250 點");
+        assert!(flat.iter().any(spoken), "{size:?}");
+    }
+    let both = widget(
+        "active_provider = kimi\nai_live_state = v2|ok|5|kimi;ok;Plus;,18000,40,;,rolling,20,;,balance,,,8.5,usd",
+    );
+    for size in [WidgetSize::Small2x2, WidgetSize::Large4x4] {
+        assert!(has_text(&flat_for(&both, size), "餘額 $8.50"), "{size:?}");
+    }
+    assert!(has_text(&flat_for(&both, WidgetSize::Large4x4), "滾動時段"));
+    let amount = |text: &str| {
+        let w = widget(&format!(
+            "ai_live_state = v2|ok|5|kilo;ok;;,balance,,,{text}"
+        ));
+        usage(&w, "kilo").balance.map(data::Balance::text)
+    };
+    for (wire, wanted) in [
+        ("0,points", Some("0 點")),
+        ("999999999,points", Some("999,999,999 點")),
+        ("1000.25,points", Some("1,000.25 點")),
+        ("12.5,usd", Some("$12.50")),
+        ("-1,points", None),
+        ("1e9,points", None),
+        ("12.345,usd", None),
+        ("9999999999,points", None),
+        ("5,eur", None),
+        (",points", None),
+    ] {
+        assert_eq!(amount(wire).as_deref(), wanted, "{wire}");
+    }
+    // 沒有可信的數量：當作沒有資料
+    let bad = widget("ai_live_state = v2|ok|5|kilo;ok;;,balance,,,abc,points");
+    assert_eq!(shown(&bad, "kilo"), Shown::NoData);
+}
+
+/// 沒有開放的服務不能從卡片登入；「新增帳號」不直接登入。
+#[test]
+fn only_offered_services_have_a_login_action() {
+    let manifest = include_str!("../manifest.toml");
+    for provider in &PROVIDERS {
+        // Hugging Face 與 Poe 要看編譯時有沒有用戶端識別碼；欄位固定宣告，開放與否由宿主決定
+        let declared = provider.offered || matches!(provider.id, "huggingface" | "poe");
+        let action = format!("id = \"login_{}\"", provider.id);
+        assert_eq!(manifest.contains(&action), declared, "{}", provider.id);
+        let key = format!("key = \"show_{}\"", provider.id);
+        assert_eq!(manifest.contains(&key), declared, "{}", provider.id);
+    }
+    for action in ["next_page", "open_accounts"] {
+        assert!(manifest.contains(&format!("id = \"{action}\"")));
+    }
+}
+
 // ---- 動作與同步 ----
 
 #[test]
 fn sync_result_with_unchanged_settings_keeps_the_provider_picked_on_the_card() {
-    let active = |w: &AiUsageWidget| PROVIDERS[w.active_idx].key;
+    let active = |w: &AiUsageWidget| PROVIDERS[w.active_idx].id;
     let saved = "active_provider = codex\nshow_codex = true\nshow_claude = true";
     let mut w = widget(saved);
     assert_eq!(active(&w), "codex");
+    configure(&mut w, &crowded());
     assert!(w.on_action("next_provider"));
     assert_eq!(active(&w), "openrouter");
     // 背景同步結果寫回 ai_live_state：宿主推送完整設定，active_provider 仍是舊值
@@ -619,16 +822,27 @@ fn switch_button_only_sits_on_the_small_card() {
     let mut w = widget(&codex_only());
     for size in ALL_SIZES {
         let found = buttons(&flat_for(&w, size));
+        assert!(
+            found.iter().all(|(a, _)| a != "next_provider"),
+            "只連結一個服務時不需要切換：{size:?}"
+        );
+    }
+    let two = widget(&reference());
+    for size in ALL_SIZES {
         assert_eq!(
-            found.iter().any(|(a, _)| a == "next_provider"),
+            buttons(&flat_for(&two, size))
+                .iter()
+                .any(|(a, _)| a == "next_provider"),
             size == WidgetSize::Small2x2,
             "{size:?}"
         );
     }
-    configure(
-        &mut w,
-        "show_claude = false\nshow_gemini = false\nshow_openrouter = false",
-    );
+    let others: Vec<String> = PROVIDERS
+        .iter()
+        .filter(|p| p.id != "codex")
+        .map(|p| format!("show_{} = false", p.id))
+        .collect();
+    configure(&mut w, &others.join("\n"));
     assert_eq!(buttons(&flat_for(&w, WidgetSize::Small2x2)), Vec::new());
     assert!(!w.on_action("next_provider"));
     configure(&mut w, "show_codex = false");
@@ -702,12 +916,31 @@ fn manifest_keeps_every_saved_key_and_value() {
             "active_provider",
             "choice",
             "codex",
-            owned(&["codex", "claude", "gemini", "openrouter"]),
+            owned(&[
+                "codex",
+                "claude",
+                "gemini",
+                "openrouter",
+                "kimi",
+                "opencode",
+                "mistral",
+                "minimax",
+                "huggingface",
+                "kilo",
+                "poe",
+            ]),
         ),
         ("show_codex", "bool", "true", Vec::new()),
         ("show_claude", "bool", "true", Vec::new()),
         ("show_gemini", "bool", "true", Vec::new()),
         ("show_openrouter", "bool", "true", Vec::new()),
+        ("show_kimi", "bool", "true", Vec::new()),
+        ("show_opencode", "bool", "true", Vec::new()),
+        ("show_mistral", "bool", "true", Vec::new()),
+        ("show_minimax", "bool", "true", Vec::new()),
+        ("show_huggingface", "bool", "true", Vec::new()),
+        ("show_kilo", "bool", "true", Vec::new()),
+        ("show_poe", "bool", "true", Vec::new()),
         ("sync_interval_min", "choice", "15", intervals.clone()),
     ];
     assert_eq!(blocks.len(), expected.len());

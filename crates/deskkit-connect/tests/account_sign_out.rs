@@ -10,17 +10,37 @@ use std::time::{Duration, Instant};
 use deskkit_connect::ActionContext;
 use deskkit_connect::accounts::{self, Account, AccountState, AiRequest};
 
-/// 小工具送出的登入動作不會開始這兩個服務的登入，也不會被當成正在登入。
+/// 對照表裡可以連結的 AI 服務（開放登入的一定要可以連結）。
+fn services() -> Vec<&'static str> {
+    deskkit_common::ai_providers::AI_PROVIDERS
+        .iter()
+        .filter(|p| {
+            let listed = Account::from_service(p.id).is_some();
+            assert!(listed || !p.offered, "{}", p.id);
+            listed
+        })
+        .map(|p| p.id)
+        .collect()
+}
+
+/// 小工具送出的登入動作不會開始需要先說明的服務的登入，也不會被當成正在登入。
 fn refused_without_the_notice(
     ctx: &ActionContext<'_>,
     tx: &mpsc::Sender<deskkit_connect::LiveUpdate>,
     rx: &mpsc::Receiver<deskkit_connect::LiveUpdate>,
 ) {
-    for (path, account, service) in [
-        ("ai/login?claude", Account::Ai("claude"), "claude"),
-        ("ai/login?gemini", Account::Ai("gemini"), "gemini"),
-        (" ai/login? claude ", Account::Ai("claude"), "claude"),
-    ] {
+    let no_client = BTreeMap::new();
+    let noticed: Vec<&str> = services()
+        .into_iter()
+        .filter(|id| deskkit_common::account_services::notice_for(id).is_some())
+        // 這個版本沒有用戶端識別碼的服務本來就不能登入
+        .filter(|id| Account::from_service(id).is_some_and(|a| a.sign_in_available(&no_client)))
+        .collect();
+    assert!(noticed.contains(&"claude") && noticed.contains(&"kimi"));
+    let paths = noticed.iter().map(|id| (format!("ai/login?{id}"), *id));
+    for (path, service) in paths.chain([(" ai/login? claude ".to_string(), "claude")]) {
+        let path = path.as_str();
+        let account = Account::from_service(service).expect("account");
         assert_eq!(accounts::notice_required(path), Some(service));
         assert!(deskkit_connect::dispatch(path, ctx, tx), "路徑仍然認得");
         let refused = AiRequest::SignIn {
@@ -32,12 +52,7 @@ fn refused_without_the_notice(
     }
     assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     // 其他服務、更新與登出不需要說明
-    for path in [
-        "ai/login?codex",
-        "ai/login?openrouter",
-        "ai/fetch",
-        "ai/logout?claude",
-    ] {
+    for path in ["ai/login?openrouter", "ai/fetch", "ai/logout?claude"] {
         assert_eq!(accounts::notice_required(path), None, "{path}");
     }
 }
@@ -48,13 +63,8 @@ fn every_ai_service_is_signed_out_everywhere(
     tx: &mpsc::Sender<deskkit_connect::LiveUpdate>,
     rx: &mpsc::Receiver<deskkit_connect::LiveUpdate>,
 ) {
-    let services: Vec<&str> = deskkit_common::account_services::groups()
-        .iter()
-        .filter(|g| g.package == ctx.widget_id)
-        .flat_map(|g| g.services)
-        .map(|s| s.id)
-        .collect();
-    assert!(services.len() >= 4, "{services:?}");
+    let services = services();
+    assert!(services.len() >= 11, "{services:?}");
     let path = |base: &str, service: &str| {
         ctx.data_dir
             .join(base)

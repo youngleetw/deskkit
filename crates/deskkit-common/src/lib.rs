@@ -80,6 +80,9 @@ pub mod system_prefs;
 /// 啟動器小工具的項目格式、目標驗證與分類（小工具與宿主共用；檔案系統檢查僅於原生宿主編譯）。
 pub mod launcher;
 
+/// AI 服務的對照表。
+pub mod ai_providers;
+
 /// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
 pub mod tile_icon;
 
@@ -460,6 +463,50 @@ pub enum SemanticColor {
     Coral,
     /// 藍綠色（分類用色，沒有狀態含意）
     Teal,
+    /// 其餘分類用色（沒有狀態含意）
+    Hue(Hue),
+}
+
+/// 分類用的具名色相：同一張卡片上並列許多來源時各用一種（例：AI 服務）。
+///
+/// 以顏色命名而不是以品牌命名，新增來源時從這裡挑選即可。實際色值由主題決定；
+/// 刻意不含橘、紅與琥珀黃，不會與警戒色混淆。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hue {
+    /// 天空藍
+    Sky,
+    /// 青色
+    Cyan,
+    /// 靛藍
+    Indigo,
+    /// 藍紫
+    Violet,
+    /// 桃紅
+    Pink,
+    /// 葉綠
+    Leaf,
+    /// 萊姆綠
+    Lime,
+    /// 古銅（低彩度）
+    Bronze,
+    /// 石墨（接近文字色的中性色）
+    Graphite,
+}
+
+impl Hue {
+    /// 全部色相（順序與宣告相同）。
+    pub const ALL: [Self; 9] = [
+        Self::Sky,
+        Self::Cyan,
+        Self::Indigo,
+        Self::Violet,
+        Self::Pink,
+        Self::Leaf,
+        Self::Lime,
+        Self::Bronze,
+        Self::Graphite,
+    ];
 }
 
 /// 容器交錯軸對齊模式（對應 `wit/widget.wit` `align-mode`）。

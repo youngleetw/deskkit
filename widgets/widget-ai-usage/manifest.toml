@@ -6,7 +6,7 @@ min_host_version = "0.10.0"
 wit_version = "0.6.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "登入後顯示 Google Antigravity、Claude、ChatGPT / Codex 與 OpenRouter 官方的剩餘量、已用量與重置時間"
+description = "登入後顯示各個 AI 服務官方的剩餘量、已用量與重置時間"
 author = "DeskKit Official"
 accent_color = "#0A84FF"
 category = "life"
@@ -66,6 +66,34 @@ label = "Google Antigravity"
 value = "openrouter"
 label = "OpenRouter"
 
+[[config.options]]
+value = "kimi"
+label = "Kimi Code"
+
+[[config.options]]
+value = "opencode"
+label = "OpenCode"
+
+[[config.options]]
+value = "mistral"
+label = "Mistral"
+
+[[config.options]]
+value = "minimax"
+label = "MiniMax"
+
+[[config.options]]
+value = "huggingface"
+label = "Hugging Face"
+
+[[config.options]]
+value = "kilo"
+label = "Kilo Code"
+
+[[config.options]]
+value = "poe"
+label = "Poe"
+
 [[config]]
 key = "show_codex"
 label = "顯示 ChatGPT / Codex"
@@ -96,6 +124,69 @@ presentation = "account_source"
 [[config]]
 key = "show_openrouter"
 label = "顯示 OpenRouter"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_kimi"
+label = "顯示 Kimi Code"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_opencode"
+label = "顯示 OpenCode"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_mistral"
+label = "顯示 Mistral"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_minimax"
+label = "顯示 MiniMax"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_huggingface"
+label = "顯示 Hugging Face"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_kilo"
+label = "顯示 Kilo Code"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_poe"
+label = "顯示 Poe"
 description = ""
 type = "bool"
 default = "true"
@@ -228,6 +319,20 @@ button_label = "切換"
 description = "在 2×2 小卡片顯示的服務之間切換；較大的卡片一次顯示多個服務，不需要切換"
 
 [[actions]]
+id = "next_page"
+label = "顯示其他服務"
+button_label = "下一頁"
+description = "連結的服務一頁放不下時，翻到下一頁"
+card_only = true
+
+[[actions]]
+id = "open_accounts"
+label = "新增帳號"
+button_label = "新增帳號"
+description = "開啟設定頁的帳號清單；不會直接登入"
+card_only = true
+
+[[actions]]
 id = "login_codex"
 label = "登入 ChatGPT / Codex…"
 button_label = "登入"
@@ -250,6 +355,48 @@ id = "login_openrouter"
 label = "登入 OpenRouter…"
 button_label = "登入"
 description = "以預設瀏覽器開啟 openrouter.ai 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
+
+[[actions]]
+id = "login_kimi"
+label = "登入 Kimi Code…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 kimi.com 官方授權頁；授權後 DeskKit 會自動顯示用量"
+
+[[actions]]
+id = "login_opencode"
+label = "登入 OpenCode…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 opencode.ai 官方授權頁；授權後 DeskKit 會自動顯示用量"
+
+[[actions]]
+id = "login_mistral"
+label = "登入 Mistral…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 mistral.ai 官方授權頁；授權後 DeskKit 會自動顯示用量"
+
+[[actions]]
+id = "login_minimax"
+label = "登入 MiniMax…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 minimax.io 官方授權頁；授權後 DeskKit 會自動顯示用量"
+
+[[actions]]
+id = "login_huggingface"
+label = "登入 Hugging Face…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 huggingface.co 官方授權頁；授權後 DeskKit 會自動顯示用量"
+
+[[actions]]
+id = "login_kilo"
+label = "登入 Kilo Code…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 kiloapps.io 官方授權頁；授權後 DeskKit 會自動顯示用量"
+
+[[actions]]
+id = "login_poe"
+label = "登入 Poe…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 poe.com 官方授權頁；授權後 DeskKit 會自動顯示用量"
 
 [[actions]]
 id = "fetch_now"

@@ -65,7 +65,10 @@ fn every_catalogued_service_maps_to_its_own_account() {
             let required = account
                 .connect_action()
                 .and_then(|p| link::notice_required(&p));
-            assert_eq!(required, service.notice.map(|_| service.id));
+            // 這個版本沒有登入流程的服務，連結層直接拒絕，不必說明
+            let available = account.sign_in_available(&std::collections::BTreeMap::new());
+            let expected = service.notice.map(|_| service.id);
+            assert_eq!(required, expected.filter(|_| !ai || available));
         }
     }
     assert_eq!(seen.len(), Account::all().count());
@@ -176,12 +179,7 @@ fn risky_sign_ins_only_open_the_page_until_the_user_continues() {
     }
     assert!(rx.try_recv().is_err());
     // 其他服務與動作照舊
-    for path in [
-        "ai/login?codex",
-        "ai/login?openrouter",
-        "ai/fetch",
-        "todo/sync",
-    ] {
+    for path in ["ai/login?openrouter", "ai/fetch", "todo/sync"] {
         assert_eq!(page_for(path), None, "{path}");
     }
     // 「新增帳號」按鈕；其他套件不能開啟

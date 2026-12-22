@@ -11448,7 +11448,7 @@ unsafe fn paint_tab_widget_detail(
             size_grid.height() + tiles::PAD_Y * 2.0
         };
         let state_h = instances::state_row_height(page, &caption);
-        let form = form_sections(manifest, &entry.config_values);
+        let form = visible_form(ui, &entry);
         let mode_rows = page.field_rows(ui, w_idx, &entry.config_values, form.mode.as_slice());
         let mode_h: f32 = mode_rows.iter().map(|r| r.height).sum();
         page.card(y, state_h + mode_h + size_h)?;
@@ -11760,6 +11760,20 @@ fn form_sections<'a>(
     form
 }
 
+/// 設定頁實際要顯示的欄位：[`form_sections`] 再去掉沒有服務可選的「選服務」設定。
+fn visible_form<'a>(ui: &ManagerUiState, entry: &'a ManagerWidgetEntry) -> FormSections<'a> {
+    let mut form = form_sections(&entry.manifest, &entry.config_values);
+    for sections in [&mut form.basic, &mut form.advanced] {
+        for section in sections.iter_mut() {
+            section.fields.retain(|field| {
+                accounts::service_options(ui, entry, field).is_none_or(|listed| listed.len() > 1)
+            });
+        }
+        sections.retain(|section| !section.fields.is_empty());
+    }
+    form
+}
+
 /// 欄位目前的值（沒有儲存值時為預設值）。
 fn field_value<'a>(field: &'a WidgetConfigField, values: &'a BTreeMap<String, String>) -> &'a str {
     values
@@ -11883,7 +11897,9 @@ fn config_choice_menu(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<Me
     let field = entry.manifest.config.iter().find(|f| f.key == key)?;
     let current = field_value(field, &entry.config_values);
     let selected = current_option(field, current);
-    let entries: Vec<MenuEntry> = listed_options(field, current)
+    let listed = accounts::service_options(ui, entry, field)
+        .unwrap_or_else(|| listed_options(field, current));
+    let entries: Vec<MenuEntry> = listed
         .into_iter()
         .filter_map(|i| field.options.get(i).map(|o| (i, o)))
         .map(|(i, o)| {

@@ -1,76 +1,18 @@
 //! 官方用量的資料模型與 `ai_live_state` 線路格式（v2，並相容舊版 v1）。
 
-use deskkit_sdk::SemanticColor;
+pub use deskkit_sdk::ai_providers::{
+    AI_PROVIDERS as PROVIDERS, AiProvider as Provider, AiQuotaKind, ai_provider_index,
+};
 
-/// 支援官方登入同步的服務。
-#[derive(Debug, Clone, Copy)]
-pub struct Provider {
-    /// 識別碼（與宿主 `ai_live_state`、設定鍵 `show_<key>` 及動作參數一致）
-    pub key: &'static str,
-    /// 區塊標題用的完整名稱
-    pub title: &'static str,
-    /// 窄欄與未登入清單用的名稱
-    pub name: &'static str,
-    /// 2×2 與 4×2 精簡列用的短名稱
-    pub short: &'static str,
-    /// 卡面「登入」按鈕的動作 ID
-    pub login_action: &'static str,
-    /// 服務圖示的圖片節點名稱
-    pub icon: &'static str,
-    /// 額度充足時進度條的顏色
-    pub color: SemanticColor,
-}
-
-/// 卡面上的固定順序。
-pub const PROVIDERS: [Provider; 4] = [
-    Provider {
-        key: "gemini",
-        title: "Google Antigravity",
-        name: "Google Antigravity",
-        short: "Antigravity",
-        login_action: "login_gemini",
-        icon: "antigravity",
-        color: SemanticColor::Accent,
-    },
-    Provider {
-        key: "claude",
-        title: "Claude 訂閱（Pro/Max）",
-        name: "Claude 訂閱",
-        short: "Claude",
-        login_action: "login_claude",
-        icon: "claude",
-        color: SemanticColor::Coral,
-    },
-    Provider {
-        key: "codex",
-        title: "ChatGPT / Codex 訂閱",
-        name: "ChatGPT / Codex",
-        short: "ChatGPT",
-        login_action: "login_codex",
-        icon: "openai",
-        color: SemanticColor::Teal,
-    },
-    Provider {
-        key: "openrouter",
-        title: "OpenRouter",
-        name: "OpenRouter",
-        short: "OpenRouter",
-        login_action: "login_openrouter",
-        icon: "openrouter",
-        color: SemanticColor::Purple,
-    },
-];
 pub const PROVIDER_COUNT: usize = PROVIDERS.len();
-
-pub fn provider_index(key: &str) -> Option<usize> {
-    PROVIDERS.iter().position(|p| p.key == key)
-}
 
 /// 宿主回報的單一服務狀態。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LiveStatus {
-    /// 尚未取得任何同步結果
+    /// 宿主沒有提到這個服務
     #[default]
+    Absent,
+    /// 尚未取得任何同步結果
     Unknown,
     Ok,
     SignedOut,
@@ -83,6 +25,8 @@ pub enum Window {
     Seconds(u64),
     /// 帳戶點數：沒有時段
     Credits,
+    /// 隨使用往後推移的時段，官方沒有說明長度
+    Rolling,
     /// 官方沒有說明長度
     Unknown,
 }
@@ -92,8 +36,10 @@ const DAY: u64 = 24 * HOUR;
 
 impl Window {
     fn parse(token: &str) -> Self {
-        if token == "credits" {
-            return Self::Credits;
+        match token {
+            "credits" => return Self::Credits,
+            "rolling" => return Self::Rolling,
+            _ => {}
         }
         match token.parse::<u64>() {
             Ok(secs) if secs > 0 => Self::Seconds(secs),
@@ -109,6 +55,7 @@ impl Window {
         }
         let secs = match self {
             Self::Credits => return "點數".to_string(),
+            Self::Rolling => return "滾動時段".to_string(),
             Self::Unknown => return "額度".to_string(),
             Self::Seconds(secs) => secs,
         };
@@ -141,6 +88,56 @@ pub struct Quota {
     pub reset_s: Option<u64>,
 }
 
+/// 沒有上限的餘額（單位的百分之一為單位，避免浮點誤差）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Balance {
+    hundredths: u64,
+    dollars: bool,
+}
+
+impl Balance {
+    /// `1250`、`12.5`；負數、過大或不是數字的內容視為沒有。
+    fn parse(amount: &str, unit: &str) -> Option<Self> {
+        let dollars = match unit {
+            "usd" => true,
+            "points" => false,
+            _ => return None,
+        };
+        let (whole, cents) = amount.split_once('.').unwrap_or((amount, "0"));
+        let digits = |text: &str, max: usize| {
+            (1..=max).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !digits(whole, 9) || !digits(cents, 2) {
+            return None;
+        }
+        let scale = if cents.len() == 1 { 10 } else { 1 };
+        Some(Self {
+            hundredths: whole.parse::<u64>().ok()? * 100 + cents.parse::<u64>().ok()? * scale,
+            dollars,
+        })
+    }
+
+    /// `1,250 點`、`$12.50`。
+    pub fn text(self) -> String {
+        let whole = (self.hundredths / 100).to_string();
+        let mut out = String::new();
+        for (at, digit) in whole.chars().enumerate() {
+            if at > 0 && (whole.len() - at) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(digit);
+        }
+        let cents = self.hundredths % 100;
+        if self.dollars {
+            format!("${out}.{cents:02}")
+        } else if cents == 0 {
+            format!("{out} 點")
+        } else {
+            format!("{out}.{cents:02} 點")
+        }
+    }
+}
+
 /// 單一服務的官方用量。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderUsage {
@@ -148,6 +145,20 @@ pub struct ProviderUsage {
     /// 方案名稱；官方沒有提供時為空字串
     pub plan: String,
     pub quotas: Vec<Quota>,
+    /// 沒有上限的餘額：只寫數量，不畫進度條也不換算百分比
+    pub balance: Option<Balance>,
+}
+
+impl ProviderUsage {
+    /// 沒有任何可以顯示的內容。
+    pub fn is_empty(&self) -> bool {
+        self.quotas.is_empty() && self.balance.is_none()
+    }
+
+    /// 可以顯示的項目數。
+    pub fn items(&self) -> usize {
+        self.quotas.len() + usize::from(self.balance.is_some())
+    }
 }
 
 /// 卡面對單一服務的呈現狀態。
@@ -164,6 +175,8 @@ pub enum Shown<'a> {
     NoData,
     /// 尚未登入（或登入已失效）
     SignedOut,
+    /// 宿主沒有提到的服務：不出現在卡面上
+    Absent,
     /// 取得失敗且沒有任何先前的結果
     Failed,
 }
@@ -189,7 +202,8 @@ impl LiveUsage {
     /// 解析宿主回寫的官方同步結果。
     ///
     /// - v2：`v2|<宿主狀態>|<更新時間>|<服務>;<狀態>;<方案>;<群組>,<時段>,<已用>,<重置>;…|…`，
-    ///   時段是秒數、`credits` 或空字串。
+    ///   時段是秒數、`credits`、`rolling` 或空字串。沒有上限的餘額寫成
+    ///   `,balance,,,<數量>,<points 或 usd>`（已用百分比留空，舊版讀取端會略過）。
     /// - v1：`v1|<宿主狀態>|<更新時間>|<服務>,<狀態>,<5h 已用>,<每週已用>,<5h 重置>,<每週重置>|…`。
     ///
     /// 宿主狀態是 `ok`、`failed` 或 `syncing`；不認得的狀態視為 `failed` 而且不採用其中的數值，
@@ -214,7 +228,9 @@ impl LiveUsage {
             let slot = &mut self.providers[idx];
             match incoming.status {
                 // 這次失敗或沒有結果時，保留上一次成功取得的官方數值（標示為上次結果）
-                LiveStatus::Error | LiveStatus::Unknown if incoming.quotas.is_empty() => {
+                LiveStatus::Error | LiveStatus::Unknown | LiveStatus::Absent
+                    if incoming.is_empty() =>
+                {
                     slot.status = incoming.status;
                 }
                 _ => *slot = incoming,
@@ -229,7 +245,8 @@ impl LiveUsage {
         };
         match usage.status {
             LiveStatus::SignedOut => Shown::SignedOut,
-            status if !usage.quotas.is_empty() => Shown::Data {
+            LiveStatus::Absent => Shown::Absent,
+            status if !usage.is_empty() => Shown::Data {
                 usage,
                 stale: status != LiveStatus::Ok,
             },
@@ -238,6 +255,23 @@ impl LiveUsage {
             LiveStatus::Unknown if self.host_failed => Shown::Failed,
             // 官方回應中沒有任何額度，或還沒同步過
             LiveStatus::Ok | LiveStatus::Unknown => Shown::NoData,
+        }
+    }
+
+    /// 沒有任何已連結的服務時整張卡的狀態。
+    pub fn overall(&self) -> Shown<'_> {
+        let signed_out = self
+            .providers
+            .iter()
+            .any(|usage| usage.status == LiveStatus::SignedOut);
+        if signed_out {
+            Shown::SignedOut
+        } else if self.syncing {
+            Shown::Syncing
+        } else if self.host_failed {
+            Shown::Failed
+        } else {
+            Shown::NoData
         }
     }
 }
@@ -271,7 +305,7 @@ fn label(text: &str) -> String {
 
 fn parse_v2_entry(entry: &str) -> Option<(usize, ProviderUsage)> {
     let mut fields = entry.split(';');
-    let idx = provider_index(fields.next()?)?;
+    let idx = ai_provider_index(fields.next()?)?;
     let status = parse_status(fields.next());
     let mut usage = ProviderUsage {
         status,
@@ -280,9 +314,26 @@ fn parse_v2_entry(entry: &str) -> Option<(usize, ProviderUsage)> {
     // 未登入：不保留任何數值
     if status != LiveStatus::SignedOut {
         usage.plan = label(fields.next().unwrap_or(""));
-        usage.quotas = fields.filter_map(parse_quota).take(MAX_QUOTAS).collect();
+        for item in fields {
+            if let Some(balance) = parse_balance(item) {
+                usage.balance = Some(balance);
+            } else if let Some(quota) = parse_quota(item)
+                && usage.quotas.len() < MAX_QUOTAS
+            {
+                usage.quotas.push(quota);
+            }
+        }
     }
     Some((idx, usage))
+}
+
+fn parse_balance(text: &str) -> Option<Balance> {
+    let mut fields = text.split(',').skip(1);
+    if fields.next()? != "balance" {
+        return None;
+    }
+    let mut fields = fields.skip(2);
+    Balance::parse(fields.next()?, fields.next()?)
 }
 
 fn parse_quota(text: &str) -> Option<Quota> {
@@ -300,8 +351,7 @@ fn parse_quota(text: &str) -> Option<Quota> {
 
 fn parse_v1_entry(entry: &str) -> Option<(usize, ProviderUsage)> {
     let mut fields = entry.split(',');
-    let key = fields.next()?;
-    let idx = provider_index(key)?;
+    let idx = ai_provider_index(fields.next()?)?;
     let status = parse_status(fields.next());
     let mut usage = ProviderUsage {
         status,
@@ -313,7 +363,7 @@ fn parse_v1_entry(entry: &str) -> Option<(usize, ProviderUsage)> {
     let mut next = || fields.next().unwrap_or("");
     let (session, weekly) = (parse_pct(next()), parse_pct(next()));
     let (session_reset, weekly_reset) = (parse_time(next()), parse_time(next()));
-    let first = if key == "openrouter" {
+    let first = if PROVIDERS[idx].quota == AiQuotaKind::Credits {
         Window::Credits
     } else {
         Window::Seconds(5 * HOUR)

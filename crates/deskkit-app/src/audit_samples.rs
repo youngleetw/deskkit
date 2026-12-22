@@ -437,6 +437,20 @@ fn ai_usage() -> Vec<AuditSample> {
         wire(&entries.each_ref().map(String::as_str))
     };
     let four = wire(&[&codex, &claude, &antigravity, &openrouter]);
+    // 前 `n` 個服務都已連結；還沒有開放的服務用一般的額度，檢查圖示、名稱與分頁
+    let linked = |n: usize| {
+        let entries: Vec<String> = deskkit_common::ai_providers::AI_PROVIDERS
+            .iter()
+            .take(n)
+            .zip(0_u8..)
+            .map(|(p, at)| match p.id {
+                "gemini" => antigravity.clone(),
+                "openrouter" => openrouter.clone(),
+                id => entry(id, "Pro", &ai_windows(at * 6, 100 - at * 5)),
+            })
+            .collect();
+        wire(&entries.iter().map(String::as_str).collect::<Vec<_>>())
+    };
     vec![
         sample("signed-out", &[all_bare("signed_out")]),
         sample(
@@ -498,6 +512,16 @@ fn ai_usage() -> Vec<AuditSample> {
             ])],
         ),
         sample("four-providers", std::slice::from_ref(&four)),
+        sample("six-providers", &[linked(6)]),
+        sample("ten-providers", &[linked(10)]),
+        sample("all-providers", &[linked(usize::MAX)]).with_config("metric_mode", "used"),
+        sample(
+            "many-stale",
+            &[linked(10), {
+                let all = deskkit_common::ai_providers::AI_PROVIDERS.map(|p| bare(p.id, "error"));
+                wire(&all.each_ref().map(String::as_str))
+            }],
+        ),
         // 先成功取得一次，之後更新失敗：保留上一次的數值並標示
         sample("stale", &[four, all_bare("error")]),
         sample(

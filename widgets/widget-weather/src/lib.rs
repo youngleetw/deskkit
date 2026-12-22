@@ -1158,7 +1158,10 @@ const fn color_tone(color: SemanticColor) -> &'static str {
     match color {
         SemanticColor::Primary => "primary",
         SemanticColor::Secondary | SemanticColor::Tertiary => "secondary",
-        SemanticColor::Accent | SemanticColor::Purple | SemanticColor::Teal => "accent",
+        SemanticColor::Accent
+        | SemanticColor::Purple
+        | SemanticColor::Teal
+        | SemanticColor::Hue(_) => "accent",
         SemanticColor::Success => "success",
         SemanticColor::Warning | SemanticColor::Coral => "warning",
         SemanticColor::Danger => "danger",
