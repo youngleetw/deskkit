@@ -1409,7 +1409,10 @@ fn discard(disk: &Disk<'_>, journal: &Journal, layout: &PersistedLayout) -> Resu
             disk.retire(&file.rel, has_source.then_some(file), &journal.backup)?;
         }
     }
-    drop_backup(disk, journal)?;
+    // 清不掉備份（例如被別的程式開著）只是多佔空間，不可因此擋住之後的整併
+    if let Err(err) = drop_backup(disk, journal) {
+        tracing::warn!(error = %format!("{err:#}"), "清除沒有用到的備份失敗");
+    }
     remove_journal(disk)
 }
 
