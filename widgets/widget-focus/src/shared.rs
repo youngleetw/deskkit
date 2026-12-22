@@ -34,9 +34,10 @@ impl FocusMode {
 }
 
 /// Manifest 設定與宿主回寫狀態的鍵；其他行都是待辦內容。
-const CONFIG_KEYS: [&str; 11] = [
+const CONFIG_KEYS: [&str; 12] = [
     "mode",
     "display_style",
+    "todo_layout",
     "phase",
     "work_minutes",
     "google_client_id",

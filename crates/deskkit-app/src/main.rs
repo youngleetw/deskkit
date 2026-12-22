@@ -91,23 +91,25 @@ use deskkit_desktop::{
     monitor_id_for_window, notify_running_instance, notify_running_instance_install,
     open_folder_in_explorer, open_safe_external_uri, open_task_manager,
     open_windows_startup_settings, pick_folder_dialog_owned, pick_font_file_dialog,
-    pick_package_file_dialog, pick_package_folder_dialog_owned, plan_drag_end_z_order,
-    plan_drag_start_z_order, primary_monitor_work_area, pump_pending_messages, query_autostart,
-    query_desktop_icon_layout, query_fullscreen_pause_state, query_startup_approval,
-    query_windows_build_number, register_application_restart, register_ui_thread,
-    request_running_instance_quit, resolve_effective_theme, sample_process_health, set_autostart,
-    show_error_dialog, show_note_input_dialog, show_widget_context_menu, spawn_waking_relay,
-    wait_for_dwm_vsync, wait_for_instance_exit, wait_for_ui_event, write_clipboard_text,
+    pick_launch_target_dialog, pick_package_file_dialog, pick_package_folder_dialog_owned,
+    plan_drag_end_z_order, plan_drag_start_z_order, primary_monitor_work_area,
+    pump_pending_messages, query_autostart, query_desktop_icon_layout,
+    query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
+    register_application_restart, register_ui_thread, request_running_instance_quit,
+    resolve_effective_theme, sample_process_health, set_autostart, show_error_dialog,
+    show_note_input_dialog, show_widget_context_menu, spawn_waking_relay, wait_for_dwm_vsync,
+    wait_for_instance_exit, wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
     ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, HighContrastPalette,
     MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
-    ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
-    compute_layout_flat, render_manager_preview_png_with, show_manager_center,
+    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewList, ManagerPreviewOverlay,
+    ManagerTaskStatus, ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer,
+    PaintResourceCache, RenderError, RenderPacket, SharedGpuDevice, WallpaperBlurCache,
+    WidgetAnimator, WidgetSurface, compute_layout_flat, render_manager_preview_png_with,
+    show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -3718,6 +3720,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut folder_cb = pick_package_folder_dialog_owned;
                         let mut package_file_cb = pick_package_file_dialog;
                         let mut font_file_cb = pick_font_file_dialog;
+                        let mut link_target_cb = pick_launch_target_dialog;
                         let mut export_folder_cb = |owner_hwnd: isize| {
                             pick_folder_dialog_owned("選擇診斷包的存放位置", owner_hwnd)
                         };
@@ -5135,6 +5138,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_package_folder: &mut folder_cb,
                             pick_package_file: &mut package_file_cb,
                             pick_font_file: &mut font_file_cb,
+                            pick_link_target: &mut link_target_cb,
                             pick_export_folder: &mut export_folder_cb,
                             pick_layout_file: &mut layout_file_cb,
                             on_event: &mut event_cb,
@@ -8034,6 +8038,7 @@ fn render_manager_previews(
     shots.extend(shelf_preview_shots(&base));
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
+    shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
@@ -8167,8 +8172,8 @@ struct SystemPrefsShot {
     toggles_on: bool,
 }
 
-/// 開關全開的預覽往下捲動的距離（DIP）：「桌面」開關卡片位於可視範圍頂端。
-const PREVIEW_TOGGLES_SCROLL_DIP: f32 = 760.0;
+/// 開關全開的預覽往下捲動的距離（DIP）：「桌面」開關卡片位於標題列下方。
+const PREVIEW_TOGGLES_SCROLL_DIP: f32 = 796.0;
 
 /// 系統偏好預覽清單（`FP-23`）：Windows 預設藍、橘、綠、黃四種強調色（深色外觀用淺一階）、
 /// 開關全開的外觀頁，以及文字大小 150%。
@@ -8679,6 +8684,102 @@ fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             MANAGER_FIRST_WIDGET_TAB + idx,
             format!("manager_settings_menu_{name}"),
         ));
+    }
+    shots
+}
+
+/// 設定頁的清單（啟動器的釘選項目、股市的代號）、捲動後的標題列，以及不在桌面上的小工具頁面。
+fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    const LAUNCHER: &str = "com.deskkit.launcher";
+    const STOCKS: &str = "com.deskkit.stocks";
+    let typed =
+        |name: &str, text: &str| ManagerPreviewList::Add(name.to_string(), text.to_string());
+    let page = (820.0, 760.0);
+    let min = (740.0, 480.0);
+    let (dark, light, hc) = (ThemeMode::Dark, ThemeMode::Light, ThemeMode::HighContrast);
+    // (套件, 有釘選項目, 清單狀態, 視窗大小, 捲動, 主題, 檔名)
+    #[rustfmt::skip]
+    let rows = [
+        (LAUNCHER, true, None, page, 0.0, light, "launcher_items_light"),
+        (LAUNCHER, true, None, page, 0.0, dark, "launcher_items_dark"),
+        (LAUNCHER, true, None, page, 0.0, hc, "launcher_items_hc"),
+        (LAUNCHER, true, None, min, 180.0, light, "launcher_items_min_window"),
+        (LAUNCHER, true, Some(typed("", "")), page, 0.0, light, "launcher_add_light"),
+        (LAUNCHER, true, Some(typed("工作", "")), min, 440.0, dark, "launcher_add_min_window"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Edit(1)), page, 0.0, dark, "launcher_edit_dark"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Edit(1)), page, 0.0, hc, "launcher_edit_hc"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Menu(1)), page, 0.0, light, "launcher_menu_light"),
+        (STOCKS, false, Some(typed("", "")), page, 0.0, light, "stocks_add_light"),
+        (STOCKS, false, Some(typed("", "2330")), page, 0.0, dark, "stocks_error_dark"),
+        (STOCKS, false, Some(ManagerPreviewList::Menu(1)), page, 0.0, dark, "stocks_menu_dark"),
+        (STOCKS, false, None, min, 120.0, light, "stocks_min_window"),
+    ];
+    let mut shots: Vec<PreviewShot> = Vec::new();
+    for (id, pinned, list, window, scroll, theme, name) in rows {
+        let Some(idx) = base.widgets.iter().position(|w| w.manifest.widget.id == id) else {
+            continue;
+        };
+        let mut input = base.clone();
+        input.theme = theme;
+        if theme == ThemeMode::HighContrast {
+            input.system_high_contrast = true;
+            input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+        }
+        if pinned {
+            for (key, value) in [
+                ("item_1", "工作 | https://calendar.google.com"),
+                ("item_2", "https://github.com"),
+                ("item_4", "下載 | C:\\Users\\Public\\Downloads"),
+                ("item_9", "小算盤 | C:\\Windows\\System32\\calc.exe"),
+            ] {
+                input.widgets[idx]
+                    .config_values
+                    .insert(key.to_string(), value.to_string());
+            }
+        }
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip: Some(window),
+            content_scroll: scroll,
+            list,
+            ..ManagerPreviewOverlay::default()
+        };
+        let tab = MANAGER_FIRST_WIDGET_TAB + idx;
+        shots.push((input, overlay, tab, format!("manager_list_{name}")));
+    }
+    shots.extend(title_bar_preview_shots(base));
+    shots
+}
+
+/// 捲動後的標題列（小工具頁與外觀頁），以及不在桌面上的小工具頁面。
+fn title_bar_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let mut shots: Vec<PreviewShot> = Vec::new();
+    for (tag, theme) in [
+        ("light", ThemeMode::Light),
+        ("dark", ThemeMode::Dark),
+        ("hc", ThemeMode::HighContrast),
+    ] {
+        let mut input = base.clone();
+        input.theme = theme;
+        if theme == ThemeMode::HighContrast {
+            input.system_high_contrast = true;
+            input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+        }
+        let scrolled = |by: f32| ManagerPreviewOverlay {
+            content_scroll: by,
+            ..ManagerPreviewOverlay::default()
+        };
+        for (tab, by, name) in [
+            (MANAGER_FIRST_WIDGET_TAB, 90.0, "widget"),
+            (MANAGER_TAB_APPEARANCE, 430.0, "appearance"),
+        ] {
+            let name = format!("manager_title_bar_{name}_{tag}");
+            shots.push((input.clone(), scrolled(by), tab, name));
+        }
+        if let Some(entry) = input.widgets.first_mut() {
+            entry.enabled = false;
+        }
+        let name = format!("manager_page_not_on_desktop_{tag}");
+        shots.push((input, scrolled(0.0), MANAGER_FIRST_WIDGET_TAB, name));
     }
     shots
 }

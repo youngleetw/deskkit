@@ -80,6 +80,9 @@ pub mod system_prefs;
 /// 啟動器小工具的項目格式、目標驗證與分類（小工具與宿主共用；檔案系統檢查僅於原生宿主編譯）。
 pub mod launcher;
 
+/// 清單設定（`presentation = "list"`）的存檔格式與輸入檢查。
+pub mod config_list;
+
 /// AI 服務的對照表。
 pub mod ai_providers;
 
@@ -2548,6 +2551,8 @@ pub enum ConfigPresentation {
     Text,
     /// 帳號／資料來源清單的一列（`number` 以外的型別）
     AccountSource,
+    /// 可增減的項目清單（`text`）；細節由 [`WidgetConfigField::list`] 指定
+    List,
 }
 
 /// 分段控制最多容納的選項數。
@@ -2611,6 +2616,9 @@ pub struct WidgetConfigField {
     /// 指定的控制項樣式；繪製時請用 [`Self::effective_presentation`]（省略時依型別推導）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<ConfigPresentation>,
+    /// `presentation = "list"` 的細節；省略時為最多 12 個文字標籤（見 [`config_list`]）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<config_list::ConfigListSpec>,
 }
 
 impl WidgetConfigField {
@@ -2641,7 +2649,9 @@ impl WidgetConfigField {
             }
             ConfigPresentation::Toggle => self.field_type == ConfigFieldType::Bool,
             ConfigPresentation::Stepper => self.field_type == ConfigFieldType::Number,
-            ConfigPresentation::Text => self.field_type == ConfigFieldType::Text,
+            ConfigPresentation::Text | ConfigPresentation::List => {
+                self.field_type == ConfigFieldType::Text
+            }
             ConfigPresentation::AccountSource => self.field_type != ConfigFieldType::Number,
         };
         if supported {
@@ -2995,6 +3005,7 @@ impl WidgetManifest {
                 )));
             }
             field.check_presentation()?;
+            config_list::check_declaration(field, &self.config)?;
             if !field.group.is_empty() {
                 check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
             }

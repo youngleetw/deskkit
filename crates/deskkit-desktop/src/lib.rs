@@ -38,8 +38,8 @@ pub use actions::{
     LaunchValidator, free_disk_bytes, lock_workstation, open_folder_in_explorer,
     open_safe_external_uri, open_task_manager, open_windows_notification_settings,
     open_windows_startup_settings, pick_folder_dialog_owned, pick_font_file_dialog,
-    pick_package_file_dialog, pick_package_folder_dialog_owned, show_error_dialog,
-    show_launch_target_dialog, show_note_input_dialog, show_text_input_dialog,
+    pick_launch_target_dialog, pick_package_file_dialog, pick_package_folder_dialog_owned,
+    show_error_dialog, show_launch_target_dialog, show_note_input_dialog, show_text_input_dialog,
     write_clipboard_text,
 };
 pub use autostart::{

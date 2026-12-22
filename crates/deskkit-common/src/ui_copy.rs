@@ -328,6 +328,24 @@ pub const LAUNCHER_FILTER_ALL: &str = "所有檔案 (*.*)";
 pub const LAUNCHER_FULL: &str = "啟動器已有 16 個項目";
 /// 啟動器：項目已滿時的說明（桌面提示第二行）。
 pub const LAUNCHER_FULL_DETAIL: &str = "請先在管理中心的小工具設定清除不用的項目";
+/// 清單設定：沒有項目（清單沒有自己的說法時）。
+pub const LIST_EMPTY: &str = "還沒有項目";
+/// 清單設定：開啟新增欄位的按鈕。
+pub const LIST_ADD: &str = "＋ 新增";
+/// 清單設定：項目已滿。
+pub const LIST_FULL: &str = "已達上限";
+/// 清單設定錯誤：沒有輸入代號。
+pub const LIST_ERR_SYMBOL_EMPTY: &str = "請輸入代號";
+/// 清單設定錯誤：代號格式不正確。
+pub const LIST_ERR_SYMBOL: &str = "代號只能有英文、數字與 ^ . - =，最多 16 字，一次輸入一個";
+/// 清單設定錯誤：沒有輸入文字。
+pub const LIST_ERR_TAG_EMPTY: &str = "請輸入內容";
+/// 清單設定錯誤：文字太長。
+pub const LIST_ERR_TAG_LONG: &str = "最多 40 個字";
+/// 清單設定錯誤：含有分隔符號。
+pub const LIST_ERR_TAG_SEPARATOR: &str = "一次輸入一個，不要包含逗號";
+/// 清單設定錯誤：清單裡已經有了。
+pub const LIST_ERR_DUPLICATE: &str = "清單裡已經有了";
 /// 啟動器：沒有名稱、也推不出名稱的項目（桌面提示中代替名稱）。
 pub const LAUNCHER_UNNAMED_ITEM: &str = "這個項目";
 /// 啟動器：點了項目但無法開啟（桌面提示主文字；`{name}` 為項目名稱）。

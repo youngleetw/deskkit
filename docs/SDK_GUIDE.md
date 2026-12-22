@@ -488,7 +488,7 @@ label = "顯示樣式"
 description = ""                      # 選填，顯示在標籤下方
 type = "choice"                       # bool / choice / text / number
 default = "bars"
-presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text），見下方說明
+presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text / list），見下方說明
 tier = "basic"                        # 選填：advanced 收在「進階設定」；internal 不在設定頁顯示（小工具自己維護的狀態）
 [[config.options]]                    # 只有 choice 需要
 value = "bars"
@@ -547,10 +547,39 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
 | 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
 | 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
+| 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:wifi` |
+
+**清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
+只能用在 `type = "text"`，細節寫在 `list`：
+
+```toml
+[[config]]                            # 一個設定鍵存整份清單，值以逗號分隔："2330,0050,AAPL"
+key = "symbols"
+label = "股票"
+type = "text"
+default = "2330,0050"
+presentation = "list"
+list = { item = "symbol", max_items = 12, empty = "還沒有股票" }
+```
+
+| `list` 的欄位 | 說明 |
+| :--- | :--- |
+| `item` | `tag`（預設，一段文字，最多 40 字元、不含逗號）、`symbol`（英數字與 `^ . - =`，最多 16 字元，存成大寫）或 `link`（名稱與目標，存成 `名稱 \| 目標`；目標可以是網址、App、資料夾或檔案） |
+| `max_items` | 最多幾項，1–32，預設 12 |
+| `empty` | 沒有項目時顯示的文字，最多 24 字元；省略時為「還沒有項目」 |
+| `slots` | 每項各存一個設定鍵時的鍵名前綴。`link` 必填，其他種類選填 |
+
+使用 `slots = "item_"` 時，`presentation = "list"` 寫在 `item_1`，`item_2` 到 `item_<max_items>` 也都要宣告成
+`type = "text"`、`tier = "internal"`，否則 `wgt verify` 失敗。使用者修改清單後，項目從 `item_1` 起依序存放，
+用不到的鍵寫成空字串。`tag` 與 `symbol` 顯示成可移除的標籤，`link` 每項一列。
+
+清單只改變設定頁的操作方式，小工具收到的值與一般文字設定相同，所以既有的文字設定改成清單時不必轉換舊值。
+小工具仍要檢查內容：舊版存下的值可能不符合規則，設定頁會保留並標出原因，不會自動刪除。
+不認得 `list` 的舊版 DeskKit 會拒絕這份 Manifest，請把 `min_host_version` 設成你測試過、支援清單的版本。
 
 ### 多模式小工具的欄位
 

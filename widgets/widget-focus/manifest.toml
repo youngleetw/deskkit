@@ -43,6 +43,29 @@ label = "番茄鐘"
 picture = "icon:stopwatch"
 
 [[config]]
+key = "todo_layout"
+label = "顯示風格"
+type = "choice"
+default = "checklist"
+presentation = "tiles"
+visible_when = { key = "mode", equals = "todo" }
+
+[[config.options]]
+value = "checklist"
+label = "清單"
+picture = "todo_list"
+
+[[config.options]]
+value = "grid"
+label = "雙欄"
+picture = "todo_grid"
+
+[[config.options]]
+value = "focus"
+label = "焦點"
+picture = "todo_focus"
+
+[[config]]
 key = "display_style"
 label = "顯示風格"
 type = "choice"
@@ -170,6 +193,7 @@ visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "cycle_style"
+mirrors_setting = "todo_layout"
 label = "切換版面（清單／雙欄／焦點）"
 button_label = "切換"
 description = "在清單、雙欄與焦點（只看未完成）之間切換"

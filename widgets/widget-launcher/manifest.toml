@@ -24,107 +24,117 @@ host_actions = ["launcher.open"]
 mode = "telemetry_push"
 preferred_interval_ms = 60000
 
+# 每個項目各存在一個設定鍵（`名稱 | 目標` 或只有目標）；設定頁以一份清單顯示
 [[config]]
 key = "item_1"
-label = "項目 1"
-description = "網址、App、資料夾或檔案；也可以寫成「名稱 | 目標」"
+label = "釘選項目"
+description = "點卡片上的圖示就會開啟"
 type = "text"
 default = ""
+presentation = "list"
+list = { item = "link", max_items = 16, slots = "item_", empty = "還沒有釘選項目" }
 
 [[config]]
 key = "item_2"
 label = "項目 2"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_3"
 label = "項目 3"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_4"
 label = "項目 4"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_5"
 label = "項目 5"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_6"
 label = "項目 6"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_7"
 label = "項目 7"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_8"
 label = "項目 8"
 type = "text"
 default = ""
+tier = "internal"
 
 [[config]]
 key = "item_9"
 label = "項目 9"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_10"
 label = "項目 10"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_11"
 label = "項目 11"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_12"
 label = "項目 12"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_13"
 label = "項目 13"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_14"
 label = "項目 14"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_15"
 label = "項目 15"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[config]]
 key = "item_16"
 label = "項目 16"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"

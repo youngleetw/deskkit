@@ -106,6 +106,7 @@ mod ia;
 mod inline_field;
 mod instances;
 mod keyboard;
+mod list_field;
 mod notify_ui;
 mod scene_ui;
 mod search_field;
@@ -132,6 +133,7 @@ pub use ia::{
 pub use instances::{
     instance_labels as manager_instance_labels, instance_name as manager_instance_name,
 };
+pub use list_field::ManagerPreviewList;
 pub use shelf_drag::{ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView};
 pub use update_ui::{
     ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress,
@@ -863,6 +865,8 @@ pub struct ManagerHostCallbacks<'a> {
     pub pick_package_file: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows 檔案選擇器以挑選 `.ttf`/`.otf`/`.ttc` 字型檔（帶入父視窗代碼）
     pub pick_font_file: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
+    /// 清單設定「選擇檔案…」「選擇資料夾…」：以 `(擁有者 HWND, 是否選資料夾)` 開啟系統選擇器；取消回傳 `None`
+    pub pick_link_target: &'a mut dyn FnMut(isize, bool) -> Option<PathBuf>,
     /// 彈出原生 Windows 資料夾選擇器以挑選診斷包存放位置（帶入父視窗代碼確保模態鎖定）
     pub pick_export_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows「另存新檔」（`true`，匯出版面）或「開啟」（`false`，匯入版面）對話框（`R-27`）
@@ -935,6 +939,8 @@ enum HitId {
     ConfigTextEdit(usize, String),
     /// 帳號清單的控制項 `(小工具索引, 控制項)`
     Account(usize, accounts::AccountHit),
+    /// 清單設定的控制項 `(小工具索引, 設定鍵, 控制項)`
+    List(usize, String, list_field::ListHit),
     /// 列內文字編輯：切換機密欄位的顯示／遮罩狀態
     InlineEditReveal,
     /// 列內文字編輯：儲存目前輸入內容
@@ -1099,6 +1105,7 @@ struct TransientInteraction {
     dragging_slider: Option<(ToneTarget, ToneSliderKind, D2D_RECT_F)>,
     slider_dirty: bool,
     inline_edit: Option<InlineEditState>,
+    list_edit: Option<list_field::ListEdit>,
     drag_hint: shelf_drag::DragHint,
 }
 
@@ -1109,6 +1116,7 @@ fn take_transient_interaction(ui: &mut ManagerUiState) -> TransientInteraction {
         dragging_slider: ui.dragging_slider.take(),
         slider_dirty: ui.slider_dirty,
         inline_edit: ui.inline_edit.take(),
+        list_edit: ui.list_edit.take(),
         drag_hint: ui.drag_hint,
     }
 }
@@ -1119,6 +1127,7 @@ fn restore_transient_interaction(ui: &mut ManagerUiState, interaction: Transient
     ui.dragging_slider = interaction.dragging_slider;
     ui.slider_dirty = interaction.slider_dirty;
     ui.inline_edit = interaction.inline_edit;
+    ui.list_edit = interaction.list_edit;
     ui.drag_hint = interaction.drag_hint;
 }
 
@@ -1429,6 +1438,10 @@ enum PendingModal {
         w_idx: usize,
         action: WidgetActionDecl,
     },
+    /// 清單設定：選擇檔案或資料夾填入「目標」
+    PickListTarget {
+        folder: bool,
+    },
     /// 新增情境：輸入名稱（預填不重複的預設名稱）
     AddScene {
         name: String,
@@ -1619,6 +1632,8 @@ struct ManagerUiState {
     slider_tracks: HashMap<(ToneTarget, ToneSliderKind), D2D_RECT_F>,
     /// 側邊欄視圖（桌面中／小工具庫）
     sidebar_view: gallery::SidebarView,
+    /// 側邊欄已對應過的頁面 `(實例鍵, 在不在桌面上)`；見 [`ManagerUiState::follow_page`]
+    sidebar_page: Option<(String, bool)>,
     /// 展示架的類別與每個套件的顯示方式（只在這次開啟期間保留，不寫入設定）
     shelf: gallery::ShelfState,
     /// 目前開啟套件資訊 Popover 的小工具索引（`None` = 未開啟）
@@ -1645,14 +1660,16 @@ struct ManagerUiState {
     collapsed: CollapsedGroups,
     /// 目前作用中的列內就地文字編輯狀態（對應 A3）
     inline_edit: Option<InlineEditState>,
+    /// 清單設定進行中的新增或編輯
+    list_edit: Option<list_field::ListEdit>,
     /// 實機視窗中原生列內文字編輯欄的視窗代碼（0 = 離屏預覽模式）
     inline_hwnd: isize,
     /// 原生列內 `EDIT` 本幀是否處於可見狀態（被捲出視區隱藏時改由 Direct2D 補繪內容避免空白框，對應 P0-3）
     inline_visible: bool,
     /// 本幀浮動底部提示／復原膠囊的邊界（用於攔截膠囊文字區指標事件，避免穿透誤觸底層列，對應 P1-R2-1）
     floating_toast_rect: Option<D2D_RECT_F>,
-    /// 本幀捲動後右上角視窗控制鈕承托底囊的邊界（攔截三鍵間隙指標事件，避免穿透誤觸底層按鈕，對應 P1-1）
-    caption_pill_rect: Option<D2D_RECT_F>,
+    /// 本幀標題列的邊界（內容捲動後才有）：攔截點擊，不會按到捲到底下的控制項（P1-1）
+    title_bar_rect: Option<D2D_RECT_F>,
     /// 目前管理中心視窗寬度（DIP，可縮放，對應 B1）
     window_width_dip: f32,
     /// 目前管理中心視窗高度（DIP，可縮放，對應 B1）
@@ -1763,8 +1780,16 @@ fn initial_widget_springs(widgets: &[ManagerWidgetEntry]) -> HashMap<String, Spr
 }
 
 impl ManagerUiState {
-    #[allow(clippy::too_many_lines)]
     fn from_input(input: &ManagerCenterInput, animate_entrance: bool, initial_tab: usize) -> Self {
+        let mut ui = Self::initial(input, animate_entrance, initial_tab);
+        if ui.follow_page() {
+            ui.rebuild_sidebar();
+        }
+        ui
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn initial(input: &ManagerCenterInput, animate_entrance: bool, initial_tab: usize) -> Self {
         let mut entrance = SpringVal::new(if animate_entrance { 0.0 } else { 1.0 });
         entrance.set(1.0);
 
@@ -1918,6 +1943,7 @@ impl ManagerUiState {
             config_dirty_widgets: HashSet::new(),
             slider_tracks: HashMap::new(),
             sidebar_view: gallery::SidebarView::default(),
+            sidebar_page: None,
             shelf: gallery::ShelfState::default(),
             info_popover: None,
             disclosed: HashSet::new(),
@@ -1931,10 +1957,11 @@ impl ManagerUiState {
             font_links_expanded: false,
             collapsed: CollapsedGroups::new(),
             inline_edit: None,
+            list_edit: None,
             inline_hwnd: 0,
             inline_visible: false,
             floating_toast_rect: None,
-            caption_pill_rect: None,
+            title_bar_rect: None,
             window_width_dip: init_win_w,
             window_height_dip: init_win_h,
             window_maximized: false,
@@ -1949,8 +1976,37 @@ impl ManagerUiState {
         (self.window_height_dip - SIDEBAR_LIST_BOTTOM_INSET - SIDEBAR_LIST_TOP).max(60.0)
     }
 
+    /// 側邊欄跟著開啟中的小工具頁面：不在桌面上時「桌面中」沒有它的列，改看「小工具庫」並標出
+    /// 它的類別；剛加回桌面時回到「桌面中」。頁面沒有變時不動，使用者自己切換的視圖會留著。
+    /// 換了視圖時回傳 `true`（呼叫端要重新排列側邊欄）。
+    fn follow_page(&mut self) -> bool {
+        let page = self
+            .active_tab
+            .checked_sub(MANAGER_FIRST_WIDGET_TAB)
+            .and_then(|i| self.widgets.get(i))
+            .map(|e| (e.instance_key.clone(), e.enabled));
+        if page == self.sidebar_page {
+            return false;
+        }
+        let view = match (&page, &self.sidebar_page) {
+            (Some((_, false)), _) => gallery::SidebarView::Library,
+            (Some((key, true)), Some((before, false))) if key == before => {
+                gallery::SidebarView::OnDesktop
+            }
+            _ => self.sidebar_view,
+        };
+        self.sidebar_page = page;
+        if view == self.sidebar_view {
+            return false;
+        }
+        self.sidebar_view = view;
+        self.sidebar_scroll = SpringVal::new(0.0);
+        true
+    }
+
     /// 啟用狀態或視圖改變後重新排列側邊欄，選中列的底色跟著移到新位置。
     fn rebuild_sidebar(&mut self) {
+        self.follow_page();
         let categories: Vec<String> = gallery_paint::shelf_category_rows(self)
             .into_iter()
             .map(|row| row.id)
@@ -1997,7 +2053,7 @@ impl ManagerUiState {
 
     /// 點 `(x, y)`（DIP）上的控制項：
     /// - 浮動底部提示／復原膠囊遮擋底層捲動列，只允許命中膠囊內的復原按鈕（避免穿透誤觸）；
-    /// - 捲動後右上角視窗控制鈕承托底囊遮擋底層按鈕，只允許命中三顆視窗控制鈕（避免點擊間隙穿透誤觸）；
+    /// - 捲動後的標題列遮住底下的內容，只允許命中三顆視窗控制鈕（其餘空白處可拖曳視窗）；
     /// - 捲到小工具庫頁首（搜尋欄）底下的清單項目不接受點擊。
     fn hit_at(&self, x: f32, y: f32) -> Option<HitId> {
         if self.menu.is_some() {
@@ -2015,8 +2071,8 @@ impl ManagerUiState {
             });
         }
         if self.consent.is_none() {
-            if let Some(pill) = self.caption_pill_rect {
-                if x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom {
+            if let Some(bar) = self.title_bar_rect {
+                if x >= bar.left && x <= bar.right && y >= bar.top && y <= bar.bottom {
                     return self.hits.iter().rev().find_map(|hz| {
                         let inside = x >= hz.rect.left
                             && x <= hz.rect.right
@@ -2747,7 +2803,6 @@ struct WindowCaptionControls {
     minimize_hit: D2D_RECT_F,
     maximize_hit: D2D_RECT_F,
     close_hit: D2D_RECT_F,
-    cluster_pill: D2D_RECT_F,
 }
 
 /// 計算右上角三顆視窗控制鈕的精確座標：
@@ -2805,12 +2860,6 @@ fn layout_window_caption_controls(
         },
         ..close_visual
     };
-    let cluster_pill = D2D_RECT_F {
-        left: min_left - 3.0,
-        top: top - 2.0,
-        right: close_right + 3.0,
-        bottom: bottom + 2.0,
-    };
     WindowCaptionControls {
         minimize_visual,
         maximize_visual,
@@ -2818,7 +2867,6 @@ fn layout_window_caption_controls(
         minimize_hit,
         maximize_hit,
         close_hit,
-        cluster_pill,
     }
 }
 
@@ -3723,6 +3771,7 @@ impl WindowRuntime<'_, '_> {
         let window_active = self.ui.window_active;
         let query = std::mem::take(&mut self.ui.gallery_query);
         let sidebar_view = self.ui.sidebar_view;
+        let sidebar_page = self.ui.sidebar_page.take();
         let shelf_state = std::mem::take(&mut self.ui.shelf);
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
@@ -3780,6 +3829,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.window_active = window_active;
         self.ui.gallery_query = query;
         self.ui.sidebar_view = sidebar_view;
+        self.ui.sidebar_page = sidebar_page;
         self.ui.shelf = shelf_state;
         self.ui.rebuild_sidebar();
         self.ui.thumbs = thumbs;
@@ -4395,6 +4445,9 @@ impl WindowRuntime<'_, '_> {
                 self.open_inline_edit(hwnd, w_idx, &key);
             }
             HitId::Account(w_idx, hit) => self.handle_account_click(hwnd, w_idx, hit),
+            HitId::List(w_idx, key, hit) => {
+                live_changed = self.handle_list_click(hwnd, w_idx, &key, &hit);
+            }
             HitId::InlineEditReveal => {
                 if let Some(edit) = self.ui.inline_edit.as_mut() {
                     if edit.sensitive {
@@ -4640,6 +4693,9 @@ impl WindowRuntime<'_, '_> {
     fn menu_picked(&mut self, hwnd: HWND, owner: MenuOwner, id: &str) {
         match owner {
             MenuOwner::Account(w_idx, target) => self.account_menu_picked(hwnd, w_idx, &target, id),
+            MenuOwner::ListItem(w_idx, key, index) => {
+                self.list_menu_picked(hwnd, (w_idx, &key, index), id);
+            }
             MenuOwner::ConfigChoice(w_idx, key) => {
                 let option = self
                     .ui
@@ -4692,8 +4748,9 @@ impl WindowRuntime<'_, '_> {
         accessible_name: &str,
         placeholder: &str,
     ) {
-        // 改到別的欄位編輯：帳號步驟中已輸入的內容先收回
+        // 改到別的欄位編輯：帳號步驟或清單中已輸入的內容先收回
         self.stash_step_draft();
+        self.stash_list_draft();
         let (sensitive, initial) = (edit.sensitive, edit.draft.clone());
         self.ui.inline_edit = Some(edit);
         if self.inline_field.is_none() {
@@ -4709,9 +4766,11 @@ impl WindowRuntime<'_, '_> {
         }
         self.redraw(hwnd);
         // 若展開後輸入框超出視窗底部或頂部，立即捲動使其完整進入可見區並重新定位原生 `EDIT`（P0-3）
-        if let Some(rect) = self.ui.inline_edit.as_ref().and_then(|e| e.field_rect) {
-            let margin_bottom = self.ui.window_height_dip - 22.0;
-            let margin_top = 42.0;
+        let editing = self.ui.inline_edit.as_ref();
+        let room_below = editing.map_or(0.0, list_field::room_below);
+        if let Some(rect) = editing.and_then(|e| e.field_rect) {
+            let margin_bottom = self.ui.window_height_dip - 22.0 - room_below;
+            let margin_top = TITLE_BAR_H + 6.0;
             let delta = if rect.bottom > margin_bottom {
                 rect.bottom - margin_bottom
             } else if rect.top < margin_top {
@@ -4740,6 +4799,9 @@ impl WindowRuntime<'_, '_> {
         if editing.is_some_and(accounts::is_step_edit) {
             self.submit_step_field(hwnd);
             return false;
+        }
+        if editing.and_then(list_field::edit_input).is_some() {
+            return self.submit_list_item(hwnd);
         }
         let Some(edit) = self.ui.inline_edit.take() else {
             return false;
@@ -4781,6 +4843,8 @@ impl WindowRuntime<'_, '_> {
         if accounts::is_step_edit(&edit) {
             // 帳號的輸入步驟：取消輸入就是收起整個步驟
             self.close_account_step(hwnd);
+        } else if list_field::edit_input(&edit).is_some() {
+            self.close_list_form(hwnd);
         }
         if let Some(field) = self.inline_field.as_mut() {
             field.hide();
@@ -4809,7 +4873,8 @@ impl WindowRuntime<'_, '_> {
                 && !self.ui.accounts.sheet_open()
                 // 原生輸入欄會蓋在自繪的選單上：選單開啟期間改由自繪文字顯示草稿
                 && self.ui.menu.is_none()
-                && r.top >= 4.0
+                // 捲到標題列底下時收起（原生輸入欄會蓋在標題列上）
+                && r.top >= TITLE_BAR_H
                 && r.bottom <= self.ui.window_height_dip - 4.0
         });
         let Some(field_rect) = visible_rect else {
@@ -4898,6 +4963,11 @@ impl WindowRuntime<'_, '_> {
                     let editing = self.ui.inline_edit.as_ref();
                     if editing.is_some_and(accounts::is_step_edit) {
                         self.tab_step_field(hwnd, shift);
+                        self.redraw(hwnd);
+                        return Some(LRESULT(0));
+                    }
+                    if let Some(input) = editing.and_then(list_field::edit_input) {
+                        self.tab_list_input(hwnd, input, shift);
                         self.redraw(hwnd);
                         return Some(LRESULT(0));
                     }
@@ -5459,12 +5529,16 @@ impl WindowRuntime<'_, '_> {
         // 切頁時收合列內編輯並隱藏原生輸入欄，並關閉選單與套件資訊 Popover
         self.ui.close_menu();
         self.ui.inline_edit = None;
+        self.ui.list_edit = None;
         self.ui.accounts.leave_page();
         self.ui.info_popover = None;
         if let Some(field) = self.inline_field.as_mut() {
             field.hide();
         }
         self.ui.active_tab = tab;
+        if self.ui.follow_page() {
+            self.ui.rebuild_sidebar();
+        }
         self.ui.content_scroll = SpringVal::new(0.0);
         self.ui.content_alpha = SpringVal::new(0.0);
         self.ui.content_alpha.set(1.0);
@@ -5661,6 +5735,7 @@ pub fn show_manager_center(
         pick_package_folder,
         pick_package_file,
         pick_font_file,
+        pick_link_target,
         pick_export_folder,
         pick_layout_file,
         on_event,
@@ -5969,6 +6044,18 @@ pub fn show_manager_center(
                                 rt.emit_live_change();
                             }
                         }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::PickListTarget { folder } => {
+                        let picked = pick_link_target(hwnd.0 as isize, folder);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        rt.list_target_picked(hwnd, picked.as_deref());
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
                     }
@@ -6323,6 +6410,8 @@ pub struct ManagerPreviewOverlay {
     pub open_dropdown: Option<String>,
     /// 預覽「帳號」清單的狀態、選單、輸入步驟與確認工作表
     pub accounts: Option<ManagerPreviewAccounts>,
+    /// 預覽清單設定的新增、編輯或選單
+    pub list: Option<ManagerPreviewList>,
 }
 
 /// 預覽圖要捲到的群組：群組標題放在視窗頂端（[`PREVIEW_SECTION_MARGIN`]），上方不露出前一張卡片。
@@ -6345,8 +6434,9 @@ impl ManagerPreviewSection {
     }
 }
 
-/// 捲到群組時，群組標題離視窗頂端的距離（DIP；小於群組間距，前一張卡片的底緣不會露出）。
-const PREVIEW_SECTION_MARGIN: f32 = 16.0;
+/// 捲到群組時，群組標題離視窗頂端的距離（DIP）：在標題列下方，與標題列的間隔小於群組間距，
+/// 前一張卡片的底緣不會露出。
+const PREVIEW_SECTION_MARGIN: f32 = TITLE_BAR_H + 12.0;
 
 thread_local! {
     /// 預覽量測：這一次繪製畫出的群組標題（文字、視窗座標的 Y）。只在計算「捲到群組」時開啟。
@@ -6585,6 +6675,9 @@ fn preview_ui_state(
     if let Some(preview) = &overlay.accounts {
         accounts::apply_preview(&mut ui, preview, tab);
     }
+    if let Some(preview) = &overlay.list {
+        list_field::apply_preview(&mut ui, preview);
+    }
     ui
 }
 
@@ -6638,6 +6731,10 @@ unsafe fn paint_preview_frame(
             accounts::open_preview_menu(ui, preview);
             paint_manager_window(ctx, gpu, ui, false)?;
         }
+        if let Some(preview) = &overlay.list {
+            list_field::open_preview_menu(ui, preview);
+            paint_manager_window(ctx, gpu, ui, false)?;
+        }
         // 焦點環：產生命中區後才知道要聚焦哪個控制項
         if let Some(target) = overlay.focus {
             if let Some(key) = a11y::resolve_preview_focus(&ui.a11y_items, target.target()) {
@@ -6677,8 +6774,8 @@ mod preview_section_tests {
         ]);
         // 「軟體更新」捲不到頂端、視窗也不能縮到放得下：改把「診斷」放在頂端並把視窗縮短到剛好
         let at = 790.0 - PREVIEW_SECTION_MARGIN;
-        let got = preview_section_scroll(&t, 0.0, ManagerPreviewSection::Updates, 1340.0, 580.0);
-        assert_eq!(got, Some((at, (1340.0_f32 - at).ceil())));
+        let got = preview_section_scroll(&t, 0.0, ManagerPreviewSection::Updates, 1304.0, 580.0);
+        assert_eq!(got, Some((at, (1304.0_f32 - at).ceil())));
         // 內容夠長時不縮短
         let got = preview_section_scroll(&t, 0.0, ManagerPreviewSection::Updates, 1600.0, 580.0);
         assert_eq!(got, Some((1000.0 - PREVIEW_SECTION_MARGIN, 580.0)));
@@ -7665,7 +7762,7 @@ unsafe fn paint_manager_window(
     ui.thumb_wants.clear();
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
-    ui.caption_pill_rect = None;
+    ui.title_bar_rect = None;
     if ui.consent.is_some() || ui.scenes.sheet.is_some() || ui.accounts.sheet_open() {
         // 工作表蓋上來：選單先關閉，工作表關閉後焦點才會回到開啟選單的控制項
         ui.close_menu();
@@ -7942,7 +8039,7 @@ unsafe fn paint_manager_window(
             },
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
-        // 目前頁面的小工具不在清單中（未在桌面上，或正在看「小工具庫」）：沒有列可標示
+        // 目前頁面的小工具不在清單中（未在桌面上，或正在看「小工具庫」）：改由下面標出它的類別
         let listed = ui.active_tab >= MANAGER_FIRST_WIDGET_TAB
             && ui
                 .sidebar
@@ -7964,7 +8061,7 @@ unsafe fn paint_manager_window(
             }
         }
         let shelf_rows = gallery_paint::shelf_category_rows(ui);
-        let shelf_category = gallery_paint::active_shelf_category(ui).id;
+        let shelf_category = gallery_paint::highlighted_category(ui);
         let sidebar_paint = instances::SidebarPaint {
             ctx,
             gpu,
@@ -7991,7 +8088,7 @@ unsafe fn paint_manager_window(
                         bottom: y + SIDEBAR_ROW_H,
                     };
                     let hit = HitId::ShelfCategory(id.clone());
-                    let selected = ui.active_tab == MANAGER_TAB_GALLERY && shelf_category == *id;
+                    let selected = shelf_category.as_ref() == Some(id);
                     let hovered = ui.hovered.as_ref() == Some(&hit);
                     paint_sidebar_category_row(
                         ctx, dwrite, category, rect, selected, hovered, colors,
@@ -8100,8 +8197,8 @@ unsafe fn paint_manager_window(
         let content_bar_top = if ui.list_clip_top > 0.0 {
             ui.list_clip_top + 2.0
         } else {
-            // 留出右上角視窗控制鈕高度（6 + 28 + 6 = 40 DIP），避免捲動條與關閉鈕／承托底囊碰撞（P1-1）
-            40.0 + slide_y
+            // 從標題列下方開始，不與關閉鈕碰撞（P1-1）
+            TITLE_BAR_H + slide_y
         };
         draw_overlay_scrollbar(
             ctx,
@@ -8128,6 +8225,9 @@ unsafe fn paint_manager_window(
 
         // 側邊欄列的說明浮在內容之上
         instances::paint_row_tip(&sidebar_paint, ui)?;
+
+        // 4.4 捲動後固定在頂端的標題列：看得到目前是哪一頁，內容從它底下捲過
+        paint_title_bar(ctx, dwrite, ui, colors, (w, slide_y))?;
 
         // 4.5 右上角 Windows 原生感視窗控制鈕（繪於捲動內容與命中區之後，永遠置頂可點且不被捲動卡片遮擋，對應 B12）
         paint_window_caption_controls(ctx, round_stroke.as_ref(), ui, colors, w, slide_y)?;
@@ -8504,50 +8604,93 @@ fn caption_button_colors(
     (bg, fg)
 }
 
-/// 捲動時承托視窗三鍵的膠囊：100% 不透明底（集中 token `sheet_bg`）杜絕底層透字，
-/// D2D 高斯模糊軟陰影＋均勻髮絲邊框取代
-/// 未模糊黑矩形；高對比為實心底色。
+/// 標題列的高度（DIP）：視窗三鍵（6 + 28）加上下緣留白。
+const TITLE_BAR_H: f32 = 40.0;
+
+/// 目前頁面的標題。
+fn page_title(ui: &ManagerUiState) -> String {
+    match ui.active_tab.checked_sub(MANAGER_FIRST_WIDGET_TAB) {
+        Some(i) => ui.widgets.get(i).map(instances::row_name),
+        None => SYS_NAV_LABELS.get(ui.active_tab).map(ToString::to_string),
+    }
+    .unwrap_or_default()
+}
+
+/// 內容捲動後固定在頂端的標題列：不透明底、頁面標題與下緣細線，內容不會從標題與視窗三鍵之間透出。
+/// 標題的位置與字級和頁首相同，開始捲動時看起來就是頁首停在原處。小工具庫有自己固定的頁首。
 ///
 /// # Safety
 /// 呼叫端必須確保 `ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-unsafe fn paint_caption_cluster_pill(
+unsafe fn paint_title_bar(
     ctx: &ID2D1DeviceContext,
-    rect: D2D_RECT_F,
+    dwrite: &IDWriteFactory,
+    ui: &mut ManagerUiState,
     colors: &ManagerColors,
-    light: bool,
+    (window_w, slide_y): (f32, f32),
 ) -> Result<(), RenderError> {
-    let pill_rr = D2D1_ROUNDED_RECT {
-        rect,
-        radiusX: 9.0,
-        radiusY: 9.0,
+    if ui.active_tab == MANAGER_TAB_GALLERY || ui.content_scroll.current <= 0.5 {
+        return Ok(());
+    }
+    let bar = D2D_RECT_F {
+        left: SIDEBAR_WIDTH_DIP + 1.0,
+        top: slide_y,
+        right: window_w,
+        bottom: slide_y + TITLE_BAR_H,
     };
-    // SAFETY: 呼叫端保證位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間。
+    // 讓 `hit_at()` 攔截標題列上的點擊，不會按到捲到底下的控制項（P1-1）
+    ui.title_bar_rect = Some(bar);
+    let radius = if ui.window_maximized {
+        0.0
+    } else {
+        MANAGER_RADIUS_DIP
+    };
+    // 只有右上角是視窗的圓角：圓角矩形的其他三個角落在裁切範圍之外
+    let plate = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: bar.left - MANAGER_RADIUS_DIP * 2.0,
+            bottom: bar.bottom + MANAGER_RADIUS_DIP * 2.0,
+            ..bar
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let left = SIDEBAR_WIDTH_DIP + 24.0 + CARD_PAD;
+    let title = page_title(ui);
+    // SAFETY: 呼叫端保證位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間；裁切成對推入與彈出。
     unsafe {
-        if colors.high_contrast {
-            ctx.FillRoundedRectangle(&raw const pill_rr, &solid(ctx, colors.window_bg)?);
-            return Ok(());
-        }
-        let max_alpha = if light { 0.16 } else { 0.30 };
-        if !draw_gaussian_shadow(ctx, &pill_rr, 8.0, max_alpha, 3.0) {
-            for (spread, alpha) in smooth_shadow_layers(10.0, max_alpha, 10) {
-                let sh_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: rect.left - spread,
-                        top: rect.top - spread + 3.0,
-                        right: rect.right + spread,
-                        bottom: rect.bottom + spread + 3.0,
-                    },
-                    radiusX: 9.0 + spread,
-                    radiusY: 9.0 + spread,
-                };
-                let shadow_brush = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?;
-                ctx.FillRoundedRectangle(&raw const sh_rr, &shadow_brush);
-            }
-        }
-        let bg_brush = solid(ctx, colors.sheet_bg)?;
-        ctx.FillRoundedRectangle(&raw const pill_rr, &bg_brush);
-        stroke_inset_rounded(ctx, rect, 9.0, colors.hairline, 1.0)?;
-        Ok(())
+        ctx.PushAxisAlignedClip(&raw const bar, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let painted = solid(ctx, colors.window_bg).map(|brush| {
+            ctx.FillRoundedRectangle(&raw const plate, &brush);
+        });
+        ctx.PopAxisAlignedClip();
+        painted?;
+        let line = if colors.high_contrast {
+            colors.text_primary
+        } else {
+            colors.hairline
+        };
+        ctx.FillRectangle(
+            &D2D_RECT_F {
+                top: bar.bottom - 1.0,
+                ..bar
+            },
+            &solid(ctx, line)?,
+        );
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &title,
+            16.0,
+            600,
+            D2D_RECT_F {
+                left,
+                top: slide_y + 8.0,
+                right: window_w - CAPTION_CONTROLS_RESERVE_DIP,
+                bottom: slide_y + 32.0,
+            },
+            colors.text_primary,
+            0,
+        )
     }
 }
 
@@ -8562,8 +8705,6 @@ unsafe fn paint_window_caption_controls(
     slide_y: f32,
 ) -> Result<(), RenderError> {
     let layout = layout_window_caption_controls(window_width_dip, slide_y, ui.window_maximized);
-    let scrolled_under = ui.active_tab != MANAGER_TAB_GALLERY && ui.content_scroll.current > 4.0;
-    let light = matches!(ui.theme, ThemeMode::Light);
     let buttons = [
         (
             HitId::MinimizeButton,
@@ -8580,12 +8721,6 @@ unsafe fn paint_window_caption_controls(
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
     unsafe {
-        if scrolled_under {
-            // 記錄承托底囊邊界，讓 `hit_at()` 攔截三鍵間隙避免穿透誤觸底層捲過來的按鈕（P1-1）
-            ui.caption_pill_rect = Some(layout.cluster_pill);
-            paint_caption_cluster_pill(ctx, layout.cluster_pill, colors, light)?;
-        }
-
         for (hit_id, visual, hit_rect) in buttons {
             let hovered = ui.hovered.as_ref() == Some(&hit_id);
             let pressed = ui.press.shown() == Some(&hit_id);
@@ -8808,7 +8943,11 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::Account(_, accounts::AccountHit::More(_) | accounts::AccountHit::Add) => {
             dropdown::BUTTON_RADIUS
         }
-        HitId::Account(_, accounts::AccountHit::FeedField) => 7.0,
+        HitId::Account(_, accounts::AccountHit::FeedField)
+        | HitId::List(_, _, list_field::ListHit::Input(_)) => 7.0,
+        HitId::List(_, _, list_field::ListHit::More(_)) if rect.right - rect.left < 34.0 => {
+            dropdown::BUTTON_RADIUS
+        }
         // 展示架的卡片：與桌面卡片同比例縮小的圓角
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
@@ -11884,6 +12023,9 @@ fn inline_edit_hidden(ui: &ManagerUiState) -> bool {
     if accounts::is_step_edit(edit) {
         return accounts::step_hidden(ui);
     }
+    if list_field::edit_input(edit).is_some() {
+        return list_field::edit_hidden(ui);
+    }
     let Some(entry) = ui.widgets.get(edit.w_idx) else {
         return false;
     };
@@ -12048,6 +12190,8 @@ enum FieldControl {
     Text {
         editing: bool,
     },
+    /// 項目清單：標題列右側為「＋ 新增」，項目在下方
+    List(list_field::ListLayout),
 }
 
 /// 一列設定的版面：高度與繪製都由同一份結果決定，卡片高度才會和內容一致。
@@ -12131,7 +12275,13 @@ impl PageCtx<'_> {
         let left = self.x0 + CARD_PAD;
         let right = self.x1 - CARD_PAD;
         let value = field_value(field, values);
+        let list = list_field::layout(self, ui, w_idx, values, field);
         let (control, control_w) = match field.field_type {
+            _ if list.is_some() => {
+                let layout = list.unwrap_or_default();
+                let width = layout.action_w;
+                (FieldControl::List(layout), width)
+            }
             ConfigFieldType::Bool => (FieldControl::Toggle, TOGGLE_W),
             ConfigFieldType::Choice if uses_tiles(field, value) => {
                 let listed = listed_options(field, value);
@@ -12222,6 +12372,7 @@ impl PageCtx<'_> {
                 ..
             } => tiles::PAD_Y * 2.0 + tiles::TITLE_H + captions + grid.height(),
             FieldControl::Tiles { grid, .. } => (tiles::PAD_Y * 2.0 + grid.height()).max(described),
+            FieldControl::List(layout) => described + layout.height,
             _ => described,
         };
     }
@@ -12485,6 +12636,18 @@ unsafe fn paint_config_row(
                     tiles::paint_tile(page, rect, &tile)?;
                     ui.hits.push(HitZone { id, rect });
                 }
+            }
+            FieldControl::List(layout) => {
+                let head_h = rh - layout.height;
+                let head = FieldRow {
+                    field,
+                    control: FieldControl::Toggle,
+                    label_right: row.label_right,
+                    caption_lines: row.caption_lines,
+                    height: head_h,
+                };
+                page.field_label(y, &head, &field.label)?;
+                list_field::paint(page, ui, w_idx, field, layout, (y, head_h))?;
             }
             FieldControl::Dropdown { width } => {
                 let id = HitId::ConfigDropdown(w_idx, field.key.clone());
@@ -16035,8 +16198,8 @@ mod tests {
     }
 
     #[test]
-    fn scrolled_caption_pill_blocks_gap_clickthrough_and_skips_generic_press_overlay() {
-        // P1-1 / P1-2：捲動承托底囊攔截三鍵間隙不穿透底層按鈕，且三鍵跳過通用 pressed_overlay_rect
+    fn scrolled_title_bar_blocks_clickthrough_and_skips_generic_press_overlay() {
+        // P1-1 / P1-2：捲動後的標題列攔截點擊、不穿透底層按鈕，且三鍵跳過通用 pressed_overlay_rect
         let mut ui = ManagerUiState::from_input(
             &ManagerCenterInput {
                 theme: ThemeMode::Dark,
@@ -16074,11 +16237,17 @@ mod tests {
         );
         ui.window_maximized = true;
         let layout = layout_window_caption_controls(ui.window_width_dip, 0.0, true);
-        ui.caption_pill_rect = Some(layout.cluster_pill);
-        // 底層被承托底囊遮住的按鈕（例如「還原預設」）
+        let bar = D2D_RECT_F {
+            left: SIDEBAR_WIDTH_DIP,
+            top: 0.0,
+            right: ui.window_width_dip,
+            bottom: TITLE_BAR_H,
+        };
+        ui.title_bar_rect = Some(bar);
+        // 捲到標題列底下的按鈕（例如「還原預設」）
         ui.hits.push(HitZone {
             id: HitId::ToneReset(ToneTarget::Global),
-            rect: layout.cluster_pill,
+            rect: bar,
         });
         ui.hits.push(HitZone {
             id: HitId::MaximizeButton,
@@ -16092,6 +16261,7 @@ mod tests {
         let gap_x = f32::midpoint(layout.maximize_hit.right, layout.close_hit.left);
         let gap_y = f32::midpoint(layout.close_visual.top, layout.close_visual.bottom);
         assert_eq!(ui.hit_at(gap_x, gap_y), None);
+        assert_eq!(ui.hit_at(bar.left + 80.0, 20.0), None);
         // 點擊關閉鈕角落（Fitts's Law）：精準命中 CloseButton
         assert_eq!(
             ui.hit_at(ui.window_width_dip - 1.0, 0.0),
