@@ -52,6 +52,8 @@ const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
 
 /// 進場動畫時長。
 const ENTER_MS: u64 = 280;
+/// 拖移小工具時淡出與恢復的動畫時長。
+const DRAG_FADE_MS: u64 = 160;
 /// 退場動畫時長（呼叫端需等待這麼久再銷毀視窗）。
 pub(crate) const EXIT_MS: u64 = 140;
 
@@ -94,6 +96,8 @@ pub(crate) struct CompositionHost {
     surface: CompositionDrawingSurface,
     content_brush: CompositionSurfaceBrush,
     content_sprite: SpriteVisual,
+    /// 拖移淡出期間保持不透明的側邊欄（見 [`Self::fade_to`]）
+    kept: Option<SpriteVisual>,
     card: ContainerVisual,
     geometry: CompositionRoundedRectangleGeometry,
     card_stage: ContainerVisual,
@@ -257,6 +261,7 @@ impl CompositionHost {
             surface,
             content_brush,
             content_sprite,
+            kept: None,
             card,
             geometry,
             card_stage,
@@ -288,6 +293,9 @@ impl CompositionHost {
         let radius = metrics.radius * metrics.scale;
 
         let new_surface = Self::create_surface(&self.graphics, card_w, card_h)?;
+        if let Some(kept) = self.kept.as_ref() {
+            wrap("kept size", kept.SetSize(card_size))?;
+        }
         wrap("card stage size", self.card_stage.SetSize(card_size))?;
         wrap(
             "card stage center",
@@ -585,8 +593,114 @@ impl CompositionHost {
         self.animate(0.96, 1.0, 0.0, 1.0, ENTER_MS);
     }
 
+    /// 拖移小工具時把視窗淡到 `alpha`（`1.0` 為恢復）。`keep_left_px` 為左側保持不透明的寬度：
+    /// 以同一張內容另放一個只露出左側的圖層，蓋在變淡的卡片上。
+    pub(crate) fn fade_to(&mut self, alpha: f32, keep_left_px: Option<f32>, animate: bool) {
+        if let Some(kept) = self.kept.take() {
+            if let Ok(children) = self.card_stage.Children() {
+                let _ = children.Remove(&kept);
+            }
+        }
+        if let Some(width) = keep_left_px {
+            self.kept = self.keep_left(width).ok();
+        }
+        let card: Option<Visual> = self.card.cast().ok();
+        let shadow: Option<Visual> = self.shadow_stage.as_ref().and_then(|s| s.cast().ok());
+        for visual in card.iter().chain(shadow.iter()) {
+            let run = || -> windows::core::Result<()> {
+                let opacity = self.compositor.CreateScalarKeyFrameAnimation()?;
+                // 沒有起始影格：從目前的不透明度開始，來回移動時不會跳一下
+                opacity.InsertKeyFrame(1.0, alpha)?;
+                opacity.SetDuration(Duration::from_millis(DRAG_FADE_MS).into())?;
+                visual.StartAnimation(&"Opacity".into(), &opacity)
+            };
+            if !animate || run().is_err() {
+                let _ = visual.StopAnimation(&"Opacity".into());
+                let _ = visual.SetOpacity(alpha);
+            }
+        }
+    }
+
+    fn keep_left(&self, width: f32) -> windows::core::Result<SpriteVisual> {
+        let size = self.content_sprite.Size()?;
+        let sprite = self.compositor.CreateSpriteVisual()?;
+        sprite.SetSize(size)?;
+        sprite.SetBrush(&self.content_brush)?;
+        let clip = self.compositor.CreateInsetClip()?;
+        clip.SetRightInset((size.X - width).max(0.0))?;
+        sprite.SetClip(&clip)?;
+        self.card_stage.Children()?.InsertAtTop(&sprite)?;
+        Ok(sprite)
+    }
+
     /// 退場：縮小並淡出；呼叫端應等待 [`EXIT_MS`] 後再銷毀視窗。
     pub(crate) fn play_exit(&self) {
         self.animate(1.0, 0.975, 1.0, 0.0, EXIT_MS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+    use windows::core::w;
+
+    use super::*;
+
+    /// 以從不顯示的視窗驗證拖移淡出：圖層一定成對加入與移除，恢復後完全不透明。
+    #[test]
+    fn drag_fade_adds_one_layer_and_restores_everything() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        // SAFETY: 以系統內建類別建立隱藏視窗（沒有 WS_VISIBLE），測試結束前銷毀。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("hidden window");
+        let metrics = HostMetrics {
+            card_width: 400.0,
+            card_height: 300.0,
+            margin: 20.0,
+            radius: 16.0,
+            scale: 1.0,
+        };
+        match CompositionHost::attach(&gpu, hwnd, None, metrics, false, 0.3) {
+            Ok(mut host) => {
+                let layers = |host: &CompositionHost| {
+                    host.card_stage
+                        .Children()
+                        .and_then(|c| c.Count())
+                        .unwrap_or(-1)
+                };
+                assert_eq!(layers(&host), 1);
+                host.fade_to(0.3, Some(100.0), true);
+                assert!(host.kept.is_some());
+                assert_eq!(layers(&host), 2);
+                // 重複淡出不會疊加圖層
+                host.fade_to(0.3, Some(100.0), false);
+                assert_eq!(layers(&host), 2);
+                assert!((host.card.Opacity().unwrap_or(1.0) - 0.3).abs() < 0.001);
+                host.fade_to(1.0, None, false);
+                assert_eq!(layers(&host), 1);
+                assert!((host.card.Opacity().unwrap_or(0.0) - 1.0).abs() < 0.001);
+            }
+            // 沒有桌面合成器的環境（部分 CI）：管理中心在那裡走後備呈現，沒有淡出
+            Err(err) => eprintln!("composition unavailable, skipped: {err}"),
+        }
+        // SAFETY: 銷毀本測試建立的視窗。
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

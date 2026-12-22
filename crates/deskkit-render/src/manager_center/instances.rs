@@ -8,10 +8,10 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use deskkit_common::WidgetSize;
+use deskkit_common::{WidgetManifest, WidgetSize};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext};
@@ -20,10 +20,10 @@ use windows_numerics::Vector2;
 use super::gallery::{self, SidebarView};
 use super::{
     ButtonKind, CARD_PAD, ColorRgba, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, ManagerColors,
-    ManagerInstanceAdd, ManagerUiState, ManagerWidgetEntry, PageCtx, ROW_H, SIDEBAR_ROW_H,
-    SIDEBAR_WIDTH_DIP, WindowRuntime, draw_icon_badge, draw_ui_paragraph_top, draw_ui_text,
-    draw_vector_icon_on, gallery_paint, measure_ui_text, paint_row_hover_capsule, selected_row_fg,
-    solid, stroke_inset_rounded,
+    ManagerInstanceAdd, ManagerStackView, ManagerUiState, ManagerWidgetEntry, PageCtx, ROW_H,
+    SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, WindowRuntime, draw_icon_badge, draw_ui_paragraph_top,
+    draw_ui_text, draw_vector_icon_on, gallery_paint, measure_ui_text, paint_sidebar_row_hover,
+    selected_row_fg, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::device::SharedGpuDevice;
@@ -126,15 +126,52 @@ pub fn state_caption(state: InstanceState, entry: &ManagerWidgetEntry) -> String
 /// 給使用者看的名稱：卡片上顯示的內容，也就是模式的名稱；只有一種模式的套件用套件名稱。
 /// 側邊欄的列、設定頁標題與狀態訊息都用它。
 pub fn row_name(entry: &ManagerWidgetEntry) -> String {
-    let modes = gallery::shelf_modes(&entry.manifest);
-    let mode = gallery::instance_mode(&entry.manifest, &entry.config_values);
+    instance_name(&entry.manifest, &entry.config_values)
+}
+
+/// 以 `values` 為設定的這種小工具給使用者看的名稱（見 [`row_name`]；宿主的選單與通知也用它）。
+#[must_use]
+pub fn instance_name(manifest: &WidgetManifest, values: &BTreeMap<String, String>) -> String {
+    let modes = gallery::shelf_modes(manifest);
+    let mode = gallery::instance_mode(manifest, values);
     let Some(label) = gallery_paint::mode_label(&modes, mode.as_deref()) else {
-        return entry.manifest.widget.name.clone();
+        return manifest.widget.name.clone();
     };
-    entry
-        .variant()
+    deskkit_common::family::registry::resolve_variant(&manifest.widget.id, mode.as_deref())
         .map_or(label, |variant| official_name(variant.id, variant.name))
         .to_string()
+}
+
+/// 一份清單中每一個的名稱：同名的加上與側邊欄相同的分辨文字（「記憶體 2」「記憶體 4×2」）。
+/// `rows` 為 `(名稱, 尺寸)`，同名的須依實例序號排列。
+#[must_use]
+pub fn instance_labels(rows: &[(String, WidgetSize)]) -> Vec<String> {
+    rows.iter()
+        .zip(row_tags(rows))
+        .map(|((name, _), tag)| match tag {
+            Some(tag) => format!("{name} {tag}"),
+            None => name.clone(),
+        })
+        .collect()
+}
+
+/// 「堆疊」清單的成員改用與側邊欄相同的名稱（不在 `widgets` 中的成員維持宿主給的名稱）。
+pub fn name_stack_members(widgets: &[ManagerWidgetEntry], stacks: &mut [ManagerStackView]) {
+    if stacks.is_empty() {
+        return;
+    }
+    let mut on_desktop: Vec<&ManagerWidgetEntry> = widgets.iter().filter(|e| e.enabled).collect();
+    on_desktop.sort_by_key(|e| e.instance_index);
+    let rows: Vec<(String, WidgetSize)> = on_desktop
+        .iter()
+        .map(|e| (row_name(e), e.selected_size))
+        .collect();
+    let labels = instance_labels(&rows);
+    for member in stacks.iter_mut().flat_map(|s| &mut s.members) {
+        if let Some(i) = on_desktop.iter().position(|e| e.instance_key == member.key) {
+            member.name.clone_from(&labels[i]);
+        }
+    }
 }
 
 /// 內建模式單獨出現（沒有套件名稱在旁邊）時的名稱。
@@ -446,7 +483,7 @@ pub unsafe fn paint_sidebar_row(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         if !selected && ui.hovered.as_ref() == Some(&HitId::NavTab(tab)) {
-            paint_row_hover_capsule(ctx, row, colors)?;
+            paint_sidebar_row_hover(ctx, row, colors)?;
         }
         draw_icon_badge(
             ctx,
@@ -816,17 +853,18 @@ impl WindowRuntime<'_, '_> {
             .ui
             .widgets
             .iter()
+            .filter(|e| e.enabled)
             .map(|e| e.instance_key.clone())
             .collect();
         self.clear_all_undos();
         self.ui.add_instances.push(add);
         self.ui.animating = true;
         self.emit_live_change();
-        // 清單重新整理後多出來的那一個就是新實例
+        // 清單重新整理後，桌面上多出來的那一個就是新實例
         self.ui
             .widgets
             .iter()
-            .find(|e| !before.contains(&e.instance_key))
+            .find(|e| e.enabled && !before.contains(&e.instance_key))
             .map(|e| e.instance_key.clone())
     }
 
@@ -1099,6 +1137,44 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         // 不能複製時「從桌面移除」留在同一個位置
         let remove_only = row_actions(4, 200.0, false);
         assert_eq!(remove_only, both[1..]);
+    }
+
+    #[test]
+    fn stack_members_use_the_sidebar_names() {
+        let mut input = desktop_input();
+        let member = |key: &str| super::super::ManagerStackMember {
+            key: key.to_string(),
+            name: "宿主給的名稱".to_string(),
+            available: true,
+            reason: None,
+        };
+        input.stacks = vec![ManagerStackView {
+            stack_id: "s".to_string(),
+            members: [
+                "com.example.monitor#3",
+                "com.example.monitor#2",
+                "com.example.gone",
+            ]
+            .map(member)
+            .to_vec(),
+            active: 0,
+            auto_rotate: false,
+        }];
+        let names = |ui: &ManagerUiState| -> Vec<String> {
+            ui.stacks[0]
+                .members
+                .iter()
+                .map(|m| m.name.clone())
+                .collect()
+        };
+        let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
+        assert_eq!(names(&ui), ["記憶體", "處理器 2", "宿主給的名稱"]);
+        // 換了模式：名稱跟著換
+        ui.widgets[2]
+            .config_values
+            .insert("mode".to_string(), "cpu".to_string());
+        ui.rebuild_sidebar();
+        assert_eq!(names(&ui), ["處理器 3", "處理器 2", "宿主給的名稱"]);
     }
 
     #[test]

@@ -36,8 +36,9 @@ use super::{
     ActiveWidget, CARD_SHADOW_OUTSET_DIP, ComponentFrameContext, HighContrastPalette,
     InstalledWidgetPackage, OffscreenRenderer, PackageRegistry, PersistedLayout, RenderPacket,
     SharedGpuDevice, StackRequest, ThemeMode, WallpaperBlurCache, WidgetToneConfig,
-    instance_display_name, load_package_sandbox, preview_theme_tag,
+    load_package_sandbox, preview_theme_tag,
 };
+use crate::instances::desktop_name;
 use crate::smart_stack;
 
 /// 啟動後多久才送出保存的排程（讓桌面先穩定，補發不會和啟動畫面擠在一起）。
@@ -333,6 +334,7 @@ pub(super) struct NotifyTick<'a> {
     pub now_ms: u64,
     pub registry: &'a PackageRegistry,
     pub persisted: &'a PersistedLayout,
+    pub configs_dir: &'a Path,
     pub tray: Option<&'a mut SystemTrayHost>,
 }
 
@@ -368,6 +370,7 @@ impl Notifier {
             now_ms,
             registry,
             persisted,
+            configs_dir,
             mut tray,
         } = ctx;
         let outgoing = {
@@ -390,7 +393,8 @@ impl Notifier {
             center.take_outbox()
         };
         for out in outgoing {
-            self.deliver(out, registry, now_ms, tray.as_deref_mut());
+            let name = desktop_name(registry, persisted, configs_dir, &out.instance_key);
+            self.deliver(out, &name, now_ms, tray.as_deref_mut());
         }
         for token in self.toast.take_failures() {
             if let Some(d) = self.recent.iter().find(|d| d.token == token).cloned() {
@@ -408,16 +412,10 @@ impl Notifier {
     fn deliver(
         &mut self,
         out: Outgoing,
-        registry: &PackageRegistry,
+        name: &str,
         now_ms: u64,
         tray: Option<&mut SystemTrayHost>,
     ) {
-        let name = registry
-            .get(deskkit_common::package_of(&out.instance_key))
-            .map_or_else(
-                || deskkit_common::package_of(&out.instance_key).to_string(),
-                |p| instance_display_name(&p.manifest.widget.name, &out.instance_key),
-            );
         let token = self.next_token;
         self.next_token += 1;
         let n = out.notification;
@@ -437,7 +435,7 @@ impl Notifier {
             token,
             title: n.title,
             body: n.body,
-            attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", &name),
+            attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", name),
             passive: n.urgency == Urgency::Passive,
             expires_at_ms: delivered.expires_at_ms,
             tag: toast_tag(&delivered.instance_key),

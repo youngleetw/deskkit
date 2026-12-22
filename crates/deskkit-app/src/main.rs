@@ -19,10 +19,12 @@ mod crash_recovery;
 mod desktop_toast;
 mod diagnostics;
 mod first_run_network;
+mod gallery_drop;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
 mod launcher_preview;
+mod live_thumbs;
 mod logging;
 mod notifications;
 mod package_file;
@@ -37,7 +39,6 @@ mod stack_desktop;
 mod stack_ops;
 mod style_matrix;
 mod thumb_bench;
-mod thumb_disk_cache;
 mod thumbnails;
 mod updater;
 mod virtual_desktops;
@@ -103,8 +104,8 @@ use deskkit_render::{
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
-    compute_layout_flat, render_manager_preview_png_with, show_manager_center,
+    RenderPacket, SharedGpuDevice, ThumbnailSample, WallpaperBlurCache, WidgetAnimator,
+    WidgetSurface, compute_layout_flat, render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -124,7 +125,9 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::background::{BackgroundTask, TaskPoll};
 use crate::diagnostics::{DiagnosticsReport, IssueLine, PackageLine};
-use crate::instances::{InstanceAdder, RemovedInstance, ReservedKeys, instance_count_of};
+use crate::instances::{
+    InstanceAdder, RemovedInstance, ReservedKeys, desktop_name, instance_count_of,
+};
 use crate::policy::{
     InstanceIdentity, WakeSlot, describe_host_request, host_request_gate, instance_is_current,
     package_search_dirs,
@@ -471,9 +474,9 @@ impl ActiveWidget {
         &self.instance_key
     }
 
-    /// 給使用者看的名稱：第一個實例為小工具名稱，其餘加上序號（「天氣預報 2」；與管理中心一致）。
+    /// 給使用者看的名稱：卡片顯示的內容（「記憶體」；與管理中心的列和設定頁標題一致）。
     fn display_name(&self) -> String {
-        instance_display_name(&self.pkg.manifest.widget.name, &self.instance_key)
+        deskkit_render::manager_instance_name(&self.pkg.manifest, &self.config_values)
     }
 
     /// 所屬套件 ID（信任、元件快取、安全模式、套件移除使用）。
@@ -527,7 +530,7 @@ struct CliOptions {
     benchmark: bool,
     /// `--bench-thumbnails`：量測小工具庫縮圖的記憶體與時間（`FP-15`）
     bench_thumbnails: bool,
-    /// `--bench-scenario <cold|warm|legacy>`：只跑一個情境（每個情境各用一個程序量記憶體最準）
+    /// `--bench-scenario <live|live12,…>`：展示架同時看得見幾張卡片（見 [`thumb_bench`]）
     bench_scenario: Option<String>,
     debug: bool,
     pause_on_exit: bool,
@@ -1103,7 +1106,7 @@ fn finalize_downloaded_font(
     paint_resources: &mut PaintResourceCache,
     desktop_fonts_loaded: &mut Option<Vec<PathBuf>>,
     widgets: &mut [ActiveWidget],
-    thumb_host: Option<&mut thumbnails::ThumbnailHost>,
+    thumb_host: Option<&mut live_thumbs::ThumbnailHost>,
 ) -> HostTaskDone {
     match done {
         HostTaskDone::DownloadFont(Ok(entry)) => {
@@ -1244,19 +1247,12 @@ const fn theme_follows_system(opts: &CliOptions, persisted: &PersistedLayout) ->
     opts.theme_explicit.is_none() && persisted.theme_follows_system
 }
 
-/// 實例的顯示名稱：額外的實例為「名稱 2」（與管理中心側邊欄、設定頁標題一致）。
-fn instance_display_name(widget_name: &str, instance_key: &str) -> String {
-    match deskkit_common::InstanceKey::parse(instance_key) {
-        Some(key) if !key.is_primary() => format!("{widget_name} {}", key.index()),
-        _ => widget_name.to_string(),
-    }
-}
-
 /// 取出小工具卡片上的右鍵要求並顯示選單；回傳被右鍵的小工具 ID 與使用者選的指令。
 fn poll_widget_context_menu(
     widgets: &mut [ActiveWidget],
     registry: &PackageRegistry,
     persisted: &PersistedLayout,
+    configs_dir: &Path,
     (locked, stack_undo): (bool, (Option<stack_ops::LastUndo>, &[String])),
 ) -> Option<(String, WidgetMenuCommand, Vec<String>)> {
     let mut request = None;
@@ -1270,8 +1266,9 @@ fn poll_widget_context_menu(
     let widget = &w.pkg.manifest.widget;
     let can_duplicate = instance_count_of(persisted, w.package_id())
         < usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
-    // 額外的實例用「名稱 2」：與管理中心側邊欄、設定頁標題一致
     let name = w.display_name();
+    // 選單裡要從好幾個之中挑一個：同名的加上分辨文字
+    let name_of = |key: &str| desktop_name(registry, persisted, configs_dir, key);
     let stack_index = smart_stack::stack_index_of(&persisted.smart_stacks, w.id());
     let stack = stack_index.map(|i| persisted.smart_stacks[i].auto_rotate);
     // 堆疊成員（「顯示 ▸」子選單）與成員不支援的尺寸（整組改尺寸時變灰並註明是誰）
@@ -1290,15 +1287,7 @@ fn poll_widget_context_menu(
             }
             let pkg =
                 deskkit_common::InstanceKey::parse(key).and_then(|k| registry.get(k.package()));
-            let member_name = pkg.map_or_else(
-                || key.clone(),
-                |p| instance_display_name(&p.manifest.widget.name, key),
-            );
-            let member_name = if key == w.id() {
-                name.clone()
-            } else {
-                member_name
-            };
+            let member_name = name_of(key);
             if let Some(p) = pkg {
                 for &size in &widget.sizes {
                     if !p.manifest.widget.sizes.contains(&size)
@@ -1311,7 +1300,7 @@ fn poll_widget_context_menu(
             stack_members.push((member_name, available.iter().any(|a| a == key)));
         }
     }
-    let candidates = stack_menu_candidates(widgets, &persisted.smart_stacks, idx);
+    let candidates = stack_menu_candidates(widgets, &persisted.smart_stacks, idx, &name_of);
     let stack_names: Vec<(String, bool)> = candidates
         .iter()
         .map(|(_, name, stacked)| (name.clone(), *stacked))
@@ -1775,7 +1764,7 @@ fn print_usage() {
     println!("      --dry-run               無頭端對端套件與沙盒管線自檢");
     println!("      --benchmark             執行 P0-06 實機效能基準壓測（--widgets <1-20>）");
     println!(
-        "      --bench-thumbnails      量測小工具庫縮圖的記憶體與產生時間（舊做法／冷快取／熱快取）"
+        "      --bench-thumbnails      量測小工具庫即時預覽的首圖、每秒更新、外觀切換時間與記憶體"
     );
     println!(
         "      --perf-report <檔案.json>  量測閒置效能並寫出 JSON 報告（暖機 5 秒 + --seconds，預設 60）"
@@ -2256,20 +2245,17 @@ fn load_package_sandbox_as(
     }
     let config_values = loaded.values;
     let init_kv = serialize_config_kv(&config_values);
+    let manifest = pkg.manifest.clone();
     let cwasm_path = pkg.cwasm_path.clone();
     let read_cwasm = move || {
         fs::read(&cwasm_path)
             .map_err(|e| RuntimeError::WasmEngine(format!("read {}: {e}", cwasm_path.display())))
     };
     let instantiated = if preview {
-        wasm_host.instantiate_precompiled_ephemeral(
-            pkg.manifest.clone(),
-            &pkg.manifest_sha256,
-            read_cwasm,
-        )
+        wasm_host.instantiate_precompiled_ephemeral(manifest, &pkg.manifest_sha256, read_cwasm)
     } else {
         wasm_host.instantiate_precompiled_instance(
-            pkg.manifest.clone(),
+            manifest,
             &pkg.manifest_sha256,
             instance_key,
             read_cwasm,
@@ -2398,9 +2384,16 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
 }
 
 /// 小工具增刪後就地調整遙測頻道與通知視窗（`FP-14`：不重建執行緒、不 `join`、不推空快照）。
+/// 展示架看得見的預覽額外需要的頻道一併訂閱（[`live_thumbs::preview_channels`]）。
 fn sync_telemetry_worker(worker: &TelemetryWorker, widgets: &[ActiveWidget]) {
     worker.set_notify_ui_thread(!widgets.is_empty());
-    worker.set_channels(telemetry_channels_for(widgets));
+    let mut channels = telemetry_channels_for(widgets);
+    for channel in live_thumbs::preview_channels() {
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    }
+    worker.set_channels(channels);
 }
 
 /// DeskKit 資料根目錄（`%LOCALAPPDATA%\\DeskKit`，與 `layout.json` 同層）。
@@ -3213,6 +3206,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         weather_tx: &weather_tx,
                         locked,
                         hidden_all,
+                        held: None,
                     },
                 );
             });
@@ -3234,6 +3228,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             now_ms: current_unix_ms(),
             registry: &registry,
             persisted: &persisted,
+            configs_dir: &configs_dir,
             tray: tray.as_mut(),
         });
         for (key, action) in notifier.take_clicks() {
@@ -3252,6 +3247,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             &mut widgets,
             &registry,
             &persisted,
+            &configs_dir,
             (
                 locked,
                 (menu_undo, stack_ops.watched_members().unwrap_or_default()),
@@ -3326,6 +3322,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             paths: &removal_paths,
                             reserved: ReservedKeys::collect(
                                 &scenes.keep_keys(&persisted.enabled_widgets),
+                                &[],
                                 &removal_paths,
                             ),
                         }
@@ -3367,6 +3364,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             weather_tx: &weather_tx,
                             locked,
                             hidden_all,
+                            held: None,
                         },
                     );
                 }
@@ -3454,8 +3452,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         center_input.update = updates.view();
                         center_input.notify = notifier.manager_view(&registry);
                         notifier.refresh_system_setting();
-                        // 小工具庫縮圖：管理中心開啟期間與桌面共用引擎的暫時性沙盒與磁碟快取（關閉時整組釋放）
-                        let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
+                        // 小工具庫的即時預覽：管理中心開啟期間與桌面共用引擎的暫時性沙盒（關閉時整組釋放）
+                        let mut thumb_host: Option<live_thumbs::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
                         let mut prompt_cb = |req: &deskkit_render::TextPromptRequest<'_>| {
                             deskkit_desktop::actions::show_text_input_dialog(
@@ -3476,6 +3474,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut pre_reset_snapshot: Option<Vec<(String, String, RectI32)>> = None;
                         // 剛從桌面移除的小工具（管理中心的「復原」放回原位、原本的堆疊與順序）
                         let mut removed_instance: Option<RemovedInstance> = None;
+                        let mut gallery_drop = gallery_drop::GalleryDrop::default();
+                        let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
@@ -3491,6 +3491,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     }
                                     for parked in parked_sandboxes_mut(&mut widgets) {
                                         parked.flush_storage_if_due();
+                                    }
+                                    // 預覽捲出畫面或管理中心失去焦點後，退訂頻道並釋放沙盒
+                                    if let Some(th) = thumb_host.as_mut() {
+                                        th.release_idle(current_unix_ms());
+                                        if th.take_channels_changed() {
+                                            sync_telemetry_worker(&worker, &widgets);
+                                        }
                                     }
                                     persist::flush_due(Instant::now());
                                     for item in removals.take_due(Instant::now()) {
@@ -3527,11 +3534,58 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         now_ms: current_unix_ms(),
                                         registry: &registry,
                                         persisted: &persisted,
+                                        configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
                                     });
+                                    // 從小工具庫拖到桌面：鎖定或套件被移除時取消，並推進分身與交接
+                                    let drag_busy = if gallery_drop.is_idle() {
+                                        false
+                                    } else {
+                                        let now_ms = gallery_drop::clock_ms(process_started);
+                                        let occupied = occupied_rects(&widgets, None);
+                                        let around = gallery_drop::Surroundings {
+                                            monitors: &monitors,
+                                            occupied: &occupied,
+                                            desktop_icons: &desktop_icons,
+                                            reduce_motion:
+                                                deskkit_common::system_prefs::reduce_motion(),
+                                        };
+                                        let mut layer = gallery_drop::WindowLayer {
+                                            ghost: &mut gallery_ghost,
+                                            preview: drop_preview.as_mut(),
+                                        };
+                                        let busy = gallery_drop.tick(
+                                            now_ms,
+                                            &around,
+                                            &mut layer,
+                                            session_locked || power_suspended,
+                                            &|id, size| {
+                                                gallery_drop::package_usable(&registry, id, size)
+                                            },
+                                            &|key| widgets.iter().any(|w| w.id() == key),
+                                        );
+                                        if let Some(mut request) =
+                                            gallery_drop.picture_due(now_ms, active_theme)
+                                        {
+                                            render_live_thumbnail(
+                                                &mut thumb_host,
+                                                (&gpu, &wasm_host, wallpaper.as_ref()),
+                                                (&registry, &worker, &widgets),
+                                                &configs_dir,
+                                                &mut request,
+                                            );
+                                            gallery_drop.picture_ready(request, now_ms, &mut layer);
+                                        }
+                                        gallery_drop::show_revealed(
+                                            &mut gallery_drop,
+                                            &widgets,
+                                            hidden_all,
+                                        );
+                                        busy
+                                    };
                                     if hidden_all || session_locked || power_suspended {
                                         scenes.pause_upkeep(Instant::now());
-                                        return false;
+                                        return drag_busy;
                                     }
                                     let (active_motion, _) = step_desktop_widgets_frame(
                                         &gpu,
@@ -3555,6 +3609,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         active_theme,
                                         sonoma_fade,
                                         peeking,
+                                        gallery_drop.is_dragging(),
                                         &mut dummy_w,
                                         &mut dummy_d,
                                     );
@@ -3589,6 +3644,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             weather_tx: &weather_tx,
                                             locked,
                                             hidden_all,
+                                            held: gallery_drop.held(),
                                         };
                                         run_stack_upkeep(
                                             ctx,
@@ -3630,7 +3686,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     // 換成員的轉場與頁碼是在上面的維護中才開始：一併回報，
                                     // 管理中心才不會以閒置間隔（250 ms）等待而讓轉場卡住；
                                     // 提示的淡入淡出與排隊中的堆疊變更也一樣
-                                    active_motion
+                                    drag_busy
+                                        || active_motion
                                         || retiring
                                         || scenes.has_queued_work()
                                         || stack_toast.toast.is_animating()
@@ -3837,6 +3894,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             weather_tx: &weather_tx,
                                             locked,
                                             hidden_all,
+                                            held: gallery_drop.held(),
                                         },
                                     );
                                     false
@@ -3859,6 +3917,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     let mut inputs = desk.to_vec();
                                     inputs.push(WakeInput::always(
                                         removals.next_due(),
+                                        WakeReason::Removal,
+                                    ));
+                                    inputs.push(WakeInput::always(
+                                        thumb_host.as_ref().and_then(|th| {
+                                            let wait = th
+                                                .next_release_ms()?
+                                                .saturating_sub(current_unix_ms());
+                                            wake_plan::after_ms(now, u32::try_from(wait).ok())
+                                        }),
                                         WakeReason::Removal,
                                     ));
                                     inputs.push(WakeInput::active(
@@ -4009,6 +4076,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             weather_tx: &weather_tx,
                                             locked,
                                             hidden_all,
+                                            held: gallery_drop.held(),
                                         },
                                     );
                                     false
@@ -4021,7 +4089,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     {
                                         *slot = stack_desktop::manager_stacks_update(
                                             &registry,
-                                            &persisted,
+                                            (&persisted, &configs_dir),
                                             &widget_notes,
                                             &mut stack_ops,
                                             seen,
@@ -4144,24 +4212,56 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 weather_tx: &weather_tx,
                                                 locked,
                                                 hidden_all,
+                                                held: gallery_drop.held(),
                                             },
                                         );
                                     });
                                     false
                                 }
                                 ManagerHostEvent::RenderThumbnail(request) => {
-                                    let host = thumb_host.get_or_insert_with(|| {
-                                        let mut th = thumbnails::ThumbnailHost::new(
-                                            &gpu,
-                                            thumbnails::ThumbnailHostOptions::live(Some(
-                                                thumbnail_cache_dir(&configs_dir),
-                                            )),
-                                        );
-                                        th.reload_custom_fonts(&imported_font_paths(&fonts_root));
-                                        th.sweep_disk_cache(&registry);
-                                        th
-                                    });
-                                    host.render(&gpu, &wasm_host, &registry, request);
+                                    render_live_thumbnail(
+                                        &mut thumb_host,
+                                        (&gpu, &wasm_host, wallpaper.as_ref()),
+                                        (&registry, &worker, &widgets),
+                                        &configs_dir,
+                                        request,
+                                    );
+                                    false
+                                }
+                                ManagerHostEvent::GalleryDrag { input, view } => {
+                                    if matches!(input, deskkit_render::ManagerDragInput::Start(_)) {
+                                        // 以目前的螢幕與圖示決定落點；螢幕組合改變時小工具還沒重排，先不能拖
+                                        let fresh = usable_monitors();
+                                        if compute_topology_fingerprint(&fresh) != monitor_fp {
+                                            view.notice = Some(
+                                                gallery_drop::NOTE_DISPLAY_CHANGED.to_string(),
+                                            );
+                                            return false;
+                                        }
+                                        monitors = fresh;
+                                        icon_watcher.request_refresh();
+                                    }
+                                    let occupied = occupied_rects(&widgets, None);
+                                    *view = gallery_drop.on_input(
+                                        input,
+                                        gallery_drop::clock_ms(process_started),
+                                        &gallery_drop::Surroundings {
+                                            monitors: &monitors,
+                                            occupied: &occupied,
+                                            desktop_icons: &desktop_icons,
+                                            reduce_motion:
+                                                deskkit_common::system_prefs::reduce_motion(),
+                                        },
+                                        &mut gallery_drop::WindowLayer {
+                                            ghost: &mut gallery_ghost,
+                                            preview: drop_preview.as_mut(),
+                                        },
+                                    );
+                                    gallery_drop::show_revealed(
+                                        &mut gallery_drop,
+                                        &widgets,
+                                        hidden_all,
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::ThumbnailsSettled(stats) => {
@@ -4528,6 +4628,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             paths: &removal_paths,
                                             reserved: ReservedKeys::collect(
                                                 &scenes.keep_keys(&persisted.enabled_widgets),
+                                                &[],
                                                 &removal_paths,
                                             ),
                                         };
@@ -4535,6 +4636,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             let _ = adder.add(&mut persisted, add);
                                         }
                                     }
+                                    // 剛從小工具庫拖到桌面：新實例放在放開的位置
+                                    // （沿用保留的小工具時也是，不回到它以前的位置）
+                                    gallery_drop.place_new_instance(
+                                        &mut persisted,
+                                        &previously_enabled,
+                                        &monitor_fp,
+                                    );
                                     // 清理指向已刪除自訂類別的殘留覆寫（含暫時未載入套件）
                                     deskkit_common::sanitize_categories(
                                         &mut persisted.custom_categories,
@@ -4602,6 +4710,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut widget_notes,
                                             &weather_tx,
                                         );
+                                        gallery_drop::place_landed_widget(
+                                            &gallery_drop,
+                                            &mut widgets,
+                                        );
                                         last_telemetry_ts = 0;
                                     } else {
                                         for w in &mut widgets {
@@ -4658,7 +4770,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             .map(str::to_string);
                                         if hidden_all {
                                             w.window.hide();
-                                        } else {
+                                        } else if !gallery_drop.holds(w.id()) {
                                             w.window.show_no_activate();
                                         }
                                         w.animator.snap_to_full_opacity();
@@ -4762,11 +4874,43 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                             }
                         }
+                        // 拖移不會留到管理中心關閉之後：收掉分身，剛放下的小工具立即顯示
+                        {
+                            let occupied = occupied_rects(&widgets, None);
+                            gallery_drop.finish(
+                                gallery_drop::clock_ms(process_started),
+                                &gallery_drop::Surroundings {
+                                    monitors: &monitors,
+                                    occupied: &occupied,
+                                    desktop_icons: &desktop_icons,
+                                    reduce_motion: deskkit_common::system_prefs::reduce_motion(),
+                                },
+                                &mut gallery_drop::WindowLayer {
+                                    ghost: &mut gallery_ghost,
+                                    preview: drop_preview.as_mut(),
+                                },
+                            );
+                            gallery_drop::show_revealed(&mut gallery_drop, &widgets, hidden_all);
+                        }
+                        drop(gallery_ghost.take());
                         // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
                         deskkit_common::purge_staged_removed_fonts(&fonts_root);
-                        // 小工具庫的縮圖沙盒、離屏資源與磁碟快取工作者在這裡釋放，
+                        // 預覽的沙盒、離屏資源、走勢歷史與頻道租約在這裡釋放，
                         // 再整理堆積，讓 Private Bytes 回到開啟前的水準（`FP-15`）
-                        drop(thumb_host);
+                        if let Some(th) = thumb_host.take() {
+                            let stats = th.stats();
+                            drop(th);
+                            sync_telemetry_worker(&worker, &widgets);
+                            tracing::info!(
+                                rendered = stats.rendered,
+                                unchanged = stats.unchanged,
+                                sandbox_loads = stats.sandbox_loads,
+                                peak_live = stats.peak_live,
+                                remaining_sandboxes = live_thumbs::live_sandbox_count(),
+                                remaining_channels = live_thumbs::preview_channels().len(),
+                                "小工具庫即時預覽已釋放"
+                            );
+                        }
                         let _ = deskkit_desktop::health_monitor::compact_process_heap();
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
                         release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
@@ -5245,6 +5389,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             active_theme,
             sonoma_fade,
             peeking,
+            false,
             &mut dummy_w,
             &mut dummy_d,
         );
@@ -5280,6 +5425,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 weather_tx: &weather_tx,
                 locked,
                 hidden_all,
+                held: None,
             };
             run_stack_upkeep(
                 ctx,
@@ -5583,6 +5729,8 @@ fn step_desktop_widgets_frame(
     active_theme: ThemeMode,
     sonoma_fade: bool,
     peeking: bool,
+    // 從小工具庫拖移中：落點框由拖移控制
+    gallery_dragging: bool,
     dummy_w: &mut Vec<u64>,
     dummy_d: &mut Vec<u64>,
 ) -> (bool, Option<String>) {
@@ -5684,7 +5832,7 @@ fn step_desktop_widgets_frame(
                 ),
             }
         }
-    } else if let Some(preview) = drop_preview.as_mut() {
+    } else if let Some(preview) = drop_preview.as_mut().filter(|_| !gallery_dragging) {
         preview.hide();
     }
 
@@ -6098,6 +6246,36 @@ fn apply_widget_update(
     }
 }
 
+/// 以即時預覽沙盒產生一張小工具圖片（小工具庫的卡片與拖移分身共用；第一次使用時建立預覽宿主）。
+fn render_live_thumbnail(
+    thumb_host: &mut Option<live_thumbs::ThumbnailHost>,
+    (gpu, wasm_host, wallpaper): (
+        &SharedGpuDevice,
+        &WasmComponentHost,
+        Option<&WallpaperBlurCache>,
+    ),
+    (registry, worker, widgets): (&PackageRegistry, &TelemetryWorker, &[ActiveWidget]),
+    configs_dir: &Path,
+    request: &mut deskkit_render::ManagerThumbnailRequest,
+) {
+    let host = thumb_host.get_or_insert_with(|| {
+        let data_dir = configs_dir.parent().unwrap_or(configs_dir);
+        live_thumbs::remove_legacy_disk_cache(data_dir.join("cache").join("thumbnails"));
+        let mut host =
+            live_thumbs::ThumbnailHost::new(gpu, data_dir, live_thumbs::MAX_LIVE_SANDBOXES);
+        host.reload_custom_fonts(&imported_font_paths(&fonts_root_for(configs_dir)));
+        host
+    });
+    let now_ms = current_unix_ms();
+    if host.wants_feed(now_ms) {
+        host.observe(live_thumbs::LiveFeed::from_desktop(worker, widgets, now_ms));
+    }
+    host.render(gpu, wasm_host, registry, wallpaper, request);
+    if host.take_channels_changed() {
+        sync_telemetry_worker(worker, widgets);
+    }
+}
+
 /// 安全模式暫停載入此已啟用的第三方小工具（`FP-18`；已逐一允許的不算）。
 fn safe_mode_paused(pkg: &InstalledWidgetPackage, enabled: bool) -> bool {
     enabled
@@ -6291,7 +6469,11 @@ fn build_manager_input(
             )
         }),
         recovery_notice: crash_recovery::manager_notice(),
-        stacks: stack_desktop::manager_stack_views(registry, persisted, widget_notes),
+        stacks: stack_desktop::manager_stack_views(
+            registry,
+            (persisted, configs_dir),
+            widget_notes,
+        ),
         // 重新開啟管理中心時的「已解散堆疊 · 復原」由第一次 `QueryStacks` 帶入
         stack_undo: None,
         update: deskkit_render::ManagerUpdateView::default(),
@@ -6302,13 +6484,13 @@ fn build_manager_input(
 /// 記錄一輪縮圖產生的量測結果（開啟到第一個畫格、到全部完成、記憶體增加量）。
 fn log_thumbnail_stats(
     stats: &deskkit_render::ManagerThumbnailStats,
-    host: Option<&thumbnails::ThumbnailHost>,
+    host: Option<&live_thumbs::ThumbnailHost>,
     private_at_open: u64,
     private_now: u64,
 ) {
-    let instances = host.map_or(0, thumbnails::ThumbnailHost::instance_count);
+    let instances = host.map_or(0, live_thumbs::ThumbnailHost::instance_count);
     let counts = host
-        .map(thumbnails::ThumbnailHost::stats)
+        .map(live_thumbs::ThumbnailHost::stats)
         .unwrap_or_default();
     #[allow(clippy::cast_precision_loss)]
     let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
@@ -6323,8 +6505,8 @@ fn log_thumbnail_stats(
         rendered = stats.rendered,
         render_ms = stats.render_time.as_millis(),
         longest_batch_ms = stats.longest_batch.as_millis(),
-        disk_hits = counts.disk_hits,
-        sandbox_renders = counts.sandbox_renders,
+        sandbox_renders = counts.rendered,
+        unchanged = counts.unchanged,
         sandbox_loads = counts.sandbox_loads,
         gpu_bitmaps = stats.gpu_bitmaps,
         gpu_kib = stats.gpu_bytes / 1024,
@@ -6335,15 +6517,6 @@ fn log_thumbnail_stats(
         private_delta_mib = format!("{delta_mib:+.1}"),
         "小工具庫縮圖已全部產生"
     );
-}
-
-/// 小工具庫縮圖的磁碟快取資料夾（`%LOCALAPPDATA%\DeskKit\cache\thumbnails`，與設定資料夾同層）。
-fn thumbnail_cache_dir(configs_dir: &Path) -> PathBuf {
-    configs_dir
-        .parent()
-        .unwrap_or(configs_dir)
-        .join("cache")
-        .join("thumbnails")
 }
 
 /// 套件內容標記（版本、`manifest.toml` 雜湊、`.cwasm` 大小與修改時間）：重新安裝或升級時改變，
@@ -7567,11 +7740,15 @@ fn render_manager_previews(
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
             }
         }
-        // 「登入後預覽」標示：假設 AI 使用量還沒登入
+        // 示意樣本的標示：假設 AI 使用量還沒登入、天氣與股票還沒有資料
         if name.contains("sample") {
             for thumb in &mut overlay.thumbnails {
                 if let Ok(image) = &mut thumb.result {
-                    image.sample = thumb.widget_id == "com.deskkit.ai-usage";
+                    image.sample = match thumb.widget_id.as_str() {
+                        "com.deskkit.ai-usage" => ThumbnailSample::SignedOut,
+                        "com.deskkit.weather" | "com.deskkit.stocks" => ThumbnailSample::NoData,
+                        _ => ThumbnailSample::None,
+                    };
                 }
             }
         }
@@ -8883,6 +9060,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         ("compare_820", category("system", in_window(820.0, 580.0))),
         (
+            "drag_cancel",
+            ManagerPreviewOverlay {
+                drag_cancel_area: true,
+                ..category("system", in_window(1000.0, 720.0))
+            },
+        ),
+        (
             "compare_small_820",
             ManagerPreviewOverlay {
                 shelf_compare_size: Some(WidgetSize::Small2x2),
@@ -8916,6 +9100,10 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             category("ai-tools", in_window(1000.0, 1000.0)),
         ),
         ("sample_820", category("ai-tools", in_window(820.0, 1000.0))),
+        (
+            "sample_life_820",
+            category("life-finance", in_window(820.0, 1000.0)),
+        ),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (
@@ -11006,6 +11194,8 @@ struct InstalledApplyEnv<'a> {
     weather_tx: &'a mpsc::Sender<LiveUpdate>,
     locked: bool,
     hidden_all: bool,
+    /// 剛拖到桌面、等分身到位才顯示的小工具（[`gallery_drop::GalleryDrop::held`]）
+    held: Option<&'a str>,
 }
 
 /// 背景安裝成功後在 UI 執行緒套用：重新載入信任紀錄、啟用新套件、重新探索並差異重建小工具、保存佈局。
@@ -11061,7 +11251,7 @@ fn reload_and_rebuild(
         w.window.set_locked(env_.locked);
         if env_.hidden_all {
             w.window.hide();
-        } else {
+        } else if env_.held != Some(w.id()) {
             w.window.show_no_activate();
         }
         w.dirty = true;

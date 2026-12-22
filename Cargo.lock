@@ -361,7 +361,6 @@ dependencies = [
  "deskkit-render",
  "deskkit-runtime",
  "deskkit-telemetry",
- "miniz_oxide",
  "serde",
  "serde_json",
  "tracing",

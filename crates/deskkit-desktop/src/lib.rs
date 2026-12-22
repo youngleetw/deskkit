@@ -10,6 +10,8 @@ pub mod desktop_icon_events;
 pub mod desktop_icons;
 pub mod dpapi;
 pub mod drop_preview;
+pub mod gallery_drag;
+pub mod ghost_window;
 pub mod grid;
 pub mod health_monitor;
 pub mod host;
@@ -50,6 +52,11 @@ pub use desktop_icons::{
 };
 pub use dpapi::WindowsDpapiCipher;
 pub use drop_preview::{DropPreviewWindow, stack_drop_preview_bgra};
+pub use gallery_drag::{
+    CancelReason, DRAG_THRESHOLD_DIP, DragCommand, DragEnv, DragEvent, DragItem, DropResult,
+    DropState, GalleryDrag, GrabPoint, MANAGER_DRAG_OPACITY, exceeds_drag_threshold,
+};
+pub use ghost_window::{GhostPicture, GhostWindow, apply_window_command};
 pub use grid::{GridConfig, RectI32};
 pub use health_monitor::{
     HealthStatus, ProcessHealthLimits, ProcessHealthSnapshot, evaluate_process_health,

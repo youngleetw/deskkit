@@ -16,7 +16,8 @@ use deskkit_common::{InstanceKey, ThemeMode, WidgetSize, package_of};
 use deskkit_desktop::PersistedLayout;
 use deskkit_render::{
     HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerCenterInput, ManagerInstanceAdd,
-    ManagerPreviewFocus, ManagerPreviewOverlay, manager_instance_mode,
+    ManagerPreviewFocus, ManagerPreviewOverlay, manager_instance_labels, manager_instance_mode,
+    manager_instance_name,
 };
 
 use crate::removal::{self, RemovalPaths};
@@ -38,6 +39,51 @@ pub fn instance_count_of(persisted: &PersistedLayout, package: &str) -> usize {
     )
 }
 
+/// 實例給使用者看的名稱，與管理中心側邊欄相同：卡片顯示的內容；桌面上有同名的才加分辨文字
+/// （「記憶體 2」「記憶體 4×2」）。找不到套件時用套件識別。會讀設定檔，不要每個影格呼叫。
+pub fn desktop_name(
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+    configs_dir: &Path,
+    key: &str,
+) -> String {
+    let package = package_of(key);
+    let Some(pkg) = registry.get(package) else {
+        return package.to_string();
+    };
+    let manifest = &pkg.manifest;
+    let defaults = manifest.default_config_map();
+    let has_modes = manager_instance_mode(manifest, &defaults).is_some();
+    let name_of = |key: &str| {
+        if !has_modes {
+            return manifest.widget.name.clone();
+        }
+        // 模式不是機密：不需要解密其他欄位
+        persist::flush_path(&configs_dir.join(format!("{key}.toml")));
+        let values = load_instance_config_state(configs_dir, manifest, key, None).values;
+        manager_instance_name(manifest, &values)
+    };
+    let mut same: Vec<InstanceKey> = persisted
+        .enabled_widgets
+        .iter()
+        .filter_map(|k| InstanceKey::parse(k))
+        .filter(|k| k.package() == package)
+        .collect();
+    same.sort_by_key(InstanceKey::index);
+    let keys: Vec<String> = same.iter().map(ToString::to_string).collect();
+    let Some(at) = keys.iter().position(|k| k == key) else {
+        return name_of(key);
+    };
+    let rows: Vec<(String, WidgetSize)> = keys
+        .iter()
+        .map(|key| {
+            let size = persisted.widget_sizes.get(key).copied();
+            (name_of(key), size.unwrap_or(manifest.widget.default_size))
+        })
+        .collect();
+    manager_instance_labels(&rows).swap_remove(at)
+}
+
 /// 不在桌面上、但不可配給新實例的鍵。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReservedKeys {
@@ -48,10 +94,12 @@ pub struct ReservedKeys {
 }
 
 impl ReservedKeys {
-    /// `kept` 為啟用中與各情境用到的實例鍵。
-    pub fn collect(kept: &[String], paths: &RemovalPaths) -> Self {
+    /// `kept` 為啟用中與各情境用到的實例鍵；`retained` 為另外要保留的實例（例如升級時留下、可能還沒有
+    /// 設定檔的），與磁碟上保留的實例相同：加入同模式的小工具時會沿用，配置新鍵時最後才用到。
+    pub fn collect(kept: &[String], retained: &[String], paths: &RemovalPaths) -> Self {
         let in_scenes: BTreeSet<String> = kept.iter().cloned().collect();
         let mut on_disk = removal::extra_instance_keys_on_disk(paths);
+        on_disk.extend(retained.iter().cloned());
         on_disk.retain(|key| !in_scenes.contains(key));
         Self { in_scenes, on_disk }
     }
@@ -413,7 +461,7 @@ pub fn preview_desktop(base: &ManagerCenterInput, count: usize) -> ManagerCenter
             }
             deskkit_render::ManagerStackMember {
                 key: entry.instance_key.clone(),
-                name: entry.display_name().into_owned(),
+                name: manager_instance_name(&entry.manifest, &entry.config_values),
                 available: true,
                 reason: None,
             }
@@ -539,7 +587,7 @@ pub fn preview_shots(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::path::PathBuf;
 
     use deskkit_common::WidgetToneConfig;
@@ -547,10 +595,10 @@ mod tests {
 
     use super::*;
 
-    const PACKAGE: &str = "com.example.multi";
+    pub const PACKAGE: &str = "com.example.multi";
 
     /// 臨時資料夾中一個有兩種模式的小工具。
-    fn fixture(tag: &str) -> (PathBuf, PackageRegistry, RemovalPaths) {
+    pub fn fixture(tag: &str) -> (PathBuf, PackageRegistry, RemovalPaths) {
         let root =
             std::env::temp_dir().join(format!("deskkit-instances-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -614,7 +662,7 @@ default = ""
         (root, registry, paths)
     }
 
-    fn adder<'a>(
+    pub fn adder<'a>(
         registry: &'a PackageRegistry,
         paths: &'a RemovalPaths,
         kept: &[&str],
@@ -623,11 +671,11 @@ default = ""
         InstanceAdder {
             registry,
             paths,
-            reserved: ReservedKeys::collect(&kept, paths),
+            reserved: ReservedKeys::collect(&kept, &[], paths),
         }
     }
 
-    fn request(mode: &str) -> ManagerInstanceAdd {
+    pub fn request(mode: &str) -> ManagerInstanceAdd {
         ManagerInstanceAdd {
             package: PACKAGE.to_string(),
             size: WidgetSize::Small2x2,
@@ -640,7 +688,7 @@ default = ""
         InstanceKey::new(PACKAGE, n).expect("key").to_string()
     }
 
-    fn write_config(paths: &RemovalPaths, key: &str, body: &str) {
+    pub fn write_config(paths: &RemovalPaths, key: &str, body: &str) {
         fs::write(paths.configs_dir.join(format!("{key}.toml")), body).expect("config");
     }
 
@@ -695,6 +743,47 @@ default = ""
         );
         assert_eq!(adder.add(&mut persisted, &request("cpu")), None);
         assert_eq!(adder.duplicate(&mut persisted, PACKAGE), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn names_match_the_card_and_only_repeated_ones_get_a_number_or_size() {
+        let (root, registry, paths) = fixture("names");
+        for n in [2, 4, 5] {
+            write_config(&paths, &key(n), "[values]\nmode = \"memory\"\n");
+        }
+        let mut persisted = PersistedLayout {
+            enabled_widgets: vec![key(4), PACKAGE.into(), key(2)],
+            ..PersistedLayout::default()
+        };
+        let name = |persisted: &PersistedLayout, key: &str| {
+            desktop_name(&registry, persisted, &paths.configs_dir, key)
+        };
+        assert_eq!(name(&persisted, PACKAGE), "處理器");
+        assert_eq!(name(&persisted, &key(2)), "記憶體 1");
+        assert_eq!(name(&persisted, &key(4)), "記憶體 2");
+        persisted.widget_sizes.insert(key(4), WidgetSize::Medium4x2);
+        assert_eq!(name(&persisted, &key(4)), "記憶體 4×2");
+        // 不在桌面上的、找不到套件的
+        assert_eq!(name(&persisted, &key(5)), "記憶體");
+        assert_eq!(name(&persisted, "com.example.gone#2"), "com.example.gone");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retained_keys_from_elsewhere_are_reused_or_avoided() {
+        let (root, registry, paths) = fixture("with-retained");
+        let mut adder = adder(&registry, &paths, &[PACKAGE, &key(4)]);
+        adder.reserved =
+            ReservedKeys::collect(&[PACKAGE.into(), key(4)], &[key(2), key(4)], &paths);
+        let mut persisted = PersistedLayout {
+            enabled_widgets: vec![PACKAGE.into()],
+            ..PersistedLayout::default()
+        };
+        // 模式不同：避開保留的 #2 與情境的 #4；模式相同（預設）：沿用 #2，不沿用情境的
+        assert_eq!(adder.add(&mut persisted, &request("memory")), Some(key(3)));
+        assert_eq!(adder.add(&mut persisted, &request("cpu")), Some(key(2)));
+        assert_eq!(adder.add(&mut persisted, &request("cpu")), Some(key(5)));
         let _ = fs::remove_dir_all(root);
     }
 
