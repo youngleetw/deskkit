@@ -15,8 +15,9 @@ use std::fmt;
 
 use crate::widget_id::check_widget_id;
 
-/// 同一小工具最多可同時放幾個（避免誤觸連點把桌面塞滿）。
-pub const MAX_INSTANCES_PER_WIDGET: u16 = 9;
+/// 實例序號的上限。使用上等同不限數量（桌面放不下這麼多），只用來限制損毀或惡意版面檔的
+/// 序號範圍，並讓「逐一清除所有序號」之類的迴圈有界。
+pub const MAX_INSTANCES_PER_WIDGET: u16 = 999;
 
 /// 套件 ID 與實例序號之間的分隔字元。
 pub const INSTANCE_SEPARATOR: char = '#';
@@ -54,7 +55,7 @@ impl InstanceKey {
         match key.split_once(INSTANCE_SEPARATOR) {
             None => Self::primary(key),
             Some((package, suffix)) => {
-                // 只接受 2..=9 的十進位數字、不允許前導零與正負號：同一實例只有一種寫法
+                // 只接受 2..=上限的十進位數字、不允許前導零與正負號：同一實例只有一種寫法
                 if suffix.is_empty()
                     || suffix.starts_with('0')
                     || !suffix.bytes().all(|b| b.is_ascii_digit())
@@ -124,6 +125,30 @@ pub fn next_free_index(used: impl IntoIterator<Item = u16>) -> Option<u16> {
     (2..=MAX_INSTANCES_PER_WIDGET).find(|n| !used.contains(n))
 }
 
+/// 為套件分配一個未使用的實例鍵：沒有任何實例時是無後綴的鍵，之後為 `#2`、`#3`…
+/// 模式與尺寸不影響分配，同模式同尺寸也能重複放置。
+///
+/// `existing_keys` 應包含停用中但仍保留設定的實例，否則會分到它們的鍵。套件 ID 不合法或序號用完時
+/// 回傳 `None`。
+#[must_use]
+pub fn allocate_instance_key<'a>(
+    package_id: &str,
+    existing_keys: impl IntoIterator<Item = &'a str>,
+) -> Option<InstanceKey> {
+    let used: Vec<u16> = existing_keys
+        .into_iter()
+        .filter_map(InstanceKey::parse)
+        .filter(|key| key.package() == package_id)
+        .map(|key| key.index())
+        .collect();
+    let index = if used.contains(&1) {
+        next_free_index(used)?
+    } else {
+        1
+    };
+    InstanceKey::new(package_id, index)
+}
+
 /// 同一小工具已佔用的實例數：第一個實例的位置永遠保留（停用時也保留它的設定），再加上啟用中的
 /// 其他實例。管理中心與桌面右鍵選單共用這個規則判斷是否已達 [`MAX_INSTANCES_PER_WIDGET`]。
 #[must_use]
@@ -171,7 +196,8 @@ mod tests {
             "com.deskkit.weather#1",
             "com.deskkit.weather#02",
             "com.deskkit.weather#+3",
-            "com.deskkit.weather#10",
+            "com.deskkit.weather#1000",
+            "com.deskkit.weather#65537",
             "com.deskkit.weather#2#3",
             "com.deskkit.weather#x",
             "#2",
@@ -200,6 +226,27 @@ mod tests {
         // 到上限才補空號
         assert_eq!(next_free_index([1, 3, MAX_INSTANCES_PER_WIDGET]), Some(2));
         assert_eq!(next_free_index(1..=MAX_INSTANCES_PER_WIDGET), None);
+    }
+
+    #[test]
+    fn allocates_many_instances_of_the_same_package() {
+        let mut keys: Vec<String> = Vec::new();
+        for n in 1..=100u16 {
+            let key = allocate_instance_key("com.deskkit.time", keys.iter().map(String::as_str))
+                .expect("free key");
+            assert_eq!(key.index(), n);
+            assert_eq!(InstanceKey::parse(&key.to_string()), Some(key.clone()));
+            keys.push(key.to_string());
+        }
+        assert_eq!(keys[0], "com.deskkit.time");
+        assert_eq!(keys[11], "com.deskkit.time#12");
+        // 其他套件的實例不影響分配；主鍵空著時優先使用
+        let others = ["com.deskkit.time#2", "com.deskkit.power"];
+        assert_eq!(
+            allocate_instance_key("com.deskkit.time", others).map(|k| k.to_string()),
+            Some("com.deskkit.time".to_string())
+        );
+        assert_eq!(allocate_instance_key("Bad ID", []), None);
     }
 
     #[test]

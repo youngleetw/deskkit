@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use crate::WidgetSize;
-use crate::family::registry::{FAMILIES, FAMILY_OTHER, family_of_package};
+use crate::family::registry::{FAMILIES, FAMILY_OTHER, MODE_CONFIG_KEY, resolve_variant};
 use crate::instance::package_of;
 
 /// 呼叫端從版面（`PersistedLayout`）與設定檔組裝出的單一實例原始事實。
@@ -54,7 +54,7 @@ pub struct WidgetInstance {
     pub options: BTreeMap<String, String>,
 }
 
-/// 由事實組裝契約實例：家族／款式經註冊表推導；未知套件歸入 `other`／`None`，
+/// 由事實組裝契約實例：家族／款式經註冊表與實例設定的 [`MODE_CONFIG_KEY`] 推導；未知套件歸入 `other`／`None`，
 /// 所有欄位原樣保留（零遺失）。
 #[must_use]
 pub fn build_instances(facts: &[InstanceFacts]) -> Vec<WidgetInstance> {
@@ -62,8 +62,9 @@ pub fn build_instances(facts: &[InstanceFacts]) -> Vec<WidgetInstance> {
         .iter()
         .map(|fact| {
             let package = package_of(fact.instance_key);
-            let (family_id, variant_id) = match family_of_package(package) {
-                Some((family, variant)) => (family.id.to_string(), Some(variant.id.to_string())),
+            let mode = fact.options.get(MODE_CONFIG_KEY).map(String::as_str);
+            let (family_id, variant_id) = match resolve_variant(package, mode) {
+                Some(variant) => (variant.family_id.to_string(), Some(variant.id.to_string())),
                 None => (FAMILY_OTHER.id.to_string(), None),
             };
             WidgetInstance {
@@ -137,7 +138,7 @@ mod tests {
         let weather = &built[0];
         assert_eq!(weather.instance_id, "com.deskkit.weather");
         assert_eq!(weather.family_id, "weather");
-        assert_eq!(weather.variant_id.as_deref(), Some("weather"));
+        assert_eq!(weather.variant_id.as_deref(), Some("forecast"));
         assert_eq!(weather.package_id, "com.deskkit.weather");
         assert_eq!(weather.size, Some(WidgetSize::Medium4x2));
         assert!(weather.enabled);
@@ -153,6 +154,20 @@ mod tests {
         assert_eq!(todo.variant_id.as_deref(), Some("todo"));
         assert_eq!(todo.package_id, "com.deskkit.notes-todo");
         assert!(!todo.enabled);
+    }
+
+    #[test]
+    fn build_instances_同套件的實例依設定區分模式() {
+        let mut cpu = make("com.deskkit.system-monitor", true);
+        cpu.options
+            .insert(MODE_CONFIG_KEY.to_string(), "cpu".to_string());
+        let mut gpu = make("com.deskkit.system-monitor#2", true);
+        gpu.options
+            .insert(MODE_CONFIG_KEY.to_string(), "gpu".to_string());
+        let built = build_instances(&[cpu, gpu, make("com.deskkit.system-monitor#3", true)]);
+        let modes: Vec<Option<&str>> = built.iter().map(|i| i.variant_id.as_deref()).collect();
+        assert_eq!(modes, [Some("cpu"), Some("gpu"), Some("overview")]);
+        assert!(built.iter().all(|i| i.family_id == "hardware-performance"));
     }
 
     #[test]
@@ -173,8 +188,8 @@ mod tests {
 
     #[test]
     fn sort_by_family_依註冊表順序且穩定() {
-        // 亂序輸入：weather（第 7 家族）、clock-lunar（date-time 第 4）、unknown（other 最後）、
-        // hardware-performance 兩個款式（依款式 ID 字母序：cpu-cores < overview）
+        // 亂序輸入：weather（第 7 家族）、clock（date-time 第 4）、unknown（other 最後）、
+        // hardware-performance 兩個款式（依款式 ID 字母序：cpu < overview）
         let facts = [
             make("com.deskkit.weather", true),
             make("com.deskkit.clock", true),

@@ -1,7 +1,7 @@
 //! 小工具類別標籤與使用者自訂類別模型（純資料與驗證邏輯，無 Win32 相依）。
 //!
 //! 支援：
-//! - 內建標準類別（`系統監測`、`電力裝置`、`時間效率`、`生活與工作`、`未分類`）
+//! - 內建標準類別：10 個官方類別（與 [`crate::family::registry::FAMILIES`] 一一對應）與 `未分類`
 //! - `manifest.toml` 的選填 `[widget].category` 欄位（省略時自動依官方套件 ID 推斷）
 //! - 使用者自訂類別（新增、改名、刪除）與單一小工具的類別覆寫（向下相容持久化於 `layout.json`）
 
@@ -13,6 +13,8 @@ use std::hash::BuildHasher;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::family::registry::family_of_package;
+
 /// 類別顯示名稱長度上限（字元）。
 pub(crate) const MAX_CATEGORY_NAME_CHARS: usize = 16;
 /// 使用者自訂類別數量上限（確保管理中心篩選列與設定列維持簡潔排版）。
@@ -20,12 +22,24 @@ pub const MAX_CUSTOM_CATEGORIES: usize = 12;
 
 /// 內建類別識別鍵：系統監測。
 pub(crate) const CATEGORY_SYSTEM: &str = "system";
-/// 內建類別識別鍵：電力裝置。
+/// 內建類別識別鍵：磁碟與網路。
+pub(crate) const CATEGORY_STORAGE: &str = "storage";
+/// 內建類別識別鍵：電力與裝置。
 pub(crate) const CATEGORY_POWER: &str = "power";
-/// 內建類別識別鍵：時間效率。
+/// 內建類別識別鍵：日期與時間。
 pub(crate) const CATEGORY_TIME: &str = "time";
-/// 內建類別識別鍵：生活與工作。
+/// 內建類別識別鍵：專注與待辦。
+pub(crate) const CATEGORY_FOCUS: &str = "focus";
+/// 內建類別識別鍵：媒體與音效。
+pub(crate) const CATEGORY_MEDIA: &str = "media";
+/// 內建類別識別鍵：天氣與生活。
 pub(crate) const CATEGORY_LIFE: &str = "life";
+/// 內建類別識別鍵：財經市場。
+pub(crate) const CATEGORY_FINANCE: &str = "finance";
+/// 內建類別識別鍵：AI 與開發。
+pub(crate) const CATEGORY_AI: &str = "ai";
+/// 內建類別識別鍵：系統工具。
+pub(crate) const CATEGORY_TOOLS: &str = "tools";
 /// 內建類別識別鍵：未分類（第三方未指定或未知類別的後備）。
 pub const CATEGORY_OTHER: &str = "other";
 
@@ -41,32 +55,69 @@ pub struct BuiltinCategory {
 }
 
 /// 內建類別清單（依管理中心預設展示順序排列）。
-pub(crate) const BUILTIN_CATEGORIES: [BuiltinCategory; 5] = [
+pub(crate) const BUILTIN_CATEGORIES: [BuiltinCategory; 11] = [
     BuiltinCategory {
         id: CATEGORY_SYSTEM,
         name: "系統監測",
         color_hue: Some(211),
     },
     BuiltinCategory {
+        id: CATEGORY_STORAGE,
+        name: "磁碟與網路",
+        color_hue: Some(192),
+    },
+    BuiltinCategory {
         id: CATEGORY_POWER,
-        name: "電力裝置",
+        name: "電力與裝置",
         color_hue: Some(135),
     },
     BuiltinCategory {
         id: CATEGORY_TIME,
-        name: "時間效率",
+        name: "日期與時間",
         color_hue: Some(34),
     },
     BuiltinCategory {
+        id: CATEGORY_FOCUS,
+        name: "專注與待辦",
+        color_hue: Some(4),
+    },
+    BuiltinCategory {
+        id: CATEGORY_MEDIA,
+        name: "媒體與音效",
+        color_hue: Some(349),
+    },
+    BuiltinCategory {
         id: CATEGORY_LIFE,
-        name: "生活與工作",
+        name: "天氣與生活",
+        color_hue: Some(241),
+    },
+    BuiltinCategory {
+        id: CATEGORY_FINANCE,
+        name: "財經市場",
+        color_hue: Some(160),
+    },
+    BuiltinCategory {
+        id: CATEGORY_AI,
+        name: "AI 與開發",
         color_hue: Some(280),
+    },
+    BuiltinCategory {
+        id: CATEGORY_TOOLS,
+        name: "系統工具",
+        color_hue: Some(48),
     },
     BuiltinCategory {
         id: CATEGORY_OTHER,
         name: "未分類",
         color_hue: None,
     },
+];
+
+/// 改版前的內建類別顯示名稱 → 目前的識別鍵（舊 Manifest 可能以顯示名稱宣告類別）。
+const RENAMED_CATEGORIES: [(&str, &str); 3] = [
+    ("電力裝置", CATEGORY_POWER),
+    ("時間效率", CATEGORY_TIME),
+    ("生活與工作", CATEGORY_LIFE),
 ];
 
 /// 自訂類別循環使用的 Apple 質感色相表（建立新類別時自動分配）。
@@ -154,48 +205,33 @@ pub fn find_builtin_category(key_or_name: &str) -> Option<BuiltinCategory> {
     if trimmed.is_empty() {
         return None;
     }
+    let key = RENAMED_CATEGORIES
+        .iter()
+        .find(|(old_name, _)| *old_name == trimmed)
+        .map_or(trimmed, |(_, id)| *id);
     BUILTIN_CATEGORIES
         .iter()
         .copied()
-        .find(|c| c.id.eq_ignore_ascii_case(trimmed) || c.name == trimmed)
+        .find(|c| c.id.eq_ignore_ascii_case(key) || c.name == key)
 }
 
-/// 依官方小工具 ID 推斷預設內建類別（向下相容尚未宣告 `category` 的舊版 Manifest）。
-#[must_use]
-pub(crate) fn infer_builtin_category(widget_id: &str) -> &'static str {
-    match widget_id {
-        "com.deskkit.system-usage"
-        | "com.deskkit.cpu-cores"
-        | "com.deskkit.memory"
-        | "com.deskkit.gpu-monitor"
-        | "com.deskkit.disk-activity"
-        | "com.deskkit.storage"
-        | "com.deskkit.top-processes"
-        | "com.deskkit.network-status" => CATEGORY_SYSTEM,
-        "com.deskkit.battery" | "com.deskkit.device-battery" => CATEGORY_POWER,
-        "com.deskkit.clock"
-        | "com.deskkit.calendar"
-        | "com.deskkit.countdown"
-        | "com.deskkit.time-progress"
-        | "com.deskkit.pomodoro" => CATEGORY_TIME,
-        "com.deskkit.notes-todo"
-        | "com.deskkit.quick-actions"
-        | "com.deskkit.launcher"
-        | "com.deskkit.media-player"
-        | "com.deskkit.weather"
-        | "com.deskkit.stocks"
-        | "com.deskkit.ai-usage" => CATEGORY_LIFE,
-        _ => CATEGORY_OTHER,
-    }
+/// 官方小工具（含整併前的舊套件 ID）的內建類別；非官方套件為 `None`。
+fn official_category(widget_id: &str) -> Option<&'static str> {
+    family_of_package(widget_id).map(|(family, _)| family.category_id)
 }
 
 /// 決定小工具在沒有使用者覆寫時的預設類別識別鍵。
+///
+/// 官方套件一律以註冊表為準（舊 Manifest 仍宣告改版前較粗的類別），其餘依 Manifest 宣告。
 #[must_use]
 pub fn default_category_for<'a>(
     widget_id: &str,
     manifest_category: &str,
     custom_categories: &'a [CustomCategory],
 ) -> &'a str {
+    if let Some(official) = official_category(widget_id) {
+        return official;
+    }
     if let Some(builtin) = find_builtin_category(manifest_category) {
         return builtin.id;
     }
@@ -208,7 +244,7 @@ pub fn default_category_for<'a>(
             return custom.id.as_str();
         }
     }
-    infer_builtin_category(widget_id)
+    CATEGORY_OTHER
 }
 
 /// 計算某小工具目前生效的類別識別鍵（優先使用使用者覆寫；若該覆寫指向已刪除的自訂類別則退回預設）。
@@ -260,7 +296,7 @@ pub fn resolve_category_descriptor(
     }
 }
 
-/// 列出所有可用類別（內建前 4 類 → 使用者自訂類別 → 未分類），供管理中心篩選與設定使用。
+/// 列出所有可用類別（官方類別 → 使用者自訂類別 → 未分類），供管理中心篩選與設定使用。
 #[must_use]
 pub fn all_category_descriptors(custom_categories: &[CustomCategory]) -> Vec<CategoryDescriptor> {
     let mut out = Vec::with_capacity(BUILTIN_CATEGORIES.len() + custom_categories.len());
@@ -390,6 +426,9 @@ pub fn remove_custom_category<S: BuildHasher>(
 }
 
 /// 清洗從外部設定檔載入的自訂類別與小工具覆寫（移除非法、重複、超量與懸空參照）。
+///
+/// 自訂類別若與內建類別同名（例如使用者早已自建「磁碟與網路」），會併入該內建類別並改寫指向它的覆寫，
+/// 不遺失使用者的分類。
 pub fn sanitize_categories<S: BuildHasher>(
     custom_categories: &mut Vec<CustomCategory>,
     overrides: &mut HashMap<String, String, S>,
@@ -408,10 +447,13 @@ pub fn sanitize_categories<S: BuildHasher>(
         let Ok(name) = validate_category_name(&item.name) else {
             continue;
         };
-        if name == "全部"
-            || name.eq_ignore_ascii_case("all")
-            || find_builtin_category(&name).is_some()
-        {
+        if name == "全部" || name.eq_ignore_ascii_case("all") {
+            continue;
+        }
+        if let Some(builtin) = find_builtin_category(&name) {
+            for target in overrides.values_mut().filter(|target| **target == id) {
+                *target = builtin.id.to_string();
+            }
             continue;
         }
         let lower = name.to_lowercase();
@@ -437,19 +479,40 @@ mod tests {
 
     #[test]
     fn builtin_inference_covers_official_widgets_and_falls_back_to_other() {
+        let category =
+            |id: &str, manifest: &str| default_category_for(id, manifest, &[]).to_string();
+        // 每個官方家族對應同名的內建類別，順序一致
+        let official: Vec<&str> = BUILTIN_CATEGORIES.iter().map(|c| c.id).collect();
+        let families: Vec<&str> = crate::family::registry::FAMILIES
+            .iter()
+            .map(|f| f.category_id)
+            .collect();
+        assert_eq!(official[..official.len() - 1], families[..]);
+        assert_eq!(category("com.deskkit.system-monitor", ""), CATEGORY_SYSTEM);
+        // 舊套件的 Manifest 仍宣告改版前的類別：以註冊表為準
+        assert_eq!(category("com.deskkit.storage", "system"), CATEGORY_STORAGE);
+        assert_eq!(category("com.deskkit.stocks", "life"), CATEGORY_FINANCE);
+        assert_eq!(category("com.example.thirdparty", ""), CATEGORY_OTHER);
+        // 第三方以舊顯示名稱宣告仍可對應
         assert_eq!(
-            infer_builtin_category("com.deskkit.system-usage"),
-            CATEGORY_SYSTEM
+            category("com.example.thirdparty", "時間效率"),
+            CATEGORY_TIME
         );
+    }
+
+    #[test]
+    fn sanitize_merges_custom_category_that_now_matches_a_builtin_name() {
+        let mut custom = vec![CustomCategory {
+            id: "custom:1".into(),
+            name: "磁碟與網路".into(),
+            color_hue: 10,
+        }];
+        let mut overrides = HashMap::from([("com.example.x".to_string(), "custom:1".to_string())]);
+        sanitize_categories(&mut custom, &mut overrides);
+        assert_eq!(custom.len(), 0);
         assert_eq!(
-            infer_builtin_category("com.deskkit.battery"),
-            CATEGORY_POWER
-        );
-        assert_eq!(infer_builtin_category("com.deskkit.clock"), CATEGORY_TIME);
-        assert_eq!(infer_builtin_category("com.deskkit.weather"), CATEGORY_LIFE);
-        assert_eq!(
-            infer_builtin_category("com.example.thirdparty"),
-            CATEGORY_OTHER
+            overrides.get("com.example.x").map(String::as_str),
+            Some(CATEGORY_STORAGE)
         );
     }
 
