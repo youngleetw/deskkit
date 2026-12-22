@@ -307,6 +307,10 @@ pub struct ManagerThumbnail {
     pub bgra_pixels: Vec<u8>,
     /// 卡片四周的陰影外擴邊（卡片 DIP，未乘縮圖比例）
     pub outset_dip: f32,
+    /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
+    pub revision: u64,
+    /// 內容是登入前的示意樣本：展示架在卡片外標示「登入後預覽」
+    pub sample: bool,
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
@@ -328,12 +332,42 @@ pub struct ManagerThumbnailRequest {
     pub pixels_per_dip: f32,
     /// 卡片四周保留給陰影的外擴邊（卡片 DIP）
     pub outset_dip: f32,
-    /// 以這組設定渲染（管理中心目前的設定值）
+    /// 以這組設定渲染（管理中心目前的設定值；展示架切換模式時 `mode` 已換成該模式）
     pub config_values: BTreeMap<String, String>,
+    /// 展示架選的模式（`None` 為小工具目前的設定；`config_values` 已套用）
+    pub mode: Option<String>,
+    /// 管理中心已有的同一張縮圖版次（每秒更新時填入）；內容沒變時宿主設 `unchanged`，不重繪也不填 `result`
+    pub known_revision: Option<u64>,
+    /// 宿主回報內容與 `known_revision` 相同
+    pub unchanged: bool,
     /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
     /// 宿主正在背景準備（讀取磁碟快取）：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
+}
+
+/// 要在桌面上新增的一個小工具實例（[`ManagerCenterResult::add_instances`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerInstanceAdd {
+    /// 套件 ID
+    pub package: String,
+    /// 卡片尺寸
+    pub size: WidgetSize,
+    /// 顯示模式（`mode` 設定值）；`None` 使用套件預設
+    pub mode: Option<String>,
+}
+
+/// 預覽圖用的一張已產生縮圖（[`ManagerPreviewOverlay::thumbnails`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagerPreviewThumbnail {
+    /// 套件 ID
+    pub widget_id: String,
+    /// 尺寸
+    pub size: WidgetSize,
+    /// 顯示模式；`None` 為小工具目前的設定
+    pub mode: Option<String>,
+    /// 縮圖或失敗原因
+    pub result: Result<ManagerThumbnail, String>,
 }
 
 /// 縮圖產生的量測結果（[`ManagerHostEvent::ThumbnailsSettled`]）。
@@ -594,8 +628,8 @@ pub struct ManagerCenterResult {
     pub uninstall_widget_ids: Vec<String>,
     /// 是否要求還原所有已移除的內建小工具
     pub restore_bundled: bool,
-    /// 要在桌面上「再加入一個」的小工具（套件 ID, 尺寸；`FP-30`）：宿主配置新的實例鍵
-    pub add_instances: Vec<(String, WidgetSize)>,
+    /// 要在桌面上「再加入一個」的小工具（`FP-30`）：宿主配置新的實例鍵
+    pub add_instances: Vec<ManagerInstanceAdd>,
     /// 更新後的全域小工具色調自訂設定
     pub widget_tone: WidgetToneConfig,
     /// 更新後的使用者自訂小工具類別清單
@@ -1409,7 +1443,7 @@ struct ManagerUiState {
     uninstall_widget_ids: Vec<String>,
     restore_bundled: bool,
     /// 「再加入一個」的待送出要求（`FP-30`）
-    add_instances: Vec<(String, WidgetSize)>,
+    add_instances: Vec<ManagerInstanceAdd>,
     /// 桌面上的 Smart Stack（`FP-70`；操作後先就地更新）
     stacks: Vec<ManagerStackView>,
     /// 「堆疊」群組待送出的變更
@@ -6008,8 +6042,8 @@ pub struct ManagerPreviewOverlay {
     pub focus: Option<ManagerPreviewFocus>,
     /// 小工具庫搜尋欄的內容
     pub gallery_query: String,
-    /// 已產生的縮圖 `(套件 ID, 尺寸, 結果)`；沒有列出的縮圖顯示為「載入中」的佔位框
-    pub thumbnails: Vec<(String, WidgetSize, Result<ManagerThumbnail, String>)>,
+    /// 已產生的縮圖；沒有列出的縮圖顯示為「載入中」的佔位框
+    pub thumbnails: Vec<ManagerPreviewThumbnail>,
     /// 小工具庫往下捲動的距離（DIP）
     pub content_scroll: f32,
     /// 側邊欄是否為「小工具庫」視圖（`false` = 預設「桌面中」）
@@ -6124,7 +6158,13 @@ impl ManagerPreviewFocus {
 /// 預覽圖的縮圖放進快取（`overlay.thumb_fade` 指定時同時開始淡入）。
 fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay) {
     // 同一小工具的每個實例都用這張縮圖（預覽用的示意資料，各實例設定相同）
-    for (widget_id, size, result) in &overlay.thumbnails {
+    for ManagerPreviewThumbnail {
+        widget_id,
+        size,
+        mode,
+        result,
+    } in &overlay.thumbnails
+    {
         let indices: Vec<usize> = ui
             .widgets
             .iter()
@@ -6133,7 +6173,7 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
             .map(|(i, _)| i)
             .collect();
         for w_idx in indices {
-            if let Some(key) = gallery_paint::thumb_key(ui, w_idx, *size) {
+            if let Some(key) = gallery_paint::thumb_key(ui, w_idx, *size, mode.as_deref()) {
                 if overlay.thumb_fade.is_some() && result.is_ok() {
                     ui.thumb_progress.start_fade(key.clone(), Instant::now());
                 }

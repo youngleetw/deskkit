@@ -24,8 +24,8 @@ use deskkit_common::{
     SystemSnapshot, ThemeMode, ThermalZone, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
 };
 use deskkit_render::{
-    ManagerCenterInput, ManagerThumbnail, ManagerThumbnailRequest, OffscreenRenderer, RenderError,
-    RenderPacket, SharedGpuDevice, manager_thumbnail_requests,
+    ManagerCenterInput, ManagerPreviewThumbnail, ManagerThumbnail, ManagerThumbnailRequest,
+    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, manager_thumbnail_requests,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
 
@@ -500,6 +500,8 @@ impl ThumbnailHost {
                     height_px: thumb.height_px,
                     bgra_pixels: thumb.bgra_pixels,
                     outset_dip: thumb.outset_dip,
+                    revision: 0,
+                    sample: false,
                 }));
                 return;
             }
@@ -713,6 +715,8 @@ impl ThumbnailHost {
             height_px: frame.height_px,
             bgra_pixels: frame.bgra_pixels,
             outset_dip: req.outset_dip,
+            revision: 0,
+            sample: false,
         })
     }
 }
@@ -775,9 +779,6 @@ fn instance_nodes(
     Ok(fresh)
 }
 
-/// 一張預覽圖要放進 [`deskkit_render::ManagerPreviewOverlay::thumbnails`] 的縮圖。
-pub type PreviewThumbnail = (String, WidgetSize, Result<ManagerThumbnail, String>);
-
 /// `--render-preview` 的縮圖：與實機相同的參數與產生方式（不使用磁碟快取），同一組參數只產生一次。
 pub struct PreviewThumbnails {
     wasm_host: WasmComponentHost,
@@ -813,7 +814,7 @@ impl PreviewThumbnails {
         gpu: &SharedGpuDevice,
         registry: &PackageRegistry,
         input: &ManagerCenterInput,
-    ) -> Vec<PreviewThumbnail> {
+    ) -> Vec<ManagerPreviewThumbnail> {
         manager_thumbnail_requests(input, PREVIEW_DPI_SCALE)
             .into_iter()
             .map(|mut req| {
@@ -846,7 +847,12 @@ impl PreviewThumbnails {
                         })
                         .clone()
                 };
-                (req.widget_id, req.size, result)
+                ManagerPreviewThumbnail {
+                    widget_id: req.widget_id,
+                    size: req.size,
+                    mode: req.mode,
+                    result,
+                }
             })
             .collect()
     }

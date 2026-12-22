@@ -16,10 +16,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use deskkit_common::{
-    CARD_CORNER_RADIUS_DIP, ThemeMode, WidgetSize, WidgetToneConfig,
+    CARD_CORNER_RADIUS_DIP, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig,
     family::registry::{
-        FAMILIES, FAMILY_OTHER, VARIANTS, family_of_package, search as registry_search,
-        variant_of_package,
+        FAMILIES, FAMILY_OTHER, MODE_CONFIG_KEY, VARIANTS, family_of_package,
+        search as registry_search, variant_of_package,
     },
 };
 
@@ -649,6 +649,38 @@ fn layout_cells(sizes: &[WidgetSize], width: f32) -> (Vec<ThumbCell>, f32) {
     (cells, y + BLOCK_PAD)
 }
 
+/// 展示架可切換的模式 `(mode 設定值, 顯示名稱)`，依 manifest 順序；只為舊設定保留的選項不列出。
+/// 沒有 `mode` 設定的套件為空。
+#[must_use]
+pub fn shelf_modes(manifest: &WidgetManifest) -> Vec<(String, String)> {
+    manifest
+        .config
+        .iter()
+        .find(|field| field.key == MODE_CONFIG_KEY)
+        .map(|field| {
+            field
+                .options
+                .iter()
+                .filter(|option| !option.legacy)
+                .map(|option| (option.value.clone(), option.label.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 以 `mode` 取代目前模式後的設定值（`None` 為原設定）：縮圖的鍵與宿主渲染都用這一份。
+#[must_use]
+pub fn config_for_mode(
+    values: &BTreeMap<String, String>,
+    mode: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut values = values.clone();
+    if let Some(mode) = mode {
+        values.insert(MODE_CONFIG_KEY.to_string(), mode.to_string());
+    }
+    values
+}
+
 /// 計算小工具庫清單的版面（`width` 為區塊寬度）。
 #[must_use]
 pub fn layout_gallery(items: &[GalleryItem], width: f32) -> GalleryLayout {
@@ -710,6 +742,10 @@ pub struct ThumbImage {
     pub pixels: Option<Vec<u8>>,
     /// 影像四周陰影外擴邊（DIP，已乘上縮圖比例）
     pub outset_dip: f32,
+    /// 宿主給的內容版次（見 [`super::ManagerThumbnail::revision`]）
+    pub revision: u64,
+    /// 登入前的示意樣本：卡片外標示「登入後預覽」
+    pub sample: bool,
 }
 
 /// 縮圖的狀態。
@@ -1383,6 +1419,8 @@ mod tests {
             height_px: 10,
             pixels: Some(vec![0; 400]),
             outset_dip: 7.2,
+            revision: 0,
+            sample: false,
         })
     }
 

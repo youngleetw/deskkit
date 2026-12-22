@@ -30,8 +30,8 @@ use super::search_field::{
 };
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
-    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, SpringVal, WindowRuntime,
-    compute_max_sidebar_scroll,
+    ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
+    SpringVal, WindowRuntime, compute_max_sidebar_scroll,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
@@ -181,12 +181,15 @@ pub fn thumb_state_from(result: Result<ManagerThumbnail, String>) -> ThumbState 
             height_px: t.height_px,
             pixels: Some(t.bgra_pixels),
             outset_dip: t.outset_dip * THUMB_SCALE,
+            revision: t.revision,
+            sample: t.sample,
         }),
         Err(reason) => ThumbState::Failed(reason),
     }
 }
 
-/// 管理中心在 `dpi_scale` 下開啟 `input` 時會向宿主要求的全部縮圖（每個小工具 × 支援尺寸，依清單順序）。
+/// 管理中心在 `dpi_scale` 下開啟 `input` 時會向宿主要求的全部縮圖（每個小工具 × 目前設定與每個模式 ×
+/// 支援尺寸，依清單順序）。
 ///
 /// 供預覽圖（`--render-preview`）先由宿主產生縮圖、再放進 [`super::ManagerPreviewOverlay::thumbnails`]，
 /// 與實機使用同一組參數（主題、高對比配色、像素密度、設定值）。
@@ -203,24 +206,36 @@ pub fn manager_thumbnail_requests(
         .iter()
         .flat_map(|entry| {
             let eff_font = entry.font_override.clone().or_else(|| global_font.clone());
-            entry
-                .manifest
-                .widget
-                .sizes
-                .iter()
-                .map(move |&size| ManagerThumbnailRequest {
-                    widget_id: entry.manifest.widget.id.clone(),
-                    size,
-                    theme: ui.theme,
-                    high_contrast: palette,
-                    tone: entry.tone_override.unwrap_or(ui.widget_tone),
-                    font_family: eff_font.clone(),
-                    pixels_per_dip: thumb_pixels_per_dip(size, ui.dpi_scale),
-                    outset_dip: THUMB_OUTSET_DIP,
-                    config_values: entry.config_values.clone(),
-                    result: None,
-                    pending: false,
-                })
+            let modes = std::iter::once(None).chain(
+                gallery::shelf_modes(&entry.manifest)
+                    .into_iter()
+                    .map(|(mode, _)| Some(mode)),
+            );
+            modes.flat_map(move |mode| {
+                let eff_font = eff_font.clone();
+                let config = gallery::config_for_mode(&entry.config_values, mode.as_deref());
+                entry
+                    .manifest
+                    .widget
+                    .sizes
+                    .iter()
+                    .map(move |&size| ManagerThumbnailRequest {
+                        widget_id: entry.manifest.widget.id.clone(),
+                        size,
+                        theme: ui.theme,
+                        high_contrast: palette,
+                        tone: entry.tone_override.unwrap_or(ui.widget_tone),
+                        font_family: eff_font.clone(),
+                        pixels_per_dip: thumb_pixels_per_dip(size, ui.dpi_scale),
+                        outset_dip: THUMB_OUTSET_DIP,
+                        config_values: config.clone(),
+                        mode: mode.clone(),
+                        known_revision: None,
+                        unchanged: false,
+                        result: None,
+                        pending: false,
+                    })
+            })
         })
         .collect()
 }
@@ -793,7 +808,11 @@ impl WindowRuntime<'_, '_> {
             .map(|e| e.instance_key.clone())
             .collect();
         self.clear_all_undos();
-        self.ui.add_instances.push((package, size));
+        self.ui.add_instances.push(ManagerInstanceAdd {
+            package,
+            size,
+            mode: None,
+        });
         self.ui.animating = true;
         self.emit_live_change();
         // 清單重新整理後多出來的那一個就是新實例：回報放置結果
@@ -829,7 +848,10 @@ impl WindowRuntime<'_, '_> {
                 .or_else(|| (!self.ui.widget_font.is_empty()).then(|| self.ui.widget_font.clone())),
             pixels_per_dip: thumb_pixels_per_dip(want.size, self.ui.dpi_scale),
             outset_dip: THUMB_OUTSET_DIP,
-            config_values: entry.config_values.clone(),
+            config_values: gallery::config_for_mode(&entry.config_values, want.mode.as_deref()),
+            mode: want.mode.clone(),
+            known_revision: None,
+            unchanged: false,
             result: None,
             pending: false,
         };
@@ -963,6 +985,8 @@ mod tests {
             height_px: 1,
             bgra_pixels: vec![0; 8],
             outset_dip: 16.0,
+            revision: 0,
+            sample: false,
         }));
         assert!(matches!(&ok, ThumbState::Ready(img)
             if img.pixels.as_ref().map(Vec::len) == Some(8)

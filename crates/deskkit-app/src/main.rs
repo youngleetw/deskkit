@@ -4533,14 +4533,20 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut widgets,
                                         false,
                                     );
-                                    for (package, size) in &res.add_instances {
+                                    for add in &res.add_instances {
                                         if let Some(key) = add_widget_instance(
                                             &mut persisted,
                                             &registry,
-                                            package,
-                                            *size,
+                                            &add.package,
+                                            add.size,
                                         ) {
                                             removal::purge_instance_data(&key, &removal_paths);
+                                            set_new_instance_mode(
+                                                &registry,
+                                                &configs_dir,
+                                                &key,
+                                                add,
+                                            );
                                         }
                                     }
                                     // 清理指向已刪除自訂類別的殘留覆寫（含暫時未載入套件）
@@ -6141,6 +6147,32 @@ fn add_widget_instance(
     persisted.enabled_widgets.push(key.clone());
     persisted.widget_sizes.insert(key.clone(), size);
     Some(key)
+}
+
+/// 把新實例的顯示模式寫進它的設定檔（沒有指定模式時使用套件預設，不寫檔）。
+fn set_new_instance_mode(
+    registry: &PackageRegistry,
+    configs_dir: &Path,
+    key: &str,
+    add: &deskkit_render::ManagerInstanceAdd,
+) {
+    let (Some(pkg), Some(mode)) = (registry.get(&add.package), &add.mode) else {
+        return;
+    };
+    let mode_key = deskkit_common::family::registry::MODE_CONFIG_KEY;
+    let known = pkg.manifest.config.iter().any(|field| {
+        field.key == mode_key && field.options.iter().any(|option| option.value == *mode)
+    });
+    if !known {
+        tracing::warn!(id = %key, %mode, "套件沒有這個模式，改用預設模式");
+        return;
+    }
+    let defaults = pkg.manifest.default_config_map();
+    let mut values = defaults.clone();
+    values.insert(mode_key.to_string(), mode.clone());
+    if let Err(err) = save_user_edited_widget_config_dpapi(configs_dir, key, &defaults, &values) {
+        tracing::warn!(id = %key, error = %err, "儲存新小工具的模式失敗");
+    }
 }
 
 /// 安全模式暫停載入此已啟用的第三方小工具（`FP-18`；已逐一允許的不算）。

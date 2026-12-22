@@ -90,6 +90,8 @@ pub struct ThumbWant {
     pub widget: usize,
     /// 尺寸
     pub size: WidgetSize,
+    /// 展示架選的模式（`None` 為小工具目前的設定）
+    pub mode: Option<String>,
     /// 相對於捲動視窗的位置（看得見的先做、較遠的不做）
     pub priority: gallery::ThumbPriority,
 }
@@ -119,7 +121,14 @@ pub fn thumb_palette(ui: &ManagerUiState) -> Option<super::HighContrastPalette> 
 }
 
 /// 某小工具某尺寸目前外觀的快取鍵（主題、色調、高對比系統色、設定、套件內容與像素密度）。
-pub fn thumb_key(ui: &ManagerUiState, widget: usize, size: WidgetSize) -> Option<ThumbKey> {
+///
+/// `mode` 指定時以該模式取代目前的 `mode` 設定。
+pub fn thumb_key(
+    ui: &ManagerUiState,
+    widget: usize,
+    size: WidgetSize,
+    mode: Option<&str>,
+) -> Option<ThumbKey> {
     let entry = ui.widgets.get(widget)?;
     let palette = thumb_palette(ui).map(|p| palette_floats(&p));
     let tone = entry.tone_override.unwrap_or(ui.widget_tone);
@@ -139,7 +148,7 @@ pub fn thumb_key(ui: &ManagerUiState, widget: usize, size: WidgetSize) -> Option
             eff_font,
             &fonts_sig,
         ),
-        config: gallery::config_signature(&entry.config_values),
+        config: gallery::config_signature(&gallery::config_for_mode(&entry.config_values, mode)),
         content: entry.content_tag.clone(),
         density_milli: gallery::density_milli(ui.dpi_scale),
     })
@@ -1721,7 +1730,7 @@ unsafe fn paint_block_cells(
                 page.x0 + cell.label.right,
                 top + cell.label.bottom,
             );
-            let Some(key) = thumb_key(ui, w, cell.size) else {
+            let Some(key) = thumb_key(ui, w, cell.size, None) else {
                 continue;
             };
             let priority =
@@ -1731,6 +1740,7 @@ unsafe fn paint_block_cells(
                 key: key.clone(),
                 widget: w,
                 size: cell.size,
+                mode: None,
                 priority,
             });
             let hit = HitId::GalleryAdd(w, cell.size_idx);
@@ -1870,11 +1880,12 @@ pub unsafe fn paint_detail_preview(
             };
             super::tone_ui::draw_preview_wallpaper_stage(page.ctx, ui.theme, stage_rect, 8.0);
         }
-        if let Some(key) = thumb_key(ui, w_idx, entry.selected_size) {
+        if let Some(key) = thumb_key(ui, w_idx, entry.selected_size, None) {
             ui.thumb_wants.push(ThumbWant {
                 key: key.clone(),
                 widget: w_idx,
                 size: entry.selected_size,
+                mode: None,
                 priority: gallery::ThumbPriority::Visible,
             });
             draw_thumbnail(page, ui, &key, card, scale)?;
@@ -1931,7 +1942,7 @@ pub unsafe fn paint_gallery_hover_preview(
     let Some(entry) = ui.widgets.get(w_idx).cloned() else {
         return Ok(());
     };
-    let Some(key) = thumb_key(ui, w_idx, size) else {
+    let Some(key) = thumb_key(ui, w_idx, size, None) else {
         return Ok(());
     };
     let (image_key, outset_thumb) = match ui.thumbs.lookup(&key) {
