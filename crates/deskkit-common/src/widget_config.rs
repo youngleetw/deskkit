@@ -12,6 +12,9 @@
 //! 宿主會拿去連線或當憑證的設定（行事曆 ICS 網址、OAuth 用戶端 ID／密鑰…）一律透過
 //! [`connection_settings`] 取得：使用者安裝（非內建）的套件只拿得到使用者輸入過的值，
 //! Manifest `[[config]] default` 寫死的網址或憑證不會被宿主拿去連線。
+//!
+//! **條件顯示（`visible_when`）**：是否顯示一個設定欄位一律由 [`is_config_field_visible`] 判斷。
+//! 隱藏只影響畫面：欄位的值照常儲存（敏感值照常加密），條件再次成立時原值會回來。
 
 #![forbid(unsafe_code)]
 
@@ -21,9 +24,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::WidgetManifest;
 use crate::atomic_file::{backup_path, sibling_with_suffix, write_atomic};
 use crate::package::{PackageError, PackageSource};
+use crate::{ConfigFieldType, ManifestError, VisibleWhen, WidgetConfigField, WidgetManifest};
 
 /// 設定檔最後一行的結尾標記：缺少時代表檔案可能被截斷。
 pub const CONFIG_END_MARKER: &str = "# deskkit-config-end";
@@ -762,6 +765,122 @@ pub fn connection_settings(
     }
 }
 
+/// `visible_when` 條件接受的值：控制欄位的目前值等於其中任一個時條件成立。
+fn accepted_values(cond: &VisibleWhen) -> impl Iterator<Item = &str> {
+    std::iter::once(cond.equals.as_str())
+}
+
+/// 依鍵名找出欄位（與 Manifest 驗證相同，忽略鍵名前後空白）。
+fn field_by_key<'a>(fields: &'a [WidgetConfigField], key: &str) -> Option<&'a WidgetConfigField> {
+    fields.iter().find(|f| f.key.trim() == key.trim())
+}
+
+/// 判斷設定欄位目前是否該顯示（`visible_when` 的唯一判斷處，純函式）。
+///
+/// - 沒有條件的欄位恆為可見；
+/// - 控制欄位沒有儲存值時以其 Manifest 預設值判斷；
+/// - 控制欄位本身被隱藏時，依賴它的欄位也隱藏（例如 `mode` 切到時鐘後，行事曆檢視方式與其
+///   子選項一起消失）；
+/// - 控制欄位不存在或條件互相循環時視為隱藏（[`check_config_visibility`] 會在載入時擋下這類 Manifest）。
+///
+/// 只決定顯示與否，不讀寫任何設定值。
+#[must_use]
+pub fn is_config_field_visible(
+    fields: &[WidgetConfigField],
+    values: &BTreeMap<String, String>,
+    field: &WidgetConfigField,
+) -> bool {
+    let mut current = field;
+    // 合法的條件鏈最多經過每個欄位一次；超過代表循環
+    for _ in 0..=fields.len() {
+        let Some(cond) = &current.visible_when else {
+            return true;
+        };
+        let Some(controller) = field_by_key(fields, &cond.key) else {
+            return false;
+        };
+        let value = values
+            .get(&controller.key)
+            .map_or(controller.default.as_str(), String::as_str);
+        if !accepted_values(cond).any(|accepted| accepted == value) {
+            return false;
+        }
+        current = controller;
+    }
+    false
+}
+
+/// 檢查 `[[config]]` 的所有 `visible_when`：引用的鍵必須已宣告、比較值必須是該欄位可能出現的值，
+/// 且條件不得循環（含引用自己）——否則欄位會永遠隱藏，使用者無從得知原因。
+///
+/// # Errors
+/// 任一條件不合法時回傳 [`ManifestError::Validation`]，訊息包含欄位鍵名與可用的值。
+pub fn check_config_visibility(fields: &[WidgetConfigField]) -> Result<(), ManifestError> {
+    for field in fields {
+        let Some(cond) = &field.visible_when else {
+            continue;
+        };
+        let Some(controller) = field_by_key(fields, &cond.key) else {
+            return Err(ManifestError::Validation(format!(
+                "config field '{}' visible_when references undeclared config key '{}'",
+                field.key,
+                cond.key.trim()
+            )));
+        };
+        for value in accepted_values(cond) {
+            if let Some(expected) = impossible_value_reason(controller, value) {
+                return Err(ManifestError::Validation(format!(
+                    "config field '{}' visible_when can never match: '{}' is never '{value}' ({expected})",
+                    field.key, controller.key
+                )));
+            }
+        }
+        let mut next = Some(controller);
+        for _ in 0..fields.len() {
+            next = next
+                .and_then(|f| f.visible_when.as_ref())
+                .and_then(|c| field_by_key(fields, &c.key));
+        }
+        // 走完與欄位數相同的步數仍未到達無條件的欄位：必有循環
+        if next.is_some() {
+            return Err(ManifestError::Validation(format!(
+                "config field '{}' visible_when forms a cycle through '{}'",
+                field.key, controller.key
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `value` 不可能是 `controller` 的值時，回傳可接受值的說明；可能出現時回傳 `None`。
+fn impossible_value_reason(controller: &WidgetConfigField, value: &str) -> Option<String> {
+    match controller.field_type {
+        ConfigFieldType::Bool => {
+            (!matches!(value, "true" | "false")).then(|| "expected 'true' or 'false'".to_string())
+        }
+        ConfigFieldType::Choice => {
+            (!controller.options.iter().any(|o| o.value == value)).then(|| {
+                let known: Vec<&str> = controller
+                    .options
+                    .iter()
+                    .map(|o| o.value.as_str())
+                    .collect();
+                format!("options: {}", known.join(", "))
+            })
+        }
+        ConfigFieldType::Number => {
+            let in_range = value.parse::<i64>().is_ok_and(|n| {
+                // 只有標準寫法（如 `5` 而非 `05`）才會與儲存值逐字相等
+                n.to_string() == value
+                    && controller.min.is_none_or(|min| n >= min)
+                    && controller.max.is_none_or(|max| n <= max)
+            });
+            (!in_range).then(|| "expected an integer within min/max".to_string())
+        }
+        ConfigFieldType::Text => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,5 +1312,155 @@ mod tests {
         let l3b = load_instance_config_state(&root, &m_gpu, "com.deskkit.gpu-monitor", None);
         assert_eq!(l3b.values.get("metric").map(String::as_str), Some("vram"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    const VISIBILITY_SCHEMA: &str = r#"
+[[config]]
+key = "mode"
+label = "模式"
+type = "choice"
+default = "clock"
+options = [{ value = "clock", label = "時鐘" }, { value = "calendar", label = "行事曆" }]
+
+[[config]]
+key = "show_agenda"
+label = "行程"
+type = "bool"
+default = "true"
+visible_when = { key = "mode", equals = "calendar" }
+
+[[config]]
+key = "google_client_secret"
+label = "密鑰"
+type = "text"
+visible_when = { key = "show_agenda", equals = "true" }
+"#;
+
+    fn visible_keys(m: &WidgetManifest, values: &BTreeMap<String, String>) -> Vec<String> {
+        m.config
+            .iter()
+            .filter(|f| is_config_field_visible(&m.config, values, f))
+            .map(|f| f.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn visibility_uses_defaults_and_hides_dependents_of_hidden_fields() {
+        let m = manifest(VISIBILITY_SCHEMA);
+        check_config_visibility(&m.config).expect("valid schema");
+        // 沒有儲存值：以預設 mode = clock 判斷；show_agenda 雖為 true，但它隱藏時子欄位也隱藏
+        assert_eq!(visible_keys(&m, &BTreeMap::new()), ["mode"]);
+        assert_eq!(
+            visible_keys(&m, &map(&[("mode", "calendar")])),
+            ["mode", "show_agenda", "google_client_secret"]
+        );
+        assert_eq!(
+            visible_keys(&m, &map(&[("mode", "calendar"), ("show_agenda", "false")])),
+            ["mode", "show_agenda"]
+        );
+    }
+
+    #[test]
+    fn visibility_check_rejects_impossible_values_and_cycles() {
+        let field = |key: &str, rest: &str| {
+            format!("\n[[config]]\nkey = \"{key}\"\nlabel = \"L\"\n{rest}\n")
+        };
+        let when = |key: &str, value: &str| {
+            format!("visible_when = {{ key = \"{key}\", equals = \"{value}\" }}")
+        };
+        let check = |schema: &str| check_config_visibility(&manifest(schema).config);
+        let choice = "type = \"choice\"\noptions = [{ value = \"a\", label = \"A\" }]";
+        let number = "type = \"number\"\nmin = 1\nmax = 5";
+        for (controller, good, bad) in [
+            (choice, "a", "b"),
+            ("type = \"bool\"", "false", "on"),
+            (number, "5", "6"),
+            (number, "1", "01"),
+        ] {
+            let schema =
+                |value: &str| field("ctl", controller) + &field("dep", &when("ctl", value));
+            check(&schema(good)).expect("possible value");
+            let err = check(&schema(bad))
+                .expect_err("impossible value")
+                .to_string();
+            assert!(
+                err.contains("'dep'") && err.contains(&format!("'{bad}'")),
+                "{err}"
+            );
+        }
+        // 文字欄位可以是任何值
+        check(&(field("ctl", "type = \"text\"") + &field("dep", &when("ctl", "x")))).expect("text");
+
+        for cyclic in [
+            field("a", &when("a", "true")),
+            field("a", &when("b", "true")) + &field("b", &when("a", "true")),
+        ] {
+            let err = check(&cyclic).expect_err("cycle").to_string();
+            assert!(err.contains("cycle"), "{err}");
+            // 就算未經檢查，判斷函式也必須結束並視為隱藏
+            let m = manifest(&cyclic);
+            let all_true = map(&[("a", "true"), ("b", "true")]);
+            assert_eq!(visible_keys(&m, &all_true), Vec::<String>::new());
+        }
+
+        // 未宣告的鍵
+        let mut fields = manifest(VISIBILITY_SCHEMA).config;
+        fields.remove(0);
+        let err = check_config_visibility(&fields)
+            .expect_err("unknown key")
+            .to_string();
+        assert!(err.contains("undeclared config key 'mode'"), "{err}");
+    }
+
+    #[test]
+    fn hidden_fields_keep_saved_values_and_secret_encryption() {
+        let root = temp_root("hidden");
+        let id = "com.example.cfg";
+        let m = manifest(VISIBILITY_SCHEMA);
+        let cipher = FakeCipher { fail: false };
+        let mut values = map(&[
+            ("mode", "calendar"),
+            ("show_agenda", "true"),
+            ("google_client_secret", "top-secret"),
+        ]);
+        let save = |values: &BTreeMap<String, String>| {
+            save_user_edited_widget_config_with_cipher(
+                &root,
+                id,
+                &m.default_config_map(),
+                values,
+                Some(&cipher),
+            )
+            .expect("save");
+        };
+        save(&values);
+        // 切到不相關的模式再存檔：密鑰欄位隱藏，但值仍在且仍為密文
+        values.insert("mode".to_string(), "clock".to_string());
+        assert_eq!(visible_keys(&m, &values), ["mode"]);
+        save(&values);
+        assert!(no_plaintext_anywhere(&root, "top-secret"));
+        let mut loaded = load_widget_config_state_with_cipher(&root, &m, Some(&cipher)).values;
+        assert_eq!(loaded, values);
+        loaded.insert("mode".to_string(), "calendar".to_string());
+        assert_eq!(visible_keys(&m, &loaded).len(), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_official_manifest_parses_and_passes_visibility_check() {
+        let widgets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        let mut checked = 0;
+        for dir in fs::read_dir(&widgets).expect("widgets dir").flatten() {
+            let path = dir.path().join("manifest.toml");
+            if !path.is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&path).expect("read manifest");
+            let result = WidgetManifest::from_toml_str(&raw)
+                .and_then(|m| check_config_visibility(&m.config));
+            assert!(result.is_ok(), "{}: {result:?}", path.display());
+            checked += 1;
+        }
+        assert!(checked > 0, "no manifests under {}", widgets.display());
     }
 }
