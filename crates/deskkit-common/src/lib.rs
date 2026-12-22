@@ -488,6 +488,40 @@ pub struct StyleProps {
     pub align: AlignMode,
     /// 主軸分佈
     pub justify: JustifyMode,
+    /// 固定寬度 (DIP)：位於橫列時不伸展也不收縮，欄寬不隨內容長短改變
+    #[serde(default)]
+    pub width_dip: Option<f32>,
+    /// 最小寬度 (DIP)；`None` 時採節點種類的內建下限
+    #[serde(default)]
+    pub min_width_dip: Option<f32>,
+    /// 最大寬度 (DIP)；小於最小寬度時以最小寬度為準
+    #[serde(default)]
+    pub max_width_dip: Option<f32>,
+    /// 位於橫列且 `flex_grow` 大於 0 時，寬度只依 `flex_grow` 比例分配、不看內容長度
+    /// （同時指定 `width_dip` 時以 `width_dip` 為準）
+    #[serde(default)]
+    pub flex_basis_zero: bool,
+}
+
+/// 節點寬度屬性的上限 (DIP)：遠大於最寬的卡片，只用來擋下會讓排版溢位的極端值。
+pub const MAX_STYLE_WIDTH_DIP: f32 = 4096.0;
+
+impl StyleProps {
+    /// 清理寬度屬性：非有限值或負值視為未指定、過大值夾到 [`MAX_STYLE_WIDTH_DIP`]；
+    /// 最大值小於最小值時以最小值為準，固定寬度再夾入兩者之間。其他欄位不變。
+    #[must_use]
+    pub fn with_sanitized_widths(mut self) -> Self {
+        let clean = |w: Option<f32>| {
+            w.filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.min(MAX_STYLE_WIDTH_DIP))
+        };
+        self.min_width_dip = clean(self.min_width_dip);
+        let floor = self.min_width_dip.unwrap_or(0.0);
+        self.max_width_dip = clean(self.max_width_dip).map(|max| max.max(floor));
+        let ceiling = self.max_width_dip.unwrap_or(MAX_STYLE_WIDTH_DIP);
+        self.width_dip = clean(self.width_dip).map(|w| w.max(floor).min(ceiling));
+        self
+    }
 }
 
 impl Default for StyleProps {
@@ -498,6 +532,10 @@ impl Default for StyleProps {
             flex_grow: 0.0,
             align: AlignMode::Stretch,
             justify: JustifyMode::Start,
+            width_dip: None,
+            min_width_dip: None,
+            max_width_dip: None,
+            flex_basis_zero: false,
         }
     }
 }
@@ -1290,6 +1328,7 @@ impl UiNode {
                         flex_grow: if parent.is_none() { 0.0 } else { 1.0 },
                         align: AlignMode::Stretch,
                         justify: JustifyMode::Start,
+                        ..StyleProps::default()
                     },
                     accessible_label: None,
                 });
@@ -1312,6 +1351,7 @@ impl UiNode {
                         flex_grow: if parent.is_none() { 0.0 } else { 1.0 },
                         align: AlignMode::Center,
                         justify: JustifyMode::SpaceBetween,
+                        ..StyleProps::default()
                     },
                     accessible_label: None,
                 });
@@ -1335,6 +1375,7 @@ impl UiNode {
                         flex_grow: if parent.is_none() { 0.0 } else { 1.0 },
                         align: AlignMode::Stretch,
                         justify: JustifyMode::Start,
+                        ..StyleProps::default()
                     },
                     accessible_label: None,
                 });
@@ -3249,10 +3290,14 @@ preferred_interval_ms = 1000
     }
 
     #[test]
-    fn wit_0_5_0_host_enforces_minor_version_compatibility() {
-        // 拖曳滑桿原語（slider）把 WIT 升到 0.5.0；0.4.x 與更早的小工具套件皆不相容
-        assert_eq!(host_wit_version(), Version::new(0, 5, 0));
+    fn wit_0_6_0_host_enforces_minor_version_compatibility() {
+        // 寬度鎖定屬性（style-props）把 WIT 升到 0.6.0；0.5.x 與更早的小工具套件皆不相容
+        assert_eq!(host_wit_version(), Version::new(0, 6, 0));
         assert!(is_wit_version_compatible(
+            &Version::new(0, 6, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
             &Version::new(0, 5, 0),
             &host_wit_version()
         ));
@@ -3276,6 +3321,59 @@ preferred_interval_ms = 1000
             &Version::new(0, 2, 1),
             &Version::new(0, 2, 0)
         ));
+    }
+
+    #[test]
+    fn style_widths_are_sanitized() {
+        let widths = |width, min, max| {
+            let s = StyleProps {
+                width_dip: width,
+                min_width_dip: min,
+                max_width_dip: max,
+                flex_grow: 2.0,
+                flex_basis_zero: true,
+                ..StyleProps::default()
+            }
+            .with_sanitized_widths();
+            // 其他欄位不受影響
+            assert!((s.flex_grow - 2.0).abs() < f32::EPSILON && s.flex_basis_zero);
+            (s.width_dip, s.min_width_dip, s.max_width_dip)
+        };
+        assert_eq!(widths(None, None, None), (None, None, None));
+        assert_eq!(
+            widths(Some(124.0), Some(60.0), Some(200.0)),
+            (Some(124.0), Some(60.0), Some(200.0))
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                widths(Some(bad), Some(bad), Some(bad)),
+                (None, None, None),
+                "{bad}"
+            );
+        }
+        // 最小值大於最大值：以最小值為準
+        assert_eq!(
+            widths(Some(80.0), Some(100.0), Some(50.0)),
+            (Some(100.0), Some(100.0), Some(100.0))
+        );
+        assert_eq!(widths(Some(300.0), None, Some(90.0)).0, Some(90.0));
+        assert_eq!(
+            widths(Some(f32::MAX), None, None).0,
+            Some(MAX_STYLE_WIDTH_DIP)
+        );
+    }
+
+    #[test]
+    fn style_props_saved_without_width_fields_still_deserialize() {
+        let raw =
+            r#"{"gap":4.0,"padding":0.0,"flex_grow":1.0,"align":"stretch","justify":"start"}"#;
+        let full = serde_json::to_value(StyleProps::default()).expect("serialize");
+        let mut old: serde_json::Value = serde_json::from_str(raw).expect("json");
+        old["align"] = full["align"].clone();
+        old["justify"] = full["justify"].clone();
+        let style: StyleProps = serde_json::from_value(old).expect("old style props");
+        assert_eq!(style.width_dip, None);
+        assert!(!style.flex_basis_zero);
     }
 
     #[test]

@@ -1983,6 +1983,33 @@ fn from_wit_color(c: wit_types::SemanticColor) -> SemanticColor {
     }
 }
 
+/// 轉換小工具送來的排版樣式。小工具是不受信任的輸入：寬度屬性的 NaN、負值、無限大與
+/// 上下限顛倒在這裡就清掉。
+fn from_wit_style(style: wit_types::StyleProps) -> StyleProps {
+    StyleProps {
+        gap: style.gap,
+        padding: style.padding,
+        flex_grow: style.flex_grow,
+        align: match style.align {
+            wit_types::AlignMode::Start => AlignMode::Start,
+            wit_types::AlignMode::Center => AlignMode::Center,
+            wit_types::AlignMode::End => AlignMode::End,
+            wit_types::AlignMode::Stretch => AlignMode::Stretch,
+        },
+        justify: match style.justify {
+            wit_types::JustifyMode::Start => JustifyMode::Start,
+            wit_types::JustifyMode::Center => JustifyMode::Center,
+            wit_types::JustifyMode::End => JustifyMode::End,
+            wit_types::JustifyMode::SpaceBetween => JustifyMode::SpaceBetween,
+        },
+        width_dip: style.width_dip,
+        min_width_dip: style.min_width_dip,
+        max_width_dip: style.max_width_dip,
+        flex_basis_zero: style.flex_basis_zero,
+    }
+    .with_sanitized_widths()
+}
+
 fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
     let kind = match n.kind {
         wit_types::NodeKind::Vstack => FlatNodeKind::VStack,
@@ -2062,23 +2089,7 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
         id: n.id,
         parent: n.parent,
         kind,
-        style: StyleProps {
-            gap: n.style.gap,
-            padding: n.style.padding,
-            flex_grow: n.style.flex_grow,
-            align: match n.style.align {
-                wit_types::AlignMode::Start => AlignMode::Start,
-                wit_types::AlignMode::Center => AlignMode::Center,
-                wit_types::AlignMode::End => AlignMode::End,
-                wit_types::AlignMode::Stretch => AlignMode::Stretch,
-            },
-            justify: match n.style.justify {
-                wit_types::JustifyMode::Start => JustifyMode::Start,
-                wit_types::JustifyMode::Center => JustifyMode::Center,
-                wit_types::JustifyMode::End => JustifyMode::End,
-                wit_types::JustifyMode::SpaceBetween => JustifyMode::SpaceBetween,
-            },
-        },
+        style: from_wit_style(n.style),
         accessible_label: n.accessible_label,
     }
 }
@@ -2111,6 +2122,43 @@ mod tests {
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         assert!(host.precompiler().precompile(b"not a component").is_err());
+    }
+
+    #[test]
+    fn guest_style_widths_cross_the_bridge_and_are_sanitized() {
+        let bridge = |width, min, max| {
+            from_wit_node(wit_types::UiNode {
+                id: 1,
+                parent: Some(0),
+                kind: wit_types::NodeKind::Vstack,
+                style: wit_types::StyleProps {
+                    gap: 0.0,
+                    padding: 0.0,
+                    flex_grow: 1.0,
+                    align: wit_types::AlignMode::Stretch,
+                    justify: wit_types::JustifyMode::Start,
+                    width_dip: width,
+                    min_width_dip: min,
+                    max_width_dip: max,
+                    flex_basis_zero: true,
+                },
+                accessible_label: None,
+            })
+            .style
+        };
+        let ok = bridge(Some(124.0), Some(80.0), Some(200.0));
+        assert_eq!(
+            (ok.width_dip, ok.min_width_dip, ok.max_width_dip),
+            (Some(124.0), Some(80.0), Some(200.0))
+        );
+        assert!(ok.flex_basis_zero);
+        let bad = bridge(Some(f32::NAN), Some(-4.0), Some(f32::INFINITY));
+        assert_eq!(
+            (bad.width_dip, bad.min_width_dip, bad.max_width_dip),
+            (None, None, None)
+        );
+        let crossed = bridge(None, Some(100.0), Some(50.0));
+        assert_eq!(crossed.max_width_dip, Some(100.0));
     }
 
     #[test]

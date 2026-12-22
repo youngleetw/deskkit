@@ -1,4 +1,4 @@
-package deskkit:widget@0.5.0;
+package deskkit:widget@0.6.0;
 
 /// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
@@ -47,6 +47,15 @@ interface types {
         flex-grow: f32,
         align: align-mode,
         justify: justify-mode,
+        /// 固定寬度 (DIP)；位於橫列時不伸展也不收縮，內容再長再短欄寬都不變。none 時依內容與 flex-grow 決定
+        width-dip: option<f32>,
+        /// 最小寬度 (DIP)；none 時採節點種類的內建下限
+        min-width-dip: option<f32>,
+        /// 最大寬度 (DIP)；小於最小寬度時以最小寬度為準
+        max-width-dip: option<f32>,
+        /// 位於橫列且 flex-grow 大於 0 時，寬度只依 flex-grow 比例分配、不看內容長度；
+        /// 同時指定 width-dip 時以 width-dip 為準
+        flex-basis-zero: bool,
     }
 
     record text-props {

@@ -1,4 +1,4 @@
-//! `wit/widget.wit` v0.3.0 Guest 端自動綁定與型別轉換橋接層（僅於 `wasm-component` feature 啟用）。
+//! `wit/widget.wit` Guest 端自動綁定與型別轉換橋接層（僅於 `wasm-component` feature 啟用）。
 //!
 //! 本模組集中封裝 `wit_bindgen::generate!` 產生的 WASM Component C-ABI 邊界，
 //! 讓所有官方與第三方小工具 crate 無需手寫任何 FFI 或 `unsafe` 程式碼。
@@ -304,6 +304,10 @@ fn to_wit_style(s: StyleProps) -> wit_types::StyleProps {
             JustifyMode::End => wit_types::JustifyMode::End,
             JustifyMode::SpaceBetween => wit_types::JustifyMode::SpaceBetween,
         },
+        width_dip: s.width_dip,
+        min_width_dip: s.min_width_dip,
+        max_width_dip: s.max_width_dip,
+        flex_basis_zero: s.flex_basis_zero,
     }
 }
 

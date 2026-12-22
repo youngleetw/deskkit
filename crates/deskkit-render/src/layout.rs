@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use deskkit_common::tile_icon::TileIcon;
-use deskkit_common::{AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor, UiNode};
+use deskkit_common::{
+    AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor, StyleProps, UiNode,
+};
 use taffy::prelude::*;
 
 use crate::RenderError;
@@ -575,6 +577,14 @@ impl LayoutEngine {
         let child_indices = children_by_parent
             .get(&node.id)
             .map_or(&[][..], Vec::as_slice);
+        // 根節點固定填滿卡片，不套用寬度屬性
+        let sized = |style: Style| {
+            if is_root {
+                style
+            } else {
+                apply_width_props(style, &node.style, slot)
+            }
+        };
 
         match &node.kind {
             FlatNodeKind::VStack => {
@@ -616,7 +626,7 @@ impl LayoutEngine {
                     ..Style::DEFAULT
                 };
                 self.tree
-                    .new_with_children(style, &child_ids)
+                    .new_with_children(sized(style), &child_ids)
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
             FlatNodeKind::HStack => {
@@ -694,7 +704,7 @@ impl LayoutEngine {
                     ..Style::DEFAULT
                 };
                 self.tree
-                    .new_with_children(style, &child_ids)
+                    .new_with_children(sized(style), &child_ids)
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
             FlatNodeKind::Grid { columns } => {
@@ -751,7 +761,7 @@ impl LayoutEngine {
                     ..Style::DEFAULT
                 };
                 self.tree
-                    .new_with_children(style, &child_ids)
+                    .new_with_children(sized(style), &child_ids)
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
             FlatNodeKind::Spacer => {
@@ -794,7 +804,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::Text {
                             content: content.clone(),
                             size: *size,
@@ -828,7 +838,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::RingGauge {
                             label: label.clone(),
                             ratio: if ratio.is_finite() {
@@ -866,7 +876,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::ArcGauge {
                             label: label.clone(),
                             ratio: if ratio.is_finite() {
@@ -903,7 +913,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::AnalogClock {
                             hour: (*hour).min(23),
                             minute: (*minute).min(59),
@@ -935,7 +945,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::ProgressBar {
                             label: label.clone(),
                             ratio: if ratio.is_finite() {
@@ -980,7 +990,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::RangeBar {
                             start: if start.is_finite() {
                                 start.clamp(0.0, 1.0)
@@ -1066,7 +1076,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::Sparkline {
                             primary: primary.clone(),
                             secondary: secondary.clone(),
@@ -1133,7 +1143,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::Button {
                             action_id: action_id.clone(),
                             label: label.clone(),
@@ -1164,7 +1174,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::Image {
                             asset_id: asset_id.clone(),
                             corner_radius: *corner_radius,
@@ -1192,7 +1202,7 @@ impl LayoutEngine {
                 };
                 self.tree
                     .new_leaf_with_context(
-                        style,
+                        sized(style),
                         Some(PrimitiveKind::Slider {
                             action_id: action_id.clone(),
                             ratio: if ratio.is_finite() {
@@ -1324,6 +1334,43 @@ fn tile_button_style(tile: &TileIcon, in_row: bool) -> Style {
     }
 }
 
+/// 套用節點的寬度屬性（`width_dip`／`min_width_dip`／`max_width_dip`／`flex_basis_zero`）。
+///
+/// 全部未指定時樣式不變，唯一例外是多欄橫列中會伸展的欄：基準寬度固定為 0，欄寬只由
+/// `flex_grow` 決定，欄內數值從「0 KB/s」變成「1,024 MB/s」時相鄰的走勢圖不會跟著變寬變窄。
+fn apply_width_props(mut style: Style, props: &StyleProps, slot: ParentSlot) -> Style {
+    // 原生直連的小工具不經過沙盒邊界的清理，這裡再清一次
+    let props = props.with_sanitized_widths();
+    let in_row = slot != ParentSlot::Column;
+    if let Some(min) = props.min_width_dip {
+        style.min_size.width = length(min);
+    }
+    if let Some(max) = props.max_width_dip {
+        style.max_size.width = length(max);
+    }
+    if let Some(width) = props.width_dip {
+        style.size.width = length(width);
+        // 種類內建的下限（例如走勢圖 64 DIP）不可把指定的寬度撐大
+        style.min_size.width = length(width);
+        if in_row {
+            style.flex_grow = 0.0;
+            style.flex_shrink = 0.0;
+            style.flex_basis = auto();
+        }
+        return style;
+    }
+    // 直欄的主軸是高度，基準歸零只對橫列有意義
+    if in_row && (props.flex_basis_zero || slot == ParentSlot::EqualColumn) {
+        if props.flex_basis_zero && props.flex_grow.is_finite() && props.flex_grow > 0.0 {
+            style.flex_grow = props.flex_grow;
+        }
+        if style.flex_grow > 0.0 {
+            style.flex_basis = length(0.0_f32);
+        }
+    }
+    style
+}
+
 /// 節點在父容器中的位置類型（決定收縮與等寬欄行為）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParentSlot {
@@ -1422,6 +1469,8 @@ pub enum LayoutIssueKind {
     Squeezed,
     /// 內容比卡片的可用區域大，吃進了卡片內距（仍在卡片內，但貼近邊緣）
     PaddingIntrusion,
+    /// 同一版面換了數值長度後，走勢圖的水平位置或寬度跟著改變（即時更新時會抖動）
+    WidthDrift,
 }
 
 impl LayoutIssueKind {
@@ -1598,6 +1647,54 @@ pub(crate) fn audit_primitives_with_padding(
                     detail: format!(
                         "文字「{}」與「{}」重疊 {overlap_w:.1}×{overlap_h:.1} DIP",
                         a.0, b.0
+                    ),
+                });
+            }
+        }
+    }
+    issues
+}
+
+/// 稽核走勢圖寬度不變性：`frames` 是同一版面在不同數值長度下的排版結果，
+/// 逐一與第一幀比較每張走勢圖的 `x` 與 `width`，差距達 0.01 DIP 即回報 [`LayoutIssueKind::WidthDrift`]。
+///
+/// 走勢圖數量不同也算問題（數值變長不該讓圖表出現或消失）。
+#[must_use]
+pub fn audit_sparkline_width_invariance(frames: &[Vec<DrawPrimitive>]) -> Vec<LayoutIssue> {
+    const TOLERANCE_DIP: f32 = 0.01;
+    let charts = |frame: &[DrawPrimitive]| -> Vec<(f32, f32)> {
+        frame
+            .iter()
+            .filter(|p| matches!(p.kind, PrimitiveKind::Sparkline { .. }))
+            .map(|p| (p.x, p.width))
+            .collect()
+    };
+    let Some((first, rest)) = frames.split_first() else {
+        return Vec::new();
+    };
+    let base = charts(first);
+    let mut issues = Vec::new();
+    for (i, frame) in rest.iter().enumerate() {
+        let live = charts(frame);
+        let frame_no = i + 2;
+        if live.len() != base.len() {
+            issues.push(LayoutIssue {
+                kind: LayoutIssueKind::WidthDrift,
+                detail: format!(
+                    "第 {frame_no} 幀有 {} 張走勢圖，第 1 幀有 {} 張",
+                    live.len(),
+                    base.len()
+                ),
+            });
+            continue;
+        }
+        for (n, (&(x0, w0), &(x, w))) in base.iter().zip(&live).enumerate() {
+            if (x - x0).abs() >= TOLERANCE_DIP || (w - w0).abs() >= TOLERANCE_DIP {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::WidthDrift,
+                    detail: format!(
+                        "第 {} 張走勢圖在第 {frame_no} 幀由 x {x0:.2} 寬 {w0:.2} 變成 x {x:.2} 寬 {w:.2}",
+                        n + 1
                     ),
                 });
             }
@@ -2114,5 +2211,270 @@ mod tests {
                 ratio * 100.0
             );
         }
+    }
+
+    // ---- 寬度鎖定契約 ----
+
+    const SPEEDS: [&str; 6] = [
+        "0 KB/s",
+        "9 KB/s",
+        "85.2 KB/s",
+        "1,024 KB/s",
+        "999.9 MB/s",
+        "1.85 GB/s",
+    ];
+
+    fn flat(id: u32, parent: Option<u32>, kind: FlatNodeKind, style: StyleProps) -> FlatUiNode {
+        FlatUiNode {
+            id,
+            parent,
+            kind,
+            style,
+            accessible_label: None,
+        }
+    }
+
+    fn speed_text(content: &str, size: f32) -> FlatNodeKind {
+        FlatNodeKind::Text {
+            content: content.into(),
+            size,
+            weight: 500,
+            color: SemanticColor::Primary,
+            tabular_nums: true,
+            ellipsis: false,
+        }
+    }
+
+    fn chart(samples: usize, peak: f32) -> FlatNodeKind {
+        FlatNodeKind::Sparkline {
+            primary: vec![peak; samples],
+            secondary: None,
+            auto_scale: true,
+            color: SemanticColor::Accent,
+            grid_lines: 2,
+        }
+    }
+
+    fn grow(flex_grow: f32) -> StyleProps {
+        StyleProps {
+            flex_grow,
+            ..StyleProps::default()
+        }
+    }
+
+    /// 雙欄卡片：左欄速率文字、右欄標籤與走勢圖。
+    fn speed_card(speed: &str, left: StyleProps, right: StyleProps) -> Vec<FlatUiNode> {
+        let root = StyleProps {
+            gap: 12.0,
+            padding: 16.0,
+            ..StyleProps::default()
+        };
+        vec![
+            flat(0, None, FlatNodeKind::HStack, root),
+            flat(1, Some(0), FlatNodeKind::VStack, left),
+            flat(2, Some(1), speed_text(speed, 28.0), StyleProps::default()),
+            flat(3, Some(0), FlatNodeKind::VStack, right),
+            flat(4, Some(3), speed_text(speed, 12.0), StyleProps::default()),
+            flat(
+                5,
+                Some(3),
+                chart(speed.len() * 7, 1.0),
+                StyleProps::default(),
+            ),
+        ]
+    }
+
+    /// 以同一個引擎連續排版各種速率（含快取路徑）。
+    fn speed_frames(build: impl Fn(&str) -> Vec<FlatUiNode>) -> Vec<Vec<DrawPrimitive>> {
+        let mut engine = LayoutEngine::new();
+        SPEEDS
+            .iter()
+            .map(|s| {
+                engine
+                    .compute_flat(&build(s), 336.0, 160.0, &ApproxTextMeasurer)
+                    .expect("layout")
+            })
+            .collect()
+    }
+
+    fn chart_rect(frame: &[DrawPrimitive]) -> (f32, f32) {
+        frame
+            .iter()
+            .find(|p| matches!(p.kind, PrimitiveKind::Sparkline { .. }))
+            .map(|p| (p.x, p.width))
+            .expect("sparkline")
+    }
+
+    #[test]
+    fn equal_columns_split_by_grow_ratio_regardless_of_text_length() {
+        for (l, r) in [(1.0, 1.0), (1.0, 1.25), (0.62, 1.0)] {
+            let frames = speed_frames(|s| speed_card(s, grow(l), grow(r)));
+            assert_eq!(audit_sparkline_width_invariance(&frames), Vec::new());
+            let inner = 336.0 - 32.0 - 12.0;
+            let (x, w) = chart_rect(&frames[0]);
+            // Taffy 會把座標捨入到整數 DIP
+            assert!((w - inner * r / (l + r)).abs() <= 0.5, "{l}:{r} w={w}");
+            assert!((x + w - 320.0).abs() < 0.01, "{l}:{r} x={x} w={w}");
+        }
+    }
+
+    #[test]
+    fn fixed_width_column_locks_the_chart() {
+        let locked = StyleProps {
+            width_dip: Some(124.0),
+            ..grow(1.0)
+        };
+        let frames = speed_frames(|s| speed_card(s, locked, grow(1.0)));
+        assert_eq!(audit_sparkline_width_invariance(&frames), Vec::new());
+        let (x, w) = chart_rect(&frames[0]);
+        assert!((x - (16.0 + 124.0 + 12.0)).abs() < 0.01, "x={x}");
+        assert!((w - 168.0).abs() < 0.01, "w={w}");
+    }
+
+    #[test]
+    fn chart_directly_in_a_row_is_stable_next_to_locked_nodes() {
+        // 走勢圖直接放在橫列（不是多欄版面），左側是固定寬文字，或雙方都只看比例
+        let row = |s: &str, text: StyleProps, spark: StyleProps| {
+            vec![
+                flat(0, None, FlatNodeKind::HStack, grow(0.0)),
+                flat(1, Some(0), speed_text(s, 20.0), text),
+                flat(2, Some(0), chart(s.len(), 3.0), spark),
+            ]
+        };
+        let fixed = StyleProps {
+            width_dip: Some(96.0),
+            ..StyleProps::default()
+        };
+        let frames = speed_frames(|s| row(s, fixed, StyleProps::default()));
+        assert_eq!(audit_sparkline_width_invariance(&frames), Vec::new());
+        assert!((chart_rect(&frames[0]).1 - 240.0).abs() < 0.01);
+
+        let ratio = |g| StyleProps {
+            flex_basis_zero: true,
+            ..grow(g)
+        };
+        let frames = speed_frames(|s| row(s, ratio(1.0), ratio(2.0)));
+        assert_eq!(audit_sparkline_width_invariance(&frames), Vec::new());
+        assert!((chart_rect(&frames[0]).1 - 224.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn invariance_audit_reports_a_content_sized_column() {
+        // 左欄不伸展也未鎖寬：寬度跟著文字走，稽核必須抓到
+        let frames = speed_frames(|s| speed_card(s, grow(0.0), grow(1.0)));
+        let issues = audit_sparkline_width_invariance(&frames);
+        assert_ne!(issues, Vec::new());
+        assert!(
+            issues
+                .iter()
+                .all(|i| i.kind == LayoutIssueKind::WidthDrift && i.kind.is_breakage())
+        );
+        // 圖表消失同樣要回報
+        let missing = [frames[0].clone(), Vec::new()];
+        assert_eq!(audit_sparkline_width_invariance(&missing).len(), 1);
+        assert_eq!(audit_sparkline_width_invariance(&[]), Vec::new());
+    }
+
+    #[test]
+    fn samples_and_peaks_never_move_the_chart() {
+        let mut engine = LayoutEngine::new();
+        let frames: Vec<_> = [(0, 0.0), (1, 0.5), (60, 100.0), (600, 1.0e9)]
+            .into_iter()
+            .map(|(n, peak)| {
+                let mut nodes = speed_card("1 KB/s", grow(0.0), grow(1.0));
+                nodes[5].kind = chart(n, peak);
+                engine
+                    .compute_flat(&nodes, 336.0, 160.0, &ApproxTextMeasurer)
+                    .expect("layout")
+            })
+            .collect();
+        assert_eq!(audit_sparkline_width_invariance(&frames), Vec::new());
+    }
+
+    #[test]
+    fn min_and_max_width_bound_a_flexible_column() {
+        let bounded = |min, max| StyleProps {
+            min_width_dip: min,
+            max_width_dip: max,
+            ..grow(1.0)
+        };
+        let width = |right| {
+            let nodes = speed_card("1 KB/s", grow(1.0), right);
+            let frame = compute_layout_flat(&nodes, 336.0, 160.0, &ApproxTextMeasurer);
+            chart_rect(&frame.expect("layout")).1
+        };
+        assert!((width(bounded(None, Some(100.0))) - 100.0).abs() < 0.01);
+        assert!((width(bounded(Some(200.0), None)) - 200.0).abs() < 0.01);
+        // 上下限顛倒：以最小值為準
+        assert!((width(bounded(Some(120.0), Some(80.0))) - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn invalid_widths_lay_out_like_unset_ones() {
+        let base = compute_layout_flat(
+            &speed_card("1 KB/s", grow(1.0), grow(1.0)),
+            336.0,
+            160.0,
+            &ApproxTextMeasurer,
+        )
+        .expect("layout");
+        for bad in [f32::NAN, f32::INFINITY, -8.0] {
+            let style = StyleProps {
+                width_dip: Some(bad),
+                min_width_dip: Some(bad),
+                max_width_dip: Some(bad),
+                ..grow(1.0)
+            };
+            let nodes = speed_card("1 KB/s", style, grow(1.0));
+            let live = compute_layout_flat(&nodes, 336.0, 160.0, &ApproxTextMeasurer);
+            assert_eq!(live.expect("layout"), base, "{bad}");
+        }
+    }
+
+    #[test]
+    fn width_props_leave_the_vertical_axis_alone() {
+        // 直欄的主軸是高度：基準歸零與固定寬度都不可改變子節點的高度
+        let card = |style: StyleProps| {
+            let nodes = vec![
+                flat(0, None, FlatNodeKind::VStack, StyleProps::default()),
+                flat(
+                    1,
+                    Some(0),
+                    speed_text("1 KB/s", 20.0),
+                    StyleProps::default(),
+                ),
+                flat(2, Some(0), chart(8, 1.0), style),
+            ];
+            compute_layout_flat(&nodes, 160.0, 160.0, &ApproxTextMeasurer).expect("layout")
+        };
+        let base = card(grow(1.0));
+        let zero = StyleProps {
+            flex_basis_zero: true,
+            ..grow(1.0)
+        };
+        assert_eq!(card(zero), base);
+        let narrow = card(StyleProps {
+            width_dip: Some(40.0),
+            ..grow(1.0)
+        });
+        assert!((narrow[1].width - 40.0).abs() < 0.01);
+        assert!((narrow[1].height - base[1].height).abs() < 0.01);
+    }
+
+    #[test]
+    fn layout_memo_distinguishes_width_props() {
+        let mut engine = LayoutEngine::new();
+        let mut chart_x = |width_dip| {
+            let left = StyleProps {
+                width_dip,
+                ..grow(1.0)
+            };
+            let nodes = speed_card("1 KB/s", left, grow(1.0));
+            let frame = engine.compute_flat(&nodes, 336.0, 160.0, &ApproxTextMeasurer);
+            chart_rect(&frame.expect("layout")).0
+        };
+        let (free, narrow, wide) = (chart_x(None), chart_x(Some(80.0)), chart_x(Some(140.0)));
+        assert!((narrow - 108.0).abs() < 0.01 && (wide - 168.0).abs() < 0.01);
+        assert!((free - 174.0).abs() < 0.01, "free={free}");
     }
 }
