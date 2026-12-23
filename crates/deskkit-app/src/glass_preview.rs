@@ -70,6 +70,7 @@ const CARDS: [Placed; 6] = [
     ),
 ];
 
+#[allow(clippy::too_many_lines)]
 pub fn run(
     opts: &CliOptions,
     registry: &PackageRegistry,
@@ -123,7 +124,7 @@ pub fn run(
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: DEMO_NOW_MS,
             })?;
-            for glass_pct in [0, 7, 13, 20, 40, 60, 80, 100] {
+            for glass_pct in [0, 7, 13, 20, 40, 60, 70, 80, 100] {
                 #[allow(clippy::cast_possible_truncation)]
                 let at = |v: f32| (v * SCALE).round() as i32;
                 let packet = RenderPacket {

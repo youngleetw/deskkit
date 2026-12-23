@@ -55,10 +55,10 @@ pub(super) struct Local {
 
 impl Local {
     /// 畫這個原語時使用的配色。
-    pub(super) const fn palette(&self, base: ThemePalette) -> ThemePalette {
+    pub(super) const fn palette(&self, base: &ThemePalette) -> ThemePalette {
         ThemePalette {
             text_override: self.text_override,
-            ..base
+            ..*base
         }
     }
 }

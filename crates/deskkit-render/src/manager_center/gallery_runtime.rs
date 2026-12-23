@@ -29,9 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN,
 use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
 use super::a11y::Region;
-use super::gallery::{
-    self, ShelfView, THUMB_OUTSET_DIP, THUMB_SCALE, ThumbImage, ThumbLookup, ThumbState,
-};
+use super::gallery::{self, THUMB_OUTSET_DIP, THUMB_SCALE, ThumbImage, ThumbLookup, ThumbState};
 use super::gallery_paint::{self, SEARCH_KEY, ThumbWant};
 use super::keyboard::NavKey;
 use super::search_field::{
@@ -583,7 +581,7 @@ fn enable_primary(
 }
 
 impl WindowRuntime<'_, '_> {
-    /// 展示架的控制項：類別、模式、尺寸、顯示方式、加入、設定、搜尋欄。
+    /// 展示架的控制項：類別、尺寸、打開與返回、加入、設定、搜尋欄。
     /// 回傳是否需要通知宿主（即時生效）。
     pub(super) fn handle_gallery_click(&mut self, hwnd: HWND, hit: &HitId) -> bool {
         match *hit {
@@ -591,19 +589,16 @@ impl WindowRuntime<'_, '_> {
                 self.open_shelf_category(id);
                 false
             }
-            HitId::ShelfMode(w, ref mode) => {
-                self.change_shelf_choice(w, |choice| choice.mode = Some(mode.clone()));
+            HitId::ShelfSize(size) => {
+                gallery_paint::choose_size(&mut self.ui, size);
+                self.ui.animating = true;
                 false
             }
-            HitId::ShelfSize(w, size) => {
-                self.change_shelf_choice(w, |choice| choice.size = size);
+            HitId::ShelfBack => {
+                self.close_content();
                 false
             }
-            HitId::ShelfView(w, view) => {
-                self.change_shelf_choice(w, |choice| choice.view = view);
-                false
-            }
-            HitId::ShelfCard(w, ref mode, _) => {
+            HitId::ShelfOpen(w, ref mode) | HitId::ShelfCard(w, ref mode, _) => {
                 self.click_shelf_card(w, mode.as_deref());
                 false
             }
@@ -627,50 +622,49 @@ impl WindowRuntime<'_, '_> {
     /// 展示架只列出類別 `id`（離開搜尋、回到頂端）；目前在其他頁面時切過去。
     pub(super) fn open_shelf_category(&mut self, id: &str) {
         self.ui.shelf.category = id.to_string();
+        self.ui.shelf.opened = None;
         self.clear_search();
         self.switch_tab(MANAGER_TAB_GALLERY);
         self.ui.content_scroll = SpringVal::new(0.0);
         self.ui.animating = true;
     }
 
-    /// 改變第 `w` 個小工具在展示架上的顯示方式（只影響展示架，不改它的設定）。
-    fn change_shelf_choice(&mut self, w: usize, change: impl FnOnce(&mut gallery::ShelfChoice)) {
-        let Some(section) = gallery_paint::shelf_section(&self.ui, w) else {
+    /// 點卡片本身：不改變桌面，打開這種內容看它的每種尺寸；已經打開時說明要按「加入」。
+    fn click_shelf_card(&mut self, w: usize, mode: Option<&str>) {
+        if gallery_paint::opened_content(&self.ui).is_some() {
+            self.ui.status_banner = Some("把卡片拖到桌面，或按「加入」".to_string());
             return;
-        };
+        }
         let Some(entry) = self.ui.widgets.get(w) else {
             return;
         };
-        let mut choice = section.choice;
-        change(&mut choice);
-        self.ui.shelf.set_choice(&entry.manifest.widget.id, choice);
+        self.ui.shelf.opened = Some(gallery::OpenedContent {
+            package: entry.manifest.widget.id.clone(),
+            mode: mode.map(str::to_string),
+            scroll: self.ui.content_scroll.target,
+        });
+        self.ui.content_scroll = SpringVal::new(0.0);
+        // 卡片換了一組：鍵盤焦點移到「返回」
+        self.ui
+            .focus
+            .set(Some(super::a11y::hit_key(&HitId::ShelfBack)));
         self.ui.animating = true;
     }
 
-    /// 展示架以「尺寸展開」顯示第 `w` 個小工具的 `mode`。
-    pub(super) fn show_mode_sizes(&mut self, w: usize, mode: &str) {
-        self.change_shelf_choice(w, |choice| {
-            choice.view = ShelfView::Sizes;
-            choice.mode = Some(mode.to_string());
-        });
-    }
-
-    /// 點卡片本身：不改變桌面。並排比較時改看這個模式的所有尺寸；尺寸展開時說明要按「加入」。
-    fn click_shelf_card(&mut self, w: usize, mode: Option<&str>) {
-        let comparing = gallery_paint::shelf_section(&self.ui, w)
-            .is_some_and(|s| s.choice.view == ShelfView::Compare);
-        match mode.filter(|_| comparing) {
-            Some(mode) => {
-                self.show_mode_sizes(w, mode);
-                // 卡片換了一組：鍵盤焦點移到剛選的模式膠囊
-                self.ui
-                    .focus
-                    .set(Some(super::a11y::shelf_mode_key(w, mode)));
-            }
-            None => {
-                self.ui.status_banner = Some("把卡片拖到桌面，或按下方的「加入」".to_string());
-            }
-        }
+    /// 返回清單：回到打開前捲動的位置，焦點回到那張卡片。沒有打開中的內容時回傳 `false`。
+    pub(super) fn close_content(&mut self) -> bool {
+        let content = gallery_paint::opened_content(&self.ui);
+        let Some(opened) = self.ui.shelf.opened.take() else {
+            return false;
+        };
+        let Some(content) = content else {
+            return false;
+        };
+        self.ui.content_scroll = SpringVal::new(opened.scroll);
+        let card = HitId::ShelfOpen(content.widget, content.mode);
+        self.ui.focus.set(Some(super::a11y::hit_key(&card)));
+        self.ui.animating = true;
+        true
     }
 
     /// 側邊欄清單捲到看得見第 `w` 個小工具的列。
@@ -701,6 +695,8 @@ impl WindowRuntime<'_, '_> {
         if self.ui.active_tab != MANAGER_TAB_GALLERY {
             self.switch_tab(MANAGER_TAB_GALLERY);
         }
+        // 打開一種內容時沒有搜尋欄：先回到清單
+        self.ui.shelf.opened = None;
         self.ui.focus.set(Some(SEARCH_KEY.to_string()));
         self.ui.focus.visible = true;
         self.ui.last_frame = Instant::now();
@@ -715,7 +711,6 @@ impl WindowRuntime<'_, '_> {
             }
         }
         self.ui.gallery_query.clear();
-        self.ui.shelf.search_changed();
     }
 
     /// 焦點移到第一個搜尋結果（搜尋欄按 Enter、Esc 或 ↓）：第一張卡片的「加入」。
@@ -759,7 +754,6 @@ impl WindowRuntime<'_, '_> {
                         let text = field.text();
                         if text != self.ui.gallery_query {
                             self.ui.gallery_query = text;
-                            self.ui.shelf.search_changed();
                             // 搜尋結果改變：回到清單頂端
                             self.ui.content_scroll = SpringVal::new(0.0);
                             self.after_input(hwnd);
@@ -1142,8 +1136,6 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         let name = entry.manifest.widget.name.clone();
-        let modes = gallery::shelf_modes(&entry.manifest);
-        let detail = gallery_paint::card_detail(&modes, mode, size);
         let key = if enable_primary(&mut self.ui, w, mode, size) {
             self.clear_all_undos();
             self.ui.animating = true;
@@ -1164,7 +1156,9 @@ impl WindowRuntime<'_, '_> {
         };
         // 套用後才知道桌面上放不放得下（宿主回報的說明）：回報放置結果
         if let Some(key) = key {
-            self.report_placed(&key, |name| format!("已加入「{name}」（{detail}）"));
+            self.report_placed(&key, |name| {
+                format!("已加入「{name}」（{}）", gallery::size_name(size))
+            });
         }
     }
 
@@ -1303,27 +1297,192 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
-    fn shelf_lists_the_selected_category_and_search_ignores_it() {
+    fn shelf_lists_every_content_of_the_selected_category_and_search_ignores_it() {
         let mut ui = shelf_ui();
-        let shown = |ui: &super::super::ManagerUiState| gallery_paint::shelf_sections(ui).len();
-        assert_eq!(shown(&ui), 1);
+        let shown = |ui: &super::super::ManagerUiState| -> Vec<Option<String>> {
+            gallery_paint::shelf_groups(ui)
+                .into_iter()
+                .flat_map(|group| group.contents)
+                .map(|content| content.mode)
+                .collect()
+        };
+        let both = [Some("cpu".to_string()), Some("memory".to_string())];
+        assert_eq!(shown(&ui), both);
         ui.shelf.category = "system".to_string();
-        assert_eq!(shown(&ui), 1);
+        assert_eq!(shown(&ui), both);
         ui.shelf.category = "time".to_string();
-        assert_eq!(shown(&ui), 0);
-        // 搜尋找全部類別，並直接選到命中的模式
+        assert_eq!(shown(&ui).len(), 0);
+        // 搜尋找全部類別，只列出符合的內容
         ui.gallery_query = "記憶體".to_string();
-        let sections = gallery_paint::shelf_sections(&ui);
-        assert_eq!(sections[0].choice.view, ShelfView::Sizes);
-        assert_eq!(sections[0].choice.mode.as_deref(), Some("memory"));
+        assert_eq!(shown(&ui), [Some("memory".to_string())]);
         assert_eq!(gallery_paint::active_shelf_category(&ui).name, "全部");
         // 選中的自訂類別被刪除：回到全部
         ui.gallery_query.clear();
         ui.shelf.category = "custom:9".to_string();
-        assert_eq!(shown(&ui), 1);
-        // 載入失敗：沒有卡片，改顯示原因
+        assert_eq!(shown(&ui), both);
+        // 沒有這個尺寸：用最接近的
+        ui.shelf.size = deskkit_common::WidgetSize::XLarge6x4;
+        let size =
+            |ui: &super::super::ManagerUiState| gallery_paint::shelf_groups(ui)[0].contents[0].size;
+        assert_eq!(size(&ui), Some(deskkit_common::WidgetSize::Medium4x2));
+        // 載入失敗：整個套件只說明一次
         ui.widgets[0].load_failed = true;
-        assert_eq!(gallery_paint::shelf_sections(&ui)[0].cards.len(), 0);
+        assert_eq!(shown(&ui), [None]);
+        assert_eq!(size(&ui), None);
+    }
+
+    #[test]
+    fn opened_content_follows_the_package() {
+        let mut ui = shelf_ui();
+        let opened = |mode: &str| {
+            Some(gallery::OpenedContent {
+                package: "com.example.monitor".to_string(),
+                mode: Some(mode.to_string()),
+                scroll: 0.0,
+            })
+        };
+        ui.shelf.opened = opened("memory");
+        let content = gallery_paint::opened_content(&ui).expect("opened");
+        assert_eq!((content.widget, content.name.as_str()), (0, "記憶體"));
+        // 套件更新後沒有這個模式、或無法載入：回到清單
+        ui.shelf.opened = opened("gone");
+        assert_eq!(gallery_paint::opened_content(&ui), None);
+        ui.shelf.opened = opened("memory");
+        ui.widgets[0].load_failed = true;
+        assert_eq!(gallery_paint::opened_content(&ui), None);
+    }
+
+    /// 放了 12 種內容的展示架（清單比視窗高，可以捲動）。
+    fn long_shelf_ui() -> super::super::ManagerUiState {
+        let mut ui = shelf_ui();
+        let template = ui.widgets[0].clone();
+        ui.widgets = (0..6)
+            .map(|i| {
+                let mut entry = template.clone();
+                entry.manifest.widget.id = format!("com.example.monitor{i}");
+                entry.instance_key.clone_from(&entry.manifest.widget.id);
+                entry
+            })
+            .collect();
+        ui.gallery_order = (0..6).collect();
+        ui
+    }
+
+    #[test]
+    fn opening_a_card_and_going_back_restores_the_scroll_position() {
+        use super::super::{
+            HitId,
+            tests::{paint_offscreen, with_runtime},
+        };
+        let hwnd = HWND::default();
+        let memory = HitId::ShelfOpen(2, Some("memory".to_string()));
+        with_runtime(
+            long_shelf_ui(),
+            &mut |_: ManagerHostEvent<'_>| false,
+            |rt| {
+                rt.ui.shelf.category = "system".to_string();
+                rt.ui.content_scroll = SpringVal::new(300.0);
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                for escape in [false, true] {
+                    rt.handle_gallery_click(hwnd, &memory);
+                    paint_offscreen(rt.gpu, &mut rt.ui);
+                    let opened = gallery_paint::opened_content(&rt.ui).expect("opened");
+                    assert_eq!((opened.widget, opened.mode.as_deref()), (2, Some("memory")));
+                    assert!(rt.ui.content_scroll.target.abs() < 0.01);
+                    assert_eq!(rt.ui.focus.current.as_deref(), Some("shelf:back"));
+                    // 兩種尺寸各有「加入」，沒有搜尋欄與其他內容
+                    let adds = rt
+                        .ui
+                        .hits
+                        .iter()
+                        .filter(|z| matches!(z.id, HitId::ShelfAdd(2, _, _)));
+                    assert_eq!(adds.count(), 2);
+                    assert!(
+                        !rt.ui
+                            .hits
+                            .iter()
+                            .any(|z| matches!(z.id, HitId::ShelfOpen(..)))
+                    );
+                    assert!(rt.ui.search_rect.is_none());
+                    // 再點畫面只說明做法，不會再深入一層
+                    let picture = HitId::ShelfCard(
+                        2,
+                        Some("memory".to_string()),
+                        deskkit_common::WidgetSize::Medium4x2,
+                    );
+                    rt.handle_gallery_click(hwnd, &picture);
+                    assert!(rt.ui.status_banner.take().is_some());
+                    assert_eq!(gallery_paint::list_label(&rt.ui), "系統監測");
+                    if escape {
+                        rt.handle_nav_key(hwnd, NavKey::Escape, false);
+                    } else {
+                        rt.handle_gallery_click(hwnd, &HitId::ShelfBack);
+                    }
+                    paint_offscreen(rt.gpu, &mut rt.ui);
+                    assert!(rt.ui.shelf.opened.is_none() && !rt.done);
+                    assert!((rt.ui.content_scroll.target - 300.0).abs() < 0.01);
+                    assert_eq!(rt.ui.focus.current.as_deref(), Some("g2:open:memory"));
+                    assert!(rt.ui.search_rect.is_some());
+                }
+                // 沒有打開中的內容：Esc 照常關閉視窗；換類別時也回到清單
+                assert!(!rt.close_content());
+                rt.handle_gallery_click(hwnd, &memory);
+                rt.open_shelf_category("all");
+                assert!(rt.ui.shelf.opened.is_none());
+                assert_eq!(gallery_paint::list_label(&rt.ui), "全部");
+            },
+        );
+    }
+
+    #[test]
+    fn the_shelf_size_is_reported_to_the_host_and_restored() {
+        use super::super::{
+            HitId,
+            tests::{paint_offscreen, with_runtime},
+        };
+        use deskkit_common::WidgetSize::{Medium4x2, Small2x2};
+        with_runtime(
+            long_shelf_ui(),
+            &mut |_: ManagerHostEvent<'_>| false,
+            |rt| {
+                assert_eq!(rt.ui.to_result().shelf_size, Medium4x2);
+                rt.ui.content_scroll = SpringVal::new(300.0);
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                rt.handle_gallery_click(HWND::default(), &HitId::ShelfSize(Small2x2));
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                assert_eq!(rt.ui.to_result().shelf_size, Small2x2);
+                // 清單變短：不會停在內容底下的空白處
+                let max = super::super::compute_max_content_scroll(&rt.ui);
+                assert!(rt.ui.content_scroll.target <= max + 0.5);
+            },
+        );
+        let mut input = super::super::tests::manager_input_stub();
+        input.shelf_size = Some(Small2x2);
+        let ui = super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY);
+        assert_eq!(ui.shelf.size, Small2x2);
+    }
+
+    #[test]
+    fn paused_and_failed_packages_offer_what_can_be_done() {
+        use super::super::{HitId, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        ui.widgets[0].enabled = true;
+        ui.widgets[0].safe_mode_paused = true;
+        paint_offscreen(&gpu, &mut ui);
+        let has = |ui: &super::super::ManagerUiState, hit: fn(&HitId) -> bool| {
+            ui.hits.iter().any(|zone| hit(&zone.id))
+        };
+        assert!(has(&ui, |id| matches!(id, HitId::RetryWidget(0))));
+        assert!(!has(&ui, |id| matches!(id, HitId::ShelfAdd(..))));
+        ui.widgets[0].load_failed = true;
+        paint_offscreen(&gpu, &mut ui);
+        assert!(has(&ui, |id| matches!(id, HitId::ReinstallWidget(0))));
+        assert!(has(&ui, |id| matches!(id, HitId::WidgetUninstall(0))));
+        assert!(!has(&ui, |id| matches!(
+            id,
+            HitId::ShelfOpen(..) | HitId::ShelfCard(..)
+        )));
     }
 
     #[test]

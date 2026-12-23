@@ -166,6 +166,7 @@ fn linear_table() -> [f32; 256] {
 
 /// 與這個顏色相對亮度相同的灰階。
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(clippy::many_single_char_names)]
 fn gray_of(linear: &[f32; 256], r: u8, g: u8, b: u8) -> u8 {
     let y = 0.2126 * linear[usize::from(r)]
         + 0.7152 * linear[usize::from(g)]

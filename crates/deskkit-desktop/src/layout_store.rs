@@ -189,6 +189,9 @@ pub struct PersistedLayout {
     /// 管理中心上次儲存的視窗大小（DIP `[寬, 高]`，對應 `FP-21`／B1；`None` 代表使用預設尺寸）
     #[serde(default)]
     pub manager_window_dip: Option<[u32; 2]>,
+    /// 小工具庫上次選的卡片尺寸（`None` 代表使用預設的中型 4×2）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_shelf_size: Option<WidgetSize>,
 }
 
 impl Default for PersistedLayout {
@@ -220,6 +223,7 @@ impl Default for PersistedLayout {
             retained_instances: Vec::new(),
             package_migration: None,
             manager_window_dip: None,
+            manager_shelf_size: None,
         }
     }
 }
@@ -744,6 +748,23 @@ mod tests {
         let saved = serde_json::to_string(&chosen).expect("serialize");
         let round = parse_and_migrate_layout(&saved).expect("round trip");
         assert!(!round.accent_follows_system);
+    }
+
+    #[test]
+    fn shelf_size_is_remembered_and_optional() {
+        // 舊設定檔沒有這一項：使用預設尺寸，存檔時也不寫出
+        let old = r#"{"schema_version": 3, "locked": false, "theme": "light"}"#;
+        let parsed = parse_and_migrate_layout(old).expect("v3 parses");
+        assert_eq!(parsed.manager_shelf_size, None);
+        let saved = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!saved.contains("manager_shelf_size"));
+        let chosen = PersistedLayout {
+            manager_shelf_size: Some(WidgetSize::Large4x4),
+            ..PersistedLayout::default()
+        };
+        let saved = serde_json::to_string(&chosen).expect("serialize");
+        let round = parse_and_migrate_layout(&saved).expect("round trip");
+        assert_eq!(round.manager_shelf_size, Some(WidgetSize::Large4x4));
     }
 
     #[test]

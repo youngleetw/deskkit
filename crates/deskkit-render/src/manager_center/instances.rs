@@ -22,8 +22,8 @@ use super::{
     ButtonKind, CARD_PAD, ColorRgba, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, ManagerColors,
     ManagerInstanceAdd, ManagerStackView, ManagerUiState, ManagerWidgetEntry, PageCtx, ROW_H,
     SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, WindowRuntime, draw_icon_badge, draw_ui_paragraph_top,
-    draw_ui_text, draw_vector_icon_on, gallery_paint, measure_ui_text, paint_sidebar_row_hover,
-    selected_row_fg, solid, stroke_inset_rounded,
+    draw_ui_text, draw_vector_icon_on, measure_ui_text, paint_sidebar_row_hover, selected_row_fg,
+    solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::device::SharedGpuDevice;
@@ -132,14 +132,28 @@ pub fn row_name(entry: &ManagerWidgetEntry) -> String {
 /// 以 `values` 為設定的這種小工具給使用者看的名稱（見 [`row_name`]；宿主的選單與通知也用它）。
 #[must_use]
 pub fn instance_name(manifest: &WidgetManifest, values: &BTreeMap<String, String>) -> String {
+    content_name(
+        manifest,
+        gallery::instance_mode(manifest, values).as_deref(),
+    )
+}
+
+/// 一種內容的名稱：官方套件用目錄裡的名稱，其他套件用選項文字；沒有模式時是套件名稱。
+/// 小工具庫、側邊欄、設定頁、選單與通知都用它。
+pub(super) fn content_name(manifest: &WidgetManifest, mode: Option<&str>) -> String {
     let modes = gallery::shelf_modes(manifest);
-    let mode = gallery::instance_mode(manifest, values);
-    let Some(label) = gallery_paint::mode_label(&modes, mode.as_deref()) else {
+    let Some((value, label)) = modes.iter().find(|(value, _)| Some(value.as_str()) == mode) else {
         return manifest.widget.name.clone();
     };
-    deskkit_common::family::registry::resolve_variant(&manifest.widget.id, mode.as_deref())
-        .map_or(label, |variant| variant.name)
+    deskkit_common::family::registry::resolve_variant(&manifest.widget.id, Some(value))
+        .map_or(label.as_str(), |variant| variant.name)
         .to_string()
+}
+
+/// 一種內容的圖示（小工具庫的卡片）：與側邊欄、設定頁「顯示內容」的圖塊相同。
+pub(super) fn content_icon(package: &str, mode: Option<&str>) -> &'static str {
+    deskkit_common::family::registry::resolve_variant(package, mode)
+        .map_or_else(|| super::third_party_icon(package), |variant| variant.icon)
 }
 
 /// 一份清單中每一個的名稱：同名的加上與側邊欄相同的分辨文字（「記憶體 2」「記憶體 4×2」）。
@@ -958,7 +972,7 @@ mod tests {
 
     /// 官方套件的每一種內容只有一個圖示：設定頁的圖塊、側邊欄與堆疊相同，套件清單用預設內容的圖示。
     #[test]
-    fn every_content_has_one_icon_everywhere() {
+    fn every_content_has_one_name_and_icon_everywhere() {
         use deskkit_common::family::registry::{FAMILIES, modes_of_package};
         let mut seen = Vec::new();
         for family in FAMILIES {
@@ -985,9 +999,15 @@ mod tests {
                     .config_values
                     .insert("mode".to_string(), mode.id.to_string());
                 assert_eq!(entry_icon(&entry), mode.icon, "{}", mode.id);
+                // 小工具庫、側邊欄與設定頁標題、設定頁的圖塊都是同一個名稱與圖示
+                let value = (!tiles.is_empty()).then_some(mode.id);
+                assert_eq!(content_icon(family.package_id, value), mode.icon);
+                assert_eq!(content_name(&entry.manifest, value), mode.name);
+                assert_eq!(row_name(&entry), mode.name);
                 assert!(crate::icons::is_supported_icon(mode.icon), "{}", mode.icon);
                 if let Some(tile) = tiles.iter().find(|o| o.value == mode.id) {
                     assert_eq!(tile.picture, format!("icon:{}", mode.icon), "{}", mode.id);
+                    assert_eq!(tile.label, mode.name, "{}", mode.id);
                 }
                 seen.push(mode.icon);
             }
@@ -1139,7 +1159,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
         super::super::store_preview_thumbnails(&mut ui, &overlay);
         for (w, mode) in ["cpu", "cpu", "memory", "cpu"].into_iter().enumerate() {
-            let key = gallery_paint::thumb_key(&ui, w, size, None).expect("key");
+            let key = super::super::gallery_paint::thumb_key(&ui, w, size, None).expect("key");
             assert!(
                 matches!(ui.thumbs.lookup(&key), gallery::ThumbLookup::Exact(gallery::ThumbState::Failed(m)) if m == mode),
                 "{w}"

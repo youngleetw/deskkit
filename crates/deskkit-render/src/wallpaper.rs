@@ -27,9 +27,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapSource,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -214,6 +214,7 @@ impl WallpaperBlurCache {
     }
 
     /// 螢幕座標所在螢幕的桌布；落在所有螢幕之外時取最近的。
+    #[allow(clippy::many_single_char_names)]
     pub(crate) fn at(&self, x: i32, y: i32) -> &Self {
         let distance = |c: &Self| {
             let [l, t, r, b] = c.source.bounds;
@@ -229,6 +230,41 @@ impl WallpaperBlurCache {
                 best
             }
         })
+    }
+
+    /// 重新解碼出沒有模糊的桌布（只給管理中心的預覽圖，不長期保留）。
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub(crate) fn sharp(&self, gpu: &SharedGpuDevice) -> Result<SharpWallpaper, RenderError> {
+        let half = |v: u32| ((v as f32) * SHARP_DOWNSCALE).round().max(16.0) as u32;
+        let area = (half(self.width_px), half(self.height_px));
+        // SAFETY: COM 單執行緒初始化後解碼並上傳為 Direct2D 點陣圖，沒有借用外部指標。
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)
+                    .map_err(|e| RenderError::DeviceInit(format!("WIC factory: {e}")))?;
+            let decoded = decode_scaled(&wic, &self.source, area)?;
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| classify_dx_error("CreateDeviceContext wallpaper", &e))?;
+            let bitmap = ctx
+                .CreateBitmapFromWicBitmap(&decoded.bitmap, None)
+                .map_err(|e| classify_dx_error("CreateBitmapFromWicBitmap", &e))?;
+            Ok(SharpWallpaper {
+                bitmap,
+                source: self.source.clone(),
+                scale: (
+                    area.0 as f32 / self.cache_w as f32,
+                    area.1 as f32 / self.cache_h as f32,
+                ),
+                offset: (decoded.crop.0 as f32, decoded.crop.1 as f32),
+            })
+        }
     }
 
     /// 由指定影像檔案建立（填滿 `screen_width_px × screen_height_px`，不使用磁碟快取）。
@@ -280,64 +316,13 @@ impl WallpaperBlurCache {
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)
                     .map_err(|e| RenderError::DeviceInit(format!("WIC factory: {e}")))?;
 
-            let wide_path = HSTRING::from(source.path.as_os_str());
-            let decoder = wic
-                .CreateDecoderFromFilename(
-                    &wide_path,
-                    None,
-                    GENERIC_READ,
-                    WICDecodeMetadataCacheOnLoad,
-                )
-                .map_err(|e| RenderError::DeviceInit(format!("WIC CreateDecoder: {e}")))?;
-
-            let frame = decoder
-                .GetFrame(0)
-                .map_err(|e| RenderError::DeviceInit(format!("WIC GetFrame: {e}")))?;
-
-            let mut src_w = 0u32;
-            let mut src_h = 0u32;
-            frame
-                .GetSize(&raw mut src_w, &raw mut src_h)
-                .map_err(|e| RenderError::DeviceInit(format!("WIC GetSize: {e}")))?;
-
-            // 先在 WIC 端計算等比 Cover 縮放後尺寸，直接解碼至小圖（杜絕 4K 原圖上傳 GPU）
-            let ((scaled_w, scaled_h), crop) = source.placement((src_w, src_h), (cache_w, cache_h));
-            let scaler = wic
-                .CreateBitmapScaler()
-                .map_err(|e| RenderError::DeviceInit(format!("WIC CreateBitmapScaler: {e}")))?;
-            scaler
-                .Initialize(&frame, scaled_w, scaled_h, WICBitmapInterpolationModeLinear)
-                .map_err(|e| RenderError::DeviceInit(format!("WIC Scaler Initialize: {e}")))?;
-
-            let converter = wic
-                .CreateFormatConverter()
-                .map_err(|e| RenderError::DeviceInit(format!("WIC CreateFormatConverter: {e}")))?;
-            converter
-                .Initialize(
-                    &scaler,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeCustom,
-                )
-                .map_err(|e| RenderError::DeviceInit(format!("WIC Convert PBGRA: {e}")))?;
-
             // 只解碼一次：之後的取色、明暗統計與模糊都用這份縮小後的像素
-            let stride = scaled_w * 4;
-            let mut small = vec![0_u8; (stride * scaled_h) as usize];
-            converter
-                .CopyPixels(std::ptr::null(), stride, &mut small)
-                .map_err(|e| RenderError::DeviceInit(format!("WIC CopyPixels: {e}")))?;
-            let decoded = wic
-                .CreateBitmapFromMemory(
-                    scaled_w,
-                    scaled_h,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    stride,
-                    &small,
-                )
-                .map_err(|e| RenderError::DeviceInit(format!("WIC CreateBitmap: {e}")))?;
+            let Decoded {
+                bitmap: decoded,
+                pixels: small,
+                size: (scaled_w, scaled_h),
+                crop,
+            } = decode_scaled(&wic, &source, (cache_w, cache_h))?;
             let mut grid = BackdropGrid::from_bgra(&small, scaled_w, crop, (cache_w, cache_h));
             if source.fit == Fit::Loose {
                 grid = grid.anywhere(source.background);
@@ -510,7 +495,120 @@ impl WallpaperBlurCache {
     }
 }
 
+/// 縮小解碼後的桌布與螢幕範圍在其中的左上角。
+struct Decoded {
+    bitmap: IWICBitmap,
+    pixels: Vec<u8>,
+    size: (u32, u32),
+    crop: (u32, u32),
+}
+
+/// 把桌布解碼成剛好蓋滿 `area` 的大小。
+///
+/// # Safety
+/// 呼叫端須已初始化 COM，且 `wic` 有效。
+unsafe fn decode_scaled(
+    wic: &IWICImagingFactory,
+    source: &Source,
+    area: (u32, u32),
+) -> Result<Decoded, RenderError> {
+    // SAFETY: 由呼叫端保證 COM 已初始化；緩衝區大小與 stride 相符。
+    unsafe {
+        let wide_path = HSTRING::from(source.path.as_os_str());
+        let decoder = wic
+            .CreateDecoderFromFilename(&wide_path, None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)
+            .map_err(|e| RenderError::DeviceInit(format!("WIC CreateDecoder: {e}")))?;
+
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| RenderError::DeviceInit(format!("WIC GetFrame: {e}")))?;
+
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame
+            .GetSize(&raw mut src_w, &raw mut src_h)
+            .map_err(|e| RenderError::DeviceInit(format!("WIC GetSize: {e}")))?;
+
+        // 先在 WIC 端計算等比 Cover 縮放後尺寸，直接解碼至小圖（杜絕 4K 原圖上傳 GPU）
+        let ((scaled_w, scaled_h), crop) = source.placement((src_w, src_h), area);
+        let scaler = wic
+            .CreateBitmapScaler()
+            .map_err(|e| RenderError::DeviceInit(format!("WIC CreateBitmapScaler: {e}")))?;
+        scaler
+            .Initialize(&frame, scaled_w, scaled_h, WICBitmapInterpolationModeLinear)
+            .map_err(|e| RenderError::DeviceInit(format!("WIC Scaler Initialize: {e}")))?;
+
+        let converter = wic
+            .CreateFormatConverter()
+            .map_err(|e| RenderError::DeviceInit(format!("WIC CreateFormatConverter: {e}")))?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| RenderError::DeviceInit(format!("WIC Convert PBGRA: {e}")))?;
+
+        let stride = scaled_w * 4;
+        let mut small = vec![0_u8; (stride * scaled_h) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut small)
+            .map_err(|e| RenderError::DeviceInit(format!("WIC CopyPixels: {e}")))?;
+        let bitmap = wic
+            .CreateBitmapFromMemory(
+                scaled_w,
+                scaled_h,
+                &GUID_WICPixelFormat32bppPBGRA,
+                stride,
+                &small,
+            )
+            .map_err(|e| RenderError::DeviceInit(format!("WIC CreateBitmap: {e}")))?;
+        Ok(Decoded {
+            bitmap,
+            pixels: small,
+            size: (scaled_w, scaled_h),
+            crop,
+        })
+    }
+}
+
+/// 管理中心的預覽用的清楚桌布相對於螢幕的大小。
+const SHARP_DOWNSCALE: f32 = 0.5;
+
+/// 沒有模糊的桌布：桌面上的透明卡片直接透出真正的桌布，管理中心的預覽圖則要自己畫。
+pub(crate) struct SharpWallpaper {
+    bitmap: ID2D1Bitmap1,
+    source: Source,
+    /// 模糊快取座標換算到這張圖的比例與位移
+    scale: (f32, f32),
+    offset: (f32, f32),
+}
+
+impl SharpWallpaper {
+    pub(crate) const fn bitmap(&self) -> &ID2D1Bitmap1 {
+        &self.bitmap
+    }
+
+    pub(crate) fn is_for(&self, cache: &WallpaperBlurCache) -> bool {
+        self.source == cache.source
+    }
+
+    /// 模糊快取的裁切區在這張圖裡的位置。
+    pub(crate) fn source_rect(&self, blurred: &D2D_RECT_F) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: blurred.left.mul_add(self.scale.0, self.offset.0),
+            top: blurred.top.mul_add(self.scale.1, self.offset.1),
+            right: blurred.right.mul_add(self.scale.0, self.offset.0),
+            bottom: blurred.bottom.mul_add(self.scale.1, self.offset.1),
+        }
+    }
+}
+
 /// 每個螢幕目前的桌布，主螢幕在最前面；沒有桌布圖片的螢幕不列入。
+#[allow(clippy::many_single_char_names)]
 fn query_sources(fallback_w: u32, fallback_h: u32) -> Vec<Source> {
     // SAFETY: 標準 Shell COM 唯讀查詢；回傳的寬字串由 `take_string` 以 `CoTaskMemFree` 釋放。
     unsafe {

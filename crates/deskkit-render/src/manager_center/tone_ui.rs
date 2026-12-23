@@ -286,7 +286,7 @@ fn mini_palette(theme: ThemeMode, tone: WidgetToneConfig) -> ThemePalette {
         tone,
         Some(range.mean),
     );
-    glass::apply(toned, theme, tone, Some(range)).0
+    glass::apply(&toned, theme, tone, Some(range)).0
 }
 
 /// 迷你桌布上的圓點：在卡片外是銳利的，毛玻璃底下是糊開的，看得出玻璃透不透明。

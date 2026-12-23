@@ -132,7 +132,7 @@ impl GlassSurface {
 ///
 /// 主題預設與更不透明的卡片原樣傳回；高對比也不使用玻璃。
 pub(crate) fn apply(
-    toned: ThemePalette,
+    toned: &ThemePalette,
     mode: ThemeMode,
     tone: WidgetToneConfig,
     range: Option<BackdropRange>,
@@ -140,7 +140,7 @@ pub(crate) fn apply(
     let clear = tone.clear_factor();
     let thin = 1.0 - tone.frost_factor();
     if toned.high_contrast || thin <= 0.001 || (range.is_none() && clear <= 0.001) {
-        return (toned, None);
+        return (*toned, None);
     }
     let range = range.unwrap_or(BackdropRange::UNKNOWN);
     let tint_alpha = toned.surface_bg.a * (1.0 - clear);
@@ -172,7 +172,7 @@ pub(crate) fn apply(
         black < white
     };
     let ink = if dark_ink { 0.0 } else { 1.0 };
-    let mut out = toned;
+    let mut out = *toned;
     if dark_ink != own_dark {
         out = ThemePalette {
             surface_bg: toned.surface_bg,
@@ -254,7 +254,7 @@ mod tests {
             tone,
             Some(behind.mean),
         );
-        let (palette, glass) = apply(toned, mode, tone, Some(behind));
+        let (palette, glass) = apply(&toned, mode, tone, Some(behind));
         (palette, glass.expect("glass"))
     }
 
@@ -334,13 +334,13 @@ mod tests {
                 ..WidgetToneConfig::default()
             };
             let base = ThemePalette::for_mode(ThemeMode::Dark);
-            assert!(apply(base, ThemeMode::Dark, tone, wall).1.is_none());
+            assert!(apply(&base, ThemeMode::Dark, tone, wall).1.is_none());
         }
         let hc = ThemePalette::for_mode(ThemeMode::HighContrast);
         let clear = WidgetToneConfig {
             glass_pct: 0,
             ..WidgetToneConfig::default()
         };
-        assert!(apply(hc, ThemeMode::HighContrast, clear, wall).1.is_none());
+        assert!(apply(&hc, ThemeMode::HighContrast, clear, wall).1.is_none());
     }
 }

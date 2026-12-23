@@ -1308,6 +1308,9 @@ impl Backdrop<'_> {
     /// 節點以外會改變像素的背景（桌布、裁切位置、啟動器圖示）的摘要。
     fn signature(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
+        deskkit_common::system_prefs::current()
+            .transparency
+            .hash(&mut hasher);
         if let Some(wallpaper) = self.wallpaper {
             wallpaper.source_path().hash(&mut hasher);
             let tint = wallpaper.dominant_tint();

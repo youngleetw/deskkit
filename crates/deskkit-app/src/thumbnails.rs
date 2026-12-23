@@ -269,7 +269,7 @@ pub fn rasterize(
         tile_images: backdrop.tiles.clone(),
     };
     let frame = offscreen
-        .render_to_frame(gpu, &packet, backdrop.wallpaper)
+        .render_over_wallpaper(gpu, &packet, backdrop.wallpaper)
         .map_err(|err| {
             tracing::warn!(id = %req.widget_id, error = %err, "繪製小工具預覽失敗");
             if matches!(err, RenderError::DeviceLost(_)) {
@@ -308,6 +308,7 @@ pub struct PreviewThumbnails {
     telemetry: MaskedTelemetryBatch,
     performance: PerformanceBatch,
     cache: HashMap<String, Result<ManagerThumbnail, String>>,
+    wallpaper: Option<WallpaperBlurCache>,
 }
 
 /// 預覽圖的縮放比（與 `render_manager_preview_png_with` 的 150% 相同）。
@@ -324,7 +325,14 @@ impl PreviewThumbnails {
             telemetry: demo_telemetry_batch(DEMO_NOW_MS),
             performance: demo_performance_batch(),
             cache: HashMap::new(),
+            wallpaper: None,
         }
+    }
+
+    /// 之後的縮圖以這張桌布為底（與實機相同；預設沒有桌布）。
+    pub fn set_wallpaper(&mut self, wallpaper: Option<WallpaperBlurCache>) {
+        self.wallpaper = wallpaper;
+        self.cache.clear();
     }
 
     /// `input` 在小工具庫與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
@@ -390,11 +398,15 @@ impl PreviewThumbnails {
             return Err(ui_copy::THUMB_SIZE_UNSUPPORTED.to_string());
         }
         let nodes = self.nodes(pkg, req, empty)?;
-        rasterize(&mut self.offscreen, gpu, req, &nodes, &Backdrop::default()).map_err(|failure| {
-            match failure {
-                RenderFailure::DeviceLost => ui_copy::THUMB_RENDER_FAILED.to_string(),
-                RenderFailure::Message(reason) => reason,
-            }
+        let backdrop = Backdrop {
+            wallpaper: self.wallpaper.as_ref(),
+            origin_px: (300, 200),
+            ..Backdrop::default()
+        };
+        rasterize(&mut self.offscreen, gpu, req, &nodes, &backdrop).map_err(|failure| match failure
+        {
+            RenderFailure::DeviceLost => ui_copy::THUMB_RENDER_FAILED.to_string(),
+            RenderFailure::Message(reason) => reason,
         })
     }
 

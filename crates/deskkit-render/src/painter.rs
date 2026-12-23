@@ -171,6 +171,8 @@ pub struct PaintResourceCache {
     text_shadow_alpha: std::cell::Cell<f32>,
     /// 量測對比時只畫背景與光暈，不畫內容
     hide_content: std::cell::Cell<bool>,
+    /// 透明卡片底下要自己畫上的清楚桌布（只有管理中心的預覽圖使用）
+    under_glass: Option<crate::wallpaper::SharpWallpaper>,
     /// 本幀作用中的自訂字族名稱（空字串代表系統預設）
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
@@ -264,6 +266,7 @@ impl PaintResourceCache {
             shadow_clips: HashMap::with_capacity(8),
             text_shadow_alpha: std::cell::Cell::new(0.0),
             hide_content: std::cell::Cell::new(false),
+            under_glass: None,
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
@@ -1036,7 +1039,7 @@ impl OffscreenRenderer {
                     [p.x, p.y, p.x + p.width, p.y + p.height],
                     locals
                         .get(i)
-                        .map_or(look.palette, |local| local.palette(look.palette))
+                        .map_or(look.palette, |local| local.palette(&look.palette))
                         .resolve_text_semantic(color),
                 )),
                 _ => None,
@@ -1058,6 +1061,35 @@ impl OffscreenRenderer {
         let frame = self.render_to_frame(gpu, packet, wallpaper);
         self.resources.hide_content.set(false);
         frame
+    }
+
+    /// 管理中心的預覽圖：透明卡片在桌面上透出真正的桌布，這裡把同一塊清楚的桌布畫在卡片裡，
+    /// 否則字色依桌布選擇、底下卻是管理中心的底色。
+    ///
+    /// # Errors
+    /// 排版、繪製或 CPU 回讀失敗時回傳 [`RenderError`]。
+    pub fn render_over_wallpaper(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Result<OffscreenFrame, RenderError> {
+        let here = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
+        let clear = here.filter(|_| card_palette(packet, here).blur < 0.999);
+        match clear {
+            None => self.resources.under_glass = None,
+            Some(wp) => {
+                if !self
+                    .resources
+                    .under_glass
+                    .as_ref()
+                    .is_some_and(|s| s.is_for(wp))
+                {
+                    self.resources.under_glass = wp.sharp(gpu).ok();
+                }
+            }
+        }
+        self.render_to_frame(gpu, packet, wallpaper)
     }
 
     /// 將 [`RenderPacket`] 繪製至離屏 Direct2D Bitmap 並回讀 BGRA 像素緩衝區。
@@ -1319,7 +1351,7 @@ fn card_palette(packet: &RenderPacket, wallpaper: Option<&WallpaperBlurCache>) -
     let range = wallpaper
         .zip(src_rect.as_ref())
         .map(|(wp, src)| wp.range_behind(src));
-    let (palette, glass) = glass::apply(toned, packet.theme, tone, range);
+    let (palette, glass) = glass::apply(&toned, packet.theme, tone, range);
     CardLook {
         palette: palette.apply_sonoma_fade(packet.sonoma_fade),
         blur: if palette.high_contrast {
@@ -1329,6 +1361,44 @@ fn card_palette(packet: &RenderPacket, wallpaper: Option<&WallpaperBlurCache>) -
         },
         glass,
         src_rect,
+    }
+}
+
+/// 把點陣圖的一塊畫滿卡片外形。
+///
+/// # Safety
+/// 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn fill_shape_with_bitmap(
+    ctx: &ID2D1DeviceContext,
+    shape: &ID2D1Geometry,
+    card_rect: D2D_RECT_F,
+    bitmap: &ID2D1Bitmap1,
+    src: D2D_RECT_F,
+    opacity: f32,
+) {
+    // SAFETY: 由呼叫端保證位於繪製區間內；遮罩的 COM 參考在最後釋放。
+    unsafe {
+        let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: card_rect,
+            geometricMask: std::mem::ManuallyDrop::new(Some(shape.clone())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+        };
+        ctx.PushLayer(&raw const layer_params, None);
+        ctx.DrawBitmap(
+            bitmap,
+            Some(&raw const card_rect),
+            opacity,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            Some(&raw const src),
+            None,
+        );
+        ctx.PopLayer();
+        std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
+        std::mem::ManuallyDrop::drop(&mut layer_params.opacityBrush);
     }
 }
 
@@ -1453,38 +1523,36 @@ unsafe fn draw_packet_into_context(
             )?;
 
             // 1. 自模糊桌布毛玻璃底層（依螢幕座標精準裁切，並以卡片外形幾何遮罩）
-            let glass_tint = if blur_opacity <= 0.001 {
+            let card_geometry: ID2D1Geometry = card_shape.clone().into();
+            let glass_tint = if let Some((wp, src_rect)) = wallpaper.zip(src_rect) {
+                // 完全透明時不畫：由 DirectComposition 直接透出桌面
+                let sharp = resources
+                    .under_glass
+                    .as_ref()
+                    .filter(|s| blur_opacity < 0.999 && s.is_for(wp));
+                if let Some(sharp) = sharp {
+                    let src = sharp.source_rect(&src_rect);
+                    fill_shape_with_bitmap(
+                        ctx,
+                        &card_geometry,
+                        card_rect,
+                        sharp.bitmap(),
+                        src,
+                        1.0,
+                    );
+                }
+                if blur_opacity > 0.001 {
+                    fill_shape_with_bitmap(
+                        ctx,
+                        &card_geometry,
+                        card_rect,
+                        wp.bitmap(),
+                        src_rect,
+                        blur_opacity,
+                    );
+                }
                 palette.surface_bg
-            } else if let Some((wp, src_rect)) = wallpaper.zip(src_rect) {
-                let layer_params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: card_rect,
-                    geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-                };
-                ctx.PushLayer(&raw const layer_params, None);
-                let full_rect = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: packet.width_dip,
-                    bottom: packet.height_dip,
-                };
-                ctx.DrawBitmap(
-                    wp.bitmap(),
-                    Some(&raw const full_rect),
-                    blur_opacity,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    Some(&raw const src_rect),
-                    None,
-                );
-                ctx.PopLayer();
-                // 釋放 ManuallyDrop 內 COM 參考避免洩漏
-                let mut owned_params = layer_params;
-                std::mem::ManuallyDrop::drop(&mut owned_params.geometricMask);
-                std::mem::ManuallyDrop::drop(&mut owned_params.opacityBrush);
+            } else if blur_opacity <= 0.001 {
                 palette.surface_bg
             } else {
                 palette.surface_bg_fallback
@@ -1547,7 +1615,7 @@ unsafe fn draw_packet_into_context(
                         primitive,
                         &locals
                             .get(i)
-                            .map_or(palette, |local| local.palette(palette)),
+                            .map_or(palette, |local| local.palette(&palette)),
                         &packet.button_states,
                         packet.tile_images.as_deref(),
                     )?;
@@ -5339,6 +5407,42 @@ mod tests {
                 assert!(borders[0] != borders[1] && borders[1] != borders[2]);
             }
         }
+    }
+
+    #[test]
+    fn previews_of_clear_glass_show_the_sharp_wallpaper() {
+        use deskkit_common::{ThemeMode, WidgetToneConfig};
+        let file = std::path::Path::new(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !file.is_file() {
+            return;
+        }
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper =
+            crate::WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let empty = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: Vec::new(),
+        };
+        let mut packet =
+            RenderPacket::from_tree(160.0, 160.0, 1.0, ThemeMode::Dark, (900, 450), &empty);
+        let mut alpha = |glass_pct, preview: bool| {
+            packet.tone = WidgetToneConfig {
+                glass_pct,
+                ..WidgetToneConfig::default()
+            };
+            let frame = if preview {
+                renderer.render_over_wallpaper(&gpu, &packet, Some(&wallpaper))
+            } else {
+                renderer.render_to_frame(&gpu, &packet, Some(&wallpaper))
+            };
+            frame.expect("render").pixel_bgra(80, 80).expect("px").3
+        };
+        assert_eq!(alpha(0, false), 0, "桌面上由系統透出桌布");
+        assert_eq!(alpha(0, true), 255, "預覽自己畫出桌布");
+        assert_eq!(alpha(80, true), 255);
     }
 
     #[test]

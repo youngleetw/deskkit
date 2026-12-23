@@ -328,11 +328,11 @@ pub const VARIANTS: &[WidgetVariant] = &[
     // com.deskkit.launcher
     WidgetVariant {
         id: "grid",
-        name: "快速啟動器",
+        name: "啟動器",
         icon: "app_grid",
         package_id: "com.deskkit.launcher",
         family_id: "launcher",
-        aliases: &["啟動器", "啟動", "快速啟動", "程式啟動"],
+        aliases: &["快速啟動器", "啟動", "快速啟動", "程式啟動"],
     },
 ];
 
