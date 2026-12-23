@@ -234,9 +234,6 @@ pub enum SidebarRow {
     Category(String),
 }
 
-/// 「桌面中」不同類別之間多留的間距（沒有類別標題，圖示已經說明種類）。
-const SIDEBAR_GROUP_GAP: f32 = 8.0;
-
 /// 側邊欄排版需要的實例資料。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarEntry<'a> {
@@ -266,8 +263,8 @@ pub struct SidebarLayout {
 impl SidebarLayout {
     /// 依視圖建立側邊欄版面（類別清單與比對規則由呼叫端傳入）。
     ///
-    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依 `categories` 的順序分組（不在其中的排最後），
-    ///   組與組之間多留一點間距、沒有標題。組內依「家族順序 → 小工具名稱 → 模式 → 第幾個」排序，
+    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依 `categories` 的順序排列（不在其中的排最後），
+    ///   每一列等距、沒有標題。同一類別依「家族順序 → 小工具名稱 → 模式 → 第幾個」排序，
     ///   同名的列排在一起。
     /// - [`SidebarView::Library`]：`categories` 的每個類別一列，依傳入的順序。
     #[must_use]
@@ -304,15 +301,7 @@ impl SidebarLayout {
                         .then(ea.mode.cmp(&eb.mode))
                         .then(ea.index.cmp(&eb.index))
                 });
-                let mut group: Option<usize> = None;
                 for i in order {
-                    let r = rank(i);
-                    if group != Some(r) {
-                        if group.is_some() {
-                            y += SIDEBAR_GROUP_GAP;
-                        }
-                        group = Some(r);
-                    }
                     layout.rows.push((SidebarRow::Widget(i), y));
                     y += super::SIDEBAR_ROW_PITCH;
                 }
@@ -1375,14 +1364,13 @@ mod tests {
                 SidebarRow::Widget(5),
             ]
         );
-        // 同一類別的列等距，換類別時多留一點間距；總高度剛好包住最後一列
+        // 每一列等距，換類別也一樣；總高度剛好包住最後一列
         let pitch = super::super::SIDEBAR_ROW_PITCH;
         let steps: Vec<f32> = layout.rows.windows(2).map(|w| w[1].1 - w[0].1).collect();
-        let wide = pitch + SIDEBAR_GROUP_GAP;
-        for (step, want) in steps.iter().zip([wide, pitch, pitch, pitch, wide]) {
-            assert!((step - want).abs() < 0.01, "{steps:?}");
+        for step in &steps {
+            assert!((step - pitch).abs() < 0.01, "{steps:?}");
         }
-        assert!((layout.height - (6.0 * pitch + 2.0 * SIDEBAR_GROUP_GAP)).abs() < 0.01);
+        assert!((layout.height - 6.0 * pitch).abs() < 0.01);
         assert!(layout.widget_y(4).is_some_and(|y| y.abs() < 0.01));
         assert!(layout.widget_y(0).is_none());
         // 全部停用：清單為空（無任何列與標題）

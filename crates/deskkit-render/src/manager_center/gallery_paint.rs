@@ -736,7 +736,7 @@ pub unsafe fn paint_tab_gallery(
         } else {
             category.name.as_str()
         };
-        header_page.header(title, ui)?;
+        header_page.header(title, 0.0, ui)?;
 
         // 3. 搜尋欄
         let field = FocusRect::new(
