@@ -5152,12 +5152,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             let window = final_res
                                 .window_size_dip
                                 .map_or(persisted.manager_window_dip, |(w, h)| Some([w, h]));
-                            let shelf = Some(final_res.shelf_size);
+                            let chosen_size = Some(final_res.shelf_size);
                             if (persisted.manager_window_dip, persisted.manager_shelf_size)
-                                != (window, shelf)
+                                != (window, chosen_size)
                             {
                                 persisted.manager_window_dip = window;
-                                persisted.manager_shelf_size = shelf;
+                                persisted.manager_shelf_size = chosen_size;
                                 if let Err(err) =
                                     persist::save_layout_debounced(&layout_path, &persisted)
                                 {
@@ -9716,6 +9716,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ("all_1600", category("all", in_window(1600.0, 1000.0))),
         ("minimum", category("power", in_window(740.0, 480.0))),
         (
+            "minimum_small",
+            sized(
+                WidgetSize::Small2x2,
+                category("system", in_window(740.0, 480.0)),
+            ),
+        ),
+        (
             "life_1000",
             category("life-finance", in_window(1000.0, 1000.0)),
         ),
@@ -9771,6 +9778,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 format!("manager_shelf_settings_1200_{tag}"),
             ));
         }
+        // 載入失敗：整列說明原因
+        shots.push((
+            preview_failed_input(&input),
+            category("ai-tools", in_window(820.0, 580.0)),
+            MANAGER_TAB_GALLERY,
+            format!("manager_shelf_failed_{tag}"),
+        ));
         // 安全模式暫停中：「載入」取代「加入」
         for entry in &mut input.widgets {
             entry.safe_mode_paused = true;
@@ -9830,7 +9844,7 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
                 base,
                 ManagerPreviewFocus::ShelfSize(1),
                 MANAGER_TAB_GALLERY,
-                "shelf_pill",
+                "shelf_size",
             ),
             (
                 base,

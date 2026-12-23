@@ -590,7 +590,7 @@ impl WindowRuntime<'_, '_> {
                 false
             }
             HitId::ShelfSize(size) => {
-                self.ui.shelf.size = size;
+                gallery_paint::choose_size(&mut self.ui, size);
                 self.ui.animating = true;
                 false
             }
@@ -1350,6 +1350,139 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         ui.shelf.opened = opened("memory");
         ui.widgets[0].load_failed = true;
         assert_eq!(gallery_paint::opened_content(&ui), None);
+    }
+
+    /// 放了 12 種內容的展示架（清單比視窗高，可以捲動）。
+    fn long_shelf_ui() -> super::super::ManagerUiState {
+        let mut ui = shelf_ui();
+        let template = ui.widgets[0].clone();
+        ui.widgets = (0..6)
+            .map(|i| {
+                let mut entry = template.clone();
+                entry.manifest.widget.id = format!("com.example.monitor{i}");
+                entry.instance_key.clone_from(&entry.manifest.widget.id);
+                entry
+            })
+            .collect();
+        ui.gallery_order = (0..6).collect();
+        ui
+    }
+
+    #[test]
+    fn opening_a_card_and_going_back_restores_the_scroll_position() {
+        use super::super::{
+            HitId,
+            tests::{paint_offscreen, with_runtime},
+        };
+        let hwnd = HWND::default();
+        let memory = HitId::ShelfOpen(2, Some("memory".to_string()));
+        with_runtime(
+            long_shelf_ui(),
+            &mut |_: ManagerHostEvent<'_>| false,
+            |rt| {
+                rt.ui.shelf.category = "system".to_string();
+                rt.ui.content_scroll = SpringVal::new(300.0);
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                for escape in [false, true] {
+                    rt.handle_gallery_click(hwnd, &memory);
+                    paint_offscreen(rt.gpu, &mut rt.ui);
+                    let opened = gallery_paint::opened_content(&rt.ui).expect("opened");
+                    assert_eq!((opened.widget, opened.mode.as_deref()), (2, Some("memory")));
+                    assert!(rt.ui.content_scroll.target.abs() < 0.01);
+                    assert_eq!(rt.ui.focus.current.as_deref(), Some("shelf:back"));
+                    // 兩種尺寸各有「加入」，沒有搜尋欄與其他內容
+                    let adds = rt
+                        .ui
+                        .hits
+                        .iter()
+                        .filter(|z| matches!(z.id, HitId::ShelfAdd(2, _, _)));
+                    assert_eq!(adds.count(), 2);
+                    assert!(
+                        !rt.ui
+                            .hits
+                            .iter()
+                            .any(|z| matches!(z.id, HitId::ShelfOpen(..)))
+                    );
+                    assert!(rt.ui.search_rect.is_none());
+                    // 再點畫面只說明做法，不會再深入一層
+                    let picture = HitId::ShelfCard(
+                        2,
+                        Some("memory".to_string()),
+                        deskkit_common::WidgetSize::Medium4x2,
+                    );
+                    rt.handle_gallery_click(hwnd, &picture);
+                    assert!(rt.ui.status_banner.take().is_some());
+                    assert_eq!(gallery_paint::list_label(&rt.ui), "系統監測");
+                    if escape {
+                        rt.handle_nav_key(hwnd, NavKey::Escape, false);
+                    } else {
+                        rt.handle_gallery_click(hwnd, &HitId::ShelfBack);
+                    }
+                    paint_offscreen(rt.gpu, &mut rt.ui);
+                    assert!(rt.ui.shelf.opened.is_none() && !rt.done);
+                    assert!((rt.ui.content_scroll.target - 300.0).abs() < 0.01);
+                    assert_eq!(rt.ui.focus.current.as_deref(), Some("g2:open:memory"));
+                    assert!(rt.ui.search_rect.is_some());
+                }
+                // 沒有打開中的內容：Esc 照常關閉視窗；換類別時也回到清單
+                assert!(!rt.close_content());
+                rt.handle_gallery_click(hwnd, &memory);
+                rt.open_shelf_category("all");
+                assert!(rt.ui.shelf.opened.is_none());
+                assert_eq!(gallery_paint::list_label(&rt.ui), "全部");
+            },
+        );
+    }
+
+    #[test]
+    fn the_shelf_size_is_reported_to_the_host_and_restored() {
+        use super::super::{
+            HitId,
+            tests::{paint_offscreen, with_runtime},
+        };
+        use deskkit_common::WidgetSize::{Medium4x2, Small2x2};
+        with_runtime(
+            long_shelf_ui(),
+            &mut |_: ManagerHostEvent<'_>| false,
+            |rt| {
+                assert_eq!(rt.ui.to_result().shelf_size, Medium4x2);
+                rt.ui.content_scroll = SpringVal::new(300.0);
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                rt.handle_gallery_click(HWND::default(), &HitId::ShelfSize(Small2x2));
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                assert_eq!(rt.ui.to_result().shelf_size, Small2x2);
+                // 清單變短：不會停在內容底下的空白處
+                let max = super::super::compute_max_content_scroll(&rt.ui);
+                assert!(rt.ui.content_scroll.target <= max + 0.5);
+            },
+        );
+        let mut input = super::super::tests::manager_input_stub();
+        input.shelf_size = Some(Small2x2);
+        let ui = super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY);
+        assert_eq!(ui.shelf.size, Small2x2);
+    }
+
+    #[test]
+    fn paused_and_failed_packages_offer_what_can_be_done() {
+        use super::super::{HitId, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        ui.widgets[0].enabled = true;
+        ui.widgets[0].safe_mode_paused = true;
+        paint_offscreen(&gpu, &mut ui);
+        let has = |ui: &super::super::ManagerUiState, hit: fn(&HitId) -> bool| {
+            ui.hits.iter().any(|zone| hit(&zone.id))
+        };
+        assert!(has(&ui, |id| matches!(id, HitId::RetryWidget(0))));
+        assert!(!has(&ui, |id| matches!(id, HitId::ShelfAdd(..))));
+        ui.widgets[0].load_failed = true;
+        paint_offscreen(&gpu, &mut ui);
+        assert!(has(&ui, |id| matches!(id, HitId::ReinstallWidget(0))));
+        assert!(has(&ui, |id| matches!(id, HitId::WidgetUninstall(0))));
+        assert!(!has(&ui, |id| matches!(
+            id,
+            HitId::ShelfOpen(..) | HitId::ShelfCard(..)
+        )));
     }
 
     #[test]

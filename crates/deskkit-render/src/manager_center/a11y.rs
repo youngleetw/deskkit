@@ -581,11 +581,23 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let content = |w: usize, mode: &Option<String>, size: Option<WidgetSize>| {
         let entry = ui.widgets.get(w)?;
         let name = super::instances::content_name(&entry.manifest, mode.as_deref());
-        let count = gallery_paint::content_desktop_count(ui, w, mode.as_deref(), size);
-        let help = if count > 0 {
-            format!("桌面上有 {count} 個")
-        } else {
-            String::new()
+        let placed = gallery_paint::content_desktop_sizes(ui, w, mode.as_deref());
+        let help = match size {
+            // 這個尺寸有幾個
+            Some(size) => match placed.iter().filter(|s| **s == size).count() {
+                0 => String::new(),
+                count => format!("桌面上有 {count} 個"),
+            },
+            // 所有尺寸：說出放的是哪些
+            None if placed.is_empty() => String::new(),
+            None => {
+                let sizes: Vec<&str> = gallery::SHELF_SIZES
+                    .into_iter()
+                    .filter(|s| placed.contains(s))
+                    .map(gallery::size_name)
+                    .collect();
+                format!("桌面上有 {} 個：{}", placed.len(), sizes.join("、"))
+            }
         };
         Some((gallery_block(w, mode.as_deref(), &name), name, help))
     };
@@ -626,7 +638,9 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
             ui.shelf.size == *size,
             radio_group("shelf:sizes".to_string(), "卡片尺寸"),
         ),
-        HitId::ShelfBack => Description::button("返回", "回到小工具清單"),
+        HitId::ShelfBack => {
+            Description::button(format!("返回「{}」", gallery_paint::list_label(ui)), "")
+        }
         _ => return None,
     };
     Some(d)
@@ -3431,7 +3445,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let open = item(&ui, "g0:open:cpu");
         assert_eq!((open.role, open.focusable), (Role::Button, true));
         assert_eq!(open.name, "處理器，看每種尺寸");
-        assert_eq!(open.help, "桌面上有 1 個");
+        assert_eq!(open.help, "桌面上有 1 個：中型 4×2");
         // 「加入」：名稱有內容與尺寸；已在桌面的數量在說明
         let add = item(&ui, "g0:add:cpu:4x2");
         assert_eq!(add.role, Role::Button);

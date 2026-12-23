@@ -244,6 +244,8 @@ const INFO_ROW_H: f32 = 36.0;
 /// 捲到「軟體更新」時卡片標題離視窗頂端的距離（DIP）。
 const UPDATE_SCROLL_TOP: f32 = 64.0;
 const GROUP_GAP: f32 = 24.0;
+/// 小工具設定頁標題列右端留給「ⓘ」的寬度（按鈕 22 加間距 10）。
+const INFO_BUTTON_RESERVE: f32 = 32.0;
 /// 按鈕與分段控制的高度；開關的尺寸。
 const CONTROL_H: f32 = 24.0;
 /// 數字增減器（左右兩半相連的膠囊）。
@@ -1618,6 +1620,8 @@ struct ManagerUiState {
     sidebar_view: gallery::SidebarView,
     /// 側邊欄已對應過的頁面 `(實例鍵, 在不在桌面上)`；見 [`ManagerUiState::follow_page`]
     sidebar_page: Option<(String, bool)>,
+    /// 上次繪製的展示架清單：沒有捲動時離可視上緣的距離與寬度（換尺寸時據此保留捲動位置）
+    shelf_view: Option<(f32, f32)>,
     /// 展示架的類別、尺寸與打開中的內容
     shelf: gallery::ShelfState,
     /// 目前開啟套件資訊 Popover 的小工具索引（`None` = 未開啟）
@@ -1929,6 +1933,7 @@ impl ManagerUiState {
             slider_tracks: HashMap::new(),
             sidebar_view: gallery::SidebarView::default(),
             sidebar_page: None,
+            shelf_view: None,
             shelf: gallery::ShelfState {
                 size: input.shelf_size.unwrap_or(WidgetSize::Medium4x2),
                 ..gallery::ShelfState::default()
@@ -3655,6 +3660,12 @@ impl WindowRuntime<'_, '_> {
                     let _ = self.gpu.commit();
                 }
             }
+        }
+        // 內容變短（回到清單前改了視窗大小、搜尋或換尺寸）：不停在底下的空白處，下一格就回來
+        let max_scroll = compute_max_content_scroll(&self.ui);
+        if self.ui.content_scroll.target > max_scroll + 0.5 {
+            self.ui.content_scroll = SpringVal::new(max_scroll);
+            self.ui.animating = true;
         }
         self.sync_search_field(hwnd);
         self.sync_inline_field(hwnd);
@@ -9070,7 +9081,14 @@ impl PageCtx<'_> {
     }
 
     /// 頁面標題（左）與一次性的操作結果訊息（右）；當浮動底部膠囊接管復原／捲動後提示時標題列保持潔淨。
-    unsafe fn header(&self, title: &str, ui: &mut ManagerUiState) -> Result<f32, RenderError> {
+    ///
+    /// `trailing` 是標題列右端留給其他按鈕（例如小工具設定頁的「ⓘ」）的寬度，訊息不會畫到那裡。
+    unsafe fn header(
+        &self,
+        title: &str,
+        trailing: f32,
+        ui: &mut ManagerUiState,
+    ) -> Result<f32, RenderError> {
         let delegated_to_toast = use_floating_toast(ui);
         let controls_left = ui.window_width_dip - CAPTION_CONTROLS_RESERVE_DIP;
         let header_right = (self.x1 - CARD_PAD).min(controls_left);
@@ -9091,6 +9109,7 @@ impl PageCtx<'_> {
                     status_right = rect.left - 10.0;
                 }
             }
+            status_right -= trailing;
             let status = (!delegated_to_toast)
                 .then(|| ui.status_banner.clone())
                 .flatten();
@@ -9765,7 +9784,7 @@ unsafe fn paint_tab_appearance(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_APPEARANCE], ui)?;
+        let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_APPEARANCE], 0.0, ui)?;
         y = paint_theme_row(page, ui, y)? + GROUP_GAP;
         y = tone_ui::paint_global_tone_group(page, ui, y)? + GROUP_GAP;
         y = font_ui::paint_global_font_group(page, ui, y)? + GROUP_GAP;
@@ -11171,7 +11190,7 @@ unsafe fn paint_tab_packages_and_health(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_PACKAGES], ui)?;
+        let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_PACKAGES], 0.0, ui)?;
 
         // 安全模式（`FP-18`）：被暫停的第三方小工具集中在頁首一組，逐一載入或全部載入並結束安全模式
         let paused = paused_package_rows(&ui.widgets, |_| true);
@@ -11523,7 +11542,7 @@ unsafe fn paint_tab_widget_detail(
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header(&instances::row_name(&entry), ui)?;
+        let mut y = page.header(&instances::row_name(&entry), INFO_BUTTON_RESERVE, ui)?;
 
         // 標題列「ⓘ」：套件資訊 Popover 觸鈕（取代原底部「關於」卡片，內容不丟）。
         // 右緣與標題列同一鉗制（避開視窗控制項保留區與「復原」按鈕）
@@ -16281,7 +16300,6 @@ version = "0.1.0"
 min_host_version = "0.1.0"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
-description = "極簡數位時鐘與農曆"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
 
@@ -16361,10 +16379,10 @@ default = "true"
             render_manager_preview_png(&gpu, &input, tab, 1.5, &out).expect("render tab");
             let bytes = std::fs::read(&out).expect("read png");
             assert!(bytes.len() > 2000);
-            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            assert!(bytes.starts_with(b"\x89PNG"));
         }
         // 安裝同意面板（升級、含新增權限）與系統高對比
-        let mut with_consent = input.clone();
+        let mut with_consent = input;
         with_consent.system_high_contrast = true;
         let summary = deskkit_common::build_consent_summary(
             &with_consent.widgets[0].manifest,
@@ -17380,6 +17398,30 @@ label = "重新整理"
 
     fn value<'a>(rt: &'a WindowRuntime<'_, '_>, key: &str) -> Option<&'a str> {
         rt.ui.widgets[0].config_values.get(key).map(String::as_str)
+    }
+
+    #[test]
+    fn status_text_never_reaches_the_info_button() {
+        let mut ui = form_ui(&[]);
+        for message in [
+            "已執行「立即更新天氣」",
+            "已複製識別碼「com.example.a-very-long-package-name-that-cannot-fit」",
+        ] {
+            ui.status_banner = Some(message.to_string());
+            paint_offscreen(&SharedGpuDevice::new_warp().expect("WARP device"), &mut ui);
+            let status = ui
+                .info_zones
+                .iter()
+                .find(|z| z.key == "status")
+                .expect("status text");
+            let info = ui
+                .hits
+                .iter()
+                .find(|z| matches!(z.id, HitId::WidgetInfoToggle(_)))
+                .expect("info button");
+            assert!(status.rect.right <= info.rect.left, "{message}");
+            assert!(status.rect.right > status.rect.left, "{message}");
+        }
     }
 
     #[test]

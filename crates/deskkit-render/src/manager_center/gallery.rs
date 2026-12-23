@@ -217,9 +217,6 @@ pub enum SidebarRow {
     Category(String),
 }
 
-/// 「桌面中」不同類別之間多留的間距（沒有類別標題，圖示已經說明種類）。
-const SIDEBAR_GROUP_GAP: f32 = 8.0;
-
 /// 側邊欄排版需要的實例資料。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarEntry<'a> {
@@ -249,8 +246,8 @@ pub struct SidebarLayout {
 impl SidebarLayout {
     /// 依視圖建立側邊欄版面（類別清單與比對規則由呼叫端傳入）。
     ///
-    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依 `categories` 的順序分組（不在其中的排最後），
-    ///   組與組之間多留一點間距、沒有標題。組內依「家族順序 → 小工具名稱 → 模式 → 第幾個」排序，
+    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依 `categories` 的順序排列（不在其中的排最後），
+    ///   每一列等距、沒有標題。同一類別依「家族順序 → 小工具名稱 → 模式 → 第幾個」排序，
     ///   同名的列排在一起。
     /// - [`SidebarView::Library`]：`categories` 的每個類別一列，依傳入的順序。
     #[must_use]
@@ -287,15 +284,7 @@ impl SidebarLayout {
                         .then(ea.mode.cmp(&eb.mode))
                         .then(ea.index.cmp(&eb.index))
                 });
-                let mut group: Option<usize> = None;
                 for i in order {
-                    let r = rank(i);
-                    if group != Some(r) {
-                        if group.is_some() {
-                            y += SIDEBAR_GROUP_GAP;
-                        }
-                        group = Some(r);
-                    }
                     layout.rows.push((SidebarRow::Widget(i), y));
                     y += super::SIDEBAR_ROW_PITCH;
                 }
@@ -471,21 +460,19 @@ pub fn instance_mode(
         .map(str::to_string)
 }
 
-/// 「桌面 N 個」：目前真的顯示在桌面上（已啟用、沒有被安全模式暫停），且是同一種內容的實例數；
-/// `size` 指定時只算那個尺寸。`instances` 為每個實例的 `(套件 ID, 是否顯示在桌面, 模式, 尺寸)`。
+/// 「桌面 N 個」：目前真的顯示在桌面上（已啟用、沒有被安全模式暫停）的同一種內容，每一個的尺寸。
+/// `instances` 為每個實例的 `(套件 ID, 是否顯示在桌面, 模式, 尺寸)`。
 #[must_use]
-pub fn desktop_count<'a>(
+pub fn desktop_sizes<'a>(
     instances: impl IntoIterator<Item = (&'a str, bool, Option<String>, WidgetSize)>,
     package: &str,
     mode: Option<&str>,
-    size: Option<WidgetSize>,
-) -> usize {
+) -> Vec<WidgetSize> {
     instances
         .into_iter()
-        .filter(|(id, shown, m, s)| {
-            *shown && *id == package && m.as_deref() == mode && size.is_none_or(|size| size == *s)
-        })
-        .count()
+        .filter(|(id, shown, m, _)| *shown && *id == package && m.as_deref() == mode)
+        .map(|(.., size)| size)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -636,6 +623,19 @@ pub fn layout_shelf(groups: &[Vec<ShelfSlot>], size: WidgetSize, width: f32) -> 
     }
     layout.height = y;
     layout
+}
+
+/// 換尺寸後的捲動位置：`old` 捲到 `top`（清單座標）時最上面完整的那張卡片，在 `new` 中仍在同樣的地方。
+#[must_use]
+pub fn keep_in_view(old: &ShelfLayout, new: &ShelfLayout, top: f32) -> f32 {
+    old.groups
+        .iter()
+        .flatten()
+        .zip(new.groups.iter().flatten())
+        .find(|(tile, _)| tile.frame.top >= top - 0.5)
+        .map_or(new.height, |(from, to)| {
+            to.frame.top - (from.frame.top - top).min(HEADING_H + HEADING_GAP)
+        })
 }
 
 /// 打開一種內容：`sizes`（由小到大）並排，比例相同，大小的差別一眼看得出來。
@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_count_matches_package_mode_and_size_of_shown_instances() {
+    fn desktop_sizes_list_the_shown_instances_of_one_content() {
         let manifest = official(include_str!(
             "../../../../widgets/widget-system-monitor/manifest.toml"
         ));
@@ -1183,12 +1183,10 @@ mod tests {
                 ("com.example.x", true, mode(Some("memory")), small),
             ]
         };
-        let count = |mode: &str, size| desktop_count(instances(), id, Some(mode), size);
-        assert_eq!(count("memory", Some(small)), 2);
-        assert_eq!(count("memory", Some(medium)), 1);
-        assert_eq!(count("memory", None), 3);
-        assert_eq!(count("overview", None), 1);
-        assert_eq!(count("cpu", None), 0);
+        let sizes = |mode: &str| desktop_sizes(instances(), id, Some(mode));
+        assert_eq!(sizes("memory"), [small, small, medium]);
+        assert_eq!(sizes("overview"), [small]);
+        assert_eq!(sizes("cpu"), Vec::new());
     }
 
     fn sidebar_entry<'a>(
@@ -1239,14 +1237,13 @@ mod tests {
                 SidebarRow::Widget(5),
             ]
         );
-        // 同一類別的列等距，換類別時多留一點間距；總高度剛好包住最後一列
+        // 每一列等距，換類別也一樣；總高度剛好包住最後一列
         let pitch = super::super::SIDEBAR_ROW_PITCH;
         let steps: Vec<f32> = layout.rows.windows(2).map(|w| w[1].1 - w[0].1).collect();
-        let wide = pitch + SIDEBAR_GROUP_GAP;
-        for (step, want) in steps.iter().zip([wide, pitch, pitch, pitch, wide]) {
-            assert!((step - want).abs() < 0.01, "{steps:?}");
+        for step in &steps {
+            assert!((step - pitch).abs() < 0.01, "{steps:?}");
         }
-        assert!((layout.height - (6.0 * pitch + 2.0 * SIDEBAR_GROUP_GAP)).abs() < 0.01);
+        assert!((layout.height - 6.0 * pitch).abs() < 0.01);
         assert!(layout.widget_y(4).is_some_and(|y| y.abs() < 0.01));
         assert!(layout.widget_y(0).is_none());
         // 全部停用：清單為空（無任何列與標題）
@@ -1407,6 +1404,30 @@ mod tests {
         );
         assert_eq!(columns(740.0, WidgetSize::Small2x2), 2);
         assert_eq!(columns(1000.0, WidgetSize::XLarge6x4), 2);
+    }
+
+    #[test]
+    fn changing_the_size_keeps_the_same_cards_in_view() {
+        let groups = shelf_slots(WidgetSize::Medium4x2);
+        let layouts = SHELF_SIZES.map(|size| layout_shelf(&groups, size, 928.0));
+        for old in &layouts {
+            for new in &layouts {
+                for (g, i) in [(0, 3), (3, 0), (10, 5)] {
+                    let top = old.groups[g][i].frame.top;
+                    let next = keep_in_view(old, new, top);
+                    // 同一列的第一張
+                    let first = old
+                        .groups
+                        .iter()
+                        .flatten()
+                        .position(|t| t.frame.top >= top - 0.5)
+                        .expect("tile");
+                    let tile = new.groups.iter().flatten().nth(first).expect("tile");
+                    assert!((tile.frame.top - next).abs() < 0.01);
+                }
+                assert!(keep_in_view(old, new, old.height + 1.0) >= new.height - 0.01);
+            }
+        }
     }
 
     #[test]

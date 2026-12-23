@@ -2006,7 +2006,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         }
     }
 
-    /// 兩個模式並排比較的展示架，縮圖都已就緒，進場動畫已結束。
+    /// 有兩種內容的展示架，縮圖都已就緒，進場動畫已結束。
     fn shelf(gpu: &SharedGpuDevice, content_scroll: f32) -> ManagerUiState {
         let manifest =
             deskkit_common::WidgetManifest::from_toml_str(SHELF_MANIFEST).expect("manifest");

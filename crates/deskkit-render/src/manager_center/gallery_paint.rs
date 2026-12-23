@@ -31,9 +31,10 @@ use super::gallery::{
 use super::ia;
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
-    ManagerUiState, PageCtx, SYS_NAV_LABELS, button_width, draw_group_card, draw_icon_badge,
-    draw_ui_paragraph, draw_ui_text, instances, measure_ui_text, no_widget_enabled,
-    paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
+    ManagerUiState, PageCtx, SYS_NAV_LABELS, SpringVal, button_width, compute_max_content_scroll,
+    draw_group_card, draw_icon_badge, draw_ui_paragraph, draw_ui_text, instances, measure_ui_text,
+    no_widget_enabled, paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid,
+    stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -433,6 +434,15 @@ pub fn active_shelf_category(ui: &ManagerUiState) -> ia::ShelfCategoryRow {
         })
 }
 
+/// 「返回」會回到的清單名稱：搜尋結果，或側邊欄選中的那一列（「全部」或類別）。
+pub fn list_label(ui: &ManagerUiState) -> String {
+    if gallery::query_terms(&ui.gallery_query).is_empty() {
+        active_shelf_category(ui).name
+    } else {
+        "搜尋結果".to_string()
+    }
+}
+
 /// 側邊欄要標出的類別：小工具庫目前的類別，或開啟中頁面的小工具所屬的類別（清單上沒有它自己的列時）。
 pub fn highlighted_category(ui: &ManagerUiState) -> Option<String> {
     if ui.active_tab == super::MANAGER_TAB_GALLERY {
@@ -517,6 +527,34 @@ pub fn shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
         .collect()
 }
 
+/// 版面計算的輸入。
+fn shelf_slots(groups: &[ShelfGroup]) -> Vec<Vec<ShelfSlot>> {
+    let slot = |c: &ShelfContent| c.size.map_or(ShelfSlot::Notice, ShelfSlot::Card);
+    groups
+        .iter()
+        .map(|group| group.contents.iter().map(slot).collect())
+        .collect()
+}
+
+/// 換整頁共用的尺寸：卡片高度跟著變，捲動位置移到原本看著的那些卡片。
+pub fn choose_size(ui: &mut ManagerUiState, size: WidgetSize) {
+    let before = (shelf_slots(&shelf_groups(ui)), ui.shelf.size);
+    ui.shelf.size = size;
+    let Some((lead, width)) = ui.shelf_view else {
+        return;
+    };
+    let top = ui.content_scroll.target - lead;
+    if top <= 0.0 {
+        return;
+    }
+    let after = shelf_slots(&shelf_groups(ui));
+    let old = gallery::layout_shelf(&before.0, before.1, width);
+    let new = gallery::layout_shelf(&after, size, width);
+    let max = compute_max_content_scroll(ui) + new.height - old.height;
+    let next = gallery::keep_in_view(&old, &new, top) + lead;
+    ui.content_scroll = SpringVal::new(next.min(max).max(0.0));
+}
+
 /// 打開中的內容；套件已移除、無法載入或不再支援這個模式時為 `None`（回到清單）。
 pub fn opened_content(ui: &ManagerUiState) -> Option<ShelfContent> {
     let opened = ui.shelf.opened.as_ref()?;
@@ -543,18 +581,13 @@ pub fn opened_content(ui: &ManagerUiState) -> Option<ShelfContent> {
     })
 }
 
-/// 桌面上與這種內容相同的實例數；`size` 指定時只算那個尺寸（見 [`gallery::desktop_count`]）。
-pub fn content_desktop_count(
-    ui: &ManagerUiState,
-    w: usize,
-    mode: Option<&str>,
-    size: Option<WidgetSize>,
-) -> usize {
+/// 桌面上每一個相同內容的尺寸（見 [`gallery::desktop_sizes`]）。
+pub fn content_desktop_sizes(ui: &ManagerUiState, w: usize, mode: Option<&str>) -> Vec<WidgetSize> {
     let Some(entry) = ui.widgets.get(w) else {
-        return 0;
+        return Vec::new();
     };
     let package = &entry.manifest.widget.id;
-    gallery::desktop_count(
+    gallery::desktop_sizes(
         ui.widgets
             .iter()
             .filter(|e| e.enabled && e.manifest.widget.id == *package)
@@ -568,8 +601,14 @@ pub fn content_desktop_count(
             }),
         package,
         mode,
-        size,
     )
+}
+
+/// 桌面上的都是同一種尺寸、但不是卡片上的 `shown` 時，回傳那個尺寸：「桌面 N 個」後面要寫出來，
+/// 才不會以為放的是眼前這一種。
+fn placed_in_other_size(placed: &[WidgetSize], shown: WidgetSize) -> Option<WidgetSize> {
+    let first = *placed.first()?;
+    (first != shown && placed.iter().all(|size| *size == first)).then_some(first)
 }
 
 /// 桌面上第一個顯示這種內容的小工具（打開內容時「設定…」前往它的設定頁）。
@@ -699,10 +738,10 @@ pub unsafe fn paint_tab_gallery(
             fixed_top + SEARCH_OFFSET + SEARCH_H,
         );
         if let Some(content) = opened_content(ui) {
-            header_page.header(&content.name, ui)?;
-            paint_opened_bar(page, ui, &content, list_name, row)?;
+            header_page.header(&content.name, 0.0, ui)?;
+            paint_opened_bar(page, ui, &content, row)?;
         } else {
-            header_page.header(list_name, ui)?;
+            header_page.header(list_name, 0.0, ui)?;
             // 3. 搜尋欄與整頁共用的尺寸
             #[allow(clippy::cast_precision_loss)]
             let sizes_w = SIZE_SEG_W * SIZE_LABELS.len() as f32;
@@ -875,14 +914,10 @@ unsafe fn paint_gallery_list(
         if groups.is_empty() {
             return paint_no_results(page, ui, y, searching);
         }
-        let slots: Vec<Vec<ShelfSlot>> = groups
-            .iter()
-            .map(|group| {
-                let slot = |c: &ShelfContent| c.size.map_or(ShelfSlot::Notice, ShelfSlot::Card);
-                group.contents.iter().map(slot).collect()
-            })
-            .collect();
-        let layout = gallery::layout_shelf(&slots, ui.shelf.size, page.x1 - page.x0);
+        let slots = shelf_slots(&groups);
+        let width = page.x1 - page.x0;
+        ui.shelf_view = Some((y + ui.content_scroll.current - list_clip, width));
+        let layout = gallery::layout_shelf(&slots, ui.shelf.size, width);
         for (group, top) in groups.iter().zip(&layout.headings) {
             paint_heading(page, ui, &group.name, y + top, list_clip)?;
         }
@@ -1058,10 +1093,9 @@ unsafe fn paint_opened_bar(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     content: &ShelfContent,
-    list_name: &str,
     row: FocusRect,
 ) -> Result<(), RenderError> {
-    let label = format!("‹ {list_name}");
+    let label = format!("‹ {}", list_label(ui));
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         let back = page.button_right(
@@ -1183,7 +1217,7 @@ unsafe fn paint_cells(
 }
 
 /// 尺寸選擇的圓角（與側邊欄的分段切換相同）。
-pub const VIEW_TOGGLE_RADIUS: f32 = 6.0;
+const VIEW_TOGGLE_RADIUS: f32 = 6.0;
 
 /// 切換鈕的一段：選中時浮起的底塊，高對比時為實心強調色。
 unsafe fn draw_view_segment(
@@ -1280,8 +1314,10 @@ unsafe fn paint_cell_labels(
     };
     let bounds = FocusRect::new(left, action.top, left + button_w, action.bottom);
     if visible {
-        let scope = cell.opened.then_some(size);
-        let count = content_desktop_count(ui, w, mode.as_deref(), scope);
+        let mut placed = content_desktop_sizes(ui, w, mode.as_deref());
+        if cell.opened {
+            placed.retain(|s| *s == size);
+        }
         let lit = [&open, &picture, &button]
             .into_iter()
             .any(|hit| ui.hovered.as_ref() == Some(hit));
@@ -1290,11 +1326,25 @@ unsafe fn paint_cell_labels(
             draw_cell_title(page, ui.shelf.size, cell, icon)?;
             // 滑到卡片上時按鈕也亮起：提示要按的是這裡
             draw_add_button(page, label, bounds, lit)?;
-            if count > 0 {
-                let text = format!("桌面 {count} 個");
-                let text_w = measure_ui_text(page.dwrite(), &text, COUNT_TEXT, 400).ceil() + 1.0;
+            if !placed.is_empty() {
+                let width =
+                    |text: &str| measure_ui_text(page.dwrite(), text, COUNT_TEXT, 400).ceil() + 1.0;
+                let room = if one_row {
+                    let name_w = measure_ui_text(page.dwrite(), &cell.content.name, 12.5, 600);
+                    bounds.left - tile.title.left - TITLE_ICON.0 - TITLE_ICON.1 - name_w - 8.0
+                } else {
+                    action.right - bounds.right
+                } - 10.0
+                    - COUNT_DOT_W;
+                let mut text = format!("桌面 {} 個", placed.len());
+                if let Some(other) = placed_in_other_size(&placed, size) {
+                    let full = format!("{text} · {}", instances::size_short(other));
+                    if width(&full) <= room {
+                        text = full;
+                    }
+                }
                 let left = if one_row {
-                    bounds.left - 10.0 - COUNT_DOT_W - text_w
+                    bounds.left - 10.0 - COUNT_DOT_W - width(&text)
                 } else {
                     bounds.right + 10.0
                 };
@@ -1457,6 +1507,7 @@ unsafe fn paint_notice(
     frame: FocusRect,
     list_clip: f32,
 ) -> Result<(), RenderError> {
+    use deskkit_common::ui_copy::{LABEL_REINSTALL, LABEL_UNINSTALL};
     let Some(entry) = ui.widgets.get(w).cloned() else {
         return Ok(());
     };
@@ -1516,51 +1567,26 @@ unsafe fn paint_notice(
                 page.colors.danger_text,
             )?;
         }
-        let uninstall = page.button_right(
-            page.x1 - CARD_PAD,
-            btn_y,
-            24.0,
-            deskkit_common::ui_copy::LABEL_UNINSTALL,
-            if busy {
+        // 由右往左
+        let mut right = page.x1 - CARD_PAD;
+        for (id, label) in [
+            (HitId::WidgetUninstall(w), LABEL_UNINSTALL),
+            (HitId::ReinstallWidget(w), LABEL_REINSTALL),
+        ] {
+            let kind = if busy {
                 ButtonKind::Disabled
             } else {
                 ButtonKind::Normal
-            },
-            !busy && ui.hovered == Some(HitId::WidgetUninstall(w)),
-        )?;
-        if busy {
-            ui.inert_hits.push(HitZone {
-                id: HitId::WidgetUninstall(w),
-                rect: uninstall,
-            });
-        } else {
-            ui.hits.push(HitZone {
-                id: HitId::WidgetUninstall(w),
-                rect: uninstall,
-            });
-        }
-        let reinstall = page.button_right(
-            uninstall.left - 8.0,
-            btn_y,
-            24.0,
-            deskkit_common::ui_copy::LABEL_REINSTALL,
-            if busy {
-                ButtonKind::Disabled
+            };
+            let hovered = !busy && ui.hovered.as_ref() == Some(&id);
+            let bounds = page.button_right(right, btn_y, 24.0, label, kind, hovered)?;
+            right = bounds.left - 8.0;
+            let zones = if busy {
+                &mut ui.inert_hits
             } else {
-                ButtonKind::Normal
-            },
-            !busy && ui.hovered == Some(HitId::ReinstallWidget(w)),
-        )?;
-        if busy {
-            ui.inert_hits.push(HitZone {
-                id: HitId::ReinstallWidget(w),
-                rect: reinstall,
-            });
-        } else {
-            ui.hits.push(HitZone {
-                id: HitId::ReinstallWidget(w),
-                rect: reinstall,
-            });
+                &mut ui.hits
+            };
+            zones.push(HitZone { id, rect: bounds });
         }
     }
     ui.info_zones.push(InfoZone {

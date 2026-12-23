@@ -751,6 +751,23 @@ mod tests {
     }
 
     #[test]
+    fn shelf_size_is_remembered_and_optional() {
+        // 舊設定檔沒有這一項：使用預設尺寸，存檔時也不寫出
+        let old = r#"{"schema_version": 3, "locked": false, "theme": "light"}"#;
+        let parsed = parse_and_migrate_layout(old).expect("v3 parses");
+        assert_eq!(parsed.manager_shelf_size, None);
+        let saved = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!saved.contains("manager_shelf_size"));
+        let chosen = PersistedLayout {
+            manager_shelf_size: Some(WidgetSize::Large4x4),
+            ..PersistedLayout::default()
+        };
+        let saved = serde_json::to_string(&chosen).expect("serialize");
+        let round = parse_and_migrate_layout(&saved).expect("round trip");
+        assert_eq!(round.manager_shelf_size, Some(WidgetSize::Large4x4));
+    }
+
+    #[test]
     fn migrates_v1_layout_schema_seamlessly_to_v2() {
         let v1_json = r#"{
             "schema_version": 1,
