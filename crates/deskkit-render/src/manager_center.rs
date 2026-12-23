@@ -555,6 +555,8 @@ pub struct ManagerCenterInput {
     pub fonts_dir: Option<PathBuf>,
     /// 上次儲存的管理中心視窗大小（DIP `(寬, 高)`；`None` 使用預設 820×580，對應 B1）
     pub window_size_dip: Option<(f32, f32)>,
+    /// 上次在小工具庫選的卡片尺寸（`None` 使用預設的中型 4×2）
+    pub shelf_size: Option<WidgetSize>,
     /// 意外結束後的復原說明或安全模式提示（`FP-18`；`None` 不顯示）
     pub recovery_notice: Option<ManagerRecoveryNotice>,
     /// 桌面上的 Smart Stack（「系統」的「堆疊」群組，`FP-70`）
@@ -663,6 +665,8 @@ pub struct ManagerCenterResult {
     pub widget_font: String,
     /// 使用者調整後的管理中心視窗大小（非最大化狀態之 DIP `(寬, 高)`，供持久化還原，對應 B1）
     pub window_size_dip: Option<(u32, u32)>,
+    /// 小工具庫選的卡片尺寸，下次開啟時沿用
+    pub shelf_size: WidgetSize,
     /// 「堆疊」群組的變更（`FP-70`；一次性，宿主依序排入堆疊操作佇列）
     pub stack_edits: Vec<ManagerStackEdit>,
 }
@@ -974,17 +978,17 @@ enum HitId {
     UndoResetLayout,
     ConsentInstall,
     ConsentCancel,
-    /// 展示架的卡片 `(小工具, 模式, 尺寸)`：不會改變桌面；並排比較時點它看該模式的所有尺寸
+    /// 展示架上一種內容的整張卡片 `(小工具, 模式)`：打開它，看每種尺寸
+    ShelfOpen(usize, Option<String>),
+    /// 展示架卡片上小工具的畫面 `(小工具, 模式, 尺寸)`：點它同 [`HitId::ShelfOpen`]，也可以拖到桌面
     ShelfCard(usize, Option<String>, WidgetSize),
-    /// 展示架卡片下方的「+ 加入」：以該模式與尺寸在桌面上放一個 `(小工具, 模式, 尺寸)`
+    /// 展示架卡片的「+ 加入」：以該模式與尺寸在桌面上放一個 `(小工具, 模式, 尺寸)`
     ShelfAdd(usize, Option<String>, WidgetSize),
-    /// 展示架區塊的模式膠囊 `(小工具, 模式)`
-    ShelfMode(usize, String),
-    /// 展示架區塊的尺寸膠囊
-    ShelfSize(usize, WidgetSize),
-    /// 展示架區塊的顯示方式切換（並排比較／尺寸展開）
-    ShelfView(usize, gallery::ShelfView),
-    /// 小工具庫區塊的「設定…」
+    /// 展示架整頁共用的尺寸
+    ShelfSize(WidgetSize),
+    /// 打開一種內容後返回清單
+    ShelfBack,
+    /// 打開一種內容時的「設定…」：前往桌面上那一個的設定頁
     GallerySettings(usize),
     /// 小工具庫的搜尋欄（原生 `EDIT` 子視窗位於其上）
     GallerySearch,
@@ -1614,7 +1618,7 @@ struct ManagerUiState {
     sidebar_view: gallery::SidebarView,
     /// 側邊欄已對應過的頁面 `(實例鍵, 在不在桌面上)`；見 [`ManagerUiState::follow_page`]
     sidebar_page: Option<(String, bool)>,
-    /// 展示架的類別與每個套件的顯示方式（只在這次開啟期間保留，不寫入設定）
+    /// 展示架的類別、尺寸與打開中的內容
     shelf: gallery::ShelfState,
     /// 目前開啟套件資訊 Popover 的小工具索引（`None` = 未開啟）
     info_popover: Option<usize>,
@@ -1925,7 +1929,10 @@ impl ManagerUiState {
             slider_tracks: HashMap::new(),
             sidebar_view: gallery::SidebarView::default(),
             sidebar_page: None,
-            shelf: gallery::ShelfState::default(),
+            shelf: gallery::ShelfState {
+                size: input.shelf_size.unwrap_or(WidgetSize::Medium4x2),
+                ..gallery::ShelfState::default()
+            },
             info_popover: None,
             disclosed: HashSet::new(),
             advanced_open: session_advanced_open(),
@@ -2114,12 +2121,9 @@ impl ManagerUiState {
         self.active_tab == MANAGER_TAB_GALLERY
             && matches!(
                 id,
-                HitId::ShelfCard(..)
+                HitId::ShelfOpen(..)
+                    | HitId::ShelfCard(..)
                     | HitId::ShelfAdd(..)
-                    | HitId::ShelfMode(..)
-                    | HitId::ShelfSize(..)
-                    | HitId::ShelfView(..)
-                    | HitId::GallerySettings(_)
                     | HitId::RetryWidget(_)
                     | HitId::ReinstallWidget(_)
                     | HitId::WidgetUninstall(_)
@@ -2413,6 +2417,7 @@ impl ManagerUiState {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 Some((rw.round() as u32, rh.round() as u32))
             },
+            shelf_size: self.shelf.size,
         }
     }
 }
@@ -4188,6 +4193,7 @@ impl WindowRuntime<'_, '_> {
                 if tab == MANAGER_TAB_GALLERY {
                     // 點「小工具」：回到全部類別的頂端
                     self.ui.shelf.category = ia::SHELF_CATEGORY_ALL.to_string();
+                    self.ui.shelf.opened = None;
                     self.ui.content_scroll = SpringVal::new(0.0);
                     self.ui.animating = true;
                 }
@@ -4198,11 +4204,11 @@ impl WindowRuntime<'_, '_> {
                 self.ui.collapsed.toggle(group);
             }
             HitId::ShelfCategory(_)
+            | HitId::ShelfOpen(..)
             | HitId::ShelfCard(..)
             | HitId::ShelfAdd(..)
-            | HitId::ShelfMode(..)
-            | HitId::ShelfSize(..)
-            | HitId::ShelfView(..)
+            | HitId::ShelfSize(_)
+            | HitId::ShelfBack
             | HitId::GallerySettings(_)
             | HitId::GallerySearch => {
                 live_changed = self.handle_gallery_click(hwnd, &hit);
@@ -6385,11 +6391,11 @@ pub struct ManagerPreviewOverlay {
     pub window_size_dip: Option<(f32, f32)>,
     /// 展示架選中的類別（空字串為全部；見側邊欄「小工具庫」）
     pub shelf_category: String,
-    /// 展示架以「尺寸展開」顯示的 `(套件 ID, 模式)`；其餘維持預設的「並排比較」
-    pub shelf_sizes_of: Vec<(String, String)>,
-    /// 「並排比較」的尺寸（`None` 為預設的中型 4×2）
-    pub shelf_compare_size: Option<WidgetSize>,
-    /// 滑鼠停在展示架第一個區塊的第 n 張卡片上
+    /// 展示架打開中的內容 `(套件 ID, 模式)`（沒有模式的套件為 `None`）
+    pub shelf_opened: Option<(String, Option<String>)>,
+    /// 展示架整頁共用的尺寸（`None` 為預設的中型 4×2）
+    pub shelf_size: Option<WidgetSize>,
+    /// 滑鼠停在展示架第 n 種內容的卡片上
     pub hover_shelf_card: Option<usize>,
     /// 滑鼠停在側邊欄第 n 個小工具（`ManagerCenterInput::widgets` 的索引）的列上
     pub hover_sidebar_widget: Option<usize>,
@@ -6478,10 +6484,12 @@ pub enum ManagerPreviewFocus {
     Sidebar(usize),
     /// 側邊欄第 n 個小工具（`ManagerCenterInput::widgets` 的索引）列上的「複製此實例」
     SidebarDuplicate(usize),
-    /// 展示架第一個區塊的第 n 個「加入」
+    /// 展示架的第 n 個「加入」
     ShelfAdd(usize),
-    /// 展示架第一個區塊的第 n 個膠囊（尺寸或模式）
-    ShelfPill(usize),
+    /// 展示架的第 n 張卡片
+    ShelfOpen(usize),
+    /// 展示架尺寸選擇的第 n 段
+    ShelfSize(usize),
     /// 頁面上第一個開關
     FirstToggle,
     /// 頁面上第一個按鈕
@@ -6504,7 +6512,8 @@ impl ManagerPreviewFocus {
             Self::FirstDropdown => a11y::PreviewFocusTarget::FirstDropdown,
             Self::Tile(n) => a11y::PreviewFocusTarget::Tile(n),
             Self::ShelfAdd(n) => a11y::PreviewFocusTarget::ShelfAdd(n),
-            Self::ShelfPill(n) => a11y::PreviewFocusTarget::ShelfPill(n),
+            Self::ShelfOpen(n) => a11y::PreviewFocusTarget::ShelfOpen(n),
+            Self::ShelfSize(n) => a11y::PreviewFocusTarget::ShelfSize(n),
             Self::FirstToggle => a11y::PreviewFocusTarget::FirstToggle,
             Self::FirstButton => a11y::PreviewFocusTarget::FirstButton,
             Self::Segment(n) => a11y::PreviewFocusTarget::Segment(n),
@@ -6561,43 +6570,31 @@ fn apply_preview_notices(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverla
     }
 }
 
-/// 預覽：展示架的類別與每個套件的顯示方式。
+/// 預覽：展示架的類別、尺寸與打開中的內容。
 fn apply_preview_shelf(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay) {
     if !overlay.shelf_category.is_empty() {
         ui.shelf.category.clone_from(&overlay.shelf_category);
     }
-    for section in gallery_paint::shelf_sections(ui) {
-        let Some(entry) = ui.widgets.get(section.widget) else {
-            continue;
-        };
-        let package = entry.manifest.widget.id.clone();
-        let mut choice = section.choice;
-        let sizes_of = overlay.shelf_sizes_of.iter().find(|(id, _)| *id == package);
-        if let Some((_, mode)) = sizes_of {
-            choice.view = gallery::ShelfView::Sizes;
-            choice.mode = Some(mode.clone());
-        }
-        if let Some(size) = overlay.shelf_compare_size {
-            choice.size = size;
-        }
-        if sizes_of.is_some() || overlay.shelf_compare_size.is_some() {
-            ui.shelf.set_choice(&package, choice);
-        }
+    if let Some(size) = overlay.shelf_size {
+        ui.shelf.size = size;
     }
+    ui.shelf.opened = overlay
+        .shelf_opened
+        .clone()
+        .map(|(package, mode)| gallery::OpenedContent {
+            package,
+            mode,
+            scroll: 0.0,
+        });
     if overlay.drag_cancel_area {
         ui.drag_hint = shelf_drag::DragHint::Sidebar { faded: false };
     }
     if let Some(n) = overlay.hover_shelf_card {
-        ui.hovered = gallery_paint::shelf_sections(ui)
-            .first()
-            .and_then(|section| {
-                let card = section.cards.get(n)?;
-                Some(HitId::ShelfCard(
-                    section.widget,
-                    card.mode.clone(),
-                    card.size,
-                ))
-            });
+        ui.hovered = gallery_paint::shelf_groups(ui)
+            .into_iter()
+            .flat_map(|group| group.contents)
+            .nth(n)
+            .map(|content| HitId::ShelfOpen(content.widget, content.mode));
     }
 }
 
@@ -8954,7 +8951,8 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         // 展示架的卡片：與桌面卡片同比例縮小的圓角
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
-        HitId::SidebarView(_) | HitId::ShelfView(..) | HitId::WidgetInfoToggle(_) => 6.0,
+        HitId::SidebarView(_) | HitId::ShelfSize(_) | HitId::WidgetInfoToggle(_) => 6.0,
+        HitId::ShelfOpen(..) => CARD_RADIUS_DIP,
         HitId::ShelfCategory(_) => SIDEBAR_PILL_RADIUS,
         // 列級開關與導覽頁签：列是寬矩形，按下態是圍繞控制項的小圓角矩形
         HitId::ConfigBool(_, _)
@@ -11579,7 +11577,8 @@ unsafe fn paint_tab_widget_detail(
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
 
-        // 卡片 A：這一個小工具的狀態與動作（複製、移除或加入）+ 尺寸
+        // 卡片 A：緊接在預覽下方的「顯示內容」與尺寸（按一下就換，預覽跟著變），最後是這一個小工具的
+        // 狀態與動作（複製、移除或加入）
         let state = instances::instance_state(ui, &entry);
         let caption = instances::state_caption(state, &entry);
         let sizes = &manifest.widget.sizes;
@@ -11600,15 +11599,12 @@ unsafe fn paint_tab_widget_detail(
         let mode_rows = page.field_rows(ui, w_idx, &entry.config_values, form.mode.as_slice());
         let mode_h: f32 = mode_rows.iter().map(|r| r.height).sum();
         page.card(y, state_h + mode_h + size_h)?;
-        instances::paint_state_row(page, ui, w_idx, y, (state, &caption))?;
-        y += state_h;
         for row in &mode_rows {
-            page.divider(y)?;
             paint_config_row(page, ui, w_idx, &entry.config_values, row, y)?;
             y += row.height;
+            page.divider(y)?;
         }
         if !sizes.is_empty() {
-            page.divider(y)?;
             let left = page.x1 - CARD_PAD - size_grid.width();
             page.row_label(y, size_h, left - 12.0, "尺寸", "", colors.text_secondary)?;
             for (s_i, &size) in sizes.iter().enumerate() {
@@ -11627,8 +11623,10 @@ unsafe fn paint_tab_widget_detail(
                 ui.hits.push(HitZone { id, rect });
             }
             y += size_h;
+            page.divider(y)?;
         }
-        y += GROUP_GAP;
+        instances::paint_state_row(page, ui, w_idx, y, (state, &caption))?;
+        y += state_h + GROUP_GAP;
 
         // 帳號：目錄裡的官方小工具顯示已連結的帳號清單；其他小工具的帳號分組就是一張設定卡片
         if let Some(group) = accounts::group_of(&entry) {
@@ -15749,6 +15747,7 @@ mod tests {
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            shelf_size: None,
             stacks: Vec::new(),
             stack_undo: None,
             recovery_notice: None,
@@ -16215,6 +16214,7 @@ mod tests {
                 imported_fonts: Vec::new(),
                 fonts_dir: None,
                 window_size_dip: None,
+                shelf_size: None,
                 recovery_notice: None,
                 stacks: Vec::new(),
                 stack_undo: None,
@@ -16348,6 +16348,7 @@ default = "true"
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            shelf_size: None,
             recovery_notice: None,
             stacks: Vec::new(),
             stack_undo: None,
@@ -16452,6 +16453,7 @@ default = "true"
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            shelf_size: None,
             recovery_notice: None,
             stacks: Vec::new(),
             stack_undo: None,
@@ -16588,6 +16590,7 @@ default = "true"
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            shelf_size: None,
             stacks: Vec::new(),
             stack_undo: None,
             recovery_notice: None,
@@ -16637,6 +16640,7 @@ default = "true"
                 imported_fonts: Vec::new(),
                 fonts_dir: None,
                 window_size_dip: None,
+                shelf_size: None,
                 recovery_notice: None,
                 stacks: Vec::new(),
                 stack_undo: None,
@@ -16742,6 +16746,7 @@ default = "true"
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            shelf_size: None,
             recovery_notice: None,
             stacks: Vec::new(),
             stack_undo: None,
@@ -17526,6 +17531,8 @@ label = "重新整理"
         // 尺寸也是圖磚，朗讀的名稱仍是完整的尺寸名稱
         let size = hit_rect(&ui, &HitId::WidgetSizeSeg(0, 1)).expect("size");
         assert!(size.bottom - size.top > CONTROL_H * 2.0);
+        // 「顯示內容」緊接在預覽下方，其次是尺寸，再來才是複製與移除
+        assert!((0..4).all(|i| tile(i).bottom < size.top));
         // 高度與內容一致
         let last = hit_rect(&ui, &HitId::WidgetUninstall(0)).expect("uninstall");
         assert!(ui.content_extent >= last.bottom && ui.content_extent - last.bottom <= 40.0);

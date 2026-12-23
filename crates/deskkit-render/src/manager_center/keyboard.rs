@@ -199,6 +199,9 @@ impl WindowRuntime<'_, '_> {
                     self.after_input(hwnd);
                 } else if self.escape_accounts(hwnd) || self.escape_list(hwnd) {
                     self.after_input(hwnd);
+                } else if self.ui.active_tab == super::MANAGER_TAB_GALLERY && self.close_content() {
+                    // 小工具庫打開一種內容時：Esc = 返回清單
+                    self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
                 }

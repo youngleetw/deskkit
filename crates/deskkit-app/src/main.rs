@@ -4867,6 +4867,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     if let Some((w, h)) = res.window_size_dip {
                                         persisted.manager_window_dip = Some([w, h]);
                                     }
+                                    persisted.manager_shelf_size = Some(res.shelf_size);
                                     persisted
                                         .custom_categories
                                         .clone_from(&res.custom_categories);
@@ -5148,14 +5149,19 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         if let Some(final_res) =
                             show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks)
                         {
-                            if let Some((w, h)) = final_res.window_size_dip {
-                                if persisted.manager_window_dip != Some([w, h]) {
-                                    persisted.manager_window_dip = Some([w, h]);
-                                    if let Err(err) =
-                                        persist::save_layout_debounced(&layout_path, &persisted)
-                                    {
-                                        tracing::warn!(%err, "儲存管理中心視窗大小失敗");
-                                    }
+                            let window = final_res
+                                .window_size_dip
+                                .map_or(persisted.manager_window_dip, |(w, h)| Some([w, h]));
+                            let shelf = Some(final_res.shelf_size);
+                            if (persisted.manager_window_dip, persisted.manager_shelf_size)
+                                != (window, shelf)
+                            {
+                                persisted.manager_window_dip = window;
+                                persisted.manager_shelf_size = shelf;
+                                if let Err(err) =
+                                    persist::save_layout_debounced(&layout_path, &persisted)
+                                {
+                                    tracing::warn!(%err, "儲存管理中心的視窗大小與卡片尺寸失敗");
                                 }
                             }
                         }
@@ -6773,6 +6779,7 @@ fn build_manager_input(
                 f32::from(u16::try_from(h).unwrap_or(u16::MAX)),
             )
         }),
+        shelf_size: persisted.manager_shelf_size,
         recovery_notice: crash_recovery::manager_notice(),
         stacks: stack_desktop::manager_stack_views(
             registry,
@@ -7979,6 +7986,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         imported_fonts: Vec::new(),
         fonts_dir: None,
         window_size_dip: None,
+        shelf_size: None,
         recovery_notice: None,
         stacks: preview_stack_views(registry),
         stack_undo: None,
@@ -9606,18 +9614,21 @@ fn high_contrast_preview_shots(
     shots
 }
 
-/// 展示架的預覽：並排比較與尺寸展開、各類別、最小到最寬的視窗，深色、淺色與高對比。
+/// 展示架的預覽：全部、各類別、打開一種內容、各尺寸，最小到最寬的視窗，深色、淺色與高對比。
 #[allow(clippy::too_many_lines)]
 fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     let in_window = |width: f32, height: f32| ManagerPreviewOverlay {
         window_size_dip: Some((width, height)),
         ..ManagerPreviewOverlay::default()
     };
-    let sizes_of = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(package, mode)| (format!("com.deskkit.{package}"), (*mode).to_string()))
-            .collect()
+    let opened = |package: &str, mode: Option<&str>, overlay| ManagerPreviewOverlay {
+        sidebar_library: true,
+        shelf_opened: Some((format!("com.deskkit.{package}"), mode.map(str::to_string))),
+        ..overlay
+    };
+    let sized = |size, overlay| ManagerPreviewOverlay {
+        shelf_size: Some(size),
+        ..overlay
     };
     // 桌面上有幾個不同模式與尺寸的系統監測：「桌面 N 個」
     let mut placed = base.clone();
@@ -9648,15 +9659,17 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ..in_window(1000.0, 720.0)
     };
     let cases = vec![
-        ("compare_1000", category("system", in_window(1000.0, 720.0))),
+        ("all_1200", category("all", in_window(1200.0, 750.0))),
         (
-            "sizes_1000",
-            ManagerPreviewOverlay {
-                shelf_sizes_of: sizes_of(&[("system-monitor", "memory")]),
-                ..category("system", in_window(1000.0, 1000.0))
-            },
+            "category_1200",
+            category("system", in_window(1200.0, 750.0)),
         ),
-        ("compare_820", category("system", in_window(820.0, 580.0))),
+        (
+            "opened_1200",
+            opened("system-monitor", Some("memory"), in_window(1200.0, 750.0)),
+        ),
+        ("all_1000", category("all", in_window(1000.0, 720.0))),
+        ("system_820", category("system", in_window(820.0, 580.0))),
         (
             "drag_cancel",
             ManagerPreviewOverlay {
@@ -9665,29 +9678,42 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             },
         ),
         (
-            "compare_small_820",
+            "small_820",
             ManagerPreviewOverlay {
-                shelf_compare_size: Some(WidgetSize::Small2x2),
                 hover_shelf_card: Some(1),
-                ..category("all", in_window(820.0, 580.0))
+                ..sized(
+                    WidgetSize::Small2x2,
+                    category("all", in_window(820.0, 580.0)),
+                )
             },
         ),
         (
-            "sizes_820",
-            ManagerPreviewOverlay {
-                shelf_sizes_of: sizes_of(&[("time", "calendar")]),
-                ..category("time", in_window(820.0, 1000.0))
-            },
+            "large_1200",
+            sized(
+                WidgetSize::Large4x4,
+                category("all", in_window(1200.0, 1000.0)),
+            ),
+        ),
+        (
+            "wide_1200",
+            sized(
+                WidgetSize::XLarge6x4,
+                category("ai-tools", in_window(1200.0, 1000.0)),
+            ),
+        ),
+        (
+            "opened_820",
+            opened("time", Some("calendar"), in_window(820.0, 1000.0)),
+        ),
+        (
+            "opened_740",
+            opened("focus", Some("pomodoro"), in_window(740.0, 1000.0)),
+        ),
+        (
+            "opened_1600",
+            opened("launcher", None, in_window(1600.0, 1000.0)),
         ),
         ("all_1600", category("all", in_window(1600.0, 1000.0))),
-        (
-            "sizes_1600",
-            ManagerPreviewOverlay {
-                shelf_sizes_of: sizes_of(&[("focus", "pomodoro"), ("media", "now-playing")]),
-                content_scroll: 1100.0,
-                ..in_window(1600.0, 1000.0)
-            },
-        ),
         ("minimum", category("power", in_window(740.0, 480.0))),
         (
             "life_1000",
@@ -9732,7 +9758,20 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 format!("manager_shelf_{name}_{tag}"),
             ));
         }
-        // 安全模式暫停中：標題列的「載入」與不可用的「加入」
+        // 設定頁：「顯示內容」緊接在預覽下方
+        if let Some(idx) = input
+            .widgets
+            .iter()
+            .position(|w| w.instance_key == "com.deskkit.system-monitor#2")
+        {
+            shots.push((
+                input.clone(),
+                in_window(1200.0, 750.0),
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_shelf_settings_1200_{tag}"),
+            ));
+        }
+        // 安全模式暫停中：「載入」取代「加入」
         for entry in &mut input.widgets {
             entry.safe_mode_paused = true;
         }
@@ -9789,7 +9828,7 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
             ),
             (
                 base,
-                ManagerPreviewFocus::ShelfPill(1),
+                ManagerPreviewFocus::ShelfSize(1),
                 MANAGER_TAB_GALLERY,
                 "shelf_pill",
             ),

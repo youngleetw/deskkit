@@ -279,11 +279,6 @@ fn to_rect(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) -> FocusRe
     FocusRect::new(r.left, r.top, r.right, r.bottom)
 }
 
-/// 展示架模式膠囊的識別碼（點卡片看該模式的所有尺寸後，焦點移到這裡）。
-pub fn shelf_mode_key(w: usize, mode: &str) -> String {
-    format!("g{w}:mode:{mode}")
-}
-
 /// 識別碼中的尺寸（`4x2`）。
 fn size_key(size: WidgetSize) -> String {
     let (cols, rows) = size.grid_span();
@@ -363,10 +358,9 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfCategory(id) => format!("shelf:category:{id}"),
         HitId::ShelfCard(w, mode, size) => shelf_card_key(*w, "card", mode.as_deref(), *size),
         HitId::ShelfAdd(w, mode, size) => shelf_card_key(*w, "add", mode.as_deref(), *size),
-        HitId::ShelfMode(w, mode) => shelf_mode_key(*w, mode),
-        HitId::ShelfSize(w, size) => format!("g{w}:size:{}", size_key(*size)),
-        HitId::ShelfView(w, gallery::ShelfView::Compare) => format!("g{w}:view:compare"),
-        HitId::ShelfView(w, gallery::ShelfView::Sizes) => format!("g{w}:view:sizes"),
+        HitId::ShelfOpen(w, mode) => format!("g{w}:open:{}", mode.as_deref().unwrap_or("-")),
+        HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
+        HitId::ShelfBack => "shelf:back".to_string(),
         HitId::GallerySettings(w) => format!("g{w}:settings"),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
         HitId::ToneSwatch(ToneTarget::Global, i) => format!("tone:swatch:{i}"),
@@ -573,88 +567,81 @@ fn describe_notify_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
     Some(d)
 }
 
-/// 小工具庫區塊（UIA `Group`，名稱為小工具名稱）。
-fn gallery_block(ui: &ManagerUiState, w: usize) -> Container {
+/// 小工具庫的一種內容（UIA `Group`，名稱為內容名稱）。
+fn gallery_block(w: usize, mode: Option<&str>, name: &str) -> Container {
     Container {
-        key: format!("g{w}:block"),
-        name: widget_name(ui, w),
+        key: format!("g{w}:block:{}", mode.unwrap_or("-")),
+        name: name.to_string(),
         kind: ContainerKind::Group,
     }
 }
 
-/// 展示架的卡片、「加入」、模式與尺寸膠囊、顯示方式切換鈕。
+/// 展示架的卡片、「加入」、尺寸選擇與「返回」。
 fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
-    let pick = |w: usize, group: &str, title: &str, label: String, selected: bool| {
-        // 每個區塊都有同名的切換組：名稱帶上小工具才分得出來
-        let name = format!("「{}」的{title}", widget_name(ui, w));
-        Description::radio(label, selected, radio_group(format!("g{w}:{group}"), &name))
+    let content = |w: usize, mode: &Option<String>, size: Option<WidgetSize>| {
+        let entry = ui.widgets.get(w)?;
+        let name = super::instances::content_name(&entry.manifest, mode.as_deref());
+        let count = gallery_paint::content_desktop_count(ui, w, mode.as_deref(), size);
+        let help = if count > 0 {
+            format!("桌面上有 {count} 個")
+        } else {
+            String::new()
+        };
+        Some((gallery_block(w, mode.as_deref(), &name), name, help))
     };
     let d = match hit {
-        HitId::ShelfCard(w, mode, size) | HitId::ShelfAdd(w, mode, size) => {
-            let entry = ui.widgets.get(*w)?;
-            let modes = gallery::shelf_modes(&entry.manifest);
-            let detail = gallery_paint::card_detail(&modes, mode.as_deref(), *size);
-            let card = gallery::ShelfCard {
-                mode: mode.clone(),
-                size: *size,
-            };
-            let mut notes = Vec::new();
-            let count = gallery_paint::card_desktop_count(ui, *w, &card);
-            if count > 0 {
-                notes.push(format!("桌面上有 {count} 個"));
-            }
-            let help = notes.join("；");
-            if matches!(hit, HitId::ShelfAdd(..)) {
-                Description {
-                    container: Some(gallery_block(ui, *w)),
-                    focus_group: Some(format!("g{w}:adds")),
-                    ..Description::button(
-                        format!("加入「{}」，{detail}", entry.manifest.widget.name),
-                        help,
-                    )
-                }
-            } else {
-                // 卡片是預覽圖：要按的是下方的「加入」，鍵盤不在這裡停
-                Description {
-                    container: Some(gallery_block(ui, *w)),
-                    ..Description::new(Role::Text, format!("預覽：{detail}"), help)
-                }
+        HitId::ShelfOpen(w, mode) => {
+            let (block, name, help) = content(*w, mode, None)?;
+            Description {
+                container: Some(block),
+                focus_group: Some("shelf:contents".to_string()),
+                ..Description::button(format!("{name}，看每種尺寸"), help)
             }
         }
-        HitId::ShelfMode(w, mode) => {
-            let section = gallery_paint::shelf_section(ui, *w)?;
-            let label = gallery_paint::mode_label(&section.modes, Some(mode))?.to_string();
-            let selected = section.choice.mode.as_ref() == Some(mode);
-            pick(*w, "modes", "模式", label, selected)
+        HitId::ShelfAdd(w, mode, size) => {
+            let (block, name, help) = content(*w, mode, Some(*size))?;
+            Description {
+                container: Some(block),
+                focus_group: Some("shelf:adds".to_string()),
+                ..Description::button(
+                    format!("加入「{name}」，{}", gallery::size_name(*size)),
+                    help,
+                )
+            }
         }
-        HitId::ShelfSize(w, size) => {
-            let section = gallery_paint::shelf_section(ui, *w)?;
-            let label = gallery::size_name(*size).to_string();
-            pick(*w, "sizes", "尺寸", label, section.choice.size == *size)
+        HitId::ShelfCard(w, mode, size) => {
+            // 畫面是預覽圖：鍵盤停在整張卡片與「加入」，不在這裡停
+            let (block, name, help) = content(*w, mode, Some(*size))?;
+            Description {
+                container: Some(block),
+                ..Description::new(
+                    Role::Text,
+                    format!("預覽：{name}，{}", gallery::size_name(*size)),
+                    help,
+                )
+            }
         }
-        HitId::ShelfView(w, view) => {
-            let section = gallery_paint::shelf_section(ui, *w)?;
-            let label = view.label().to_string();
-            pick(*w, "view", "顯示方式", label, section.choice.view == *view)
-        }
+        HitId::ShelfSize(size) => Description::radio(
+            gallery::size_name(*size),
+            ui.shelf.size == *size,
+            radio_group("shelf:sizes".to_string(), "卡片尺寸"),
+        ),
+        HitId::ShelfBack => Description::button("返回", "回到小工具清單"),
         _ => return None,
     };
     Some(d)
 }
 
-/// 展示架的控制項：卡片與切換鈕、設定與搜尋欄。
+/// 小工具庫的控制項：展示架、設定與搜尋欄。
 fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     if let Some(d) = describe_shelf(ui, hit) {
         return Some(d);
     }
     let d = match hit {
-        HitId::GallerySettings(w) => Description {
-            container: Some(gallery_block(ui, *w)),
-            ..Description::button(
-                format!("「{}」設定…", widget_name(ui, *w)),
-                "開啟這個小工具的設定頁",
-            )
-        },
+        HitId::GallerySettings(w) => Description::button(
+            format!("「{}」設定…", widget_name(ui, *w)),
+            "開啟桌面上這個小工具的設定頁",
+        ),
         HitId::GallerySearch => Description::new(
             Role::Edit,
             "搜尋小工具",
@@ -1455,13 +1442,13 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
         (HitId::WidgetAdvancedToggle(_) | HitId::WidgetAppearanceToggle(_), _) => {
             (bounds.inflate(-4.0), RingShape::Inset { radius: 8.0 })
         }
-        (HitId::SidebarView(_) | HitId::ShelfView(..), _) => {
+        (HitId::SidebarView(_) | HitId::ShelfSize(_), _) => {
             (bounds, RingShape::Inset { radius: 4.5 })
         }
-        (HitId::ShelfMode(..) | HitId::ShelfSize(..), _) => (
+        (HitId::ShelfOpen(..), _) => (
             bounds,
             RingShape::CompactOutset {
-                radius: bounds.height() * 0.5,
+                radius: super::CARD_RADIUS_DIP,
             },
         ),
         // 圖磚選項（圖片加標籤，比分段控制高得多）：焦點環圍住整個圖磚
@@ -2667,10 +2654,12 @@ pub enum PreviewFocusTarget {
     Sidebar(usize),
     /// 側邊欄第 n 個小工具列上的「複製此實例」
     SidebarDuplicate(usize),
-    /// 展示架第一個區塊的第 n 個「加入」
+    /// 展示架的第 n 個「加入」
     ShelfAdd(usize),
-    /// 展示架第一個區塊的第 n 個膠囊（尺寸或模式）
-    ShelfPill(usize),
+    /// 展示架的第 n 張卡片
+    ShelfOpen(usize),
+    /// 展示架尺寸選擇的第 n 段
+    ShelfSize(usize),
     /// 頁面上第一個開關
     FirstToggle,
     /// 頁面上第一個按鈕
@@ -2699,9 +2688,13 @@ pub fn resolve_preview_focus(items: &[A11yItem], target: PreviewFocusTarget) -> 
             .iter()
             .filter(|i| matches!(i.hit, Some(HitId::ShelfAdd(..))))
             .nth(n),
-        PreviewFocusTarget::ShelfPill(n) => items
+        PreviewFocusTarget::ShelfOpen(n) => items
             .iter()
-            .filter(|i| matches!(i.hit, Some(HitId::ShelfSize(..) | HitId::ShelfMode(..))))
+            .filter(|i| matches!(i.hit, Some(HitId::ShelfOpen(..))))
+            .nth(n),
+        PreviewFocusTarget::ShelfSize(n) => items
+            .iter()
+            .filter(|i| matches!(i.hit, Some(HitId::ShelfSize(_))))
             .nth(n),
         PreviewFocusTarget::FirstToggle => items
             .iter()
@@ -2851,6 +2844,7 @@ default = ""
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            shelf_size: None,
         }
     }
 
@@ -3358,7 +3352,7 @@ default = ""
         assert!(tree.nodes[idx].visible_bounds().is_none());
     }
 
-    /// 有兩個模式的小工具（展示架有膠囊與顯示方式切換鈕）。
+    /// 有兩種內容的小工具。
     fn mode_manifest() -> WidgetManifest {
         WidgetManifest::from_toml_str(
             r#"
@@ -3386,81 +3380,37 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         .expect("manifest")
     }
 
-    /// 展示架繪製後的命中區（並排比較、中型；`scroll` 為清單往下捲的距離）。
-    fn gallery_page(paused: bool, scroll: f32) -> ManagerUiState {
+    /// 展示架繪製後的命中區（中型；`scroll` 為清單往下捲的距離）。
+    fn gallery_page(scroll: f32) -> ManagerUiState {
         let mut data = input();
         let entry = &mut data.widgets[0];
         entry.manifest = mode_manifest();
         entry.instance_key = entry.manifest.widget.id.clone();
         entry.config_values.clear();
-        entry.safe_mode_paused = paused;
         let mut ui = ManagerUiState::from_input(&data, false, MANAGER_TAB_GALLERY);
         ui.list_clip_top = GALLERY_LIST_TOP;
         ui.search_hwnd = 0x1234;
         let medium = WidgetSize::Medium4x2;
-        let mode = |m: &str| Some(m.to_string());
-        let at = |id: HitId, l: f32, t: f32, r: f32, b: f32| zone(id, l, t - scroll, r, b - scroll);
         ui.hits = vec![
             zone(HitId::CloseButton, 776.0, 6.0, 812.0, 34.0),
-            zone(HitId::GallerySearch, 248.0, 42.0, 796.0, 70.0),
-            at(HitId::GallerySettings(0), 716.0, 130.0, 782.0, 154.0),
-            at(
-                HitId::ShelfSize(0, WidgetSize::Small2x2),
-                264.0,
-                170.0,
-                340.0,
-                194.0,
-            ),
-            at(HitId::ShelfSize(0, medium), 346.0, 170.0, 420.0, 194.0),
-            at(
-                HitId::ShelfView(0, gallery::ShelfView::Compare),
-                620.0,
-                170.0,
-                700.0,
-                194.0,
-            ),
-            at(
-                HitId::ShelfView(0, gallery::ShelfView::Sizes),
-                700.0,
-                170.0,
-                780.0,
-                194.0,
-            ),
-            at(
-                HitId::ShelfCard(0, mode("cpu"), medium),
-                264.0,
-                210.0,
-                510.0,
-                330.0,
-            ),
-            at(
-                HitId::ShelfCard(0, mode("memory"), medium),
-                526.0,
-                210.0,
-                772.0,
-                330.0,
-            ),
+            zone(HitId::GallerySearch, 248.0, 42.0, 592.0, 70.0),
         ];
-        let adds = [
-            at(
-                HitId::ShelfAdd(0, mode("cpu"), medium),
-                264.0,
-                360.0,
-                330.0,
-                384.0,
-            ),
-            at(
-                HitId::ShelfAdd(0, mode("memory"), medium),
-                526.0,
-                360.0,
-                592.0,
-                384.0,
-            ),
-        ];
-        if paused {
-            ui.inert_hits.extend(adds);
-        } else {
-            ui.hits.extend(adds);
+        let mut left = 604.0;
+        for size in gallery::SHELF_SIZES {
+            let id = HitId::ShelfSize(size);
+            ui.hits.push(zone(id, left, 42.0, left + 48.0, 70.0));
+            left += 48.0;
+        }
+        for (mode, left) in [("cpu", 248.0), ("memory", 530.0)] {
+            let mode = Some(mode.to_string());
+            let mut at = |id: HitId, l: f32, t: f32, r: f32, b: f32| {
+                let id = zone(id, left + l, t - scroll, left + r, b - scroll);
+                ui.hits.push(id);
+            };
+            at(HitId::ShelfOpen(0, mode.clone()), 0.0, 100.0, 266.0, 268.0);
+            let picture = HitId::ShelfCard(0, mode.clone(), medium);
+            at(picture, 12.0, 112.0, 254.0, 227.0);
+            at(HitId::ShelfAdd(0, mode, medium), 192.0, 232.0, 254.0, 256.0);
         }
         refresh(&mut ui);
         ui
@@ -3468,7 +3418,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
 
     #[test]
     fn shelf_controls_have_names_roles_and_groups() {
-        let ui = gallery_page(false, 0.0);
+        let ui = gallery_page(0.0);
         for item in &ui.a11y_items {
             assert!(!item.name.trim().is_empty(), "{} 沒有名稱", item.key);
         }
@@ -3477,43 +3427,42 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert_eq!(search.name, "搜尋小工具");
         assert!(search.focusable);
         assert_eq!(search.region, Region::Content);
-        assert_eq!(item(&ui, "g0:settings").name, "「監測」設定…");
-        // 「加入」：名稱有套件、模式與尺寸；已在桌面的數量在說明
+        // 整張卡片：打開這種內容；名稱只有內容，不提套件
+        let open = item(&ui, "g0:open:cpu");
+        assert_eq!((open.role, open.focusable), (Role::Button, true));
+        assert_eq!(open.name, "處理器，看每種尺寸");
+        assert_eq!(open.help, "桌面上有 1 個");
+        // 「加入」：名稱有內容與尺寸；已在桌面的數量在說明
         let add = item(&ui, "g0:add:cpu:4x2");
         assert_eq!(add.role, Role::Button);
-        assert_eq!(add.name, "加入「監測」，處理器，中型 4×2");
+        assert_eq!(add.name, "加入「處理器」，中型 4×2");
         assert_eq!(add.help, "桌面上有 1 個");
         assert_eq!(add.region, Region::GalleryList);
         let block = add.container.as_ref().expect("block");
         assert_eq!(block.kind, ContainerKind::Group);
-        assert_eq!(block.name, "監測");
+        assert_eq!(block.name, "處理器");
         assert_eq!(item(&ui, "g0:add:memory:4x2").help, "");
-        // 膠囊與顯示方式是單選組
-        let size = item(&ui, "g0:size:4x2");
+        // 尺寸是整頁一個單選組
+        let size = item(&ui, "shelf:size:4x2");
         assert_eq!((size.role, size.selected), (Role::Radio, Some(true)));
-        assert_eq!(item(&ui, "g0:size:2x2").selected, Some(false));
+        assert_eq!(size.region, Region::Content);
+        assert_eq!(item(&ui, "shelf:size:2x2").selected, Some(false));
         let group = size.container.as_ref().expect("group");
         assert_eq!(group.kind, ContainerKind::RadioGroup);
-        assert_eq!(group.name, "「監測」的尺寸");
-        assert_eq!(item(&ui, "g0:view:compare").selected, Some(true));
-        assert_eq!(item(&ui, "g0:view:sizes").name, "尺寸展開");
-        // 卡片是預覽圖：不是鍵盤停駐點
+        assert_eq!(group.name, "卡片尺寸");
+        // 小工具的畫面是預覽圖：不是鍵盤停駐點
         let card = item(&ui, "g0:card:cpu:4x2");
         assert_eq!((card.role, card.focusable), (Role::Text, false));
-        // 安全模式暫停中：「加入」仍讀得到，但不可用
-        let paused = gallery_page(true, 0.0);
-        let add = item(&paused, "g0:add:cpu:4x2");
-        assert_eq!((add.enabled, add.region), (false, Region::GalleryList));
-        assert_eq!(add.help, "");
+        assert_eq!(card.name, "預覽：處理器，中型 4×2");
     }
 
     #[test]
     fn shelf_groups_are_one_tab_stop_each_with_arrow_keys_inside() {
-        let ui = gallery_page(false, 0.0);
+        let ui = gallery_page(0.0);
         let items = focus_items(&ui.a11y_items);
         let mut order = Vec::new();
         let mut current: Option<String> = None;
-        for _ in 0..7 {
+        for _ in 0..6 {
             current = next_tab_stop(&items, current.as_ref(), TabDirection::Forward);
             order.push(current.clone().unwrap_or_default());
         }
@@ -3522,18 +3471,16 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             [
                 "nav:0",
                 SEARCH_KEY,
-                "g0:settings",
-                "g0:size:4x2",
-                "g0:view:compare",
+                "shelf:size:4x2",
+                "g0:open:cpu",
                 "g0:add:cpu:4x2",
                 "nav:0"
             ]
         );
         for (from, to) in [
+            ("g0:open:cpu", Some("g0:open:memory")),
             ("g0:add:cpu:4x2", Some("g0:add:memory:4x2")),
-            ("g0:size:2x2", Some("g0:size:4x2")),
-            ("g0:view:compare", Some("g0:view:sizes")),
-            ("g0:settings", None),
+            ("shelf:size:2x2", Some("shelf:size:4x2")),
         ] {
             assert_eq!(
                 crate::focus::step_in_group(&items, &from.to_string(), 1).as_deref(),
@@ -3542,7 +3489,8 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         }
         for (target, key) in [
             (PreviewFocusTarget::ShelfAdd(1), "g0:add:memory:4x2"),
-            (PreviewFocusTarget::ShelfPill(0), "g0:size:2x2"),
+            (PreviewFocusTarget::ShelfOpen(1), "g0:open:memory"),
+            (PreviewFocusTarget::ShelfSize(0), "shelf:size:2x2"),
         ] {
             assert_eq!(
                 resolve_preview_focus(&ui.a11y_items, target).as_deref(),
@@ -3552,8 +3500,8 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
-    fn gallery_tree_has_edit_and_block_groups_and_hides_rows_under_the_header() {
-        let ui = gallery_page(false, 0.0);
+    fn gallery_tree_has_edit_and_content_groups_and_hides_rows_under_the_header() {
+        let ui = gallery_page(0.0);
         let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
         let content = tree.find("content").expect("content");
         assert_eq!(tree.nodes[content].name, "小工具");
@@ -3562,51 +3510,55 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert_eq!(tree.nodes[search].parent, Some(content));
         // 原生搜尋欄由 UIA 代管（值與文字模式來自原生 EDIT）
         assert_eq!(tree.nodes[search].hosted_hwnd, 0x1234);
-        let block = tree.find("g0:block").expect("block");
-        assert_eq!(
-            tree.nodes[block].role,
-            NodeRole::Container(ContainerKind::Group)
-        );
-        assert_eq!(tree.nodes[block].parent, Some(content));
-        let kids: Vec<&str> = tree.nodes[block]
-            .children
-            .iter()
-            .map(|&c| tree.nodes[c].key.as_str())
-            .collect();
-        assert_eq!(
-            kids,
-            [
-                "g0:settings",
-                "g0:card:cpu:4x2",
-                "g0:card:memory:4x2",
-                "g0:add:cpu:4x2",
-                "g0:add:memory:4x2"
-            ]
-        );
-        assert!(!tree.nodes[block].focusable);
-        let sizes = tree.find("g0:sizes").expect("sizes");
+        for mode in ["cpu", "memory"] {
+            let block = tree.find(&format!("g0:block:{mode}")).expect("block");
+            assert_eq!(
+                tree.nodes[block].role,
+                NodeRole::Container(ContainerKind::Group)
+            );
+            assert_eq!(tree.nodes[block].parent, Some(content));
+            assert!(!tree.nodes[block].focusable);
+            let mut kids: Vec<&str> = tree.nodes[block]
+                .children
+                .iter()
+                .map(|&c| tree.nodes[c].key.as_str())
+                .collect();
+            kids.sort_unstable();
+            assert_eq!(
+                kids,
+                [
+                    format!("g0:add:{mode}:4x2"),
+                    format!("g0:card:{mode}:4x2"),
+                    format!("g0:open:{mode}")
+                ]
+            );
+        }
+        let sizes = tree.find("shelf:sizes").expect("sizes");
         assert_eq!(
             tree.nodes[sizes].role,
             NodeRole::Container(ContainerKind::RadioGroup)
         );
         // 捲到頁首底下的項目：仍可由鍵盤與螢幕閱讀器到達，但不在可見範圍
-        let scrolled = gallery_page(false, 180.0);
+        let scrolled = gallery_page(200.0);
         let tree = A11yTree::build(&scrolled.a11y_items, &tree_context(&scrolled, 1.0));
-        let idx = tree.find("g0:settings").expect("settings");
-        assert!(tree.nodes[idx].visible_bounds().is_none());
+        let card = tree.find("g0:card:cpu:4x2").expect("card");
+        assert!(tree.nodes[card].visible_bounds().is_none());
+        let scrolled = gallery_page(60.0);
+        let tree = A11yTree::build(&scrolled.a11y_items, &tree_context(&scrolled, 1.0));
         let card = tree.find("g0:card:cpu:4x2").expect("card");
         let visible = tree.nodes[card].visible_bounds().expect("partly visible");
         assert!((visible.top - GALLERY_LIST_TOP).abs() < 0.01);
         // 滑鼠：被頁首遮住的清單項目不接受點擊，頁首上的搜尋欄與清單內露出的部分可以
-        assert_eq!(scrolled.hit_at(720.0, 60.0), Some(HitId::GallerySearch));
+        assert_eq!(scrolled.hit_at(300.0, 60.0), Some(HitId::GallerySearch));
         assert_eq!(scrolled.hit_at(270.0, 76.0), None);
+        let cpu = Some("cpu".to_string());
         assert_eq!(
             scrolled.hit_at(270.0, 100.0),
-            Some(HitId::ShelfCard(
-                0,
-                Some("cpu".to_string()),
-                WidgetSize::Medium4x2
-            ))
+            Some(HitId::ShelfCard(0, cpu.clone(), WidgetSize::Medium4x2))
+        );
+        assert_eq!(
+            scrolled.hit_at(252.0, 100.0),
+            Some(HitId::ShelfOpen(0, cpu))
         );
     }
 
@@ -3687,7 +3639,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
 
     #[test]
     fn sidebar_view_and_wrapped_gallery_clip_match_uia_and_focus_order() {
-        let mut ui = gallery_page(true, 0.0);
+        let mut ui = gallery_page(0.0);
         // 清單裁切區下移至 150.0 DIP 時，GalleryList 的可視區跟隨動態值
         ui.list_clip_top = 150.0;
         ui.hits
@@ -3717,16 +3669,16 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert_eq!(tree.nodes[desktop_idx].parent, Some(grp_idx));
 
         // GalleryList 的可視區上緣跟隨動態 list_clip_top (150.0)，而非硬編碼 GALLERY_LIST_TOP (80.0)
-        let settings_idx = tree.find("g0:settings").expect("gallery settings");
-        assert!((tree.nodes[settings_idx].viewport.top - 150.0).abs() < 0.01);
-        assert!(tree.nodes[settings_idx].visible_bounds().is_some());
-        // 捲到 120..144 的列位於 150.0 之上，必須回報為 Offscreen (visible_bounds == None)
-        let mut scrolled_ui = gallery_page(true, 10.0);
+        let add_idx = tree.find("g0:add:cpu:4x2").expect("add");
+        assert!((tree.nodes[add_idx].viewport.top - 150.0).abs() < 0.01);
+        assert!(tree.nodes[add_idx].visible_bounds().is_some());
+        // 捲到 112..136 的按鈕位於 150.0 之上，必須回報為 Offscreen (visible_bounds == None)
+        let mut scrolled_ui = gallery_page(120.0);
         scrolled_ui.list_clip_top = 150.0;
         refresh(&mut scrolled_ui);
         let scrolled_tree =
             A11yTree::build(&scrolled_ui.a11y_items, &tree_context(&scrolled_ui, 1.0));
-        let hidden_idx = scrolled_tree.find("g0:settings").expect("hidden settings");
+        let hidden_idx = scrolled_tree.find("g0:add:cpu:4x2").expect("hidden");
         assert!(scrolled_tree.nodes[hidden_idx].visible_bounds().is_none());
     }
 
