@@ -1199,17 +1199,34 @@ fn media() -> Vec<AuditSample> {
             &["volume-mixer"],
             "d1|Realtek(R) Audio|62|0|1",
         ),
-        sample(
-            "five-outputs",
-            &["volume-mixer"],
-            "d1|喇叭 (Realtek(R) Audio)|100|0|1;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0",
-        ),
+        sample("five-outputs", &["volume-mixer"], FIVE_OUTPUTS),
+        // 清單打開：兩、三個裝置，以及超過一頁
+        sample("list-open", &[], demo).step(Step::Action("outputs_open")),
+        sample("five-outputs-open", &[], FIVE_OUTPUTS).step(Step::Action("outputs_open")),
+        sample("nine-outputs", &[], NINE_OUTPUTS),
+        sample("nine-outputs-open", &[], NINE_OUTPUTS).step(Step::Action("outputs_open")),
+        sample("nine-outputs-last-page", &[], NINE_OUTPUTS)
+            .step(Step::Action("outputs_open"))
+            .step(Step::Action("outputs_prev")),
+        // 切換失敗：勾號回到原來的裝置
+        sample("switch-failed", &[], demo)
+            .step(Step::Action("outputs_open"))
+            .step(Step::Action("set_device:d2"))
+            .push(format!("audio_devices_state = {demo};!switch-failed")),
+        sample("switch-failed-in-place", &[], demo)
+            .step(Step::Action("set_device:d2"))
+            .push(format!("audio_devices_state = {demo};!switch-failed")),
     ]
 }
 
-/// 一般示意資料的輸出裝置清單（`<id>|<名稱>|<音量>|<靜音>|<預設>`）。
+/// 五個名稱很長的輸出裝置。
+const FIVE_OUTPUTS: &str = "d1|喇叭 (Realtek(R) Audio)|100|0|1;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0|display";
+/// 九個輸出裝置，使用中的排在最後。
+const NINE_OUTPUTS: &str = "d1|喇叭 (Realtek(R) Audio)|100|0|0;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0|display;d6|LG OLED55C3|20|0|0|display;d7|Meeting Room Wireless Conference Speakerphone Extended Edition|64|0|0;d8|WH-1000XM5|33|1|0;d9|錄音室監聽喇叭左右聲道專用數位介面第三代|100|1|1";
+
+/// 一般示意資料的輸出裝置清單（`<id>|<名稱>|<音量>|<靜音>|<預設>[|<種類>]`）。
 pub const DEMO_AUDIO_DEVICES: &str =
-    "d1|Realtek(R) Audio|62|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0";
+    "d1|Realtek(R) Audio|62|0|1;d2|AirPods Pro|55|0|0|headphones;d3|DELL U2723QE|40|0|0|display";
 
 #[cfg(test)]
 mod tests {

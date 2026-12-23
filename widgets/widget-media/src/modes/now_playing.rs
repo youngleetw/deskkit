@@ -6,10 +6,11 @@
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    CARD_GAP_DIP, CARD_PADDING_DIP, FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext,
+    CARD_GAP_DIP, CARD_PADDING_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext,
     MaskedTelemetryBatch, MediaSnapshot, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
 };
 
+use crate::outputs::{self, LABEL_INSET_DIP, OUTPUT_KEY_DIP, OutputPicker, SET_DEVICE};
 use crate::shared::{
     MixerDevice, PACKAGE_ID, apply_device_push, card, centered, column, fit_font_size, flatten,
     icon_button, label, name_with_suffix, row, sync_default_device, text_fits, trailing_value,
@@ -34,6 +35,7 @@ pub struct NowPlayingMode {
     show_source_app: bool,
     show_timeline: bool,
     devices: Vec<MixerDevice>,
+    outputs: OutputPicker,
 }
 
 impl Default for NowPlayingMode {
@@ -46,11 +48,17 @@ impl Default for NowPlayingMode {
             show_source_app: true,
             show_timeline: true,
             devices: Vec::new(),
+            outputs: OutputPicker::default(),
         }
     }
 }
 
 impl NowPlayingMode {
+    /// 關閉卡片內的裝置清單。
+    pub fn close_outputs(&mut self) {
+        self.outputs.close();
+    }
+
     /// 格式化 `mm:ss` 時間文字。
     #[must_use]
     pub fn format_mm_ss(secs: u32) -> String {
@@ -166,7 +174,11 @@ impl NowPlayingMode {
     }
 
     /// 來源播放器與播放狀態（例：`Spotify · 正在播放`）；兩者皆無時為空字串。
+    /// 剛才的裝置切換失敗時，短暫改為「無法切換」。
     fn source_line(&self) -> String {
+        if self.outputs.failed() {
+            return "無法切換".to_string();
+        }
         let status = if self.is_playing() {
             "正在播放"
         } else if self.media.is_some() {
@@ -179,6 +191,15 @@ impl NowPlayingMode {
             (false, false) => format!("{source} · {status}"),
             (false, true) => source.to_string(),
             (true, _) => status.to_string(),
+        }
+    }
+
+    /// 來源列的顏色：平時為 `usual`，說明「無法切換」時為警示色。
+    const fn source_color(&self, usual: SemanticColor) -> SemanticColor {
+        if self.outputs.failed() {
+            SemanticColor::Warning
+        } else {
+            usual
         }
     }
 
@@ -302,39 +323,75 @@ impl NowPlayingMode {
             .map_or_else(String::new, |pct| volume_text(pct, self.muted))
     }
 
-    /// 輸出裝置列：每列一個 `set_device:{idx}` 按鈕，點擊設為系統預設輸出。
-    /// 按鈕鎖定為 `width_dip` 寬，過長的名稱縮短後音量仍看得見。
+    /// 輸出裝置列：每列一顆按鈕，點擊改用那個裝置；放不下全部時第二列旁邊有打開清單的鍵。
+    /// 按鈕鎖定寬度，過長的名稱縮短後音量仍看得見。只有一個裝置時只寫名稱。
     fn device_rows(&self, width_dip: f32) -> UiNode {
-        let rows = self
-            .devices
+        if let [only] = self.devices.as_slice() {
+            return row(
+                8.0,
+                vec![
+                    value(
+                        format!("[{}]", only.icon()),
+                        13.0,
+                        500,
+                        SemanticColor::Secondary,
+                    ),
+                    label(
+                        &only.name,
+                        FONT_SECONDARY_MIN_DIP,
+                        500,
+                        SemanticColor::Secondary,
+                    )
+                    .with_flex_share(1.0),
+                ],
+            );
+        }
+        let shown = outputs::shown_devices(&self.devices, DEVICE_ROW_MAX);
+        let more = self.devices.len() > shown.len();
+        let rows = shown
             .iter()
-            .take(DEVICE_ROW_MAX)
             .enumerate()
-            .map(|(idx, dev)| {
+            .filter_map(|(at, &idx)| {
+                let dev = self.devices.get(idx)?;
+                let with_more = more && at + 1 == shown.len();
+                let width = if with_more {
+                    width_dip - outputs::MORE_KEY_DIP - DEVICE_GAP_DIP
+                } else {
+                    width_dip
+                };
                 let icon = if dev.is_default { "check" } else { dev.icon() };
-                UiNode::Button {
-                    action_id: format!("set_device:{idx}"),
+                let button = UiNode::Button {
+                    action_id: format!("{SET_DEVICE}{}", dev.id),
                     label: name_with_suffix(
                         &dev.name,
                         &dev.value_text(),
-                        width_dip - DEVICE_LABEL_INSET_DIP,
+                        width - LABEL_INSET_DIP,
                         FONT_SECONDARY_MIN_DIP,
                     ),
                     icon: Some(icon.to_string()),
                 }
-                .with_width(width_dip)
+                .with_width(width);
+                Some(if with_more {
+                    let key =
+                        icon_button(outputs::OPEN, "more:plain").with_width(outputs::MORE_KEY_DIP);
+                    row(DEVICE_GAP_DIP, vec![button, key])
+                } else {
+                    button
+                })
             })
             .collect();
         column(6.0, rows)
     }
 
     fn parse_devices_state(&mut self, raw: &str) {
+        let (raw, failed) = outputs::split_failed(raw);
         let mut live = self.volume_pct.map(|pct| (pct, self.muted));
         apply_device_push(&mut self.devices, raw, &mut live);
         self.volume_pct = live.map(|(pct, _)| pct);
         if let Some((_, muted)) = live {
             self.muted = muted;
         }
+        self.outputs.on_devices(&self.devices, failed);
     }
 
     /// 設定主音量，並同步使用中裝置列的百分比。
@@ -361,10 +418,12 @@ impl NowPlayingMode {
         true
     }
 
-    /// 2×2：封面、曲名、演出者，傳輸控制貼底。
+    /// 2×2：封面、曲名、演出者，傳輸控制貼底；封面右側的空位放輸出裝置鍵。
     fn render_small(&self, width: f32) -> UiNode {
+        let mut top = vec![self.cover(SMALL_COVER_DIP), UiNode::Spacer];
+        top.extend(outputs::output_key(&self.devices));
         let mut items = vec![
-            row(0.0, vec![self.cover(SMALL_COVER_DIP), UiNode::Spacer]),
+            row(0.0, top),
             UiNode::Spacer,
             self.title_node(width, &[15.0, 14.0, 13.0]),
         ];
@@ -418,7 +477,7 @@ impl NowPlayingMode {
             }
         }
         if !source.is_empty() {
-            lines.push(line(source, SemanticColor::Tertiary));
+            lines.push(line(source, self.source_color(SemanticColor::Tertiary)));
         }
         lines.truncate(max_lines);
         column(1.0, lines).with_flex_share(1.0)
@@ -432,15 +491,18 @@ impl NowPlayingMode {
         title_sizes: &[f32],
         max_lines: usize,
         source: &str,
+        key: Option<UiNode>,
     ) -> UiNode {
-        let text_width = width - f32::from(cover) - HEADER_GAP_DIP;
-        row(
-            HEADER_GAP_DIP,
-            vec![
-                self.cover(cover),
-                self.track_column(text_width, title_sizes, max_lines, source),
-            ],
-        )
+        let mut text_width = width - f32::from(cover) - HEADER_GAP_DIP;
+        if key.is_some() {
+            text_width -= OUTPUT_KEY_DIP + HEADER_GAP_DIP;
+        }
+        let mut children = vec![
+            self.cover(cover),
+            self.track_column(text_width, title_sizes, max_lines, source),
+        ];
+        children.extend(key);
+        row(HEADER_GAP_DIP, children)
     }
 
     /// 4×2：封面與曲目資訊在上，進度與控制列貼底。
@@ -458,6 +520,7 @@ impl NowPlayingMode {
                 &[17.0, 15.0, 14.0, 13.0],
                 3,
                 self.source_name(),
+                outputs::output_key(&self.devices),
             ),
             UiNode::Spacer,
         ];
@@ -532,7 +595,7 @@ impl NowPlayingMode {
                 source,
                 FONT_SECONDARY_MIN_DIP,
                 500,
-                SemanticColor::Secondary,
+                self.source_color(SemanticColor::Secondary),
             ));
         }
         children.push(self.volume_caption());
@@ -558,6 +621,7 @@ impl NowPlayingMode {
                 &[20.0, 17.0, 15.0, 14.0, 13.0],
                 4,
                 &source,
+                None,
             ));
         } else {
             let cover = if has_devices || studio {
@@ -622,7 +686,12 @@ impl NowPlayingMode {
             vec![
                 self.cover(WIDE_COVER_DIP),
                 UiNode::Spacer,
-                label(self.source_line(), 13.0, 500, SemanticColor::Secondary),
+                label(
+                    self.source_line(),
+                    13.0,
+                    500,
+                    self.source_color(SemanticColor::Secondary),
+                ),
             ],
         )
         .with_width(f32::from(WIDE_COVER_DIP));
@@ -708,8 +777,8 @@ const HEADER_GAP_DIP: f32 = 12.0;
 const WIDE_COLUMN_GAP_DIP: f32 = 20.0;
 /// 音量百分比的固定寬度 (DIP)：數字變動時滑桿長度不變。
 const VOLUME_TEXT_WIDTH: f32 = 40.0;
-/// 輸出裝置按鈕內，文字以外的寬度 (DIP)：左側圖示與間距 32，右側內距 10。
-const DEVICE_LABEL_INSET_DIP: f32 = 42.0;
+/// 裝置按鈕與打開清單的鍵之間 (DIP)。
+const DEVICE_GAP_DIP: f32 = 6.0;
 /// 卡面最多列出的輸出裝置數。
 const DEVICE_ROW_MAX: usize = 2;
 
@@ -729,7 +798,7 @@ impl Widget for NowPlayingMode {
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
-        let mut changed = false;
+        let mut changed = self.outputs.tick(batch.timestamp_ms);
         if self.media != batch.media {
             self.media.clone_from(&batch.media);
             changed = true;
@@ -744,6 +813,12 @@ impl Widget for NowPlayingMode {
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
+        if let Some(changed) = self.outputs.on_action(action_id, &mut self.devices) {
+            if let Some(dev) = self.devices.iter().find(|d| d.is_default) {
+                (self.volume_pct, self.muted) = (Some(dev.volume_pct), dev.muted);
+            }
+            return changed;
+        }
         match action_id {
             "play_pause" => {
                 // 沒有媒體時，翻轉不影響任何狀態；只有實際存在媒體才回報「畫面會變」
@@ -798,22 +873,6 @@ impl Widget for NowPlayingMode {
                 // 本地無狀態變化；裝置清單由宿主掃描後重新注入
                 false
             }
-            id if id.starts_with("set_device:") => {
-                let Some(idx) = id
-                    .strip_prefix("set_device:")
-                    .and_then(|s| s.parse::<usize>().ok())
-                else {
-                    return false;
-                };
-                match self.devices.get(idx) {
-                    Some(dev) => {
-                        let id = dev.id.as_str();
-                        let _ = host_open_uri(&format!("deskkit-action://audio/set-default?{id}"));
-                        true
-                    }
-                    None => false,
-                }
-            }
             _ => false,
         }
     }
@@ -828,21 +887,14 @@ impl Widget for NowPlayingMode {
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = flatten(&self.on_render(ctx));
         // 按鈕上的名稱可能縮短過：螢幕閱讀器仍唸完整名稱
-        for node in &mut flat {
-            let FlatNodeKind::Button { action_id, .. } = &node.kind else {
-                continue;
-            };
-            let device = action_id
-                .strip_prefix("set_device:")
-                .and_then(|idx| self.devices.get(idx.parse::<usize>().ok()?));
-            if let Some(dev) = device {
-                node.accessible_label = Some(format!("{} {}", dev.name, dev.value_text()));
-            }
-        }
+        outputs::name_buttons(&mut flat, &self.devices);
         flat
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        if self.outputs.is_open(&self.devices) {
+            return self.outputs.render(ctx, &self.devices);
+        }
         let width = ctx.width_dip - 2.0 * CARD_PADDING_DIP;
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small(width),
