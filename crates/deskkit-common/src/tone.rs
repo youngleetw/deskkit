@@ -14,12 +14,12 @@ pub(crate) const DEFAULT_TINT_HUE_DEG: u16 = 211;
 pub const DEFAULT_TINT_SATURATION_PCT: u8 = 84;
 /// 啟用自訂色調時的預設著色強度百分比。
 pub(crate) const DEFAULT_TINT_STRENGTH_PCT: u8 = 42;
-/// 預設卡片不透明度百分比（100% = 完全沿用主題預設值）。
-pub const DEFAULT_CARD_OPACITY_PCT: u8 = 100;
-/// 卡片不透明度下限百分比（18% = 動態全玻璃 Liquid Glass 極致通透檔位）。
-pub const MIN_CARD_OPACITY_PCT: u8 = 18;
-/// 進入「動態全玻璃（Liquid Glass）」增強折射與文字微陰影保護的不透明度閾值百分比。
-pub const LIQUID_GLASS_THRESHOLD_PCT: u8 = 52;
+/// 玻璃刻度上「毛玻璃」的起點：桌布已完全模糊、卡片底色最淡。更小的值逐漸露出銳利的桌布，`0` 為全透明。
+pub const FROSTED_GLASS_PCT: u8 = 20;
+/// 預設的玻璃刻度：完全沿用主題的卡片底色。更大的值逐漸變成不透明，`100` 為不透明。
+pub const DEFAULT_GLASS_PCT: u8 = 80;
+/// 此刻度以下的卡片很通透，次要文字與邊框要加強。
+const THIN_GLASS_PCT: u8 = 45;
 /// 石墨灰（中性無彩度）的最大飽和度百分比閾值（色盤、調色盤與滑桿統一使用此常數）。
 pub const GRAPHITE_MAX_SATURATION_PCT: u8 = 6;
 
@@ -33,10 +33,6 @@ const fn default_saturation_pct() -> u8 {
 
 const fn default_strength_pct() -> u8 {
     DEFAULT_TINT_STRENGTH_PCT
-}
-
-const fn default_opacity_pct() -> u8 {
-    DEFAULT_CARD_OPACITY_PCT
 }
 
 /// Apple 風格精選色盤項目。
@@ -128,56 +124,6 @@ pub const TINT_SWATCHES: [TintSwatch; 12] = [
     },
 ];
 
-/// 卡片材質風格（皆為素雅霧面，沒有任何鏡面高光選項）。
-///
-/// 設定檔若出現較新版本才有的風格名稱，讀取時退回 [`Self::SatinGlass`]，不會使整份版面檔失效。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MaterialStyle {
-    /// 近乎不透明的霧面實色
-    MatteSolid,
-    /// 較通透的淡彩玻璃
-    TranslucentTint,
-    /// 無投影，僅以髮絲邊框勾勒輪廓
-    MinimalHairline,
-    /// 絲緞霧面玻璃（預設）
-    #[default]
-    #[serde(other)]
-    SatinGlass,
-}
-
-impl MaterialStyle {
-    /// 依設定介面展示順序排列的全部風格。
-    pub const ALL: [Self; 4] = [
-        Self::SatinGlass,
-        Self::MatteSolid,
-        Self::TranslucentTint,
-        Self::MinimalHairline,
-    ];
-
-    /// 顯示名稱。
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SatinGlass => "絲緞",
-            Self::MatteSolid => "霧面",
-            Self::TranslucentTint => "淡彩",
-            Self::MinimalHairline => "極簡",
-        }
-    }
-
-    /// 於 [`Self::ALL`] 中的索引。
-    #[must_use]
-    pub const fn index(self) -> u8 {
-        match self {
-            Self::SatinGlass => 0,
-            Self::MatteSolid => 1,
-            Self::TranslucentTint => 2,
-            Self::MinimalHairline => 3,
-        }
-    }
-}
-
 /// 卡片邊框強度（未知名稱讀取時退回 [`Self::Standard`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,35 +174,125 @@ impl BorderStrength {
 }
 
 /// 小工具卡片色調自訂設定（整數化量化欄位：支援 `Eq`/`Hash`、零浮點誤差、向下相容 `layout.json`）。
+///
+/// 讀取舊檔時由 [`ToneFile`] 把舊的「不透明度」與「材質」換算成玻璃刻度與陰影。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "ToneFile")]
 pub struct WidgetToneConfig {
     /// 是否啟用自訂著色色調（`false` = 維持主題原色／桌布取色）
-    #[serde(default)]
     pub enabled: bool,
     /// 色相角（0..=360 度）
-    #[serde(default = "default_hue_deg")]
     pub hue_deg: u16,
     /// 飽和度百分比（0..=100；石墨灰與純白為 0）
-    #[serde(default = "default_saturation_pct")]
     pub saturation_pct: u8,
     /// 著色強度百分比（0..=100）
-    #[serde(default = "default_strength_pct")]
     pub strength_pct: u8,
-    /// 卡片玻璃不透明度百分比（18..=100；100 = 沿用主題預設不透明度，<= 52 進入動態全玻璃區間）
-    #[serde(default = "default_opacity_pct")]
-    pub opacity_pct: u8,
-    /// 是否為「純白／霧白（Frost White）」高明度無彩玻璃著色（向下相容，舊設定檔預設 `false`）
-    #[serde(default)]
+    /// 玻璃刻度（0 透明、20 毛玻璃、80 主題預設、100 不透明）
+    pub glass_pct: u8,
+    /// 是否為「純白／霧白（Frost White）」高明度無彩玻璃著色
     pub frost_white: bool,
-    /// 卡片材質風格（舊設定檔預設絲緞玻璃）
-    #[serde(default)]
-    pub material: MaterialStyle,
-    /// 卡片邊框強度（舊設定檔預設標準）
-    #[serde(default)]
+    /// 是否畫卡片投影
+    pub shadow: bool,
+    /// 卡片邊框強度
     pub border: BorderStrength,
     /// 強調色色相覆寫（1..=360 度；`None` = 跟隨主題與著色色調）
-    #[serde(default)]
     pub accent_hue_deg: Option<u16>,
+}
+
+/// 設定檔裡的色調欄位：新舊欄位都接受，缺少的用預設值。
+#[derive(Deserialize)]
+struct ToneFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_hue_deg")]
+    hue_deg: u16,
+    #[serde(default = "default_saturation_pct")]
+    saturation_pct: u8,
+    #[serde(default = "default_strength_pct")]
+    strength_pct: u8,
+    glass_pct: Option<u8>,
+    /// 舊欄位（18..=100）
+    opacity_pct: Option<u8>,
+    #[serde(default)]
+    frost_white: bool,
+    /// 舊欄位
+    material: Option<LegacyMaterial>,
+    shadow: Option<bool>,
+    #[serde(default)]
+    border: BorderStrength,
+    #[serde(default)]
+    accent_hue_deg: Option<u16>,
+}
+
+/// 已移除的「材質」。
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyMaterial {
+    MatteSolid,
+    TranslucentTint,
+    MinimalHairline,
+    #[serde(other)]
+    Satin,
+}
+
+impl From<ToneFile> for WidgetToneConfig {
+    fn from(file: ToneFile) -> Self {
+        let material = file.material.unwrap_or(LegacyMaterial::Satin);
+        let glass_pct = file.glass_pct.unwrap_or_else(|| {
+            // 沒有任何舊欄位時就是預設外觀
+            legacy_glass_pct(file.opacity_pct.unwrap_or(100), material)
+        });
+        Self {
+            enabled: file.enabled,
+            hue_deg: file.hue_deg,
+            saturation_pct: file.saturation_pct,
+            strength_pct: file.strength_pct,
+            glass_pct,
+            frost_white: file.frost_white,
+            shadow: file
+                .shadow
+                .unwrap_or(material != LegacyMaterial::MinimalHairline),
+            border: file.border,
+            accent_hue_deg: file.accent_hue_deg,
+        }
+    }
+}
+
+/// 舊的不透明度（18..=100）在新刻度上的位置；外觀相同。
+#[must_use]
+pub const fn glass_from_opacity(opacity_pct: u8) -> u8 {
+    let above = if opacity_pct > 100 {
+        82
+    } else {
+        opacity_pct.saturating_sub(18) as u16
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let step = ((above * 60 + 41) / 82) as u8;
+    FROSTED_GLASS_PCT + step
+}
+
+/// 舊的不透明度與材質換算成玻璃刻度：以深色主題的卡片底色為準，找出底色一樣濃的位置。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn legacy_glass_pct(opacity_pct: u8, material: LegacyMaterial) -> u8 {
+    /// 深色主題：最淡與預設的底色不透明度
+    const LOW: f32 = 0.13;
+    const BASE: f32 = 0.52;
+    let full = match material {
+        LegacyMaterial::Satin | LegacyMaterial::MinimalHairline => {
+            return glass_from_opacity(opacity_pct);
+        }
+        LegacyMaterial::MatteSolid if opacity_pct >= 100 => return 100,
+        LegacyMaterial::MatteSolid => 0.97,
+        LegacyMaterial::TranslucentTint => BASE * 0.76,
+    };
+    let norm = (f32::from(opacity_pct.clamp(18, 100)) - 18.0) / 82.0;
+    let alpha = LOW + (full - LOW) * norm;
+    let pct = if alpha <= BASE {
+        20.0 + 60.0 * (alpha - LOW) / (BASE - LOW)
+    } else {
+        80.0 + 20.0 * (alpha - BASE) / (1.0 - BASE)
+    };
+    pct.round().clamp(20.0, 100.0) as u8
 }
 
 impl Default for WidgetToneConfig {
@@ -266,9 +302,9 @@ impl Default for WidgetToneConfig {
             hue_deg: DEFAULT_TINT_HUE_DEG,
             saturation_pct: DEFAULT_TINT_SATURATION_PCT,
             strength_pct: DEFAULT_TINT_STRENGTH_PCT,
-            opacity_pct: DEFAULT_CARD_OPACITY_PCT,
+            glass_pct: DEFAULT_GLASS_PCT,
             frost_white: false,
-            material: MaterialStyle::SatinGlass,
+            shadow: true,
             border: BorderStrength::Standard,
             accent_hue_deg: None,
         }
@@ -294,12 +330,10 @@ impl WidgetToneConfig {
         } else {
             self.strength_pct
         };
-        let opacity = if self.opacity_pct < MIN_CARD_OPACITY_PCT {
-            MIN_CARD_OPACITY_PCT
-        } else if self.opacity_pct > 100 {
+        let glass = if self.glass_pct > 100 {
             100
         } else {
-            self.opacity_pct
+            self.glass_pct
         };
         // 0° 與 360° 同色：一律存成 360，讓介面能以 0 表示「跟隨」
         let accent_hue_deg = match self.accent_hue_deg {
@@ -312,29 +346,50 @@ impl WidgetToneConfig {
             hue_deg: hue,
             saturation_pct: sat,
             strength_pct: strength,
-            opacity_pct: opacity,
+            glass_pct: glass,
             frost_white: self.frost_white,
-            material: self.material,
+            shadow: self.shadow,
             border: self.border,
             accent_hue_deg,
         }
     }
 
-    /// 是否完全等同未自訂的預設外觀（著色關閉或強度為 0、不透明度為 100%，且材質、邊框與強調色皆為預設）。
+    /// 是否完全等同未自訂的預設外觀（著色關閉或強度為 0、玻璃為預設刻度，且陰影、邊框與強調色皆為預設）。
     #[must_use]
     pub const fn is_neutral(self) -> bool {
         let s = self.sanitized();
         (!s.enabled || s.strength_pct == 0)
-            && s.opacity_pct == DEFAULT_CARD_OPACITY_PCT
-            && matches!(s.material, MaterialStyle::SatinGlass)
+            && s.glass_pct == DEFAULT_GLASS_PCT
+            && s.shadow
             && matches!(s.border, BorderStrength::Standard)
             && s.accent_hue_deg.is_none()
     }
 
-    /// 是否處於「動態全玻璃（Liquid Glass）」高通透不透明度區間。
+    /// 透明的程度：`1.0` 為完全透出銳利的桌布，`0.0` 為整片毛玻璃（或更不透明）。
     #[must_use]
-    pub const fn is_liquid_glass(self) -> bool {
-        self.sanitized().opacity_pct <= LIQUID_GLASS_THRESHOLD_PCT
+    pub fn clear_factor(self) -> f32 {
+        (1.0 - f32::from(self.glass_pct) / f32::from(FROSTED_GLASS_PCT)).clamp(0.0, 1.0)
+    }
+
+    /// 毛玻璃區間的底色濃度：`0.0` 最淡、`1.0` 為主題預設。
+    #[must_use]
+    pub fn frost_factor(self) -> f32 {
+        let span = f32::from(DEFAULT_GLASS_PCT - FROSTED_GLASS_PCT);
+        (f32::from(self.glass_pct.saturating_sub(FROSTED_GLASS_PCT)) / span).clamp(0.0, 1.0)
+    }
+
+    /// 超過主題預設之後變成不透明的程度：`1.0` 為完全不透明。
+    #[must_use]
+    pub fn solid_factor(self) -> f32 {
+        let span = f32::from(100 - DEFAULT_GLASS_PCT);
+        (f32::from(self.glass_pct.saturating_sub(DEFAULT_GLASS_PCT)) / span).clamp(0.0, 1.0)
+    }
+
+    /// 很通透時邊框與次要文字要加強的程度（`0.0..=1.0`）。
+    #[must_use]
+    pub fn thin_factor(self) -> f32 {
+        let span = f32::from(THIN_GLASS_PCT - FROSTED_GLASS_PCT);
+        (f32::from(THIN_GLASS_PCT.saturating_sub(self.glass_pct)) / span).clamp(0.0, 1.0)
     }
 
     /// 套用精選色盤項目：每次操作只改動色相、飽和度與著色開關，完整保留使用者的著色強度與不透明度。
@@ -431,12 +486,6 @@ impl WidgetToneConfig {
         }
     }
 
-    /// 卡片不透明度倍率（0.18..=1.0）。
-    #[must_use]
-    pub fn opacity_factor(self) -> f32 {
-        f32::from(self.sanitized().opacity_pct) / 100.0
-    }
-
     /// 供縮圖快取鍵使用的固定摘要位元（確保色調改變時縮圖自動刷新，且 `0°` 與 `360°` 正規化為同一快取鍵）。
     #[must_use]
     pub const fn cache_bits(self) -> [u8; 11] {
@@ -453,9 +502,9 @@ impl WidgetToneConfig {
             hue[1],
             s.saturation_pct,
             s.strength_pct,
-            s.opacity_pct,
+            s.glass_pct,
             if s.enabled && s.frost_white { 1 } else { 0 },
-            s.material.index(),
+            if s.shadow { 1 } else { 0 },
             s.border.index(),
             accent[0],
             accent[1],
@@ -516,7 +565,7 @@ mod tests {
         assert!(tone.is_neutral());
         assert_eq!(tone.matched_swatch(), Some(0));
         assert!(tone.effective_strength().abs() < f32::EPSILON);
-        assert!((tone.opacity_factor() - 1.0).abs() < f32::EPSILON);
+        assert!((tone.frost_factor() - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -547,42 +596,42 @@ mod tests {
             hue_deg: 280,
             saturation_pct: 80,
             strength_pct: 90,
-            opacity_pct: 75,
+            glass_pct: 75,
             frost_white: false,
             ..WidgetToneConfig::default()
         };
         let back_original = strong.with_swatch(0);
         assert!(!back_original.enabled);
         assert_eq!(back_original.strength_pct, 90);
-        assert_eq!(back_original.opacity_pct, 75);
+        assert_eq!(back_original.glass_pct, 75);
         assert!(back_original.effective_strength().abs() < f32::EPSILON);
         assert_eq!(back_original.matched_swatch(), Some(0));
         let re_enabled = back_original.with_swatch(2);
         assert!(re_enabled.enabled);
         assert_eq!(re_enabled.strength_pct, 90);
-        assert_eq!(re_enabled.opacity_pct, 75);
+        assert_eq!(re_enabled.glass_pct, 75);
 
         // 任意色票來回切換（含原色、純白、石墨灰、各彩色）都不得改動透明度與著色強度
         for strength in [0_u8, 15, 42, 78, 100] {
-            for opacity in [MIN_CARD_OPACITY_PCT, 40, 72, 100] {
+            for opacity in [0, 40, 72, 100] {
                 let mut cur = WidgetToneConfig {
                     enabled: true,
                     hue_deg: 211,
                     saturation_pct: 95,
                     strength_pct: strength,
-                    opacity_pct: opacity,
+                    glass_pct: opacity,
                     frost_white: false,
                     ..WidgetToneConfig::default()
                 };
                 for from in 0..TINT_SWATCHES.len() {
                     cur = cur.with_swatch(from);
                     assert_eq!(cur.strength_pct, strength);
-                    assert_eq!(cur.opacity_pct, opacity);
+                    assert_eq!(cur.glass_pct, opacity);
                     assert_eq!(cur.matched_swatch(), Some(from));
                     for to in 0..TINT_SWATCHES.len() {
                         let next = cur.with_swatch(to);
                         assert_eq!(next.strength_pct, strength);
-                        assert_eq!(next.opacity_pct, opacity);
+                        assert_eq!(next.glass_pct, opacity);
                         assert_eq!(next.matched_swatch(), Some(to));
                     }
                 }
@@ -619,7 +668,7 @@ mod tests {
             hue_deg: 725,
             saturation_pct: 200,
             strength_pct: 150,
-            opacity_pct: 10,
+            glass_pct: 180,
             frost_white: false,
             ..WidgetToneConfig::default()
         }
@@ -627,8 +676,7 @@ mod tests {
         assert_eq!(dirty.hue_deg, 5);
         assert_eq!(dirty.saturation_pct, 100);
         assert_eq!(dirty.strength_pct, 100);
-        assert_eq!(dirty.opacity_pct, MIN_CARD_OPACITY_PCT);
-        assert!(dirty.is_liquid_glass());
+        assert_eq!(dirty.glass_pct, 100);
     }
 
     #[test]
@@ -654,15 +702,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_config_keeps_default_material_border_and_accent() {
-        // v0.10.0 寫出的欄位集合：新欄位缺席時必須等同預設材質
+    fn legacy_config_keeps_default_shadow_border_and_accent() {
+        // v0.10.0 寫出的欄位集合：新欄位缺席時必須等同預設外觀
         let raw = r#"{"enabled":true,"hue_deg":280,"saturation_pct":72,"strength_pct":64,"opacity_pct":88,"frost_white":false}"#;
         let tone: WidgetToneConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(
-            (tone.hue_deg, tone.strength_pct, tone.opacity_pct),
-            (280, 64, 88)
+            (tone.hue_deg, tone.strength_pct, tone.glass_pct),
+            (280, 64, glass_from_opacity(88))
         );
-        assert_eq!(tone.material, MaterialStyle::SatinGlass);
+        assert!(tone.shadow);
         assert_eq!(tone.border, BorderStrength::Standard);
         assert_eq!(tone.accent_hue_deg, None);
         let off: WidgetToneConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
@@ -678,12 +726,12 @@ mod tests {
     }
 
     #[test]
-    fn material_border_and_accent_roundtrip_and_change_the_cache_key() {
+    fn shadow_border_and_accent_roundtrip_and_change_the_cache_key() {
         let base = WidgetToneConfig::default();
         let mut keys = vec![base.cache_bits()];
         for tone in [
             WidgetToneConfig {
-                material: MaterialStyle::MatteSolid,
+                shadow: false,
                 ..base
             },
             WidgetToneConfig {
@@ -702,9 +750,9 @@ mod tests {
             assert!(!tone.is_neutral());
             assert!(!keys.contains(&tone.cache_bits()));
             keys.push(tone.cache_bits());
-            // 換色票不得動到材質、邊框與強調色
+            // 換色票不得動到陰影、邊框與強調色
             let swapped = tone.with_swatch(3);
-            assert_eq!(swapped.material, tone.material);
+            assert_eq!(swapped.shadow, tone.shadow);
             assert_eq!(swapped.border, tone.border);
             assert_eq!(swapped.accent_hue_deg, tone.sanitized().accent_hue_deg);
             let raw = serde_json::to_string(&tone).unwrap();
@@ -712,9 +760,6 @@ mod tests {
                 serde_json::from_str::<WidgetToneConfig>(&raw).unwrap(),
                 tone
             );
-        }
-        for (i, m) in MaterialStyle::ALL.into_iter().enumerate() {
-            assert_eq!(usize::from(m.index()), i);
         }
         for (i, b) in BorderStrength::ALL.into_iter().enumerate() {
             assert_eq!(usize::from(b.index()), i);
@@ -724,5 +769,70 @@ mod tests {
             ..base
         };
         assert_eq!(wrapped.sanitized().accent_hue_deg, Some(5));
+    }
+
+    #[test]
+    fn removed_materials_become_glass_and_shadow() {
+        let load = |raw: &str| serde_json::from_str::<WidgetToneConfig>(raw).unwrap();
+        let of = |m: &str, o: u8| load(&format!(r#"{{"material":"{m}","opacity_pct":{o}}}"#));
+        // 絲緞是舊的預設：完全不變
+        assert!(of("satin_glass", 100).is_neutral());
+        assert_eq!(of("satin_glass", 18).glass_pct, FROSTED_GLASS_PCT);
+        // 極簡：只少了陰影
+        let minimal = of("minimal_hairline", 100);
+        assert_eq!(
+            (minimal.glass_pct, minimal.shadow),
+            (DEFAULT_GLASS_PCT, false)
+        );
+        // 霧面：不透明
+        let matte = of("matte_solid", 100);
+        assert_eq!((matte.glass_pct, matte.shadow), (100, true));
+        // 淡彩：底色淡 24%，仍是毛玻璃
+        let tint = of("translucent_tint", 100);
+        assert_eq!((tint.glass_pct, tint.shadow), (61, true));
+        for m in [
+            "satin_glass",
+            "matte_solid",
+            "translucent_tint",
+            "minimal_hairline",
+        ] {
+            let steps: Vec<u8> = [0, 18, 40, 70, 100, 255]
+                .map(|o| of(m, o).glass_pct)
+                .to_vec();
+            assert!(steps.is_sorted(), "{m}: {steps:?}");
+            // 舊檔從來沒有透明：最低也停在毛玻璃
+            assert!(steps.iter().all(|g| (FROSTED_GLASS_PCT..=100).contains(g)));
+        }
+    }
+
+    #[test]
+    fn new_fields_win_and_old_fields_are_not_written_back() {
+        let tone: WidgetToneConfig = serde_json::from_str(
+            r#"{"glass_pct":0,"shadow":true,"opacity_pct":100,"material":"minimal_hairline","later":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!((tone.glass_pct, tone.shadow), (0, true));
+        let raw = serde_json::to_string(&tone).unwrap();
+        assert!(
+            !raw.contains("material") && !raw.contains("opacity_pct"),
+            "{raw}"
+        );
+        assert_eq!(
+            serde_json::from_str::<WidgetToneConfig>(&raw).unwrap(),
+            tone
+        );
+    }
+
+    #[test]
+    fn glass_scale_has_three_continuous_stretches() {
+        let at = |glass_pct| WidgetToneConfig {
+            glass_pct,
+            ..WidgetToneConfig::default()
+        };
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        assert!(close(at(0).clear_factor(), 1.0) && close(at(0).frost_factor(), 0.0));
+        assert!(close(at(20).clear_factor(), 0.0) && close(at(20).frost_factor(), 0.0));
+        assert!(close(at(80).frost_factor(), 1.0) && close(at(80).solid_factor(), 0.0));
+        assert!(close(at(100).solid_factor(), 1.0));
     }
 }

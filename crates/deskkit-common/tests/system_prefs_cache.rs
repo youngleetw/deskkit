@@ -17,6 +17,7 @@ fn cache_reports_changes_and_feeds_reduce_motion_and_accent() {
         system_accent: Some(orange),
         system_accent_light: Some(orange_light),
         text_scale: 7.0,
+        transparency: true,
     };
     assert!(system_prefs::store(prefs));
     assert!(system_prefs::reduce_motion());

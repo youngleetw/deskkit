@@ -3,10 +3,12 @@
 //! 遵循「按需重繪（On-Demand Rendering）」、「單一共享 GPU 裝置」與「單次全域 `Commit()` 零 `VSync` 阻塞」原則。
 
 pub mod animator;
+mod backdrop;
 mod composition_host;
 pub mod device;
 /// 鍵盤焦點模型（純邏輯）。
 pub(crate) mod focus;
+mod glass;
 pub(crate) mod icons;
 pub(crate) mod icons_actions;
 pub(crate) mod icons_metrics;

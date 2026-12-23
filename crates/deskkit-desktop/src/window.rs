@@ -1414,6 +1414,50 @@ mod tests {
     }
 
     #[test]
+    fn clear_glass_cards_still_take_clicks_inside_and_pass_them_outside() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+        // 不顯示的視窗：命中測試只看外形，與畫了什麼（或完全透明）無關
+        let window = WidgetWindow::create(WidgetWindowConfig {
+            bounds: RectI32 {
+                x: 300,
+                y: 300,
+                width: 200,
+                height: 200,
+            },
+            desktop_owner: None,
+            use_direct_composition: true,
+            pin_to_bottom: false,
+            backdrop_mode: BackdropMode::SelfBlurredWallpaper,
+        })
+        .expect("window");
+        // 分層視窗會讓全透明的像素穿透點擊，卡片不可使用
+        // SAFETY: `window` 於測試期間有效；只讀取樣式。
+        let style = unsafe { GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) };
+        let bits = isize::try_from(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0).unwrap_or(0);
+        assert_eq!(style & bits, 0);
+        let hit = |x: i32, y: i32| {
+            let mut rc = RECT::default();
+            // SAFETY: `window` 於測試期間有效；`rc` 為區域變數，訊息不帶指標。
+            unsafe {
+                GetWindowRect(window.hwnd(), &raw mut rc).expect("rect");
+                let at = ((rc.top + y) << 16) | ((rc.left + x) & 0xFFFF);
+                let lparam = LPARAM(isize::try_from(at).unwrap_or(0));
+                SendMessageW(window.hwnd(), WM_NCHITTEST, Some(WPARAM(0)), Some(lparam)).0
+            }
+        };
+        let mut rc = RECT::default();
+        // SAFETY: 同上。
+        unsafe { GetWindowRect(window.hwnd(), &raw mut rc).expect("rect") };
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        assert_eq!(hit(w / 2, h / 2), isize::try_from(HTCLIENT).unwrap_or(1));
+        for (x, y) in [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)] {
+            assert_eq!(hit(x, y), HTTRANSPARENT as isize);
+        }
+    }
+
+    #[test]
     fn drag_start_z_order_places_dragged_above_preview_and_siblings_below_normal_apps() {
         // 模擬視窗堆疊（index 0 = 最上層，尾端 = 最底層）：
         // 初始：一般 App 在最上層，後面是 3 張卡片與落點預覽框（故意把預覽框放最上面測試重排）

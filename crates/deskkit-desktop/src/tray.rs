@@ -12,16 +12,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::ThemeMode;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_THREAD_AGNOSTIC,
+    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
+};
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, INFINITE, RegisterWaitForSingleObject, UnregisterWaitEx,
+    WT_EXECUTEDEFAULT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -55,6 +64,8 @@ const WM_TRAY_ICON: u32 = WM_APP + 0x201;
 /// `UISettings` 的 `TextScaleFactorChanged`／`ColorValuesChanged`（執行緒集區回呼）轉投到
 /// 系統匣視窗的私有訊息（`FP-23`）。
 const WM_UISETTINGS_CHANGED: u32 = WM_APP + 0x202;
+/// 桌面設定的登錄值改變（見 [`WallpaperWatch`]）。
+const WM_DESKTOP_KEY_CHANGED: u32 = WM_APP + 0x203;
 use deskkit_common::system_prefs::{
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED, setting_change_affects_appearance,
 };
@@ -120,6 +131,8 @@ pub enum TrayCommand {
     ExplorerRestarted,
     /// 偵測到桌面桌布更換（`WM_SETTINGCHANGE` + `SPI_SETDESKWALLPAPER`），需重建自模糊桌布快取
     WallpaperChanged,
+    /// 桌面設定的登錄值改變；可能是桌布投影片換圖，也可能與桌布無關
+    DesktopKeyChanged,
     /// 偵測到系統主題、高對比或動畫效果設定異動（`WM_SETTINGCHANGE` + `SPI_SETHIGHCONTRAST` /
     /// `SPI_SETCLIENTAREAANIMATION` / `ImmersiveColorSet`）
     SystemSettingsChanged,
@@ -283,6 +296,8 @@ pub struct SystemTrayHost {
     /// 「文字大小」、系統色與「動畫效果」變更事件的訂閱（`FP-23`；這些設定不一定廣播
     /// `WM_SETTINGCHANGE`）
     ui_settings_watch: Option<UiSettingsWatch>,
+    /// 桌布投影片換圖的通知
+    wallpaper_watch: Option<WallpaperWatch>,
 }
 
 /// `UISettings` 事件訂閱與取消用的 token（`FP-23`）。
@@ -293,6 +308,8 @@ struct UiSettingsWatch {
     /// `AnimationsEnabledChanged`（`IUISettings6`）：「動畫效果」開關不一定以
     /// `SPI_SETCLIENTAREAANIMATION` 廣播 `WM_SETTINGCHANGE`
     animations: Option<i64>,
+    /// `AdvancedEffectsEnabledChanged`：「透明效果」開關與省電模式
+    transparency: Option<i64>,
 }
 
 impl UiSettingsWatch {
@@ -304,6 +321,92 @@ impl UiSettingsWatch {
         }
         if let Some(token) = self.animations {
             let _ = self.settings.RemoveAnimationsEnabledChanged(token);
+        }
+        if let Some(token) = self.transparency {
+            let _ = self.settings.RemoveAdvancedEffectsEnabledChanged(token);
+        }
+    }
+}
+
+/// 監看 `HKCU\Control Panel\Desktop`：桌布投影片換圖時 Explorer 會寫入這裡，但不保證廣播
+/// `SPI_SETDESKWALLPAPER`。由執行緒集區等待核心事件，沒有變更時不會喚醒任何執行緒。
+struct WallpaperWatch {
+    key: HKEY,
+    event: HANDLE,
+    wait: HANDLE,
+}
+
+impl WallpaperWatch {
+    fn new(hwnd: HWND) -> Option<Self> {
+        unsafe extern "system" fn changed(context: *mut c_void, _timed_out: bool) {
+            // SAFETY: `context` 是視窗代碼；`PostMessageW` 可從任何執行緒呼叫，視窗已銷毀時只會回傳錯誤。
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(context)),
+                    WM_DESKTOP_KEY_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        // SAFETY: 所有輸出參數都指向有效的區域變數；失敗時已取得的代碼由 `Drop` 關閉。
+        unsafe {
+            let mut watch = Self {
+                key: HKEY::default(),
+                event: CreateEventW(None, false, false, PCWSTR::null()).ok()?,
+                wait: HANDLE::default(),
+            };
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Control Panel\\Desktop"),
+                None,
+                KEY_NOTIFY,
+                &raw mut watch.key,
+            )
+            .ok()
+            .ok()?;
+            watch.arm()?;
+            RegisterWaitForSingleObject(
+                &raw mut watch.wait,
+                watch.event,
+                Some(changed),
+                Some(hwnd.0),
+                INFINITE,
+                WT_EXECUTEDEFAULT,
+            )
+            .ok()?;
+            Some(watch)
+        }
+    }
+
+    /// 要求下一次變更的通知（每次通知只有效一次）。
+    fn arm(&self) -> Option<()> {
+        // SAFETY: `key` 與 `event` 在 `self` 存活期間有效；非同步模式不會阻塞。
+        unsafe {
+            RegNotifyChangeKeyValue(
+                self.key,
+                false,
+                REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+                Some(self.event),
+                true,
+            )
+            .ok()
+            .ok()
+        }
+    }
+}
+
+impl Drop for WallpaperWatch {
+    fn drop(&mut self) {
+        // SAFETY: 先停止等待並等回呼結束，再關閉它使用的事件與登錄機碼；每個代碼只關閉一次。
+        unsafe {
+            if !self.wait.is_invalid() {
+                let _ = UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE));
+            }
+            if !self.key.is_invalid() {
+                let _ = RegCloseKey(self.key);
+            }
+            let _ = CloseHandle(self.event);
         }
     }
 }
@@ -341,11 +444,19 @@ fn watch_ui_settings(hwnd: HWND) -> Option<UiSettingsWatch> {
         Ok(())
     });
     let animations_token = settings.AnimationsEnabledChanged(&on_animations).ok();
+    let on_transparency = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let transparency_token = settings
+        .AdvancedEffectsEnabledChanged(&on_transparency)
+        .ok();
     Some(UiSettingsWatch {
         settings,
         text: text_token,
         colors: color_token,
         animations: animations_token,
+        transparency: transparency_token,
     })
 }
 
@@ -467,6 +578,7 @@ impl SystemTrayHost {
                 last_icon_attempt: Some(Instant::now()),
                 pending_notification: None,
                 ui_settings_watch: watch_ui_settings(hwnd),
+                wallpaper_watch: WallpaperWatch::new(hwnd),
             })
         }
     }
@@ -537,6 +649,7 @@ impl SystemTrayHost {
 
     /// 取出目前佇列中的所有系統匣與快捷鍵指令。
     pub fn drain_commands(&mut self) -> Vec<TrayCommand> {
+        self.rearm_wallpaper_watch();
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         unsafe {
             if self.state_ptr.is_null() {
@@ -685,6 +798,22 @@ impl SystemTrayHost {
     }
 }
 
+impl SystemTrayHost {
+    /// 收到桌面設定變更後，要求下一次通知。先重新監看、再處理這一次，中間的變更才不會漏掉。
+    fn rearm_wallpaper_watch(&self) {
+        // SAFETY: `state_ptr` 由 `create` 建立並在 `Drop` 才釋放，只在 UI 執行緒存取。
+        let changed = unsafe {
+            (*self.state_ptr)
+                .queue
+                .borrow()
+                .contains(&TrayCommand::DesktopKeyChanged)
+        };
+        if let Some(watch) = self.wallpaper_watch.as_ref().filter(|_| changed) {
+            let _ = watch.arm();
+        }
+    }
+}
+
 impl Drop for SystemTrayHost {
     fn drop(&mut self) {
         // SAFETY: 依序註銷工作階段通知、快捷鍵、移除系統匣圖示、清除 `GWLP_USERDATA`、銷毀視窗並釋放 `TrayState`。
@@ -692,6 +821,7 @@ impl Drop for SystemTrayHost {
             if let Some(watch) = self.ui_settings_watch.take() {
                 watch.unsubscribe();
             }
+            self.wallpaper_watch = None;
             if self.wts_registered && !self.hwnd.0.is_null() {
                 let _ = WTSUnRegisterSessionNotification(self.hwnd);
             }
@@ -1232,6 +1362,13 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             if msg == WM_DWMCOLORIZATIONCOLORCHANGED {
                 queue_settings_changed(&state.queue);
+                return LRESULT(0);
+            }
+            if msg == WM_DESKTOP_KEY_CHANGED {
+                state
+                    .queue
+                    .borrow_mut()
+                    .push_back(TrayCommand::DesktopKeyChanged);
                 return LRESULT(0);
             }
             if msg == WM_UISETTINGS_CHANGED {

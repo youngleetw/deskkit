@@ -994,6 +994,8 @@ enum HitId {
     ToneSwatch(ToneTarget, usize),
     /// 色調滑桿 `(目標, 滑桿種類)`
     ToneSlider(ToneTarget, ToneSliderKind),
+    /// 卡片陰影開關
+    ToneShadow(ToneTarget),
     /// 還原預設色調
     ToneReset(ToneTarget),
     /// 單一小工具色調來源切換 `(小工具索引, 0 = 跟隨全域 / 1 = 自訂)`
@@ -4523,6 +4525,20 @@ impl WindowRuntime<'_, '_> {
                 // 鍵盤 Space/Enter 啟動滑桿時往前微調一格
                 let next = tone_ui::step_slider(self.current_tone_for(target), kind, 5);
                 if self.apply_tone_for(target, next) {
+                    live_changed = true;
+                }
+            }
+            HitId::ToneShadow(target) => {
+                if self.ui.system_high_contrast {
+                    return;
+                }
+                let tone = self.ui.tone_of(target);
+                let next = WidgetToneConfig {
+                    shadow: !tone.shadow,
+                    ..tone
+                };
+                if self.apply_tone_for(target, next) {
+                    self.ui.animating = true;
                     live_changed = true;
                 }
             }
@@ -8963,6 +8979,7 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::ToggleAutostart
         | HitId::ToggleAutoUpdate
         | HitId::ToggleLocked
+        | HitId::ToneShadow(_)
         | HitId::ToggleHidden
         | HitId::ToggleSonomaFade
         | HitId::StackAutoRotate(_)
@@ -9054,6 +9071,7 @@ fn hovered_toggle_rect(ui: &ManagerUiState) -> Option<D2D_RECT_F> {
         id,
         HitId::ConfigBool(_, _)
             | HitId::ToggleLocked
+            | HitId::ToneShadow(_)
             | HitId::ToggleHidden
             | HitId::ToggleSonomaFade
             | HitId::ToggleAutostart

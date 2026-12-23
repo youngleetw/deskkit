@@ -248,7 +248,7 @@ impl Bench<'_> {
             .collect();
         let tone_ms = self.restyle(&mut host, &worker, &mut cards, |req| {
             req.tone = WidgetToneConfig {
-                opacity_pct: 40,
+                glass_pct: deskkit_common::glass_from_opacity(40),
                 ..req.tone
             };
         });

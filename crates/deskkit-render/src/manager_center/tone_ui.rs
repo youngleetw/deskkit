@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use deskkit_common::tone::{BorderStrength, MaterialStyle};
+use deskkit_common::tone::BorderStrength;
 use deskkit_common::{
     ColorRgba, TINT_SWATCHES, ThemeMode, WidgetToneConfig, concentric_radius, font_display_name,
     hsl_to_rgba, sanitize_font_family,
@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1Geometry,
-    ID2D1RenderTarget,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1DeviceContext, ID2D1Geometry, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -27,8 +27,9 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use super::font_ui;
 pub use super::tone_model::{
-    ACCENT_SOURCE_LABELS, PREVIEW_ROW_H, SLIDER_ROW_H, SWATCH_DIAMETER, SWATCH_PITCH, SWATCH_ROW_H,
-    ToneSliderKind, ToneTarget, apply_slider_ratio, step_slider, tone_summary_text,
+    ACCENT_SOURCE_LABELS, GLASS_CHOICES, PREVIEW_ROW_H, SLIDER_ROW_H, SWATCH_DIAMETER,
+    SWATCH_PITCH, SWATCH_ROW_H, ToneSliderKind, ToneTarget, apply_slider_ratio, glass_choice,
+    step_slider, tone_summary_text,
 };
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, HitId, HitZone, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION,
@@ -36,22 +37,27 @@ use super::{
     tiles, to_d2d,
 };
 use crate::RenderError;
+use crate::backdrop::BackdropRange;
 use crate::device::classify_dx_error;
+use crate::glass;
 use crate::option_art::COMPACT_H;
 use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
 
-/// 完整色調控制區（色盤、三條著色滑桿、材質、邊框、強調色來源；自訂強調色時再加一條色相滑桿）的高度。
+/// 完整色調控制區（色盤、三條滑桿、玻璃、邊框、陰影、強調色來源；自訂強調色時再加一條色相滑桿）的高度。
 fn tone_rows_height(tone: WidgetToneConfig) -> f32 {
     let accent_slider = if tone.accent_hue_deg.is_some() {
         SLIDER_ROW_H
     } else {
         0.0
     };
-    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + LOOK_ROW_H * 2.0 + ROW_H + accent_slider
+    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + LOOK_ROW_H * 2.0 + ROW_H * 2.0 + accent_slider
 }
 
-/// 以圖片選擇的一列（材質、邊框）的高度：至多四張較矮的圖磚，最窄的視窗也放得下一列。
+/// 陰影開關的標題。
+pub(super) const SHADOW_LABEL: &str = "陰影";
+
+/// 以圖片選擇的一列（玻璃、邊框）的高度：至多四張較矮的圖磚，最窄的視窗也放得下一列。
 const LOOK_ROW_H: f32 = COMPACT_H + tiles::LABEL_H + tiles::PAD_Y * 2.0;
 
 /// 滑桿軌道寬度（DIP）：4 DIP 網格的 54 倍。
@@ -69,6 +75,20 @@ const SLIDER_THUMB_R: f32 = 8.0;
 const TRACK_NEUTRAL_DARK: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.12);
 /// 滑桿軌道中性底色，Light（`--track-neutral` 淺色對應）：`rgb(60, 60, 67)` 14%。
 const TRACK_NEUTRAL_LIGHT: ColorRgba = ColorRgba::new(0.235, 0.235, 0.263, 0.14);
+
+impl ManagerUiState {
+    /// 這個目標目前生效的色調（沒有個別設定的小工具跟隨全域）。
+    pub(super) fn tone_of(&self, target: ToneTarget) -> WidgetToneConfig {
+        match target {
+            ToneTarget::Global => self.widget_tone,
+            ToneTarget::Widget(w) => self
+                .widgets
+                .get(w)
+                .and_then(|entry| entry.tone_override)
+                .unwrap_or(self.widget_tone),
+        }
+    }
+}
 
 /// 依滑鼠 X 座標與滑桿軌道矩形計算新色調。
 #[must_use]
@@ -132,29 +152,35 @@ unsafe fn paint_tone_rows(
     unsafe {
         paint_swatch_row(page, ui, target, tone, y)?;
         let mut cy = y + SWATCH_ROW_H;
-        for kind in [
-            ToneSliderKind::Hue,
-            ToneSliderKind::Strength,
-            ToneSliderKind::Opacity,
-        ] {
+        for kind in [ToneSliderKind::Hue, ToneSliderKind::Strength] {
             page.divider(cy)?;
             paint_slider_row(page, ui, target, kind, tone, cy)?;
             cy += SLIDER_ROW_H;
         }
         page.divider(cy)?;
-        let looks = MaterialStyle::ALL.map(|m| (m.label(), Look::material(m)));
-        let selected = usize::from(tone.material.index());
+        // 圖磚就是目前的色調換上該選項，差別與實際卡片相同
+        let looks = GLASS_CHOICES
+            .map(|(name, glass_pct)| (name, Look::Card(WidgetToneConfig { glass_pct, ..tone })));
+        let selected = usize::from(glass_choice(tone));
         paint_look_row(
             page,
             ui,
-            (target, ToneSliderKind::Material),
+            (target, ToneSliderKind::Glass),
             &looks,
             selected,
             cy,
         )?;
         cy += LOOK_ROW_H;
         page.divider(cy)?;
-        let looks = BorderStrength::ALL.map(|b| (b.label(), Look::border(b)));
+        paint_slider_row(page, ui, target, ToneSliderKind::Opacity, tone, cy)?;
+        cy += SLIDER_ROW_H;
+        page.divider(cy)?;
+        let looks = BorderStrength::ALL.map(|border| {
+            (
+                border.label(),
+                Look::Corner(WidgetToneConfig { border, ..tone }),
+            )
+        });
         let selected = usize::from(tone.border.index());
         paint_look_row(
             page,
@@ -165,6 +191,23 @@ unsafe fn paint_tone_rows(
             cy,
         )?;
         cy += LOOK_ROW_H;
+        page.divider(cy)?;
+        let id = HitId::ToneShadow(target);
+        let anim = ui.spring_value(
+            &format!("tone_shadow:{id:?}"),
+            if tone.shadow { 1.0 } else { 0.0 },
+        );
+        page.toggle_row(cy, SHADOW_LABEL, "", page.colors.text_secondary, anim)?;
+        ui.hits.push(HitZone {
+            id,
+            rect: D2D_RECT_F {
+                left: page.x0,
+                top: cy,
+                right: page.x1,
+                bottom: cy + ROW_H,
+            },
+        });
+        cy += ROW_H;
         page.divider(cy)?;
         paint_option_row(
             page,
@@ -211,43 +254,188 @@ unsafe fn paint_option_row(
     Ok(())
 }
 
-/// 材質與邊框圖磚裡的迷你卡片。真實卡片的差別很細，縮到這個大小會看不出來，
-/// 所以這裡刻意畫得比實際明顯：不透明度、投影與邊框各自拉開。
+/// 玻璃與邊框圖磚裡的示意圖；底色、模糊、邊框與投影都取自實際的卡片配色。
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Look {
-    /// 卡片底色的不透明度
-    alpha: f32,
-    shadow: bool,
-    /// 邊框的 `(線寬, 不透明度)`
-    border: (f32, f32),
+enum Look {
+    /// 整張迷你卡片
+    Card(WidgetToneConfig),
+    /// 放大的卡片左上角（邊框很細，縮小後看不出差別）
+    Corner(WidgetToneConfig),
 }
 
-impl Look {
-    const fn material(material: MaterialStyle) -> Self {
-        let (alpha, shadow, border) = match material {
-            MaterialStyle::SatinGlass => (0.72, true, (1.0, 0.30)),
-            MaterialStyle::MatteSolid => (1.0, true, (1.0, 0.12)),
-            MaterialStyle::TranslucentTint => (0.34, true, (1.0, 0.30)),
-            MaterialStyle::MinimalHairline => (0.72, false, (1.0, 0.75)),
-        };
-        Self {
-            alpha,
-            shadow,
-            border,
-        }
+/// 迷你桌布的明暗範圍（不含圓點；示意文字不會壓在圓點上）。
+const fn mini_wallpaper_range(theme: ThemeMode) -> BackdropRange {
+    let (lo, hi) = if matches!(theme, ThemeMode::Light) {
+        (0.68, 0.79)
+    } else {
+        (0.25, 0.38)
+    };
+    BackdropRange {
+        lo,
+        mean: f32::midpoint(lo, hi),
+        hi,
+        soft: (lo, hi),
     }
+}
 
-    const fn border(border: BorderStrength) -> Self {
-        let border = match border {
-            BorderStrength::None => (0.0, 0.0),
-            BorderStrength::Hairline => (1.0, 0.22),
-            BorderStrength::Standard => (1.25, 0.45),
-        };
-        Self {
-            alpha: 0.86,
-            shadow: false,
-            border,
+/// 迷你桌布上這張卡片的配色。
+fn mini_palette(theme: ThemeMode, tone: WidgetToneConfig) -> ThemePalette {
+    let range = mini_wallpaper_range(theme);
+    let toned = ThemePalette::for_mode(theme).apply_widget_tone_with_backdrop(
+        theme,
+        tone,
+        Some(range.mean),
+    );
+    glass::apply(toned, theme, tone, Some(range)).0
+}
+
+/// 迷你桌布上的圓點：在卡片外是銳利的，毛玻璃底下是糊開的，看得出玻璃透不透明。
+unsafe fn fill_mini_disc(
+    ctx: &ID2D1DeviceContext,
+    theme: ThemeMode,
+    center: Vector2,
+    radius: f32,
+    blurred: bool,
+) -> Result<(), RenderError> {
+    let color = if theme == ThemeMode::Light {
+        ColorRgba::new(0.16, 0.36, 0.86, 1.0)
+    } else {
+        ColorRgba::new(0.98, 0.72, 0.34, 1.0)
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if !blurred {
+            let disc = D2D1_ELLIPSE {
+                point: center,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            ctx.FillEllipse(&raw const disc, &solid(ctx, color)?);
+            return Ok(());
         }
+        let outer = radius * 2.1;
+        let stops = [(0.0, 0.62), (0.35, 0.44), (0.7, 0.12), (1.0, 0.0)].map(|(position, a)| {
+            D2D1_GRADIENT_STOP {
+                position,
+                color: to_d2d(ColorRgba { a, ..color }),
+            }
+        });
+        let gradient = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+        .map_err(|e| classify_dx_error("CreateGradientStopCollection(look)", &e))?;
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center,
+            gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+            radiusX: outer,
+            radiusY: outer,
+        };
+        let brush = ctx
+            .CreateRadialGradientBrush(&raw const props, None, &gradient)
+            .map_err(|e| classify_dx_error("CreateRadialGradientBrush(look)", &e))?;
+        let disc = D2D1_ELLIPSE {
+            point: center,
+            radiusX: outer,
+            radiusY: outer,
+        };
+        ctx.FillEllipse(&raw const disc, &brush);
+    }
+    Ok(())
+}
+
+/// 在 `stage` 上畫迷你桌布與一張卡片的底（投影、模糊、底色與邊框），傳回卡片的配色。
+unsafe fn paint_mini_glass(
+    ctx: &ID2D1DeviceContext,
+    theme: ThemeMode,
+    tone: WidgetToneConfig,
+    (stage, stage_radius): (D2D_RECT_F, f32),
+    (card, radius): (D2D_RECT_F, f32),
+    line: f32,
+) -> Result<ThemePalette, RenderError> {
+    let palette = mini_palette(theme, tone);
+    let rr = D2D1_ROUNDED_RECT {
+        rect: card,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let clip = |rect: D2D_RECT_F, radius: f32, opacity: f32| {
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: 由有效的 context 取得工廠並建立幾何；`rr` 在呼叫期間存活。
+        let shape = unsafe {
+            ctx.GetFactory()
+                .and_then(|factory| factory.CreateRoundedRectangleGeometry(&raw const rr))
+                .and_then(|shape| shape.cast::<ID2D1Geometry>())
+        };
+        shape
+            .map(|shape| D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            })
+            .map_err(|e| classify_dx_error("CreateRoundedRectangleGeometry(look)", &e))
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段；每次 `PushLayer` 都有對應的 `PopLayer`。
+    unsafe {
+        let disc = Vector2 {
+            X: card.right.min(stage.right) - 9.0,
+            Y: card.top + 6.0,
+        };
+        let backdrop = |blurred: bool| {
+            fill_mini_wallpaper(ctx, theme, stage, stage_radius);
+            fill_mini_disc(ctx, theme, disc, 11.0, blurred)
+        };
+        let outer = clip(stage, stage_radius, 1.0)?;
+        ctx.PushLayer(&raw const outer, None);
+        let res = (|| {
+            backdrop(false)?;
+            if palette.shadow_alpha > 0.001 {
+                draw_gaussian_shadow(ctx, &rr, 3.0, palette.shadow_alpha, 2.0);
+                // 投影只留在卡片外圍：半透明的卡片透出的是桌布，不是投影
+                let inner = clip(card, radius, 1.0)?;
+                ctx.PushLayer(&raw const inner, None);
+                let again = backdrop(false);
+                ctx.PopLayer();
+                drop(std::mem::ManuallyDrop::into_inner(inner.geometricMask));
+                again?;
+            }
+            let blur = 1.0 - tone.clear_factor();
+            if blur > 0.001 {
+                let inner = clip(card, radius, blur)?;
+                ctx.PushLayer(&raw const inner, None);
+                let soft = backdrop(true);
+                ctx.PopLayer();
+                drop(std::mem::ManuallyDrop::into_inner(inner.geometricMask));
+                soft?;
+            }
+            ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, palette.surface_bg)?);
+            if palette.surface_edge_shadow.a > 0.001 {
+                stroke_inset_rounded(ctx, card, radius, palette.surface_edge_shadow, line)?;
+            }
+            if palette.surface_border.a > 0.001 {
+                let inner = D2D_RECT_F {
+                    left: card.left + line,
+                    top: card.top + line,
+                    right: card.right - line,
+                    bottom: card.bottom - line,
+                };
+                stroke_inset_rounded(ctx, inner, radius - line, palette.surface_border, line)?;
+            }
+            Ok(())
+        })();
+        ctx.PopLayer();
+        drop(std::mem::ManuallyDrop::into_inner(outer.geometricMask));
+        res.map(|()| palette)
     }
 }
 
@@ -300,7 +488,7 @@ unsafe fn paint_look_row(
     Ok(())
 }
 
-/// 畫一張材質或邊框的示意圖：桌布、壓在卡片下的圓（看得出透不透光）與迷你卡片。
+/// 畫一張玻璃或邊框的示意圖。
 unsafe fn paint_look(
     page: &PageCtx<'_>,
     theme: ThemeMode,
@@ -308,87 +496,57 @@ unsafe fn paint_look(
     rect: D2D_RECT_F,
 ) -> Result<(), RenderError> {
     let ctx = page.ctx;
-    let light = theme == ThemeMode::Light;
-    let base = ThemePalette::for_mode(theme).surface_bg;
-    let ink = if light {
-        ColorRgba::new(0.0, 0.0, 0.0, 1.0)
-    } else {
-        ColorRgba::new(1.0, 1.0, 1.0, 1.0)
-    };
-    let card = D2D_RECT_F {
-        left: rect.left + 11.0,
-        top: rect.top + 8.0,
-        right: rect.right - 11.0,
-        bottom: rect.bottom - 8.0,
-    };
-    let radius = 6.0;
-    let rr = D2D1_ROUNDED_RECT {
-        rect: card,
-        radiusX: radius,
-        radiusY: radius,
+    let (tone, card, radius, line) = match look {
+        Look::Card(tone) => (
+            tone,
+            D2D_RECT_F {
+                left: rect.left + 11.0,
+                top: rect.top + 8.0,
+                right: rect.right - 11.0,
+                bottom: rect.bottom - 8.0,
+            },
+            6.0,
+            1.0,
+        ),
+        Look::Corner(tone) => (
+            tone,
+            D2D_RECT_F {
+                left: rect.left + 14.0,
+                top: rect.top + 12.0,
+                right: rect.right + 60.0,
+                bottom: rect.bottom + 60.0,
+            },
+            16.0,
+            2.0,
+        ),
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        fill_mini_wallpaper(ctx, theme, rect, tiles::RADIUS);
-        let disc = D2D1_ELLIPSE {
-            point: Vector2 {
-                X: card.right - 9.0,
-                Y: card.top + 6.0,
-            },
-            radiusX: 11.0,
-            radiusY: 11.0,
-        };
-        let disc_color = if light {
-            ColorRgba::new(0.16, 0.36, 0.86, 1.0)
-        } else {
-            ColorRgba::new(0.98, 0.72, 0.34, 1.0)
-        };
-        let disc_brush = solid(ctx, disc_color)?;
-        ctx.FillEllipse(&raw const disc, &disc_brush);
-        if look.shadow {
-            draw_gaussian_shadow(ctx, &rr, 3.0, if light { 0.34 } else { 0.6 }, 2.0);
-            // 投影只留在卡片外圍：半透明的卡片透出的是桌布，不是投影
-            let shape = ctx
-                .GetFactory()
-                .and_then(|factory| factory.CreateRoundedRectangleGeometry(&raw const rr))
-                .and_then(|shape| shape.cast::<ID2D1Geometry>())
-                .map_err(|e| classify_dx_error("CreateRoundedRectangleGeometry(look)", &e))?;
-            let layer = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: card,
-                geometricMask: std::mem::ManuallyDrop::new(Some(shape)),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            ctx.PushLayer(&raw const layer, None);
-            fill_mini_wallpaper(ctx, theme, rect, tiles::RADIUS);
-            ctx.FillEllipse(&raw const disc, &disc_brush);
-            ctx.PopLayer();
-            drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
-        }
-        let fill = ColorRgba {
-            a: look.alpha,
-            ..base
-        };
-        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, fill)?);
-        for (row, width, alpha) in [(0.0, 16.0, 0.75), (7.0, 25.0, 0.4)] {
-            let line = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: card.left + 6.0,
-                    top: card.top + 7.0 + row,
-                    right: card.left + 6.0 + width,
-                    bottom: card.top + 10.0 + row,
-                },
-                radiusX: 1.5,
-                radiusY: 1.5,
-            };
-            ctx.FillRoundedRectangle(&raw const line, &solid(ctx, scale_alpha(ink, alpha))?);
-        }
-        let (width, alpha) = look.border;
-        if width > 0.0 {
-            stroke_inset_rounded(ctx, card, radius, scale_alpha(ink, alpha), width)?;
+        let palette = paint_mini_glass(
+            ctx,
+            theme,
+            tone,
+            (rect, tiles::RADIUS),
+            (card, radius),
+            line,
+        )?;
+        if matches!(look, Look::Card(_)) {
+            for (row, width, ink) in [
+                (0.0, 16.0, palette.text_primary),
+                (7.0, 25.0, palette.text_secondary),
+            ] {
+                let line = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: card.left + 6.0,
+                        top: card.top + 7.0 + row,
+                        right: card.left + 6.0 + width,
+                        bottom: card.top + 10.0 + row,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                ctx.FillRoundedRectangle(&raw const line, &solid(ctx, scale_alpha(ink, 0.8))?);
+            }
         }
     }
     Ok(())
@@ -1050,7 +1208,7 @@ unsafe fn paint_slider_row(
                 draw_hue_spectrum_track(ctx, track_rect, track_r, dark_ui, HueTrackState::Active)?;
             }
             // 離散選項由 `paint_option_row` 以分段控制繪製，不會走到滑桿列
-            ToneSliderKind::Material | ToneSliderKind::Border | ToneSliderKind::AccentSource => {
+            ToneSliderKind::Glass | ToneSliderKind::Border | ToneSliderKind::AccentSource => {
                 return Ok(());
             }
             ToneSliderKind::Strength => {
@@ -1365,19 +1523,6 @@ unsafe fn draw_mini_preview_card(
     let ctx = page.ctx;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        fill_mini_wallpaper(ctx, theme, preview_rect, 10.0);
-        stroke_inset_rounded(ctx, preview_rect, 10.0, page.colors.card_border, 1.0)?;
-
-        let preview_back_luma = Some(if page.colors.window_bg.r < 0.5 {
-            0.24
-        } else {
-            0.62
-        });
-        let card_pal = ThemePalette::for_mode(theme).apply_widget_tone_with_backdrop(
-            theme,
-            tone,
-            preview_back_luma,
-        );
         let mini = D2D_RECT_F {
             left: preview_rect.left + 8.0,
             top: preview_rect.top + 8.0,
@@ -1386,13 +1531,15 @@ unsafe fn draw_mini_preview_card(
         };
         // 同心圓角：內嵌層半徑 = concentric_radius(外層舞台半徑, 內嵌距)，而非任意值
         let mini_radius = concentric_radius(10.0, 8.0);
-        let mini_rr = D2D1_ROUNDED_RECT {
-            rect: mini,
-            radiusX: mini_radius,
-            radiusY: mini_radius,
-        };
-        ctx.FillRoundedRectangle(&raw const mini_rr, &solid(ctx, card_pal.surface_bg)?);
-        stroke_inset_rounded(ctx, mini, mini_radius, card_pal.surface_border, 1.0)?;
+        let card_pal = paint_mini_glass(
+            ctx,
+            theme,
+            tone,
+            (preview_rect, 10.0),
+            (mini, mini_radius),
+            1.0,
+        )?;
+        stroke_inset_rounded(ctx, preview_rect, 10.0, page.colors.card_border, 1.0)?;
 
         let center = Vector2 {
             X: mini.left + 16.0,
@@ -1692,7 +1839,7 @@ mod tests {
         let gpu = SharedGpuDevice::new_warp().expect("WARP");
         let ui = appearance(&gpu, 0.0);
         for (kind, count) in [
-            (ToneSliderKind::Material, MaterialStyle::ALL.len()),
+            (ToneSliderKind::Glass, GLASS_CHOICES.len()),
             (ToneSliderKind::Border, BorderStrength::ALL.len()),
         ] {
             let track = ui.slider_tracks[&(ToneTarget::Global, kind)];
@@ -1711,11 +1858,29 @@ mod tests {
 
     #[test]
     fn looks_differ_from_each_other() {
-        let mut looks: Vec<Look> = MaterialStyle::ALL.map(Look::material).to_vec();
-        looks.extend(BorderStrength::ALL.map(Look::border));
-        for (i, a) in looks.iter().enumerate() {
-            assert!(!looks[i + 1..].contains(a), "{a:?}");
+        // 圖磚用的就是實際配色：任兩個選項畫出來的底色或邊框必須不同
+        let base = WidgetToneConfig::default();
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            let face = |tone: WidgetToneConfig| {
+                let p = mini_palette(theme, tone);
+                (p.surface_bg, p.surface_border, tone.clear_factor())
+            };
+            let glass =
+                GLASS_CHOICES.map(|(_, glass_pct)| face(WidgetToneConfig { glass_pct, ..base }));
+            assert!(glass[0] != glass[1] && glass[1] != glass[2] && glass[0] != glass[2]);
+            let border =
+                BorderStrength::ALL.map(|border| face(WidgetToneConfig { border, ..base }));
+            assert!(border[0] != border[1] && border[1] != border[2]);
         }
+    }
+
+    #[test]
+    fn shadow_switch_is_on_the_page_and_reads_as_a_switch() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP");
+        let ui = appearance(&gpu, 0.0);
+        let id = HitId::ToneShadow(ToneTarget::Global);
+        assert!(ui.hits.iter().any(|zone| zone.id == id));
+        assert!(ui.tone_of(ToneTarget::Global).shadow);
     }
 
     #[test]

@@ -74,6 +74,8 @@ pub struct SystemPrefs {
     pub system_accent_light: Option<ColorRgba>,
     /// Windows「文字大小」倍率（`1.0..=2.25`）
     pub text_scale: f32,
+    /// Windows「透明效果」是否開啟（省電模式與遠端桌面時系統也會關閉）
+    pub transparency: bool,
 }
 
 impl SystemPrefs {
@@ -83,6 +85,7 @@ impl SystemPrefs {
         system_accent: None,
         system_accent_light: None,
         text_scale: 1.0,
+        transparency: true,
     };
 }
 

@@ -53,6 +53,7 @@ use windows::core::HSTRING;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::device::{SharedGpuDevice, classify_dx_error};
+use crate::glass::{self, GlassSurface};
 use crate::icons::{
     ButtonStyle, IconSurface, button_style, draw_vector_icon_on, split_inline_icon,
 };
@@ -65,6 +66,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
+mod glass_halo;
 mod tile_paint;
 
 /// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
@@ -167,6 +169,8 @@ pub struct PaintResourceCache {
     shadow_clips: HashMap<(u16, u16, u16), ID2D1PathGeometry1>,
     /// 本幀動態全玻璃模式下的文字輕量對比微陰影強度（0.0 = 關閉，高對比恆為 0.0）
     text_shadow_alpha: std::cell::Cell<f32>,
+    /// 量測對比時只畫背景與光暈，不畫內容
+    hide_content: std::cell::Cell<bool>,
     /// 本幀作用中的自訂字族名稱（空字串代表系統預設）
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
@@ -259,6 +263,7 @@ impl PaintResourceCache {
             shadow_bitmaps: HashMap::with_capacity(8),
             shadow_clips: HashMap::with_capacity(8),
             text_shadow_alpha: std::cell::Cell::new(0.0),
+            hide_content: std::cell::Cell::new(false),
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
@@ -996,6 +1001,65 @@ impl OffscreenRenderer {
         ))
     }
 
+    /// 量測用：每段文字的內容、位置（卡片 DIP：左、上、右、下）與實際字色。
+    ///
+    /// # Errors
+    /// 排版失敗時回傳 [`RenderError`]。
+    pub fn text_inks(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Result<Vec<(String, [f32; 4], ColorRgba)>, RenderError> {
+        let measurer = DirectWriteMeasurer {
+            dwrite: &gpu.dwrite_factory,
+            formats: &self.resources.formats,
+            fonts: &self.resources.fonts,
+            audit_family: None,
+        };
+        let primitives = self.resources.layout_engine.compute_flat(
+            &packet.nodes,
+            packet.width_dip,
+            packet.height_dip,
+            &measurer,
+        )?;
+        let wallpaper =
+            wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
+        let look = card_palette(packet, wallpaper);
+        let locals = glass_halo::plan(gpu, &self.resources, packet, &primitives, &look, wallpaper);
+        Ok(primitives
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p.kind {
+                PrimitiveKind::Text { content, color, .. } if !content.starts_with('[') => Some((
+                    content,
+                    [p.x, p.y, p.x + p.width, p.y + p.height],
+                    locals
+                        .get(i)
+                        .map_or(look.palette, |local| local.palette(look.palette))
+                        .resolve_text_semantic(color),
+                )),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// 量測用：同一張卡片只畫內容以外的部分（底色、光暈與邊框）。
+    ///
+    /// # Errors
+    /// 排版、繪製或 CPU 回讀失敗時回傳 [`RenderError`]。
+    pub fn render_without_content(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Result<OffscreenFrame, RenderError> {
+        self.resources.hide_content.set(true);
+        let frame = self.render_to_frame(gpu, packet, wallpaper);
+        self.resources.hide_content.set(false);
+        frame
+    }
+
     /// 將 [`RenderPacket`] 繪製至離屏 Direct2D Bitmap 並回讀 BGRA 像素緩衝區。
     ///
     /// # Errors
@@ -1211,16 +1275,23 @@ unsafe fn capture_offscreen(
     }
 }
 
-/// 單幀共用的小工具繪製主程序（同時服務實機 `IDCompositionSurface` 與 WARP 離屏快照）。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-unsafe fn draw_packet_into_context(
-    ctx: &ID2D1DeviceContext,
-    gpu: &SharedGpuDevice,
-    resources: &mut PaintResourceCache,
-    packet: &RenderPacket,
-    primitives: &[DrawPrimitive],
-    wallpaper: Option<&WallpaperBlurCache>,
-) -> Result<(), RenderError> {
+/// 這張卡片在目前位置的配色。
+struct CardLook {
+    palette: ThemePalette,
+    /// 通透的卡片才有：文字與圖形後方可能的明暗
+    glass: Option<GlassSurface>,
+    /// 模糊桌布的不透明度（`0` 時只透出真正的桌面）
+    blur: f32,
+    /// 卡片在模糊桌布上的範圍
+    src_rect: Option<D2D_RECT_F>,
+}
+
+fn card_palette(packet: &RenderPacket, wallpaper: Option<&WallpaperBlurCache>) -> CardLook {
+    let mut tone = packet.tone;
+    // Windows 關閉透明效果（或省電模式）時不使用玻璃
+    if !deskkit_common::system_prefs::current().transparency {
+        tone.glass_pct = 100;
+    }
     // 高對比：卡片與管理中心同樣取自 Windows 的系統色（預覽可注入固定配色）
     let dominant_tint = wallpaper.map(WallpaperBlurCache::dominant_tint);
     let base_palette = if packet.theme == deskkit_common::ThemeMode::HighContrast {
@@ -1233,9 +1304,48 @@ unsafe fn draw_packet_into_context(
         ThemePalette::for_mode_with_tint(packet.theme, dominant_tint)
     };
     let backdrop_luma = dominant_tint.map(|c| c.r * 0.299 + c.g * 0.587 + c.b * 0.114);
-    let palette = base_palette
-        .apply_widget_tone_with_backdrop(packet.theme, packet.tone, backdrop_luma)
-        .apply_sonoma_fade(packet.sonoma_fade);
+    // 桌布裁切一律以卡片本體（不含外擴邊）的螢幕矩形為準
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let px = |dip: f32| (dip * packet.dpi_scale.max(0.5)).round().max(1.0) as u32;
+    let src_rect = wallpaper.map(|wp| {
+        wp.source_rect_for_window(
+            packet.screen_origin_px.0,
+            packet.screen_origin_px.1,
+            px(packet.width_dip),
+            px(packet.height_dip),
+        )
+    });
+    let toned = base_palette.apply_widget_tone_with_backdrop(packet.theme, tone, backdrop_luma);
+    let range = wallpaper
+        .zip(src_rect.as_ref())
+        .map(|(wp, src)| wp.range_behind(src));
+    let (palette, glass) = glass::apply(toned, packet.theme, tone, range);
+    CardLook {
+        palette: palette.apply_sonoma_fade(packet.sonoma_fade),
+        blur: if palette.high_contrast {
+            1.0
+        } else {
+            1.0 - tone.clear_factor()
+        },
+        glass,
+        src_rect,
+    }
+}
+
+/// 單幀共用的小工具繪製主程序（同時服務實機 `IDCompositionSurface` 與 WARP 離屏快照）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn draw_packet_into_context(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    packet: &RenderPacket,
+    primitives: &[DrawPrimitive],
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<(), RenderError> {
+    let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
+    let look = card_palette(packet, wallpaper);
+    let (palette, src_rect) = (look.palette, look.src_rect);
+    let blur_opacity = look.blur;
     {
         let mut active = resources.active_font_family.borrow_mut();
         active.clear();
@@ -1343,7 +1453,9 @@ unsafe fn draw_packet_into_context(
             )?;
 
             // 1. 自模糊桌布毛玻璃底層（依螢幕座標精準裁切，並以卡片外形幾何遮罩）
-            let glass_tint = if let Some(wp) = wallpaper {
+            let glass_tint = if blur_opacity <= 0.001 {
+                palette.surface_bg
+            } else if let Some((wp, src_rect)) = wallpaper.zip(src_rect) {
                 let layer_params = D2D1_LAYER_PARAMETERS1 {
                     contentBounds: card_rect,
                     geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
@@ -1354,22 +1466,6 @@ unsafe fn draw_packet_into_context(
                     layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
                 };
                 ctx.PushLayer(&raw const layer_params, None);
-                // 桌布裁切一律以卡片本體（不含外擴邊）的螢幕矩形為準
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let card_px = (
-                    (packet.width_dip * packet.dpi_scale.max(0.5))
-                        .round()
-                        .max(1.0) as u32,
-                    (packet.height_dip * packet.dpi_scale.max(0.5))
-                        .round()
-                        .max(1.0) as u32,
-                );
-                let src_rect = wp.source_rect_for_window(
-                    packet.screen_origin_px.0,
-                    packet.screen_origin_px.1,
-                    card_px.0,
-                    card_px.1,
-                );
                 let full_rect = D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
@@ -1379,7 +1475,7 @@ unsafe fn draw_packet_into_context(
                 ctx.DrawBitmap(
                     wp.bitmap(),
                     Some(&raw const full_rect),
-                    1.0,
+                    blur_opacity,
                     D2D1_INTERPOLATION_MODE_LINEAR,
                     Some(&raw const src_rect),
                     None,
@@ -1437,14 +1533,21 @@ unsafe fn draw_packet_into_context(
                 std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
                 ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
             }
+            let locals = glass_halo::plan(gpu, resources, packet, primitives, &look, wallpaper);
             let draw_result: Result<(), RenderError> = (|| {
-                for primitive in primitives {
+                glass_halo::draw(ctx, gpu, resources, packet, primitives, &palette, &locals)?;
+                if resources.hide_content.get() {
+                    return Ok(());
+                }
+                for (i, primitive) in primitives.iter().enumerate() {
                     draw_primitive(
                         ctx,
                         gpu,
                         resources,
                         primitive,
-                        &palette,
+                        &locals
+                            .get(i)
+                            .map_or(palette, |local| local.palette(palette)),
                         &packet.button_states,
                         packet.tile_images.as_deref(),
                     )?;
@@ -5142,7 +5245,6 @@ mod tests {
 
     #[test]
     fn card_surface_has_no_vertical_sheen_in_any_theme_or_tone() {
-        use deskkit_common::tone::MaterialStyle;
         use deskkit_common::{ThemeMode, WidgetToneConfig};
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
         let mut renderer = OffscreenRenderer::new(&gpu);
@@ -5157,14 +5259,14 @@ mod tests {
             ThemeMode::Tinted,
             ThemeMode::HighContrast,
         ] {
-            for material in MaterialStyle::ALL {
-                for (swatch, opacity_pct) in [(0, 100), (0, 18), (1, 26), (3, 84)] {
+            for shadow in [true, false] {
+                for (swatch, glass_pct) in [(0, 80), (0, 0), (0, 10), (1, 26), (3, 70), (0, 100)] {
                     let mut packet =
                         RenderPacket::from_tree(120.0, 120.0, 1.0, theme, (0, 0), &empty);
                     packet.high_contrast = Some(crate::HighContrastPalette::high_contrast_black());
                     packet.tone = WidgetToneConfig {
-                        material,
-                        opacity_pct,
+                        shadow,
+                        glass_pct,
                         strength_pct: 100,
                         ..WidgetToneConfig::default()
                     }
@@ -5191,6 +5293,89 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn every_glass_choice_draws_a_different_card() {
+        use deskkit_common::{BorderStrength, ThemeMode, WidgetToneConfig};
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let empty = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: Vec::new(),
+        };
+        // 四種舊材質曾經算出相同的卡片：每個選項在最低與最高刻度都要看得出不同
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            let mut frame = |tone: WidgetToneConfig| {
+                let mut packet = RenderPacket::from_tree(120.0, 120.0, 1.0, theme, (0, 0), &empty);
+                packet.outset_dip = 24.0;
+                packet.tone = tone;
+                renderer
+                    .render_to_frame(&gpu, &packet, None)
+                    .expect("render")
+                    .bgra_pixels
+            };
+            let base = WidgetToneConfig::default();
+            let glass = [0, 10, 20, 50, 80, 100]
+                .map(|glass_pct| frame(WidgetToneConfig { glass_pct, ..base }));
+            for (i, a) in glass.iter().enumerate() {
+                assert!(!glass[i + 1..].contains(a), "{theme:?} glass {i}");
+            }
+            for glass_pct in [0, 100] {
+                let at = WidgetToneConfig { glass_pct, ..base };
+                assert_ne!(
+                    frame(at),
+                    frame(WidgetToneConfig {
+                        shadow: false,
+                        ..at
+                    }),
+                    "{theme:?} {glass_pct} shadow"
+                );
+                let borders =
+                    BorderStrength::ALL.map(|border| frame(WidgetToneConfig { border, ..at }));
+                assert!(borders[0] != borders[1] && borders[1] != borders[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn fully_clear_glass_leaves_the_middle_of_the_card_untouched() {
+        use deskkit_common::{BorderStrength, ThemeMode, WidgetToneConfig};
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let empty = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: Vec::new(),
+        };
+        for (theme, middle) in [
+            (ThemeMode::Dark, 0),
+            (ThemeMode::Light, 0),
+            (ThemeMode::Tinted, 0),
+            // 高對比永遠不透明
+            (ThemeMode::HighContrast, 255),
+        ] {
+            let mut packet = RenderPacket::from_tree(120.0, 120.0, 1.0, theme, (0, 0), &empty);
+            packet.high_contrast = Some(crate::HighContrastPalette::high_contrast_black());
+            packet.tone = WidgetToneConfig {
+                glass_pct: 0,
+                ..WidgetToneConfig::default()
+            };
+            let frame = renderer
+                .render_to_frame(&gpu, &packet, None)
+                .expect("render");
+            assert_eq!(frame.pixel_bgra(60, 60).expect("px").3, middle, "{theme:?}");
+            assert!(frame.pixel_bgra(60, 1).expect("px").3 > 0, "{theme:?} rim");
+            if theme != ThemeMode::HighContrast {
+                // 邊框「無」：連玻璃的邊也不畫
+                packet.tone.border = BorderStrength::None;
+                let bare = renderer
+                    .render_to_frame(&gpu, &packet, None)
+                    .expect("render");
+                assert!((0..4).all(|y| bare.pixel_bgra(60, y).expect("px").3 == 0));
             }
         }
     }

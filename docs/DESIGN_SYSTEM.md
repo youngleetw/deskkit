@@ -37,7 +37,7 @@
 
 禁止使用不透明深灰底色或單純的 `blur()`。所有主卡片必須同時具備「半透明底色 + 飽和度濾鏡 + 頂部高光邊緣」：
 
-- **卡片底色 (`--surface-glass`)**：`rgba(24, 26, 34, 0.52)`（可依背景明暗微調透明度於 `0.45`–`0.58` 之間）
+- **卡片底色 (`--surface-glass`)**：`rgba(24, 26, 34, 0.52)`（可依背景明暗微調透明度於 `0.45`–`0.58` 之間；使用者可用「玻璃」調到完全透明或不透明，見 [DESIGN_LANGUAGE.md](./DESIGN_LANGUAGE.md) §2.3）
 - **背景濾鏡 (`--glass-blur`)**：`backdrop-filter: blur(28px) saturate(180%)`
 - **次級容器 / 按鈕底色 (`--surface-elevated`)**：`rgba(255, 255, 255, 0.08)`；Hover 狀態為 `rgba(255, 255, 255, 0.14)`
 - **方向性玻璃切邊（Top Specular Border）**：

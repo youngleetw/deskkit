@@ -118,9 +118,8 @@ pub use font::{
     stage_remove_imported_font, verify_and_import_font_bytes,
 };
 pub use tone::{
-    BorderStrength, DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT,
-    LIQUID_GLASS_THRESHOLD_PCT, MIN_CARD_OPACITY_PCT, MaterialStyle, TINT_SWATCHES, TintSwatch,
-    WidgetToneConfig, hsl_to_rgba,
+    BorderStrength, DEFAULT_GLASS_PCT, DEFAULT_TINT_SATURATION_PCT, FROSTED_GLASS_PCT,
+    TINT_SWATCHES, TintSwatch, WidgetToneConfig, glass_from_opacity, hsl_to_rgba,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use widget_config::{

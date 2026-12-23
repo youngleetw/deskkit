@@ -21,6 +21,7 @@ mod desktop_toast;
 mod diagnostics;
 mod first_run_network;
 mod gallery_drop;
+mod glass_preview;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
@@ -545,6 +546,8 @@ struct CliOptions {
     /// `--audit-strict`：字級過小與走勢圖抖動也讓 `--audit-layout` 失敗
     audit_strict: bool,
     audit_png_dir: Option<PathBuf>,
+    /// `--render-glass <輸出資料夾> <桌布檔>`：把示意小工具以各種玻璃設定疊在桌布上，並量測文字對比
+    render_glass: Option<(PathBuf, PathBuf)>,
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
     quit: bool,
@@ -571,7 +574,32 @@ struct CliOptions {
     /// `--perf-report <file.json>`：以常駐主迴圈量測效能並寫出報告（`FP-10`）
     perf: Option<perf_report::PerfOptions>,
     unknown_args: Vec<String>,
+    /// 第一個不屬於一般啟動的旗標（預覽、稽核、拼錯或漏掉參數的旗標）
+    tool_flag: Option<String>,
 }
+
+/// 一般啟動（含自動啟動、檔案關聯與更新後重啟）會用到的旗標。
+const RESIDENT_FLAGS: [&str; 19] = [
+    "-d",
+    "--debug",
+    "--pause-on-exit",
+    "--log-file",
+    "--packages-dir",
+    "--aot-dir",
+    "--trust-store",
+    "--install",
+    "--open-manager",
+    "--widgets",
+    "--seconds",
+    "--theme",
+    "--backdrop",
+    "--text-scale",
+    apply_update::INSTALL_DIR_ARG,
+    apply_update::EXPECT_VERSION_ARG,
+    apply_update::AFTER_UPDATE_ARG,
+    apply_update::EXIT_WHEN_READY_ARG,
+    crash_recovery::RESTARTED_ARG,
+];
 
 /// `--theme` 的值（無法辨識時為深色）。
 fn parse_theme_arg(value: &str) -> ThemeMode {
@@ -628,6 +656,7 @@ impl CliOptions {
             audit_layout: false,
             audit_strict: false,
             audit_png_dir: None,
+            render_glass: None,
             open_manager: false,
             quit: false,
             install_file: None,
@@ -645,12 +674,18 @@ impl CliOptions {
             migrate_dir: None,
             perf: None,
             unknown_args: Vec::new(),
+            tool_flag: None,
         }
     }
 
     fn parse(args: &[String]) -> Self {
         let env_debug = env::var("DESKKIT_DEBUG").is_ok_and(|v| is_truthy_env(&v));
         let mut opts = Self::defaults(env_debug);
+        opts.tool_flag = args
+            .iter()
+            .skip(1)
+            .find(|a| a.starts_with('-') && !RESIDENT_FLAGS.contains(&a.as_str()))
+            .cloned();
 
         let mut i = 1usize;
         while i < args.len() {
@@ -681,6 +716,12 @@ impl CliOptions {
                     if let Some(value) = args.get(i + 1) {
                         opts.set_value_flag(flag, value);
                         i += 1;
+                    }
+                }
+                "--render-glass" => {
+                    if let (Some(dir), Some(file)) = (args.get(i + 1), args.get(i + 2)) {
+                        opts.render_glass = Some((PathBuf::from(dir), PathBuf::from(file)));
+                        i += 2;
                     }
                 }
                 "--open-manager" => opts.open_manager = true,
@@ -2178,6 +2219,7 @@ const fn is_resident_mode(opts: &CliOptions) -> bool {
     !opts.dry_run
         && opts.render_preview_dir.is_none()
         && !opts.audit_layout
+        && opts.render_glass.is_none()
         && !opts.benchmark
         && !opts.bench_thumbnails
         && !opts.quit
@@ -2363,6 +2405,12 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
         match claim_single_instance(SINGLE_INSTANCE_MUTEX_NAME) {
             Ok(InstanceClaim::Primary(guard)) => Some(guard),
             Ok(InstanceClaim::AlreadyRunning) => {
+                // 開發用指令（或拼錯的旗標）絕不打擾使用者正在執行的 DeskKit
+                if let Some(flag) = &opts.tool_flag {
+                    bail!(
+                        "「{flag}」不是一般啟動的參數，或缺少必要的值；沒有通知正在執行的 DeskKit"
+                    );
+                }
                 hand_over_to_running_instance(opts);
                 return Ok(());
             }
@@ -2425,6 +2473,10 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     if let Some(ref preview_dir) = opts.render_preview_dir {
         run_render_preview(opts, &registry, preview_dir)?;
         return Ok(());
+    }
+
+    if let Some((dir, file)) = &opts.render_glass {
+        return glass_preview::run(opts, &registry, dir, file);
     }
 
     if opts.audit_layout {
@@ -5320,6 +5372,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::DisplayTopologyChanged => {
                         monitors = usable_monitors();
                         monitor_fp = compute_topology_fingerprint(&monitors);
+                        // 每個螢幕有自己的桌布與位置
+                        refresh_wallpaper(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
                         desktop_icons = icon_watcher
                             .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
                             .0;
@@ -5361,28 +5415,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             vd_guard.request_check();
                         }
                     }
-                    TrayCommand::WallpaperChanged => {
-                        if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
-                            let pa = monitors
-                                .first()
-                                .map_or_else(primary_monitor_work_area, |m| m.bounds);
-                            wallpaper = WallpaperBlurCache::try_build_from_desktop(
-                                &gpu,
-                                u32::try_from(pa.width).unwrap_or(1920),
-                                u32::try_from(pa.height).unwrap_or(1080),
-                                28.0,
-                            )
-                            .ok()
-                            .flatten();
-                            for w in &mut widgets {
-                                w.diff_cache = FrameDiffCache::default();
-                                w.dirty = true;
-                            }
-                        }
+                    TrayCommand::WallpaperChanged | TrayCommand::DesktopKeyChanged => {
+                        refresh_wallpaper(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
                     }
                     TrayCommand::SystemSettingsChanged => {
                         // 強調色、動畫效果與文字大小（`FP-23`）：更新共用快取，動畫與落點框下次使用時即生效
+                        let glass_before = deskkit_common::system_prefs::current().transparency;
                         deskkit_desktop::refresh_system_prefs();
+                        if deskkit_common::system_prefs::current().transparency != glass_before {
+                            invalidate_all_widgets(&mut widgets);
+                        }
                         stack_toast.toast.refresh_system_colors();
                         // 系統深淺色（ImmersiveColorSet）或高對比改變：跟隨系統時即時切換
                         let next_theme = effective_theme(opts, &persisted);
@@ -5955,6 +5997,38 @@ fn pending_tray_commands(
         commands.insert(0, TrayCommand::OpenManager);
     }
     commands
+}
+
+/// 桌布或螢幕可能改變：真的不同時才重建模糊桌布並重畫所有卡片（字色依新桌布重選）。
+fn refresh_wallpaper(
+    opts: &CliOptions,
+    gpu: &SharedGpuDevice,
+    monitors: &[MonitorDescriptor],
+    wallpaper: &mut Option<WallpaperBlurCache>,
+    widgets: &mut [ActiveWidget],
+) {
+    if opts.backdrop != BackdropMode::SelfBlurredWallpaper
+        || wallpaper
+            .as_ref()
+            .is_some_and(WallpaperBlurCache::is_current)
+    {
+        return;
+    }
+    let area = monitors
+        .first()
+        .map_or_else(primary_monitor_work_area, |m| m.bounds);
+    let had_wallpaper = wallpaper.is_some();
+    *wallpaper = WallpaperBlurCache::try_build_from_desktop(
+        gpu,
+        u32::try_from(area.width).unwrap_or(1920),
+        u32::try_from(area.height).unwrap_or(1080),
+        28.0,
+    )
+    .ok()
+    .flatten();
+    if had_wallpaper || wallpaper.is_some() {
+        invalidate_all_widgets(widgets);
+    }
 }
 
 /// GPU 裝置遺失後重建共用裝置、繪圖資源、自模糊桌布與所有小工具表面。
@@ -7701,7 +7775,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     hue_deg: 280,
                     saturation_pct: 78,
                     strength_pct: 64,
-                    opacity_pct: 84,
+                    glass_pct: deskkit_common::glass_from_opacity(84),
                     frost_white: false,
                     ..WidgetToneConfig::default()
                 };
@@ -7730,7 +7804,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     hue_deg: 210,
                     saturation_pct: 0,
                     strength_pct: 52,
-                    opacity_pct: 26,
+                    glass_pct: deskkit_common::glass_from_opacity(26),
                     frost_white: true,
                     ..WidgetToneConfig::default()
                 };
@@ -8286,6 +8360,7 @@ fn render_system_prefs_shots(
             system_accent: accent.map(|a| a.0),
             system_accent_light: accent.map(|a| a.1),
             text_scale,
+            transparency: true,
         });
         let mut input = if name.contains("instances") {
             instances::preview_desktop(base, 16)
@@ -8341,6 +8416,7 @@ fn render_accent_feature_previews(
         system_accent: Some(argb(255, 0xFF, 0xB9, 0x00)),
         system_accent_light: Some(argb(255, 0xFF, 0xCB, 0x3D)),
         text_scale: 1.0,
+        transparency: true,
     });
     let updates = update_preview_shots(base)
         .into_iter()
@@ -9342,7 +9418,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             hue_deg: 211,
             saturation_pct: 95,
             strength_pct: 58,
-            opacity_pct: 84,
+            glass_pct: deskkit_common::glass_from_opacity(84),
             frost_white: false,
             ..WidgetToneConfig::default()
         };
@@ -9358,7 +9434,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             hue_deg: 210,
             saturation_pct: 0,
             strength_pct: 48,
-            opacity_pct: 28,
+            glass_pct: deskkit_common::glass_from_opacity(28),
             frost_white: true,
             ..WidgetToneConfig::default()
         };
@@ -9428,7 +9504,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
                 hue_deg: 280,
                 saturation_pct: 72,
                 strength_pct: 64,
-                opacity_pct: 88,
+                glass_pct: deskkit_common::glass_from_opacity(88),
                 frost_white: false,
                 ..WidgetToneConfig::default()
             });
@@ -13152,6 +13228,36 @@ label = "開始／暫停"
         assert!(!is_resident_mode(&parse(&["--render-preview", "C:\\out"])));
         assert!(!is_resident_mode(&parse(&["--benchmark"])));
         assert!(!is_resident_mode(&parse(&["--bench-thumbnails"])));
+        assert!(!is_resident_mode(&parse(&[
+            "--render-glass",
+            "C:\\out",
+            "C:\\w.jpg"
+        ])));
+        // 一般啟動的旗標可以交給既有實例；其餘（含漏掉參數或拼錯的）一律不行
+        for flags in [
+            &[][..],
+            &["--open-manager"],
+            &["--install", "C:\\a.dkwidget"],
+            &["--restarted"],
+        ] {
+            assert_eq!(parse(flags).tool_flag, None, "{flags:?}");
+        }
+        for flags in [
+            &["--render-glass"][..],
+            &["--render-glass", "C:\\out", "C:\\w.jpg"],
+            &["--render-preview"],
+            &["--render-preview", "C:\\out"],
+            &["--audit-layout"],
+            &["--audit-strict"],
+            &["--dry-run"],
+            &["--benchmark"],
+            &["--bench-scenario"],
+            &["--perf-scenario", "x"],
+            &["--migrate-dir"],
+            &["--render-previews", "C:\\out"],
+        ] {
+            assert!(parse(flags).tool_flag.is_some(), "{flags:?}");
+        }
     }
 
     #[test]

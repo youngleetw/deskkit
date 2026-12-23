@@ -190,6 +190,7 @@ pub fn read_system_prefs() -> deskkit_common::system_prefs::SystemPrefs {
             system_accent,
             system_accent_light,
             text_scale,
+            transparency: settings.is_none_or(|s| s.AdvancedEffectsEnabled().unwrap_or(true)),
         }
     })
 }
@@ -202,6 +203,7 @@ pub fn refresh_system_prefs() -> bool {
         tracing::info!(
             reduce_motion = prefs.reduce_motion,
             text_scale = prefs.text_scale,
+            transparency = prefs.transparency,
             has_accent = prefs.system_accent.is_some(),
             "系統偏好已更新"
         );

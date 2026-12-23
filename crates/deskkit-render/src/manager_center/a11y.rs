@@ -375,6 +375,8 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ToneSlider(ToneTarget::Widget(w), k) => {
             format!("w{w}:tone:slider:{}", k.key_suffix())
         }
+        HitId::ToneShadow(ToneTarget::Global) => "tone:shadow".to_string(),
+        HitId::ToneShadow(ToneTarget::Widget(w)) => format!("w{w}:tone:shadow"),
         HitId::ToneReset(ToneTarget::Global) => "tone:reset".to_string(),
         HitId::ToneReset(ToneTarget::Widget(w)) => format!("w{w}:tone:reset"),
         HitId::WidgetToneMode(w, m) => format!("w{w}:tone:mode:{m}"),
@@ -1250,14 +1252,7 @@ fn describe_tone_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
             )
         }
         HitId::ToneSlider(target, kind) => {
-            let tone = match target {
-                ToneTarget::Global => ui.widget_tone,
-                ToneTarget::Widget(w) => ui
-                    .widgets
-                    .get(*w)
-                    .and_then(|e| e.tone_override)
-                    .unwrap_or(ui.widget_tone),
-            };
+            let tone = ui.tone_of(*target);
             let val = kind.format_value(tone);
             let (value, min, max, small_step, large_step) = kind.range_bounds(tone);
             Description {
@@ -1274,6 +1269,9 @@ fn describe_tone_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
                     format!("目前 {val}；使用左右方向鍵、Home／End 或拖曳滑桿調整"),
                 )
             }
+        }
+        HitId::ToneShadow(target) => {
+            Description::toggle(super::tone_ui::SHADOW_LABEL, "", ui.tone_of(*target).shadow)
         }
         HitId::ToneReset(_) => Description::button("還原預設色調", "恢復外觀預設色調與不透明度"),
         _ => return None,

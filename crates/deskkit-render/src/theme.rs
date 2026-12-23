@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use deskkit_common::design::{DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA};
-use deskkit_common::tone::{BorderStrength, MaterialStyle};
+use deskkit_common::tone::BorderStrength;
 use deskkit_common::{ColorRgba, Hue, SemanticColor, ThemeMode, WidgetToneConfig, hsl_to_rgba};
 
 use crate::manager_center::HighContrastPalette;
@@ -123,6 +123,8 @@ pub(crate) struct ThemePalette {
     pub high_contrast: bool,
     /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
     pub text_shadow_alpha: f32,
+    /// 透明玻璃上有意義的顏色（漲跌、降雨機率）當文字時的實際色彩；`None` 依語意色
+    pub text_override: Option<ColorRgba>,
 }
 
 impl ThemePalette {
@@ -168,6 +170,7 @@ impl ThemePalette {
                 water: ColorRgba::new(0.0, 0.40, 0.80, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
+                text_override: None,
             },
             ThemeMode::Dark => Self {
                 // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
@@ -201,6 +204,7 @@ impl ThemePalette {
                 water: ColorRgba::new(0.36, 0.69, 1.0, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
+                text_override: None,
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -234,6 +238,7 @@ impl ThemePalette {
                     water: ColorRgba::new(0.74, 0.88, 1.0, 0.94),
                     high_contrast: false,
                     text_shadow_alpha: 0.0,
+                    text_override: None,
                 }
             }
             // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
@@ -282,6 +287,7 @@ impl ThemePalette {
             water: sys.highlight,
             high_contrast: true,
             text_shadow_alpha: 0.0,
+            text_override: None,
         }
     }
 
@@ -311,6 +317,9 @@ impl ThemePalette {
     /// 深色卡面、高對比與文字為淺色的著色卡面不變。
     #[must_use]
     pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
+        if let Some(color) = self.text_override {
+            return color;
+        }
         let base = self.resolve_semantic(semantic);
         if self.high_contrast || !self.has_dark_ink() {
             return base;
@@ -352,36 +361,37 @@ impl ThemePalette {
             return self;
         }
 
-        let opacity = tone.opacity_factor();
         let strength = tone.effective_strength();
-        let mut out = self.apply_material(tone.material);
-        if opacity < 0.999 {
-            let min_op = f32::from(deskkit_common::MIN_CARD_OPACITY_PCT) / 100.0;
-            let norm = ((opacity - min_op) / (1.0 - min_op)).clamp(0.0, 1.0);
-            if matches!(mode, ThemeMode::Tinted) {
-                // 桌布著色模式預設不透明度 0.50：在 18%..=100% 區間單調映射至 0.12..=0.50
-                out.surface_bg.a = 0.12 + (out.surface_bg.a - 0.12) * norm;
+        let mut out = self;
+        if !tone.shadow {
+            out.shadow_alpha = 0.0;
+            out.surface_edge_shadow.a *= 0.35;
+        }
+        let frost = tone.frost_factor();
+        if frost < 0.999 {
+            // 毛玻璃最淡時的底色不透明度；桌布著色模式的底色原本就較淡
+            let low = if matches!(mode, ThemeMode::Tinted) {
+                0.12
             } else {
-                // 深色／淺色模式在 18%..=100% 區間單調映射至 0.13..=原不透明度（18% 達 Apple Liquid Glass 通透感）
-                out.surface_bg.a = 0.13 + (out.surface_bg.a - 0.13) * norm;
-            }
+                0.13
+            };
+            out.surface_bg.a = low + (out.surface_bg.a - low) * frost;
             out.surface_bg_fallback.a =
-                (out.surface_bg_fallback.a * (0.28 + 0.72 * norm)).clamp(0.26, 1.0);
-            out.shadow_alpha *= 0.45 + 0.55 * norm;
+                (out.surface_bg_fallback.a * (0.28 + 0.72 * frost)).clamp(0.26, 1.0);
+            out.shadow_alpha *= 0.45 + 0.55 * frost;
 
-            // 進入「動態全玻璃（Liquid Glass）」區間（<= LIQUID_GLASS_THRESHOLD_PCT）：
-            // 略為加深髮絲邊框、提升次要文字不透明度，並以柔和文字微陰影維持可讀性（零模糊著色器成本）
-            let liquid_threshold = f32::from(deskkit_common::LIQUID_GLASS_THRESHOLD_PCT) / 100.0;
-            let glass_boost =
-                ((liquid_threshold - opacity) / (liquid_threshold - min_op)).clamp(0.0, 1.0);
-            if glass_boost > 0.001 {
-                // 極通透時邊框略為加深以保住輪廓，仍是四周均勻的低對比髮絲線
-                out.surface_border.a =
-                    (out.surface_border.a + glass_boost * 0.04).min(MAX_BORDER_ALPHA);
-                out.text_secondary.a = out.text_secondary.a.max(0.76 + 0.12 * glass_boost);
-                out.text_shadow_alpha = glass_boost * 0.24;
+            // 極通透時邊框略為加深以保住輪廓（仍是四周均勻的低對比髮絲線），次要文字更清楚，
+            // 文字加上柔和微陰影
+            let thin = tone.thin_factor();
+            if thin > 0.001 {
+                out.surface_border.a = (out.surface_border.a + thin * 0.04).min(MAX_BORDER_ALPHA);
+                out.text_secondary.a = out.text_secondary.a.max(0.76 + 0.12 * thin);
+                out.text_shadow_alpha = thin * 0.24;
             }
         }
+        let solid = tone.solid_factor();
+        out.surface_bg.a += (1.0 - out.surface_bg.a) * solid;
+        out.surface_bg_fallback.a += (1.0 - out.surface_bg_fallback.a) * solid;
         if strength > 0.001 {
             out = out.apply_tint_hue(mode, tone, strength, backdrop_luma);
         }
@@ -393,28 +403,6 @@ impl ThemePalette {
             out = out.apply_accent_hue(hue);
         }
         out.apply_border_strength(tone.border)
-    }
-
-    /// 依材質風格調整卡面不透明度與投影；絲緞玻璃為基準，不做任何變更。
-    fn apply_material(mut self, material: MaterialStyle) -> Self {
-        match material {
-            MaterialStyle::SatinGlass => {}
-            MaterialStyle::MatteSolid => {
-                self.surface_bg.a = 0.97;
-                self.surface_bg_fallback.a = 0.98;
-            }
-            MaterialStyle::TranslucentTint => {
-                self.surface_bg.a *= 0.76;
-                self.surface_bg_fallback.a *= 0.92;
-                self.shadow_alpha *= 0.80;
-                self.text_secondary.a = self.text_secondary.a.max(0.80);
-            }
-            MaterialStyle::MinimalHairline => {
-                self.shadow_alpha = 0.0;
-                self.surface_edge_shadow.a *= 0.35;
-            }
-        }
-        self
     }
 
     /// 卡片調得很通透、後方桌布又與主題明暗相反時（淺色卡片在暗桌布上，或深色卡片在亮桌布上），
@@ -482,7 +470,7 @@ impl ThemePalette {
     }
 
     /// 文字是否為深色墨（即卡面為淺色）。
-    fn has_dark_ink(&self) -> bool {
+    pub(crate) fn has_dark_ink(&self) -> bool {
         self.text_primary.r + self.text_primary.g + self.text_primary.b < 1.5
     }
 
@@ -735,7 +723,7 @@ impl ThemePalette {
 const MAX_BORDER_ALPHA: f32 = 0.10;
 
 /// 依比例線性混合兩個色彩的 RGB（保留基底的 Alpha）。
-fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
+pub(crate) fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
     let t = t.clamp(0.0, 1.0);
     ColorRgba::new(
         base.r + (target.r - base.r) * t,
@@ -776,9 +764,9 @@ pub fn verify_high_contrast_palettes() -> Vec<String> {
         hue_deg: 280,
         saturation_pct: 90,
         strength_pct: 100,
-        opacity_pct: 20,
+        glass_pct: 0,
         frost_white: true,
-        material: MaterialStyle::TranslucentTint,
+        shadow: false,
         border: BorderStrength::None,
         accent_hue_deg: Some(60),
     };
@@ -845,9 +833,9 @@ mod tests {
             hue_deg: 280,
             saturation_pct: 90,
             strength_pct: 100,
-            opacity_pct: 60,
+            glass_pct: deskkit_common::glass_from_opacity(60),
             frost_white: false,
-            material: MaterialStyle::TranslucentTint,
+            shadow: false,
             border: BorderStrength::None,
             accent_hue_deg: Some(60),
         };
@@ -882,7 +870,7 @@ mod tests {
             base.apply_widget_tone(
                 ThemeMode::Tinted,
                 WidgetToneConfig {
-                    opacity_pct: pct,
+                    glass_pct: deskkit_common::glass_from_opacity(pct),
                     ..WidgetToneConfig::default()
                 },
             )
@@ -900,7 +888,7 @@ mod tests {
         let liquid = ThemePalette::for_mode(ThemeMode::Dark).apply_widget_tone(
             ThemeMode::Dark,
             WidgetToneConfig {
-                opacity_pct: 22,
+                glass_pct: deskkit_common::glass_from_opacity(22),
                 ..WidgetToneConfig::default()
             },
         );
@@ -927,7 +915,7 @@ mod tests {
             .apply_widget_tone_with_backdrop(
                 ThemeMode::Dark,
                 WidgetToneConfig {
-                    opacity_pct: 26,
+                    glass_pct: deskkit_common::glass_from_opacity(26),
                     ..WidgetToneConfig::default().with_swatch(1)
                 },
                 Some(0.65),
@@ -940,7 +928,7 @@ mod tests {
             .apply_widget_tone_with_backdrop(
                 ThemeMode::Dark,
                 WidgetToneConfig {
-                    opacity_pct: 26,
+                    glass_pct: deskkit_common::glass_from_opacity(26),
                     ..WidgetToneConfig::default().with_swatch(1)
                 },
                 Some(0.12),
@@ -960,7 +948,7 @@ mod tests {
                     WidgetToneConfig {
                         enabled: false,
                         strength_pct: 60,
-                        opacity_pct: 55,
+                        glass_pct: deskkit_common::glass_from_opacity(55),
                         ..WidgetToneConfig::default()
                     },
                 )
@@ -969,7 +957,7 @@ mod tests {
             for idx in 0..deskkit_common::TINT_SWATCHES.len() {
                 let t = WidgetToneConfig {
                     strength_pct: 60,
-                    opacity_pct: 55,
+                    glass_pct: deskkit_common::glass_from_opacity(55),
                     ..WidgetToneConfig::default()
                 }
                 .with_swatch(idx);
@@ -980,7 +968,7 @@ mod tests {
                 );
                 let t1 = WidgetToneConfig {
                     strength_pct: 1,
-                    opacity_pct: 100,
+                    glass_pct: deskkit_common::glass_from_opacity(100),
                     ..t
                 };
                 let s0 = pal_base.apply_widget_tone(mode, WidgetToneConfig::default());
@@ -1154,21 +1142,21 @@ mod tests {
         }
     }
 
-    /// 主題 × 材質 × 邊框 × 強調色 × 色票 × 不透明度的所有組合。
+    /// 主題 × 陰影 × 邊框 × 強調色 × 色票 × 玻璃的所有組合。
     fn all_tones() -> Vec<WidgetToneConfig> {
         let mut out = Vec::new();
-        for material in MaterialStyle::ALL {
+        for shadow in [true, false] {
             for border in BorderStrength::ALL {
                 for accent_hue_deg in [None, Some(60), Some(240)] {
                     for swatch in 0..deskkit_common::TINT_SWATCHES.len() {
-                        for opacity_pct in [18, 40, 70, 100] {
+                        for glass_pct in [0, 10, 20, 50, 80, 100] {
                             for strength_pct in [1, 50, 100] {
                                 out.push(
                                     WidgetToneConfig {
-                                        material,
+                                        shadow,
                                         border,
                                         accent_hue_deg,
-                                        opacity_pct,
+                                        glass_pct,
                                         strength_pct,
                                         ..WidgetToneConfig::default()
                                     }
@@ -1206,10 +1194,9 @@ mod tests {
     }
 
     #[test]
-    fn default_material_leaves_the_palette_untouched() {
-        // 舊設定檔（新欄位缺席）讀入後即為此組預設值
+    fn thinner_glass_leaves_the_palette_untouched() {
         let legacy: WidgetToneConfig = WidgetToneConfig {
-            opacity_pct: 70,
+            glass_pct: deskkit_common::glass_from_opacity(70),
             ..WidgetToneConfig::default()
         };
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
@@ -1223,30 +1210,25 @@ mod tests {
     }
 
     #[test]
-    fn material_styles_order_opacity_and_shadow() {
+    fn glass_scale_orders_opacity_and_shadow_is_a_switch() {
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
             let base = ThemePalette::for_mode(mode);
-            let with = |material, opacity_pct| {
+            let with = |glass_pct, shadow| {
                 base.apply_widget_tone(
                     mode,
                     WidgetToneConfig {
-                        material,
-                        opacity_pct,
+                        glass_pct,
+                        shadow,
                         ..WidgetToneConfig::default()
                     },
                 )
             };
-            let solid = with(MaterialStyle::MatteSolid, 100);
-            let tint = with(MaterialStyle::TranslucentTint, 100);
-            assert!(solid.surface_bg.a > base.surface_bg.a);
-            assert!(tint.surface_bg.a < base.surface_bg.a);
-            assert!(with(MaterialStyle::MinimalHairline, 100).shadow_alpha.abs() < f32::EPSILON);
-            for material in MaterialStyle::ALL {
-                let alphas = [18, 40, 70, 100].map(|o| with(material, o).surface_bg.a);
-                assert!(
-                    alphas.windows(2).all(|w| w[0] < w[1]),
-                    "{mode:?} {material:?}"
-                );
+            let alphas = [20, 40, 60, 80, 90, 100].map(|g| with(g, true).surface_bg.a);
+            assert!(alphas.is_sorted_by(|a, b| a < b), "{mode:?} {alphas:?}");
+            assert!((alphas[5] - 1.0).abs() < 1e-6, "100 是不透明");
+            for glass in [0, 20, 80, 100] {
+                assert!(with(glass, true).shadow_alpha > 0.0);
+                assert!(with(glass, false).shadow_alpha.abs() < f32::EPSILON);
             }
         }
     }
@@ -1337,19 +1319,19 @@ mod tests {
     }
 
     #[test]
-    fn opaque_fallback_stays_readable_for_every_material() {
-        // 沒有模糊桌布可用（含減少透明）時使用 `surface_bg_fallback`：任何材質在 100% 不透明度下都不得變透
+    fn fallback_without_wallpaper_stays_readable() {
+        // 沒有模糊桌布可用（含減少透明）時使用 `surface_bg_fallback`：預設與更不透明的卡片都不得變透
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
-            for material in MaterialStyle::ALL {
+            for glass_pct in [80, 100] {
                 let pal = ThemePalette::for_mode(mode).apply_widget_tone(
                     mode,
                     WidgetToneConfig {
-                        material,
+                        glass_pct,
                         ..WidgetToneConfig::default()
                     },
                 );
                 let card = pal.surface_bg_fallback;
-                assert!(card.a >= 0.78, "{mode:?} {material:?}: {}", card.a);
+                assert!(card.a >= 0.78, "{mode:?} {glass_pct}: {}", card.a);
                 assert!(wcag_contrast_ratio(pal.text_primary, card) >= 7.0);
             }
         }
