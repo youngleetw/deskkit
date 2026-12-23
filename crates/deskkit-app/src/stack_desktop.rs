@@ -593,6 +593,19 @@ pub(super) fn deliver_to_parked(widgets: &mut [ActiveWidget], update: &LiveUpdat
     delivered
 }
 
+/// 輸出裝置改變時，一併更新堆疊中暫存的成員（換回來時直接是目前的裝置）。
+pub(super) fn push_audio_to_parked(
+    w: &mut ActiveWidget,
+    devices: &[deskkit_telemetry::AudioOutputDevice],
+) {
+    for p in &mut w.stack.parked {
+        if p.pkg.manifest.has_telemetry_permission("audio.volume") {
+            let kv = super::audio_devices_push(&mut p.config_values, devices, false);
+            let _ = p.sandbox.on_config_changed(&kv);
+        }
+    }
+}
+
 /// 拖移中的小工具正對準另一個同尺寸的小工具（中心落在對方中央一半的範圍內）時回傳對方的索引。
 /// 拖移的小工具本身已在堆疊中（整組一起搬）、對方正在滑移或對方的堆疊已滿時不疊。
 fn stack_drop_target(

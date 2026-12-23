@@ -72,6 +72,7 @@ fn icon_fallback_name(icon: &str) -> Option<&'static str> {
         "lock" => "鎖定",
         "copy" => "複製",
         "chevron_right" => "下一步",
+        "chevron_left" => "上一步",
         "vol_up" => "提高音量",
         "vol_down" => "降低音量",
         "settings" | "gear" => "設定",

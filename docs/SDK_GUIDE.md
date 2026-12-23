@@ -405,7 +405,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `host_actions` 權限 | 允許的動作 | 觸發 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `media.control` | `media/play-pause`、`media/next`、`media/prev` | 點擊 | 控制正在播放的媒體 |
-| `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 點擊（`refresh-devices` 為背景） | 調整音量與切換音訊裝置 |
+| `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 點擊（`refresh-devices` 為背景） | 調整音量與切換音訊裝置；`set-default?<裝置代碼>` 只接受 `audio_devices_state` 目前列出的裝置，沒有成功時下一次推送的清單以 `;!switch-failed` 結尾。清單每筆為 `代碼\|名稱\|音量\|靜音\|預設`，Windows 有回報時再加 `\|headphones` 或 `\|display` |
 | `power.lock` | `power/lock` | 點擊 | 鎖定電腦 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |

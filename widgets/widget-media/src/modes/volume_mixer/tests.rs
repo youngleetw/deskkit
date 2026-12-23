@@ -83,6 +83,12 @@ fn mixer(config: &str) -> VolumeMixerMode {
     w
 }
 
+/// 2×2 與 4×2 目前裝置的名稱（文字，或有其他裝置可選時的按鈕）。
+fn shows_device(w: &VolumeMixerMode, size: WidgetSize, name: &str) -> bool {
+    let button = |b: &(String, String, String)| b.0 == "outputs_open" && b.1.starts_with(name);
+    has(w, size, name) || buttons(w, size).iter().any(button)
+}
+
 fn ids(w: &VolumeMixerMode, size: WidgetSize) -> Vec<String> {
     buttons(w, size).into_iter().map(|b| b.0).collect()
 }
@@ -114,19 +120,39 @@ fn the_master_volume_is_one_slider_at_every_size() {
 fn small_sizes_have_volume_keys_and_large_sizes_a_mute_key_per_device() {
     let mut w = mixer(TWO);
     for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
-        assert_eq!(ids(&w, size), ["vol_down", "toggle_mute", "vol_up"]);
-        assert!(has(&w, size, "Realtek Audio"));
+        assert_eq!(
+            ids(&w, size),
+            ["outputs_open", "vol_down", "toggle_mute", "vol_up"]
+        );
+        assert!(shows_device(&w, size, "Realtek Audio"));
     }
     assert!(w.on_action("toggle_mute:1"));
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
         assert_eq!(
             ids(&w, size),
-            ["vol_down", "vol_up", "toggle_mute:0", "toggle_mute:1"]
+            [
+                "vol_down",
+                "vol_up",
+                "set_device:d1",
+                "toggle_mute:0",
+                "set_device:d2",
+                "toggle_mute:1"
+            ]
         );
-        let icons: Vec<String> = buttons(&w, size).into_iter().map(|b| b.2).collect();
-        assert_eq!(icons[2..], ["speaker", "speaker_mute"]);
-        assert!(has(&w, size, "使用中"));
-        assert!(has(&w, size, "靜音"));
+        let rows: Vec<_> = buttons(&w, size)
+            .into_iter()
+            .skip(2)
+            .map(|b| (b.1, b.2))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Realtek Audio · 使用中".into(), "check".into()),
+                (String::new(), "speaker:plain".into()),
+                ("AirPods Pro · 靜音".into(), "speaker_mute".into()),
+                (String::new(), "speaker_mute:plain".into()),
+            ]
+        );
     }
 }
 
@@ -166,12 +192,12 @@ fn device_pushes_follow_the_windows_default() {
     let small = WidgetSize::Small2x2;
     // 格式錯誤：保留舊清單
     assert!(w.on_config_changed("audio_devices_state = broken").is_ok());
-    assert!(has(&w, small, "Realtek Audio"));
+    assert!(shows_device(&w, small, "Realtek Audio"));
     // 預設裝置改變：跟著換
     let swapped = "audio_devices_state = d1|Realtek Audio|50|0|0;d2|AirPods Pro|60|0|1";
     assert!(w.on_config_changed(swapped).is_ok());
-    assert!(has(&w, small, "AirPods Pro"));
-    assert!(!has(&w, small, "Realtek Audio"));
+    assert!(shows_device(&w, small, "AirPods Pro"));
+    assert!(!shows_device(&w, small, "Realtek Audio"));
     // 空推送：全部拔除
     assert!(w.on_config_changed("audio_devices_state = ").is_ok());
     assert!(has(&w, small, "沒有輸出裝置"));
@@ -228,27 +254,29 @@ fn a_stale_device_push_keeps_the_live_volume() {
     assert!(has(&w, WidgetSize::Small2x2, "30%"));
 }
 
-/// 名稱再長，音量也在自己的固定寬度欄位，不會被名稱擠掉。
+/// 名稱再長，按鈕上的音量與「使用中」也看得見，靜音鍵不被擠掉。
 #[test]
-fn long_device_names_leave_the_volume_column_alone() {
+fn long_device_names_leave_the_volume_alone() {
     let name = "Meeting Room Wireless Conference Speakerphone Extended Edition Number Two";
     let w = mixer(&format!(
-        "audio_devices_state = d1|Realtek Audio|82|0|1;d2|{name}|100|0|0"
+        "audio_devices_state = d1|{name}|82|0|1;d2|{name} B|100|0|0"
     ));
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-        let nodes = flat(&w, size);
-        let text = |wanted: &str| {
-            nodes.iter().find_map(|n| match &n.kind {
-                FlatNodeKind::Text {
-                    content, ellipsis, ..
-                } if content == wanted => Some((*ellipsis, n.parent)),
-                _ => None,
-            })
-        };
-        // 名稱由排版引擎省略；百分比不省略
-        assert_eq!(text(name).map(|t| t.0), Some(true), "{size:?}");
-        assert_eq!(text("100%").map(|t| t.0), Some(false), "{size:?}");
-        let column = text("100%").and_then(|t| nodes.iter().find(|n| Some(n.id) == t.1));
-        assert_eq!(column.and_then(|n| n.style.width_dip), Some(VALUE_WIDTH));
+        let rows = buttons(&w, size);
+        let label = |id: &str| rows.iter().find(|b| b.0 == id).map(|b| b.1.clone());
+        for (id, status) in [
+            ("set_device:d1", "… · 使用中"),
+            ("set_device:d2", "… · 100%"),
+        ] {
+            let label = label(id).unwrap_or_default();
+            assert!(label.starts_with("Meeting Room"), "{size:?} {label}");
+            assert!(label.ends_with(status), "{size:?} {label}");
+        }
+        assert_eq!(
+            rows.iter()
+                .filter(|b| b.0.starts_with("toggle_mute:"))
+                .count(),
+            2
+        );
     }
 }
