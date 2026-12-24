@@ -16754,6 +16754,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // 一次列出所有欄位的示意資料
     fn renders_dynamic_per_widget_manager_center_offscreen_png() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
         let manifest = WidgetManifest::from_toml_str(
