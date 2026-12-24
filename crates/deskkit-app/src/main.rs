@@ -2314,6 +2314,7 @@ fn hand_over_to_running_instance(opts: &CliOptions) {
     );
 }
 
+#[allow(clippy::too_many_lines)] // 逐一對應命令列模式，拆開反而難讀
 fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     if opts.apply.staged.is_some() {
         return run_apply_update(opts);
