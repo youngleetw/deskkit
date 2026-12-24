@@ -7,7 +7,7 @@ use deskkit_sdk::notify_stub::{NotifyCall, pending_notification_ids, take_notify
 use deskkit_sdk::{FrameContext, ThemeMode, Widget, WidgetManifest, WidgetSize};
 
 use crate::AlarmWidget;
-use crate::list::View;
+use crate::list::{self, View};
 use crate::model::{Alarm, Book, EVERY_DAY, MAX_ALARMS, Note, WEEKEND, WORKDAYS, Zone};
 
 const HOUR: u64 = 3_600_000;
@@ -477,6 +477,12 @@ fn fixed_controls_do_not_move() {
                         ("toggle_next", true) if !got.contains_key("toggle_next") => "prompt_add",
                         (action, _) => action,
                     };
+                    // 只有一頁時沒有翻頁鍵
+                    let pages = w.book.alarms().len().div_ceil(list::rows_of(size).max(1));
+                    if action.starts_with("page_") && pages < 2 {
+                        assert!(!got.contains_key(action), "{size:?} {scene} {action}");
+                        continue;
+                    }
                     let at = got.get(action).copied().unwrap_or_default();
                     assert!(
                         close(at, *rect, 1.0),
@@ -591,4 +597,59 @@ fn the_manifest_asks_the_host_to_ring() {
 fn preview_content_is_never_saved_or_scheduled() {
     let _ = staged(EIGHT);
     assert_eq!(scheduled(), Vec::new());
+}
+
+#[test]
+fn suggestions_add_one_alarm_and_open_it() {
+    for (size, count) in [
+        (WidgetSize::Medium4x2, 3),
+        (WidgetSize::Tall2x4, 4),
+        (WidgetSize::Large4x4, 4),
+        (WidgetSize::XLarge6x4, 4),
+    ] {
+        let w = widget("");
+        let keys = buttons(&w, size);
+        let offers: Vec<&String> = keys.keys().filter(|k| k.starts_with("suggest:")).collect();
+        assert_eq!(offers.len(), count, "{size:?}");
+        assert!(w.book.alarms().is_empty());
+        for offer in offers {
+            let mut w = widget("");
+            assert!(w.on_action(offer));
+            // 連按兩下只新增一個
+            let _ = w.on_action(offer);
+            let [alarm] = w.book.alarms() else {
+                panic!("{size:?} {offer}: {:?}", w.book.alarms());
+            };
+            assert!(alarm.on && alarm.days != 0);
+            assert_eq!(w.editing, Some(alarm.id));
+            assert!(buttons(&w, size).contains_key("done"));
+        }
+    }
+    assert!(!staged(EIGHT).on_action("suggest:0"));
+    assert!(!widget("").on_action("suggest:9"));
+}
+
+#[test]
+fn rows_leave_room_between_them() {
+    assert!(list::LARGE_ROW - 35.0 >= 5.0 && list::WIDE_ROW - 35.0 >= 5.0);
+    let off = text_of(&staged(&EIGHT.replace(";1;", ";0;")), WidgetSize::XLarge6x4);
+    assert!(off.contains("沒有其他鬧鐘要響"));
+    let editing = text_of(&staged(&format!("{EIGHT}@edit=2")), WidgetSize::XLarge6x4);
+    assert!(editing.contains("還有 1 個"));
+}
+
+#[test]
+fn a_one_time_alarm_has_no_next_ring_while_it_rings() {
+    for scene in ["ring", "snooze"] {
+        let once = text_of(
+            &staged(&format!("1;7;30;0;1;起床@{scene}=1")),
+            WidgetSize::XLarge6x4,
+        );
+        assert!(once.contains("沒有其他鬧鐘要響"), "{scene}: {once}");
+        let daily = text_of(
+            &staged(&format!("1;7;30;127;1;起床@{scene}=1")),
+            WidgetSize::XLarge6x4,
+        );
+        assert!(daily.contains("明天 07:30"), "{scene}: {daily}");
+    }
 }
