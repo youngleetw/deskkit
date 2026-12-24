@@ -16,6 +16,7 @@
 
 #![allow(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND};
@@ -296,9 +297,12 @@ fn sha1_hex(file_name: &str) -> Option<String> {
     let mut digest = [0u8; 20];
     // SAFETY: 使用系統內建的 SHA-1 虛擬控制代碼；輸入與輸出皆為有效的切片，輸出長度為 20。
     let status = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, None, &bytes, &mut digest) };
-    status
-        .is_ok()
-        .then(|| digest.iter().map(|b| format!("{b:02x}")).collect())
+    status.is_ok().then(|| {
+        digest.iter().fold(String::with_capacity(40), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+    })
 }
 
 fn read_dword(key: &str, name: &str) -> Option<u32> {

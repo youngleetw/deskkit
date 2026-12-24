@@ -706,7 +706,7 @@ mod tests {
             let mut c = center();
             c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
             assert_eq!(ring_with(&mut c, T0, quiet, playing), 1);
-            assert!(c.alarms.held.is_empty());
+            assert_eq!(c.alarms.held, []);
         }
     }
 
