@@ -364,6 +364,20 @@ fn status_words_match_the_state() {
 }
 
 #[test]
+fn vendor_protocols_are_shown_in_plain_words() {
+    for protocol in ["HID++", "HID++ 1.0", "HID", "Razer HID"] {
+        let mut mouse = device("MX", 50, false);
+        mouse.protocol = protocol.to_string();
+        let words = texts(
+            &widget("show_protocol = true", &batch(None, vec![mouse])),
+            WidgetSize::Large4x4,
+        );
+        assert!(words.iter().any(|w| w.contains("無線")), "{protocol}");
+        assert!(!words.iter().any(|w| w.contains("HID")), "{protocol}");
+    }
+}
+
+#[test]
 fn target_selection_and_keyword() {
     let data = batch(
         Some(70),

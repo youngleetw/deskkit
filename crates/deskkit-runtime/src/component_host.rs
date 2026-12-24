@@ -117,8 +117,8 @@ const MAX_PENDING_ACTIONS: usize = 8;
 pub(crate) const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的剪貼簿寫入數（含會寫入剪貼簿的宿主動作）。
 pub(crate) const MAX_CLIPBOARD_WRITES_PER_GESTURE: u8 = 1;
-/// 宿主動作 URI 與剪貼簿內容的長度上限（位元組）。便條小工具最多 12 項，
-/// 整份清單即使每項數百個中文字也遠低於此值。
+/// 宿主動作 URI 與剪貼簿內容的長度上限（位元組）。待辦清單由小工具自行限制在
+/// 100 項、約 16 KB 以內，加上動作前綴仍低於此值。
 pub(crate) const MAX_HOST_ACTION_BYTES: usize = 16 * 1024;
 
 /// 宿主動作在「一次點擊」預算中的類別。

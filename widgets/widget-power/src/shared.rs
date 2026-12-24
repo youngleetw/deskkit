@@ -91,6 +91,8 @@ impl Device {
             charging: dev.charging,
             protocol: match dev.source() {
                 "BLE" | "Bluetooth" => "藍牙".to_string(),
+                // 廠商通訊協定（HID++、Razer HID…）對使用者沒有意義，只說是無線連線
+                source if source.contains("HID") => "無線".to_string(),
                 other => other.to_string(),
             },
             host: None,
