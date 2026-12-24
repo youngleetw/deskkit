@@ -26,6 +26,20 @@ memory = ["memory.summary", "memory.detail", "process.top"]
 gpu = ["gpu.detail"]
 processes = ["process.top", "memory.detail"]
 
+# 這些尺寸在任何設定下都看不到的資料，宿主不為它們採集（測試逐一對照實際畫面）
+[permissions.telemetry_hidden_at.overview]
+"process.top" = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2"]
+
+[permissions.telemetry_hidden_at.cpu]
+"process.top" = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2"]
+
+[permissions.telemetry_hidden_at.memory]
+"process.top" = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2"]
+"memory.detail" = ["narrow_1x2", "short_2x1", "small_2x2"]
+
+[permissions.telemetry_hidden_at.processes]
+"memory.detail" = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2"]
+
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 1000

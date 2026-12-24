@@ -34,7 +34,7 @@ use model::{Book, EVERY_DAY, WEEKEND, WORKDAYS, Zone};
 pub const PACKAGE_ID: &str = "com.deskkit.alarm";
 
 /// 示意畫面的內容（只由管理中心的預覽與版面稽核推送；不保存、不排程）：
-/// 以 `|` 分隔的鬧鐘，後面可接 `@ring=<id>`、`@snooze=<id>`、`@missed=<id>`、`@unanswered=<id>`、
+/// 以 `|` 分隔的鬧鐘，後面可接 `@ring=<id>`、`@snooze=<id>`、`@missed=<id>`、`@game=<id>`、`@unanswered=<id>`、
 /// `@edit=<id>`、`@armed=<id>`。
 const PREVIEW_KEY: &str = "alarm_preview_state";
 /// 宿主附加的下一次時差變動。

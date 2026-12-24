@@ -512,6 +512,7 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 
 鬧鐘（`[notifications] style = "alarm"`）只開放給官方小工具：通知會留在畫面上並持續響鈴，宿主把每次的結果以
 `notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面，另附下一次時差變動 `host_tz_next=<UNIX ms>;<之後的分鐘數>`。
+`games_setting` 指向一個 `bool` 設定：值為 `true` 時，全螢幕遊戲進行中到期的鬧鐘不響，結果為 `in-game`（之後不補響）；沒有填時照常響。
 其他小工具宣告這個樣式時，manifest 驗證會失敗。
 
 ## 8. `manifest.toml` 完整欄位
@@ -701,6 +702,9 @@ telemetry = ["disk.space", "disk.io"]          # 權限仍以這份清單為準�
 [permissions.telemetry_by_mode]
 disk-space = ["disk.space"]                    # 鍵是 mode 的選項值
 
+[permissions.telemetry_hidden_at.all]          # 選填：mode = "all" 時，某些尺寸看不到的頻道
+"disk.io" = ["small_2x2"]
+
 [[config]]
 key = "mode"
 label = "模式"
@@ -730,6 +734,8 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   沒有列出的模式（上例的 `disk-io`、`all`）沿用整份 `telemetry`；設定裡還沒有 `mode` 時以它的 `default` 判斷。
   這個區段不會擴大權限：鍵必須是 `mode` 的選項，頻道必須已寫在 `telemetry`，否則 `wgt verify` 失敗。
   其他小工具也在用的頻道照樣會採集，你的小工具仍可能在別的模式收到有權限的資料。
+- **`[permissions.telemetry_hidden_at.<mode>]`**：`頻道 = [尺寸]`，宿主在這些尺寸不為這張卡片採集該頻道
+  （例如小卡片放不下程式排行）。只列出任何設定下都看不到的組合；同樣只影響採集，不改變權限。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫不列出標成 `legacy` 的 `mode` 選項；
   設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
 - **`visible_when`**（`[[config]]` 與 `[[actions]]`）：`key` 是同一份 Manifest 已宣告的設定；`equals`（單一值）與

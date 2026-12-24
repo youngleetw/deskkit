@@ -7,12 +7,10 @@ use deskkit_sdk::{FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNo
 use crate::history::{Day, weekday_char};
 use crate::shared::{centered_text, column, row};
 
-/// 直條的寬度 (DIP)：一條 `[bar]` 的固定寬度。
-///
-/// 並排幾條可以更寬，但邊緣落在像素之間時會露出接縫，圓頭也讓頂端不平；一條則在任何縮放比例都平整。
-const BAR_DIP: f32 = 3.0;
-/// 最矮的直條 (DIP)：引擎的 `[bar]` 至少這麼高，數量很少的日子以此代表。
-const MIN_COLUMN_DIP: f32 = 12.0;
+/// 直條的寬度 (DIP)，與計時的直條圖相同。
+const BAR_DIP: f32 = 8.0;
+/// 最矮的直條 (DIP)：有紀錄的日子一定看得見。
+const MIN_COLUMN_DIP: f32 = 4.0;
 
 /// 直條圖連同小標題與星期的高度；`height` 為最高的直條。
 #[must_use]
@@ -99,7 +97,7 @@ pub fn week_columns(
         let bar = if done == 0 {
             space(height + 2.0)
         } else {
-            let tall = (ratio(done, best) * height).max(MIN_COLUMN_DIP);
+            let tall = (ratio(done, best) * height).round().max(MIN_COLUMN_DIP);
             let color = if today {
                 SemanticColor::Accent
             } else {
@@ -148,8 +146,8 @@ pub fn week_columns(
 
 /// 一根 `height` 高的直條。
 fn solid_bar(height: f32, color: SemanticColor) -> UiNode {
-    // 引擎的 `[bar]` 高為字級的 1.25 倍，上下各留 1 DIP
-    let bar = value("[bar]", (height + 2.0) / 1.25, 400, color);
+    // `[col]` 高為字級的 1.25 倍，上下各留 1 DIP
+    let bar = value("[col]", (height + 2.0) / 1.25, 400, color);
     column(0.0, vec![bar]).with_width(BAR_DIP)
 }
 
@@ -182,7 +180,7 @@ mod tests {
     use super::*;
     use deskkit_sdk::FlatNodeKind;
 
-    /// 每天只有一條 `[bar]`：任何縮放比例都是平整的一塊，不會有接縫。
+    /// 每天只有一條 `[col]`：任何縮放比例都是平整的一塊，不會有接縫。
     #[test]
     fn week_columns_are_single_flat_bars() {
         let week: [Day; 7] = std::array::from_fn(|i| Day {
@@ -194,7 +192,7 @@ mod tests {
         let bars: Vec<SemanticColor> = flat
             .iter()
             .filter_map(|n| match &n.kind {
-                FlatNodeKind::Text { content, color, .. } if content == "[bar]" => Some(*color),
+                FlatNodeKind::Text { content, color, .. } if content == "[col]" => Some(*color),
                 _ => None,
             })
             .collect();

@@ -107,6 +107,8 @@ pub struct ToastRequest {
     pub attribution: String,
     /// 只進通知中心、不跳出橫幅、無音效
     pub passive: bool,
+    /// 照常跳出橫幅，但沒有音效
+    pub silent: bool,
     /// 通知中心裡的這則通知在這個時間（UNIX ms）自動移除（逾時後點了也沒有意義）
     pub expires_at_ms: u64,
     /// 同一個標籤的新通知取代舊的（每個小工具實例在通知中心最多留一則；最多 64 字元）
@@ -536,7 +538,7 @@ fn build_toast_xml(req: &ToastRequest) -> windows::core::Result<XmlDocument> {
             ],
             AlarmSound::Silent => &[("silent", "true")],
         },
-        None if req.passive => &[("silent", "true")],
+        None if req.passive || req.silent => &[("silent", "true")],
         None => &[],
     };
     if !sound.is_empty() {
@@ -614,6 +616,7 @@ mod tests {
             body: "<起床>".to_string(),
             attribution: "DeskKit · 鬧鐘".to_string(),
             passive: false,
+            silent: false,
             expires_at_ms: 1,
             tag: "t".to_string(),
             alarm,
@@ -656,6 +659,11 @@ mod tests {
         assert!(xml(&request(Some(alarm(AlarmSound::Silent)))).contains("silent=\"true\""));
         let plain = xml(&request(None));
         assert!(!plain.contains("scenario") && !plain.contains("<audio"));
+        let quiet = xml(&ToastRequest {
+            silent: true,
+            ..request(None)
+        });
+        assert!(quiet.contains("silent=\"true\"") && !quiet.contains("scenario"));
     }
 
     #[test]

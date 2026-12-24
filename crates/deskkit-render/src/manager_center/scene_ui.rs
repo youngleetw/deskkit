@@ -18,12 +18,12 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows_numerics::Vector2;
 
 use super::{
-    ButtonKind, CARD_PAD, CONTROL_H, CollapsibleGroup, GROUP_GAP, HitId, HitZone, InlineEditState,
-    MANAGER_RADIUS_DIP, ManagerColors, ManagerHostEvent, ManagerUiState, PageCtx, PendingModal,
-    ROW_H, ROW_H_CAPTION, SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SHEET_W, SheetGeom, TextStyle,
-    UNDO_REMOVAL_WINDOW, WindowRuntime, a11y, button_width, draw_mac_button, draw_ui_paragraph,
-    draw_ui_text, draw_ui_text_in, gallery_paint, inline_field, measure_wrapped_lines,
-    paint_sheet_backdrop, solid, stroke_inset_rounded,
+    ButtonKind, CARD_PAD, CONTROL_H, CollapsibleGroup, GROUP_GAP, GROUP_SCROLL_TOP, HitId, HitZone,
+    InlineEditState, MANAGER_RADIUS_DIP, ManagerColors, ManagerHostEvent, ManagerUiState, PageCtx,
+    PendingModal, ROW_H, ROW_H_CAPTION, SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SHEET_W,
+    SheetGeom, TextStyle, UNDO_REMOVAL_WINDOW, WindowRuntime, a11y, button_width, draw_mac_button,
+    draw_ui_paragraph, draw_ui_text, draw_ui_text_in, gallery_paint, inline_field,
+    measure_wrapped_lines, paint_sheet_backdrop, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 
@@ -330,6 +330,15 @@ fn row_controls_visible(ui: &ManagerUiState, i: usize) -> bool {
     hovered || focused
 }
 
+impl ManagerUiState {
+    /// 展開「情境」群組，並在下一次繪製時捲到那裡（系統匣「管理情境…」）。
+    pub(super) const fn reveal_scenes(&mut self) {
+        self.collapsed.scenes = false;
+        self.scroll_to_scenes = true;
+        self.animating = true;
+    }
+}
+
 /// 繪製「情境」群組（`R-27`），回傳群組底端（含群組間距）的 Y 座標。
 ///
 /// # Safety
@@ -339,6 +348,13 @@ pub(super) unsafe fn paint_scenes_group(
     ui: &mut ManagerUiState,
     y: f32,
 ) -> Result<f32, RenderError> {
+    if ui.scroll_to_scenes {
+        // 剛開啟時還沒收到情境清單，頁面高度不夠會捲不到定位：收到後再捲一次
+        ui.scroll_to_scenes = ui.scenes.revision == 0;
+        let target = (ui.content_scroll.current + y - GROUP_SCROLL_TOP).max(0.0);
+        ui.content_scroll.set(target);
+        ui.animating = true;
+    }
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         let top =

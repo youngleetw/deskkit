@@ -35,8 +35,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -47,8 +48,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
     SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -72,12 +74,17 @@ use deskkit_common::system_prefs::{
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED, setting_change_affects_appearance,
 };
 
-/// 把「系統設定改變」排進佇列；佇列裡已經有一個時不重複排入（連續廣播合併成一次重讀）。
-fn queue_settings_changed(queue: &RefCell<VecDeque<TrayCommand>>) {
+/// 把 `command` 排進佇列；佇列裡已經有一個時不重複排入（連續廣播合併成一次處理）。
+fn queue_once(queue: &RefCell<VecDeque<TrayCommand>>, command: TrayCommand) {
     let mut queue = queue.borrow_mut();
-    if !queue.contains(&TrayCommand::SystemSettingsChanged) {
-        queue.push_back(TrayCommand::SystemSettingsChanged);
+    if !queue.contains(&command) {
+        queue.push_back(command);
     }
+}
+
+/// 把「系統設定改變」排進佇列。
+fn queue_settings_changed(queue: &RefCell<VecDeque<TrayCommand>>) {
+    queue_once(queue, TrayCommand::SystemSettingsChanged);
 }
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
@@ -146,6 +153,8 @@ pub enum TrayCommand {
     PowerResumed,
     /// 偵測到外部電源/省電模式切換（`WM_POWERBROADCAST` + `PBT_APMPOWERSTATUSCHANGE`）
     PowerStatusChanged,
+    /// 系統時間被調整（`WM_TIMECHANGE`）：以時間預約的工作要重新對時
+    SystemTimeChanged,
     /// 偵測到 USB / 藍牙裝置插拔變動（`WM_DEVICECHANGE`），供無線週邊電量即時刷新
     DevicesChanged,
     /// Windows 詢問是否可以登出／關機（`WM_QUERYENDSESSION`）：立即寫入所有資料，但繼續執行
@@ -293,8 +302,8 @@ pub struct SystemTrayHost {
     wts_registered: bool,
     /// 上一次補註冊系統匣圖示的時間
     last_icon_attempt: Option<Instant>,
-    /// 圖示尚未註冊成功時暫存的通知（標題、內文、要求時間），圖示註冊後立即顯示（過時的捨棄）
-    pending_notification: Option<(String, String, Instant)>,
+    /// 圖示尚未註冊成功時暫存的通知（標題、內文、是否無聲、要求時間），圖示註冊後立即顯示（過時的捨棄）
+    pending_notification: Option<(String, String, bool, Instant)>,
     /// 「文字大小」、系統色與「動畫效果」變更事件的訂閱（`FP-23`；這些設定不一定廣播
     /// `WM_SETTINGCHANGE`）
     ui_settings_watch: Option<UiSettingsWatch>,
@@ -722,9 +731,9 @@ impl SystemTrayHost {
             let added = add_tray_icon(self.hwnd, self.custom_icon);
             (*self.state_ptr).icon_added.set(added);
             if added {
-                if let Some((title, body, at)) = self.pending_notification.take() {
+                if let Some((title, body, silent, at)) = self.pending_notification.take() {
                     if at.elapsed() <= PENDING_NOTIFICATION_TTL {
-                        let _ = self.show_notification_inner(&title, &body);
+                        let _ = self.show_notification_inner(&title, &body, silent);
                     }
                 }
             }
@@ -735,20 +744,27 @@ impl SystemTrayHost {
     /// 顯示一則系統通知（Windows 11 以通知橫幅呈現；遵守「專注輔助」與首次登入安靜時段）。
     /// 使用者點擊通知會開啟管理中心。系統匣圖示尚未註冊時先暫存，註冊成功後再顯示。
     pub fn show_notification(&mut self, title: &str, body: &str) -> bool {
-        self.show_notification_for(title, body, None)
+        self.show_notification_for(title, body, false, None)
     }
 
     /// 同 [`Self::show_notification`]，但點擊通知開啟管理中心的「軟體更新」（`FP-24`）。
     pub fn show_update_notification(&mut self, title: &str, body: &str) -> bool {
         self.set_notification_target(true, None);
-        self.show_notification_inner(title, body)
+        self.show_notification_inner(title, body, false)
     }
 
     /// 顯示一則系統通知；`target` 不為 `None` 時，使用者點擊通知會產生
     /// [`TrayCommand::NotificationClicked`]（只記得最近一則的目標，小工具通知的備援，`FP-34`）。
-    pub fn show_notification_for(&mut self, title: &str, body: &str, target: Option<u64>) -> bool {
+    /// `silent` 為 `true` 時不播放通知音效。
+    pub fn show_notification_for(
+        &mut self,
+        title: &str,
+        body: &str,
+        silent: bool,
+        target: Option<u64>,
+    ) -> bool {
         self.set_notification_target(false, target);
-        self.show_notification_inner(title, body)
+        self.show_notification_inner(title, body, silent)
     }
 
     /// 記下最近一則通知被點擊時要做什麼：開啟「軟體更新」，或交回小工具通知的點擊目標。
@@ -760,11 +776,17 @@ impl SystemTrayHost {
         }
     }
 
-    fn show_notification_inner(&mut self, title: &str, body: &str) -> bool {
+    fn show_notification_inner(&mut self, title: &str, body: &str, silent: bool) -> bool {
         if !self.is_tray_active() {
-            self.pending_notification = Some((title.to_string(), body.to_string(), Instant::now()));
+            self.pending_notification =
+                Some((title.to_string(), body.to_string(), silent, Instant::now()));
             return false;
         }
+        let sound = if silent {
+            NIIF_NOSOUND
+        } else {
+            NOTIFY_ICON_INFOTIP_FLAGS::default()
+        };
         // SAFETY: `self.hwnd` 是本物件建立的有效系統匣視窗；結構在呼叫期間有效。
         unsafe {
             let mut nid = NOTIFYICONDATAW {
@@ -772,7 +794,7 @@ impl SystemTrayHost {
                 hWnd: self.hwnd,
                 uID: TRAY_UID,
                 uFlags: NIF_INFO,
-                dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+                dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME | sound,
                 ..Default::default()
             };
             copy_truncated_utf16(&mut nid.szInfoTitle, title);
@@ -1478,6 +1500,10 @@ unsafe extern "system" fn tray_wnd_proc(
                         .push_back(TrayCommand::PowerStatusChanged);
                 }
                 return LRESULT(1);
+            }
+            if msg == WM_TIMECHANGE {
+                queue_once(&state.queue, TrayCommand::SystemTimeChanged);
+                return LRESULT(0);
             }
             if msg == WM_DEVICECHANGE {
                 // DBT_DEVNODES_CHANGED = 0x0007

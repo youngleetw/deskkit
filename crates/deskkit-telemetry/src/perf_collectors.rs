@@ -11,12 +11,12 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deskkit_common::{
     CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
-    GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
-    ThermalZone, UNKNOWN_PCT,
+    GpuEngineUsage, GpuSnapshot, MemoryDetailSnapshot, PerformanceBatch, ProcessSample,
+    ProcessSnapshot, ThermalZone, UNKNOWN_PCT,
 };
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
@@ -46,15 +46,18 @@ const GPU_ADAPTER_CACHE_SECS: u64 = 60;
 /// `STATUS_INFO_LENGTH_MISMATCH`：`NtQuerySystemInformation` 緩衝區不足。
 const STATUS_INFO_LENGTH_MISMATCH: i32 = i32::from_ne_bytes(0xC000_0004_u32.to_ne_bytes());
 
+/// 開啟差值型計數器後先等這麼久再讀第一次：間隔太短的比率沒有意義。
+pub(crate) const RATE_BASELINE: Duration = Duration::from_millis(50);
+
 /// 延遲初始化狀態：頻道第一次取樣時才嘗試開啟，失敗後不再重試以免每秒重複付出開啟成本。
-enum Lazy<T> {
+pub(crate) enum Lazy<T> {
     Untried,
     Ready(T),
     Failed,
 }
 
 impl<T> Lazy<T> {
-    fn get_or_init(&mut self, init: impl FnOnce() -> Option<T>) -> Option<&mut T> {
+    pub(crate) fn get_or_init(&mut self, init: impl FnOnce() -> Option<T>) -> Option<&mut T> {
         if matches!(self, Self::Untried) {
             *self = init().map_or(Self::Failed, Self::Ready);
         }
@@ -210,6 +213,36 @@ struct CoreRow {
     performance_pct: f64,
 }
 
+/// 是否為全部處理器的合計列。多處理器群組時另有各群組的合計（`0,_Total`），不是同一件事。
+fn is_total_instance(name: &[u16]) -> bool {
+    name.iter().copied().eq("_Total".encode_utf16())
+}
+
+/// 目前時脈：基準時脈 × 效能百分比；任一項未知（0）時為 0。
+fn clock_mhz(base_mhz: f64, performance_pct: f64) -> u32 {
+    let mhz = (base_mhz * (performance_pct / 100.0)).clamp(0.0, 100_000.0);
+    u32::try_from(round_u64(mhz)).unwrap_or(0)
+}
+
+/// 全部處理器合計列的讀數；沒有回報的項目為 `None`。
+#[derive(Clone, Copy, Default)]
+struct TotalRow {
+    utility_pct: Option<f64>,
+    base_mhz: Option<f64>,
+    performance_pct: Option<f64>,
+}
+
+impl TotalRow {
+    /// （使用率、時脈）；讀不到使用率時為 `None`，讀不到時脈時時脈為 0。
+    fn reading(self) -> Option<(f32, u32)> {
+        let clock = clock_mhz(
+            self.base_mhz.unwrap_or(0.0),
+            self.performance_pct.unwrap_or(0.0),
+        );
+        Some((pct_f32(self.utility_pct?), clock))
+    }
+}
+
 /// 每邏輯處理器使用率與頻率查詢（PDH `\Processor Information(*)`）。
 struct CpuCoresQuery {
     query: PdhQuery,
@@ -218,6 +251,8 @@ struct CpuCoresQuery {
     performance: Option<PDH_HCOUNTER>,
     reader: PdhArrayReader,
     rows: Vec<CoreRow>,
+    /// 這一次查詢中全部處理器的合計
+    total: TotalRow,
 }
 
 impl CpuCoresQuery {
@@ -228,6 +263,7 @@ impl CpuCoresQuery {
         let performance = query.add(w!(r"\Processor Information(*)\% Processor Performance"));
         // 差值型計數器需先預採一次基線
         let _ = query.collect();
+        std::thread::sleep(RATE_BASELINE);
         Some(Self {
             query,
             utility,
@@ -235,15 +271,21 @@ impl CpuCoresQuery {
             performance,
             reader: PdhArrayReader::default(),
             rows: Vec::new(),
+            total: TotalRow::default(),
         })
     }
 
     fn sample(&mut self) -> Option<CpuCoresSnapshot> {
+        self.total = TotalRow::default();
         if !self.query.collect() {
             return None;
         }
         self.rows.clear();
         for item in self.reader.read(self.utility) {
+            if is_total_instance(item_name(item)) {
+                self.total.utility_pct = item_value(item);
+                continue;
+            }
             let (Some(key), Some(value)) = (parse_core_instance(item_name(item)), item_value(item))
             else {
                 continue;
@@ -263,6 +305,10 @@ impl CpuCoresQuery {
 
         if let Some(counter) = self.base_frequency {
             for item in self.reader.read(counter) {
+                if is_total_instance(item_name(item)) {
+                    self.total.base_mhz = item_value(item);
+                    continue;
+                }
                 let (Some(key), Some(value)) =
                     (parse_core_instance(item_name(item)), item_value(item))
                 else {
@@ -275,6 +321,10 @@ impl CpuCoresQuery {
         }
         if let Some(counter) = self.performance {
             for item in self.reader.read(counter) {
+                if is_total_instance(item_name(item)) {
+                    self.total.performance_pct = item_value(item);
+                    continue;
+                }
                 let (Some(key), Some(value)) =
                     (parse_core_instance(item_name(item)), item_value(item))
                 else {
@@ -289,12 +339,9 @@ impl CpuCoresQuery {
         let cores = self
             .rows
             .iter()
-            .map(|row| {
-                let mhz = (row.base_mhz * (row.performance_pct / 100.0)).clamp(0.0, 100_000.0);
-                CpuCoreSample {
-                    utility_pct: pct_f32(row.utility_pct),
-                    frequency_mhz: u32::try_from(round_u64(mhz)).unwrap_or(0),
-                }
+            .map(|row| CpuCoreSample {
+                utility_pct: pct_f32(row.utility_pct),
+                frequency_mhz: clock_mhz(row.base_mhz, row.performance_pct),
             })
             .collect();
         Some(CpuCoresSnapshot { cores })
@@ -697,6 +744,24 @@ impl GpuDetailQuery {
     }
 }
 
+/// 由細項整理出摘要：使用率為最忙的引擎（與工作管理員相同），視訊記憶體為整台電腦的用量。
+///
+/// 沒有任何引擎讀數是「未知」，不是閒置的 0%：回傳 `None`。
+pub(crate) fn gpu_summary(detail: &GpuDetailSnapshot) -> Option<GpuSnapshot> {
+    let busiest = detail
+        .engines
+        .iter()
+        .map(|engine| engine.utilization_pct)
+        .filter(|pct| pct.is_finite())
+        .reduce(f32::max)?;
+    Some(GpuSnapshot {
+        utilization_pct: busiest.clamp(0.0, 100.0),
+        vram_used_bytes: detail.dedicated_used_bytes,
+        vram_total_bytes: detail.dedicated_total_bytes,
+        adapter_name: detail.adapter_name.clone(),
+    })
+}
+
 /// 產生 PDH GPU 實例名稱中的 LUID 片段（小寫，例：`luid_0x00000000_0x0000c4d3`）。
 fn luid_instance_key(luid: LUID) -> String {
     format!(
@@ -1030,6 +1095,14 @@ impl PerformanceCollectors {
         }
     }
 
+    /// 最近一次 [`Self::sample_cpu_cores`] 中全部處理器的（使用率、時脈）。
+    pub(crate) fn cpu_total(&self) -> Option<(f32, u32)> {
+        match &self.cpu_cores {
+            Lazy::Ready(query) => query.total.reading(),
+            Lazy::Untried | Lazy::Failed => None,
+        }
+    }
+
     pub(crate) fn sample_processes(&mut self, perf: &mut PerformanceBatch) {
         if let Some(snapshot) = self.processes.sample() {
             perf.processes = Some(snapshot);
@@ -1052,6 +1125,14 @@ impl PerformanceCollectors {
             .gpu_detail
             .get_or_init(GpuDetailQuery::open)
             .and_then(GpuDetailQuery::sample);
+    }
+
+    /// 只有卡片要摘要、沒有卡片要細項時：同一個查詢，只發布摘要。
+    pub(crate) fn sample_gpu_summary(&mut self) -> Option<GpuSnapshot> {
+        self.gpu_detail
+            .get_or_init(GpuDetailQuery::open)
+            .and_then(GpuDetailQuery::sample)
+            .and_then(|detail| gpu_summary(&detail))
     }
 
     pub(crate) fn sample_memory_detail(perf: &mut PerformanceBatch) {
@@ -1104,6 +1185,28 @@ mod tests {
             deskkit_common::known_pct(snapshot.devices[1].active_pct),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn the_total_row_is_the_one_for_all_processors() {
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_total_instance(&wide("_Total")));
+        for other in ["0,_Total", "0,0", "", "_Total2"] {
+            assert!(!is_total_instance(&wide(other)), "{other}");
+        }
+        assert_eq!(TotalRow::default().reading(), None);
+        let row = TotalRow {
+            utility_pct: Some(37.5),
+            base_mhz: Some(3_600.0),
+            performance_pct: Some(125.0),
+        };
+        assert_eq!(row.reading(), Some((37.5, 4_500)));
+        // 讀不到效能百分比時不把基準時脈當成目前時脈
+        let unknown = TotalRow {
+            performance_pct: None,
+            ..row
+        };
+        assert_eq!(unknown.reading(), Some((37.5, 0)));
     }
 
     #[test]
@@ -1238,6 +1341,10 @@ mod tests {
                 .iter()
                 .all(|c| (0.0..=100.0).contains(&c.utility_pct))
         );
+
+        let (total, mhz) = collectors.cpu_total().expect("cpu total");
+        println!("[perf] 合計: {total:.1}% {mhz} MHz");
+        assert!((0.0..=100.0).contains(&total));
 
         let procs = perf.processes.as_ref().expect("process snapshot");
         println!(

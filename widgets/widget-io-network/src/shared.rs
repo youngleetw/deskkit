@@ -756,6 +756,27 @@ mod tests {
         assert_eq!([session.average(0), session.average(1)], [1_000, 100]);
     }
 
+    /// 三段更新速度與 Windows 省電模式（每 3 秒）：累計、平均、記錄時間與走勢長度都相同。
+    #[test]
+    fn every_update_rate_counts_the_same_time_and_bytes() {
+        for period_ms in [500, 1_000, 2_000, 3_000_u64] {
+            let mut flow = FlowHistory::default();
+            for beat in 0..=60_000 / period_ms {
+                flow.record(1_000_000 + beat * period_ms, 1_000, 100, None);
+            }
+            assert_eq!(flow.session.elapsed_ms, 60_000, "{period_ms}");
+            assert!((flow.session.total[0] - 60_000.0).abs() < 1.0);
+            assert_eq!(flow.session.average(0), 1_000);
+            assert_eq!(flow.slots.len(), HISTORY_LEN);
+
+            let mut short = FlowHistory::default();
+            for beat in 0..=12_000 / period_ms {
+                short.record(1_000_000 + beat * period_ms, 1_000, 100, None);
+            }
+            assert_eq!(short.slots.len(), 13, "{period_ms}");
+        }
+    }
+
     /// 累積滿 3 分鐘才有較長的走勢；點數固定，前面沒有資料的部分留白。
     #[test]
     fn long_chart_waits_for_three_minutes() {

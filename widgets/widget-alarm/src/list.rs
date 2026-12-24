@@ -149,6 +149,7 @@ impl<'a> View<'a> {
                     format!("{} {} 沒有響", self.day_name(at), self.clock_of(at)),
                     Warning,
                 ),
+                Note::InGame => (format!("{} 遊戲中沒有響", self.clock_of(at)), Warning),
                 Note::Unanswered => (format!("{} 響過，沒有回應", self.clock_of(at)), Secondary),
             });
         }
@@ -160,6 +161,7 @@ impl<'a> View<'a> {
     fn short_status(&self, alarm: &Alarm) -> Option<(&'static str, SemanticColor)> {
         match self.book.note(alarm.id) {
             Some((Note::Missed, _)) => Some(("沒有響", Warning)),
+            Some((Note::InGame, _)) => Some(("遊戲中", Warning)),
             Some((Note::Unanswered, _)) => Some(("沒有回應", Secondary)),
             None => self
                 .book
@@ -362,6 +364,7 @@ fn short(v: &View<'_>) -> Vec<UiNode> {
     };
     let (caption, color) = match v.book.note(alarm.id) {
         Some((Note::Missed, at)) => (format!("{} 沒有響", v.clock_of(at)), Warning),
+        Some((Note::InGame, _)) => ("遊戲中沒有響".to_string(), Warning),
         Some((Note::Unanswered, _)) => ("響過，沒有回應".to_string(), Secondary),
         None => match v.status(alarm) {
             Some(status) => status,

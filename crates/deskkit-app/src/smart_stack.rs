@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use deskkit_common::WidgetSize;
-use deskkit_desktop::{SmartStackGroup, WidgetPlacement};
+use deskkit_desktop::{RectI32, SmartStackGroup, WidgetPlacement};
 
 /// 一個堆疊最多幾個成員（與 macOS 相同的量級；太多時滾輪找不到想要的那一個）。
 pub const MAX_STACK_MEMBERS: usize = 10;
@@ -345,8 +345,57 @@ pub enum StackOpKind {
     Unstacked,
     /// 解散堆疊
     Dissolved,
-    /// 從桌面移除堆疊成員
+    /// 從桌面移除（堆疊成員或單獨的卡片）
     Removed,
+    /// 系統匣「重新排列小工具」
+    Rearranged,
+}
+
+/// 一張卡片的位置：顯示中的實例鍵、螢幕與矩形（實體像素）。
+pub type CardSpot = (String, String, RectI32);
+
+/// 「重新排列小工具」之前的桌面。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskBefore {
+    /// 當時的螢幕組合
+    pub monitor_fp: String,
+    /// 桌面上的每張卡片
+    pub cards: Vec<CardSpot>,
+    /// 版面檔中這個螢幕組合的位置（含暫時不在桌面上的小工具）
+    pub placements: Vec<WidgetPlacement>,
+}
+
+/// `key` 現在該回到哪一張卡片的位置：同一個實例，或同一個堆疊（期間可能換了顯示的成員）。
+pub fn spot_of<'a>(
+    cards: &'a [CardSpot],
+    stacks: &[SmartStackGroup],
+    key: &str,
+) -> Option<&'a CardSpot> {
+    cards.iter().find(|(id, ..)| id == key).or_else(|| {
+        let members = &stacks[stack_index_of(stacks, key)?].widget_ids;
+        cards.iter().find(|(id, ..)| members.contains(id))
+    })
+}
+
+/// 「重新排列小工具」之前記下全部卡片的位置。
+pub fn snapshot_rearrange(desk: DeskBefore, stacks: &[SmartStackGroup]) -> StackSnapshot {
+    let members = desk
+        .cards
+        .iter()
+        .flat_map(|(id, ..)| {
+            stack_index_of(stacks, id)
+                .map_or_else(|| vec![id.clone()], |i| stacks[i].widget_ids.clone())
+        })
+        .collect();
+    StackSnapshot {
+        kind: StackOpKind::Rearranged,
+        members,
+        groups: Vec::new(),
+        placements: Vec::new(),
+        enabled_entry: None,
+        desk: Some(desk),
+        op_id: 0,
+    }
 }
 
 /// 操作前的資料快照（一步復原用）：只記受影響的部分，其他堆疊在期間的變化（例如自動輪替）不會被蓋掉。
@@ -362,6 +411,8 @@ pub struct StackSnapshot {
     pub placements: Vec<WidgetPlacement>,
     /// 從桌面移除時：它在啟用清單中的位置與實例鍵
     pub enabled_entry: Option<(usize, String)>,
+    /// 重新排列之前的桌面；有它時復原只把卡片移回去，不經過 [`restore`]
+    pub desk: Option<DeskBefore>,
     /// 復原識別（`stack_ops::StackOps::notify` 填入操作完成後的版面世代）：提示與管理中心的「復原」
     /// 都帶著它，宿主只復原識別相同、而且之後沒有其他變更的那一個操作
     pub op_id: u64,
@@ -434,6 +485,7 @@ pub fn snapshot_before(
         groups,
         placements,
         enabled_entry,
+        desk: None,
     }
 }
 

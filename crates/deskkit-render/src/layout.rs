@@ -980,32 +980,19 @@ impl LayoutEngine {
                 second,
                 show_seconds,
                 minimal_face,
-            } => {
-                let style = Style {
-                    flex_grow: 1.0,
-                    size: Size {
-                        width: auto(),
-                        height: percent(1.0_f32),
-                    },
-                    min_size: Size {
-                        width: length(64.0_f32),
-                        height: length(64.0_f32),
-                    },
-                    ..Style::DEFAULT
-                };
-                self.tree
-                    .new_leaf_with_context(
-                        sized(style),
-                        Some(PrimitiveKind::AnalogClock {
-                            hour: (*hour).min(23),
-                            minute: (*minute).min(59),
-                            second: (*second).min(59),
-                            show_seconds: *show_seconds,
-                            minimal_face: *minimal_face,
-                        }),
-                    )
-                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
-            }
+            } => self
+                .tree
+                .new_leaf_with_context(
+                    sized(gauge_style(&node.style)),
+                    Some(PrimitiveKind::AnalogClock {
+                        hour: (*hour).min(23),
+                        minute: (*minute).min(59),
+                        second: (*second).min(59),
+                        show_seconds: *show_seconds,
+                        minimal_face: *minimal_face,
+                    }),
+                )
+                .map_err(|e| RenderError::Layout(format!("{e:?}"))),
             FlatNodeKind::ProgressBar {
                 label,
                 ratio,
@@ -3003,5 +2990,27 @@ mod tests {
         // 指定 60 寬就是 60 高，不會撐出所在的列；64 以上維持一般的最小高度
         assert!((ring(60.0).1 - 60.0).abs() < 0.01);
         assert!(ring(80.0).1 >= 63.9);
+    }
+    /// 指定寬度的小表盤與圓環一樣是正方形，不會高過 1×2、2×1 的內容區。
+    #[test]
+    fn a_narrow_clock_face_is_a_fixed_square() {
+        let tree = UiNode::HStack {
+            gap: 0.0,
+            padding: 10.0,
+            children: vec![
+                UiNode::AnalogClock {
+                    hour: 10,
+                    minute: 9,
+                    second: 0,
+                    show_seconds: true,
+                    minimal_face: true,
+                }
+                .with_width(52.0),
+            ],
+        };
+        let frame = compute_layout_flat(&tree.to_flat_nodes(), 160.0, 72.0, &ApproxTextMeasurer)
+            .expect("layout");
+        let dial = &frame[0];
+        assert_eq!((dial.width, dial.height, dial.y), (52.0, 52.0, 10.0));
     }
 }

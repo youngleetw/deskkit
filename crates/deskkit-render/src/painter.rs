@@ -1076,6 +1076,16 @@ impl OffscreenFrame {
     }
 }
 
+/// 留在共用繪圖裝置上的一張圖（96 DPI）；只能畫在同一個裝置的內容上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuImage {
+    /// 像素寬度
+    pub width_px: u32,
+    /// 像素高度
+    pub height_px: u32,
+    pub(crate) bitmap: ID2D1Bitmap1,
+}
+
 /// WARP / 硬體離屏渲染器（供無頭 CI 自動化快照測試與本地視覺預覽輸出）。
 pub struct OffscreenRenderer {
     resources: PaintResourceCache,
@@ -1233,25 +1243,82 @@ impl OffscreenRenderer {
         packet: &RenderPacket,
         wallpaper: Option<&WallpaperBlurCache>,
     ) -> Result<OffscreenFrame, RenderError> {
+        self.prepare_under_glass(gpu, packet, wallpaper);
+        self.render_to_frame(gpu, packet, wallpaper)
+    }
+
+    fn prepare_under_glass(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) {
         let here = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
         let clear = here.filter(|_| card_palette(packet, here, None).blur < 0.999);
         if let (Some(all), Some(here)) = (wallpaper, clear) {
             self.resources.under_glass.prepare(gpu, all, here);
         }
-        self.render_to_frame(gpu, packet, wallpaper)
     }
 
     /// 將 [`RenderPacket`] 繪製至離屏 Direct2D Bitmap 並回讀 BGRA 像素緩衝區。
     ///
     /// # Errors
     /// 排版、繪製或 CPU 回讀失敗時回傳 [`RenderError`]。
-    #[allow(clippy::too_many_lines)]
     pub fn render_to_frame(
         &mut self,
         gpu: &SharedGpuDevice,
         packet: &RenderPacket,
         wallpaper: Option<&WallpaperBlurCache>,
     ) -> Result<OffscreenFrame, RenderError> {
+        self.render_with(gpu, packet, |resources, size, dpi, primitives| {
+            // SAFETY: `capture_offscreen` 在有效的 `BeginDraw`/`EndDraw` 區間內呼叫繪製函式。
+            unsafe {
+                capture_offscreen(gpu, size.0, size.1, dpi, &mut |ctx| {
+                    draw_packet_into_context(ctx, gpu, resources, packet, primitives, wallpaper)
+                })
+            }
+        })
+    }
+
+    /// 與 [`Self::render_over_wallpaper`] 相同的圖，留在共用繪圖裝置上：不回讀像素，
+    /// 呼叫端的執行緒不必停下來等繪圖裝置畫完。
+    ///
+    /// # Errors
+    /// 排版或繪製失敗時回傳 [`RenderError`]。
+    pub fn render_over_wallpaper_on_gpu(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Result<GpuImage, RenderError> {
+        self.prepare_under_glass(gpu, packet, wallpaper);
+        self.render_with(gpu, packet, |resources, size, dpi, primitives| {
+            // SAFETY: `draw_offscreen` 在有效的 `BeginDraw`/`EndDraw` 區間內呼叫繪製函式。
+            let (_, bitmap) = unsafe {
+                draw_offscreen(gpu, size, (dpi, 96.0), &mut |ctx| {
+                    draw_packet_into_context(ctx, gpu, resources, packet, primitives, wallpaper)
+                })
+            }?;
+            Ok(GpuImage {
+                width_px: size.0,
+                height_px: size.1,
+                bitmap,
+            })
+        })
+    }
+
+    /// 排版後交給 `draw`（像素尺寸、DPI 與排好的原語）。
+    fn render_with<T>(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+        draw: impl FnOnce(
+            &mut PaintResourceCache,
+            (u32, u32),
+            f32,
+            &[DrawPrimitive],
+        ) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
         let dpi_scale = packet.dpi_scale.max(0.5);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let width_px = ((packet.width_dip + 2.0 * packet.outset_dip) * dpi_scale)
@@ -1280,12 +1347,7 @@ impl OffscreenRenderer {
         let resources = &mut self.resources;
         // 每張離屏圖互不相關，不沿用上一張的字色
         resources.held = InkMemory::default();
-        // SAFETY: `capture_offscreen` 在有效的 `BeginDraw`/`EndDraw` 區間內呼叫繪製函式。
-        unsafe {
-            capture_offscreen(gpu, width_px, height_px, dpi, &mut |ctx| {
-                draw_packet_into_context(ctx, gpu, resources, packet, &primitives, wallpaper)
-            })
-        }
+        draw(resources, (width_px, height_px), dpi, &primitives)
     }
 
     /// 離屏繪製一張桌面輕量提示（`--render-preview` 的驗證圖，`FP-69`）；含四周投影外擴邊。
@@ -1358,18 +1420,17 @@ impl OffscreenRenderer {
     }
 }
 
-/// 建立離屏目標位圖，呼叫 `draw` 繪製後回讀成 BGRA 像素。
+/// 建立離屏目標位圖（`dpi` 為繪製與位圖本身的 DPI），呼叫 `draw` 繪製後連同裝置內容回傳。
 ///
 /// # Safety
 /// `draw` 只能在傳入的裝置內容上繪製（呼叫期間位於 `BeginDraw`/`EndDraw` 區間內）。
-pub(crate) unsafe fn capture_offscreen(
+unsafe fn draw_offscreen(
     gpu: &SharedGpuDevice,
-    width_px: u32,
-    height_px: u32,
-    dpi: f32,
+    (width, height): (u32, u32),
+    dpi: (f32, f32),
     draw: &mut dyn FnMut(&ID2D1DeviceContext) -> Result<(), RenderError>,
-) -> Result<OffscreenFrame, RenderError> {
-    // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖與 CPU-read 暫存位圖，成對呼叫 `BeginDraw`/`EndDraw` 與 `Map`/`Unmap`。
+) -> Result<(ID2D1DeviceContext, ID2D1Bitmap1), RenderError> {
+    // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖，成對呼叫 `BeginDraw`/`EndDraw`。
     unsafe {
         let ctx = gpu
             .d2d_device
@@ -1381,25 +1442,22 @@ pub(crate) unsafe fn capture_offscreen(
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
-            dpiX: dpi,
-            dpiY: dpi,
+            dpiX: dpi.1,
+            dpiY: dpi.1,
             bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
             ..Default::default()
         };
-        let target_bmp = ctx
+        let target = ctx
             .CreateBitmap(
-                D2D_SIZE_U {
-                    width: width_px,
-                    height: height_px,
-                },
+                D2D_SIZE_U { width, height },
                 None,
                 0,
                 &raw const target_props,
             )
             .map_err(|e| classify_dx_error("CreateBitmap(target)", &e))?;
 
-        ctx.SetTarget(&target_bmp);
-        ctx.SetDpi(dpi, dpi);
+        ctx.SetTarget(&target);
+        ctx.SetDpi(dpi.0, dpi.0);
         ctx.BeginDraw();
 
         let draw_res = draw(&ctx);
@@ -1409,6 +1467,25 @@ pub(crate) unsafe fn capture_offscreen(
 
         draw_res?;
         end_res?;
+        ctx.SetTarget(None);
+        Ok((ctx, target))
+    }
+}
+
+/// 建立離屏目標位圖，呼叫 `draw` 繪製後回讀成 BGRA 像素。
+///
+/// # Safety
+/// `draw` 只能在傳入的裝置內容上繪製（呼叫期間位於 `BeginDraw`/`EndDraw` 區間內）。
+pub(crate) unsafe fn capture_offscreen(
+    gpu: &SharedGpuDevice,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+    draw: &mut dyn FnMut(&ID2D1DeviceContext) -> Result<(), RenderError>,
+) -> Result<OffscreenFrame, RenderError> {
+    // SAFETY: 繪製由呼叫端保證；成對呼叫 `Map`/`Unmap`，讀回的範圍在位圖之內。
+    unsafe {
+        let (ctx, target_bmp) = draw_offscreen(gpu, (width_px, height_px), (dpi, dpi), draw)?;
 
         let staging_props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -3129,7 +3206,9 @@ unsafe fn draw_radial_gauge(
         .map_or_else(|| (avail * 0.092).clamp(5.0, 12.0), |w| w.clamp(3.0, 18.0));
     let radius = ((avail - stroke_w) * 0.5 - 1.0).max(14.0);
     // 圓環內可容納文字的寬度與基準字級（支援小工具指定，預設約直徑 22%，FP-162）
-    let inner_width = (2.0 * (radius - stroke_w * 0.5) - 10.0).max(16.0);
+    // 40 DIP 以下的小圓環留白少一些，才放得下「40%」
+    let inner_margin = if avail <= 40.0 { 6.0 } else { 10.0 };
+    let inner_width = (2.0 * (radius - stroke_w * 0.5) - inner_margin).max(16.0);
     let value_font = value_font_size.filter(|s| s.is_finite()).map_or_else(
         || (avail * 0.22).clamp(13.0, 42.0),
         |s| s.clamp(deskkit_common::design::FONT_CAPTION_MIN_DIP, 56.0),
@@ -5723,6 +5802,45 @@ mod tests {
         }
     }
 
+    /// 裝置遺失後的重建順序：舊的合成目標還在時，新裝置無法接手同一個視窗；先釋放才行。
+    #[test]
+    fn a_new_device_can_take_over_a_window_only_after_the_old_surface_is_gone() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+        let old = SharedGpuDevice::new_warp().expect("old device");
+        let new = SharedGpuDevice::new_warp().expect("new device");
+        // SAFETY: 以系統內建類別建立隱藏視窗（沒有 WS_VISIBLE），測試結束前銷毀。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("hidden window");
+        // 沒有桌面合成的環境（部分 CI）建立不了任何表面：沒有東西可以比較
+        if let Ok(first) = WidgetSurface::attach(&old, hwnd, 100, 100) {
+            assert!(WidgetSurface::attach(&new, hwnd, 100, 100).is_err());
+            drop(first);
+            let second = WidgetSurface::attach(&new, hwnd, 100, 100);
+            assert!(second.is_ok(), "{:?}", second.err());
+        }
+        // SAFETY: 本測試建立的視窗。
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     #[test]
     fn single_line_toast_text_centres_its_em_box() {
         // `Z3`：行框（含下伸部）置中時字偏低；修正後 em 框的中心在框的正中
@@ -6068,6 +6186,58 @@ mod tests {
                     .expect("render");
                 assert!((0..4).all(|y| bare.pixel_bgra(60, y).expect("px").3 == 0));
             }
+        }
+    }
+
+    #[test]
+    fn a_picture_left_on_the_gpu_is_identical_to_the_read_back_one() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let ui = UiNode::VStack {
+            gap: 8.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::Text {
+                    content: "Apple 元件測試".to_string(),
+                    size: 13.0,
+                    weight: 600,
+                    color: SemanticColor::Primary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                },
+                UiNode::divider(),
+            ],
+        };
+        for scale in [1.0_f32, 1.72] {
+            let mut packet =
+                RenderPacket::from_tree(160.0, 160.0, scale, ThemeMode::Dark, (0, 0), &ui);
+            packet.outset_dip = 24.0;
+            let read = renderer
+                .render_over_wallpaper(&gpu, &packet, None)
+                .expect("frame");
+            let kept = renderer
+                .render_over_wallpaper_on_gpu(&gpu, &packet, None)
+                .expect("image");
+            assert_eq!(
+                (kept.width_px, kept.height_px),
+                (read.width_px, read.height_px)
+            );
+            // SAFETY: 位圖與裝置內容屬於同一個裝置；於 `BeginDraw`/`EndDraw` 區間內繪製。
+            let shown = unsafe {
+                capture_offscreen(&gpu, kept.width_px, kept.height_px, 96.0, &mut |ctx| {
+                    ctx.DrawBitmap(
+                        &kept.bitmap,
+                        None,
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                    Ok(())
+                })
+            }
+            .expect("copy");
+            assert!(shown.bgra_pixels == read.bgra_pixels, "{scale}");
         }
     }
 
