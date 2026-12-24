@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deskkit_battery::standard::{self, Field, ReportKind, Snapshot};
-use deskkit_battery::{Access, Bus, HidInterface, Host, Link, LinkError, LinkResult, PlaceId, registry};
+use deskkit_battery::{
+    Access, Bus, HidInterface, Host, Link, LinkError, LinkResult, PlaceId, registry,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiEnumDeviceInterfaces,
@@ -27,8 +29,8 @@ use windows::Win32::Foundation::{
     ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects};
@@ -56,7 +58,7 @@ const TALK_BUFFERS: u32 = 64;
 const MAX_INTERFACES: u32 = 512;
 
 /// 開啟一個 HID 集合；失敗（獨占、已拔除、沒有權限）為 `None`。
-fn open_path(path: &[u16], access: u32, overlapped: bool) -> Option<OwnedHandle> {
+pub(super) fn open_path(path: &[u16], access: u32, overlapped: bool) -> Option<OwnedHandle> {
     open_shared(path, access, overlapped, FILE_SHARE_READ | FILE_SHARE_WRITE)
 }
 
@@ -359,7 +361,7 @@ impl HidList {
 }
 
 /// 依序交出一類裝置介面的路徑與查詢容器識別的函式。
-fn for_each_interface(
+pub(super) fn for_each_interface(
     guid: GUID,
     mut visit: impl FnMut(&str, &[u16], &dyn Fn() -> Option<PlaceId>),
 ) {
