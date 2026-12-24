@@ -54,7 +54,44 @@ pub struct DailyForecastItem {
     pub low_c: Option<i32>,
     /// 當日最高降雨機率 (`0..=100`)
     pub rain_pct: Option<u8>,
+    /// 日出與日落（當地午夜起的分鐘數）；永晝或永夜時沒有
+    pub sun_minutes: Option<(u16, u16)>,
+    /// 當日最高紫外線指數（四捨五入整數）
+    pub uv_index: Option<u8>,
+    /// 當日總降水量（0.1 mm）
+    pub rain_tenths_mm: Option<u16>,
+    /// 當日最大風速（km/h）
+    pub wind_max_kmh: Option<u16>,
+    /// 當日最大陣風（km/h）
+    pub gust_max_kmh: Option<u16>,
 }
+
+/// 一個小時的預報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourlyForecastItem {
+    /// 氣溫（0.1°C）：曲線要平滑，不能只有整數
+    pub temp_tenths_c: Option<i32>,
+    /// 降雨機率 (`0..=100`)
+    pub rain_pct: Option<u8>,
+    /// WMO 天氣代碼
+    pub wmo_code: Option<u16>,
+}
+
+/// 逐時預報：從 `start_min` 起每小時一筆，中間不跳號。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HourlyForecast {
+    /// 第一筆的時間（UNIX Epoch 起的分鐘數）
+    pub start_min: i64,
+    /// 該城市相對 UTC 的分鐘偏移
+    pub utc_offset_min: i32,
+    /// 逐時資料（最多 [`HOURLY_COUNT`] 筆）
+    pub items: Vec<HourlyForecastItem>,
+}
+
+/// 預報天數。
+pub const FORECAST_DAYS: usize = 10;
+/// 逐時預報的筆數：現在起 24 小時，加上兩次更新之間會過去的時間。
+pub const HOURLY_COUNT: usize = 26;
 
 /// 結構化即時天氣快照。只有目前氣溫一定有值；其餘欄位沒有取得時為 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,41 +112,91 @@ pub struct WeatherLiveState {
     pub today_high_c: Option<i32>,
     /// 今日最低溫（°C）
     pub today_low_c: Option<i32>,
-    /// 未來數日預報（最多 5 天）
+    /// 海平面氣壓（hPa）
+    pub pressure_hpa: Option<u16>,
+    /// 目前陣風（km/h）
+    pub gust_kmh: Option<u16>,
+    /// 風向（度，`0..360`，風的來向）
+    pub wind_dir_deg: Option<u16>,
+    /// 能見度（公尺）
+    pub visibility_m: Option<u16>,
+    /// 目前是不是白天（夜間的晴天不畫太陽）
+    pub is_day: Option<bool>,
+    /// 逐時預報；沒有取得時為空
+    pub hourly: HourlyForecast,
+    /// 未來數日預報（最多 [`FORECAST_DAYS`] 天）
     pub daily: Vec<DailyForecastItem>,
 }
 
 impl WeatherLiveState {
     /// 編碼為供 `com.deskkit.weather` 設定通道使用之精簡單行字串：
-    /// `city|temp|feels|hum|wind|wmo|hi|lo|label,wmo,hi,lo,rain;...`；沒有取得的欄位留空。
+    /// `city|temp|feels|hum|wind|wmo|hi|lo|<每天>|<目前的其他數值>|<逐時的起點>|<逐時>`；沒有取得的欄位留空。
+    ///
+    /// - 每天：`label,wmo,hi,lo,rain,sunrise,sunset,uv,rain_tenths_mm,wind_max,gust_max;…`
+    /// - 目前的其他數值：`pressure,gust,wind_dir,visibility_m,is_day`（`1` 白天、`0` 夜間）
+    /// - 逐時的起點：`epoch_min,utc_offset_min`
+    /// - 逐時：`temp_tenths_c,rain,wmo;…`
+    ///
+    /// 新欄位一律接在後面：舊資料少了它們也照常讀取。全部填滿時約 1 KB（設定值上限 4 KB）。
     #[must_use]
     pub fn to_wire_string(&self) -> String {
         let safe_city = self.city.replace(['|', ';', '\n', '\r'], " ");
         let days = self
             .daily
             .iter()
-            .take(5)
+            .take(FORECAST_DAYS)
             .map(|d| {
                 let lbl = d.label.replace(['|', ';', ',', '\n', '\r'], " ");
                 format!(
-                    "{lbl},{},{},{},{}",
+                    "{lbl},{},{},{},{},{},{},{},{},{},{}",
                     field(d.wmo_code),
                     field(d.high_c),
                     field(d.low_c),
-                    field(d.rain_pct)
+                    field(d.rain_pct),
+                    field(d.sun_minutes.map(|(rise, _)| rise)),
+                    field(d.sun_minutes.map(|(_, set)| set)),
+                    field(d.uv_index),
+                    field(d.rain_tenths_mm),
+                    field(d.wind_max_kmh),
+                    field(d.gust_max_kmh)
                 )
             })
             .collect::<Vec<_>>()
             .join(";");
+        let hours = self
+            .hourly
+            .items
+            .iter()
+            .take(HOURLY_COUNT)
+            .map(|h| {
+                format!(
+                    "{},{},{}",
+                    field(h.temp_tenths_c),
+                    field(h.rain_pct),
+                    field(h.wmo_code)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let hours_from = if hours.is_empty() {
+            String::new()
+        } else {
+            format!("{},{}", self.hourly.start_min, self.hourly.utc_offset_min)
+        };
         format!(
-            "{safe_city}|{}|{}|{}|{}|{}|{}|{}|{days}",
+            "{safe_city}|{}|{}|{}|{}|{}|{}|{}|{days}|{},{},{},{},{}|{hours_from}|{hours}",
             self.temp_c,
             field(self.feels_like_c),
             field(self.humidity_pct),
             field(self.wind_kmh),
             field(self.wmo_code),
             field(self.today_high_c),
-            field(self.today_low_c)
+            field(self.today_low_c),
+            field(self.pressure_hpa),
+            field(self.gust_kmh),
+            field(self.wind_dir_deg),
+            field(self.visibility_m),
+            field(self.is_day.map(u8::from))
         )
     }
 }
@@ -135,10 +222,17 @@ pub fn fetch_live_weather_state(city: &str) -> Result<WeatherLiveState, String> 
     parse_open_meteo_forecast(&resolved_name, &body)
 }
 
-/// 目前天氣與 5 日預報的請求路徑。
+/// 目前天氣、逐時與每日預報的請求路徑；一次請求取得全部，對外只有座標。
 fn forecast_path(lat: f64, lon: f64) -> String {
+    const CURRENT: &str = "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,\
+         wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,visibility,is_day";
+    const HOURLY: &str = "temperature_2m,precipitation_probability,weather_code";
+    const DAILY: &str = "weather_code,temperature_2m_max,temperature_2m_min,\
+         precipitation_probability_max,precipitation_sum,sunrise,sunset,uv_index_max,\
+         wind_speed_10m_max,wind_gusts_10m_max";
     format!(
-        "/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=5"
+        "/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current={CURRENT}&hourly={HOURLY}\
+         &daily={DAILY}&timezone=auto&forecast_days={FORECAST_DAYS}&forecast_hours={HOURLY_COUNT}"
     )
 }
 
@@ -240,7 +334,14 @@ pub fn parse_open_meteo_forecast(city: &str, json_str: &str) -> Result<WeatherLi
                 .and_then(|column| column.get(day))
                 .and_then(Value::as_f64)
         };
-        for (day, date) in dates.into_iter().flatten().take(5).enumerate() {
+        let minutes = |key: &str, day: usize| {
+            daily
+                .get(key)
+                .and_then(|column| column.get(day))
+                .and_then(Value::as_str)
+                .and_then(minutes_of_day)
+        };
+        for (day, date) in dates.into_iter().flatten().take(FORECAST_DAYS).enumerate() {
             daily_items.push(DailyForecastItem {
                 label: if day == 0 {
                     "今天".to_string()
@@ -251,6 +352,16 @@ pub fn parse_open_meteo_forecast(city: &str, json_str: &str) -> Result<WeatherLi
                 high_c: value("temperature_2m_max", day).map(round_i32),
                 low_c: value("temperature_2m_min", day).map(round_i32),
                 rain_pct: value("precipitation_probability_max", day).and_then(percent),
+                // 永晝與永夜時服務回報相同的時刻：沒有日出日落可寫
+                sun_minutes: minutes("sunrise", day)
+                    .zip(minutes("sunset", day))
+                    .filter(|(rise, set)| rise < set),
+                uv_index: value("uv_index_max", day).and_then(uv_index),
+                rain_tenths_mm: value("precipitation_sum", day)
+                    .filter(|mm| *mm >= 0.0)
+                    .map(|mm| clamp_u16(mm * 10.0)),
+                wind_max_kmh: value("wind_speed_10m_max", day).map(clamp_u16),
+                gust_max_kmh: value("wind_gusts_10m_max", day).map(clamp_u16),
             });
         }
     }
@@ -265,8 +376,86 @@ pub fn parse_open_meteo_forecast(city: &str, json_str: &str) -> Result<WeatherLi
         wmo_code: now("weather_code").map(clamp_u16),
         today_high_c: today.and_then(|d| d.high_c),
         today_low_c: today.and_then(|d| d.low_c),
+        pressure_hpa: now("pressure_msl")
+            .filter(|hpa| (800.0..=1_100.0).contains(hpa))
+            .map(clamp_u16),
+        gust_kmh: now("wind_gusts_10m").map(clamp_u16),
+        wind_dir_deg: now("wind_direction_10m")
+            .filter(|deg| (0.0..=360.0).contains(deg))
+            .map(|deg| clamp_u16(deg) % 360),
+        visibility_m: now("visibility").filter(|m| *m >= 0.0).map(clamp_u16),
+        is_day: now("is_day").map(|v| v > 0.5),
+        hourly: parse_hourly(&root),
         daily: daily_items,
     })
+}
+
+/// 逐時預報；沒有這一段、時間無法解析時為空。
+fn parse_hourly(root: &Value) -> HourlyForecast {
+    let empty = HourlyForecast::default;
+    let Some(hourly) = root.get("hourly") else {
+        return empty();
+    };
+    let Some(times) = hourly.get("time").and_then(Value::as_array) else {
+        return empty();
+    };
+    let offset_secs = root
+        .get("utc_offset_seconds")
+        .and_then(Value::as_i64)
+        .filter(|s| s.abs() <= 18 * 3_600);
+    let Some((start, offset_secs)) = times
+        .first()
+        .and_then(Value::as_str)
+        .and_then(local_epoch_minutes)
+        .zip(offset_secs)
+    else {
+        return empty();
+    };
+    let value = |key: &str, hour: usize| {
+        hourly
+            .get(key)
+            .and_then(|column| column.get(hour))
+            .and_then(Value::as_f64)
+    };
+    let items = (0..times.len().min(HOURLY_COUNT))
+        .map(|hour| HourlyForecastItem {
+            temp_tenths_c: value("temperature_2m", hour).map(|c| round_i32(c * 10.0)),
+            rain_pct: value("precipitation_probability", hour).and_then(percent),
+            wmo_code: value("weather_code", hour).map(clamp_u16),
+        })
+        .collect();
+    let offset_min = offset_secs / 60;
+    HourlyForecast {
+        start_min: start - offset_min,
+        utc_offset_min: i32::try_from(offset_min).unwrap_or(0),
+        items,
+    }
+}
+
+/// `2026-12-24T08:05` 的時刻：當地午夜起的分鐘數。
+fn minutes_of_day(iso: &str) -> Option<u16> {
+    let (hour, minute) = iso.split_once('T')?.1.split_once(':')?;
+    let (hour, minute) = (
+        hour.parse::<u16>().ok()?,
+        minute.get(..2)?.parse::<u16>().ok()?,
+    );
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+/// `2026-12-24T08:00` 換算為當地時間從 1970-01-01 起的分鐘數。
+fn local_epoch_minutes(iso: &str) -> Option<i64> {
+    let mut parts = iso.split_once('T')?.0.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // 以三月為一年之始，閏日落在年尾（Howard Hinnant 的 days_from_civil）
+    let year = if month <= 2 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + day_of_year - 719_468;
+    Some(days * 1_440 + i64::from(minutes_of_day(iso)?))
 }
 
 fn short_date_label(iso_date: &str) -> String {
@@ -289,6 +478,12 @@ fn round_i32(v: f64) -> i32 {
 fn percent(v: f64) -> Option<u8> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     (0.0..=100.0).contains(&v).then(|| v.round() as u8)
+}
+
+/// 紫外線指數；負值與不可能的大數值視為未知。
+fn uv_index(v: f64) -> Option<u8> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (0.0..=30.0).contains(&v).then(|| v.round() as u8)
 }
 
 fn clamp_u16(v: f64) -> u16 {
@@ -450,8 +645,8 @@ mod tests {
         let wire = state.to_wire_string();
         assert_eq!(
             wire,
-            "台北|26|29|72|14|2|29|21|今天,2,29,21,10;05/02,61,25,20,85;\
-             05/03,0,31,22,0;05/04,3,27,22,;05/05,95,25,20,"
+            "台北|26|29|72|14|2|29|21|今天,2,29,21,10,,,,,,;05/02,61,25,20,85,,,,,,;\
+             05/03,0,31,22,0,,,,,,;05/04,3,27,22,,,,,,,;05/05,95,25,20,,,,,,,|,,,,||"
         );
     }
 
@@ -459,7 +654,7 @@ mod tests {
     fn missing_fields_stay_unknown_instead_of_invented() {
         let parse = |json: &str| parse_open_meteo_forecast("台北", json);
         let only_temp = parse(r#"{"current": {"temperature_2m": 26.4}}"#).expect("temperature");
-        assert_eq!(only_temp.to_wire_string(), "台北|26|||||||");
+        assert_eq!(only_temp.to_wire_string(), "台北|26||||||||,,,,||");
         assert_eq!(only_temp.daily, [] as [DailyForecastItem; 0]);
 
         // 沒有降雨機率、最高溫較短、最低溫整欄缺少：其他欄位照常
@@ -476,10 +671,102 @@ mod tests {
         .expect("partial");
         assert_eq!(
             partial.to_wire_string(),
-            "台北|-4|||||-1||今天,,-1,,;05/02,61,,,"
+            "台北|-4|||||-1||今天,,-1,,,,,,,,;05/02,61,,,,,,,,,|,,,,||"
         );
 
         assert!(parse(r#"{"current": {"relative_humidity_2m": 60}}"#).is_err());
+    }
+
+    /// 倫敦 2026-12-24 的實際回應（節錄兩天與三小時）。
+    const FULL: &str = r#"{
+        "utc_offset_seconds": 3600,
+        "current": {
+            "temperature_2m": 10.0, "relative_humidity_2m": 82, "apparent_temperature": 7.1,
+            "weather_code": 3, "wind_speed_10m": 14.4, "wind_direction_10m": 360,
+            "wind_gusts_10m": 30.6, "pressure_msl": 1022.9, "visibility": 70000.0, "is_day": 1
+        },
+        "hourly": {
+            "time": ["2026-12-24T09:00", "2026-12-24T10:00", "2026-12-24T11:00"],
+            "temperature_2m": [9.9, null, 10.6],
+            "precipitation_probability": [0, 101, 42],
+            "weather_code": [3, 3]
+        },
+        "daily": {
+            "time": ["2026-12-24", "2026-12-25"],
+            "weather_code": [3, 61],
+            "temperature_2m_max": [13.3, 14.1],
+            "temperature_2m_min": [9.9, 12.7],
+            "precipitation_probability_max": [2, 76],
+            "precipitation_sum": [0.00, 6.84],
+            "sunrise": ["2026-12-24T08:05", "2026-12-25T00:00"],
+            "sunset": ["2026-12-24T15:55", "2026-12-25T00:00"],
+            "uv_index_max": [0.55, -1],
+            "wind_speed_10m_max": [18.4, null],
+            "wind_gusts_10m_max": [40.0, 34.6]
+        }
+    }"#;
+
+    #[test]
+    fn hourly_sun_and_wind_details_are_read_from_the_same_answer() {
+        let state = parse_open_meteo_forecast("倫敦", FULL).expect("full");
+        // 2026-12-24 08:00 UTC = 20 811 天又 8 小時
+        assert_eq!(state.hourly.start_min, 20_811 * 1_440 + 8 * 60);
+        assert_eq!(state.hourly.utc_offset_min, 60);
+        assert_eq!(
+            state.to_wire_string(),
+            format!(
+                "倫敦|10|7|82|14|3|13|10|今天,3,13,10,2,485,955,1,0,18,40;\
+                 12/25,61,14,13,76,,,,68,,35|1023,31,0,65535,1|{},60|99,0,3;,,3;106,42,",
+                20_811 * 1_440 + 8 * 60
+            )
+        );
+        // 時間或時區缺少時不猜：沒有逐時預報，其他欄位照常
+        let without = FULL.replace("\"utc_offset_seconds\": 3600,", "");
+        let state = parse_open_meteo_forecast("倫敦", &without).expect("no offset");
+        assert_eq!(state.hourly.items.len(), 0);
+        assert_eq!(state.daily.len(), 2);
+    }
+
+    #[test]
+    fn a_full_answer_stays_small_and_bounded() {
+        let long = |value: &str| vec![value; 400].join(",");
+        let json = format!(
+            r#"{{"utc_offset_seconds": -34200, "current": {{"temperature_2m": -40, "apparent_temperature": -50,
+            "relative_humidity_2m": 100, "weather_code": 99, "wind_speed_10m": 118, "pressure_msl": 1022,
+            "wind_direction_10m": 359, "wind_gusts_10m": 188, "visibility": 24140}},
+            "hourly": {{"time": [{time}], "temperature_2m": [{temp}], "precipitation_probability": [{pct}], "weather_code": [{code}]}},
+            "daily": {{"time": [{time}], "weather_code": [{code}], "temperature_2m_max": [{temp}], "temperature_2m_min": [{temp}],
+            "precipitation_probability_max": [{pct}], "precipitation_sum": [{pct}], "sunrise": [{rise}], "sunset": [{time}],
+            "uv_index_max": [{uv}], "wind_speed_10m_max": [{pct}], "wind_gusts_10m_max": [{pct}]}}}}"#,
+            time = long("\"2026-12-24T19:59\""),
+            rise = long("\"2026-12-24T11:59\""),
+            temp = long("-40"),
+            pct = long("100"),
+            code = long("99"),
+            uv = long("11"),
+        );
+        let state = parse_open_meteo_forecast("長", &json).expect("long");
+        assert_eq!(state.daily.len(), FORECAST_DAYS);
+        assert_eq!(state.hourly.items.len(), HOURLY_COUNT);
+        let wire = state.to_wire_string();
+        // 版面檔的設定值上限是 4096 位元組
+        assert!(wire.len() < 1_200, "{}", wire.len());
+    }
+
+    #[test]
+    fn local_times_convert_to_minutes() {
+        assert_eq!(local_epoch_minutes("1970-01-01T00:01"), Some(1));
+        assert_eq!(
+            local_epoch_minutes("2024-02-29T00:00"),
+            Some(19_782 * 1_440)
+        );
+        assert_eq!(
+            local_epoch_minutes("2024-03-01T00:00"),
+            Some(19_783 * 1_440)
+        );
+        for bad in ["", "2026-12-24", "2026-13-01T00:00", "2026-12-24T24:00"] {
+            assert_eq!(local_epoch_minutes(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -495,6 +782,8 @@ mod tests {
                 .split(',')
                 .any(|v| v == "precipitation_probability_max")
         );
+        assert!(path.ends_with("&timezone=auto&forecast_days=10&forecast_hours=26"));
+        assert!(!path.contains(char::is_whitespace));
     }
 
     #[test]

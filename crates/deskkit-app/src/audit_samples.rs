@@ -243,12 +243,18 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         "com.deskkit.weather" => vec![weather_wire(
             now_ms,
             "台北|26|28|66|14|2|29|21",
+            "1013,31,45,16000",
             &[
-                (2, 29, 21, Some(20)),
-                (0, 31, 22, Some(0)),
+                (2, 29, 21, Some(40)),
+                (80, 27, 21, Some(70)),
                 (61, 25, 20, Some(85)),
                 (3, 27, 21, Some(35)),
                 (1, 29, 22, Some(10)),
+                (0, 30, 22, Some(0)),
+                (0, 31, 23, Some(0)),
+                (2, 30, 23, Some(20)),
+                (61, 27, 22, Some(60)),
+                (3, 26, 21, Some(30)),
             ],
         )],
         "com.deskkit.time" => vec![format!(
@@ -322,25 +328,65 @@ pub fn quotes_with_price_length(wire: &str, busy: bool) -> String {
     out
 }
 
-/// 天氣資料。`current` 為 `城市|氣溫|體感|濕度|風速|天氣代碼|最高|最低`，`days` 為今天起每天的
-/// （天氣代碼, 最高, 最低, 降雨機率）；日期以「今天」往後推算（本地時區），星期才會連續。
-fn weather_wire(now_ms: u64, current: &str, days: &[(u16, i32, i32, Option<u8>)]) -> String {
-    let offset_secs = i64::from(deskkit_connect::local_utc_offset_minutes()) * 60;
-    let today = (i64::try_from(now_ms / 1_000).unwrap_or(0) + offset_secs).div_euclid(86_400);
+/// 天氣資料。`current` 為 `城市|氣溫|體感|濕度|風速|天氣代碼|最高|最低`，`extra` 為 `氣壓|陣風|風向|能見度`
+/// （逗號分隔），`days` 為今天起每天的（天氣代碼, 最高, 最低, 降雨機率）；日期以「今天」往後推算
+/// （本地時區），星期才會連續。逐時的數值由當天的高低溫與降雨機率推得，與每天那幾列一致。
+fn weather_wire(
+    now_ms: u64,
+    current: &str,
+    extra: &str,
+    days: &[(u16, i32, i32, Option<u8>)],
+) -> String {
+    /// 一天之中的氣溫：0 為當天最低，10 為當天最高（下午兩點最熱）
+    const WARMTH: [i32; 24] = [
+        2, 2, 1, 1, 0, 0, 0, 1, 3, 5, 7, 8, 9, 10, 10, 9, 8, 7, 6, 5, 4, 4, 3, 3,
+    ];
+    /// 一天之中的降雨機率：為當天最高值的幾成
+    const WETNESS: [u32; 24] = [
+        2, 2, 1, 1, 1, 2, 2, 3, 3, 4, 5, 6, 8, 9, 10, 10, 9, 8, 7, 6, 5, 4, 3, 2,
+    ];
+    let offset_min = i64::from(deskkit_connect::local_utc_offset_minutes());
+    let now_min = i64::try_from(now_ms / 60_000).unwrap_or(0) + offset_min;
+    let today = now_min.div_euclid(1_440);
     let daily: Vec<String> = (today..)
         .zip(days)
-        .map(|(epoch_day, (code, high, low, rain))| {
-            let label = if epoch_day == today {
+        .enumerate()
+        .map(|(index, (epoch_day, (code, high, low, rain)))| {
+            let label = if index == 0 {
                 "今天".to_string()
             } else {
                 let (_, month, day) = crate::crash_recovery::civil_from_days(epoch_day);
                 format!("{month:02}/{day:02}")
             };
+            let tenths_mm = rain.map_or(0, |pct| u32::from(pct.saturating_sub(20)) * 2);
             let rain = rain.map(|pct| pct.to_string()).unwrap_or_default();
-            format!("{label},{code},{high},{low},{rain}")
+            let (rise, set) = (398 + index / 2, 1_028 + index / 2);
+            format!("{label},{code},{high},{low},{rain},{rise},{set},5,{tenths_mm},24,38")
         })
         .collect();
-    format!("weather_live_state = {current}|{}", daily.join(";"))
+    let first_hour = now_min.div_euclid(60);
+    let hours: Vec<String> = (first_hour..first_hour + 26)
+        .filter_map(|hour| {
+            let (_, high, low, rain) = *days.get(usize::try_from(hour / 24 - today).ok()?)?;
+            let of_day = usize::try_from(hour % 24).ok()?;
+            let temp_tenths = low * 10 + (high - low) * WARMTH[of_day];
+            let rain = u32::from(rain?) * WETNESS[of_day] / 10;
+            let code = match rain {
+                50.. if temp_tenths < 0 => 73,
+                50.. => 80,
+                25.. => 3,
+                _ => 2,
+            };
+            Some(format!("{temp_tenths},{rain},{code}"))
+        })
+        .collect();
+    format!(
+        "weather_live_state = {current}|{}|{extra},{}|{},{offset_min}|{}",
+        daily.join(";"),
+        u8::from((398..1_028).contains(&now_min.rem_euclid(1_440))),
+        first_hour * 60 - offset_min,
+        hours.join(";")
+    )
 }
 
 /// AI 用量資料：`v2|<宿主狀態>|<更新時間>|<服務>…`（格式見 `deskkit_connect` 的 `build_live_state`）。
@@ -764,12 +810,14 @@ fn weather() -> Vec<AuditSample> {
         sample("certain-rain").push(weather_wire(
             now,
             "乞拉朋齊國際機場|-28|-41|100|118|95|-19|-34",
-            &[(95, -19, -34, Some(100)); 5],
+            "1043,188,315,24140",
+            &[(95, -19, -34, Some(100)); 10],
         )),
         sample("stale").push(demo()).push(malformed),
         sample("negative").push(weather_wire(
             now,
             "諾里爾斯克|-28|-41|78|46|75|-19|-34",
+            "987,82,0,300",
             &[
                 (75, -19, -34, Some(100)),
                 (71, -21, -36, Some(90)),
@@ -784,6 +832,7 @@ fn weather() -> Vec<AuditSample> {
             .push(weather_wire(
                 now,
                 "巴格達國際機場|47|52|100|118|95|49|39",
+                "998,188,200,900",
                 &[
                     (95, 49, 39, Some(100)),
                     (0, 50, 40, Some(100)),
