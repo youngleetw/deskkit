@@ -1507,7 +1507,10 @@ mod tests {
         leases.want(&memory, &[], 12_000);
         // 處理器卡片捲出畫面後只剩記憶體的頻道
         leases.expire(11_000 + LEASE_IDLE_MS);
-        assert_eq!(preview_channels(), memory);
+        // 兩個模式共用的頻道（最耗資源的程式）保留原本的位置，只比對內容
+        let left = preview_channels();
+        assert_eq!(left.len(), memory.len(), "{left:?}");
+        assert!(memory.iter().all(|c| left.contains(c)), "{left:?}");
         drop(leases);
         assert!(preview_channels().is_empty(), "關閉後不留訂閱");
     }
