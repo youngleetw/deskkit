@@ -1400,7 +1400,25 @@ pub(crate) unsafe fn capture_offscreen(
 
         draw_res?;
         end_res?;
+        read_back(&ctx, &target_bmp, dpi)
+    }
+}
 
+/// 把畫好的位圖讀回成 BGRA 像素。
+///
+/// # Safety
+/// `ctx` 與 `bitmap` 屬於同一個裝置，且不在 `BeginDraw`/`EndDraw` 區間內。
+unsafe fn read_back(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    dpi: f32,
+) -> Result<OffscreenFrame, RenderError> {
+    // SAFETY: 建立同尺寸的 CPU 可讀位圖並複製；`Map`/`Unmap` 成對，只在其間讀取 `pitch × 高` 個位元組。
+    unsafe {
+        let D2D_SIZE_U {
+            width: width_px,
+            height: height_px,
+        } = bitmap.GetPixelSize();
         let staging_props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1424,7 +1442,7 @@ pub(crate) unsafe fn capture_offscreen(
             .map_err(|e| classify_dx_error("CreateBitmap(staging)", &e))?;
 
         staging
-            .CopyFromBitmap(None, &target_bmp, None)
+            .CopyFromBitmap(None, bitmap, None)
             .map_err(|e| classify_dx_error("CopyFromBitmap", &e))?;
 
         let mapped = staging

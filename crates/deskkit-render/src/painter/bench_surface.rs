@@ -8,8 +8,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows_numerics::Matrix3x2;
 
 use super::{
-    DirectWriteMeasurer, InkMemory, PaintResourceCache, card_heavier, draw_packet_into_context,
-    motion,
+    DirectWriteMeasurer, InkMemory, OffscreenFrame, PaintResourceCache, card_heavier,
+    draw_packet_into_context, motion, read_back,
 };
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::wallpaper::WallpaperBlurCache;
@@ -116,5 +116,21 @@ impl BenchSurface {
         std::mem::swap(&mut resources.held, &mut self.inks);
         self.still = drawn?.filter(|_| !moving.is_empty());
         Ok(())
+    }
+
+    /// 目前的畫面；同時等繪製全部完成。
+    ///
+    /// # Errors
+    /// 還沒畫過，或讀回失敗時回傳 [`RenderError`]。
+    pub fn pixels(&self) -> Result<OffscreenFrame, RenderError> {
+        let Some((ctx, bitmap)) = &self.target else {
+            return Err(RenderError::DeviceInit("bench card has no frame".into()));
+        };
+        // SAFETY: `draw_frame` 之外沒有進行中的繪製；兩者屬於同一個裝置。
+        unsafe {
+            let (mut dpi, mut dpi_y) = (96.0_f32, 96.0_f32);
+            ctx.GetDpi(&raw mut dpi, &raw mut dpi_y);
+            read_back(ctx, bitmap, dpi)
+        }
     }
 }
