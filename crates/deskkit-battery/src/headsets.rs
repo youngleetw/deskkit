@@ -696,9 +696,15 @@ pub fn entries() -> Vec<Entry> {
         .feat(0x03, Some((12, 128)));
     let stealth = Style::TurtleBeach;
     all.extend([
-        new((0x10F5, 0x224C), "Turtle Beach", "Stealth 600 Gen 3", stealth, turtle)
-            .observed()
-            .untested(),
+        new(
+            (0x10F5, 0x224C),
+            "Turtle Beach",
+            "Stealth 600 Gen 3",
+            stealth,
+            turtle,
+        )
+        .observed()
+        .untested(),
         new((0x38B1, 0x3419), "iKF", "V11 Pro 2.0", Style::IkfPro2, ikf)
             .observed()
             .untested(),
@@ -1220,10 +1226,10 @@ mod tests {
         body.extend_from_slice(&TOKEN);
         body.push(0xFF);
         body.extend_from_slice(json);
-        let mut stream = vec![0x05, 0x5D, body.len() as u8, 0x00];
+        let mut stream = vec![0x05, 0x5D, u8::try_from(body.len()).unwrap(), 0x00];
         stream.extend_from_slice(&body);
         let part = |bytes: &[u8]| {
-            let mut r = vec![0x07, bytes.len() as u8, 0x00];
+            let mut r = vec![0x07, u8::try_from(bytes.len()).unwrap(), 0x00];
             r.extend_from_slice(bytes);
             padded(&r, 62)
         };

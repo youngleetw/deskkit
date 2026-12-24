@@ -458,7 +458,10 @@ mod tests {
         let mut unsupported = Script::new()
             .expect_feature(&frame(0x1F, LEVEL))
             .fetch(0, &reply(5, 0x1F, LEVEL, 0));
-        assert_eq!(state(read_as(0x1532, 0x00C1, &mut unsupported)), State::Unfit);
+        assert_eq!(
+            state(read_as(0x1532, 0x00C1, &mut unsupported)),
+            State::Unfit
+        );
     }
 
     #[test]

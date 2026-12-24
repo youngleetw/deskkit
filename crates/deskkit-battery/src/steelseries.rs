@@ -115,9 +115,8 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
             }
             // 回覆的 0 也可能被當成開頭的 00 去掉，因此看原本的第一個位元組
             query_raw(link, &[0x40, 0xAA], |r| {
-                let level = match *r {
-                    [0, level @ 1..=4, ..] | [level, ..] => level,
-                    [] => return None,
+                let ([0, level @ 1..=4, ..] | [level, ..]) = *r else {
+                    return None;
                 };
                 (level <= 4).then(|| State::of(steps(level, 25, 4)))
             })
@@ -340,9 +339,7 @@ pub fn entries() -> Vec<Entry> {
     let nova_7 = Spot::page(0xFFC0).mi(3).both(0x00, LEN);
     let arctis_9 = Spot::vendor().mi(0).both(0x00, Some((31, 65)));
     let arctis_pro = Spot::vendor().mi(0).out(0x41, LEN06);
-    let nova_pro = Spot::vendor()
-        .mi(4)
-        .both(0x06, LEN06);
+    let nova_pro = Spot::vendor().mi(4).both(0x06, LEN06);
     let arctis_7 = |link_first| Style::Arctis7 { link_first };
     let nova = |in_steps| Style::Nova7 { in_steps };
     all.extend([
@@ -504,6 +501,7 @@ mod tests {
 
     #[test]
     fn switched_off_and_malformed_replies() {
+        type Decode = fn(&[u8]) -> Option<State>;
         assert_eq!(nova_5(&[0xB0, 2, 0, 50, 0]), Some(State::Away));
         assert_eq!(nova_7(&[0xB0, 3, 50, 0], false), Some(State::Away));
         assert_eq!(arctis_7_plus(&[0xB0, 1, 4, 0]), Some(State::Away));
@@ -517,14 +515,9 @@ mod tests {
                 .map(|s| matches!(s, State::Level(r) if r.percent.is_none())),
             Some(true)
         );
-        let decoders: [fn(&[u8]) -> Option<State>; 6] = [
-            arctis_7_plus,
-            arctis_9,
-            gamebuds,
-            nova_5,
-            nova_pro,
-            |r| nova_9(r, true),
-        ];
+        let decoders: [Decode; 6] = [arctis_7_plus, arctis_9, gamebuds, nova_5, nova_pro, |r| {
+            nova_9(r, true)
+        }];
         for decode in decoders {
             assert_eq!(decode(&[]), None);
             assert_eq!(decode(&[0xB0]), None);
