@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use deskkit_common::PromptKind;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetForegroundWindow, WM_CLOSE};
 
@@ -33,6 +34,12 @@ pub enum TextDialogKind {
     },
     /// 一般的單行文字
     Text {
+        /// 置中在這張卡片上（`HWND` 數值；0 = 滑鼠所在的螢幕）
+        card: isize,
+        /// 輸入框空白時的提示
+        placeholder: String,
+        /// 送出前的檢查
+        check: PromptKind,
         /// 標題
         title: String,
         /// 預填文字（全選）
@@ -176,12 +183,21 @@ fn run(kind: TextDialogKind, dark_mode: bool, link: &DialogLink) -> Option<Strin
             Some(validator),
         ),
         TextDialogKind::Text {
+            card,
+            placeholder,
+            check: _,
             title,
             initial,
             confirm,
         } => text_input_dialog_impl(
-            DialogPlace::OwnThread { center_on: 0, link },
-            &DialogText::plain(&title, &initial, &confirm),
+            DialogPlace::OwnThread {
+                center_on: card,
+                link,
+            },
+            &DialogText {
+                placeholder: &placeholder,
+                ..DialogText::plain(&title, &initial, &confirm)
+            },
             dark_mode,
             None,
         ),
