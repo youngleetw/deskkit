@@ -25,6 +25,7 @@ mod diagnostics;
 mod first_run_network;
 mod gallery_drop;
 mod glass_preview;
+mod gpu_recovery;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
@@ -230,7 +231,8 @@ struct ActiveWidget {
     size: WidgetSize,
     config_values: BTreeMap<String, String>,
     window: WidgetWindow,
-    surface: WidgetSurface,
+    /// GPU 重建後還沒補上時為 `None`（見 [`gpu_recovery`]）：略過繪製
+    surface: Option<WidgetSurface>,
     sandbox: SandboxedComponentWidget,
     diff_cache: FrameDiffCache,
     animator: WidgetAnimator,
@@ -2939,6 +2941,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // GPU 裝置遺失後重建失敗時不結束主迴圈：依退避重試
     let mut gpu_lost: Option<String> = None;
     let mut gpu_retry = RetryBackoff::new(GPU_RETRY_BASE, GPU_RETRY_MAX);
+    // 管理中心因為裝置遺失而關閉：重建後再打開
+    let mut manager_reopen = gpu_recovery::ManagerReopen::default();
 
     let mut gpu = SharedGpuDevice::new()?;
     let mut backdrop_sync = backdrop_sync::BackdropSync::new();
@@ -3307,7 +3311,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
                 WakeInput::active(
-                    gpu_lost.as_ref().map(|_| gpu_retry.next_due(now)),
+                    (gpu_lost.is_some() || gpu_recovery::any_missing(&widgets))
+                        .then(|| gpu_retry.next_due(now)),
                     WakeReason::GpuRetry,
                 ),
                 WakeInput::always(
@@ -3913,7 +3918,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     ) {
                                         desktop_owner = Some(owner);
                                     }
-                                    let (active_motion, _) = step_desktop_widgets_frame(
+                                    let (active_motion, device_lost) = step_desktop_widgets_frame(
                                         &gpu,
                                         &mut paint_resources,
                                         wallpaper.as_ref(),
@@ -3939,6 +3944,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut dummy_w,
                                         &mut dummy_d,
                                     );
+                                    // 裝置遺失：`ExitPending` 關閉管理中心，由主迴圈重建後再打開
+                                    if gpu_lost.is_none() {
+                                        gpu_lost = device_lost.or_else(|| {
+                                            gpu_recovery::retry_missing(
+                                                &gpu,
+                                                &mut widgets,
+                                                &mut gpu_retry,
+                                            )
+                                        });
+                                    }
                                     perf_report::note_manager_tick();
                                     if let Some(p) = perf.as_mut() {
                                         let _ = p.on_loop(Instant::now());
@@ -4316,7 +4331,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::ExitPending(pending) => {
                                     // 已交給更新程式（`FP-24`）時同樣立即關閉，讓宿主寫入資料並結束
-                                    *pending = updates.exit_requested()
+                                    *pending = gpu_lost.is_some()
+                                        || updates.exit_requested()
                                         || tray
                                             .as_ref()
                                             .is_some_and(SystemTrayHost::has_pending_exit)
@@ -5293,6 +5309,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                             }
                         }
+                        manager_reopen.wanted |= gpu_lost.is_some();
                         // 拖移不會留到管理中心關閉之後：收掉分身，剛放下的小工具立即顯示
                         {
                             let occupied = occupied_rects(&widgets, None);
@@ -5662,13 +5679,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             gpu_lost = Some(reason);
         }
         backdrop_sync.recheck_if_due(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
+        if gpu_lost.is_none() {
+            gpu_lost = gpu_recovery::retry_missing(&gpu, &mut widgets, &mut gpu_retry);
+        }
         if gpu_lost.is_some() && gpu_retry.due(Instant::now()) {
-            match rebuild_gpu_resources(opts, wallpaper_area, &mut backdrop_sync, &mut widgets) {
-                Ok((new_gpu, new_paint, new_wallpaper)) => {
+            match gpu_recovery::rebuild(opts, wallpaper_area, &mut backdrop_sync, &mut widgets) {
+                Ok(rebuilt) => {
                     // 提示的視窗與表面綁著舊裝置：先丟掉（下次顯示時重新建立）
                     stack_toast.toast.reset_gpu();
-                    gpu = new_gpu;
-                    paint_resources = new_paint;
+                    gpu = rebuilt.gpu;
+                    paint_resources = rebuilt.paint_resources;
                     // 新的繪圖資源快取沒有任何自訂字型：重新載入，否則卡片會悄悄退回系統字型
                     desktop_fonts_loaded = None;
                     sync_desktop_fonts(
@@ -5678,10 +5698,19 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         &mut desktop_fonts_loaded,
                         &mut widgets,
                     );
-                    wallpaper = new_wallpaper;
+                    wallpaper = rebuilt.wallpaper;
                     gpu_lost = None;
-                    gpu_retry.record_success();
-                    tracing::info!("GPU 裝置與所有小工具表面已重建");
+                    if gpu_recovery::any_missing(&widgets) {
+                        // 只剩幾張卡片還沒有表面：依退避時間補上
+                        let _ = gpu_retry.record_failure(Instant::now());
+                    } else {
+                        gpu_retry.record_success();
+                    }
+                    if manager_reopen.take(Instant::now()) {
+                        open_manager_on_start = true;
+                        deskkit_desktop::runtime_loop::wake_ui_thread();
+                    }
+                    tracing::info!("GPU 裝置與小工具表面已重建");
                 }
                 Err(err) => {
                     let wait = gpu_retry.record_failure(Instant::now());
@@ -5917,30 +5946,6 @@ fn apply_backdrop_command(cmd: TrayCommand, t: &mut BackdropTargets<'_>) {
         t.widgets,
         t.monitors,
     );
-}
-
-/// GPU 裝置遺失後重建共用裝置、繪圖資源、自模糊桌布與所有小工具表面。
-fn rebuild_gpu_resources(
-    opts: &CliOptions,
-    wallpaper_area: RectI32,
-    backdrop_sync: &mut backdrop_sync::BackdropSync,
-    widgets: &mut [ActiveWidget],
-) -> Result<(
-    SharedGpuDevice,
-    PaintResourceCache,
-    Option<WallpaperBlurCache>,
-)> {
-    let gpu = SharedGpuDevice::new()?;
-    let paint_resources = PaintResourceCache::new(&gpu);
-    // 舊的桌布屬於遺失的裝置，不能沿用
-    let wallpaper = backdrop_sync.build(opts, &gpu, wallpaper_area, None);
-    for w in widgets {
-        let (surface_w, surface_h) = w.window.surface_size_px();
-        w.surface = WidgetSurface::attach(&gpu, w.window.hwnd(), surface_w, surface_h)?;
-        w.diff_cache = FrameDiffCache::default();
-        w.dirty = true;
-    }
-    Ok((gpu, paint_resources, wallpaper))
 }
 
 /// 單幀桌面小工具互動、磁吸落點預覽、彈簧歸位、遙測同步與繪製核心。
@@ -6262,7 +6267,9 @@ fn step_desktop_widgets_frame(
         update_stack_visual(w, frame_now);
 
         if let Some(resize) = w.window.take_pending_resize() {
-            let _ = w.surface.resize(gpu, resize.width_px, resize.height_px);
+            if let Some(surface) = w.surface.as_mut() {
+                let _ = surface.resize(gpu, resize.width_px, resize.height_px);
+            }
             w.monitor = monitor_id_for_window(w.window.hwnd());
             w.dirty = true;
         }
@@ -11298,7 +11305,7 @@ fn mount_widget(
         size,
         config_values,
         window,
-        surface,
+        surface: Some(surface),
         sandbox,
         diff_cache: FrameDiffCache::default(),
         animator,
@@ -12196,7 +12203,9 @@ fn move_widget_to(
         w.glide = None;
         w.window.move_to(target);
         let (surface_w, surface_h) = w.window.surface_size_px();
-        let _ = w.surface.resize(gpu, surface_w, surface_h);
+        if let Some(surface) = w.surface.as_mut() {
+            let _ = surface.resize(gpu, surface_w, surface_h);
+        }
         w.diff_cache = FrameDiffCache::default();
         w.dirty = true;
     } else if let Some(glide) = (!deskkit_common::system_prefs::reduce_motion())
@@ -12664,6 +12673,10 @@ fn render_dirty_widgets(
             tile_images: launcher_host::tile_images(w),
         };
 
+        // 還沒補上表面：動畫與內容照常推進，補上時整張重繪
+        let Some(surface) = w.surface.as_mut() else {
+            continue;
+        };
         let draw_started = Instant::now();
         // 懸停、進場等互動動畫每一幀都改變整張卡片，分開畫沒有好處
         let moving = if show_outgoing || w.animator.wants_vsync() {
@@ -12671,9 +12684,7 @@ fn render_dirty_widgets(
         } else {
             w.animator.moving_nodes()
         };
-        let prims = w
-            .surface
-            .draw_frame(gpu, resources, &packet, wallpaper, moving)?;
+        let prims = surface.draw_frame(gpu, resources, &packet, wallpaper, moving)?;
         draw_us_out.push(u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0));
         // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
         w.window
