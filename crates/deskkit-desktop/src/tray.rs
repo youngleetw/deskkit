@@ -661,8 +661,8 @@ impl SystemTrayHost {
         }
     }
 
-    /// 只取出符合條件的指令，其餘留在佇列（順序不變）。管理中心開啟期間用它先處理鎖定、睡眠等
-    /// 系統狀態指令；其他指令等管理中心關閉後由主迴圈照常處理。
+    /// 只取出符合條件的指令，其餘留在佇列（順序不變）。管理中心開啟期間用它處理大部分指令；
+    /// 結束與登出留著，等管理中心關閉後由主迴圈處理。
     pub fn drain_matching(&mut self, wanted: impl Fn(&TrayCommand) -> bool) -> Vec<TrayCommand> {
         self.rearm_wallpaper_watch(&wanted);
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。

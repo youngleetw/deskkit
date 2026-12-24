@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use deskkit_desktop::{BackdropMode, MonitorDescriptor, RectI32, TrayCommand};
+use deskkit_desktop::{BackdropMode, MonitorDescriptor, RectI32};
 use deskkit_render::{SharedGpuDevice, WallpaperBlurCache};
 
 use crate::wake_plan::{WakeInput, WakeReason};
@@ -15,17 +15,6 @@ use crate::{ActiveWidget, CliOptions, invalidate_all_widgets, primary_monitor_wo
 const RECHECK_AFTER: Duration = Duration::from_secs(4);
 /// 桌布的模糊程度。
 const BLUR_SIGMA: f32 = 28.0;
-
-/// 需要更新玻璃的系統通知；管理中心開著時也要立即處理。
-#[must_use]
-pub const fn is_backdrop_command(cmd: TrayCommand) -> bool {
-    matches!(
-        cmd,
-        TrayCommand::WallpaperChanged
-            | TrayCommand::DesktopKeyChanged
-            | TrayCommand::DisplayTopologyChanged
-    )
-}
 
 /// 卡片目前是依哪一種狀態畫的，以及何時再確認桌布。
 pub struct BackdropSync {
@@ -174,22 +163,6 @@ impl BackdropSync {
 mod tests {
     use super::*;
     use crate::wake_plan::next_wait;
-
-    #[test]
-    fn wallpaper_and_display_changes_are_taken_while_the_manager_is_open() {
-        let queue = [
-            TrayCommand::WallpaperChanged,
-            TrayCommand::OpenManager,
-            TrayCommand::DesktopKeyChanged,
-            TrayCommand::DisplayTopologyChanged,
-            TrayCommand::Quit,
-        ];
-        let later: Vec<TrayCommand> = queue
-            .into_iter()
-            .filter(|c| !is_backdrop_command(*c))
-            .collect();
-        assert_eq!(later, vec![TrayCommand::OpenManager, TrayCommand::Quit]);
-    }
 
     #[test]
     fn a_new_wallpaper_is_checked_again_until_it_stops_changing() {

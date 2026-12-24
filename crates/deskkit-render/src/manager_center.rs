@@ -4244,6 +4244,16 @@ impl WindowRuntime<'_, '_> {
         (refresh || drop_undo || tab.is_some(), raise)
     }
 
+    /// [`Self::poll_desktop_request`]，並讓標題列跟上從系統匣或情境改變的主題。
+    fn follow_desktop(&mut self, hwnd: HWND) -> (bool, bool) {
+        let before = self.ui.theme;
+        let outcome = self.poll_desktop_request();
+        if self.ui.theme != before {
+            apply_dwm_chrome(hwnd, !matches!(self.ui.theme, ThemeMode::Light));
+        }
+        outcome
+    }
+
     /// 實例鍵目前在清單的第幾列。
     fn row_of(&self, instance_key: Option<&str>) -> Option<usize> {
         let key = instance_key?;
@@ -4275,7 +4285,7 @@ impl WindowRuntime<'_, '_> {
         }
         // 桌面小工具的拖移落點預覽、磁吸歸位、彈簧動畫與遙測刷新
         let desktop_busy = (self.on_event)(ManagerHostEvent::DesktopTick);
-        let (desktop_changed, raise) = self.poll_desktop_request();
+        let (desktop_changed, raise) = self.follow_desktop(hwnd);
         self.poll_shelf_drag(hwnd);
         // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
         self.poll_install_request();
@@ -6277,11 +6287,8 @@ pub fn show_manager_center(
             // 在 `WndProc` 外執行系統模態挑選器：此時 `slot.runtime` 完全未被借用，且由計時器維持桌面小工具運作（A1）
             let pending_modal = slot.runtime.borrow_mut().pending_modal.take();
             if let Some(modal) = pending_modal {
-                // 桌面暫停中（隱藏、鎖定、睡眠）不必在對話框期間喚醒（`FP-11`）
-                let paused = slot.runtime.borrow_mut().desktop_paused();
-                if !paused {
-                    slot.ticks.begin(hwnd, modal_ticks::ModalLoop::Dialog);
-                }
+                // 桌面暫停中也要推進（系統匣的「顯示全部」、解鎖要能恢復），只是間隔拉長（`FP-11`）
+                slot.ticks.begin(hwnd, modal_ticks::ModalLoop::Dialog);
                 // 對話框期間可以在桌面上增刪小工具：以實例鍵記住對象，不用當時的索引
                 let modal_target = slot.runtime.borrow().modal_target(&modal);
                 match modal {
@@ -17194,6 +17201,35 @@ default = "true"
         slot.ticks.end(window.0);
         assert!(ticks.get() >= 4);
         assert_eq!(polls.get(), 0, "清單等對話框關閉、結果套用之前才更新");
+    }
+
+    #[test]
+    fn a_dialog_over_a_paused_desktop_ticks_slowly_until_it_is_shown_again() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let ui = ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_PACKAGES);
+        let ticks = Cell::new(0_u32);
+        let paused = Cell::new(true);
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            match event {
+                ManagerHostEvent::DesktopTick => {
+                    ticks.set(ticks.get() + 1);
+                    return !paused.get();
+                }
+                ManagerHostEvent::IdleWait { paused: slot, .. } => *slot = paused.get(),
+                _ => {}
+            }
+            false
+        };
+        let slot = stub_slot(&gpu, ui, &mut on_event);
+        let window = HiddenManager::new(&slot);
+        slot.ticks.begin(window.0, modal_ticks::ModalLoop::Dialog);
+        HiddenManager::system_loop(500);
+        assert_eq!(ticks.get(), 1, "暫停中不以動畫的節奏空轉");
+        // 系統匣的「顯示全部」：下一格處理後恢復
+        paused.set(false);
+        HiddenManager::system_loop(1_000);
+        slot.ticks.end(window.0);
+        assert!(ticks.get() >= 5, "{}", ticks.get());
     }
 
     #[test]

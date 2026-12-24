@@ -1,8 +1,8 @@
 //! 系統狀態指令（鎖定畫面、睡眠／喚醒、電源與裝置變動）的共用處理。
 //!
-//! 主迴圈每一輪、以及管理中心開啟期間的每個背景影格（`ManagerHostEvent::DesktopTick`）都呼叫
-//! [`apply_lifecycle_command`]：管理中心開著時鎖定畫面，小工具與遙測一樣會立即暫停，
-//! 不必等管理中心關閉。其他指令（開啟管理中心、切換主題、結束…）仍由主迴圈處理。
+//! 主迴圈每一輪、以及管理中心開啟期間的每個背景影格（`ManagerHostEvent::DesktopTick`）都經由
+//! `tray_commands` 呼叫 [`apply_lifecycle_command`]：管理中心開著時鎖定畫面，小工具與遙測一樣會
+//! 立即暫停，不必等管理中心關閉。
 
 #![forbid(unsafe_code)]
 
@@ -34,19 +34,6 @@ pub const fn quit_source(cmd: TrayCommand) -> Option<QuitSource> {
 #[must_use]
 pub const fn quit_may_install_update(source: QuitSource) -> bool {
     matches!(source, QuitSource::User)
-}
-
-/// 是否為兩個迴圈共用處理的系統狀態指令。
-#[must_use]
-pub const fn is_lifecycle_command(cmd: TrayCommand) -> bool {
-    matches!(
-        cmd,
-        TrayCommand::SessionLocked(_)
-            | TrayCommand::PowerSuspended
-            | TrayCommand::PowerResumed
-            | TrayCommand::PowerStatusChanged
-            | TrayCommand::DevicesChanged
-    )
 }
 
 /// 影響「是否暫停」的四個狀態。
@@ -197,20 +184,9 @@ mod tests {
 
     #[test]
     fn locking_while_the_manager_is_open_pauses_at_once() {
-        // 管理中心開著時佇列裡有：鎖定、開啟管理中心、結束。背景影格只取出鎖定，其他留給主迴圈
-        let queue = [
-            TrayCommand::SessionLocked(true),
-            TrayCommand::OpenManager,
-            TrayCommand::Quit,
-        ];
-        let (now, later): (Vec<TrayCommand>, Vec<TrayCommand>) =
-            queue.into_iter().partition(|c| is_lifecycle_command(*c));
-        assert_eq!(now, vec![TrayCommand::SessionLocked(true)]);
-        assert_eq!(later, vec![TrayCommand::OpenManager, TrayCommand::Quit]);
-
         let mut flags = PauseFlags::default();
         assert_eq!(
-            lifecycle_effect(now[0], &mut flags),
+            lifecycle_effect(TrayCommand::SessionLocked(true), &mut flags),
             Some(LifecycleEffect::SuspendWidgets)
         );
         assert!(flags.session_locked);
@@ -248,6 +224,9 @@ mod tests {
             Some(LifecycleEffect::RefreshTelemetry)
         );
         assert_eq!(lifecycle_effect(TrayCommand::Quit, &mut flags), None);
-        assert!(!is_lifecycle_command(TrayCommand::SessionEnding));
+        assert_eq!(
+            lifecycle_effect(TrayCommand::SessionEnding, &mut flags),
+            None
+        );
     }
 }

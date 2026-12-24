@@ -17,6 +17,7 @@ mod audit_samples;
 mod backdrop_sync;
 mod background;
 mod callback_timing;
+mod card_dialogs;
 mod crash_recovery;
 mod desktop_toast;
 mod diagnostics;
@@ -45,6 +46,7 @@ mod stack_ops;
 mod style_matrix;
 mod thumb_bench;
 mod thumbnails;
+mod tray_commands;
 mod updater;
 mod virtual_desktops;
 mod wake_plan;
@@ -100,8 +102,8 @@ use deskkit_desktop::{
     query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
     register_application_restart, register_ui_thread, request_running_instance_quit,
     resolve_effective_theme, sample_process_health, set_autostart, show_error_dialog,
-    show_note_input_dialog, spawn_waking_relay, wait_for_dwm_vsync, wait_for_instance_exit,
-    wait_for_ui_event, write_clipboard_text,
+    spawn_waking_relay, wait_for_dwm_vsync, wait_for_instance_exit, wait_for_ui_event,
+    write_clipboard_text,
 };
 use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
@@ -3173,6 +3175,50 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut swap_finish = (finish_swap_when_ready
         || (opts.apply.after_update && !opts.apply.exit_when_ready))
         .then(|| SwapFinish::new(Instant::now()));
+    // 卡片與系統匣開啟的文字輸入框（在自己的執行緒上顯示；管理中心開啟前後是同一個）
+    let mut card_dialogs = card_dialogs::CardDialogs::default();
+    // 系統匣指令會用到的狀態：主迴圈與管理中心開啟時的 `DesktopTick` 相同
+    macro_rules! desk_targets {
+        ($held:expr) => {
+            tray_commands::DeskTargets {
+                desk: BackdropTargets {
+                    opts,
+                    gpu: &gpu,
+                    sync: &mut backdrop_sync,
+                    wallpaper: &mut wallpaper,
+                    widgets: &mut widgets,
+                    widget_notes: &mut widget_notes,
+                    active_specs: &active_specs,
+                    monitors: &mut monitors,
+                    monitor_fp: &mut monitor_fp,
+                    icon_watcher: &icon_watcher,
+                    desktop_icons: &mut desktop_icons,
+                    persisted: &mut persisted,
+                    layout_path: &layout_path,
+                    last_unplaced_retry: &mut last_unplaced_retry,
+                },
+                flags: tray_commands::DeskFlags {
+                    hidden_all: &mut hidden_all,
+                    peeking: &mut peeking,
+                    locked: &mut locked,
+                    theme: &mut active_theme,
+                    session_locked: &mut session_locked,
+                    power_suspended: &mut power_suspended,
+                    fullscreen: last_suspended,
+                },
+                worker: &mut worker,
+                stack_toast: &mut stack_toast,
+                stack_ops: &mut stack_ops,
+                scenes: &mut scenes,
+                notifier: &mut notifier,
+                vd_guard: &mut vd_guard,
+                desktop_owner: &mut desktop_owner,
+                drop_preview: drop_preview.as_ref(),
+                dialogs: &mut card_dialogs,
+                held: $held,
+            }
+        };
+    }
 
     loop {
         if let Some(end) = deadline {
@@ -3450,6 +3496,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             open_manager_on_start = true;
         }
 
+        // 卡片與系統匣的文字輸入框：開啟並套用送出的內容（管理中心開著時由 `DesktopTick` 呼叫）
+        let dialog_effect = card_dialogs.poll(&mut card_dialogs::DialogTargets {
+            widgets: &mut widgets,
+            persisted: &persisted,
+            scenes: &mut scenes,
+            configs_dir: &configs_dir,
+            weather_tx: &weather_tx,
+        });
+        if dialog_effect.refresh_telemetry {
+            worker.trigger_refresh();
+        }
+
         // 小工具卡片上的右鍵選單：開啟、收取選擇並執行（管理中心開著時由 `DesktopTick` 呼叫同一段）
         let menu_effect = widget_menu.poll(
             SpawnContext {
@@ -3599,7 +3657,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         // 剛從桌面移除的小工具（管理中心的「復原」放回原位、原本的堆疊與順序）
                         let mut removed_instance: Option<RemovedInstance> = None;
                         // 管理中心開著時，桌面上的變更與要求經由它轉交
-                        let mut manager_link = widget_menu_host::ManagerLink::new(&persisted);
+                        let mut manager_link =
+                            widget_menu_host::ManagerLink::new(widget_menu_host::DeskNow {
+                                persisted: &persisted,
+                                locked,
+                                hidden_all,
+                            });
                         let mut gallery_drop = gallery_drop::GalleryDrop::default();
                         let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
                         let mut account_desk = accounts::AccountDesk::default();
@@ -3630,48 +3693,32 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &layout_path,
                                         );
                                     }
-                                    // 鎖定、睡眠與桌布、螢幕變更每個影格都處理（與主迴圈共用），
-                                    // 其餘指令留在佇列等管理中心關閉
-                                    let lifecycle = tray.as_mut().map_or_else(Vec::new, |t| {
-                                        t.drain_matching(|c| {
-                                            host_lifecycle::is_lifecycle_command(*c)
-                                                || backdrop_sync::is_backdrop_command(*c)
-                                        })
+                                    // 系統匣與系統狀態的指令照常處理（與主迴圈共用）；只有結束、登出與管理中心
+                                    // 自己查詢的指令留在佇列
+                                    let commands = tray.as_mut().map_or_else(Vec::new, |t| {
+                                        t.drain_matching(|c| !tray_commands::handled_elsewhere(*c))
                                     });
-                                    for cmd in lifecycle {
-                                        if backdrop_sync::is_backdrop_command(cmd) {
-                                            apply_backdrop_command(
-                                                cmd,
-                                                &mut BackdropTargets {
-                                                    opts,
-                                                    gpu: &gpu,
-                                                    sync: &mut backdrop_sync,
-                                                    wallpaper: &mut wallpaper,
-                                                    widgets: &mut widgets,
-                                                    widget_notes: &mut widget_notes,
-                                                    active_specs: &active_specs,
-                                                    monitors: &mut monitors,
-                                                    monitor_fp: &mut monitor_fp,
-                                                    icon_watcher: &icon_watcher,
-                                                    desktop_icons: &mut desktop_icons,
-                                                    persisted: &mut persisted,
-                                                    layout_path: &layout_path,
-                                                    last_unplaced_retry: &mut last_unplaced_retry,
-                                                },
-                                            );
-                                            continue;
-                                        }
-                                        host_lifecycle::apply_lifecycle_command(
+                                    for cmd in commands {
+                                        let request = tray_commands::apply_desk_command(
                                             cmd,
-                                            &mut host_lifecycle::LifecycleTargets {
-                                                widgets: &mut widgets,
-                                                worker: &mut worker,
-                                                hidden_all,
-                                                session_locked: &mut session_locked,
-                                                power_suspended: &mut power_suspended,
-                                                fullscreen: last_suspended,
-                                            },
+                                            &mut desk_targets!(gallery_drop.held()),
                                         );
+                                        if let Some(request) = request {
+                                            manager_link.request(request);
+                                        }
+                                        if cmd == TrayCommand::ResetLayout {
+                                            // 重新排列後放得下與放不下的可能改變
+                                            manager_link.refresh();
+                                        }
+                                    }
+                                    // 剛隱藏、鎖定或睡眠：桌面圖示監看一併暫停（與主迴圈相同）
+                                    let icons_paused = hidden_all
+                                        || session_locked
+                                        || power_suspended
+                                        || last_suspended;
+                                    if icons_paused != icon_watcher_paused {
+                                        icon_watcher_paused = icons_paused;
+                                        icon_watcher.set_paused(icons_paused);
                                     }
                                     backdrop_sync.recheck_if_due(
                                         opts,
@@ -3680,7 +3727,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut wallpaper,
                                         &mut widgets,
                                     );
-                                    // 管理中心開著時通知照常送出，點擊也照常處理
+                                    // 管理中心開著時通知照常送出
                                     notifier.tick(notifications::NotifyTick {
                                         now_ms: current_unix_ms(),
                                         registry: &registry,
@@ -3688,16 +3735,35 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
                                     });
-                                    let notification_clicks =
-                                        tray.as_mut().map_or_else(Vec::new, |t| {
-                                            t.drain_matching(|c| {
-                                                matches!(c, TrayCommand::NotificationClicked(_))
-                                            })
+                                    // 卡片與系統匣的文字輸入框（與主迴圈共用）
+                                    let dialog_effect =
+                                        card_dialogs.poll(&mut card_dialogs::DialogTargets {
+                                            widgets: &mut widgets,
+                                            persisted: &persisted,
+                                            scenes: &mut scenes,
+                                            configs_dir: &configs_dir,
+                                            weather_tx: &weather_tx,
                                         });
-                                    for cmd in notification_clicks {
-                                        if let TrayCommand::NotificationClicked(token) = cmd {
-                                            notifier.tray_clicked(token);
-                                        }
+                                    if dialog_effect.config_changed {
+                                        manager_link.refresh();
+                                    }
+                                    if dialog_effect.refresh_telemetry {
+                                        worker.trigger_refresh();
+                                    }
+                                    if let Some(tray_host) = tray.as_mut() {
+                                        tray_host.set_stack_undo(
+                                            stack_ops.last_undo_entry(Instant::now()).map(|e| {
+                                                (stack_ops::undo_label(e.kind), e.expires, e.op_id)
+                                            }),
+                                        );
+                                        tray_commands::sync_tray_menu(
+                                            tray_host,
+                                            (opts, &persisted),
+                                            (hidden_all, peeking, locked),
+                                            active_theme,
+                                            &mut scenes,
+                                            &mut tray_scene_rev,
+                                        );
                                     }
                                     manager_link.settings_page(
                                         widget_menu_host::poll_settings_requests(
@@ -3809,6 +3875,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     if hidden_all || session_locked || power_suspended {
                                         scenes.pause_upkeep(Instant::now());
                                         return drag_busy;
+                                    }
+                                    // `explorer.exe` 重新啟動後桌面宿主還沒建好：依退避重試
+                                    if let Some(owner) = vd_guard.tick(
+                                        Instant::now(),
+                                        virtual_desktops::GuardTargets {
+                                            widgets: &widgets,
+                                            drop_preview: drop_preview.as_ref(),
+                                            toast: &mut stack_toast.toast,
+                                            peeking,
+                                        },
+                                    ) {
+                                        desktop_owner = Some(owner);
                                     }
                                     let (active_motion, _) = step_desktop_widgets_frame(
                                         &gpu,
@@ -3924,7 +4002,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     can_switch,
                                     request,
                                 } => {
-                                    *request = manager_link.take(&persisted, can_switch);
+                                    *request = manager_link.take(
+                                        widget_menu_host::DeskNow {
+                                            persisted: &persisted,
+                                            locked,
+                                            hidden_all,
+                                        },
+                                        can_switch,
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::Refresh(slot) => {
@@ -3943,7 +4028,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     fresh.update = updates.view();
                                     fresh.notify = notifier.manager_view(&registry);
                                     *slot = Some(fresh);
-                                    manager_link.synced(&persisted);
+                                    manager_link.synced(widget_menu_host::DeskNow {
+                                        persisted: &persisted,
+                                        locked,
+                                        hidden_all,
+                                    });
                                     false
                                 }
                                 ManagerHostEvent::QueryUpdate(seen, slot) => {
@@ -4179,6 +4268,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         WakeReason::Update,
                                     ));
                                     inputs.push(WakeInput::always(scenes_due, WakeReason::Scenes));
+                                    inputs.push(WakeInput::always(
+                                        wake_plan::after_ms(now, vd_guard.wait_ms(now))
+                                            .filter(|_| !*paused),
+                                        WakeReason::VirtualDesktop,
+                                    ));
                                     inputs.push(WakeInput::always(
                                         wake_plan::after_ms(
                                             now,
@@ -5126,7 +5220,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut dummy_d,
                                         );
                                     }
-                                    manager_link.synced(&persisted);
+                                    manager_link.synced(widget_menu_host::DeskNow {
+                                        persisted: &persisted,
+                                        locked,
+                                        hidden_all,
+                                    });
                                     false
                                 }
                                 // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
@@ -5210,191 +5308,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             preview.hide();
                         }
                     }
-                    TrayCommand::ToggleHideAll => {
-                        hidden_all = !hidden_all;
-                        if hidden_all {
-                            // 隱藏全部時提示立即收起（不等淡出）
-                            stack_toast.toast.hide();
-                        }
-                        if hidden_all && peeking {
-                            peeking = false;
-                            stack_toast.set_peeking(false);
-                            for w in &mut widgets {
-                                w.window.set_peek_topmost(false);
-                            }
-                        }
-                        for w in &widgets {
-                            if hidden_all {
-                                w.window.hide();
-                            } else {
-                                w.window.show_no_activate();
-                            }
-                        }
-                        worker.set_suspended(
-                            hidden_all || session_locked || power_suspended || last_suspended,
-                        );
-                        if !hidden_all {
-                            wake_all_widgets(&mut widgets);
-                            worker.trigger_refresh();
-                        }
-                    }
-                    TrayCommand::TogglePeek => {
-                        if hidden_all {
-                            hidden_all = false;
-                            for w in &widgets {
-                                w.window.show_no_activate();
-                            }
-                            worker
-                                .set_suspended(session_locked || power_suspended || last_suspended);
-                            wake_all_widgets(&mut widgets);
-                            worker.trigger_refresh();
-                        }
-                        peeking = !peeking;
-                        stack_toast.set_peeking(peeking);
-                        for w in &mut widgets {
-                            w.window.set_peek_topmost(peeking);
-                            if peeking && w.animator.set_sonoma_faded(false) {
-                                w.dirty = true;
-                            }
-                        }
-                    }
-                    TrayCommand::ToggleLockLayout => {
-                        locked = !locked;
-                        for w in &mut widgets {
-                            w.window.set_locked(locked);
-                        }
-                        persisted.locked = locked;
-                        save_status::check_layout(persist::save_layout_debounced(
-                            &layout_path,
-                            &persisted,
-                        ));
-                    }
-                    TrayCommand::SetTheme(next_theme) => {
-                        persisted.theme = next_theme;
-                        persisted.theme_follows_system = false;
-                        active_theme = effective_theme(opts, &persisted);
-                        invalidate_all_widgets(&mut widgets);
-                        save_status::check_layout(persist::save_layout_debounced(
-                            &layout_path,
-                            &persisted,
-                        ));
-                    }
-                    TrayCommand::SetThemeAuto => {
-                        persisted.theme_follows_system = true;
-                        active_theme = effective_theme(opts, &persisted);
-                        invalidate_all_widgets(&mut widgets);
-                        save_status::check_layout(persist::save_layout_debounced(
-                            &layout_path,
-                            &persisted,
-                        ));
-                    }
-                    // 系統匣「復原…」（`FP-95`）：選單開啟時的操作識別，與提示上的「復原」相同的路徑
-                    // （`take_undo` 檢查操作識別；選單開著時已失效則說明「無法復原」）
-                    TrayCommand::UndoStackOp(op_id) => {
-                        if !locked {
-                            stack_ops.push(QueuedStackOp::Undo(op_id));
-                        }
-                    }
-                    TrayCommand::ResetLayout => {
-                        monitors = usable_monitors();
-                        monitor_fp = compute_topology_fingerprint(&monitors);
-                        desktop_icons = icon_watcher
-                            .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
-                            .0;
-                        let evicted = relayout_widgets_multi_monitor(
-                            &gpu,
-                            &mut widgets,
-                            &monitors,
-                            &desktop_icons,
-                        );
-                        merge_widget_notes(&mut widget_notes, evicted, &widgets, &active_specs);
-                        // 下一輪主迴圈立即為尚未顯示的小工具重新找空位
-                        last_unplaced_retry = Instant::now()
-                            .checked_sub(UNPLACED_RETRY_INTERVAL)
-                            .unwrap_or_else(Instant::now);
-                        sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-                        // 重新排列是全新開始：暫時不在桌面上的小工具（安全模式暫停等）不保留舊位置，
-                        // 之後載入時與其他小工具一起找空位
-                        persisted.monitor_layouts.remove(&monitor_fp);
-                        persist_widget_positions(
-                            &layout_path,
-                            &mut persisted,
-                            &monitor_fp,
-                            &widgets,
-                            &monitors,
-                        );
-                    }
-                    TrayCommand::DisplayTopologyChanged
-                    | TrayCommand::WallpaperChanged
-                    | TrayCommand::DesktopKeyChanged => {
-                        apply_backdrop_command(
-                            cmd,
-                            &mut BackdropTargets {
-                                opts,
-                                gpu: &gpu,
-                                sync: &mut backdrop_sync,
-                                wallpaper: &mut wallpaper,
-                                widgets: &mut widgets,
-                                widget_notes: &mut widget_notes,
-                                active_specs: &active_specs,
-                                monitors: &mut monitors,
-                                monitor_fp: &mut monitor_fp,
-                                icon_watcher: &icon_watcher,
-                                desktop_icons: &mut desktop_icons,
-                                persisted: &mut persisted,
-                                layout_path: &layout_path,
-                                last_unplaced_retry: &mut last_unplaced_retry,
-                            },
-                        );
-                    }
-                    TrayCommand::ExplorerRestarted => {
-                        // Peek 中重新掛上會把卡片放回底層：交給虛擬桌面檢查在 Peek 結束後處理
-                        if peeking {
-                            vd_guard.request_check();
-                        } else if let Ok(re_shell) = locate_desktop_shell() {
-                            if let Some(preview) = drop_preview.as_ref() {
-                                preview.attach_desktop_owner(re_shell.def_view_host);
-                            }
-                            for w in &widgets {
-                                w.window.reattach_desktop_owner(re_shell.def_view_host);
-                            }
-                            stack_toast.toast.reattach_owner(re_shell.def_view_host);
-                            desktop_owner = Some(re_shell.def_view_host);
-                        } else {
-                            // 桌面宿主還沒建好：交給虛擬桌面檢查依退避重試
-                            vd_guard.request_check();
-                        }
-                    }
-                    TrayCommand::SystemSettingsChanged => {
-                        // 強調色、動畫效果與文字大小（`FP-23`）：更新共用快取，動畫與落點框下次使用時即生效
-                        deskkit_desktop::refresh_system_prefs();
-                        backdrop_sync.follow_transparency(&mut widgets);
-                        stack_toast.toast.refresh_system_colors();
-                        // 系統深淺色（ImmersiveColorSet）或高對比改變：跟隨系統時即時切換
-                        let next_theme = effective_theme(opts, &persisted);
-                        if next_theme != active_theme {
-                            active_theme = next_theme;
-                            invalidate_all_widgets(&mut widgets);
-                        }
-                    }
-                    TrayCommand::SessionLocked(_)
-                    | TrayCommand::PowerSuspended
-                    | TrayCommand::PowerResumed
-                    | TrayCommand::PowerStatusChanged
-                    | TrayCommand::DevicesChanged => {
-                        // 與管理中心開啟期間的背景影格共用同一個處理
-                        host_lifecycle::apply_lifecycle_command(
-                            cmd,
-                            &mut host_lifecycle::LifecycleTargets {
-                                widgets: &mut widgets,
-                                worker: &mut worker,
-                                hidden_all,
-                                session_locked: &mut session_locked,
-                                power_suspended: &mut power_suspended,
-                                fullscreen: last_suspended,
-                            },
-                        );
-                    }
                     TrayCommand::Quit | TrayCommand::QuitForMaintenance => {
                         // 只有使用者從系統匣按「結束」才在結束時安裝已下載的更新；登出、關機與
                         // 安裝腳本的 --quit 一律直接結束（`FP-24`）
@@ -5407,32 +5320,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     }
                     // 已在上方轉為開啟管理中心
                     TrayCommand::InstallRequest | TrayCommand::OpenUpdates => {}
-                    TrayCommand::SwitchScene(index) => {
-                        scenes.request_switch_index(usize::from(index));
-                    }
-                    TrayCommand::SaveSceneFromDesktop => {
-                        let name = deskkit_desktop::actions::show_text_input_dialog(
-                            0,
-                            deskkit_common::ui_copy::SCENE_NAME_PROMPT_TITLE,
-                            &scenes.default_new_name(),
-                            deskkit_common::ui_copy::SCENE_NAME_CONFIRM,
-                            matches!(active_theme, ThemeMode::Dark),
-                        );
-                        if let Some(name) = name {
-                            scenes.enqueue_from_tray(deskkit_render::ManagerSceneCommand::Add {
-                                name,
-                            });
-                        }
-                    }
-                    TrayCommand::OpenScenes => {
-                        manager_focus = Some(deskkit_render::MANAGER_FOCUS_APPEARANCE.to_string());
-                        open_manager_on_start = true;
-                    }
-                    TrayCommand::NotificationClicked(token) => notifier.tray_clicked(token),
-                    TrayCommand::SessionEndCanceled => {
-                        tracing::info!("登出或關機已取消：繼續執行");
-                        crash_recovery::mark_session_resumed();
-                    }
                     TrayCommand::SessionEnding => {
                         // 登出／關機詢問：在 WM_ENDSESSION 分派之前（下一次取訊息前）寫完所有資料；
                         // 登出可能被取消，所以繼續執行
@@ -5461,6 +5348,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         });
                         notifier.flush();
                     }
+                    // 其餘與管理中心開啟時的 `DesktopTick` 共用同一段
+                    _ => match tray_commands::apply_desk_command(cmd, &mut desk_targets!(None)) {
+                        Some(widget_menu_host::ManagerRequest::Settings(page)) => {
+                            manager_focus = Some(page);
+                            open_manager_on_start = true;
+                            deskkit_desktop::runtime_loop::wake_ui_thread();
+                        }
+                        Some(widget_menu_host::ManagerRequest::Open) | None => {}
+                    },
                 }
             }
             // 管理中心開啟期間收到結束或登出（管理中心因此提早關閉）：指令留在佇列，
@@ -5489,18 +5385,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 notifier.flush();
             }
             if let Some(tray_host) = tray.as_mut() {
-                tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
-                tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
-                if tray_scene_rev != scenes.revision() {
-                    tray_scene_rev = scenes.revision();
-                    let (names, active) = scenes.tray_items();
-                    tray_host.set_scenes(&names, active);
-                }
-                // 從系統匣儲存或切換情境的結果（管理中心沒開時看不到橫幅）
-                if let Some(body) = scenes.take_tray_notice() {
-                    let _ =
-                        tray_host.show_notification(deskkit_common::ui_copy::SCENES_TITLE, &body);
-                }
+                tray_commands::sync_tray_menu(
+                    tray_host,
+                    (opts, &persisted),
+                    (hidden_all, peeking, locked),
+                    active_theme,
+                    &mut scenes,
+                    &mut tray_scene_rev,
+                );
             }
         }
         if let Some(finish) = swap_finish.as_mut() {
@@ -5965,7 +5857,7 @@ struct BackdropTargets<'a> {
     last_unplaced_retry: &'a mut Instant,
 }
 
-/// 處理桌布與螢幕變更（[`backdrop_sync::is_backdrop_command`]）。
+/// 處理桌布與螢幕變更。
 fn apply_backdrop_command(cmd: TrayCommand, t: &mut BackdropTargets<'_>) {
     if cmd != TrayCommand::DisplayTopologyChanged {
         t.sync
@@ -7346,28 +7238,8 @@ fn execute_host_actions(
                             let _ = write_clipboard_text(&report);
                         }
                         "notes/add" => {
-                            // 錨定小工具卡片、依系統主題決定深淺色；輸入框用詞由 `ui_copy` 常數提供
-                            if let Some(text) = show_note_input_dialog(
-                                widget.window.hwnd().0 as isize,
-                                !is_system_light_theme(),
-                            ) {
-                                if widget
-                                    .sandbox
-                                    .on_action("add_item", Some(&text))
-                                    .is_ok_and(|(dirty, _)| dirty)
-                                {
-                                    widget.dirty = true;
-                                }
-                                let follow_up = widget.sandbox.take_host_actions();
-                                if dispatch_host_actions(
-                                    widget,
-                                    &follow_up,
-                                    configs_dir,
-                                    weather_tx,
-                                ) {
-                                    needs_telemetry_refresh = true;
-                                }
-                            }
+                            // 輸入框在自己的執行緒上；送出後由 `CardDialogs::poll` 交回這個小工具
+                            card_dialogs::request_note(widget);
                         }
                         _ => {}
                     }

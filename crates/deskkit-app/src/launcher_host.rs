@@ -29,8 +29,8 @@ use deskkit_common::launcher::{
 use deskkit_common::package::{PackageSource, default_user_packages_dir, serialize_config_kv};
 use deskkit_common::ui_copy;
 use deskkit_desktop::{
-    LaunchPolicy, LaunchValidator, current_thread_id, icon_pixels, is_system_light_theme,
-    launch_vetted, resolve_and_vet, show_launch_target_dialog, wake_thread,
+    LaunchPolicy, LaunchValidator, current_thread_id, icon_pixels, launch_vetted, resolve_and_vet,
+    wake_thread,
 };
 use deskkit_render::{FrameDiffCache, TileImage, TileImages};
 
@@ -192,17 +192,25 @@ fn first_free_slot(values: &BTreeMap<String, String>) -> Option<usize> {
     })
 }
 
-/// 開啟輸入框新增一個項目：輸入框在背景以完整檢查驗證（不通過時在輸入框內說明原因），通過後
-/// 寫入第一個空的項目並標記為使用者輸入。已滿時在卡片旁提示。
-fn add_item(widget: &mut ActiveWidget, configs_dir: &Path) {
-    let Some(slot) = first_free_slot(&widget.config_values) else {
+/// 第一個空的項目；已滿時在卡片旁提示並回傳 `None`。
+fn free_slot_or_notice(widget: &ActiveWidget) -> Option<usize> {
+    let slot = first_free_slot(&widget.config_values);
+    if slot.is_none() {
         push_notice(LauncherNotice {
             widget_id: widget.id().to_string(),
             message: ui_copy::LAUNCHER_FULL.to_string(),
             detail: Some(ui_copy::LAUNCHER_FULL_DETAIL.to_string()),
         });
+    }
+    slot
+}
+
+/// 開啟輸入框新增一個項目（輸入框在自己的執行緒上，見 [`crate::card_dialogs`]）：在背景以完整檢查驗證，
+/// 不通過時在輸入框內說明原因，通過後由 [`add_vetted_item`] 寫入。
+fn add_item(widget: &ActiveWidget, configs_dir: &Path) {
+    if free_slot_or_notice(widget).is_none() {
         return;
-    };
+    }
     let policy = launch_policy(widget, configs_dir);
     let validator: LaunchValidator = Arc::new(move |text: String| {
         let text = text.trim().to_string();
@@ -210,7 +218,12 @@ fn add_item(widget: &mut ActiveWidget, configs_dir: &Path) {
             .map(|_| text)
             .map_err(|err| err.message_zh().to_string())
     });
-    let Some(text) = show_launch_target_dialog(!is_system_light_theme(), validator) else {
+    crate::card_dialogs::request_launch_target(widget, validator);
+}
+
+/// 把通過驗證的文字寫入第一個空的項目並標記為使用者輸入。輸入框開著時可能已經填滿，所以重新找空位。
+pub fn add_vetted_item(widget: &mut ActiveWidget, text: String, configs_dir: &Path) {
+    let Some(slot) = free_slot_or_notice(widget) else {
         return;
     };
     widget.config_values.insert(item_key(slot), text);
