@@ -293,20 +293,30 @@ pub fn rasterize(
         font_family: req.font_family.clone(),
         tile_images: backdrop.tiles.clone(),
     };
-    let frame = offscreen
-        .render_over_wallpaper(gpu, &packet, backdrop.wallpaper)
-        .map_err(|err| {
-            tracing::warn!(id = %req.widget_id, error = %err, "繪製小工具預覽失敗");
-            if matches!(err, RenderError::DeviceLost(_)) {
-                RenderFailure::DeviceLost
-            } else {
-                RenderFailure::Message(ui_copy::THUMB_RENDER_FAILED.to_string())
-            }
-        })?;
+    let failure = |err: RenderError| {
+        tracing::warn!(id = %req.widget_id, error = %err, "繪製小工具預覽失敗");
+        if matches!(err, RenderError::DeviceLost(_)) {
+            RenderFailure::DeviceLost
+        } else {
+            RenderFailure::Message(ui_copy::THUMB_RENDER_FAILED.to_string())
+        }
+    };
+    let (width_px, height_px, bgra_pixels, image) = if req.on_gpu {
+        let image = offscreen
+            .render_over_wallpaper_on_gpu(gpu, &packet, backdrop.wallpaper)
+            .map_err(failure)?;
+        (image.width_px, image.height_px, Vec::new(), Some(image))
+    } else {
+        let frame = offscreen
+            .render_over_wallpaper(gpu, &packet, backdrop.wallpaper)
+            .map_err(failure)?;
+        (frame.width_px, frame.height_px, frame.bgra_pixels, None)
+    };
     Ok(ManagerThumbnail {
-        width_px: frame.width_px,
-        height_px: frame.height_px,
-        bgra_pixels: frame.bgra_pixels,
+        width_px,
+        height_px,
+        bgra_pixels,
+        image,
         outset_dip: req.outset_dip,
         revision: 0,
         sample: false,

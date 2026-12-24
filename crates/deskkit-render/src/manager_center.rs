@@ -332,8 +332,10 @@ pub struct ManagerThumbnail {
     pub width_px: u32,
     /// 像素高度（含四周陰影外擴邊）
     pub height_px: u32,
-    /// 緊密排列的預乘 BGRA 像素（長度 = 寬 × 高 × 4）
+    /// 緊密排列的預乘 BGRA 像素（長度 = 寬 × 高 × 4）；有 `image` 時為空
     pub bgra_pixels: Vec<u8>,
+    /// 留在共用繪圖裝置上的圖（只在 [`ManagerThumbnailRequest::on_gpu`] 時）
+    pub image: Option<crate::GpuImage>,
     /// 卡片四周的陰影外擴邊（卡片 DIP，未乘縮圖比例）
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
@@ -380,6 +382,8 @@ pub struct ManagerThumbnailRequest {
     pub deferred: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
+    /// 可以直接給共用繪圖裝置上的圖（[`ManagerThumbnail::image`]），不必回讀像素
+    pub on_gpu: bool,
 }
 
 /// 要在桌面上新增的一個小工具實例（[`ManagerCenterResult::add_instances`]）。
@@ -2135,9 +2139,14 @@ impl ManagerUiState {
     }
 
     /// 放入一張縮圖結果；被取代的舊縮圖連同 GPU 位圖一併釋放。
-    fn store_thumbnail(&mut self, key: ThumbKey, state: ThumbState) {
+    fn store_thumbnail(&mut self, key: ThumbKey, mut state: ThumbState) {
         // 同鍵重新產生（例如裝置重建）時舊位圖也要換掉
         self.thumb_bitmaps.remove(&key);
+        if let ThumbState::Ready(img) = &mut state
+            && let Some(image) = img.image.take()
+        {
+            self.thumb_bitmaps.insert(key.clone(), image.bitmap);
+        }
         for gone in self.thumbs.insert(key, state) {
             self.thumb_bitmaps.remove(&gone);
         }
