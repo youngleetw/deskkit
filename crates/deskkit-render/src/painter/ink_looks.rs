@@ -278,7 +278,7 @@ fn decide(
     };
     let visit = |area: Box4, f: &mut dyn FnMut(ColorRgba, f32)| {
         if let (Some(rect), Some(wallpaper)) = (place(area), wallpaper) {
-            wallpaper.grid().each(rect, |cell, area| f(cell, area));
+            wallpaper.grid().each(rect, f);
         }
     };
 
