@@ -1,19 +1,25 @@
 //! 官方內建小工具：啟動器（把常用的 App、資料夾與網址釘成整齊的圖示網格，點一下就開啟）。
 //!
-//! 項目寫在設定 `item_1` … `item_16`（`名稱 | 目標` 或只有目標），格式規則與宿主共用
+//! 項目寫在設定 `item_1` … `item_32`（`名稱 | 目標` 或只有目標），格式規則與宿主共用
 //! `deskkit_sdk::launcher`。點擊圖示時小工具只請宿主「開啟第 N 個項目」，實際目標由宿主
 //! 從使用者的設定檔讀取並再驗證一次，沙盒無法指定任意路徑或網址。
 //!
 //! 圖示磚是中性的霜玻璃底與字母或字符；App、資料夾與文件的真實系統圖示由宿主依圖示磚的
 //! 動作識別碼（`open:N`）畫在同一個位置（沙盒碰不到檔案系統，也看不到圖示）。
-//! 項目少時網格的欄數跟著減少、圖示跟著放大並置中，不會縮在卡片一角留下大片空白。
-//! 項目比格子多時，最後一格是「其他 N 個」，點了在管理中心開啟這個啟動器的設定。
+//! 小卡片項目少時網格的欄數跟著減少並置中；2×4 以上的卡片與清單見 [`large`]。
+//! 項目比格子多時，最後一格是「其他 N 個」，點了在管理中心開啟這個啟動器的設定；1×2 與 2×1 的
+//! 格子太少，直接顯示最前面的項目。
 //! 畫面只隨設定改變，不需要任何週期性重繪。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+mod large;
+
+use std::borrow::Cow;
+
 use deskkit_sdk::launcher::{
-    self, INVALID_TINT, LauncherEntry, MAX_LAUNCHER_ITEMS, TargetError, TargetKind,
+    self, INVALID_TINT, LauncherEntry, MAX_LAUNCHER_ITEMS, MAX_TARGET_CHARS, TargetError,
+    TargetKind,
 };
 use deskkit_sdk::tile_icon::{TileFill, TileGlyph, TileIcon, side_for_cell_height};
 use deskkit_sdk::{
@@ -28,14 +34,34 @@ const HOST_ACTION: &str = "deskkit-action://";
 const ADD_ACTION_ID: &str = "add";
 /// 「其他 N 個」圖示磚的動作識別碼。
 const MORE_ACTION_ID: &str = "more";
+/// 「顯示方式」的設定鍵：`icons` 或 `list`。
+const STYLE_KEY: &str = "display_style";
+/// 路徑開頭與結尾各檢查幾個位元組。路徑檢查每個字元約用 500 單位運算量，32 個項目合計要遠低於
+/// 每次呼叫的上限（200 萬）。
+const PROBE_BYTES: usize = 24;
+/// 設定總長超過這麼多位元組時，光是把設定傳進沙盒就用掉大半上限，每個路徑只檢查更短的一段。
+const LARGE_CONFIG_BYTES: usize = 64 * 1024;
+/// 設定很長時，路徑開頭與結尾各檢查幾個位元組（仍看得到磁碟機代號與副檔名）。
+const LARGE_CONFIG_PROBE_BYTES: usize = 8;
+/// 名稱與目標之間的 `|` 只在前面這麼多個位元組裡找。
+const MAX_NAME_BYTES: usize = 512;
+/// 太長的路徑在中間只找明顯不允許的字元，最多看這麼多個位元組。
+const MAX_SCANNED_BYTES: usize = 260;
+/// 目標最多保留幾個位元組供顯示（說明最寬約 180 DIP，寫不下更多字）。
+const KEPT_BYTES: usize = 120;
+/// 沒有自訂名稱的路徑，由結尾幾個位元組裡找檔名。
+const NAME_WINDOW: usize = 160;
+/// 「依類型分組」的設定鍵（只影響清單）。
+const GROUP_KEY: &str = "group_by_kind";
 /// 文字在圖示兩側至少要有的空間 (DIP)：圖示不會比欄寬減去這個值更寬。
 const LABEL_SIDE_ROOM: f32 = 12.0;
+/// 1×2 直條的圖示邊長 (DIP)：兩個圖示磚加上間距剛好填滿內容高度。
+const STRIP_SIDE: f32 = 44.0;
 /// 圖示邊長上限 (DIP)：放滿的網格與單列網格。
 const MAX_SIDE: f32 = 56.0;
-/// 圖示邊長上限 (DIP)：4×4 卡片項目不多、改用三欄時。
-const ROOMY_SIDE: f32 = 64.0;
-/// 圖示邊長上限 (DIP)：4×4 卡片只有幾個項目、改用兩欄時，以及空白卡片的「新增」。
-const LARGEST_SIDE: f32 = 72.0;
+
+/// 2×4 以上的空白卡片「新增」的圖示邊長 (DIP)。
+const EMPTY_SIDE: u8 = 56;
 
 /// 卡片上一個項目：已通過驗證，或填了但不合規則。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,47 +93,54 @@ struct GridSpec {
 }
 
 impl GridSpec {
-    /// 放滿時的欄數與列數：2×2 為 2×2 格、4×2 為 4×2 格、4×4 為 4×4 格。
-    const fn full_cells(size: WidgetSize) -> (u8, u8) {
-        match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => (2, 2),
-            WidgetSize::Medium4x2 => (4, 2),
-            WidgetSize::Large4x4 => (4, 4),
-            WidgetSize::XLarge6x4 => (6, 4),
-        }
-    }
-
     /// 放滿時的網格。
     fn full(size: WidgetSize, width: f32, height: f32) -> Self {
-        let (columns, rows) = Self::full_cells(size);
-        Self::fit(columns, rows, MAX_SIDE, CARD_GAP_COMPACT_DIP, width, height)
+        let (columns, rows, max_side, gap) = match size {
+            WidgetSize::Narrow1x2 => (1, 2, STRIP_SIDE, CARD_GAP_DIP),
+            // 欄距縮小，三個名稱各多一點空間
+            WidgetSize::Short2x1 => (3, 1, MAX_SIDE, CARD_GAP_TIGHT_DIP),
+            WidgetSize::Small2x2 => (2, 2, MAX_SIDE, CARD_GAP_COMPACT_DIP),
+            // 更大的卡片見 `large`
+            _ => (4, 2, MAX_SIDE, CARD_GAP_COMPACT_DIP),
+        };
+        Self::fit(size, (columns, rows), max_side, gap, (width, height))
     }
 
     /// 依實際要放的圖示磚數量（含「新增」）挑選網格：數量少時用較少的欄列與較大的圖示。
     fn for_tiles(size: WidgetSize, tiles: usize, width: f32, height: f32) -> Self {
-        let (columns, rows, max_side) = match (size, tiles) {
-            (WidgetSize::Small2x2 | WidgetSize::Medium4x2, 0..=2) => (2, 1, MAX_SIDE),
-            (WidgetSize::Medium4x2, 3) => (3, 1, MAX_SIDE),
-            (WidgetSize::Medium4x2, 4) => (4, 1, MAX_SIDE),
-            (WidgetSize::Large4x4, 0..=4) => (2, 2, LARGEST_SIDE),
-            (WidgetSize::Large4x4, 5..=9) => (3, 3, ROOMY_SIDE),
+        let (columns, rows, max_side, gap) = match (size, tiles) {
+            (WidgetSize::Short2x1 | WidgetSize::Small2x2 | WidgetSize::Medium4x2, 0..=2) => {
+                (2, 1, MAX_SIDE, CARD_GAP_DIP)
+            }
+            (WidgetSize::Medium4x2, 3) => (3, 1, MAX_SIDE, CARD_GAP_DIP),
+            (WidgetSize::Medium4x2, 4) => (4, 1, MAX_SIDE, CARD_GAP_DIP),
+            // 5、6 個排成三欄：第二列不會只剩一兩個靠左
+            (WidgetSize::Medium4x2, 5..=6) => (3, 2, MAX_SIDE, CARD_GAP_COMPACT_DIP),
             _ => return Self::full(size, width, height),
         };
-        Self::fit(columns, rows, max_side, CARD_GAP_DIP, width, height)
+        Self::fit(size, (columns, rows), max_side, gap, (width, height))
     }
 
     /// 圖示邊長取「格子高度放得下」、「欄寬留得下文字」與 `max_side` 三者最小者。
-    fn fit(columns: u8, rows: u8, max_side: f32, gap: f32, width: f32, height: f32) -> Self {
+    fn fit(
+        size: WidgetSize,
+        (columns, rows): (u8, u8),
+        max_side: f32,
+        gap: f32,
+        (width, height): (f32, f32),
+    ) -> Self {
         let cell = |extent: f32, count: u8| {
             let count_f = f32::from(count);
-            ((extent - 2.0 * CARD_PADDING_DIP - (count_f - 1.0) * gap) / count_f).max(0.0)
+            ((extent - 2.0 * size.card_padding() - (count_f - 1.0) * gap) / count_f).max(0.0)
         };
-        let cell_w = cell(width, columns);
         let cell_h = cell(height, rows);
-        let icon_dip = side_for_cell_height(cell_h, (cell_w - LABEL_SIDE_ROOM).min(max_side));
+        // 單欄的名稱可以用整欄的寬度，圖示不必另外讓出文字空間
+        let widest = if columns == 1 {
+            cell(width, columns)
+        } else {
+            cell(width, columns) - LABEL_SIDE_ROOM
+        };
+        let icon_dip = side_for_cell_height(cell_h, widest.min(max_side));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let icon_dip = icon_dip.clamp(0.0, 255.0) as u8;
         Self {
@@ -127,33 +160,137 @@ impl GridSpec {
 #[derive(Debug, Default)]
 pub struct LauncherWidget {
     slots: Vec<Slot>,
+    /// 顯示方式為清單（否則為圖示）
+    list: bool,
+    /// 清單依類型分組（否則維持使用者排的順序）
+    group: bool,
+}
+
+/// 保留開頭 `head` 與結尾 `tail` 個位元組，中間以 `…` 代替；本來就夠短時不變。
+fn middle_cut(text: &str, head: usize, tail: usize) -> Cow<'_, str> {
+    if text.len() <= head + tail {
+        return Cow::Borrowed(text);
+    }
+    let start = &text[..floor_boundary(text, head)];
+    let end = &text[floor_boundary(text, text.len() - tail)..];
+    Cow::Owned(format!("{start}…\\…{end}"))
+}
+
+/// 目標裡交給 `launcher::normalize_target` 檢查的部分，長度有上限。
+///
+/// 逐字檢查很耗運算量，32 個普通長度的路徑就會超過沙盒每次呼叫的上限，整張卡片都載入不了。
+/// 開啟時宿主另以設定檔裡的完整內容檢查，所以這裡少看的部分不影響安全。
+///
+/// - 網址：開頭（網域與路徑的前段）；
+/// - 郵件：第一位收件人；
+/// - 路徑：開頭與結尾各 `edge` 個位元組（結尾的副檔名決定種類）。
+fn probe(target: &str, edge: usize) -> Result<Cow<'_, str>, TargetError> {
+    // 不逐字計數（一樣耗運算量）：純英數一個字元一個位元組，中日韓文字三個。介於中間的由宿主判斷
+    if target.len() > 3 * MAX_TARGET_CHARS || (target.len() > MAX_TARGET_CHARS && target.is_ascii())
+    {
+        return Err(TargetError::TooLong);
+    }
+    let cut = |text| -> &str { &text[..floor_boundary(text, KEPT_BYTES)] };
+    if target.starts_with("https://") || target.starts_with("http://") {
+        return Ok(Cow::Borrowed(cut(target)));
+    }
+    if target.starts_with("mailto:") && target.len() > KEPT_BYTES {
+        let first = target.split([',', '?']).next().unwrap_or_default();
+        return Ok(Cow::Borrowed(cut(first)));
+    }
+    let short = middle_cut(target, edge, edge);
+    if edge > LARGE_CONFIG_PROBE_BYTES
+        && matches!(short, Cow::Owned(_))
+        && target
+            .bytes()
+            .take(MAX_SCANNED_BYTES)
+            .any(|b| b < b' ' || matches!(b, b'<' | b'>' | b'?' | b'*'))
+    {
+        return Err(TargetError::InvalidPathCharacters);
+    }
+    Ok(short)
+}
+
+/// 解析一個項目（規則見 `launcher::normalize_target`）；沒有內容時回傳 `None`。
+fn read_item(value: &str, edge: usize) -> Option<Item> {
+    let named = value[..floor_boundary(value, MAX_NAME_BYTES)].contains(launcher::LABEL_SEPARATOR);
+    let (label, target) = if named {
+        launcher::split_entry(value)
+    } else {
+        (None, value.trim())
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let label = label.map(launcher::truncate_label);
+    let parsed = probe(target, edge).and_then(|short| {
+        let whole = matches!(&short, Cow::Borrowed(s) if s.len() == target.len());
+        launcher::normalize_target(&short).map(|(target, kind)| (whole.then_some(target), kind))
+    });
+    Some(match parsed {
+        Ok((whole, kind)) => {
+            let shown = whole.unwrap_or_else(|| {
+                middle_cut(target.trim_matches('"'), KEPT_BYTES / 2, KEPT_BYTES / 2).into_owned()
+            });
+            let label = label.unwrap_or_else(|| match kind {
+                TargetKind::Web | TargetKind::Mail => launcher::default_label(&shown, kind),
+                // 檔名比保留的結尾長時，回到完整的路徑找檔名的開頭
+                _ => {
+                    let window = if edge > LARGE_CONFIG_PROBE_BYTES {
+                        NAME_WINDOW
+                    } else {
+                        2 * LARGE_CONFIG_PROBE_BYTES
+                    };
+                    let from = target.len().saturating_sub(window);
+                    let end = target[floor_boundary(target, from)..].trim_matches('"');
+                    launcher::default_label(end, kind)
+                }
+            });
+            Item::Valid(LauncherEntry {
+                label,
+                target: shown,
+                kind,
+            })
+        }
+        Err(error) => Item::Invalid { label, error },
+    })
+}
+
+/// 不超過 `at` 的最後一個字元邊界。
+fn floor_boundary(text: &str, at: usize) -> usize {
+    (0..=at.min(text.len()))
+        .rev()
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(0)
 }
 
 impl LauncherWidget {
     fn apply_config(&mut self, config: &str) {
-        let mut raw: Vec<(usize, String)> = config
-            .lines()
-            .filter_map(|line| {
-                let (key, value) = line.split_once('=')?;
-                let slot = launcher::slot_of_key(key.trim())?;
-                Some((slot, value.trim().to_string()))
-            })
-            .collect();
+        self.list = false;
+        self.group = false;
+        let mut raw: Vec<(usize, &str)> = Vec::new();
+        for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
+            let (key, value) = (key.trim(), value.trim());
+            match key {
+                STYLE_KEY => self.list = value == "list",
+                GROUP_KEY => self.group = value == "true",
+                _ => raw.extend(launcher::slot_of_key(key).map(|slot| (slot, value))),
+            }
+        }
         raw.sort_by_key(|(slot, _)| *slot);
         raw.dedup_by_key(|(slot, _)| *slot);
+        let edge = if config.len() > LARGE_CONFIG_BYTES {
+            LARGE_CONFIG_PROBE_BYTES
+        } else {
+            PROBE_BYTES
+        };
         self.slots = raw
             .into_iter()
             .filter_map(|(slot, value)| {
-                let item = match launcher::parse_entry(&value)? {
-                    Ok(entry) => Item::Valid(entry),
-                    Err(error) => Item::Invalid {
-                        label: launcher::split_entry(&value)
-                            .0
-                            .map(launcher::truncate_label),
-                        error,
-                    },
-                };
-                Some(Slot { slot, item })
+                Some(Slot {
+                    slot,
+                    item: read_item(value, edge)?,
+                })
             })
             .collect();
     }
@@ -212,7 +349,17 @@ impl LauncherWidget {
         Self::secondary_tile(ADD_ACTION_ID, "新增".to_string(), "plus", side)
     }
 
-    /// 左右置中的一列。
+    /// 「其他 N 個」圖示磚。
+    fn more_tile(hidden: usize, side: u8) -> UiNode {
+        Self::secondary_tile(
+            MORE_ACTION_ID,
+            format!("其他 {hidden} 個"),
+            "app_grid",
+            side,
+        )
+    }
+
+    /// 左右置中的一行文字。
     fn centered(node: UiNode) -> UiNode {
         UiNode::HStack {
             gap: 0.0,
@@ -221,9 +368,9 @@ impl LauncherWidget {
         }
     }
 
-    fn headline(size: f32) -> UiNode {
+    fn headline(content: &str, size: f32) -> UiNode {
         UiNode::Text {
-            content: "釘選常用項目".to_string(),
+            content: content.to_string(),
             size,
             weight: 600,
             color: SemanticColor::Primary,
@@ -232,58 +379,91 @@ impl LauncherWidget {
         }
     }
 
-    /// 尚未釘選任何項目：一個「新增」圖示磚與說明。2×2 與 4×4 上下排列並置中，4×2 左右並列。
+    /// 尚未釘選任何項目：一個「新增」圖示磚與說明。橫向卡片（2×1、4×2）左右並列，其餘上下排列並置中。
     fn render_empty(size: WidgetSize, width: f32, height: f32) -> UiNode {
+        const HEADLINE: &str = "釘選常用項目";
         const HINT: &str = "加入網址、資料夾或 App";
-        const FORMAT_HINT: &str = "也可以在設定裡新增";
-        let children = match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => vec![
-                UiNode::Spacer,
-                Self::add_tile(GridSpec::for_tiles(size, 1, width, height).side),
-                Self::centered(UiNode::caption(
-                    "常用 App 與網址",
-                    FONT_SECONDARY_MIN_DIP,
-                    false,
-                )),
-                UiNode::Spacer,
-            ],
-            WidgetSize::Medium4x2 => vec![
-                UiNode::Spacer,
-                UiNode::HStack {
-                    gap: CARD_PADDING_DIP,
+        let add_side = if Self::has_sections(size) {
+            EMPTY_SIDE
+        } else {
+            GridSpec::for_tiles(size, 1, width, height).side
+        };
+        let add = Self::add_tile(add_side);
+        let caption = |text: &str, size: f32| UiNode::caption(text, size, false);
+        // 圖示磚右邊的標題與說明
+        let beside = |gap: f32, title: UiNode, hint: UiNode| UiNode::HStack {
+            gap,
+            padding: 0.0,
+            children: vec![
+                add.clone(),
+                UiNode::VStack {
+                    gap: CARD_GAP_TIGHT_DIP,
                     padding: 0.0,
-                    children: vec![
-                        Self::add_tile(GridSpec::for_tiles(size, 1, width, height).side),
-                        UiNode::VStack {
-                            gap: CARD_GAP_TIGHT_DIP,
-                            padding: 0.0,
-                            children: vec![
-                                Self::headline(15.0),
-                                UiNode::caption(HINT, FONT_BODY_MIN_DIP, false),
-                                UiNode::caption(FORMAT_HINT, FONT_SECONDARY_MIN_DIP, false),
-                            ],
-                        },
-                    ],
+                    children: vec![title, hint],
                 },
-                UiNode::Spacer,
-            ],
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => vec![
-                UiNode::Spacer,
-                Self::add_tile(GridSpec::for_tiles(WidgetSize::Large4x4, 1, width, height).side),
-                Self::centered(Self::headline(17.0)),
-                Self::centered(UiNode::caption(HINT, FONT_BODY_MIN_DIP, false)),
-                Self::centered(UiNode::caption(FORMAT_HINT, FONT_SECONDARY_MIN_DIP, false)),
-                UiNode::Spacer,
             ],
         };
+        // 圖示磚下方的文字：彼此靠近，與圖示磚的名稱分開
+        let below = |gap: f32, lines: Vec<UiNode>| UiNode::VStack {
+            gap,
+            padding: 0.0,
+            children: vec![
+                add.clone(),
+                UiNode::VStack {
+                    gap: CARD_GAP_TIGHT_DIP,
+                    padding: 0.0,
+                    children: lines.into_iter().map(Self::centered).collect(),
+                },
+            ],
+        };
+        let content = match size {
+            WidgetSize::Narrow1x2 => below(
+                CARD_GAP_COMPACT_DIP,
+                vec![caption("釘選項目", FONT_SECONDARY_MIN_DIP)],
+            ),
+            WidgetSize::Short2x1 => beside(
+                CARD_GAP_TIGHT_DIP,
+                Self::headline("釘選項目", FONT_BODY_MIN_DIP),
+                caption("App 與網址", FONT_SECONDARY_MIN_DIP),
+            ),
+            WidgetSize::Small2x2 => below(
+                CARD_GAP_COMPACT_DIP,
+                vec![caption("常用 App 與網址", FONT_SECONDARY_MIN_DIP)],
+            ),
+            WidgetSize::Medium4x2 => beside(
+                CARD_PADDING_DIP,
+                Self::headline(HEADLINE, 15.0),
+                caption(HINT, FONT_BODY_MIN_DIP),
+            ),
+            // 一行放不下整句說明：只列出可以加入什麼
+            WidgetSize::Tall2x4 => below(
+                CARD_PADDING_DIP,
+                vec![
+                    Self::headline(HEADLINE, 15.0),
+                    caption("網址、資料夾、App", FONT_BODY_MIN_DIP),
+                ],
+            ),
+            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => below(
+                CARD_PADDING_DIP,
+                vec![
+                    Self::headline(HEADLINE, 17.0),
+                    caption(HINT, FONT_BODY_MIN_DIP),
+                ],
+            ),
+        };
         UiNode::VStack {
-            gap: CARD_GAP_COMPACT_DIP,
-            padding: CARD_PADDING_DIP,
-            children,
+            gap: 0.0,
+            padding: size.card_padding(),
+            children: vec![UiNode::Spacer, content, UiNode::Spacer],
         }
+    }
+
+    /// 圖示版面由 [`large`] 排版的尺寸。
+    const fn has_sections(size: WidgetSize) -> bool {
+        matches!(
+            size,
+            WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+        )
     }
 
     /// 依項目數量挑選網格；放得下且未達上限時多算一格「新增」。
@@ -294,14 +474,15 @@ impl LauncherWidget {
 
     /// 這個尺寸要顯示的圖示磚：依序填滿網格。
     /// - 項目放得下且未達上限：還有空格時最後一格是「新增」
-    /// - 項目比格子多：最後一格是「其他 N 個」（N 為沒有顯示的項目數）
-    fn tiles(&self, grid: GridSpec) -> Vec<UiNode> {
+    /// - 項目比格子多：最後一格是「其他 N 個」（N 為沒有顯示的項目數）；1×2 與 2×1 只有兩三格，
+    ///   全部留給最前面的項目
+    fn tiles(&self, size: WidgetSize, grid: GridSpec) -> Vec<UiNode> {
         let capacity = grid.capacity();
-        let overflow = self.slots.len() > capacity;
+        let overflow = self.slots.len() > capacity && !size.is_slim();
         let shown = if overflow {
             capacity.saturating_sub(1)
         } else {
-            self.slots.len()
+            self.slots.len().min(capacity)
         };
         let visible = &self.slots[..shown];
         let labels: Vec<&str> = visible.iter().map(Slot::label).collect();
@@ -313,12 +494,7 @@ impl LauncherWidget {
             .collect();
         if overflow {
             let hidden = self.slots.len() - shown;
-            tiles.push(Self::secondary_tile(
-                MORE_ACTION_ID,
-                format!("其他 {hidden} 個"),
-                "app_grid",
-                grid.side,
-            ));
+            tiles.push(Self::more_tile(hidden, grid.side));
         } else if tiles.len() < capacity && self.slots.len() < MAX_LAUNCHER_ITEMS {
             tiles.push(Self::add_tile(grid.side));
         }
@@ -377,15 +553,33 @@ impl Widget for LauncherWidget {
         false
     }
 
-    /// 空白卡片上下排列時，置中的文字列只取內容高度，剩餘高度全部留給上下兩端的間隔。
+    /// 空白卡片、大卡片與清單的內容只取自己的高度：空白卡片整組置中，其餘從頂端排起。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
-        if self.slots.is_empty() && ctx.size != WidgetSize::Medium4x2 {
-            for row in flat
-                .iter_mut()
+        if self.slots.is_empty() || self.list || Self::has_sections(ctx.size) {
+            // 橫列裡的文字欄照常伸展，才會緊接在圖示磚右邊
+            let rows: Vec<u32> = flat
+                .iter()
                 .filter(|n| matches!(n.kind, FlatNodeKind::HStack))
+                .map(|n| n.id)
+                .collect();
+            for stack in flat.iter_mut().filter(|n| {
+                matches!(n.kind, FlatNodeKind::HStack | FlatNodeKind::VStack)
+                    && n.parent.is_some_and(|parent| !rows.contains(&parent))
+            }) {
+                stack.style.flex_grow = 0.0;
+            }
+        }
+        // 名稱折成兩行時按鈕上只有第一行，朗讀仍用完整名稱
+        for node in &mut flat {
+            if let FlatNodeKind::Button {
+                action_id, label, ..
+            } = &node.kind
+                && let Some(number) = launcher::slot_of_open_tile(action_id)
+                && let Some(slot) = self.slots.iter().find(|s| s.slot == number)
+                && label != slot.label()
             {
-                row.style.flex_grow = 0.0;
+                node.accessible_label = Some(slot.label().to_string());
             }
         }
         flat
@@ -395,13 +589,22 @@ impl Widget for LauncherWidget {
         if self.slots.is_empty() {
             return Self::render_empty(ctx.size, ctx.width_dip, ctx.height_dip);
         }
+        let content_height = ctx.height_dip - 2.0 * ctx.size.card_padding();
+        let content_width = ctx.width_dip - 2.0 * ctx.size.card_padding();
+        // 1×2 與 2×1 只有兩三格，清單也以圖示顯示
+        if self.list && !ctx.size.is_slim() {
+            return self.render_list(ctx.size, content_height);
+        }
+        if Self::has_sections(ctx.size) {
+            return self.render_icons(ctx.size, (content_width, content_height));
+        }
         let grid = self.grid_for(ctx.size, ctx.width_dip, ctx.height_dip);
-        let tiles = self.tiles(grid);
+        let tiles = self.tiles(ctx.size, grid);
         if grid == GridSpec::full(ctx.size, ctx.width_dip, ctx.height_dip) {
             return UiNode::Grid {
                 columns: grid.columns,
                 gap: grid.gap,
-                padding: CARD_PADDING_DIP,
+                padding: ctx.size.card_padding(),
                 children: tiles,
             };
         }
@@ -409,7 +612,7 @@ impl Widget for LauncherWidget {
         // 因此圖示上方與下方的留白相同
         UiNode::VStack {
             gap: 0.0,
-            padding: CARD_PADDING_DIP,
+            padding: ctx.size.card_padding(),
             children: vec![
                 UiNode::Spacer,
                 UiNode::Grid {
@@ -430,6 +633,8 @@ mod tests {
     use deskkit_sdk::ThemeMode;
 
     use super::*;
+
+    const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
     fn widget(config: &str) -> LauncherWidget {
         let mut w = LauncherWidget::default();
@@ -467,19 +672,19 @@ mod tests {
             let (w, h) = size.dip_dimensions();
             GridSpec::full(size, w, h)
         };
+        let narrow = spec(WidgetSize::Narrow1x2);
+        assert_eq!((narrow.columns, narrow.rows, narrow.side), (1, 2, 44));
+        let short = spec(WidgetSize::Short2x1);
+        assert_eq!((short.columns, short.rows, short.side), (3, 1, 32));
         let small = spec(WidgetSize::Small2x2);
         assert_eq!((small.columns, small.rows, small.side), (2, 2, 40));
         let medium = spec(WidgetSize::Medium4x2);
         assert_eq!((medium.columns, medium.rows, medium.side), (4, 2, 40));
-        let large = spec(WidgetSize::Large4x4);
-        assert_eq!((large.columns, large.rows, large.side), (4, 4, 50));
-        assert_eq!(large.capacity(), MAX_LAUNCHER_ITEMS);
         // 任何項目數量：格子夠用、每一列圖示磚的總高度與欄寬都放得進卡片，且項目變少時圖示不會變小
-        for size in [
-            WidgetSize::Small2x2,
-            WidgetSize::Medium4x2,
-            WidgetSize::Large4x4,
-        ] {
+        for size in SIZES
+            .into_iter()
+            .filter(|s| !LauncherWidget::has_sections(*s))
+        {
             let (w, h) = size.dip_dimensions();
             let full = GridSpec::full(size, w, h);
             let mut previous = u8::MAX;
@@ -489,16 +694,14 @@ mod tests {
                 assert!(g.side <= previous, "{size:?} {tiles}");
                 previous = g.side;
                 let rows = f32::from(g.rows);
-                let used = 2.0 * CARD_PADDING_DIP
+                let used = 2.0 * size.card_padding()
                     + rows * deskkit_sdk::tile_icon::tile_height_dip(f32::from(g.side))
                     + (rows - 1.0) * g.gap;
                 assert!(used <= h + 0.5, "{size:?} {tiles}: {used} > {h}");
                 let cols = f32::from(g.columns);
-                let cell_w = (w - 2.0 * CARD_PADDING_DIP - (cols - 1.0) * g.gap) / cols;
-                assert!(
-                    f32::from(g.side) + LABEL_SIDE_ROOM <= cell_w + 0.5,
-                    "{size:?} {tiles}"
-                );
+                let cell_w = (w - 2.0 * size.card_padding() - (cols - 1.0) * g.gap) / cols;
+                let room = if g.columns == 1 { 0.0 } else { LABEL_SIDE_ROOM };
+                assert!(f32::from(g.side) + room <= cell_w + 0.5, "{size:?} {tiles}");
             }
         }
         // 極小的格子不會算出負值
@@ -542,11 +745,26 @@ mod tests {
         assert_eq!(medium.len(), 8);
         assert_eq!(medium[7].1, "其他 9 個");
         let large = buttons(&w, WidgetSize::Large4x4);
-        assert_eq!(large.len(), 16);
+        assert_eq!(large.len(), 17);
+        assert_eq!(large[16].0, ADD_ACTION_ID);
+        let full = widget(&many(MAX_LAUNCHER_ITEMS));
+        let large = buttons(&full, WidgetSize::Large4x4);
+        assert_eq!((large.len(), large[19].1.as_str()), (20, "其他 13 個"));
+        let wide = buttons(&full, WidgetSize::XLarge6x4);
+        assert_eq!(wide.len(), MAX_LAUNCHER_ITEMS);
         assert!(
-            large.iter().all(|b| b.0 != ADD_ACTION_ID),
+            wide.iter().all(|b| b.0.starts_with("open:")),
             "已滿：沒有新增格"
         );
+        let tall = buttons(&w, WidgetSize::Tall2x4);
+        assert_eq!(tall.len(), 8);
+        assert_eq!(tall[7].1, "其他 9 個");
+        // 1×2 與 2×1 不放「其他」：每一格都是可以開啟的項目
+        for (size, cells) in [(WidgetSize::Narrow1x2, 2), (WidgetSize::Short2x1, 3)] {
+            let strip = buttons(&w, size);
+            assert_eq!(strip.len(), cells, "{size:?}");
+            assert!(strip.iter().all(|b| b.0.starts_with("open:")), "{size:?}");
+        }
         // 有空格時最後一格是「新增」
         let partial = widget(&many(5));
         let large = buttons(&partial, WidgetSize::Large4x4);
@@ -561,6 +779,92 @@ mod tests {
         // 剛好放滿：沒有「其他」也沒有新增格
         let four = buttons(&widget(&many(4)), WidgetSize::Small2x2);
         assert!(four.iter().all(|b| b.0.starts_with("open:")), "{four:?}");
+    }
+
+    /// 放滿最長的項目時，逐字檢查的份量仍有上限（沙盒的運算量上限會讓整張卡片載入不了）。
+    #[test]
+    fn long_targets_are_read_only_as_far_as_the_card_needs() {
+        let long = "路".repeat(1_900);
+        for (target, kind) in [
+            (format!("https://example.com/{long}"), TargetKind::Web),
+            (
+                format!("mailto:a@example.com?subject={}", "b".repeat(1_900)),
+                TargetKind::Mail,
+            ),
+            (format!("D:\\{long}\\{long}.pdf"), TargetKind::Document),
+            (
+                format!("D:\\{}\\App\\run.exe", "a".repeat(1_900)),
+                TargetKind::App,
+            ),
+            (
+                format!("\"D:\\{}\"", "a. ".repeat(300) + "b"),
+                TargetKind::Folder,
+            ),
+        ] {
+            let target = if target.chars().count() > MAX_TARGET_CHARS {
+                target.replacen(&long, "短", 1)
+            } else {
+                target
+            };
+            let value = format!("工作 | {target}");
+            assert!(
+                probe(&target, PROBE_BYTES).is_ok_and(|s| s.len() <= KEPT_BYTES),
+                "{kind:?}"
+            );
+            let w = widget(&format!("item_1={value}"));
+            assert_eq!(w.slots[0].label(), "工作");
+            assert!(
+                matches!(&w.slots[0].item, Item::Valid(entry) if entry.kind == kind),
+                "{kind:?}"
+            );
+        }
+        // 沒有自訂名稱時，名稱是檔名的開頭而不是截斷後的一段
+        let file = format!("item_1=D:\\報告\\季報{}.pdf", "稿".repeat(30));
+        assert!(widget(&file).slots[0].label().starts_with("季報稿"));
+        let short = "https://example.com/a";
+        assert_eq!(probe(short, PROBE_BYTES), Ok(Cow::Borrowed(short)));
+        // 中間有不允許的字元時仍標為無效
+        let bad = format!("item_1=D:\\{}<{}\\a.pdf", "b".repeat(60), "c".repeat(60));
+        assert!(matches!(widget(&bad).slots[0].item, Item::Invalid { .. }));
+        // 32 個最長的項目：每個只檢查更短的一段，種類與名稱仍正確
+        let longest: Vec<String> = (1..=MAX_LAUNCHER_ITEMS)
+            .map(|i| format!("item_{i}=項目 {i} | D:\\{long}.pdf"))
+            .collect();
+        let w = widget(&longest.join("\n"));
+        assert_eq!(w.slots.len(), MAX_LAUNCHER_ITEMS);
+        assert!(
+            w.slots.iter().all(
+                |s| matches!(&s.item, Item::Valid(entry) if entry.kind == TargetKind::Document)
+            )
+        );
+        for over in ["a".repeat(2_100), "路".repeat(2_100), "a".repeat(9_000)] {
+            let w = widget(&format!("item_1=太長 | https://example.com/{over}"));
+            assert!(matches!(
+                w.slots[0].item,
+                Item::Invalid {
+                    error: TargetError::TooLong,
+                    ..
+                }
+            ));
+        }
+    }
+
+    /// 折成兩行的名稱仍以完整名稱朗讀。
+    #[test]
+    fn wrapped_names_keep_their_full_accessible_label() {
+        let w = widget("item_1=Visual Studio Code | https://example.com");
+        let nodes = w.on_render_flat(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        let button = nodes
+            .iter()
+            .find(|n| matches!(n.kind, FlatNodeKind::Button { .. }));
+        assert_eq!(
+            button.and_then(|n| n.accessible_label.as_deref()),
+            Some("Visual Studio Code")
+        );
     }
 
     #[test]
@@ -579,11 +883,7 @@ mod tests {
     #[test]
     fn empty_state_explains_how_to_add_items() {
         let w = widget("");
-        for size in [
-            WidgetSize::Small2x2,
-            WidgetSize::Medium4x2,
-            WidgetSize::Large4x4,
-        ] {
+        for size in SIZES {
             let nodes = w
                 .on_render(&FrameContext::for_size(size, ThemeMode::Light, 1.0))
                 .to_flat_nodes();
@@ -628,44 +928,49 @@ mod tests {
         assert_eq!(w.slots[0].slot, 2);
     }
 
-    /// 只有幾個項目時：4×4 用兩欄或三欄的大圖示，外層直欄把網格上下置中。
+    /// 任何尺寸只有一個項目時都有「新增」，圖示磚的可點範圍至少 24 DIP。
     #[test]
-    fn few_items_use_a_larger_centered_grid() {
-        for (count, columns, side) in [(1, 2, 72), (3, 2, 72), (4, 3, 64), (8, 3, 64), (9, 4, 50)] {
-            let w = widget(&many(count));
-            let flat = w
-                .on_render(&FrameContext::for_size(
-                    WidgetSize::Large4x4,
-                    ThemeMode::Dark,
-                    1.0,
-                ))
-                .to_flat_nodes();
-            let grid = flat.iter().find_map(|n| match n.kind {
-                FlatNodeKind::Grid { columns } => Some((columns, n.parent)),
-                _ => None,
-            });
-            assert_eq!(grid.map(|g| g.0), Some(columns), "{count}");
-            assert_eq!(
-                grid.is_some_and(|g| g.1.is_some()),
-                columns < 4,
-                "{count}: 未放滿時才置中"
-            );
-            let icons = buttons(&w, WidgetSize::Large4x4);
-            assert_eq!(icons.len(), count + 1, "{count}");
-            assert!(
-                icons
-                    .iter()
-                    .all(|b| b.2.starts_with(&format!("tile:{side}:"))),
-                "{count}: {icons:?}"
-            );
+    fn one_item_keeps_the_add_tile_and_a_usable_hit_area() {
+        let w = widget("item_1=https://github.com");
+        for size in SIZES {
+            let ids: Vec<String> = buttons(&w, size).into_iter().map(|b| b.0).collect();
+            assert_eq!(ids, ["open:1", ADD_ACTION_ID], "{size:?}");
+            for count in [1, 3, 4, 6, 8, 9, 21, MAX_LAUNCHER_ITEMS] {
+                for (id, _, icon) in buttons(&widget(&many(count)), size) {
+                    let side = TileIcon::parse(&icon).map_or(0, |t| t.side_dip);
+                    assert!((32..=56).contains(&side), "{size:?} {count} {id}: {side}");
+                }
+            }
         }
     }
 
-    /// 既有使用者的 16 個項目設定鍵、型別與預設值不變；設定頁只列一份清單，其餘位置是內部欄位。
+    /// 清單：每一列都是整列按鈕，選項與動作和圖示版面相同。
+    #[test]
+    fn lists_open_the_same_items() {
+        let w = widget(&format!("display_style=list\n{}", many(3)));
+        for size in SIZES {
+            let rows = buttons(&w, size);
+            assert!(rows.iter().any(|b| b.0 == "open:1"), "{size:?}");
+            let tiles = rows.iter().all(|b| b.2.starts_with("tile:"));
+            assert_eq!(tiles, size.is_slim(), "{size:?}");
+        }
+        assert!(!widget("display_style=icons\nitem_1=https://a.com").list);
+    }
+
+    #[test]
+    fn manifest_lists_the_designed_sizes() {
+        let manifest = include_str!("../manifest.toml");
+        assert!(manifest.contains(
+            r#"sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]"#
+        ));
+        assert!(manifest.contains(r#"default_size = "medium_4x2""#));
+    }
+
+    /// 項目設定鍵、型別與預設值不變（既有的 16 個與新增的 17–32）；設定頁只列一份清單，其餘位置是內部欄位。
     #[test]
     fn manifest_keeps_every_item_key() {
         let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
-        let blocks: Vec<&str> = manifest.split("[[config]]\n").skip(1).collect();
+        let blocks: Vec<&str> = manifest.split("[[config]]\n").skip(3).collect();
         assert_eq!(blocks.len(), MAX_LAUNCHER_ITEMS);
         for (i, block) in blocks.iter().enumerate() {
             let n = i + 1;

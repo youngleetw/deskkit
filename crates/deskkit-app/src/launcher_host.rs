@@ -36,7 +36,7 @@ use deskkit_render::{FrameDiffCache, TileImage, TileImages};
 
 use crate::ActiveWidget;
 
-/// 系統圖示的邊長（像素）：`4×4` 的 50 DIP 圖示在 192% 縮放下仍清晰。16 個約 590 KiB。
+/// 系統圖示的邊長（像素）：`4×2` 的 56 DIP 圖示在 171% 縮放下仍清晰。32 個約 1.2 MiB。
 const ICON_PX: u32 = 96;
 
 /// 卡片旁要顯示的一則提示。

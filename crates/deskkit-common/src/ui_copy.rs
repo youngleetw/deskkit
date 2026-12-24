@@ -325,7 +325,7 @@ pub const LAUNCHER_FILTER_APPS: &str = "App 與捷徑 (*.exe;*.lnk)";
 /// 啟動器：檔案選擇器的「所有檔案」篩選。
 pub const LAUNCHER_FILTER_ALL: &str = "所有檔案 (*.*)";
 /// 啟動器：項目已滿（桌面提示）。
-pub const LAUNCHER_FULL: &str = "啟動器已有 16 個項目";
+pub const LAUNCHER_FULL: &str = "啟動器已有 32 個項目";
 /// 啟動器：項目已滿時的說明（桌面提示第二行）。
 pub const LAUNCHER_FULL_DETAIL: &str = "請先在管理中心的小工具設定清除不用的項目";
 /// 清單設定：沒有項目（清單沒有自己的說法時）。
