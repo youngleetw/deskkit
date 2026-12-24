@@ -22,6 +22,8 @@ const APART_Y: f32 = 20.0;
 const ALIGNED: f32 = 2.0;
 /// 同一欄的高度最多相差幾倍。
 const ALIKE: f32 = 1.4;
+/// 同一欄相鄰兩項最多相隔幾倍高；再遠的只是剛好對齊，不是同一個清單。
+const NEXT: f32 = 1.5;
 
 /// 每個原語屬於哪一組（從 0 起連續編號），以及每一組第一個內容節點的 id（辨認同一組用）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -274,7 +276,7 @@ fn bounds(part: &[DrawPrimitive]) -> Option<[f32; 4]> {
         })
 }
 
-/// 把重複的內容歸成一欄（由上到下）：左緣或右緣對齊、高度相近、上下不重疊。
+/// 把重複的內容歸成一欄（由上到下）：左緣或右緣對齊、高度相近、上下相鄰。
 ///
 /// `captions` 之後的是圓環下方的標籤，同一列的歸在一起。不屬於任何一欄的各自成一欄。
 pub(crate) fn columns(parts: &[Vec<DrawPrimitive>], captions: usize) -> Vec<Vec<usize>> {
@@ -291,13 +293,17 @@ pub(crate) fn columns(parts: &[Vec<DrawPrimitive>], captions: usize) -> Vec<Vec<
         (near(x[0], y[0]) || near(x[2], y[2]))
             && h.max(k) <= h.min(k) * ALIKE
             && (x[3] <= y[1] + 1.0 || y[3] <= x[1] + 1.0)
+            && (y[1] - x[3]).max(x[1] - y[3]) <= h.max(k) * NEXT
     };
     let mut order: Vec<usize> = (0..parts.len()).collect();
     let top = |at: &usize| boxes[*at].map_or(0.0, |b| b[1]);
     order.sort_by(|a, b| top(a).total_cmp(&top(b)));
     let mut out: Vec<Vec<usize>> = Vec::new();
     for at in order {
-        match out.iter_mut().find(|column| alike(column[0], at)) {
+        match out
+            .iter_mut()
+            .find(|column| alike(column[column.len() - 1], at))
+        {
             Some(column) => column.push(at),
             None => out.push(vec![at]),
         }

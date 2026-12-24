@@ -302,11 +302,12 @@ pub fn desktop_inputs(
     let parked_due = crate::stack_desktop::parked_sandboxes_mut(widgets)
         .filter_map(|s| s.storage_flush_due())
         .min();
-    // 只有儀表彈簧在移動的卡片：以約 30 Hz 步進（被覆蓋的卡片不重繪，不列入）
+    // 只有數值、儀表或走勢圖在移動的卡片：以約 30 Hz 步進（被覆蓋的卡片不重繪，不列入）
     let gauge_due = widgets
         .iter()
-        .any(|w| w.animator.is_animating() && !w.animator.wants_vsync() && !w.covered)
-        .then(|| now + deskkit_render::GAUGE_STEP);
+        .filter(|w| !w.covered)
+        .filter_map(|w| w.animator.next_step())
+        .min();
     [
         WakeInput::active(after_ms(now, widget_ms), WakeReason::WidgetWakeup),
         WakeInput::active(after_ms(now, stack_ms), WakeReason::Stack),

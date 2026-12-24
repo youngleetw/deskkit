@@ -98,6 +98,8 @@ impl Default for SystemPrefs {
 static PREFS: RwLock<SystemPrefs> = RwLock::new(SystemPrefs::DEFAULT);
 /// 動畫熱路徑直接讀這個旗標（不取鎖）
 static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
+/// 省電模式或遠端桌面
+static PLAIN_MOTION: AtomicBool = AtomicBool::new(false);
 /// 使用者在管理中心選擇「強調色：跟隨系統」（預設）或「DeskKit 藍」
 static ACCENT_FOLLOWS_SYSTEM: AtomicBool = AtomicBool::new(true);
 /// 每次偏好實際改變就加一；需要重建快取圖（例如落點框位圖）的地方以此判斷是否過期
@@ -137,6 +139,18 @@ pub fn store(prefs: SystemPrefs) -> bool {
 #[inline]
 pub fn reduce_motion() -> bool {
     REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+/// 設定目前是否為省電模式或遠端桌面（宿主隨遙測更新）。
+pub fn set_plain_motion(plain: bool) {
+    PLAIN_MOTION.store(plain, Ordering::Relaxed);
+}
+
+/// 省電模式或遠端桌面：持續的裝飾動態（走勢圖平移）改為直接到位，不影響互動回饋。
+#[must_use]
+#[inline]
+pub fn plain_motion() -> bool {
+    PLAIN_MOTION.load(Ordering::Relaxed)
 }
 
 /// 偏好的版本號：每次實際改變（含強調色選項）就遞增。
