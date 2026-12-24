@@ -371,6 +371,16 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 各快照的欄位定義在 `crates/deskkit-common/src/lib.rs`，SDK 已全部重新匯出（`deskkit_sdk::CpuSnapshot` 等）。
 需要保留歷史值畫走勢圖時，可以用 `deskkit_sdk::RingBuffer`。
 
+`wireless_devices` 的每一部裝置除了代表電量 `percent` 與 `charging`，還有選填的細節（0.6 起）。
+沒有回報的項目不會補數字，以這些方法讀取：
+
+| 方法 | WIT 欄位 | 內容 |
+| :--- | :--- | :--- |
+| `part(BatteryPartKind::Left)`、`Right`、`Case` | `left`、`right`、`case` | 左耳、右耳、充電盒各自的電量與是否充電中；整項或其中一個值都可能是 `None` |
+| `age_secs(batch.timestamp_ms)` | `age-secs` | 裝置睡眠或沒有回應時沿用的舊讀數是幾秒前讀到的；目前的讀數為 `None`。請標明時間，不要當成現在的電量 |
+| `charging_unknown()` | `charging-unknown` | `true` 表示來源沒有說明是否充電中，此時 `charging` 為 `false` 但不代表沒有在充電 |
+| `level_text()`、`precision()` | `protocol` 的結尾 | 實測百分比、固定刻度（「約 N%」）或只有低／中／高 |
+
 未知的頻道名稱會讓 `wgt verify` 失敗。
 
 ## 6. 宿主功能
@@ -691,7 +701,7 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 4. `match ctx.size` 補上新的尺寸 `Narrow1x2`、`Short2x1`、`Tall2x4`。沒有列在 `sizes` 的尺寸不會收到，可以與最接近的尺寸共用版面。
 5. 重新執行 `wgt build`，再以 `--dry-run` 與 `--audit-layout` 檢查每個尺寸。
 
-0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，以及分類用的語意色 `Coral` 與 `Teal`。
+0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，分類用的語意色 `Coral` 與 `Teal`，以及無線裝置的左右耳、充電盒、舊讀數時間與充電未知（見第 5 節 `wireless_devices`）。
 
 安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
 以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。按鈕為左「取消」、右「安裝」，預設按鈕是「取消」（Enter 與 Esc 都是取消），

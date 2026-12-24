@@ -98,8 +98,8 @@
 
 ---
 
-### `BW-04a` 本機電池（P0）與 `BW-04b` 無線週邊電量監控（P1 — 參考 `Wireless-Device-Battery-Monitor`）
-- **架構與對照規格（參考 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor)）**：
+### `BW-04a` 本機電池（P0）與 `BW-04b` 無線週邊電量監控（P1）
+- **架構**（目前的程式依獨立撰寫的介面規格重新實作，沒有使用其他專案的程式碼；多數型號尚未實機驗證）：
   - **`BW-04a`（P0，已落地）**：本機電池電量、充電狀態、剩餘估計時間、省電模式與 `IOCTL_BATTERY_QUERY_INFORMATION` 硬體健康度/循環次數（桌機無電池誠實呈現）。
   - **`BW-04b`（P1，Phase 2 規劃，納入 `power.wireless_devices` 免提權遙測頻道）**：免安裝龐大廠商套件（不依賴 G HUB / Synapse / iCUE / GG）且免核心驅動，直接以純 Rust 透過低階使用者態介面採集無線滑鼠、鍵盤、耳機與遊戲手把電量：
     - **支援協定矩陣**：
@@ -109,15 +109,18 @@
       4. **Bluetooth / BLE GATT Battery Service & BLE 廣播封包**：通用藍牙週邊與支援 BLE 廣播的無線耳機（如 AirPods / Beats）。
     - **採集與省電策略**：於獨立 `TelemetryWorker` 背景執行緒每 **60 秒**低頻輪詢，並於系統喚醒（`WM_POWERBROADCAST`）或 USB/藍牙裝置熱插拔（`WM_DEVICECHANGE`）時即時刷新；未提供電池報告的私有接收器誠實標示「不支援」絕不估算造假。
     - **macOS 簡約視覺呈現**：2×2 / 4×2 圓環清單顯示各裝置電量百分比，低電量（`<= 15%`）切 `Danger` 紅框警示、充電中顯示 `⚡` 圖示，裝置篩選與隱藏清單收容於系統匣管理中心。
-- **確認項目**：`[x]` 已將 `Wireless-Device-Battery-Monitor` 規格納入 `BW-04b` 未來開發規劃
+- **確認項目**：`[x]` 已將無線週邊電量納入 `BW-04b` 未來開發規劃
 - **實際支援範圍（2026-12-24，全部依規格撰寫，沒有在任何裝置上實機驗證）**：協定在 `crates/deskkit-battery`，Windows 收發在 `crates/deskkit-telemetry/src/wireless`；完整清單以 `deskkit_battery::registry` 為準。
-  - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP，以及格式有公開資料佐證的代工方案滑鼠與鍵盤（`crates/deskkit-battery/src/odm`）。
-  - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT 系列第二代（含 MAX、V2）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
-  - 預設關閉（「嘗試讀取未實測的裝置」；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉，還沒有設定畫面，改了下次啟動才生效）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、雷柏第一代（MT760、VT9 Air／Pro、VT3 PRO 等）與只有型號清單的雷柏機種。
+  - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi（Apex 5／6、Vader 5 Pro）、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP，以及格式有公開資料佐證的代工方案滑鼠與鍵盤（`crates/deskkit-battery/src/odm`）。
+  - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT／V30 系列滑鼠（第一代的 `BB` 與第二代的 `07` 報告）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
+  - 預設關閉（「嘗試讀取未實測的裝置」；在「電力與裝置」的設定頁，適用於所有裝置電量小工具，切換後立即生效；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、較舊的 Flydigi（04B4:2412）、Keychron Nape Pro、雷柏 MT760／MT760 NL／VT7 ULTRA NL、VT3SE 系列、V500 Pro 鍵盤，與只有型號清單的雷柏機種。
+  - 雷柏 VT9 Pro 接收器（24AE:185A）**只聽不問**：公開專案記載反覆以控制管道讀取輸入報告會讓同系列滑鼠卡死，所以對 185A、1200、4400、1231、4431、1601 不送任何查詢，也不讀 feature 或標準電量欄位，開關打開也一樣（`ListenOnly` 與測試 `nothing_can_be_sent_to_the_listening_series`）。只以唯讀方式開啟 `FF00:0002`、輸入長度剛好 7 的集合，首次最多聽 5 秒，收不到就維持沒有讀數；記錄檔在狀態改變時各寫一行（讀到／沒有收到報告／收到但不能採用），不含報告內容。實機尚未驗證。
   - 沒有回應的處理：睡眠、關機或沒有回應的裝置不會停用，間隔由 1 分鐘逐步拉長到 30 分鐘；答非所問，或顯示醒著卻沒有電量，連續 3 次才停用到重新插拔。
   - 系統來源：藍牙電量屬性、XInput（四段）、標準 HID 電量欄位（usage page 06、0D、85）。
-  - 不支援：需要切換接收器模式的 Razer Barracuda／BlackShark V3 等、需要獨占序列埠的 INZONE H7／H9、必須即時逐段確認的 Bytech「Wireless 8K」接收器、Keychron Nape Pro（數值意義未明），以及多款產品共用識別碼又沒有名稱可分辨的裝置。
-  - 左右耳、充電盒與「多久以前的讀數」已在宿主端的資料中，尚未經 WIT 傳給小工具，小工具目前仍顯示單一數值。
+  - 不支援：需要切換接收器模式的 Razer Barracuda／BlackShark V3 等、需要獨占序列埠的 INZONE H7／H9、必須即時逐段確認的 Bytech「Wireless 8K」接收器，以及多款產品共用識別碼又沒有名稱可分辨的裝置。
+  - 只回報電壓的裝置以一條自訂的單顆鋰電池近似曲線換算，取到 10%，標示「約」；只回報段數的裝置平均分配。
+  - 左右耳、充電盒、舊讀數的時間與「不知道是否充電」經 WIT 0.6 的選填欄位傳給小工具。
+  - 每部裝置的狀態改變時寫一行日誌：產品名稱、狀態、電量或原因，不含裝置路徑、序號或位址。
 
 ---
 
