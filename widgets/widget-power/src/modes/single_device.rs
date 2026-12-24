@@ -164,8 +164,11 @@ fn narrow_card(data: &PowerData, dev: &Device, style: Style) -> Card {
         .filter(|_| data.is_low(dev))
     {
         lines.push(caption(duration_text(mins), data.status_color(dev)));
+    } else if let Some(age) = dev.age_text() {
+        // 一行只放得下四個字多一點：不留空白
+        lines.push(caption(age.replace(' ', ""), data.status_color(dev)));
     } else if data.is_low(dev) || dev.charging {
-        lines.push(caption(data.state(dev).to_string(), data.status_color(dev)));
+        lines.push(caption(data.state(dev), data.status_color(dev)));
     }
     let value = row(
         0.0,
@@ -206,8 +209,8 @@ fn narrow_card(data: &PowerData, dev: &Device, style: Style) -> Card {
 
 /// 2×1：左為圓環，右為電量與名稱；大數字樣式改為名稱、電量與一條電量條。
 fn short_card(data: &PowerData, dev: &Device, style: Style) -> Card {
-    // 電量偏低的本機改寫還能用多久：圖示已經看得出是這台電腦
-    let (caption, color) = data.low_remaining(dev).map_or_else(
+    // 電量偏低的本機改寫還能用多久，舊讀數改寫時間：圖示已經看得出是哪一種裝置
+    let (caption, color) = data.notice(dev).map_or_else(
         || (dev.name.clone(), SemanticColor::Secondary),
         |text| (text, data.status_color(dev)),
     );
@@ -284,8 +287,8 @@ fn small_ring_title(data: &PowerData, dev: &Device) -> UiNode {
     let title = small_title(data, dev, badge);
     let line = |text: String| label(text, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev));
     let second = if dev.charging && !beside_name {
-        with_bolt(line(data.state(dev).to_string()), FONT_SECONDARY_MIN_DIP)
-    } else if let Some(text) = data.low_remaining(dev) {
+        with_bolt(line(data.state(dev)), FONT_SECONDARY_MIN_DIP)
+    } else if let Some(text) = data.notice(dev) {
         line(text)
     } else {
         return title;
@@ -314,7 +317,17 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
                 ],
             ))
             .space(1.0)
-            .fixed(hero_number(data, dev, 48.0))
+            .fixed(match data.parts_row(dev) {
+                Some(parts) => row(
+                    12.0,
+                    vec![
+                        // 三個部位佔了右半邊，數字小一級才放得下「100%」與閃電
+                        hero_number(data, dev, 40.0).with_flex_share(1.0),
+                        parts.with_width(MEDIUM_INFO_DIP),
+                    ],
+                ),
+                None => hero_number(data, dev, 48.0),
+            })
             .space(1.0)
             .fixed(data.bar(dev));
     }
@@ -322,7 +335,7 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
     let status = if dev.host.is_some() {
         data.status_lines(dev)
     } else {
-        vec![data.state(dev).to_string()]
+        vec![data.state(dev)]
     };
     let wrapped = wrap_name_anywhere(&dev.name, FONT_BODY_MIN_DIP, SMALL_TITLE_DIP).len() > 1;
     let number_size = if wrapped || status.len() > 1 {
@@ -381,6 +394,10 @@ fn medium_details(data: &PowerData, dev: &Device) -> Vec<UiNode> {
             .into_iter()
             .map(|line| with_bolt(line, FONT_BODY_MIN_DIP))
             .collect();
+    }
+    if let Some(parts) = data.parts_row(dev) {
+        lines.push(parts);
+        return lines;
     }
     let extra = dev.host.map_or_else(
         || Some(dev.kind.to_string()),

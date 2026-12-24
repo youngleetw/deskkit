@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    BatteryPrecision, BatterySnapshot, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP,
-    DataWait, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, MaskedTelemetryBatch, Refresh,
-    SemanticColor, UiNode, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, host_kv_set,
-    refresh::Outcome,
+    BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CARD_GAP_TIGHT_DIP,
+    CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, DataWait, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP,
+    FlatUiNode, MaskedTelemetryBatch, Refresh, SemanticColor, UiNode, WidgetSize,
+    WirelessDeviceBattery, WirelessDeviceKind, host_kv_set, refresh::Outcome,
 };
 
 use crate::history::{History, KV_KEY};
@@ -51,6 +51,49 @@ pub struct Device {
     pub protocol: String,
     /// 本機電池才有的資訊
     pub host: Option<HostFacts>,
+    /// 左耳、右耳、充電盒；沒有分開回報的裝置為 `None`
+    pub parts: Option<[Part; 3]>,
+    /// 沿用的舊讀數是幾分鐘前讀到的；目前的讀數為 `None`
+    pub age_mins: Option<u64>,
+    /// 來源有說明是否充電中
+    charging_known: bool,
+}
+
+/// 耳機的一個部位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    /// 名稱
+    pub name: &'static str,
+    /// 電量百分比；沒有回報時為 `None`
+    pub percent: Option<u8>,
+    /// 是否充電中；來源沒有說明時為 `false`
+    pub charging: bool,
+}
+
+impl Part {
+    /// 電量文字；沒有回報時為「--」。
+    pub fn text(&self) -> String {
+        self.percent
+            .map_or_else(|| "--".to_string(), |percent| format!("{percent}%"))
+    }
+}
+
+/// 左耳、右耳與充電盒，順序固定；三項都沒有電量時為 `None`。
+fn earbuds(dev: &WirelessDeviceBattery, current: bool) -> Option<[Part; 3]> {
+    let part = |name, kind| {
+        let found: Option<BatteryPart> = dev.part(kind);
+        Part {
+            name,
+            percent: found.and_then(|p| p.percent).map(|p| p.min(100)),
+            charging: current && found.and_then(|p| p.charging) == Some(true),
+        }
+    };
+    let parts = [
+        part("左耳", BatteryPartKind::Left),
+        part("右耳", BatteryPartKind::Right),
+        part("充電盒", BatteryPartKind::Case),
+    ];
+    parts.iter().any(|p| p.percent.is_some()).then_some(parts)
 }
 
 /// 本機電池才有的資訊；系統沒有提供時為 `None`，不估算。
@@ -71,7 +114,8 @@ pub struct HostFacts {
 }
 
 impl Device {
-    fn wireless(dev: &WirelessDeviceBattery) -> Self {
+    fn wireless(dev: &WirelessDeviceBattery, now_ms: u64) -> Self {
+        let age_mins = dev.age_secs(now_ms).map(|secs| (secs / 60).max(1));
         let (icon, kind) = match dev.kind {
             WirelessDeviceKind::Mouse => ("mouse", "滑鼠"),
             WirelessDeviceKind::Keyboard => ("keyboard", "鍵盤"),
@@ -88,7 +132,8 @@ impl Device {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             fill_pct: (dev.level_ratio() * 100.0).round() as u8,
             precision: dev.precision(),
-            charging: dev.charging,
+            // 舊讀數不代表現在還在充電
+            charging: dev.charging && age_mins.is_none(),
             protocol: match dev.source() {
                 "BLE" | "Bluetooth" => "藍牙".to_string(),
                 // 廠商通訊協定（HID++、Razer HID…）對使用者沒有意義，只說是無線連線
@@ -96,6 +141,9 @@ impl Device {
                 other => other.to_string(),
             },
             host: None,
+            parts: earbuds(dev, age_mins.is_none()),
+            age_mins,
+            charging_known: !dev.charging_unknown(),
         }
     }
 
@@ -118,6 +166,9 @@ impl Device {
                 designed_mwh: battery.designed_capacity_mwh.filter(|mwh| *mwh > 0),
                 saver: battery.battery_saver,
             }),
+            parts: None,
+            age_mins: None,
+            charging_known: true,
         })
     }
 
@@ -139,6 +190,53 @@ impl Device {
             (None, BatteryPrecision::Exact) => 15,
             (None, _) => 20,
         }
+    }
+
+    /// 「N 分鐘前」；目前的讀數為 `None`。
+    pub fn age_text(&self) -> Option<String> {
+        self.age_mins.map(|mins| match mins {
+            0..60 => format!("{mins} 分鐘前"),
+            _ => format!("{} 小時前", mins / 60),
+        })
+    }
+
+    /// 確定現在使用電池：不是舊讀數，而且來源說明了沒有在充電。
+    pub const fn on_battery(&self) -> bool {
+        self.charging_known && !self.charging && self.age_mins.is_none()
+    }
+
+    /// 寫成一行的各部位電量，在 `width_dip` 內盡量寫完整；沒有回報的部位不寫。
+    pub fn parts_line(&self, width_dip: f32) -> Option<String> {
+        let known = || {
+            self.parts
+                .iter()
+                .flatten()
+                .filter_map(|p| p.percent.map(|percent| (p.name, percent)))
+        };
+        // 左、右、盒：每個名稱都有一個字就分得出來
+        let short = |name: &'static str| match name {
+            "左耳" => "左",
+            "右耳" => "右",
+            _ => "盒",
+        };
+        let lines = [
+            join(known().map(|(name, p)| format!("{name} {p}%")), " · "),
+            join(
+                known().map(|(name, p)| format!("{} {p}%", short(name))),
+                " · ",
+            ),
+            join(
+                known().map(|(name, p)| format!("{} {p}", short(name))),
+                " · ",
+            ),
+            join(known().map(|(name, p)| format!("{}{p}", short(name))), " "),
+        ];
+        let fits = |line: &String| text_width(line, FONT_SECONDARY_MIN_DIP) <= width_dip;
+        let [full, .., tight] = &lines;
+        if full.is_empty() {
+            return None;
+        }
+        Some(lines.iter().find(|l| fits(l)).unwrap_or(tight).clone())
     }
 
     /// 來源回報的不是實測百分比時的說明。
@@ -167,6 +265,10 @@ impl Device {
     }
 }
 
+fn join(items: impl Iterator<Item = String>, separator: &str) -> String {
+    items.collect::<Vec<_>>().join(separator)
+}
+
 /// 剩餘時間文字。
 pub fn duration_text(mins: u32) -> String {
     match (mins / 60, mins % 60) {
@@ -188,7 +290,7 @@ fn remaining_text(dev: &Device) -> Option<String> {
 #[derive(Debug)]
 pub struct PowerData {
     battery: Option<BatterySnapshot>,
-    wireless: Vec<WirelessDeviceBattery>,
+    wireless: Vec<Device>,
     /// 低電量門檻百分比
     pub low_battery_warn: u8,
     /// 是否顯示連線方式
@@ -225,8 +327,13 @@ impl PowerData {
         // 剩餘時間以分鐘比較：秒數變動不重繪
         let mut changed = before != (self.is_loading(), self.host());
         if let Some(wireless) = &batch.wireless_devices {
-            if self.wireless != *wireless {
-                self.wireless.clone_from(wireless);
+            // 舊讀數的時間以分鐘比較：同一分鐘內不重繪
+            let wireless = wireless
+                .iter()
+                .map(|dev| Device::wireless(dev, batch.timestamp_ms))
+                .collect();
+            if self.wireless != wireless {
+                self.wireless = wireless;
                 changed = true;
             }
         }
@@ -264,7 +371,8 @@ impl PowerData {
                 .filter(|other| other.name == dev.name)
                 .count()
                 <= 1;
-            if unique && dev.precision != BatteryPrecision::Level {
+            // 沿用的舊讀數不是新的讀數
+            if unique && dev.precision != BatteryPrecision::Level && dev.age_mins.is_none() {
                 self.history.record(&dev.name, dev.percent, dev.charging);
             }
         }
@@ -302,17 +410,19 @@ impl PowerData {
 
     /// 無線裝置，依宿主回報的順序。
     pub fn wireless(&self) -> impl Iterator<Item = Device> + '_ {
-        self.wireless.iter().map(Device::wireless)
+        self.wireless.iter().cloned()
     }
 
-    /// 是否達到低電量門檻（充電中不算）。
+    /// 是否達到低電量門檻（充電中與舊讀數不算）。
     pub const fn is_low(&self, dev: &Device) -> bool {
-        !dev.charging && dev.percent <= self.low_battery_warn
+        !dev.charging && dev.age_mins.is_none() && dev.percent <= self.low_battery_warn
     }
 
     /// 圓環與進度條的顏色。
     pub const fn level_color(&self, dev: &Device) -> SemanticColor {
-        if self.is_low(dev) {
+        if dev.age_mins.is_some() {
+            SemanticColor::Tertiary
+        } else if self.is_low(dev) {
             SemanticColor::Danger
         } else if !dev.charging && dev.percent <= 30 {
             SemanticColor::Warning
@@ -321,9 +431,12 @@ impl PowerData {
         }
     }
 
-    /// 狀態字詞。
-    pub const fn state(&self, dev: &Device) -> &'static str {
-        if dev.charging {
+    /// 狀態字詞；沿用舊讀數時為讀到的時間。
+    pub fn state(&self, dev: &Device) -> String {
+        if let Some(age) = dev.age_text() {
+            return age;
+        }
+        let state = if dev.charging {
             if dev.percent == 100 && matches!(dev.precision, BatteryPrecision::Exact) {
                 "已充飽"
             } else {
@@ -335,7 +448,13 @@ impl PowerData {
             "使用電池"
         } else {
             "已連線"
-        }
+        };
+        state.to_string()
+    }
+
+    /// 窄版面中取代名稱的一行：電量偏低的本機還能用多久，或舊讀數的時間。
+    pub fn notice(&self, dev: &Device) -> Option<String> {
+        self.low_remaining(dev).or_else(|| dev.age_text())
     }
 
     /// 電量偏低的本機還能用多久；其他情況或系統沒有回報時為 `None`。
@@ -349,12 +468,12 @@ impl PowerData {
     pub fn status_lines(&self, dev: &Device) -> Vec<String> {
         let state = self.state(dev);
         match remaining_text(dev) {
-            Some(remaining) if self.is_low(dev) => vec![state.to_string(), remaining],
+            Some(remaining) if self.is_low(dev) => vec![state, remaining],
             Some(remaining) => vec![remaining],
-            None if self.show_protocol && !dev.protocol.is_empty() => {
+            None if self.show_protocol && !dev.protocol.is_empty() && dev.age_mins.is_none() => {
                 vec![format!("{} · {state}", dev.protocol)]
             }
-            None => vec![state.to_string()],
+            None => vec![state],
         }
     }
 
@@ -377,10 +496,56 @@ impl PowerData {
         label(self.status(dev), size, 500, self.status_color(dev))
     }
 
-    /// 百分比數字；低電量為警示色。
+    /// 清單的第二行：舊讀數的時間，其次為耳機各部位的電量，否則為狀態。
+    pub fn detail_node(&self, dev: &Device, width_dip: f32) -> UiNode {
+        let parts = dev.parts_line(width_dip).filter(|_| dev.age_mins.is_none());
+        parts.map_or_else(
+            || self.status_node(dev, FONT_SECONDARY_MIN_DIP),
+            // 只有一邊偏低時，整行紅字會讓人以為全部都低；旁邊的百分比已經是紅色
+            |line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary),
+        )
+    }
+
+    /// 一個部位的電量顏色：低電量為警示色，舊讀數淡化。
+    pub const fn part_color(&self, dev: &Device, part: &Part) -> SemanticColor {
+        match part.percent {
+            None => SemanticColor::Tertiary,
+            Some(_) if dev.age_mins.is_some() => SemanticColor::Secondary,
+            Some(p) if !part.charging && p <= self.low_battery_warn => SemanticColor::Danger,
+            Some(_) => SemanticColor::Primary,
+        }
+    }
+
+    /// 左耳、右耳與充電盒三欄，各為名稱在上、電量在下；沒有分開回報的裝置為 `None`。
+    pub fn parts_row(&self, dev: &Device) -> Option<UiNode> {
+        let parts = dev.parts?;
+        let cell = |part: &Part| {
+            let mut value = vec![number(
+                part.text(),
+                FONT_BODY_MIN_DIP,
+                self.part_color(dev, part),
+            )];
+            if part.charging {
+                value.push(bolt(FONT_SECONDARY_MIN_DIP));
+            }
+            value.push(UiNode::Spacer);
+            let name = label(
+                part.name,
+                FONT_SECONDARY_MIN_DIP,
+                400,
+                SemanticColor::Secondary,
+            );
+            column(0.0, vec![name, row(0.0, value)]).with_flex_share(1.0)
+        };
+        Some(row(4.0, parts.iter().map(cell).collect()))
+    }
+
+    /// 百分比數字；低電量為警示色，舊讀數淡化。
     pub fn percent_node(&self, dev: &Device, size: f32) -> UiNode {
         let color = if self.is_low(dev) {
             SemanticColor::Danger
+        } else if dev.age_mins.is_some() {
+            SemanticColor::Secondary
         } else {
             SemanticColor::Primary
         };
