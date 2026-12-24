@@ -6355,7 +6355,12 @@ fn step_desktop_widgets_frame(
             continue;
         }
 
-        if let (Some(b), Some(p)) = (batch.as_ref(), performance.as_ref()) {
+        // 沒有宣告任何頻道的小工具不進沙盒：批次裡沒有它能讀的東西
+        if let (Some(b), Some(p), false) = (
+            batch.as_ref(),
+            performance.as_ref(),
+            w.pkg.manifest.permissions.telemetry.is_empty(),
+        ) {
             if w.sandbox
                 .on_telemetry_with_performance(b, p)
                 .is_ok_and(|(dirty, _)| dirty)

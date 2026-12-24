@@ -191,6 +191,22 @@ impl AiUsageWidget {
         let _ = host_open_uri("deskkit-action://ai/fetch");
     }
 
+    /// 下一次需要醒來的時間：下一分鐘（重置倒數）、下次同步、更新按鈕的說明收起，取最早的一個。
+    fn next_wakeup(&self, now_ms: u64) -> u64 {
+        let mut at = (now_ms / 60_000 + 1) * 60_000;
+        if self.any_enabled() {
+            at = at.min(self.last_fetch_request_ms + self.sync_interval_ms());
+        }
+        at = self.refresh.next_wakeup().map_or(at, |note| at.min(note));
+        // 進位到整秒，與其他小工具一起醒來
+        at.div_ceil(1_000) * 1_000
+    }
+
+    /// 背景同步的間隔。
+    fn sync_interval_ms(&self) -> u64 {
+        u64::from(self.sync_interval_min.max(MIN_SYNC_INTERVAL_MIN)) * 60_000
+    }
+
     /// 更新按鈕的說明到時要收起、宿主沒有回應要結束：只在這段期間預約喚醒。
     fn wake_for_refresh(&self) {
         if let Some(at_ms) = self.refresh.next_wakeup() {
@@ -221,15 +237,14 @@ impl Widget for AiUsageWidget {
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
         self.last_timestamp_ms = timestamp_ms;
         let refreshed = self.refresh.observe(timestamp_ms);
-        self.wake_for_refresh();
-        if self.any_enabled() {
-            let interval_ms = u64::from(self.sync_interval_min.max(MIN_SYNC_INTERVAL_MIN)) * 60_000;
-            if self.last_fetch_request_ms == 0
-                || timestamp_ms.saturating_sub(self.last_fetch_request_ms) >= interval_ms
-            {
-                self.request_fetch();
-            }
+        if self.any_enabled()
+            && (self.last_fetch_request_ms == 0
+                || timestamp_ms.saturating_sub(self.last_fetch_request_ms)
+                    >= self.sync_interval_ms())
+        {
+            self.request_fetch();
         }
+        let _ = host_request_wakeup(self.next_wakeup(timestamp_ms));
         let bucket = timestamp_ms / 60_000;
         if bucket == self.last_minute_bucket {
             refreshed
