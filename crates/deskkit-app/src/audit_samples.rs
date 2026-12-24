@@ -236,7 +236,7 @@ pub struct SampleCase {
     pub baseline_config: BTreeMap<String, String>,
 }
 
-/// 一般示意資料中由宿主回寫的狀態（天氣、行程、AI 用量、股票報價）。
+/// 一般示意資料中由宿主回寫的狀態（天氣、行程、AI 用量、股票報價），以及鬧鐘的示意清單。
 #[must_use]
 pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
     match package_id {
@@ -275,6 +275,7 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
             ],
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
+        "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
         _ => Vec::new(),
     }
@@ -1197,8 +1198,50 @@ fn focus() -> Vec<AuditSample> {
     ]
 }
 
+/// 鬧鐘小工具的示意內容鍵：只在記憶體使用，不排程、不響。
+const ALARM_KEY: &str = "alarm_preview_state";
+/// 管理中心預覽的三個鬧鐘。
+pub const DEMO_ALARMS: &str = "1;7;30;31;1;起床|2;9;0;0;0;|3;22;30;127;1;準備睡覺";
+/// 一般使用的七個鬧鐘。
+const SEVEN_ALARMS: &str = "1;6;0;96;1;晨跑|2;7;30;31;1;起床|3;9;0;0;0;|4;12;30;127;1;吃藥|\
+                            5;18;0;31;1;下班|6;22;30;127;1;準備睡覺|7;23;30;127;0;關燈";
+
 fn alarm() -> Vec<AuditSample> {
-    Vec::new()
+    // 當天 23:18：下一個鬧鐘是明天 07:30
+    let night = DEMO_NOW_MS - DEMO_NOW_MS % (24 * 60 * MINUTE_MS) + (15 * 60 + 18) * MINUTE_MS;
+    let sample = |name, wire: String| {
+        AuditSample::new(name, &[])
+            .push(format!("{ALARM_KEY} = {wire}"))
+            .at(night, Varies::Data)
+    };
+    let scene = |name, scene: &str| sample(name, format!("{SEVEN_ALARMS}@{scene}"));
+    let long: Vec<String> = (0..8)
+        .map(|i| {
+            format!(
+                "{i};{};59;{};1;一二三四五六七八九十十一",
+                10 + i,
+                0b101_0101 >> (i % 3)
+            )
+        })
+        .collect();
+    let twelve = |sample: AuditSample| sample.with_config("use_24h", "false");
+    vec![
+        sample("empty", String::new()),
+        sample("seven", SEVEN_ALARMS.to_string()),
+        sample("eight-long", long.join("|")),
+        sample("all-off", SEVEN_ALARMS.replace(";1;", ";0;")),
+        scene("missed", "missed=2"),
+        scene("snoozed", "snooze=2"),
+        scene("unanswered", "unanswered=2"),
+        scene("ringing", "ring=2"),
+        scene("editing", "edit=2"),
+        scene("bin-pressed", "armed=2"),
+        sample("ringing-long", format!("{}@ring=7", long.join("|"))),
+        sample("editing-long", format!("{}@edit=7", long.join("|"))),
+        twelve(sample("seven-12h", SEVEN_ALARMS.to_string())),
+        twelve(scene("ringing-12h", "ring=4")),
+        twelve(scene("editing-12h", "edit=4")),
+    ]
 }
 
 fn album() -> Vec<AuditSample> {
@@ -1303,7 +1346,7 @@ mod tests {
     use crate::style_matrix::style_cases;
 
     /// 有示意狀態的套件（套件 ID 去掉前綴，同時是 `widgets/widget-*` 的資料夾名稱）。
-    const PACKAGES: [&str; 9] = [
+    const PACKAGES: [&str; 10] = [
         "ai-usage",
         "stocks",
         "weather",
@@ -1313,6 +1356,7 @@ mod tests {
         "time",
         "focus",
         "media",
+        "alarm",
     ];
 
     fn manifest(name: &str) -> WidgetManifest {

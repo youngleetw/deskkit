@@ -88,6 +88,8 @@ pub fn needs_sample(
         }
         // 待辦內容不帶進預覽（`preview_settings`），所以預覽永遠沒有真實項目
         ("com.deskkit.focus", "todo") => true,
+        // 鬧鐘存在小工具自己的 KV，預覽讀不到
+        ("com.deskkit.alarm", _) => true,
         ("com.deskkit.media", "now-playing") => {
             t.media.as_ref().is_none_or(|m| m.title.trim().is_empty())
         }
@@ -415,6 +417,7 @@ mod tests {
             (("time", "calendar", "show_events"), &[("false", false)]),
             (("time", "clock", ""), &[("", false)]),
             (("focus", "todo", ""), &[("", true)]),
+            (("alarm", "", ""), &[("", true)]),
             (("timer", "pomodoro", ""), &[("", false)]),
             (
                 ("launcher", "", "item_1"),
