@@ -26,12 +26,6 @@ const HEADROOM: f32 = 1.15;
 /// 從 0 爬升到第一筆讀數分成幾格。
 const RAMP: usize = 4;
 
-/// 爬升的寬度（格）。
-#[allow(clippy::cast_precision_loss)]
-pub(crate) const fn ramp_width() -> f32 {
-    RAMP as f32
-}
-
 /// 「還沒有資料」的點：帶負號，絕對值是要畫的高度（見 [`NO_SAMPLE`]）。
 pub(crate) fn is_blank(v: f32) -> bool {
     v.is_sign_negative()

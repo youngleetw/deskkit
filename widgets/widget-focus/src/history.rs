@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use deskkit_sdk::time::{LocalDateTime, weekday_from_days};
 
-/// 保留的天數：足夠計算最近 7 天與連續天數，KV 不會無限變大。
+/// 保留幾天的紀錄：足夠計算最近 7 天與連續天數，KV 不會無限變大。
 const KEEP_DAYS: i64 = 60;
 
 /// 一天的紀錄。
@@ -68,7 +68,21 @@ impl DayLog {
         let entry = self.entry(day);
         entry.minutes = entry.minutes.saturating_add(minutes);
         entry.count = entry.count.saturating_add(1);
-        self.days.retain(|d| d.day > day - KEEP_DAYS);
+        self.forget_farthest(day);
+    }
+
+    /// 超過 [`KEEP_DAYS`] 筆時移除離 `day` 最遠的。
+    ///
+    /// 不以日期判斷新舊：系統時間調錯過一次時，正確的紀錄看起來都像很久以前（或還沒到）。
+    fn forget_farthest(&mut self, day: i64) {
+        while i64::try_from(self.days.len()).is_ok_and(|len| len > KEEP_DAYS) {
+            let distance = |d: Option<&Day>| d.map_or(0, |d| d.day.abs_diff(day));
+            if distance(self.days.last()) > distance(self.days.first()) {
+                self.days.pop();
+            } else {
+                self.days.remove(0);
+            }
+        }
     }
 
     /// 取消 `day` 的一次完成（把勾掉的待辦改回未完成）。
@@ -207,9 +221,26 @@ mod tests {
         assert_eq!(log.streak(100), 3);
         log.undo(100);
         assert_eq!(log.on(100).count, 0);
-        // 很久以前的紀錄會清掉
-        log.add(95 + KEEP_DAYS, 25);
-        assert_eq!(log.on(95).count, 0);
+    }
+
+    /// 只留固定筆數；系統時間調到很久以後再調回來，之前的紀錄都還在。
+    #[test]
+    fn a_wrong_clock_does_not_wipe_the_log() {
+        let mut log = DayLog::default();
+        for day in 0..100 {
+            log.add(day, 25);
+        }
+        assert_eq!(log.days.len(), 60);
+        assert_eq!((log.on(39).count, log.on(40).count), (0, 1));
+        let week = log.week(99);
+        for wrong in [40_000, -9_000] {
+            log.add(wrong, 25);
+            assert_eq!(log.week(99), week);
+        }
+        // 時間正確後，先移除離今天最遠的錯誤日期
+        log.add(100, 25);
+        assert_eq!((log.days.len(), log.streak(100)), (60, 60));
+        assert_eq!(log.on(40_000).count, 0);
     }
 
     #[test]

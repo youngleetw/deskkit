@@ -136,7 +136,7 @@ pub struct WeatherWidget {
     last_wire: String,
     /// 宿主本地時鐘（每次 `on_wakeup` 更新）。
     clock_ms: u64,
-    /// 本機相對 UTC 的分鐘偏移（換算「今天」是哪一天用）
+    /// 本機相對 UTC 的分鐘偏移；資料沒有城市的時區時，以此換算「今天」是哪一天
     local_offset_minutes: i32,
     /// 標題列的「立即更新」按鈕
     refresh: Refresh,
@@ -394,6 +394,12 @@ impl WeatherWidget {
         }
         let uri = format!("deskkit-action://weather/sync?{}", self.city_query);
         let _ = host_open_uri(&uri);
+    }
+
+    /// 城市當地的「今天」；資料沒有附城市的時區時以本機時區計。
+    fn city_today(&self, data: &WeatherData, now_ms: u64) -> Option<i64> {
+        let offset = data.hours.as_ref().map(hourly::Hours::utc_offset_min);
+        local_today(now_ms, offset.unwrap_or(self.local_offset_minutes))
     }
 
     /// 同步間隔：一般每 15 分鐘（與 manifest 一致），失敗後縮短為 5 分鐘。
@@ -714,7 +720,7 @@ impl WeatherWidget {
         let (size, icon_size) = (FONT_BODY_MIN_DIP, FORECAST_ICON_SIZE);
         let days: Vec<DayForecast> = data.daily.iter().skip(first).take(count).cloned().collect();
         let temps = self.padded_temps(&days);
-        let today = local_today(now_ms, self.local_offset_minutes);
+        let today = self.city_today(data, now_ms);
         if days.is_empty() {
             return vec![note_text(NO_FORECAST, size, false)];
         }
@@ -866,6 +872,20 @@ enum RowLayout {
 }
 
 impl WeatherData {
+    /// 當地已經換日、還沒收到新資料時，去掉過去的日子；不必去掉時為 `None`。
+    ///
+    /// 宿主只有第一天寫「今天」，其餘附日期：後面某一天的日期就是今天時，由那一天開始。
+    fn without_past_days(&self, now_ms: u64) -> Option<Self> {
+        let today = local_today(now_ms, self.hours.as_ref()?.utc_offset_min())?;
+        let is_today = |day: &DayForecast| label_epoch_day(&day.label, today) == Some(today);
+        let past = self.daily.iter().skip(1).position(is_today)? + 1;
+        let mut data = self.clone();
+        data.daily.drain(..past);
+        let first = data.daily.first()?;
+        (data.today_high_c, data.today_low_c) = (first.high_c, first.low_c);
+        Some(data)
+    }
+
     /// 今天的降雨機率（%）。
     fn rain_today(&self) -> Option<u8> {
         self.daily.first().and_then(|d| d.rain_pct)
@@ -1160,7 +1180,7 @@ fn divided_rows(metrics: Vec<Metric>) -> Vec<UiNode> {
 /// 星期名稱（索引 `0` 為週一，與 [`weekday_from_days`] 一致）。
 const WEEKDAY_NAMES: [&str; 7] = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
 
-/// 本機「今天」（由 UNIX Epoch 起算的當地天數）；時間戳未知（`0`）時為 `None`。
+/// 某時區的「今天」（由 UNIX Epoch 起算的當地天數）；時間戳未知（`0`）時為 `None`。
 fn local_today(now_ms: u64, offset_minutes: i32) -> Option<i64> {
     if now_ms == 0 {
         return None;
@@ -1236,8 +1256,11 @@ impl Widget for WeatherWidget {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
+        let today = |at| (self.data.as_ref()).and_then(|data| self.city_today(data, at));
+        let new_day = self.clock_ms > 0 && today(self.clock_ms) != today(timestamp_ms);
         self.clock_ms = timestamp_ms;
-        let note_changed = self.refresh.observe(timestamp_ms);
+        // 城市當地換日：「今天」與各天的星期都要重畫
+        let note_changed = self.refresh.observe(timestamp_ms) || new_day;
         let shown = self.sync_state();
         if self.last_request_ms == 0 && self.sync_requested {
             // 時鐘建立前發出的請求：補蓋請求時間，逾時看門狗才有效
@@ -1328,6 +1351,8 @@ impl Widget for WeatherWidget {
         let Some(data) = &self.data else {
             return self.render_empty(ctx.size);
         };
+        let fresh = data.without_past_days(ctx.timestamp_ms);
+        let data = fresh.as_ref().unwrap_or(data);
         match ctx.size {
             WidgetSize::Narrow1x2 => self.render_narrow(data),
             WidgetSize::Short2x1 => self.render_short(data),
@@ -1841,6 +1866,56 @@ mod tests {
         assert!(texts.contains(&"週五".to_string()), "{texts:?}");
         assert!(texts.contains(&"週六".to_string()), "{texts:?}");
         assert!(!texts.contains(&"明天".to_string()), "{texts:?}");
+    }
+
+    /// 「今天」依城市的時區，不依電腦的時區；當地換日後，還沒收到新資料也不把昨天寫成今天。
+    #[test]
+    fn days_follow_the_city_not_the_computer() {
+        // 紐約 12/18 08:00（UTC-5）起的資料；電腦在台北
+        let day = u64::try_from(dec_18()).unwrap_or(0) * 1_440;
+        let hours = vec!["50,10,0"; 48].join(";");
+        let wire = format!(
+            "紐約|5|3|54|16|0|9|1|今天,0,9,1,10,430,990,2,0;12/19,2,8,0,20,431,991,3,0;\
+             12/20,61,7,-1,30,432,992,1,0;12/21,3,6,-2,40,433,993,1,0|1013,20,90,9000,1|{},-300|{hours}",
+            day + 13 * 60
+        );
+        let mut w = WeatherWidget::default();
+        w.on_init(&format!(
+            "host_tz_offset_min=480\nweather_live_state = {wire}"
+        ))
+        .expect("init");
+        let shown = |w: &WeatherWidget, size, minute: u64| {
+            let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            ctx.timestamp_ms = minute * 60_000;
+            flat_texts(&w.on_render_flat(&ctx))
+        };
+        let has = |texts: &[String], text: &str| texts.iter().any(|t| t.contains(text));
+        // 紐約 12/18（週五）12:00＝台北 12/19 01:00
+        let friday = day + 17 * 60;
+        let texts = shown(&w, WidgetSize::Large4x4, friday);
+        for label in ["今天", "週六", "週日", "週一"] {
+            assert!(has(&texts, label), "{label} {texts:?}");
+        }
+        assert!(!has(&texts, "週二"), "{texts:?}");
+        // 紐約 12/19 00:30：週五的資料不再是今天，日落與高低溫改為 12/19 的
+        let saturday = day + 1_440 + 5 * 60 + 30;
+        let texts = shown(&w, WidgetSize::Large4x4, saturday);
+        assert!(!has(&texts, "週六"), "{texts:?}");
+        for label in ["今天", "週日", "週一"] {
+            assert!(has(&texts, label), "{label} {texts:?}");
+        }
+        let fresh = w
+            .data
+            .as_ref()
+            .and_then(|d| d.without_past_days(saturday * 60_000));
+        let fresh = fresh.expect("past days are dropped");
+        assert_eq!((fresh.today_high_c, fresh.today_low_c), (Some(8), Some(0)));
+        assert_eq!(fresh.daily[0].sun, Some((431, 991)));
+        assert_eq!(fresh.rain_today(), Some(20));
+        // 換日時重畫一次
+        w.on_wakeup((saturday - 31) * 60_000);
+        assert!(!w.on_wakeup((saturday - 31) * 60_000 + 1_000));
+        assert!(w.on_wakeup((saturday - 30) * 60_000));
     }
 
     #[test]

@@ -169,6 +169,8 @@ struct Scale {
     note: f32,
     /// 名稱列與各列額度之間
     gap: f32,
+    /// 2×4 兩個群組之間：群組名稱離自己的額度近、離上一組遠
+    group_gap: f32,
 }
 
 impl Scale {
@@ -182,6 +184,11 @@ impl Scale {
     };
     const ROOMY: Self = Self {
         gap: 4.0,
+        ..Self::NORMAL
+    };
+    /// 只差一點放不下時：群組靠近一些，不收起額度。
+    const SNUG: Self = Self {
+        group_gap: 5.0,
         ..Self::NORMAL
     };
     const NORMAL: Self = Self::new(
@@ -201,6 +208,7 @@ impl Scale {
             value,
             note,
             gap,
+            group_gap: 8.0,
         }
     }
 
@@ -1226,7 +1234,7 @@ impl<'a> View<'a> {
                 true,
             ));
         } else if rest.len() > icons {
-            let more = format!("另有 {} 個", rest.len() - icons);
+            let more = others_text(rest.len() - icons);
             children.push(note(more, FONT_CAPTION_MIN_DIP));
         }
         children.extend([
@@ -1260,7 +1268,8 @@ impl<'a> View<'a> {
         let status = self.refresh.note().map(str::to_string).or(status);
         let mut children: Vec<UiNode> = status.map(|line| note(line, size)).into_iter().collect();
         if hidden > 0 {
-            children.push(note(hidden_text(hidden), size));
+            // 同一列可能也寫著收起的服務數：寫明這是額度
+            children.push(note(format!("{}額度", hidden_text(hidden)), size));
         }
         if others > 0 {
             // 翻頁鈕緊接在它說明的文字後面

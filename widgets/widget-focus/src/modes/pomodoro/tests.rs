@@ -135,6 +135,43 @@ fn restoring_a_running_timer_reschedules_only_if_it_has_not_ended() {
     assert_eq!(take_notify_calls().len(), 0);
 }
 
+/// 系統時間往回調：從目前的剩餘時間接著倒數，不停在完整時長，提醒改約到新的時間點。
+#[test]
+fn a_clock_step_back_keeps_counting_from_the_remaining_time() {
+    let _ = take_notify_calls();
+    let mut p = PomodoroMode::default();
+    assert!(p.on_init(SAVED_CONFIG).is_ok());
+    assert!(p.on_action("start_pause"));
+    assert!(!p.on_wakeup(100_000_000));
+    assert!(p.on_wakeup(100_600_000));
+    assert_eq!(p.remaining_secs(), 15 * 60);
+    let _ = take_notify_calls();
+    // 往回一天
+    // 換了一天，本來就要重畫
+    assert!(p.on_wakeup(14_200_000));
+    assert_eq!(p.remaining_secs(), 15 * 60);
+    let end = 14_200_000 + 15 * 60 * 1_000;
+    assert_eq!(
+        schedules(&take_notify_calls()),
+        vec![(end, "專注結束".to_string())]
+    );
+    assert!(p.on_wakeup(14_260_000));
+    assert_eq!(p.remaining_secs(), 14 * 60);
+    assert_eq!(take_notify_calls().len(), 0);
+    assert!(p.on_wakeup(end));
+    assert_eq!(p.completed_sessions(), 1);
+
+    // 計時中把專注時長改短：這一輪照原本的長度倒數
+    let mut p = PomodoroMode::default();
+    assert!(p.on_init(SAVED_CONFIG).is_ok());
+    assert!(p.on_action("start_pause"));
+    assert!(!p.on_wakeup(1_000));
+    assert!(p.on_config_changed("work_minutes = 10").is_ok());
+    assert!(p.on_wakeup(61_000));
+    assert_eq!(p.remaining_secs(), 24 * 60);
+    assert_eq!(p.end_ms(), Some(1_501_000));
+}
+
 #[test]
 fn unchanged_config_does_not_reset_a_running_short_break() {
     let mut p = PomodoroMode::default();

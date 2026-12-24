@@ -25,7 +25,7 @@ const TALL_PAIRED_MAX: usize = 4;
 enum Style {
     /// 一列一項，附重置倒數
     Detailed(Scale),
-    /// 兩項並排：百分比、進度條、時段
+    /// 兩項並排：時段、百分比、進度條
     Paired(Scale),
     /// 只有最緊的一項，與兩項並排的服務同高
     Tightest(Scale),
@@ -392,6 +392,7 @@ impl<'a> View<'a> {
             Style::Detailed(Scale::MEDIUM),
             Style::Detailed(Scale::ROOMY),
             Style::Paired(Scale::NORMAL),
+            Style::Paired(Scale::SNUG),
         ]
         .into_iter()
         .map(|style| vec![style; sections.len()])
@@ -416,7 +417,7 @@ impl<'a> View<'a> {
         .unwrap_or_else(|| vec![Style::Listed; sections.len()]);
         // 沒有寫倒數的排法：剩下的高度列出接下來的重置時間
         let resets = self.resets(sections);
-        let spare = TALL_BUDGET - height(&styles) - SEPARATOR - 20.0;
+        let spare = TALL_BUDGET - height(&styles) - SEPARATOR - line(FONT_CAPTION_MIN_DIP);
         let paired = styles.iter().all(|s| matches!(s, Style::Paired(_)));
         let rows = (2..=4_u8)
             .filter(|n| paired && f32::from(*n) * RESET_ROW <= spare)
@@ -445,7 +446,8 @@ impl<'a> View<'a> {
         let count = |n: usize| f32::from(u8::try_from(n).unwrap_or(u8::MAX));
         let headings = |scale: Scale| {
             let named = groups.iter().filter(|(name, _)| !name.is_empty()).count();
-            count(named) * (scale.gap + line(scale.label))
+            let breaks = count(groups.len().saturating_sub(1)) * (scale.group_gap - scale.gap);
+            count(named) * (scale.gap + line(scale.label)) + breaks
         };
         let balance = |scale: Scale| {
             if section.usage.balance.is_some() {
@@ -500,17 +502,22 @@ impl<'a> View<'a> {
         let kept = (mark && section.stale).then(|| "上次".to_string());
         match style {
             Style::Detailed(scale) | Style::Paired(scale) => {
-                let mut children = vec![Self::tall_head(section, scale, kept)];
-                for (group, part) in tall_groups(quotas) {
+                let groups = tall_groups(quotas).into_iter().map(|(group, part)| {
+                    let mut rows = Vec::new();
                     if !group.is_empty() {
-                        children.push(group_heading(group, scale));
+                        rows.push(group_heading(group, scale));
                     }
                     if matches!(style, Style::Detailed(_)) {
-                        children.extend(part.iter().map(|q| self.tall_row(section, q, scale)));
+                        rows.extend(part.iter().map(|q| self.tall_row(section, q, scale)));
                     } else {
-                        let rows = part.chunks(2);
-                        children.extend(rows.map(|pair| self.tall_pair(section, pair, scale)));
+                        let pairs = part.chunks(2);
+                        rows.extend(pairs.map(|pair| self.tall_pair(section, pair, scale)));
                     }
+                    vstack(scale.gap, rows)
+                });
+                let mut children = vec![Self::tall_head(section, scale, kept)];
+                if !quotas.is_empty() {
+                    children.push(vstack(scale.group_gap, groups.collect()));
                 }
                 children.extend(Self::balance(section, scale));
                 vstack(scale.gap, children)
@@ -535,7 +542,7 @@ impl<'a> View<'a> {
         self.cell(section.provider, quota, quota.window.label(), below, scale)
     }
 
-    /// 同一組的一或兩項：兩項各佔一半，一項佔全寬；百分比、進度條與時段都在同樣的高度。
+    /// 同一組的一或兩項：兩項各佔一半，一項佔全寬；時段、百分比與進度條都在同樣的高度。
     fn tall_pair(&self, section: &Section<'_>, pair: &[Quota], scale: Scale) -> UiNode {
         if let [only] = pair {
             return self.tall_cell(section, only, false, scale);
@@ -548,27 +555,27 @@ impl<'a> View<'a> {
         hstack(10.0, cells.collect())
     }
 
-    /// 佔全寬的一項：下方寫時段與重置倒數。
+    /// 佔全寬的一項：上方寫時段與重置倒數。
     fn tall_cell(&self, section: &Section<'_>, quota: &Quota, named: bool, scale: Scale) -> UiNode {
         let line = window_line(quota, named, self.now_ms, TALL, scale.label);
         self.tall_figure(section, quota, line, scale)
     }
 
-    /// 百分比、進度條與一行說明，靠左對齊。
+    /// 名稱、百分比與進度條，靠左對齊；名稱和其他尺寸一樣在進度條上方。
     fn tall_figure(
         &self,
         section: &Section<'_>,
         quota: &Quota,
-        below: String,
+        name: String,
         scale: Scale,
     ) -> UiNode {
         let (pct, color) = self.mode.metric(quota.used_pct, section.provider.color);
         vstack(
             0.0,
             vec![
+                note(name, scale.label),
                 self.value(pct, scale.value),
                 Self::bar(pct, color),
-                note(below, scale.label),
             ],
         )
     }

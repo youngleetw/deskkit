@@ -15,8 +15,8 @@ use super::{
     DayForecast, FORECAST_ICON_SIZE, FORECAST_ICON_WIDTH, LARGE_HERO_ICON, LARGE_HERO_TEMP,
     METRIC_ICON_SIZE, MISSING, NO_FORECAST, RAIN_LABEL, RowLayout, TITLE_GAP, WeatherData,
     WeatherStyle, WeatherWidget, at_end, at_start, body_text, card, centered, column,
-    forecast_day_label, icon_text, local_today, missing_text, note_text, percent_text, rain_cell,
-    spread, value_with_unit,
+    forecast_day_label, icon_text, missing_text, note_text, percent_text, rain_cell, spread,
+    value_with_unit,
 };
 
 /// 分區之間的距離 (DIP)。
@@ -457,7 +457,7 @@ impl WeatherWidget {
 
     pub(super) fn day_label(&self, data: &WeatherData, index: usize, now_ms: u64) -> String {
         let label = data.daily.get(index).map_or("", |d| d.label.as_str());
-        forecast_day_label(index, label, local_today(now_ms, self.local_offset_minutes))
+        forecast_day_label(index, label, self.city_today(data, now_ms))
     }
 
     /// 每天一欄：星期、圖示、最高溫與最低溫。

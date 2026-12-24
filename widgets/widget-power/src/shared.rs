@@ -131,6 +131,16 @@ impl Device {
         self.level.clone()
     }
 
+    /// 電量至少上升幾個百分點才算充過電：無線裝置由電壓換算，閒置後會自己回升一些；
+    /// 每 10% 一格的要跳兩格。
+    pub const fn clear_rise(&self) -> u8 {
+        match (&self.host, self.precision) {
+            (Some(_), _) => 5,
+            (None, BatteryPrecision::Exact) => 15,
+            (None, _) => 20,
+        }
+    }
+
     /// 來源回報的不是實測百分比時的說明。
     pub const fn precision_note(&self) -> Option<&'static str> {
         match self.precision {

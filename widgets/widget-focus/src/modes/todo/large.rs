@@ -10,7 +10,7 @@ use crate::history::Day;
 use crate::sections::{
     chart_height, facts, heading, label, ratio, space, stack, value, week_columns,
 };
-use crate::shared::{column, row, wrap_two};
+use crate::shared::{column, row, shown_text, wrap_point, wrap_two};
 use deskkit_sdk::{FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
 /// 標題列以下可用的高度 (DIP)。
@@ -250,16 +250,38 @@ impl TodoMode {
         row(10.0, vec![bar, count])
     }
 
+    /// 項目是否來自兩個以上的雲端帳號；只有一個時標題列已經寫出是哪一個，每一列不再重複。
+    fn mixed_sources(&self) -> bool {
+        let mut sources = self
+            .items
+            .iter()
+            .filter_map(|it| Some(it.cloud.as_ref()?.0));
+        sources
+            .next()
+            .is_some_and(|first| sources.any(|src| src != first))
+    }
+
     /// 清單的一列；`source` 為是否在右側寫出帳號。
     fn dense_row((idx, item): Entry<'_>, shape: RowShape, source: bool) -> UiNode {
         let (weight, color) = if item.done {
             (400, SemanticColor::Secondary)
-        } else {
+        } else if matches!(shape, RowShape::Roomy) {
             (500, SemanticColor::Primary)
+        } else {
+            // 緊密的清單用一般字重，整片才不會太重
+            (400, SemanticColor::Primary)
         };
         let (size, height, lines) = match shape {
-            RowShape::Dense => (COMPACT_TEXT_SIZE, DENSE_ROW, vec![item.text.clone()]),
-            RowShape::Roomy => (ROOMY_TEXT_SIZE, ROOMY_ROW, vec![item.text.clone()]),
+            RowShape::Dense => (
+                COMPACT_TEXT_SIZE,
+                DENSE_ROW,
+                vec![shown_text(&item.text).into()],
+            ),
+            RowShape::Roomy => (
+                ROOMY_TEXT_SIZE,
+                ROOMY_ROW,
+                vec![shown_text(&item.text).into()],
+            ),
             RowShape::Wrap(width) => (
                 COMPACT_TEXT_SIZE,
                 DENSE_ROW,
@@ -299,12 +321,15 @@ impl TodoMode {
             (tag, width - TEXT_INDENT - if tag { 62.0 } else { 0.0 })
         };
         let fits = |entry: &Entry<'_>, size: f32| {
-            wrap_two(&entry.1.text, size, layout(entry).1).len() == 1
+            wrap_point(&entry.1.text, size, layout(entry).1).is_none()
         };
         let entries = || blocks.iter().flat_map(|b| &b.entries);
-        let long = entries()
-            .filter(|entry| !fits(entry, COMPACT_TEXT_SIZE))
-            .count();
+        // 只在全部放得下時才量：一百項長標題逐項量測會用掉大半的沙盒額度
+        let long = || {
+            entries()
+                .filter(|entry| !fits(entry, COMPACT_TEXT_SIZE))
+                .count()
+        };
         let count = entries().count();
         #[allow(clippy::cast_precision_loss)]
         let needs = |rows: usize, extra: f32| rows as f32 * extra <= spare;
@@ -312,7 +337,7 @@ impl TodoMode {
         let roomy = complete
             && needs(count, ROOMY_ROW - DENSE_ROW)
             && entries().all(|entry| fits(entry, ROOMY_TEXT_SIZE));
-        let wrap = complete && needs(long, DENSE_ROW_WRAPPED - DENSE_ROW);
+        let wrap = complete && needs(long(), DENSE_ROW_WRAPPED - DENSE_ROW);
         let mut children = Vec::new();
         for (index, block) in blocks.into_iter().enumerate() {
             if index > 0 {
@@ -410,7 +435,7 @@ impl TodoMode {
             Self::open_and_done(pending, done, height, note),
             width,
             height,
-            !narrow,
+            !narrow && self.mixed_sources(),
         ));
         if let Some(week) = week {
             children.extend([UiNode::Spacer, UiNode::divider(), space(6.0)]);
@@ -442,7 +467,7 @@ impl TodoMode {
         let mut right = vec![Self::blocks(vec![done], WIDE_RIGHT, 0.0, false)];
         right.extend(week.map(|week| week.titled_chart(true)));
         side_by_side(
-            Self::blocks(vec![open], WIDE_LEFT, height, true).with_width(WIDE_LEFT),
+            Self::blocks(vec![open], WIDE_LEFT, height, self.mixed_sources()).with_width(WIDE_LEFT),
             stack(right).with_width(WIDE_RIGHT),
         )
     }
@@ -549,12 +574,13 @@ impl TodoMode {
         if let Some(block) = right.last_mut().filter(|_| !done.is_empty()) {
             block.note = self.today_note(week.is_some());
         }
+        let tagged = wide && self.mixed_sources();
         let lists = row(
             16.0,
             vec![
-                Self::blocks(left, width, list_height, wide).with_flex_share(1.0),
+                Self::blocks(left, width, list_height, tagged).with_flex_share(1.0),
                 UiNode::v_divider(),
-                Self::blocks(right, width, list_height, wide).with_flex_share(1.0),
+                Self::blocks(right, width, list_height, tagged).with_flex_share(1.0),
             ],
         );
         let mut children = Vec::new();
@@ -629,8 +655,8 @@ impl TodoMode {
 
     /// [`Self::next_item`] 的高度上限。
     fn next_height((_, item): Entry<'_>, width: f32) -> f32 {
-        let lines = wrap_two(&item.text, ROOMY_TEXT_SIZE, width - TEXT_INDENT).len();
-        let text = if lines > 1 { 40.0 } else { 24.0 };
+        let wrapped = wrap_point(&item.text, ROOMY_TEXT_SIZE, width - TEXT_INDENT).is_some();
+        let text = if wrapped { 40.0 } else { 24.0 };
         HEADING + 2.0 + text + if item.cloud.is_some() { 16.0 } else { 0.0 }
     }
 
@@ -660,7 +686,8 @@ impl TodoMode {
         }
         let budget = left - BREAK;
         if let Some(block) = more_block("接下來", rest, rows_in(budget - HEADING)) {
-            parts.push(Self::blocks(vec![block], width, budget, !narrow));
+            let tagged = !narrow && self.mixed_sources();
+            parts.push(Self::blocks(vec![block], width, budget, tagged));
         }
         parts.extend(week.map(|week| match size {
             WidgetSize::Tall2x4 => week.titled_chart(true),

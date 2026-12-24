@@ -4,6 +4,7 @@
 
 mod large;
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use deskkit_sdk::time::{
@@ -118,6 +119,24 @@ pub(crate) struct Clock {
     show_lunar: bool,
     style: Style,
     last_tick: Option<u64>,
+    /// 今天的曆書區塊（大尺寸）
+    almanac: RefCell<DayCache>,
+}
+
+/// 一天只會變一次的區塊：節日、節氣與農曆要逐日推算，顯示秒數時不能每秒重算。
+///
+/// 換日（含時區改變造成的）整份作廢；其餘會影響內容的設定各有自己的欄位。
+#[derive(Debug, Default)]
+struct DayCache {
+    day: Option<i64>,
+    /// 目前的節氣；沒有時為空字串
+    term: Option<&'static str>,
+    /// 接下來的節氣與節日，共 [`large::MAX_OCCASIONS`] 行
+    occasions: Option<Vec<UiNode>>,
+    /// 接下來七天，`[沒有小字, 有小字]`
+    week: [Option<UiNode>; 2],
+    /// 帶農曆的整個月
+    month: Option<UiNode>,
 }
 
 impl Default for Clock {
@@ -129,6 +148,7 @@ impl Default for Clock {
             show_lunar: true,
             style: Style::Classic,
             last_tick: None,
+            almanac: RefCell::default(),
         }
     }
 }
@@ -1019,11 +1039,16 @@ fn first_sunday_from(year: i64, month: u32, day: u32) -> i64 {
     start + i64::from(6 - weekday_from_days(start).min(6))
 }
 
-/// 該年日光節約期間的起訖（UTC 秒）；美國為東部時間 02:00 的近似，與太平洋時間相差 3 小時以內。
-fn dst_window(rule: DstRule, year: i64) -> (i64, i64) {
+/// 該年日光節約期間的起訖（UTC 秒）；`standard_offset` 為標準時間的偏移分鐘：
+/// 美國各時區在自己當地的 02:00 切換。
+fn dst_window(rule: DstRule, year: i64, standard_offset: i32) -> (i64, i64) {
     let at = |month, day, hour: i64| first_sunday_from(year, month, day) * 86_400 + hour * 3_600;
     match rule {
-        DstRule::Us => (at(3, 8, 7), at(11, 1, 6)),
+        DstRule::Us => {
+            let shift = i64::from(standard_offset) * 60;
+            // 結束時還在日光節約時間：當地 02:00 是標準時間 01:00
+            (at(3, 8, 2) - shift, at(11, 1, 1) - shift)
+        }
         DstRule::Uk => (at(3, 25, 1), at(10, 25, 1)),
         // 南半球：這段期間是標準時間（前一天 16:00 UTC 切換）
         DstRule::Au => (at(4, 1, -8), at(10, 1, -8)),
@@ -1037,7 +1062,7 @@ fn city_offset_at(city: &City, now_ms: u64) -> i32 {
     };
     let secs = i64::try_from(now_ms / 1_000).unwrap_or(0);
     let (year, _, _) = civil_from_days(secs.div_euclid(86_400));
-    let (start, end) = dst_window(rule, year);
+    let (start, end) = dst_window(rule, year, city.offset_minutes);
     let inside = (start..end).contains(&secs);
     let summer = inside != matches!(rule, DstRule::Au);
     city.offset_minutes + if summer { 60 } else { 0 }
@@ -1314,5 +1339,58 @@ mod tests {
                 assert!(!all.contains("  ·") && !all.contains("·  "), "{all}");
             }
         }
+    }
+
+    /// 美國各時區在自己當地的 02:00 切換，不跟著東部時間。
+    #[test]
+    fn us_cities_switch_at_their_own_two_oclock() {
+        let zone = |label: &str| {
+            let mut all = CITIES.iter().chain(&MORE_CITIES);
+            *all.find(|c| c.label == label).expect("city")
+        };
+        let at = |month, day, minutes: i64| {
+            let secs = days_from_civil(2026, month, day) * 86_400 + minutes * 60;
+            u64::try_from(secs).unwrap_or(0) * 1_000
+        };
+        for (label, standard) in [("紐約", -300), ("芝加哥", -360), ("舊金山", -480)] {
+            let city = zone(label);
+            let utc = |local: i32, offset: i32| i64::from(local - offset);
+            // 2026-03-08 當地 01:59 → 03:00，2026-11-01 當地 01:59（日光節約）→ 01:00
+            let spring = utc(120, standard);
+            assert_eq!(city_offset_at(&city, at(3, 8, spring - 1)), standard);
+            assert_eq!(city_offset_at(&city, at(3, 8, spring)), standard + 60);
+            let autumn = utc(120, standard + 60);
+            assert_eq!(city_offset_at(&city, at(11, 1, autumn - 1)), standard + 60);
+            assert_eq!(city_offset_at(&city, at(11, 1, autumn)), standard);
+        }
+    }
+
+    /// 顯示秒數時曆書區塊一天只推算一次；換日或時區改變後的內容與重新推算的相同。
+    #[test]
+    fn the_almanac_is_computed_once_a_day() {
+        let large = [WidgetSize::Large4x4, WidgetSize::XLarge6x4];
+        for (name, _) in STYLES {
+            for lunar in [true, false] {
+                let config = format!(
+                    "clock_display_style = {name}\nshow_seconds = true\nclock_show_lunar = {lunar}"
+                );
+                let kept = clock(&config);
+                for step in [0, 1_000, 5 * 3_600_000, 86_400_000] {
+                    for offset in [480, -300] {
+                        for size in large {
+                            let at = env(NOW_MS + step, offset);
+                            assert_eq!(kept.render(size, at), clock(&config).render(size, at));
+                        }
+                    }
+                }
+            }
+        }
+        // 同一天的下一秒沿用記下的內容，隔天才重新推算
+        let c = clock("clock_display_style = editorial_lunar\nshow_seconds = true");
+        let shown = |at: u64| visible_texts(&c.render(WidgetSize::Large4x4, env(at, 480)));
+        let _ = shown(NOW_MS);
+        c.almanac.borrow_mut().occasions = Some(vec![caption("記下的")]);
+        assert!(shown(NOW_MS + 1_000).iter().any(|t| t == "記下的"));
+        assert!(!shown(NOW_MS + 86_400_000).iter().any(|t| t == "記下的"));
     }
 }

@@ -211,7 +211,8 @@ impl History {
     }
 
     /// 一項額度的走勢：時段在一天以內的看 24 小時，其餘看 7 天。真實紀錄還不夠時為 `None`。
-    /// 沒有開機的時間以前後兩筆之間的直線連接。
+    /// 沒有開機的時間以前後兩筆之間的直線連接；用量變少表示期間重置過，維持前一筆到下一筆為止，
+    /// 不畫成慢慢下降。
     pub fn trend(&self, provider: &str, quota: &Quota, now_ms: u64) -> Option<Trend> {
         let (range, enough, wide) = match quota.window {
             Window::Seconds(length) if length <= 24 * HOUR_S => (24, 6, 6),
@@ -236,6 +237,9 @@ impl History {
             let ((from, a), (to, b)) = (pair[0], pair[1]);
             let steps = to - from;
             used.extend((1..=steps).map(|n| {
+                if b < a {
+                    return if n == steps { b } else { a };
+                }
                 let mixed = (u64::from(a) * (steps - n) + u64::from(b) * n) / steps;
                 u8::try_from(mixed).unwrap_or(b)
             }));

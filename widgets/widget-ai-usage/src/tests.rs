@@ -524,6 +524,7 @@ fn nothing_is_dropped_without_saying_so() {
             .iter()
             .filter_map(|t| {
                 t.strip_prefix("另有 ")?
+                    .trim_end_matches("額度")
                     .strip_suffix(" 項")?
                     .parse::<usize>()
                     .ok()
@@ -1124,10 +1125,46 @@ fn tall_card_keeps_groups_apart() {
         .filter_map(|n| n.accessible_label.as_deref())
         .collect();
     for start in [
-        "Google Antigravity Gemini 剩 100% 每週",
-        "Google Antigravity Claude/GPT 剩 100% 5 小時",
+        "Google Antigravity Gemini 每週 剩 100%",
+        "Google Antigravity Claude/GPT 5 小時 剩 100%",
     ] {
         assert!(spoken.iter().any(|s| s.starts_with(start)), "{spoken:?}");
+    }
+}
+
+/// 2×4 每項額度的時段在百分比與進度條上方，和其他尺寸相同。
+#[test]
+fn tall_card_names_each_quota_above_its_bar() {
+    // 兩個服務時剩下的高度仍列出接下來的重置時間
+    let two = widget(&format!(
+        "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,93,{0};Gemini,18000,0,{0};Claude/GPT,604800,85,{0};Claude/GPT,18000,0,{0}|codex;ok;Plus;,18000,42,{0};,604800,29,{0}",
+        NOW_S + 2 * HOUR
+    ));
+    let flat = flat_for(&two, WidgetSize::Tall2x4);
+    assert_eq!(bars(&flat).len(), 6);
+    assert!(has_text(&flat, "接下來重置"), "{:?}", texts(&flat));
+    for config in [reference(), many(4), codex_only()] {
+        let flat = flat_for(&widget(&config), WidgetSize::Tall2x4);
+        let labels = |t: &str| {
+            ["5 小時", "每週", "每月", "點數"]
+                .iter()
+                .any(|l| t.contains(l))
+        };
+        let mut waiting = false;
+        let mut seen = 0;
+        for node in &flat {
+            match &node.kind {
+                FlatNodeKind::Text { content, .. } if content == "接下來重置" => break,
+                FlatNodeKind::Text { content, .. } if labels(content) => waiting = true,
+                FlatNodeKind::RangeBar { .. } => {
+                    assert!(waiting, "{:?}", texts(&flat));
+                    waiting = false;
+                    seen += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(seen >= 2);
     }
 }
 
@@ -1227,7 +1264,7 @@ fn refresh_follows_the_host_result() {
 
 // ---- 4×4 與 6×4 的資訊 ----
 
-/// 重置前還有多久、時段過了多少、用量快慢與平均可用都由官方數值算出；缺資料時不顯示。
+/// 重置前還有多久、週期過了多少、用量快慢與每天可用都由官方數值算出；缺資料時不顯示。
 #[test]
 fn derived_facts_are_plain_arithmetic() {
     use crate::view::facts::{Pace, allowance, clock, elapsed_pct, pace};
@@ -1249,8 +1286,11 @@ fn derived_facts_are_plain_arithmetic() {
     ] {
         assert_eq!(pace(&half(used), NOW_MS), Some(wanted), "{used}");
     }
-    assert_eq!(allowance(&half(30), NOW_MS).as_deref(), Some("每天 20%"));
-    assert_eq!(allowance(&half(99), NOW_MS).as_deref(), Some("每天不到 1%"));
+    let share = |q: &crate::data::Quota| {
+        allowance(q, NOW_MS).map(|(name, share)| format!("{name} {share}"))
+    };
+    assert_eq!(share(&half(30)).as_deref(), Some("每天可用 20%"));
+    assert_eq!(share(&half(99)).as_deref(), Some("每天可用 不到 1%"));
     // 接近重置：剩下的額度要撐得過剩下的時間
     for (used, elapsed, wanted) in [
         (93, 83, Pace::Fast),
@@ -1266,7 +1306,7 @@ fn derived_facts_are_plain_arithmetic() {
         assert_eq!(pace(&quota, NOW_MS), Some(wanted), "{used}/{elapsed}");
     }
     let hours = quota(Window::Seconds(5 * HOUR), 50, Some(2 * HOUR));
-    assert_eq!(allowance(&hours, NOW_MS).as_deref(), Some("每小時 25%"));
+    assert_eq!(share(&hours).as_deref(), Some("每小時可用 25%"));
     for unknown in [
         quota(week, 5, None),
         quota(Window::Rolling, 5, Some(DAY)),
@@ -1290,10 +1330,14 @@ fn one_service_shows_every_detail_on_large_cards() {
     let w = widget(&format!("host_tz_offset_min=480\n{}", codex_only()));
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
         let flat = flat_for(&w, size);
-        for name in ["時間已過", "用量", "平均可用", "開始", "重置"] {
+        for name in ["週期已過", "用量", "開始", "重置"] {
             assert_eq!(count(&flat, name), 2, "{size:?} {name}");
         }
-        for value in ["每小時 27%", "每天 20%", "今天 19:26", "1/2 04:20"] {
+        let all = texts(&flat);
+        for pair in [["每小時可用", "27%"], ["每天可用", "20%"]] {
+            assert!(all.windows(2).any(|w| w == pair), "{size:?}: {all:?}");
+        }
+        for value in ["今天 19:26", "1/2 04:20"] {
             assert!(
                 has_text(&flat, value),
                 "{size:?} {value}: {:?}",
@@ -1471,6 +1515,23 @@ fn gaps_are_joined_and_old_records_are_not_drawn() {
     );
     let later = NOW_MS + 5 * HOUR_MS;
     assert_eq!(w.history.trend("codex", &codex.quotas[0], later), None);
+}
+
+/// 沒有開機的期間額度重置過：不畫成慢慢下降，維持前一筆，到下一筆才落下。
+#[test]
+fn a_reset_during_a_gap_is_not_drawn_as_a_slope() {
+    let mut w = AiUsageWidget::default();
+    for (back, used) in [(9, 60), (8, 70), (7, 80), (3, 5), (1, 15), (0, 20)] {
+        w.on_config_changed(&format!(
+            "ai_live_state = v2|ok|{}|{}",
+            NOW_S - back * HOUR,
+            two_windows("ok", used, 0)
+        ))
+        .unwrap();
+    }
+    let codex = &w.usage.providers[data::ai_provider_index("codex").unwrap()];
+    let trend = w.history.trend("codex", &codex.quotas[0], NOW_MS).unwrap();
+    assert_eq!(trend.used, [60, 70, 80, 80, 80, 80, 5, 10, 15, 20]);
 }
 
 /// 三、四個服務：每項倒數都在進度條下方各佔一行，4×4 沒有「剩餘最少」；

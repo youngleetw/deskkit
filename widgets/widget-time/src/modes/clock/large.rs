@@ -2,7 +2,7 @@
 
 use deskkit_sdk::{CARD_GAP_COMPACT_DIP, FONT_BODY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
-use super::{CITIES, City, Face, MORE_CITIES, Style, city_offset_at, dial};
+use super::{CITIES, City, DayCache, Face, MORE_CITIES, Style, city_offset_at, dial};
 use crate::almanac::{
     DayStyle, current_term, fact, ganzhi_year, holidays_from, iso_week, moment_line, month,
     moon_phase, section, terms_from, tile, week,
@@ -13,6 +13,9 @@ use crate::shared::{
     caption, card, card_row, flexible_text, hstack, text, title, vstack, weekday_text,
 };
 use deskkit_sdk::time::{LocalDateTime, days_from_civil};
+
+/// 任一版面最多列出幾個節日與節氣。
+pub(super) const MAX_OCCASIONS: usize = 4;
 
 /// 分區之間的間距（細線上下各一份）。
 const GAP: f32 = 9.0;
@@ -44,6 +47,30 @@ impl Face<'_> {
 
     fn now(&self) -> LocalDateTime {
         LocalDateTime::from_unix_ms(self.env.now_ms, self.env.offset_minutes)
+    }
+
+    /// 今天已經推算過的就沿用，否則以 `make` 推算並記下。
+    fn once_a_day<T: Clone>(
+        &self,
+        slot: impl FnOnce(&mut DayCache) -> &mut Option<T>,
+        make: impl FnOnce() -> T,
+    ) -> T {
+        let today = Some(self.now().epoch_day);
+        let mut cache = self.clock.almanac.take();
+        if cache.day != today {
+            cache = DayCache {
+                day: today,
+                ..DayCache::default()
+            };
+        }
+        let value = slot(&mut cache).get_or_insert_with(make).clone();
+        self.clock.almanac.replace(cache);
+        value
+    }
+
+    fn term(&self) -> Option<&'static str> {
+        let make = || current_term(self.now().epoch_day).unwrap_or_default();
+        Some(self.once_a_day(|c| &mut c.term, make)).filter(|term| !term.is_empty())
     }
 
     /// 本機時區對應的城市；不在城市表內時為 `None`。
@@ -120,7 +147,8 @@ impl Face<'_> {
         if let Some(lunar) = &self.lunar_short {
             facts.push(("農曆".to_string(), lunar.clone()));
             facts.extend(
-                current_term(now.epoch_day).map(|term| ("節氣".to_string(), term.to_string())),
+                self.term()
+                    .map(|term| ("節氣".to_string(), term.to_string())),
             );
         }
         facts.push((
@@ -203,15 +231,18 @@ impl Face<'_> {
 
     fn next_week(&self, notes: bool) -> UiNode {
         let today = self.now().epoch_day;
-        week(
-            today,
-            DayStyle {
+        let make = || {
+            week(
                 today,
-                notes,
-                min_weeks: 0,
-                marked: NO_MARKS,
-            },
-        )
+                DayStyle {
+                    today,
+                    notes,
+                    min_weeks: 0,
+                    marked: NO_MARKS,
+                },
+            )
+        };
+        self.once_a_day(|c| &mut c.week[usize::from(notes)], make)
     }
 
     // ---- 經典 ----
@@ -428,7 +459,10 @@ impl Face<'_> {
         let today = self.now().epoch_day;
         let mut facts = Vec::with_capacity(4);
         facts.extend(moon_phase(today).map(|phase| ("月相".to_string(), phase.to_string())));
-        facts.extend(current_term(today).map(|term| ("節氣".to_string(), term.to_string())));
+        facts.extend(
+            self.term()
+                .map(|term| ("節氣".to_string(), term.to_string())),
+        );
         facts.push(("週數".to_string(), format!("第 {} 週", iso_week(today))));
         facts.push((
             "今年".to_string(),
@@ -437,8 +471,17 @@ impl Face<'_> {
         facts
     }
 
-    /// 接下來的節氣與節日，依日期排列。
+    /// 接下來的節氣與節日，依日期排列，至多 [`MAX_OCCASIONS`] 個。
     fn occasions(&self, count: usize) -> Vec<UiNode> {
+        let mut lines = self.once_a_day(
+            |c| &mut c.occasions,
+            || self.compute_occasions(MAX_OCCASIONS),
+        );
+        lines.truncate(count);
+        lines
+    }
+
+    fn compute_occasions(&self, count: usize) -> Vec<UiNode> {
         let today = self.now().epoch_day;
         let mut moments = terms_from(today + 1, count);
         // 清明同時是節氣與節日：只留節日那一筆
@@ -495,15 +538,16 @@ impl Face<'_> {
                     CARD_GAP_COMPACT_DIP,
                     vec![
                         section(&format!("{} 年 {} 月", now.year, now.month)),
-                        month(
-                            now.year,
-                            now.month,
-                            false,
-                            DayStyle {
-                                today: now.epoch_day,
-                                notes: true,
-                                min_weeks: 0,
-                                marked: NO_MARKS,
+                        self.once_a_day(
+                            |c| &mut c.month,
+                            || {
+                                let style = DayStyle {
+                                    today: now.epoch_day,
+                                    notes: true,
+                                    min_weeks: 0,
+                                    marked: NO_MARKS,
+                                };
+                                month(now.year, now.month, false, style)
                             },
                         ),
                     ],

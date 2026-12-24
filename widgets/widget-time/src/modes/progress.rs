@@ -595,6 +595,16 @@ mod tests {
         }
     }
 
+    /// 百分比是已過的部分，和「還剩」寫在一起時要說明，才不會讀成還剩 75%。
+    #[test]
+    fn a_percentage_next_to_the_time_left_says_it_is_elapsed() {
+        let w = widget("progress_display_style = bars\nfocus_scope = month");
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let all = visible_texts(&w.render(size, env(NOW_MS))).join("|");
+            assert!(all.contains("已過 75% · 還剩 6 小時"), "{size:?}: {all}");
+        }
+    }
+
     #[test]
     fn redraws_only_when_a_visible_number_changes() {
         let mut w = widget("");

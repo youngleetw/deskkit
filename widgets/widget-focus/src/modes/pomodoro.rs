@@ -31,6 +31,9 @@ pub const STATE_KV_KEY: &str = "pomodoro_state";
 pub const LOG_KV_KEY: &str = "pomodoro_history";
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用。
 const ACTION_MIRRORED_KEYS: &[&str] = &["phase"];
+
+/// 一個階段最長幾秒：專注時長最多可以設定 60 分鐘。
+const MAX_PHASE_SECS: u32 = 60 * 60;
 /// 階段結束提醒的排程 id。
 pub const PHASE_END_NOTIFICATION_ID: &str = "phase-end";
 /// 階段結束提醒逾時多久後不再補發（秒）：睡眠或關機超過 10 分鐘才回來，就不再提醒已經過去的階段。
@@ -407,8 +410,10 @@ impl PomodoroMode {
         };
         self.phase = phase;
         let total = self.current_phase_duration_secs();
-        self.remaining_secs = u32::try_from(remaining).unwrap_or(total).min(total);
         self.running = running == 1;
+        // 計時中的階段維持開始時的長度，之後改了專注時長也一樣
+        let longest = if self.running { MAX_PHASE_SECS } else { total };
+        self.remaining_secs = u32::try_from(remaining).unwrap_or(total).min(longest);
         self.end_ms = (self.running && end_ms > 0).then_some(end_ms);
         self.completed_sessions = u32::try_from(completed).unwrap_or(0);
         true
@@ -520,7 +525,7 @@ impl Widget for PomodoroMode {
         if !self.running {
             return new_day;
         }
-        let Some(end_ms) = self.end_ms else {
+        let Some(mut end_ms) = self.end_ms else {
             // 剛按下開始：以這次喚醒的時間定出結束時間點，並請宿主在那時提醒
             self.end_ms = Some(timestamp_ms + u64::from(self.remaining_secs) * 1_000);
             self.persist();
@@ -534,9 +539,15 @@ impl Widget for PomodoroMode {
             self.persist();
             return true;
         }
+        let secs_to = |end: u64| u32::try_from((end - timestamp_ms).div_ceil(1_000));
+        if secs_to(end_ms).map_or(true, |left| left > self.remaining_secs) {
+            // 剩餘時間只會變少：變多表示系統時間往回調，從目前的剩餘時間接著倒數並改約提醒
+            end_ms = timestamp_ms + u64::from(self.remaining_secs) * 1_000;
+            self.end_ms = Some(end_ms);
+            self.persist();
+        }
         self.ensure_phase_end_scheduled(timestamp_ms);
-        let left = u32::try_from((end_ms - timestamp_ms).div_ceil(1_000)).unwrap_or(u32::MAX);
-        let left = left.min(self.current_phase_duration_secs());
+        let left = secs_to(end_ms).unwrap_or(self.remaining_secs);
         if left == self.remaining_secs {
             return new_day;
         }

@@ -448,6 +448,28 @@ fn week_section_appears_only_with_real_records() {
     assert!(!has_week(&w, WidgetSize::Large4x4));
 }
 
+/// 只連結一個帳號時標題列已寫出來源，每一列不再重複；來自不同帳號時才標。
+#[test]
+fn accounts_are_named_on_rows_only_when_they_differ() {
+    let tags = |second: &str| {
+        let mut w = TodoMode::default();
+        let rows: Vec<String> = (0..20).map(|i| format!("[ ] 本機 {i}")).collect();
+        assert!(w.on_init(&rows.join("\n")).is_ok());
+        let state = format!(
+            "todo_account_state=v1;g=connected;m=connected\ntodo_state=v1;st=ok;at=1;t=g~a~0~甲;t={second}~b~0~乙"
+        );
+        assert!(w.on_config_changed(&state).is_ok());
+        // 雲端項目排在前面，一定看得到
+        w.items.reverse();
+        let ctx = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
+        let all = texts(&w.on_render_flat(&ctx));
+        let count = |name: &str| all.iter().filter(|(t, _)| t == name).count();
+        (count("Google"), count("Microsoft"))
+    };
+    assert_eq!(tags("g"), (0, 0));
+    assert_eq!(tags("m"), (1, 1));
+}
+
 /// 在手機上完成的雲端項目也算今天完成；第一次同步與卡片上已勾選的不重複計算。
 #[test]
 fn cloud_completions_are_counted_once() {
@@ -786,10 +808,73 @@ fn room_counts_local_items_only_and_returns_after_clearing() {
 #[test]
 fn long_items_are_refused_before_the_host_rejects_the_save() {
     let mut w = TodoMode::default();
-    let long = "字".repeat(1_000);
+    let long = "字".repeat(MAX_ITEM_CHARS);
     while w.on_action_with_payload("add_item", Some(&long)) && w.cloud_message().is_none() {}
     assert_eq!(w.cloud_message(), Some(FULL_NOTICE));
     let saved = w.serialize_items();
-    assert_eq!(saved.lines().count(), 5);
+    assert_eq!(saved.lines().count(), 10);
     assert!("deskkit-action://notes/save\n".len() + saved.len() <= 16 * 1024);
+}
+
+/// 新的一項超過 500 字時拒絕並說明，不截短；剛好 500 字可以加入。
+#[test]
+fn an_overlong_new_item_is_refused_with_its_own_note() {
+    let mut w = with_items(2);
+    let before = w.serialize_items();
+    assert!(w.on_action_with_payload("add_note", Some(&"字".repeat(MAX_ITEM_CHARS + 1))));
+    assert_eq!(w.serialize_items(), before);
+    assert_eq!(w.cloud_message(), Some(LONG_NOTICE));
+    assert_eq!(w.slim_alert(), Some("文字太長"));
+    assert!(w.on_action_with_payload("add_note", Some(&"字".repeat(MAX_ITEM_CHARS))));
+    assert_eq!(w.cloud_message(), None);
+    assert_eq!(w.len(), 3);
+}
+
+/// 舊版存下的超長項目：每個尺寸都畫得出來（宿主單一字串上限 4 KiB），可以勾選、刪除，保存的內容不變。
+#[test]
+fn stored_overlong_items_still_work_and_are_never_shortened() {
+    let huge = "a".repeat(16_000);
+    let many = (0..100).map(|i| format!("[ ] {i:03}{}", "字".repeat(52)));
+    let many = many.collect::<Vec<_>>().join("\n");
+    for (stored, items) in [(format!("[ ] {huge}"), 1), (many, 100)] {
+        for style in STYLES {
+            let mut w = TodoMode::default();
+            w.restore_items(&stored);
+            w.style = style;
+            assert_eq!(w.len(), items);
+            for size in SIZES {
+                let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+                let all = texts(&w.on_render_flat(&ctx));
+                assert!(all.iter().all(|(t, _)| t.len() < 4 * 1024), "{size:?}");
+                assert!(all.iter().map(|(t, _)| t.len()).sum::<usize>() < 64 * 1024);
+            }
+            assert_eq!(w.serialize_items(), stored);
+            assert!(w.on_action("toggle:0"));
+            assert_eq!(w.serialize_items(), stored.replacen("[ ]", "[x]", 1));
+            assert!(w.on_action("clear_done"));
+            assert_eq!(w.len(), items - 1);
+        }
+    }
+}
+
+/// 重新啟動後把今天勾掉的項目改回未完成再勾選：今天完成的數量不會增加。
+#[test]
+fn rechecking_after_a_restart_does_not_inflate_today() {
+    let mut w = with_items(3);
+    w.clock.tick(NOW_MS);
+    assert!(w.on_action("toggle:0"));
+    let today = w.clock.today().unwrap_or_default();
+    let mut again = TodoMode::default();
+    again.restore_items(&w.serialize_items());
+    again.log = DayLog::from_wire(&w.log.to_wire());
+    again.restore_counted(&w.counted_wire());
+    again.clock.tick(NOW_MS + 60_000);
+    for _ in 0..3 {
+        assert!(again.on_action("toggle:0"));
+        assert_eq!(again.log.on(today).count, 0);
+        assert!(again.on_action("toggle:0"));
+        assert_eq!(again.log.on(today).count, 1);
+    }
+    again.restore_counted("garbage");
+    assert_eq!(again.counted, []);
 }

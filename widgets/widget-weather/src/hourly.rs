@@ -84,6 +84,11 @@ impl Hours {
         })
     }
 
+    /// 該城市相對 UTC 的分鐘偏移。
+    pub(super) const fn utc_offset_min(&self) -> i32 {
+        self.offset_min
+    }
+
     /// 已經過去的小時數；時間未知時從第一筆開始。
     fn elapsed(&self, now_ms: u64) -> usize {
         if now_ms == 0 {
