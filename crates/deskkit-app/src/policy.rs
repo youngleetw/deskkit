@@ -18,6 +18,16 @@ use deskkit_runtime::HostActionRequest;
 /// 預約喚醒到期後多等的毫秒數，確保醒來時已跨過預約時間（例如時鐘的下一個整秒）。
 const WAKE_SLACK_MS: u32 = 2;
 
+/// 小工具最多可把下一次喚醒延後多久：設定、時區或系統時間改變後，最慢這麼久就會重新對時。
+pub const MAX_WAKEUP_DEFER_MS: u64 = 60_000;
+
+/// 預約的喚醒是否到期。預約最多延後 [`MAX_WAKEUP_DEFER_MS`]，更遠的只可能是系統時間被往回調：
+/// 那個預約時間不再可信，視為到期，不等到原本的時間。
+#[must_use]
+pub const fn wakeup_is_due(now_ms: u64, due_ms: u64) -> bool {
+    now_ms >= due_ms || due_ms - now_ms > MAX_WAKEUP_DEFER_MS
+}
+
 /// 單一小工具與主迴圈等待時間有關的狀態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WakeSlot {
@@ -49,7 +59,13 @@ pub fn idle_wait_ms(
         .into_iter()
         .filter(|slot| !slot.covered)
         .flat_map(|slot| {
-            let wake = slot.uses_wakeup.then_some(slot.next_due_ms);
+            let wake = slot.uses_wakeup.then_some(slot.next_due_ms).map(|due| {
+                if wakeup_is_due(now_ms, due) {
+                    now_ms
+                } else {
+                    due
+                }
+            });
             wake.into_iter().chain(slot.deferred_action_due_ms)
         })
         .map(|due| due.saturating_sub(now_ms))
@@ -200,6 +216,25 @@ mod tests {
             ..slot(false, false, 0)
         };
         assert_eq!(idle_wait_ms(now, false, [deferred]), Some(402));
+    }
+
+    #[test]
+    fn a_clock_set_back_makes_booked_wakeups_due_at_once() {
+        // 下午三點預約了下一個整秒，接著系統時間往回調一小時
+        let (hour, booked) = (3_600_000, 54_001_000);
+        let now = booked - hour;
+        assert!(wakeup_is_due(now, booked));
+        assert_eq!(
+            idle_wait_ms(now, false, [slot(true, false, booked)]),
+            Some(2)
+        );
+        // 正常的預約（最多一分鐘後）不受影響，不會多醒來
+        assert!(!wakeup_is_due(now, now + 1));
+        assert!(!wakeup_is_due(now, now + MAX_WAKEUP_DEFER_MS));
+        assert!(wakeup_is_due(now, now));
+        // 暫停或被覆蓋時一樣不醒來
+        assert_eq!(idle_wait_ms(now, true, [slot(true, false, booked)]), None);
+        assert_eq!(idle_wait_ms(now, false, [slot(true, true, booked)]), None);
     }
 
     #[test]

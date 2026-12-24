@@ -869,9 +869,7 @@ impl LiveInstance {
                 self.epoch += 1;
             }
         }
-        // 時鐘被往回調時，先前的預約時間不再可信
-        let due =
-            now_ms >= self.wake_due_ms || self.wake_due_ms > now_ms + crate::MAX_WAKEUP_DEFER_MS;
+        let due = crate::policy::wakeup_is_due(now_ms, self.wake_due_ms);
         if pkg.manifest.refresh.mode == RefreshMode::OnWakeup && due {
             let _ = self.sandbox.take_next_wakeup_ms();
             if self.sandbox.on_wakeup(now_ms).is_ok_and(|(dirty, _)| dirty) {

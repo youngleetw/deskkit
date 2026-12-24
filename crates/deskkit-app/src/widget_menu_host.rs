@@ -168,6 +168,23 @@ fn refresh_now(
     }
 }
 
+/// 在桌面上再放一個相同的小工具（設定與內容一起複製）。
+fn duplicate(state: &mut InstalledApplyState<'_>, targets: &MenuTargets<'_>, widget_id: &str) {
+    // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
+    flush_widget_storage(state.widgets);
+    let _ = InstanceAdder {
+        registry: state.registry,
+        paths: targets.removal_paths,
+        reserved: reserved_keys(
+            state.persisted,
+            targets.scenes,
+            targets.data_dir,
+            targets.removal_paths,
+        ),
+    }
+    .duplicate(state.persisted, widget_id);
+}
+
 fn run_command(
     command: WidgetMenuCommand,
     session: MenuSession,
@@ -248,21 +265,13 @@ fn run_command(
         | WidgetMenuCommand::RemoveFromDesktop
         | WidgetMenuCommand::Duplicate => {
             let before = state.persisted.enabled_widgets.clone();
+            let mut removed_notice = None;
             if command == WidgetMenuCommand::Duplicate {
-                // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
-                flush_widget_storage(state.widgets);
-                let _ = InstanceAdder {
-                    registry: state.registry,
-                    paths: targets.removal_paths,
-                    reserved: reserved_keys(
-                        state.persisted,
-                        targets.scenes,
-                        targets.data_dir,
-                        targets.removal_paths,
-                    ),
-                }
-                .duplicate(state.persisted, &widget_id);
+                duplicate(state, &targets, &widget_id);
             } else {
+                if command == WidgetMenuCommand::RemoveFromDesktop {
+                    removed_notice = stack_desktop::removal_notice(state, env_, &widget_id);
+                }
                 apply_widget_menu_layout_change(state.persisted, &widget_id, command);
                 // 堆疊整組改尺寸時，不支援這個尺寸的成員不留下無效的尺寸紀錄
                 let registry = &*state.registry;
@@ -278,6 +287,10 @@ fn run_command(
                 preview.hide();
             }
             reload_and_rebuild(ctx, state, env_);
+            // 與堆疊成員相同的提示與復原（管理中心沒開時也有）
+            if let Some(notice) = removed_notice {
+                targets.ops.notify(notice);
+            }
         }
     }
     effect

@@ -5987,6 +5987,45 @@ mod tests {
         }
     }
 
+    /// 裝置遺失後的重建順序：舊的合成目標還在時，新裝置無法接手同一個視窗；先釋放才行。
+    #[test]
+    fn a_new_device_can_take_over_a_window_only_after_the_old_surface_is_gone() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+        };
+        let old = SharedGpuDevice::new_warp().expect("old device");
+        let new = SharedGpuDevice::new_warp().expect("new device");
+        // SAFETY: 以系統內建類別建立隱藏視窗（沒有 WS_VISIBLE），測試結束前銷毀。
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("hidden window");
+        // 沒有桌面合成的環境（部分 CI）建立不了任何表面：沒有東西可以比較
+        if let Ok(first) = WidgetSurface::attach(&old, hwnd, 100, 100) {
+            assert!(WidgetSurface::attach(&new, hwnd, 100, 100).is_err());
+            drop(first);
+            let second = WidgetSurface::attach(&new, hwnd, 100, 100);
+            assert!(second.is_ok(), "{:?}", second.err());
+        }
+        // SAFETY: 本測試建立的視窗。
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     #[test]
     fn single_line_toast_text_centres_its_em_box() {
         // `Z3`：行框（含下伸部）置中時字偏低；修正後 em 框的中心在框的正中

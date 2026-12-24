@@ -108,6 +108,7 @@ pub(super) const fn undo_label(kind: smart_stack::StackOpKind) -> &'static str {
         StackOpKind::Unstacked => ui_copy::LABEL_UNDO_UNSTACKED,
         StackOpKind::Dissolved => ui_copy::LABEL_UNDO_DISSOLVED,
         StackOpKind::Removed => ui_copy::LABEL_UNDO_REMOVED,
+        StackOpKind::Rearranged => ui_copy::LABEL_UNDO_REARRANGED,
     }
 }
 
@@ -880,6 +881,7 @@ mod tests {
         assert_eq!(undo_label(StackOpKind::Joined), "復原疊放");
         assert_eq!(undo_label(StackOpKind::Unstacked), "復原移出堆疊");
         assert_eq!(undo_label(StackOpKind::Removed), "復原移除");
+        assert_eq!(undo_label(StackOpKind::Rearranged), "復原重新排列");
     }
 
     #[test]

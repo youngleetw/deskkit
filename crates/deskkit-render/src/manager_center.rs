@@ -135,8 +135,8 @@ pub use colors::HighContrastPalette;
 pub use gallery::instance_mode as manager_instance_mode;
 pub use gallery_runtime::manager_thumbnail_requests;
 pub use ia::{
-    MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_TAB_APPEARANCE,
-    MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
+    MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_FOCUS_SCENES,
+    MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
 };
 pub use instances::{
     instance_labels as manager_instance_labels, instance_name as manager_instance_name,
@@ -158,7 +158,7 @@ use colors::colorref_to_rgba;
 use dropdown::{MenuEntry, MenuItem, MenuKind, MenuOwner, MenuPopover};
 use gallery::{SidebarLayout, ThumbCache, ThumbKey, ThumbState};
 use gallery_paint::ThumbWant;
-use ia::{CollapsedGroups, CollapsibleGroup, SYS_NAV_LABELS, initial_tab_for};
+use ia::{CollapsedGroups, CollapsibleGroup, SYS_NAV_LABELS, focus_page, initial_tab_for};
 use keyboard::NavKey;
 use tone_ui::{ToneSliderKind, ToneTarget};
 use uia::{ManagerUia, UiaRequest, WM_APP_MANAGER_UIA};
@@ -251,8 +251,8 @@ const CARD_PAD: f32 = 16.0;
 const ROW_H: f32 = 40.0;
 const ROW_H_CAPTION: f32 = 52.0;
 const INFO_ROW_H: f32 = 36.0;
-/// 捲到「軟體更新」時卡片標題離視窗頂端的距離（DIP）。
-const UPDATE_SCROLL_TOP: f32 = 64.0;
+/// 捲到「軟體更新」或「情境」時群組標題離視窗頂端的距離（DIP）。
+const GROUP_SCROLL_TOP: f32 = 64.0;
 const GROUP_GAP: f32 = 24.0;
 /// 小工具設定頁標題列右端留給「ⓘ」的寬度（按鈕 22 加間距 10）。
 const INFO_BUTTON_RESERVE: f32 = 32.0;
@@ -887,7 +887,7 @@ pub struct ManagerDesktopRequest {
     pub removed: Option<String>,
     /// 管理中心的「復原」已經沒有意義（例如同一個實例鍵又被使用）
     pub drop_undo: bool,
-    /// 切到這個小工具的設定頁（實例鍵或 [`MANAGER_FOCUS_APPEARANCE`]）
+    /// 切到這個小工具的設定頁（實例鍵、[`MANAGER_FOCUS_APPEARANCE`] 或 [`MANAGER_FOCUS_SCENES`]）
     pub focus: Option<String>,
     /// 把視窗帶到前景
     pub raise: bool,
@@ -1674,6 +1674,8 @@ struct ManagerUiState {
     update: ManagerUpdateView,
     /// 下一次繪製時捲到「軟體更新」卡片
     scroll_to_updates: bool,
+    /// 下一次繪製時捲到「情境」群組
+    scroll_to_scenes: bool,
     /// 動態鍵值動畫表（涵蓋所有小工具開關、尺寸分段滑塊與各小工具獨立設定開關/分段）
     springs: HashMap<String, SpringVal>,
 
@@ -1900,6 +1902,9 @@ impl ManagerUiState {
         if ui.follow_page() {
             ui.rebuild_sidebar();
         }
+        if input.initial_widget_id.as_deref() == Some(MANAGER_FOCUS_SCENES) {
+            ui.reveal_scenes();
+        }
         ui
     }
 
@@ -2021,6 +2026,7 @@ impl ManagerUiState {
             }),
             update: input.update.clone(),
             scroll_to_updates: false,
+            scroll_to_scenes: false,
             springs,
             hovered: None,
             press: PressTracker::default(),
@@ -4387,15 +4393,16 @@ impl WindowRuntime<'_, '_> {
             self.refresh_from_host();
         }
         let tab = focus.as_deref().and_then(|key| {
-            if key == MANAGER_FOCUS_APPEARANCE {
-                Some(MANAGER_TAB_APPEARANCE)
-            } else {
+            focus_page(key).or_else(|| {
                 self.row_of(Some(key))
                     .map(|row| row + MANAGER_FIRST_WIDGET_TAB)
-            }
+            })
         });
         if let Some(tab) = tab {
             self.switch_tab(tab);
+        }
+        if focus.as_deref() == Some(MANAGER_FOCUS_SCENES) {
+            self.ui.reveal_scenes();
         }
         (refresh || drop_undo || tab.is_some(), raise)
     }
@@ -11601,7 +11608,7 @@ unsafe fn paint_tab_packages_and_health(
         if ui.scroll_to_updates {
             // 系統匣「檢查更新…」或點擊更新通知：把這張卡片捲到內容頂端附近
             ui.scroll_to_updates = false;
-            let target = (ui.content_scroll.current + y - UPDATE_SCROLL_TOP).max(0.0);
+            let target = (ui.content_scroll.current + y - GROUP_SCROLL_TOP).max(0.0);
             ui.content_scroll.set(target);
             ui.animating = true;
         }
@@ -18176,6 +18183,79 @@ label = "重新整理"
     }
 
     /// 離屏畫一幀（命中區、無障礙清單與內容高度和實機相同），不輸出圖檔。
+    /// 系統匣「管理情境…」：剛開啟管理中心，以及管理中心已開著時，都切到「系統」頁、展開「情境」並捲過去。
+    #[test]
+    fn managing_scenes_shows_the_open_group_near_the_top() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let scenes_view = || ManagerScenesView {
+            revision: 1,
+            scenes: (0..6)
+                .map(|i| ManagerSceneRow {
+                    id: format!("s{i}"),
+                    name: format!("情境 {i}"),
+                    widget_count: 1,
+                    active: i == 0,
+                })
+                .collect(),
+            ..ManagerScenesView::default()
+        };
+        // 捲動停下來之後，情境的第一列要在畫面上半部
+        let check = |rt: &mut WindowRuntime<'_, '_>| {
+            for _ in 0..3 {
+                paint_offscreen(&gpu, &mut rt.ui);
+                rt.ui.content_scroll.snap();
+                rt.after_redraw(HWND::default());
+                let _ = rt.poll_scenes(Instant::now());
+            }
+            paint_offscreen(&gpu, &mut rt.ui);
+            assert_eq!(rt.ui.active_tab, MANAGER_TAB_PACKAGES);
+            assert!(!rt.ui.collapsed.collapsed(CollapsibleGroup::Scenes));
+            assert!(!rt.ui.scroll_to_scenes, "只捲一次，之後可以自由捲動");
+            let row = hit_rect(&rt.ui, &HitId::SceneSwitch(0)).expect("scene row");
+            assert!(
+                row.top > 0.0 && row.top < 580.0 / 2.0,
+                "第一個情境在 {}",
+                row.top
+            );
+        };
+
+        let mut input = manager_input_stub();
+        input.initial_widget_id = Some(MANAGER_FOCUS_SCENES.to_string());
+        let opened = ManagerUiState::from_input(&input, false, initial_tab_for(&input));
+        let sent = Cell::new(false);
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            if let ManagerHostEvent::QueryScenes(_, slot) = event {
+                *slot = (!sent.replace(true)).then(&scenes_view);
+            }
+            false
+        };
+        {
+            let slot = stub_slot(&gpu, opened, &mut on_event);
+            check(&mut slot.runtime.borrow_mut());
+        }
+
+        // 已經開著，停在小工具庫
+        let ui = ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_GALLERY);
+        let (sent, asked) = (Cell::new(false), Cell::new(false));
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            match event {
+                ManagerHostEvent::QueryScenes(_, slot) => {
+                    *slot = (!sent.replace(true)).then(&scenes_view);
+                }
+                ManagerHostEvent::PollDesktopRequest { request, .. } if !asked.replace(true) => {
+                    request.focus = Some(MANAGER_FOCUS_SCENES.to_string());
+                }
+                _ => {}
+            }
+            false
+        };
+        let slot = stub_slot(&gpu, ui, &mut on_event);
+        let mut rt = slot.runtime.borrow_mut();
+        let _ = rt.poll_scenes(Instant::now());
+        assert_eq!(rt.poll_desktop_request(), (true, false));
+        check(&mut rt);
+    }
+
     pub(super) fn paint_offscreen(gpu: &SharedGpuDevice, ui: &mut ManagerUiState) {
         // SAFETY: 於測試擁有的裝置建立離屏目標並成對呼叫 `BeginDraw`/`EndDraw`。
         unsafe {
