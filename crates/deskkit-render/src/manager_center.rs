@@ -111,6 +111,7 @@ mod modal_ticks;
 mod notify_ui;
 mod scene_ui;
 mod search_field;
+mod shared_fields;
 mod shelf_drag;
 mod stack_ui;
 mod tiles;
@@ -674,6 +675,8 @@ pub struct ManagerCenterResult {
     pub shelf_size: WidgetSize,
     /// 「堆疊」群組的變更（`FP-70`；一次性，宿主依序排入堆疊操作佇列）
     pub stack_edits: Vec<ManagerStackEdit>,
+    /// 列在小工具設定頁的全域設定（鍵以 [`SHARED_FIELD_PREFIX`] 開頭）
+    pub shared_settings: BTreeMap<String, String>,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -914,6 +917,7 @@ pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
     ManagerSceneRow, ManagerScenesView,
 };
+pub use shared_fields::SHARED_FIELD_PREFIX;
 pub use stack_ui::{
     ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
     ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
@@ -2493,7 +2497,8 @@ impl ManagerUiState {
 
     fn to_result(&self) -> ManagerCenterResult {
         // 允許全部停用：桌面上不顯示任何小工具是合法狀態（管理中心顯示空狀態說明）
-        let updates: Vec<ManagerWidgetUpdate> = self
+        let mut shared_settings = BTreeMap::new();
+        let mut updates: Vec<ManagerWidgetUpdate> = self
             .widgets
             .iter()
             .map(|w| ManagerWidgetUpdate {
@@ -2507,7 +2512,11 @@ impl ManagerUiState {
                 font_override: w.font_override.clone(),
             })
             .collect();
+        for update in &mut updates {
+            shared_fields::take(&mut update.config_values, &mut shared_settings);
+        }
         ManagerCenterResult {
+            shared_settings,
             theme: self.preferred_theme,
             theme_follows_system: self.theme_follows_system,
             locked: self.locked,
@@ -4654,10 +4663,14 @@ impl WindowRuntime<'_, '_> {
                     entry.card_changed_settings.retain(|k| *k != key);
                     entry
                         .config_values
-                        .insert(key, if cur { "false" } else { "true" }.to_string());
-                    self.ui
-                        .config_dirty_widgets
-                        .insert(entry.instance_key.clone());
+                        .insert(key.clone(), if cur { "false" } else { "true" }.to_string());
+                    if shared_fields::is_shared(&key) {
+                        shared_fields::spread(&mut self.ui.widgets, w_idx, &key);
+                    } else {
+                        self.ui
+                            .config_dirty_widgets
+                            .insert(entry.instance_key.clone());
+                    }
                     self.ui.animating = true;
                     live_changed = true;
                 }
@@ -17992,6 +18005,25 @@ label = "重新整理"
 
     fn value<'a>(rt: &'a WindowRuntime<'_, '_>, key: &str) -> Option<&'a str> {
         rt.ui.widgets[0].config_values.get(key).map(String::as_str)
+    }
+
+    /// 全域設定：同款小工具的各頁一起改變，不寫進小工具自己的設定。
+    #[test]
+    fn shared_fields_follow_on_every_page_and_leave_the_widget_settings() {
+        const KEY: &str = "host:test";
+        let mut ui = form_ui(&[(KEY, "false"), ("mode", "clock")]);
+        let mut second = form_entry(&[(KEY, "false")]);
+        second.instance_key.push_str("#2");
+        ui.widgets.push(second);
+        ui.widgets[1]
+            .config_values
+            .insert(KEY.to_string(), "true".to_string());
+        shared_fields::spread(&mut ui.widgets, 1, KEY);
+        let result = ui.to_result();
+        assert_eq!(result.shared_settings[KEY], "true");
+        assert_eq!(ui.widgets[0].config_values[KEY], "true");
+        assert_eq!(result.widgets[0].config_values.len(), 1);
+        assert!(result.widgets[1].config_values.is_empty());
     }
 
     #[test]

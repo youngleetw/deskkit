@@ -40,6 +40,7 @@ mod removal;
 mod sample_previews;
 mod save_status;
 mod scenes;
+mod shared_settings;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
@@ -4967,6 +4968,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted.manager_window_dip = Some([w, h]);
                                     }
                                     persisted.manager_shelf_size = Some(res.shelf_size);
+                                    shared_settings::apply(
+                                        &res.shared_settings,
+                                        &mut persisted,
+                                        &worker,
+                                    );
                                     persisted
                                         .custom_categories
                                         .clone_from(&res.custom_categories);
@@ -6578,7 +6584,7 @@ fn manager_entry_for(
                 .find(|(k, ..)| *k == key)
                 .map(|(_, position, total)| in_stack_note(position, total))
         });
-    ManagerWidgetEntry {
+    let mut entry = ManagerWidgetEntry {
         manifest: pkg.manifest.clone(),
         instance_key: key.to_string(),
         instance_index: index,
@@ -6603,7 +6609,9 @@ fn manager_entry_for(
             .effective_category_for(pkg.id(), &pkg.manifest.widget.category)
             .to_string(),
         font_override: env.persisted.widget_fonts.get(key).cloned(),
-    }
+    };
+    shared_settings::add_to(&mut entry, env.persisted);
+    entry
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7865,27 +7873,31 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         .all()
         .into_iter()
         .enumerate()
-        .map(|(idx, pkg)| ManagerWidgetEntry {
-            manifest: pkg.manifest.clone(),
-            instance_key: pkg.id().to_string(),
-            instance_index: 1,
-            source: pkg.source,
-            enabled: idx % 3 == 0,
-            selected_size: pkg.manifest.widget.default_size,
-            config_values: load_widget_config_dpapi(configs_dir, &pkg.manifest, pkg.id()),
-            status_note: None,
-            load_failed: false,
-            safe_mode_paused: false,
-            card_changed_settings: Vec::new(),
-            content_tag: package_content_tag(pkg),
-            tone_override: None,
-            category_id: deskkit_common::default_category_for(
-                pkg.id(),
-                &pkg.manifest.widget.category,
-                &[],
-            )
-            .to_string(),
-            font_override: None,
+        .map(|(idx, pkg)| {
+            let mut entry = ManagerWidgetEntry {
+                manifest: pkg.manifest.clone(),
+                instance_key: pkg.id().to_string(),
+                instance_index: 1,
+                source: pkg.source,
+                enabled: idx % 3 == 0,
+                selected_size: pkg.manifest.widget.default_size,
+                config_values: load_widget_config_dpapi(configs_dir, &pkg.manifest, pkg.id()),
+                status_note: None,
+                load_failed: false,
+                safe_mode_paused: false,
+                card_changed_settings: Vec::new(),
+                content_tag: package_content_tag(pkg),
+                tone_override: None,
+                category_id: deskkit_common::default_category_for(
+                    pkg.id(),
+                    &pkg.manifest.widget.category,
+                    &[],
+                )
+                .to_string(),
+                font_override: None,
+            };
+            shared_settings::add_to(&mut entry, &PersistedLayout::default());
+            entry
         })
         .collect();
     ManagerCenterInput {
@@ -10639,10 +10651,10 @@ fn feed_preview_samples(
             WirelessDeviceBattery {
                 name: "AirPods Pro".to_string(),
                 kind: WirelessDeviceKind::Headset,
-                percent: 12,
+                percent: 64,
                 charging: false,
                 protocol: "BLE".to_string(),
-                details: None,
+                details: Some(thumbnails::demo_earbuds()),
             },
         ]);
     }

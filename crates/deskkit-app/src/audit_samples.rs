@@ -15,9 +15,9 @@ use anyhow::Result;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::serialize_config_kv;
 use deskkit_common::{
-    BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice, DiskVolumeSnapshot,
-    MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch, UNKNOWN_PCT,
-    WirelessDeviceBattery, WirelessDeviceKind,
+    BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice,
+    DiskVolumeSnapshot, MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch,
+    UNKNOWN_PCT, WirelessBatteryDetails, WirelessDeviceBattery, WirelessDeviceKind,
 };
 use deskkit_runtime::SandboxedComponentWidget;
 
@@ -1041,6 +1041,26 @@ fn io_network() -> Vec<AuditSample> {
     ]
 }
 
+/// 耳機各部位的電量（依左耳、右耳、充電盒）；`old_since_ms` 為舊讀數的時間。
+fn earbuds(values: [(Option<u8>, bool); 3], old_since_ms: Option<u64>) -> WirelessBatteryDetails {
+    use BatteryPartKind::{Case, Left, Right};
+    WirelessBatteryDetails {
+        parts: [Left, Right, Case]
+            .into_iter()
+            .zip(values)
+            .map(|(kind, (percent, charging))| BatteryPart {
+                kind,
+                percent,
+                charging: Some(charging),
+            })
+            .collect(),
+        old_since_ms,
+        charging_unknown: old_since_ms.is_some(),
+        ..WirelessBatteryDetails::default()
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn power() -> Vec<AuditSample> {
     let device = |name: &str, kind, percent, charging| WirelessDeviceBattery {
         name: name.to_string(),
@@ -1111,6 +1131,30 @@ fn power() -> Vec<AuditSample> {
                     BatteryPrecision::Level
                 };
                 dev.set_source("XInput", precision);
+            }
+        }),
+        // 三項都是最寬的「100%」而且都在充電
+        sample("earbuds", 1, true).tune(|batch, _| {
+            for dev in batch.wireless_devices.iter_mut().flatten() {
+                dev.details = Some(earbuds([(Some(100), true); 3], None));
+            }
+        }),
+        sample("earbuds-partial", 4, false).tune(|batch, _| {
+            if let Some(dev) = batch.wireless_devices.iter_mut().flatten().next() {
+                (dev.percent, dev.charging) = (12, false);
+                dev.details = Some(earbuds(
+                    [(Some(12), false), (Some(83), true), (None, false)],
+                    None,
+                ));
+            }
+        }),
+        sample("old-readings", 3, false).tune(|batch, _| {
+            let since = batch.timestamp_ms.saturating_sub(59 * 60_000);
+            for dev in batch.wireless_devices.iter_mut().flatten() {
+                dev.details = Some(earbuds(
+                    [(Some(64), false), (Some(71), false), (Some(45), false)],
+                    Some(since),
+                ));
             }
         }),
         AuditSample::new("no-readings", &[]).no_readings(),

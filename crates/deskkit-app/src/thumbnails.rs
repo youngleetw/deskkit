@@ -12,11 +12,12 @@ use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
 use deskkit_common::{
-    AudioSnapshot, BatterySnapshot, CpuCoreSample, CpuCoresSnapshot, CpuSnapshot, DiskIoDevice,
-    DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatUiNode, GpuDetailSnapshot,
-    GpuEngineUsage, GpuSnapshot, MaskedTelemetryBatch, MediaSnapshot, MemoryDetailSnapshot,
-    MemorySnapshot, NetworkSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
-    SystemSnapshot, ThermalZone, WirelessDeviceBattery, WirelessDeviceKind,
+    AudioSnapshot, BatteryPart, BatteryPartKind, BatterySnapshot, CpuCoreSample, CpuCoresSnapshot,
+    CpuSnapshot, DiskIoDevice, DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatUiNode,
+    GpuDetailSnapshot, GpuEngineUsage, GpuSnapshot, MaskedTelemetryBatch, MediaSnapshot,
+    MemoryDetailSnapshot, MemorySnapshot, NetworkSnapshot, PerformanceBatch, ProcessSample,
+    ProcessSnapshot, SystemSnapshot, ThermalZone, WirelessBatteryDetails, WirelessDeviceBattery,
+    WirelessDeviceKind,
 };
 use deskkit_render::{
     ManagerCenterInput, ManagerPreviewThumbnail, ManagerThumbnail, ManagerThumbnailRequest,
@@ -31,8 +32,27 @@ pub const DEMO_NOW_MS: u64 = 1_796_869_800_000;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 
+/// 示意耳機的左右耳與充電盒。
+#[must_use]
+pub fn demo_earbuds() -> WirelessBatteryDetails {
+    let part = |kind, percent| BatteryPart {
+        kind,
+        percent: Some(percent),
+        charging: Some(false),
+    };
+    WirelessBatteryDetails {
+        parts: vec![
+            part(BatteryPartKind::Left, 64),
+            part(BatteryPartKind::Right, 71),
+            part(BatteryPartKind::Case, 45),
+        ],
+        ..WirelessBatteryDetails::default()
+    }
+}
+
 /// 固定的示意遙測（非本機實測值）：每個欄位都有代表性的數值，卡面各區塊都看得到內容。
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
     let device = |name: &str, kind, percent, charging, protocol: &str| WirelessDeviceBattery {
         name: name.to_string(),
@@ -116,7 +136,10 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
                 true,
                 "Bluetooth",
             ),
-            device("AirPods Pro", WirelessDeviceKind::Headset, 12, false, "BLE"),
+            WirelessDeviceBattery {
+                details: Some(demo_earbuds()),
+                ..device("AirPods Pro", WirelessDeviceKind::Headset, 64, false, "BLE")
+            },
         ]),
         gpu: Some(GpuSnapshot {
             utilization_pct: 34.0,
