@@ -134,6 +134,7 @@ pub(super) fn apply_desk_command(
         | TrayCommand::PowerSuspended
         | TrayCommand::PowerResumed
         | TrayCommand::PowerStatusChanged
+        | TrayCommand::SystemTimeChanged
         | TrayCommand::DevicesChanged => {
             host_lifecycle::apply_lifecycle_command(
                 cmd,
@@ -327,6 +328,7 @@ mod tests {
             T::PowerSuspended,
             T::PowerResumed,
             T::PowerStatusChanged,
+            T::SystemTimeChanged,
             T::DevicesChanged,
             T::SessionEndCanceled,
             T::NotificationClicked(1),

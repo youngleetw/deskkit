@@ -143,8 +143,8 @@ use crate::instances::{
     InstanceAdder, RemovedInstance, ReservedKeys, desktop_name, instance_count_of,
 };
 use crate::policy::{
-    InstanceIdentity, WakeSlot, describe_host_request, host_request_gate, instance_is_current,
-    package_search_dirs,
+    InstanceIdentity, MAX_WAKEUP_DEFER_MS, WakeSlot, describe_host_request, host_request_gate,
+    instance_is_current, package_search_dirs, wakeup_is_due,
 };
 use crate::removal::{PendingRemoval, RemovalPaths, RemovalQueue};
 use crate::stack_desktop::{
@@ -458,9 +458,6 @@ fn wake_all_widgets(widgets: &mut [ActiveWidget]) {
 
 /// 桌面放不下而暫未顯示的小工具，每隔這麼久重新嘗試找空位。
 const UNPLACED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-
-/// 小工具最多可把下一次喚醒延後多久：設定、時區或系統時間改變後，最慢這麼久就會重新對時。
-const MAX_WAKEUP_DEFER_MS: u64 = 60_000;
 
 /// 兩次喚醒之間至少間隔這麼久：8ms ≈ 120Hz 幀間隔——類比時鐘的指針得以依螢幕刷新率預約
 /// 每幀更新，其他小工具就算每次都預約「現在 + 1 ms」也不會讓 UI 執行緒空轉。
@@ -6352,7 +6349,7 @@ fn step_desktop_widgets_frame(
             }
         }
         // 定點喚醒：只在小工具預約的時間（預設為下一個整秒）才跨越 WASM 邊界
-        if w.uses_wakeup_timer() && ts >= w.next_wakeup_due_ms {
+        if w.uses_wakeup_timer() && wakeup_is_due(ts, w.next_wakeup_due_ms) {
             let _ = w.sandbox.take_next_wakeup_ms();
             if w.sandbox.on_wakeup(ts).is_ok_and(|(dirty, _)| dirty) {
                 w.dirty = true;

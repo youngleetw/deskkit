@@ -272,7 +272,8 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             .unwrap_or_else(|| channel.default_min_interval_ms());
         match self.last_sampled_ms.get(&channel) {
             None => true,
-            Some(&prev) => now_ms.saturating_sub(prev) >= min_interval,
+            // 系統時間被往回調：上次的時間戳在未來，不等到那個時間才繼續
+            Some(&prev) => now_ms < prev || now_ms - prev >= min_interval,
         }
     }
 
@@ -728,6 +729,24 @@ preferred_interval_ms = 10000
         .expect("manifest");
         let masked = hub.latest_masked_for(&permitted);
         assert_eq!(masked.wireless_devices.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stop_sampling() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+        hub.subscribe(TelemetryChannel::CpuUtility);
+        hub.subscribe(TelemetryChannel::WirelessDevices);
+        hub.tick(7_200_000);
+        assert_eq!((hub.provider.cpu, hub.provider.wireless), (1, 1));
+
+        // 往回調一小時：下一拍就採集，快照帶著新的時間
+        let back = 3_600_000;
+        assert_eq!(hub.tick(back).timestamp_ms, back);
+        assert!(hub.last_tick_sampled());
+        assert_eq!((hub.provider.cpu, hub.provider.wireless), (2, 2));
+        // 之後照原本的間隔，不會每一拍都重新採集
+        hub.tick(back + 1_000);
+        assert_eq!((hub.provider.cpu, hub.provider.wireless), (3, 2));
     }
 
     #[test]

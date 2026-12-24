@@ -481,7 +481,8 @@ impl<T> HostActionThrottle<T> {
                 if !user_gesture {
                     if let Some(&last) = self.last_dispatch_ms.get(key) {
                         let due_ms = last.saturating_add(min_interval_ms);
-                        if now_ms < due_ms {
+                        // 上次的時間在未來：系統時間被往回調，不再等
+                        if (last..due_ms).contains(&now_ms) {
                             self.deferred.insert(key.to_string(), (due_ms, item));
                             return GateDecision::Deferred { due_ms };
                         }
@@ -500,7 +501,14 @@ impl<T> HostActionThrottle<T> {
         let due_keys: Vec<String> = self
             .deferred
             .iter()
-            .filter(|(_, (due, _))| *due <= now_ms)
+            .filter(|(key, (due, _))| {
+                // 上次送出的時間在未來：系統時間被往回調，不等到原本的時間
+                *due <= now_ms
+                    || self
+                        .last_dispatch_ms
+                        .get(*key)
+                        .is_some_and(|last| *last > now_ms)
+            })
             .map(|(key, _)| key.clone())
             .collect();
         let mut out = Vec::with_capacity(due_keys.len());
@@ -795,6 +803,29 @@ preferred_interval_ms = 1000
             ),
             GateDecision::Dispatch("s")
         ));
+    }
+
+    #[test]
+    fn a_clock_set_back_releases_background_requests() {
+        let gate = host_action_gate("weather/sync?Taipei");
+        let start = 7_200_000;
+        let mut throttle = HostActionThrottle::new();
+        let _ = throttle.submit(gate, "weather/sync", false, start, "Taipei");
+        assert!(matches!(
+            throttle.submit(gate, "weather/sync", false, start + 1, "Tokyo"),
+            GateDecision::Deferred { .. }
+        ));
+        // 往回調一小時：延後中的立即送出，之後照新的時間計算間隔
+        let back = start - 3_600_000;
+        assert_eq!(throttle.take_due(back), vec!["Tokyo"]);
+        assert!(matches!(
+            throttle.submit(gate, "weather/sync", false, back + 1, "Osaka"),
+            GateDecision::Deferred { .. }
+        ));
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, back - 1, "Kyoto"),
+            GateDecision::Dispatch("Kyoto")
+        );
     }
 
     #[test]

@@ -47,8 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
     SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -72,12 +73,17 @@ use deskkit_common::system_prefs::{
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED, setting_change_affects_appearance,
 };
 
-/// 把「系統設定改變」排進佇列；佇列裡已經有一個時不重複排入（連續廣播合併成一次重讀）。
-fn queue_settings_changed(queue: &RefCell<VecDeque<TrayCommand>>) {
+/// 把 `command` 排進佇列；佇列裡已經有一個時不重複排入（連續廣播合併成一次處理）。
+fn queue_once(queue: &RefCell<VecDeque<TrayCommand>>, command: TrayCommand) {
     let mut queue = queue.borrow_mut();
-    if !queue.contains(&TrayCommand::SystemSettingsChanged) {
-        queue.push_back(TrayCommand::SystemSettingsChanged);
+    if !queue.contains(&command) {
+        queue.push_back(command);
     }
+}
+
+/// 把「系統設定改變」排進佇列。
+fn queue_settings_changed(queue: &RefCell<VecDeque<TrayCommand>>) {
+    queue_once(queue, TrayCommand::SystemSettingsChanged);
 }
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
@@ -146,6 +152,8 @@ pub enum TrayCommand {
     PowerResumed,
     /// 偵測到外部電源/省電模式切換（`WM_POWERBROADCAST` + `PBT_APMPOWERSTATUSCHANGE`）
     PowerStatusChanged,
+    /// 系統時間被調整（`WM_TIMECHANGE`）：以時間預約的工作要重新對時
+    SystemTimeChanged,
     /// 偵測到 USB / 藍牙裝置插拔變動（`WM_DEVICECHANGE`），供無線週邊電量即時刷新
     DevicesChanged,
     /// Windows 詢問是否可以登出／關機（`WM_QUERYENDSESSION`）：立即寫入所有資料，但繼續執行
@@ -1478,6 +1486,10 @@ unsafe extern "system" fn tray_wnd_proc(
                         .push_back(TrayCommand::PowerStatusChanged);
                 }
                 return LRESULT(1);
+            }
+            if msg == WM_TIMECHANGE {
+                queue_once(&state.queue, TrayCommand::SystemTimeChanged);
+                return LRESULT(0);
             }
             if msg == WM_DEVICECHANGE {
                 // DBT_DEVNODES_CHANGED = 0x0007
