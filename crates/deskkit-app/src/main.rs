@@ -3368,7 +3368,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     WakeReason::PerfReport,
                 ),
                 WakeInput::always(deadline, WakeReason::RunDeadline),
-                WakeInput::always(backdrop_sync.next_due(), WakeReason::Wallpaper),
+                backdrop_sync.wake_input(),
                 // 介面就緒後完成換版（`FP-24`）：準時開始，背景做完時盡快收結果
                 WakeInput::always(
                     wake_plan::after_ms(now, swap_finish.as_ref().map(|f| f.wait_ms(now))),

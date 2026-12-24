@@ -39,6 +39,8 @@ const SIGMA: f32 = 2.4;
 const GAIN: f32 = 10.0;
 /// 計算光暈的最低解析度（像素／DIP）；再低會看得出細筆畫的光暈變粗。
 const MIN_SCALE: f32 = 0.75;
+/// 最多保留幾組位圖：一張卡片至多六級，留給兩種縮放比例的螢幕。
+const MAX_MASKS: usize = 12;
 /// 光暈深度分級：同一級的內容一起模糊，一張卡片通常只有一兩級。
 const LEVEL: f32 = 0.15;
 /// 有色文字襯底比文字多出的邊（左右、上下）與圓角。
@@ -351,12 +353,13 @@ pub(super) struct HaloScratch {
     blur: ID2D1Effect,
     recolor: ID2D1Effect,
     fade: ID2D1Effect,
-    /// 每一級深度各一張：同一張卡片的繪製指令送出前，前一級的位圖還在使用中
+    /// 每種 DPI 的每一級深度各一張：同一張卡片的繪製指令送出前，前一級的位圖還在使用中
     masks: Vec<Mask>,
 }
 
 /// 可容納較小卡片的位圖。
 struct Mask {
+    level: usize,
     /// 內容的外形
     shape: ID2D1Bitmap1,
     /// 模糊並上色後的光暈
@@ -416,7 +419,12 @@ impl HaloScratch {
         size: (u32, u32),
         dpi: f32,
     ) -> Result<(ID2D1Bitmap1, ID2D1Bitmap1), RenderError> {
-        let old = self.masks.get(level).filter(|m| (m.dpi - dpi).abs() < 0.01);
+        // 縮放比例不同的螢幕輪流重畫時各用各的，不會互相取代
+        let slot = self
+            .masks
+            .iter()
+            .position(|m| m.level == level && (m.dpi - dpi).abs() < 0.01);
+        let old = slot.and_then(|i| self.masks.get(i));
         if let Some(fits) = old.filter(|m| m.size.0 >= size.0 && m.size.1 >= size.1) {
             return Ok((fits.shape.clone(), fits.glow.clone()));
         }
@@ -447,15 +455,19 @@ impl HaloScratch {
         };
         let (shape, glow) = (create()?, create()?);
         let mask = Mask {
+            level,
             shape: shape.clone(),
             glow: glow.clone(),
             size,
             dpi,
         };
-        match self.masks.get_mut(level) {
-            Some(slot) => *slot = mask,
-            None => self.masks.push(mask),
+        if let Some(slot) = slot {
+            self.masks.remove(slot);
+        } else if self.masks.len() >= MAX_MASKS {
+            // 換過縮放比例後，最久以前建立的用不到了
+            self.masks.remove(0);
         }
+        self.masks.push(mask);
         Ok((shape, glow))
     }
 

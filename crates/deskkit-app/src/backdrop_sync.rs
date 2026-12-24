@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use deskkit_desktop::{BackdropMode, MonitorDescriptor, RectI32, TrayCommand};
 use deskkit_render::{SharedGpuDevice, WallpaperBlurCache};
 
+use crate::wake_plan::{WakeInput, WakeReason};
 use crate::{ActiveWidget, CliOptions, invalidate_all_widgets, primary_monitor_work_area};
 
 /// 換桌布之後過多久再確認一次。通知送達時圖片可能還在寫入：讀不出來，或只讀到一半而沒有錯誤。
@@ -47,6 +48,12 @@ impl BackdropSync {
         self.recheck_at
     }
 
+    /// 主迴圈的到期時間。暫停中（隱藏、鎖定、睡眠、全螢幕）不確認桌布，也就不能為它醒來；恢復後立即補上。
+    #[must_use]
+    pub const fn wake_input(&self) -> WakeInput {
+        WakeInput::active(self.recheck_at, WakeReason::Wallpaper)
+    }
+
     /// 重新讀取桌面的桌布；`previous` 必須是同一個 GPU 裝置建立的。
     pub fn build(
         &mut self,
@@ -56,7 +63,10 @@ impl BackdropSync {
         previous: Option<&WallpaperBlurCache>,
     ) -> Option<WallpaperBlurCache> {
         let built = Self::read(opts, gpu, area, previous);
-        self.schedule(true, Instant::now());
+        self.schedule(
+            opts.backdrop == BackdropMode::SelfBlurredWallpaper,
+            Instant::now(),
+        );
         built
     }
 
@@ -96,9 +106,10 @@ impl BackdropSync {
         wallpaper: &mut Option<WallpaperBlurCache>,
         widgets: &mut [ActiveWidget],
     ) {
-        if !wallpaper
-            .as_ref()
-            .is_some_and(WallpaperBlurCache::is_current)
+        if opts.backdrop == BackdropMode::SelfBlurredWallpaper
+            && !wallpaper
+                .as_ref()
+                .is_some_and(WallpaperBlurCache::is_current)
         {
             self.replace(opts, gpu, monitors, wallpaper, widgets, false);
         }
@@ -162,6 +173,7 @@ impl BackdropSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wake_plan::next_wait;
 
     #[test]
     fn wallpaper_and_display_changes_are_taken_while_the_manager_is_open() {
@@ -189,6 +201,20 @@ mod tests {
         // 確認時沒有再變：不留計時器，直到下一次桌布通知
         sync.schedule(false, now);
         assert_eq!(sync.next_due(), None);
+    }
+
+    #[test]
+    fn a_due_check_does_not_wake_a_paused_desktop() {
+        let now = Instant::now();
+        let mut sync = BackdropSync::new();
+        sync.schedule(true, now);
+        let due = now + RECHECK_AFTER;
+        // 鎖定或全螢幕時到期：不醒來（否則主迴圈會一直空轉）；恢復後立即處理
+        assert_eq!(next_wait(due, true, &[sync.wake_input()]), None);
+        assert_eq!(
+            next_wait(due, false, &[sync.wake_input()]),
+            Some((Duration::ZERO, WakeReason::Wallpaper))
+        );
     }
 
     #[test]
