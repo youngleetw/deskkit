@@ -13,13 +13,13 @@ const TOGETHER: f32 = 16.0;
 /// 同一行再遠的兩段：到這個距離（DIP）為止，牽制逐漸減弱。
 const FAR: f32 = 140.0;
 /// 同一行兩段的牽制：緊鄰、很遠。
-const ROW_PULL: (f32, f32) = (0.85, 0.30);
+const ROW_PULL: (f32, f32) = (1.6, 1.2);
 /// 上下兩行的牽制：同一項的兩行、清單的相鄰兩列、隔開的兩塊。
-const LINE_PULL: [(f32, f32); 3] = [(4.0, 0.28), (16.0, 0.16), (40.0, 0.05)];
+const LINE_PULL: [(f32, f32); 3] = [(4.0, 0.39), (16.0, 0.22), (40.0, 0.07)];
 /// 上一次的選擇有這麼多優勢：拖移與換桌布時不會來回換。
 const HOLD: f32 = 0.16;
 /// 差不多時跟著整張卡片：中等亮度的桌布上，一張卡片裡不會深淺交雜。
-const CARD: f32 = 0.15;
+const CARD: f32 = 0.35;
 
 /// 一段內容。
 #[derive(Debug, Clone, Copy)]
@@ -286,7 +286,7 @@ mod tests {
             choose(&row(0.5, 0.1), &[], false, 0.0, None),
             [false, false]
         );
-        assert_eq!(choose(&row(1.8, 0.0), &[], false, 0.0, None), [false, true]);
+        assert_eq!(choose(&row(3.0, 0.0), &[], false, 0.0, None), [false, true]);
         // 直的分隔線兩邊各看各的
         let wall = at(75.0, -10.0, 1.0, 60.0);
         assert_eq!(
@@ -298,17 +298,17 @@ mod tests {
     #[test]
     fn the_choice_stays_when_the_difference_is_tiny() {
         let one = |light: f32, dark: f32| [seg(at(0.0, 0.0, 60.0, 14.0), light, dark)];
-        assert_eq!(choose(&one(0.40, 0.20), &[], false, 0.0, None), [true]);
+        assert_eq!(choose(&one(0.60, 0.20), &[], false, 0.0, None), [true]);
         assert_eq!(
-            choose(&one(0.40, 0.20), &[], false, 0.0, Some(&[false])),
+            choose(&one(0.60, 0.20), &[], false, 0.0, Some(&[false])),
             [false]
         );
         assert_eq!(
-            choose(&one(0.60, 0.20), &[], false, 0.0, Some(&[false])),
+            choose(&one(0.80, 0.20), &[], false, 0.0, Some(&[false])),
             [true]
         );
         // 卡片已經有底色：不換
-        assert_eq!(choose(&one(0.60, 0.20), &[], false, 1.5, None), [false]);
+        assert_eq!(choose(&one(0.80, 0.20), &[], false, 1.5, None), [false]);
         assert!(choose(&[], &[], true, 0.0, None).is_empty());
     }
 
