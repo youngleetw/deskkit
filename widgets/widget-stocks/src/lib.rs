@@ -1219,7 +1219,8 @@ impl StocksWidget {
             }
         }
         UiNode::VStack {
-            gap: 3.0,
+            // 提示自成一行時多一列：間距收 1 DIP，走勢線不必更矮
+            gap: if children.len() > 4 { 2.0 } else { 3.0 },
             padding: CARD_PADDING_DIP,
             children,
         }
