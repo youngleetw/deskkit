@@ -352,8 +352,8 @@ pub fn migrate_layout(
         .cloned()
         .collect();
     out.removed_bundled = migrate_removed_packages(&removed);
-    let mut also_removed: BTreeMap<String, ()> =
-        removed.iter().map(|id| (id.clone(), ())).collect();
+    let mut also_removed: BTreeMap<String, bool> =
+        removed.iter().map(|id| (id.clone(), true)).collect();
     copy_split_records(&mut also_removed, split.iter().copied());
     for id in also_removed.into_keys() {
         if renamed_legacy(&id).is_none() && !out.removed_bundled.contains(&id) {

@@ -893,6 +893,42 @@ fn plan_readable(
     (plan, files)
 }
 
+/// 換鍵計畫的各種對照（意義見 [`Journal`]）。
+struct KeySets {
+    keys: KeyMap,
+    /// 桌面上的實例（不含只有情境換鍵的）
+    moved: KeyMap,
+    scenes_only: BTreeSet<String>,
+    kept: BTreeSet<String>,
+}
+
+fn key_sets(plan: &MigrationPlan, scenes: &SceneFile, disk: &DiskKeys) -> KeySets {
+    let pairs = |plan: &MigrationPlan| -> KeyMap {
+        plan.entries
+            .iter()
+            .map(|e| (e.old_key.clone(), e.new_key.clone()))
+            .collect()
+    };
+    let (keys, moved) = (pairs(plan), pairs(&plan.for_layout()));
+    let scenes_only = keys
+        .keys()
+        .filter(|key| !moved.contains_key(*key))
+        .cloned()
+        .collect();
+    let staying = transform::scene_keys_staying(scenes);
+    let kept = moved
+        .keys()
+        .filter(|key| disk.hidden_todos.contains(*key) || staying.contains(key.as_str()))
+        .cloned()
+        .collect();
+    KeySets {
+        keys,
+        moved,
+        scenes_only,
+        kept,
+    }
+}
+
 /// 計算整併後的一切內容；沒有舊資料時為 `None`。只讀取，不改動磁碟。
 ///
 /// 某個實例的檔案讀不到時把它加進 `held`（原因記在 `waiting`），其餘照常整併。
@@ -938,24 +974,12 @@ fn prepare(
             }
         }
     }
-    let pairs = |plan: &MigrationPlan| -> KeyMap {
-        plan.entries
-            .iter()
-            .map(|e| (e.old_key.clone(), e.new_key.clone()))
-            .collect()
-    };
-    let (keys, moved) = (pairs(&plan), pairs(&plan.for_layout()));
-    let scenes_only: BTreeSet<String> = keys
-        .keys()
-        .filter(|key| !moved.contains_key(*key))
-        .cloned()
-        .collect();
-    let staying = transform::scene_keys_staying(&scenes);
-    let kept: BTreeSet<String> = moved
-        .keys()
-        .filter(|key| keys_on_disk.hidden_todos.contains(*key) || staying.contains(key.as_str()))
-        .cloned()
-        .collect();
+    let KeySets {
+        keys,
+        moved,
+        scenes_only,
+        kept,
+    } = key_sets(&plan, &scenes, &keys_on_disk);
     let notifications = read_notifications(root)?;
     let stale = notifications
         .as_deref()

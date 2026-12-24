@@ -2283,6 +2283,7 @@ mod mode_split {
         dir
     }
 
+    #[allow(clippy::too_many_lines)]
     /// 分家完成後使用者看到的內容。`cleaned`：舊檔案已經可以刪除。
     fn assert_split(dir: &TempDir, cleaned: bool) {
         let layout = dir.layout();
