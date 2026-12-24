@@ -17,15 +17,15 @@ impl Progress {
             .filter(|&scope| scope != self.focus)
     }
 
-    /// `還剩 8 天 · 68%` 的細條。
+    /// `已過 68% · 還剩 8 天` 的細條。
     fn detailed_bar(scope: Scope, progress: ScopeProgress) -> UiNode {
         UiNode::ProgressBar {
             label: scope.label().to_string(),
             ratio: progress.ratio(),
             value_text: format!(
-                "{} · {}%",
-                scope.remaining_text(progress),
-                progress.percent()
+                "已過 {}% · {}",
+                progress.percent(),
+                scope.remaining_text(progress)
             ),
             color: SemanticColor::Accent,
         }
