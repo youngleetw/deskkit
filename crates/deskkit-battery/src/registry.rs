@@ -11,8 +11,8 @@ use crate::interface::{Bus, HidInterface};
 use crate::link::{Link, LinkResult};
 use crate::reading::SlotState;
 use crate::{
-    astro, asus, centurion, controllers, corsair, headsets, hidpp, hyperx, odm, razer, sony,
-    steelseries,
+    astro, asus, centurion, controllers, controllers_more, corsair, headsets, headsets_more, hidpp,
+    hyperx, hyperx_more, odm, razer, razer_more, sony, steelseries,
 };
 
 /// 這個產品 ID 代表的連線方式。
@@ -97,6 +97,8 @@ pub struct Spot {
     output: Option<Declared>,
     input: Option<Declared>,
     feature: Option<Declared>,
+    /// 還必須宣告這個 feature 報告
+    second_feature: Option<u8>,
     /// 不論報告 ID，輸入、輸出、feature 必須剛好是這些長度（`0` 為沒有這種報告）
     lens: [Option<u16>; 3],
     bus: Option<Bus>,
@@ -116,6 +118,7 @@ impl Spot {
             output: None,
             input: None,
             feature: None,
+            second_feature: None,
             lens: [None; 3],
             bus: None,
             not_usages: &[],
@@ -191,6 +194,13 @@ impl Spot {
         self
     }
 
+    /// 同一個集合還必須宣告另一個 feature 報告。
+    #[must_use]
+    pub const fn feat_too(mut self, id: u8) -> Self {
+        self.second_feature = Some(id);
+        self
+    }
+
     /// 輸入報告剛好這麼長；`0` 為不得有輸入報告。
     #[must_use]
     pub const fn in_len(mut self, len: u16) -> Self {
@@ -226,6 +236,29 @@ impl Spot {
         self
     }
 
+    /// 填出剛好符合這個條件的集合。
+    #[cfg(test)]
+    pub(crate) fn fill(&self, hid: &mut HidInterface) {
+        hid.usage_page = self.page.0;
+        let free = |usage: &u16| !self.not_usages.contains(usage);
+        hid.usage = self.usage.or((1..9).find(free)).unwrap_or_default();
+        (hid.number, hid.collection) = (self.number, self.collection);
+        hid.bus = self.bus.unwrap_or(hid.bus);
+        for (at, (want, ids, len)) in [
+            (self.input, &mut hid.input_ids, &mut hid.input_len),
+            (self.output, &mut hid.output_ids, &mut hid.output_len),
+            (self.feature, &mut hid.feature_ids, &mut hid.feature_len),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ids.extend(want.map(|want| want.id));
+            let declared = want.map(|want| want.len.map_or(64, |(_, max)| max));
+            *len = self.lens[at].or(declared).unwrap_or(0);
+        }
+        hid.feature_ids.extend(self.second_feature);
+    }
+
     /// 這個集合是否相符。
     #[must_use]
     pub fn matches(&self, hid: &HidInterface) -> bool {
@@ -250,6 +283,9 @@ impl Spot {
             && declares(self.output, &hid.output_ids, hid.output_len)
             && declares(self.input, &hid.input_ids, hid.input_len)
             && declares(self.feature, &hid.feature_ids, hid.feature_len)
+            && self
+                .second_feature
+                .is_none_or(|id| hid.feature_ids.contains(&id))
     }
 }
 
@@ -270,6 +306,8 @@ pub enum Place {
     Pair(Spot, Spot),
     /// 同一部裝置還必須有其他幾個集合，才能確認是哪一種產品
     Among(Spot, &'static [Spot]),
+    /// 兩種集合合計恰好一個
+    Either(Spot, Spot),
     /// Logitech `HID++`：短訊息與長訊息分屬兩個集合
     Hidpp(hidpp::Pages),
 }
@@ -283,6 +321,8 @@ pub enum Protocol {
     Centurion(centurion::Style),
     /// Razer
     Razer(razer::Style),
+    /// Razer 耳機第二輪
+    RazerMore(razer_more::Style),
     /// Sony
     Sony(sony::Style),
     /// `SteelSeries`
@@ -293,12 +333,18 @@ pub enum Protocol {
     Asus(asus::Style),
     /// `HyperX`
     HyperX(hyperx::Style),
+    /// `HyperX` 第二輪
+    HyperXMore(hyperx_more::Style),
     /// ASTRO
     Astro(astro::Style),
     /// 遊戲手把
     Pad(controllers::Style),
+    /// 遊戲手把第二輪
+    PadMore(controllers_more::Style),
     /// 其他耳機品牌
     Headset(headsets::Style),
+    /// 其他耳機第二輪
+    HeadsetMore(headsets_more::Style),
     /// 滑鼠與鍵盤
     Odm(odm::Style),
 }
@@ -322,6 +368,8 @@ pub struct Entry {
     pub place: Place,
     /// 同一部裝置有這種集合時是另一款產品，不詢問
     pub unless: Option<Spot>,
+    /// 第二種「另一款產品」的集合
+    pub nor: Option<Spot>,
     /// 共用產品 ID 的額外條件
     pub text: Text,
     /// 查詢方式的查證程度
@@ -330,6 +378,11 @@ pub struct Entry {
     pub untested: bool,
     /// 規格要求預設關閉，即使只是被動收資料
     pub held: bool,
+    /// 以充電線連接，但充電狀態以裝置的回答為準；沒有回答就是未知
+    pub asks_power: bool,
+    /// 同一款產品接上充電線時另外出現的產品 ID；出現時接收器不再送出電量，
+    /// 沿用最後的讀數並顯示充電中
+    pub plug: Option<u16>,
     /// 兩次詢問至少相隔幾分鐘；0 為不另外限制
     pub rest_mins: u8,
     /// 協定
@@ -355,10 +408,13 @@ impl Entry {
             by: By::Radio,
             place,
             unless: None,
+            nor: None,
             text: Text::Any,
             evidence: BatteryEvidence::Independent,
             untested: false,
             held: false,
+            asks_power: false,
+            plug: None,
             rest_mins: 0,
             protocol,
         }
@@ -392,6 +448,13 @@ impl Entry {
         self
     }
 
+    /// 接上充電線時另外出現的產品 ID。
+    #[must_use]
+    pub const fn plug(mut self, product: u16) -> Self {
+        self.plug = Some(product);
+        self
+    }
+
     /// 規格限制的最短詢問間隔。
     #[must_use]
     pub const fn rest(mut self, minutes: u8) -> Self {
@@ -403,6 +466,13 @@ impl Entry {
     #[must_use]
     pub const fn unless(mut self, spot: Spot) -> Self {
         self.unless = Some(spot);
+        self
+    }
+
+    /// 有這種集合時也是另一款產品。
+    #[must_use]
+    pub const fn nor(mut self, spot: Spot) -> Self {
+        self.nor = Some(spot);
         self
     }
 
@@ -428,10 +498,17 @@ impl Entry {
             Protocol::Razer(style) => style.is_passive(),
             Protocol::Sony(style) => style.is_passive(),
             Protocol::Pad(style) => style.is_passive(),
+            Protocol::PadMore(style) => style.is_passive(),
             Protocol::Headset(style) => style.is_passive(),
             Protocol::Odm(style) => matches!(style.access(), Access::Listen | Access::Standby),
             _ => false,
         }
+    }
+
+    /// 是否經由 USB 虛擬序列埠收發。
+    #[must_use]
+    pub const fn uses_serial_port(&self) -> bool {
+        matches!(self.protocol, Protocol::Odm(style) if style.uses_serial_port())
     }
 
     /// 開啟方式。
@@ -439,7 +516,10 @@ impl Entry {
         match self.protocol {
             Protocol::Razer(razer::Style::Frame { .. } | razer::Style::BlackShark2020)
             | Protocol::Asus(asus::Style::StrixGo | asus::Style::TufH3)
+            | Protocol::RazerMore(razer_more::Style::Feature07 | razer_more::Style::Nari)
+            | Protocol::HyperXMore(hyperx_more::Style::StingerCore)
             | Protocol::Headset(headsets::Style::JblQuantum) => Access::FeatureOnly,
+            Protocol::HeadsetMore(style) => style.access(),
             Protocol::Sony(style) => style.access(try_unverified),
             Protocol::Pad(controllers::Style::SteamReceiver)
             | Protocol::Razer(razer::Style::Notices) => Access::Standby,
@@ -489,7 +569,7 @@ impl Entry {
     /// 在同一部實體裝置的集合中找出要開啟的那些；找不到或有歧義時為 `None`。
     pub(crate) fn locate(&self, group: &[(usize, &HidInterface)]) -> Option<Vec<usize>> {
         let is_other = |spot: Spot| group.iter().any(|(_, hid)| spot.matches(hid));
-        if self.unless.is_some_and(is_other) {
+        if self.unless.is_some_and(is_other) || self.nor.is_some_and(is_other) {
             return None;
         }
         let candidates = group.iter().filter(|(_, hid)| {
@@ -512,6 +592,13 @@ impl Entry {
                     first
                 };
                 only(spot).map(|index| vec![index])
+            }
+            Place::Either(first, second) => {
+                let mut all = hits(first);
+                all.extend(hits(second));
+                all.sort_unstable();
+                all.dedup();
+                (all.len() == 1).then_some(all)
             }
             Place::Pair(ask, answer) => {
                 let (ask, answer) = (only(ask)?, only(answer)?);
@@ -536,14 +623,18 @@ impl Entry {
             Protocol::Hidpp(role) => hidpp::read(role, link, scene),
             Protocol::Centurion(style) => alone(centurion::read(style, link)),
             Protocol::Razer(style) => alone(razer::read(style, link)),
+            Protocol::RazerMore(style) => alone(razer_more::read(style, link)),
             Protocol::Sony(style) => alone(sony::read(style, link, scene)),
             Protocol::SteelSeries(style) => alone(steelseries::read(style, link)),
             Protocol::Corsair(style) => corsair::read(style, link, scene),
             Protocol::Asus(style) => alone(asus::read(style, link)),
             Protocol::HyperX(style) => alone(hyperx::read(style, link)),
+            Protocol::HyperXMore(style) => alone(hyperx_more::read(style, link)),
             Protocol::Astro(style) => alone(astro::read(style, link)),
             Protocol::Pad(style) => alone(controllers::read(style, link)),
+            Protocol::PadMore(style) => alone(controllers_more::read(style, link)),
             Protocol::Headset(style) => alone(headsets::read(style, link)),
+            Protocol::HeadsetMore(style) => alone(headsets_more::read(style, link)),
             Protocol::Odm(style) => odm::read(style, link, scene),
         }
     }
@@ -572,14 +663,18 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         hidpp::entries(),
         centurion::entries(),
         razer::entries(),
+        razer_more::entries(),
         sony::entries(),
         steelseries::entries(),
         corsair::entries(),
         asus::entries(),
         hyperx::entries(),
+        hyperx_more::entries(),
         astro::entries(),
         controllers::entries(),
+        controllers_more::entries(),
         headsets::entries(),
+        headsets_more::entries(),
         odm::entries(),
     ]
     .concat()
@@ -608,9 +703,27 @@ pub fn needs_text(vendor: u16, product: u16) -> bool {
         .any(|e| e.text != Text::Any || e.name.is_empty())
 }
 
-/// 除了收聽之外什麼都不能做的產品：對照表的每一項都只聽不問，也不讀取系統的標準電量欄位。
+/// 由序列埠的裝置路徑建立集合；不是列出的產品時為 `None`，這種埠不會被開啟。
+#[must_use]
+pub fn serial_port(path: &str) -> Option<HidInterface> {
+    let port = HidInterface::serial_port(path, odm::SERIAL_PACKET, odm::SERIAL_FIRST)?;
+    entries()
+        .iter()
+        .any(|e| e.uses_serial_port() && (e.vendor, e.product) == (port.vendor, port.product))
+        .then_some(port)
+}
+
+/// 除了對照表列出的動作之外什麼都不能做的產品，也不讀取系統的標準電量欄位。
 #[must_use]
 pub fn must_not_be_asked(vendor: u16, product: u16) -> bool {
+    let only_listed_actions =
+        |e: &Entry| matches!(e.protocol, Protocol::Odm(style) if style.allows_nothing_else());
+    if entries()
+        .iter()
+        .any(|e| (e.vendor, e.product) == (vendor, product) && only_listed_actions(e))
+    {
+        return true;
+    }
     vendor == 0x24AE && is_listed(vendor, product) && {
         let own = |e: &&Entry| (e.vendor, e.product) == (vendor, product);
         entries().iter().filter(own).all(Entry::is_passive)
@@ -641,7 +754,6 @@ mod tests {
             (0x1532, 0x053C),
             (0x1532, 0x053A),
             (0x1532, 0x0552),
-            (0x1532, 0x0536),
             (0x1532, 0x0583),
             (0x1532, 0x0555),
             (0x1532, 0x0556),

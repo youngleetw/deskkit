@@ -16,8 +16,7 @@ pub enum Style {
     Flag,
     /// 同上，0% 代表離線
     Delux,
-    Cherry,
-    /// ATK、VGN、KZZI 鍵盤
+    /// KZZI 與雷柏鍵盤
     Keyboard,
     Lofree,
     /// 與其他鍵盤相反：0 已滿、1 充電、2 放電
@@ -26,7 +25,6 @@ pub enum Style {
 
 pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
     let request: &[u8] = match style {
-        Style::Cherry => &[0x04, 0x72, 0x00, 0x1A, 0x03, 0x00, 0x00, 0x55],
         Style::Keyboard => &[0x04, 0x00, 0x00, 0x1A, 0x06],
         _ => &[0x04, 0x20, 0x00, 0x1A, 0x06],
     };
@@ -60,9 +58,8 @@ fn parse(r: &[u8], style: Style) -> Option<State> {
     match style {
         Style::Staged => staged(percent, state),
         Style::Flag => Some(level(percent, Some(state != 0))),
-        Style::Delux | Style::Cherry if percent == 0 => Some(State::Away),
+        Style::Delux if percent == 0 => Some(State::Away),
         Style::Delux => Some(level(percent.min(100), Some(state != 0))),
-        Style::Cherry => Some(level(percent, Some(state == 1))),
         Style::Keyboard | Style::Lofree if !clean => None,
         Style::Keyboard if state == 3 => Some(level(100, Some(true))),
         Style::Keyboard | Style::Lofree => Some(level(percent, Some(state == 1 || state == 2))),
@@ -102,13 +99,15 @@ pub fn entries() -> Vec<Entry> {
         (
             "HECATE",
             "G3M Pro",
-            &[0x320F_7062, 0x320F_7063, 0x320F_706A, 0x320F_706F],
+            &[0x320F_7062, 0x320F_706A, 0x320F_706F],
             &[],
         ),
+        ("HECATE", "G4M Pro", &[0x320F_7064], &[]),
+        // 型號的記錄互相矛盾：顯示裝置自己的產品字串
         (
             "HECATE",
-            "G4M Pro",
-            &[0x320F_7064, 0x320F_7065, 0x320F_706B, 0x320F_706E],
+            "",
+            &[0x320F_7063, 0x320F_7065, 0x320F_706B, 0x320F_706E],
             &[],
         ),
     ];
@@ -122,8 +121,6 @@ pub fn entries() -> Vec<Entry> {
         ("Lofree", "Flow Lite84", &[0x388D_0024, 0x388D_0029], &[]),
         ("Lofree", "Hyzen", &[0x388D_0025], &[]),
     ];
-    const CHERRY: &[Model] = &[("Cherry", "MX 8.3 TKL", &[0x046A_01DB], &[0x046A_01DA])];
-    const CHERRY_30S: &[Model] = &[("Cherry", "MX 3.0S", &[0x046A_00EA], &[0x046A_00E3])];
 
     let set = Spot::exact(0xFF1C, 0x0092);
     let long = set.both(0x04, exactly(64));
@@ -156,27 +153,14 @@ pub fn entries() -> Vec<Entry> {
             mouse(Style::Delux, m618).text(Text::Has(&["M618"])).held(),
             M618,
         ),
-        models(keyboard(Style::Cherry, long), CHERRY),
-        models(
-            keyboard(Style::Cherry, set.both(0x04, exactly(8))),
-            CHERRY_30S,
-        ),
         models(keyboard(Style::Keyboard, keys), KZZI),
         // 查詢會影響鍵盤的睡眠，規格限制最多每 10 分鐘一次
         models(
             keyboard(Style::Keyboard, long).rest(10),
             &[("雷柏", "V500 Pro", &[0x24AE_407B], &[])],
         ),
-        // 多款鍵盤共用，狀態欄的意義相反：由集合配置決定
+        // 多款鍵盤共用，狀態欄的意義相反：由集合配置決定；其餘見 `atk_keyboard`
         models(rainy, &[("", "Rainy75", &[0x320F_5088], &[])]),
-        models(
-            keyboard(Style::Keyboard, keys.mi(1)),
-            &[("ATK / VGN", "無線鍵盤", &[0x320F_5088], &[])],
-        ),
-        models(
-            keyboard(Style::Keyboard, keys),
-            &[("ATK / VGN", "無線鍵盤", &[], &[0x320F_5055])],
-        ),
         models(keyboard(Style::Lofree, keys), LOFREE),
     ]
     .concat()
@@ -185,7 +169,7 @@ pub fn entries() -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Script, entry, interface, only, padded, read_as, state};
+    use crate::testing::{Script, interface, only, padded, read_as, state};
 
     fn reply(percent: u8, status: u8) -> Vec<u8> {
         padded(&[4, 0x68, 0, 0x1A, 6, 0, 0, 0, percent, status], 64)
@@ -219,7 +203,6 @@ mod tests {
         assert_eq!(charging(Style::Rainy, 2), (Some(60), Some(false)));
         assert_eq!(charging(Style::Rainy, 0), (Some(100), Some(true)));
         assert_eq!(charging(Style::Lofree, 3), (Some(60), Some(false)));
-        assert_eq!(charging(Style::Cherry, 2), (Some(60), Some(false)));
         let mut dirty = reply(60, 1);
         dirty[5] = 1;
         assert_eq!(parse(&dirty, Style::Keyboard), None);
@@ -238,7 +221,13 @@ mod tests {
             ..interface(0x320F, 0x5088, page, usage)
         };
         let find = |nth, hids: &[crate::HidInterface]| {
-            entry(0x320F, 0x5088, nth).locate(&hids.iter().enumerate().collect::<Vec<_>>())
+            let shared = Text::OneOf(&["Wireless Gaming Keyboard"]);
+            let mut all = crate::registry::entries()
+                .iter()
+                .filter(|e| (e.vendor, e.product) == (0x320F, 0x5088))
+                .filter(|e| e.name == "Rainy75" || e.text == shared);
+            let entry = all.nth(nth).expect("兩種規則");
+            entry.locate(&hids.iter().enumerate().collect::<Vec<_>>())
         };
         let full = [
             set(2, 0xFF1C, 0x92, 64),

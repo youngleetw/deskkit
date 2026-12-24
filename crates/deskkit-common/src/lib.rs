@@ -107,6 +107,9 @@ pub mod config_list;
 /// 世界時鐘的城市表
 pub mod cities;
 
+/// 由宿主提供的設定選項（`options_from`）：目前連線的裝置。
+pub mod host_options;
+
 /// AI 服務的對照表。
 pub mod ai_providers;
 
@@ -2704,7 +2707,7 @@ pub enum ConfigPresentation {
 pub const MAX_SEGMENTED_OPTIONS: usize = 3;
 
 /// `ConfigFieldType::Choice` 的單一候選項目。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigChoiceOption {
     /// 寫入設定檔並傳給小工具 `on_config_changed` 的值
     pub value: String,
@@ -2717,6 +2720,9 @@ pub struct ConfigChoiceOption {
     /// 省略或管理中心不認得時改以文字顯示
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub picture: String,
+    /// 宿主在執行期補上的內容（見 [`host_options`]）；資訊清單不能宣告
+    #[serde(skip)]
+    pub extra: host_options::OptionExtra,
 }
 
 /// 宣告於 `manifest.toml` `[[config]]` 的小工具專屬獨立設定項目。
@@ -2738,6 +2744,10 @@ pub struct WidgetConfigField {
     /// 當 `field_type == Choice` 時的選項清單
     #[serde(default)]
     pub options: Vec<ConfigChoiceOption>,
+    /// 另外由宿主提供的選項來源（`choice` 專用，見 [`host_options`]）；接在 `options` 後面，
+    /// 不認得的來源沒有額外選項。空＝沒有
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options_from: String,
     /// 當 `field_type == Number` 時的最小值
     #[serde(default)]
     pub min: Option<i64>,
@@ -2778,7 +2788,9 @@ impl WidgetConfigField {
             ConfigFieldType::Bool => ConfigPresentation::Toggle,
             ConfigFieldType::Number => ConfigPresentation::Stepper,
             ConfigFieldType::Text => ConfigPresentation::Text,
-            ConfigFieldType::Choice if self.options.len() >= 3 => ConfigPresentation::Dropdown,
+            ConfigFieldType::Choice if self.options.len() >= 3 || !self.options_from.is_empty() => {
+                ConfigPresentation::Dropdown
+            }
             ConfigFieldType::Choice => ConfigPresentation::Segmented,
         })
     }
@@ -3280,6 +3292,7 @@ impl WidgetManifest {
                     field.key
                 )));
             }
+            self.check_options_from(field)?;
             config_list::check_declaration(field, &self.config)?;
             if !field.group.is_empty() {
                 check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
@@ -3476,6 +3489,31 @@ impl WidgetManifest {
     /// 見 [`Self::check_compatibility_with`]。
     pub fn check_host_compatibility(&self) -> Result<(), CompatibilityError> {
         self.check_compatibility_with(&host_version(), &host_wit_version())
+    }
+
+    /// `options_from` 只能用在下拉選單，而且要有讀取那項資料的權限。
+    fn check_options_from(&self, field: &WidgetConfigField) -> Result<(), ManifestError> {
+        if field.options_from.is_empty() {
+            return Ok(());
+        }
+        if field.field_type != ConfigFieldType::Choice
+            || field.effective_presentation() != ConfigPresentation::Dropdown
+        {
+            return Err(ManifestError::Validation(format!(
+                "config field '{}': options_from requires a dropdown choice",
+                field.key
+            )));
+        }
+        let permission = host_options::POWER_DEVICES_PERMISSION;
+        if field.options_from == host_options::POWER_DEVICES
+            && !self.permissions.telemetry.iter().any(|t| t == permission)
+        {
+            return Err(ManifestError::Validation(format!(
+                "config field '{}': options_from requires the '{permission}' telemetry permission",
+                field.key
+            )));
+        }
+        Ok(())
     }
 
     /// `[permissions.telemetry_by_mode]` 的鍵必須是 `mode` 的選項，頻道必須已在 `telemetry` 宣告。

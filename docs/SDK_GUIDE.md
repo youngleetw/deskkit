@@ -561,6 +561,7 @@ picture = "bars_three"                # 選填：tiles 的示意圖名稱，見�
 value = "rings"
 label = "圓環"
 legacy = false                        # 選填：true 表示只為舊設定保留的選項，見下方說明
+# options_from = "power.devices"      # 選填（寫在 [[config]]）：再加上宿主提供的選項，見下方「由宿主提供的選項」
 
 [[config]]
 key = "interval"
@@ -651,6 +652,33 @@ list = { item = "symbol", max_items = 12, empty = "還沒有股票" }
 清單只改變設定頁的操作方式，小工具收到的值與一般文字設定相同，所以既有的文字設定改成清單時不必轉換舊值。
 小工具仍要檢查內容：舊版存下的值可能不符合規則，設定頁會保留並標出原因，不會自動刪除。
 不認得 `list` 的舊版 DeskKit 會拒絕這份 Manifest，請把 `min_host_version` 設成你測試過、支援清單的版本。
+
+**由宿主提供的選項（`options_from`）**
+
+`type = "choice"` 的下拉選單可以再列出目前實際有的東西，不必在資訊清單寫死「裝置 #1」：
+
+```toml
+[permissions]
+telemetry = ["power.wireless_devices"]
+
+[[config]]
+key = "target_mode"
+label = "顯示哪部裝置"
+type = "choice"
+default = "auto_lowest"
+presentation = "dropdown"
+options_from = "power.devices"
+[[config.options]]
+value = "auto_lowest"
+label = "電量最低的裝置"
+```
+
+- `options` 排在前面，宿主的選項接在後面；不認得的來源只是沒有額外的選項。只能用在下拉選單。
+- 目前的來源只有 `power.devices`（需要 `power.wireless_devices` 權限）：有電池的電腦先列「本機電池」，接著是現在讀得到電量的無線裝置，附圖示與電量。清單來自宿主已經讀到的資料，選單開著時也會更新，不會另外輪詢。
+- 存下來的值：`host` 為本機電池，`device:名稱` 為那一部，`device#2:名稱` 為同名的第 2 部；沒有路徑、序號或位址。小工具用 `deskkit_sdk::host_options::DeviceChoice` 解析，再以 `position()` 對照遙測裡的裝置名稱。
+- 選了的裝置不在時選項仍然留著，寫成「名稱（沒有連線）」。`position()` 會回傳 `None`：請說明那一部沒有連線，不要改成顯示別的裝置。
+- 值相同的 `legacy` 選項會在宿主提供時列出（例如「本機電池」）。`slot_1`～`slot_3` 與 `match:部分名稱` 是舊的寫法，宿主找到裝置後會換成 `device:名稱`。
+- 宿主程式以 `deskkit_common::host_options::fill()` 把清單併進欄位；任何列出設定選項的地方（管理中心、卡片右鍵選單）呼叫同一個函式就會有相同的內容。
 
 ### 多模式小工具的欄位
 

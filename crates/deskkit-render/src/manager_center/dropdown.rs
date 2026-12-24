@@ -49,6 +49,8 @@ const RADIUS: f32 = 10.0;
 const CHECK_COL: f32 = 24.0;
 /// 圖示欄的寬度（DIP；有任一項目帶圖示時才保留）。
 const ICON_COL: f32 = 24.0;
+/// 右側次要文字與標題的間距（DIP）。
+const DETAIL_GAP: f32 = 18.0;
 /// 選單寬度上下限（DIP）。
 const MIN_W: f32 = 120.0;
 const MAX_W: f32 = 340.0;
@@ -81,6 +83,8 @@ pub struct MenuItem {
     pub label: String,
     /// 標題下方的說明（空字串 = 沒有）
     pub description: String,
+    /// 同一行右側的次要文字（空字串 = 沒有）
+    pub detail: String,
     /// 向量圖示名稱（見 `icons`）
     pub icon: Option<&'static str>,
     /// 是否為目前的值（左側打勾）
@@ -166,6 +170,8 @@ pub struct MenuPopover {
     rect: Option<FocusRect>,
     /// 內容需要的寬度（開啟後第一次繪製時量測）
     content_w: Option<f32>,
+    /// 開啟期間換掉項目時不變窄
+    min_w: f32,
     /// 下一次繪製時把反白項目捲到看得見（開啟時置中）
     reveal: Reveal,
     /// 輸入文字找項目：`(已輸入的文字, 最後一次按鍵)`
@@ -203,6 +209,7 @@ impl MenuPopover {
             scroll: 0.0,
             rect: None,
             content_w: None,
+            min_w: 0.0,
             reveal: Reveal::Center,
             typed: None,
             anim: SpringVal::new(0.0),
@@ -227,7 +234,7 @@ impl MenuPopover {
             .and_then(|i| self.item(i))
             .map(|item| item.id.clone());
         self.entries = entries;
-        self.content_w = None;
+        self.min_w = self.content_w.take().unwrap_or(self.min_w);
         let next = self
             .items()
             .filter(|(_, item)| !item.disabled)
@@ -235,6 +242,30 @@ impl MenuPopover {
             .or_else(|| self.items().find(|(_, item)| !item.disabled))
             .map(|(i, _)| i);
         self.highlighted = next;
+    }
+
+    /// 開啟中以目前的清單更新項目，指標下的列不移動：原有的項目留在原位（不在了的改為不能選），
+    /// 新的項目接在最後。
+    pub fn update_live(&mut self, mut fresh: Vec<MenuEntry>) {
+        let mut entries = Vec::with_capacity(self.entries.len().max(fresh.len()));
+        for entry in &self.entries {
+            let MenuEntry::Item(old) = entry else {
+                entries.push(entry.clone());
+                continue;
+            };
+            let same = |e: &MenuEntry| matches!(e, MenuEntry::Item(item) if item.id == old.id);
+            if let Some(at) = fresh.iter().position(same) {
+                entries.push(fresh.remove(at));
+            } else if !old.id.is_empty() {
+                entries.push(MenuEntry::Item(MenuItem {
+                    disabled: true,
+                    detail: "沒有連線".to_string(),
+                    ..old.clone()
+                }));
+            }
+        }
+        entries.append(&mut fresh);
+        self.replace_entries(entries);
     }
 
     /// 全部項目（不含分隔線）與它們的列索引。
@@ -462,7 +493,12 @@ impl MenuPopover {
         let widest = self
             .items()
             .map(|(_, item)| {
-                measure_ui_text(dwrite, &item.label, 13.0, 400).max(measure_ui_text(
+                let detail = if item.detail.is_empty() {
+                    0.0
+                } else {
+                    measure_ui_text(dwrite, &item.detail, 12.0, 400) + DETAIL_GAP
+                };
+                (measure_ui_text(dwrite, &item.label, 13.0, 400) + detail).max(measure_ui_text(
                     dwrite,
                     &item.description,
                     11.0,
@@ -472,7 +508,7 @@ impl MenuPopover {
             .fold(0.0_f32, f32::max);
         (widest + self.text_inset() + 14.0 + PAD_X * 2.0)
             .ceil()
-            .clamp(MIN_W, MAX_W)
+            .clamp(MIN_W.max(self.min_w), MAX_W)
     }
 }
 
@@ -837,12 +873,20 @@ unsafe fn paint_menu_rows(
                     surface,
                 );
             }
-            let label = D2D_RECT_F {
+            let mut label = D2D_RECT_F {
                 left: row.left + inset,
                 top: row.top,
                 right: row.right - 10.0,
                 bottom: row.bottom,
             };
+            if !item.detail.is_empty() {
+                // 名稱太長時省略名稱，次要文字一律完整
+                let width = measure_ui_text(dwrite, &item.detail, 12.0, 400).ceil() + 1.0;
+                let left = label.right - width;
+                let rect = D2D_RECT_F { left, ..label };
+                draw_ui_text(ctx, dwrite, &item.detail, 12.0, 400, rect, note, 0)?;
+                label.right = left - DETAIL_GAP * 0.5;
+            }
             if item.description.is_empty() {
                 draw_ui_text(ctx, dwrite, &item.label, 13.0, 400, label, text, 0)?;
             } else {

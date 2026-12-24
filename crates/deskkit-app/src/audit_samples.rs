@@ -1340,6 +1340,9 @@ fn alarm() -> Vec<AuditSample> {
         scene("bin-pressed", "armed=2"),
         sample("ringing-long", format!("{}@ring=7", long.join("|"))),
         sample("editing-long", format!("{}@edit=7", long.join("|"))),
+        // 只有一個、只響一次：沒有「接下來」
+        sample("one-ringing", "1;7;30;0;1;起床@ring=1".to_string()),
+        twelve(sample("empty-12h", String::new())),
         twelve(sample("seven-12h", SEVEN_ALARMS.to_string())),
         twelve(scene("ringing-12h", "ring=4")),
         twelve(scene("editing-12h", "edit=4")),
