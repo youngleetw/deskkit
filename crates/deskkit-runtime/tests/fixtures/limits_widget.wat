@@ -202,9 +202,14 @@
   (export $system-snapshot "system-snapshot" (type $system-snapshot'))
   (type $wireless-device-kind' (enum "mouse" "keyboard" "headset" "gamepad" "other"))
   (export $wireless-device-kind "wireless-device-kind" (type $wireless-device-kind'))
+  (type $battery-part' (record (field "percent" (option u8)) (field "charging" (option bool))))
+  (export $battery-part "battery-part" (type $battery-part'))
   (type $wireless-device-battery' (record
     (field "name" string) (field "kind" $wireless-device-kind) (field "percent" u8)
-    (field "charging" bool) (field "protocol" string)))
+    (field "charging" bool) (field "protocol" string)
+    (field "left" (option $battery-part)) (field "right" (option $battery-part))
+    (field "case" (option $battery-part)) (field "age-secs" (option u64))
+    (field "charging-unknown" bool)))
   (export $wireless-device-battery "wireless-device-battery" (type $wireless-device-battery'))
   (type $gpu-snapshot' (record
     (field "utilization-pct" f32) (field "vram-used-bytes" u64)
