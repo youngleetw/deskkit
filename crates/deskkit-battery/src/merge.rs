@@ -1,6 +1,7 @@
 //! 把各來源看到的裝置整理成一份清單：同一部裝置只留一項，同型號的兩部裝置各留一項。
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 
 use deskkit_common::{WirelessBatteryDetails, WirelessDeviceBattery, WirelessDeviceKind};
 
@@ -18,10 +19,26 @@ pub fn combine(sightings: Vec<Sighting>, now_unix_ms: u64) -> Vec<WirelessDevice
     drop_stale_twins(&mut kept);
     drop_duplicate_xinput(&mut kept);
 
-    let mut out: Vec<WirelessDeviceBattery> =
-        kept.into_iter().map(|s| finish(s, now_unix_ms)).collect();
-    out.sort_by_cached_key(|d| (d.percent, d.charging, d.name.to_lowercase()));
-    out
+    sort(&mut kept);
+    kept.into_iter().map(|s| finish(s, now_unix_ms)).collect()
+}
+
+/// 電量低的在前。同名的裝置排在一起，以其中最低的電量決定位置；彼此的順序只看是哪一部
+/// 裝置，電量互相超過時也不對調。小工具以「第幾部同名裝置」記住使用者的選擇，靠的就是這個順序。
+/// 識別只在這裡比較，不會留在結果裡。
+fn sort(all: &mut [Sighting]) {
+    let name = |s: &Sighting| s.name.trim().to_lowercase();
+    let level = |s: &Sighting| (s.reading.percent, s.reading.charging == Some(true));
+    let mut lowest = HashMap::new();
+    for s in all.iter() {
+        let first = lowest.entry(name(s)).or_insert_with(|| level(s));
+        *first = level(s).min(*first);
+    }
+    all.sort_by_cached_key(|s| {
+        let name = name(s);
+        let first = lowest.get(&name).copied();
+        (first, name, s.place, s.slot, s.product, level(s))
+    });
 }
 
 /// 較好的排在前面：目前的讀數、較可信的來源、有線、較低的電量。
@@ -258,6 +275,40 @@ mod tests {
         let mut nothing = sighting(Source::Vendor, 1, "Mouse", 33);
         nothing.reading.percent = None;
         assert_eq!(list(vec![nothing]).len(), 0);
+    }
+
+    #[test]
+    fn devices_with_the_same_name_keep_their_order_when_levels_cross() {
+        // 以查證程度辨認是哪一部：它不影響順序
+        let order = |a: u8, b: u8, swap: bool| -> Vec<BatteryEvidence> {
+            let first = sighting(Source::Bluetooth, 1, "Pad", a);
+            let mut second = sighting(Source::Bluetooth, 2, " pad", b);
+            second.evidence = BatteryEvidence::Specified;
+            let mut all = vec![first, sighting(Source::Bluetooth, 3, "Mouse", 45), second];
+            if swap {
+                all.reverse();
+            }
+            combine(all, 0)
+                .into_iter()
+                .filter(|d| d.name.eq_ignore_ascii_case("pad"))
+                .filter_map(|d| d.details.map(|details| details.evidence))
+                .collect()
+        };
+        let expected = [BatteryEvidence::Independent, BatteryEvidence::Specified];
+        for (a, b) in [(40, 50), (50, 40), (50, 50), (90, 5)] {
+            assert_eq!(order(a, b, false), expected, "{a} {b}");
+            assert_eq!(order(a, b, true), expected, "{a} {b}");
+        }
+
+        // 同一個接收器上的兩部以位置排序；整組以最低的一部排在別的裝置前面
+        let slot = |slot, percent| Sighting {
+            slot,
+            ..sighting(Source::Vendor, 4, "Logitech", percent)
+        };
+        let other = sighting(Source::Vendor, 5, "A", 45);
+        let sorted = list(vec![other, slot(2, 40), slot(1, 60)]);
+        let levels: Vec<_> = sorted.iter().map(|d| d.1).collect();
+        assert_eq!(levels, [60, 40, 45]);
     }
 
     #[test]
