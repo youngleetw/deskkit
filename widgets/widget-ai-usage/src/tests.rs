@@ -1473,6 +1473,23 @@ fn gaps_are_joined_and_old_records_are_not_drawn() {
     assert_eq!(w.history.trend("codex", &codex.quotas[0], later), None);
 }
 
+/// 沒有開機的期間額度重置過：不畫成慢慢下降，維持前一筆，到下一筆才落下。
+#[test]
+fn a_reset_during_a_gap_is_not_drawn_as_a_slope() {
+    let mut w = AiUsageWidget::default();
+    for (back, used) in [(9, 60), (8, 70), (7, 80), (3, 5), (1, 15), (0, 20)] {
+        w.on_config_changed(&format!(
+            "ai_live_state = v2|ok|{}|{}",
+            NOW_S - back * HOUR,
+            two_windows("ok", used, 0)
+        ))
+        .unwrap();
+    }
+    let codex = &w.usage.providers[data::ai_provider_index("codex").unwrap()];
+    let trend = w.history.trend("codex", &codex.quotas[0], NOW_MS).unwrap();
+    assert_eq!(trend.used, [60, 70, 80, 80, 80, 80, 5, 10, 15, 20]);
+}
+
 /// 三、四個服務：每項倒數都在進度條下方各佔一行，4×4 沒有「剩餘最少」；
 /// 每項額度都有重置時間（最高的情況）時也一樣。
 #[test]
