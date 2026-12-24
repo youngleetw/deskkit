@@ -41,6 +41,10 @@ use super::{
 use crate::instances::desktop_name;
 use crate::smart_stack;
 
+mod alarm_host;
+
+pub(super) use alarm_host::AlarmTargets;
+
 /// 啟動後多久才送出保存的排程（讓桌面先穩定，補發不會和啟動畫面擠在一起）。
 const STARTUP_HOLD_MS: u64 = 5_000;
 /// 排程變更後多久才寫檔（合併短時間內的多次變更，避免每次喚醒都寫一次磁碟）。
@@ -57,6 +61,8 @@ pub(super) struct Outgoing {
     pub instance_key: String,
     /// 通知內容
     pub notification: Notification,
+    /// 到期的鬧鐘（結果要回報給小工具）；一般通知為 `None`
+    pub alarm: Option<ScheduledNotification>,
 }
 
 /// 規則、排程與待送清單（純資料；檔案寫入由 [`Notifier`] 負責）。
@@ -75,6 +81,8 @@ pub(super) struct NotifyCenter {
     save_now: bool,
     /// 設定檔讀不懂、全域開關被保守地關閉：管理中心提示，使用者切換全域開關後消失
     reset_notice: bool,
+    /// 響鈴中的鬧鐘與要交給小工具的結果
+    alarms: alarm_host::AlarmDesk,
 }
 
 impl NotifyCenter {
@@ -91,6 +99,7 @@ impl NotifyCenter {
             dirty_since_ms: None,
             save_now: false,
             reset_notice: false,
+            alarms: alarm_host::AlarmDesk::default(),
         }
     }
 
@@ -120,7 +129,8 @@ impl NotifyCenter {
         if self.schedule.contains(&entry) {
             return Ok(());
         }
-        if !self.change_budget.try_charge(entry.widget_id(), now_ms) {
+        // 鬧鐘一次重排好幾天份：不扣額度（只有官方小工具能用，數量另有上限）
+        if !entry.alarm && !self.change_budget.try_charge(entry.widget_id(), now_ms) {
             return Err(NotifyError::RateLimited);
         }
         self.schedule.upsert(entry, now_ms)?;
@@ -172,6 +182,7 @@ impl NotifyCenter {
             Admit::Deliver => self.outbox.push(Outgoing {
                 instance_key: instance_key.to_string(),
                 notification: n,
+                alarm: None,
             }),
             Admit::Duplicate => {
                 tracing::debug!(widget_id, "60 秒內已送過相同內容的通知，略過");
@@ -194,7 +205,20 @@ impl NotifyCenter {
                 "略過逾時或重複的補發通知"
             );
         }
+        for entry in due.missed {
+            self.alarm_dropped(&entry, now_ms);
+        }
         for entry in due.fire {
+            if entry.alarm {
+                if self.may_ring(&entry, now_ms) {
+                    self.outbox.push(Outgoing {
+                        instance_key: entry.instance_key.clone(),
+                        notification: entry.notification.clone(),
+                        alarm: Some(entry),
+                    });
+                }
+                continue;
+            }
             let ScheduledNotification {
                 instance_key,
                 notification,
@@ -239,7 +263,10 @@ impl NotifyCenter {
                 since.saturating_add(SAVE_DEBOUNCE_MS)
             }
         });
-        due.into_iter().chain(save).min()
+        due.into_iter()
+            .chain(save)
+            .chain(self.alarm_wake_ms())
+            .min()
     }
 
     /// 開關（`widget_id` 為 `None` 時為全域開關）。
@@ -294,19 +321,30 @@ impl NotifySink for CenterHandle {
                 id: id.to_string(),
                 at_ms,
                 notification: n,
+                alarm: origin.alarm,
             },
             crate::current_unix_ms(),
         )
     }
 
     fn cancel(&self, origin: NotifyOrigin<'_>, id: &str) -> bool {
-        self.lock()
-            .cancel_entry(origin.instance_key, id, crate::current_unix_ms())
+        let now_ms = crate::current_unix_ms();
+        let mut center = self.lock();
+        center.stop_from_card(origin.instance_key, Some(id), now_ms);
+        center.cancel_entry(origin.instance_key, id, now_ms)
     }
 
     fn cancel_all(&self, origin: NotifyOrigin<'_>) {
-        self.lock()
-            .cancel_instance_entries(origin.instance_key, crate::current_unix_ms());
+        let now_ms = crate::current_unix_ms();
+        let mut center = self.lock();
+        center.stop_from_card(origin.instance_key, None, now_ms);
+        center.cancel_instance_entries(origin.instance_key, now_ms);
+    }
+
+    fn events(&self, instance_key: &str) -> Option<String> {
+        let center = self.lock();
+        let events = center.store.events.get(instance_key)?;
+        Some(deskkit_common::notify_policy::events_to_wire(events))
     }
 }
 
@@ -319,6 +357,7 @@ struct Delivered {
     title: String,
     body: String,
     expires_at_ms: u64,
+    alarm: bool,
 }
 
 /// 主迴圈擁有的通知送出器。
@@ -332,6 +371,8 @@ pub(super) struct Notifier {
     clicks: Vec<u64>,
     next_token: u64,
     warned_no_channel: bool,
+    /// 上次查詢下一次時差變動的時間
+    zone_checked_ms: u64,
 }
 
 /// 這次主迴圈處理通知所需的桌面狀態。
@@ -350,6 +391,7 @@ impl Notifier {
         let (store, reset_notice, renamed) = load_store(&path);
         let mut fresh = NotifyCenter::new(store, now_ms);
         fresh.reset_notice = reset_notice;
+        fresh.recover_interrupted(now_ms);
         if renamed {
             fresh.mark_dirty(now_ms);
         }
@@ -369,6 +411,7 @@ impl Notifier {
             clicks: Vec::new(),
             next_token: 1,
             warned_no_channel: false,
+            zone_checked_ms: 0,
         }
     }
 
@@ -386,6 +429,10 @@ impl Notifier {
             if !center.schedule.is_empty() {
                 center.retain(|key| keeps_schedule(key, persisted, registry), now_ms);
             }
+            if center.has_alarm_state() {
+                center.retain_alarms(|key| keeps_schedule(key, persisted, registry), now_ms);
+            }
+            center.expire_ringing(now_ms);
             center.poll(now_ms);
             if let Some(store) = center.take_save(now_ms) {
                 self.save(&store);
@@ -394,15 +441,26 @@ impl Notifier {
         };
         for out in outgoing {
             let name = desktop_name(registry, persisted, configs_dir, &out.instance_key);
-            self.deliver(out, &name, now_ms, tray.as_deref_mut());
+            let alarm = out
+                .alarm
+                .is_some()
+                .then(|| Self::alarm_style(registry, configs_dir, &out.instance_key));
+            self.deliver(out, &name, alarm, now_ms, tray.as_deref_mut());
         }
         for token in self.toast.take_failures() {
             if let Some(d) = self.recent.iter().find(|d| d.token == token).cloned() {
-                self.balloon(d, tray.as_deref_mut());
+                if d.alarm {
+                    if !self.show_balloon(&d, tray.as_deref_mut()) {
+                        self.alarm_failed(&d, now_ms);
+                    }
+                } else {
+                    self.balloon(d, tray.as_deref_mut());
+                }
             }
         }
         self.release_held_balloons(now_ms, tray);
-        self.clicks.extend(self.toast.take_activations());
+        self.take_replies(now_ms, registry, configs_dir);
+        self.hide_answered();
     }
 
     fn save(&self, store: &NotifyStore) {
@@ -413,6 +471,7 @@ impl Notifier {
         &mut self,
         out: Outgoing,
         name: &str,
+        alarm: Option<deskkit_desktop::system_toast::ToastAlarm>,
         now_ms: u64,
         tray: Option<&mut SystemTrayHost>,
     ) {
@@ -426,6 +485,7 @@ impl Notifier {
             title: n.title.clone(),
             body: n.body.clone(),
             expires_at_ms: now_ms.saturating_add(n.expires_ms()),
+            alarm: alarm.is_some(),
         };
         if self.recent.len() >= RECENT_DELIVERIES {
             self.recent.pop_front();
@@ -438,9 +498,18 @@ impl Notifier {
             attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", name),
             passive: n.urgency == Urgency::Passive,
             expires_at_ms: delivered.expires_at_ms,
-            tag: toast_tag(&delivered.instance_key),
+            tag: out.alarm.as_ref().map_or_else(
+                || toast_tag(&delivered.instance_key),
+                |entry| alarm_host::alarm_tag(&entry.instance_key, &entry.id),
+            ),
+            alarm,
         };
-        if !self.toast.show(request) {
+        if let Some(entry) = out.alarm {
+            // Windows 關閉了通知時不會出現也不會出聲：老實記為沒有響
+            let shown = self.toast.setting() != ToastSetting::Blocked
+                && (self.toast.show(request) || self.show_balloon(&delivered, tray));
+            self.alarm_delivered(entry, token, shown, now_ms);
+        } else if !self.toast.show(request) {
             self.balloon(delivered, tray);
         }
     }
@@ -454,7 +523,8 @@ impl Notifier {
         self.show_balloon(&d, tray);
     }
 
-    fn show_balloon(&mut self, d: &Delivered, tray: Option<&mut SystemTrayHost>) {
+    /// 回傳是否真的交給了系統匣。
+    fn show_balloon(&mut self, d: &Delivered, tray: Option<&mut SystemTrayHost>) -> bool {
         let shown = tray.is_some_and(|t| {
             let body = if d.body.is_empty() {
                 d.title.clone()
@@ -467,6 +537,7 @@ impl Notifier {
             self.warned_no_channel = true;
             tracing::warn!("Windows 通知與系統匣通知都無法使用，小工具通知未送出");
         }
+        shown
     }
 
     fn release_held_balloons(&mut self, now_ms: u64, mut tray: Option<&mut SystemTrayHost>) {
@@ -495,6 +566,7 @@ impl Notifier {
     /// 系統匣通知被點擊（[`deskkit_desktop::TrayCommand::NotificationClicked`]）。
     pub(super) fn tray_clicked(&mut self, token: u64) {
         self.clicks.push(token);
+        self.tray_answer(token);
     }
 
     /// 取出使用者點擊的通知：(實例鍵, 點擊動作)。
@@ -566,7 +638,9 @@ fn toast_tag(instance_key: &str) -> String {
 impl Notifier {
     /// 立即寫入還在合併等待中的排程變更（結束、登出與關機時，與版面和情境一起寫入；
     /// `WM_ENDSESSION` 之後 Windows 可能直接終止程式，不能只靠 `Drop`）。
+    /// 還在響的鬧鐘也一併收掉（程式結束後沒有人能停止它）。
     pub(super) fn flush(&self) {
+        self.silence();
         flush_pending(&mut self.center.lock(), &self.path);
     }
 }
@@ -997,6 +1071,7 @@ mod tests {
         NotifyOrigin {
             widget_id: deskkit_common::package_of(key),
             instance_key: key,
+            alarm: false,
         }
     }
 
@@ -1176,6 +1251,7 @@ mod tests {
             id: "target-day".into(),
             at_ms: nine,
             notification: reminder,
+            alarm: false,
         };
         assert!(c.schedule_entry(saved, nine - 3_600_000).is_ok());
         let raw = c.to_store().to_json();
@@ -1197,6 +1273,7 @@ mod tests {
             id: id.to_string(),
             at_ms,
             notification: note(title),
+            alarm: false,
         }
     }
 

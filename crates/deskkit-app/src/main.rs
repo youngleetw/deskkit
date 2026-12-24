@@ -2352,6 +2352,9 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     };
     // 先確立本機時區，之後載入的每個小工具在 on_init 就能拿到正確的當地時間
     let _ = set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes());
+    let _ = deskkit_runtime::set_host_next_utc_change(deskkit_connect::next_utc_offset_change(
+        current_unix_ms(),
+    ));
     let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
     let registry = PackageRegistry::discover(&search_dirs);
 
@@ -3375,12 +3378,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
 
         // 時區或日光節約變動時，重新推送設定給需要本機時間的小工具
-        // 任何喚醒時最多每秒比對一次（兩個無配置的系統呼叫），另有每 15 分鐘的期限；暫停中不比對
-        if !(hidden_all || session_locked || power_suspended)
-            && last_tz_check.elapsed() >= Duration::from_secs(1)
-        {
+        // 任何喚醒時最多每秒比對一次（兩個無配置的系統呼叫），另有每 15 分鐘的期限；暫停中沒有期限，
+        // 但被其他事情喚醒時照樣比對：看不到卡片時鬧鐘仍要在正確的時間響
+        if last_tz_check.elapsed() >= Duration::from_secs(1) {
             last_tz_check = Instant::now();
-            if set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes()) {
+            if notifier.sync_time_zone(&persisted, &registry) {
                 for w in widgets
                     .iter_mut()
                     .filter(|w| w.pkg.manifest.refresh.local_time)
@@ -3485,6 +3487,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             persisted: &persisted,
             configs_dir: &configs_dir,
             tray: tray.as_mut(),
+        });
+        notifier.push_alarm_results(notifications::AlarmTargets {
+            now_ms: current_unix_ms(),
+            widgets: &mut widgets,
+            persisted: &persisted,
+            registry: &registry,
+            wasm_host: &wasm_host,
+            configs_dir: &configs_dir,
         });
         // 卡片、啟動器或通知要求開啟設定頁
         if let Some(page) = widget_menu_host::poll_settings_requests(
@@ -3737,6 +3747,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted: &persisted,
                                         configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
+                                    });
+                                    notifier.push_alarm_results(notifications::AlarmTargets {
+                                        now_ms: current_unix_ms(),
+                                        widgets: &mut widgets,
+                                        persisted: &persisted,
+                                        registry: &registry,
+                                        wasm_host: &wasm_host,
+                                        configs_dir: &configs_dir,
                                     });
                                     // 卡片與系統匣的文字輸入框（與主迴圈共用）
                                     let dialog_effect =
