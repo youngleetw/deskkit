@@ -7714,7 +7714,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
 
         // 番茄鐘專注結束後的卡片（`FP-34`）
-        if pkg.id() == "com.deskkit.focus" {
+        if pkg.id() == "com.deskkit.timer" {
             notifications::render_pomodoro_finished_preview(
                 &gpu,
                 &mut offscreen,
@@ -9731,7 +9731,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         (
             "opened_740",
-            opened("focus", Some("pomodoro"), in_window(740.0, 1000.0)),
+            opened("timer", Some("pomodoro"), in_window(740.0, 1000.0)),
         ),
         (
             "opened_1600",

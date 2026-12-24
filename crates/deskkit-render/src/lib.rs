@@ -14,6 +14,7 @@ pub(crate) mod icons;
 pub(crate) mod icons_actions;
 pub(crate) mod icons_metrics;
 pub(crate) mod icons_services;
+pub(crate) mod icons_time;
 pub(crate) mod icons_weather;
 mod ink_blocks;
 pub mod layout;

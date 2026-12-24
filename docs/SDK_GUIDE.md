@@ -600,7 +600,7 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
-| 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:wifi` |
+| 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
 只能用在 `type = "text"`，細節寫在 `list`：

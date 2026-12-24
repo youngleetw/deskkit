@@ -415,7 +415,7 @@ mod tests {
             (("time", "calendar", "show_events"), &[("false", false)]),
             (("time", "clock", ""), &[("", false)]),
             (("focus", "todo", ""), &[("", true)]),
-            (("focus", "pomodoro", ""), &[("", false)]),
+            (("timer", "pomodoro", ""), &[("", false)]),
             (
                 ("launcher", "", "item_1"),
                 &[(" ", true), ("GitHub | https://github.com", false)],

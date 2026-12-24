@@ -378,10 +378,10 @@ fn settings_drop_the_replaced_actions_but_the_manifest_keeps_them() {
 
 #[test]
 fn accounts_disappear_in_modes_that_do_not_use_them() {
-    for (package, with, without) in [(TIME, "calendar", "clock"), (FOCUS, "todo", "pomodoro")] {
-        assert!(group_of(&official(package, &[("mode", with)])).is_some());
-        assert!(group_of(&official(package, &[("mode", without)])).is_none());
-    }
+    assert!(group_of(&official(TIME, &[("mode", "calendar")])).is_some());
+    assert!(group_of(&official(TIME, &[("mode", "clock")])).is_none());
+    // 待辦只有一種內容，帳號一直都在
+    assert!(group_of(&official(FOCUS, &[])).is_some());
 }
 
 // ── 操作 ─────────────────────────────────────────────────────────────────────

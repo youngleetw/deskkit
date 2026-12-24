@@ -705,7 +705,7 @@ pub(super) fn render_pomodoro_finished_preview(
 ) -> anyhow::Result<()> {
     let default_size = pkg.manifest.widget.default_size;
     let (mut finished, _) = load_package_sandbox(wasm_host, pkg, pkg.id(), configs_dir)?;
-    if pkg.id() == "com.deskkit.focus" {
+    if pkg.id() == "com.deskkit.timer" {
         let _ = finished.on_config_changed("mode = pomodoro");
     }
     let _ = finished.on_action("start_pause", None);
@@ -877,13 +877,13 @@ mod tests {
     fn a_waiting_widget_follows_the_switch_of_its_merged_package() {
         let t0 = crate::current_unix_ms();
         let h = handle(t0);
-        h.lock().set_enabled(Some("com.deskkit.focus"), false);
+        h.lock().set_enabled(Some("com.deskkit.timer"), false);
         assert_eq!(
             h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
             Ok(())
         );
         assert_eq!(h.lock().take_outbox().len(), 0);
-        h.lock().set_enabled(Some("com.deskkit.focus"), true);
+        h.lock().set_enabled(Some("com.deskkit.timer"), true);
         assert_eq!(
             h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
             Ok(())
@@ -939,7 +939,7 @@ mod tests {
         assert!(renamed);
         assert_eq!(store.scheduled.len(), 1);
         let waiting = store.scheduled[0].clone();
-        assert_eq!(waiting.instance_key, "com.deskkit.focus");
+        assert_eq!(waiting.instance_key, "com.deskkit.timer");
         let t0 = waiting.at_ms - 60_000;
         let h = CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(store, t0))));
         // 新的小工具啟動後依自己的狀態重新預約（時間差了幾毫秒）
@@ -957,7 +957,7 @@ mod tests {
         assert!(h.lock().poll(waiting.at_ms + 5));
         let out = h.lock().take_outbox();
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].instance_key, "com.deskkit.focus");
+        assert_eq!(out[0].instance_key, "com.deskkit.timer");
         assert!(!h.lock().poll(waiting.at_ms + 60_000));
 
         // 新的鍵已寫回、檔案裡卻還有舊鍵的同一則：只留新的

@@ -18,12 +18,13 @@ use crate::{
     settle_instances,
 };
 
-const MERGED: [&str; 6] = [
+const MERGED: [&str; 7] = [
     "system-monitor",
     "io-network",
     "power",
     "time",
     "focus",
+    "timer",
     "media",
 ];
 
@@ -110,14 +111,17 @@ impl World {
     }
 
     fn add(&self, layout: &mut PersistedLayout, package: &str, mode: &str) -> Option<String> {
-        let size = self.registry.get(package)?.manifest.widget.default_size;
+        let manifest = &self.registry.get(package)?.manifest;
+        let size = manifest.widget.default_size;
+        // 只有一種內容的套件（待辦）加入時不帶模式，與小工具庫相同
+        let has_modes = manager_instance_mode(manifest, &BTreeMap::new()).is_some();
         let adder = self.adder(layout);
         adder.add(
             layout,
             &ManagerInstanceAdd {
                 package: package.to_string(),
                 size,
-                mode: Some(mode.to_string()),
+                mode: has_modes.then(|| mode.to_string()),
                 copy_of: None,
             },
         )
@@ -192,11 +196,15 @@ fn a_disabled_widget_comes_back_only_for_its_own_mode_in_either_order() {
         let package = id(name);
         let world = World::new("order");
         let manifest = world.registry.get(&package).unwrap().manifest.clone();
-        let modes: Vec<String> = manifest
+        // 待辦只有一種內容，不必比對模式
+        let Some(field) = manifest
             .config
             .iter()
             .find(|field| field.key == MODE_CONFIG_KEY)
-            .unwrap()
+        else {
+            continue;
+        };
+        let modes: Vec<String> = field
             .options
             .iter()
             .map(|option| option.value.clone())
@@ -204,7 +212,7 @@ fn a_disabled_widget_comes_back_only_for_its_own_mode_in_either_order() {
         let second = format!("{package}#2");
         for first_mode in &modes {
             for other in modes.iter().filter(|m| *m != first_mode) {
-                // 使用者的真實狀況：主實例是停用的待辦，`#2` 是保留的番茄鐘
+                // 使用者的真實狀況：主實例停用、`#2` 是保留的另一種模式
                 for order in [[first_mode, other], [other, first_mode]] {
                     world.used(&package, first_mode);
                     world.used(&second, other);
@@ -238,23 +246,26 @@ fn a_disabled_widget_comes_back_only_for_its_own_mode_in_either_order() {
             }
         }
     }
-    assert_eq!(checked, 2 * (5 * 4 + 3 * 2 + 2 + 4 * 3 + 2 + 2));
+    assert_eq!(checked, 2 * (5 * 4 + 3 * 2 + 2 + 4 * 3 + 3 * 2 + 2));
 }
 
-/// 沒有保留的同一種小工具：停用的待辦仍留著，新的番茄鐘拿到自己的序號，待辦之後照樣找得回來。
+/// 沒有保留的同一種小工具：停用的正在播放仍留著，新的音量拿到自己的序號，正在播放之後照樣找得回來。
 #[test]
 fn another_mode_gets_its_own_key_and_a_blank_primary_is_used_first() {
     let world = World::new("blank");
-    let focus = id("focus");
-    world.used(&focus, "todo");
-    let todo = world.content(&focus);
+    let media = id("media");
+    world.used(&media, "now-playing");
+    let playing = world.content(&media);
     let mut layout = PersistedLayout::default();
-    let pomodoro = world.add(&mut layout, &focus, "pomodoro").unwrap();
-    assert_eq!(pomodoro, format!("{focus}#2"));
-    assert_eq!(world.mode(&pomodoro).as_deref(), Some("pomodoro"));
-    assert_eq!(world.content(&focus), todo);
-    assert_eq!(world.add(&mut layout, &focus, "todo"), Some(focus.clone()));
-    assert_eq!(world.content(&focus), todo);
+    let volume = world.add(&mut layout, &media, "volume-mixer").unwrap();
+    assert_eq!(volume, format!("{media}#2"));
+    assert_eq!(world.mode(&volume).as_deref(), Some("volume-mixer"));
+    assert_eq!(world.content(&media), playing);
+    assert_eq!(
+        world.add(&mut layout, &media, "now-playing"),
+        Some(media.clone())
+    );
+    assert_eq!(world.content(&media), playing);
 
     // 設定檔沒有寫出模式（一直是預設模式）也認得出來
     let time = id("time");
@@ -282,14 +293,14 @@ fn another_mode_gets_its_own_key_and_a_blank_primary_is_used_first() {
 #[test]
 fn instances_that_only_live_in_a_scene_are_never_reused_or_purged() {
     let world = World::new("scene");
-    let focus = id("focus");
+    let media = id("media");
     let (scene_only, pending, retained) = (
-        format!("{focus}#2"),
-        format!("{focus}#3"),
-        format!("{focus}#4"),
+        format!("{media}#2"),
+        format!("{media}#3"),
+        format!("{media}#4"),
     );
-    for key in [&focus, &scene_only, &pending, &retained] {
-        world.used(key, "todo");
+    for key in [&media, &scene_only, &pending, &retained] {
+        world.used(key, "now-playing");
     }
     save_scenes(&world.root.join("scenes.json"), &scene_with(&[&scene_only])).unwrap();
     fs::create_dir_all(world.root.join("package-migration")).unwrap();
@@ -303,39 +314,39 @@ fn instances_that_only_live_in_a_scene_are_never_reused_or_purged() {
     )
     .unwrap();
     let mut layout = PersistedLayout {
-        enabled_widgets: vec![focus.clone()],
+        enabled_widgets: vec![media.clone()],
         retained_instances: vec![retained.clone()],
         ..PersistedLayout::default()
     };
-    let keys = [&focus, &scene_only, &pending, &retained];
+    let keys = [&media, &scene_only, &pending, &retained];
     let before = keys.map(|key| world.content(key));
 
     assert_eq!(
-        world.add(&mut layout, &focus, "pomodoro"),
-        Some(format!("{focus}#5"))
+        world.add(&mut layout, &media, "volume-mixer"),
+        Some(format!("{media}#5"))
     );
-    let copy = world.adder(&layout).duplicate(&mut layout, &focus);
-    assert_eq!(copy, Some(format!("{focus}#6")));
+    let copy = world.adder(&layout).duplicate(&mut layout, &media);
+    assert_eq!(copy, Some(format!("{media}#6")));
     assert_eq!(keys.map(|key| world.content(key)), before);
 
     // 序號用完時也不覆蓋它們；同一種小工具仍可沿用保留的，情境的不沿用
     let max = deskkit_common::MAX_INSTANCES_PER_WIDGET;
     layout.enabled_widgets = (1..=max)
         .filter(|n| !(2..=4).contains(n))
-        .filter_map(|n| InstanceKey::new(&focus, n))
+        .filter_map(|n| InstanceKey::new(&media, n))
         .map(|key| key.to_string())
         .collect();
-    assert_eq!(world.add(&mut layout, &focus, "pomodoro"), None);
-    assert_eq!(world.adder(&layout).duplicate(&mut layout, &focus), None);
+    assert_eq!(world.add(&mut layout, &media, "volume-mixer"), None);
+    assert_eq!(world.adder(&layout).duplicate(&mut layout, &media), None);
     assert_eq!(
-        world.add(&mut layout, &focus, "todo"),
+        world.add(&mut layout, &media, "now-playing"),
         Some(pending.clone())
     );
     assert_eq!(
-        world.add(&mut layout, &focus, "todo"),
+        world.add(&mut layout, &media, "now-playing"),
         Some(retained.clone())
     );
-    assert_eq!(world.add(&mut layout, &focus, "todo"), None);
+    assert_eq!(world.add(&mut layout, &media, "now-playing"), None);
     assert_eq!(keys.map(|key| world.content(key)), before);
 }
 
@@ -365,35 +376,35 @@ fn a_primary_that_only_lives_in_a_scene_is_not_shared() {
 #[test]
 fn a_primary_with_only_content_is_never_turned_into_another_mode() {
     let world = World::new("content");
-    let focus = id("focus");
-    let kv = world.paths.data_root.join(&focus);
+    let media = id("media");
+    let kv = world.paths.data_root.join(&media);
     fs::create_dir_all(&kv).unwrap();
     fs::write(kv.join("kv.json"), "{\"notes_v1\":\"[ ] 牛奶\"}").unwrap();
-    let default = world.mode(&focus).unwrap();
-    let other = if default == "todo" {
-        "pomodoro"
+    let default = world.mode(&media).unwrap();
+    let other = if default == "now-playing" {
+        "volume-mixer"
     } else {
-        "todo"
+        "now-playing"
     };
-    let before = world.content(&focus);
+    let before = world.content(&media);
     let max = deskkit_common::MAX_INSTANCES_PER_WIDGET;
     let mut layout = PersistedLayout {
         enabled_widgets: (2..max)
-            .filter_map(|n| InstanceKey::new(&focus, n))
+            .filter_map(|n| InstanceKey::new(&media, n))
             .map(|key| key.to_string())
             .collect(),
         ..PersistedLayout::default()
     };
     assert_eq!(
-        world.add(&mut layout, &focus, other),
-        Some(format!("{focus}#{max}"))
+        world.add(&mut layout, &media, other),
+        Some(format!("{media}#{max}"))
     );
-    assert_eq!(world.add(&mut layout, &focus, other), None);
+    assert_eq!(world.add(&mut layout, &media, other), None);
     assert_eq!(
-        world.add(&mut layout, &focus, &default),
-        Some(focus.clone())
+        world.add(&mut layout, &media, &default),
+        Some(media.clone())
     );
-    assert_eq!(world.content(&focus), before);
+    assert_eq!(world.content(&media), before);
 }
 
 /// 舊版資料：啟用的時鐘與番茄鐘、停用的待辦、只在情境中的行事曆，以及已移除待清除的電池。
@@ -446,8 +457,9 @@ fn startup_migrates_before_sweeping_and_keeps_old_files_while_an_update_can_roll
         assert_eq!(keep, [id("time"), scene_only.clone()], "情境已是新的鍵");
         assert_eq!(world.content(&scene_only).1, calendar_kv);
         assert_eq!(world.mode(&scene_only).as_deref(), Some("calendar"));
-        assert_eq!(layout.enabled_widgets, [id("time"), id("focus")]);
-        assert_eq!(world.mode(&id("focus#2")).as_deref(), Some("todo"));
+        assert_eq!(layout.enabled_widgets, [id("time"), id("timer")]);
+        assert_eq!(world.mode(&id("timer")).as_deref(), Some("pomodoro"));
+        assert!(world.content(&id("focus")).0.is_some(), "停用的待辦還在");
     };
     launch(&mut layout);
     assert_eq!(
@@ -475,15 +487,15 @@ fn startup_migrates_before_sweeping_and_keeps_old_files_while_an_update_can_roll
     assert_eq!(world.content(&id("calendar#2")), (None, None));
     launch(&mut layout);
 
-    // 停用的待辦保留在 `#2`：先加入番茄鐘是新的一個，加入待辦才把它找回來
-    assert_eq!(layout.retained_instances, [id("focus#2")]);
+    // 停用的待辦還在第一個鍵：加入番茄鐘不影響它，加入待辦才把它找回來
+    assert_eq!(layout.retained_instances, Vec::<String>::new());
     assert_eq!(
-        world.add(&mut layout, &id("focus"), "pomodoro"),
-        Some(id("focus#3"))
+        world.add(&mut layout, &id("timer"), "pomodoro"),
+        Some(id("timer#2"))
     );
     assert_eq!(
         world.add(&mut layout, &id("focus"), "todo"),
-        Some(id("focus#2"))
+        Some(id("focus"))
     );
 }
 
@@ -539,7 +551,7 @@ fn a_blocked_migration_changes_nothing_and_tells_the_user() {
     drop(lock);
     let (_, notice) = settle_instances(&startup, &mut layout);
     assert_eq!(notice, None);
-    assert_eq!(layout.enabled_widgets, [id("time"), id("focus")]);
+    assert_eq!(layout.enabled_widgets, [id("time"), id("timer")]);
     // 整併後佇列裡不可還有舊的版面
     persist::flush_due(Instant::now() + std::time::Duration::from_secs(60));
     assert_eq!(

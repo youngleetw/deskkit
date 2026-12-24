@@ -520,6 +520,9 @@ pub fn samples_for(package_id: &str) -> Vec<AuditSample> {
         "com.deskkit.time" => time(),
         "com.deskkit.focus" => focus(),
         "com.deskkit.media" => media(),
+        "com.deskkit.alarm" => alarm(),
+        "com.deskkit.timer" => timer(),
+        "com.deskkit.album" => album(),
         _ => Vec::new(),
     }
 }
@@ -1185,17 +1188,30 @@ fn focus() -> Vec<AuditSample> {
         DEMO_NOW_MS / 1_000,
         cloud.join(";")
     ));
+    // 「清單」「雙欄」「焦點」各畫一次（`style_matrix` 交叉 `todo_layout`）
+    vec![
+        AuditSample::new("three-todos", &[]).push(notes[..3].join("\n")),
+        AuditSample::new("all-done", &[]).push("[x] 預約牙醫\n[x] 買牛奶"),
+        AuditSample::new("empty-list", &[]).push(""),
+        AuditSample::new("twenty-long-todos", &[]).push(notes.join("\n")),
+    ]
+}
+
+fn alarm() -> Vec<AuditSample> {
+    Vec::new()
+}
+
+fn album() -> Vec<AuditSample> {
+    Vec::new()
+}
+
+fn timer() -> Vec<AuditSample> {
     let started = |name, ago_ms: u64| {
         AuditSample::new(name, &["pomodoro"])
             .step(Step::Action("start_pause"))
             .step(Step::Wakeup(DEMO_NOW_MS - ago_ms))
     };
-    // 「清單」「雙欄」「焦點」各畫一次（`style_matrix` 交叉 `todo_layout`）
     vec![
-        AuditSample::new("three-todos", &["todo"]).push(notes[..3].join("\n")),
-        AuditSample::new("all-done", &["todo"]).push("[x] 預約牙醫\n[x] 買牛奶"),
-        AuditSample::new("empty-list", &["todo"]).push(""),
-        AuditSample::new("twenty-long-todos", &["todo"]).push(notes.join("\n")),
         // 最短的階段是 5 分鐘：開始 3 分 7 秒後每種階段都還在計時
         started("running", 3 * MINUTE_MS + 7_000),
         started("finished", 61 * MINUTE_MS),
