@@ -7,10 +7,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows::Win32::Media::Audio::AUDIO_VOLUME_NOTIFICATION_DATA;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
-use windows::Win32::Media::Audio::AUDIO_VOLUME_NOTIFICATION_DATA;
 use windows::core::{GUID, implement};
 
 use crate::worker::SharedEventGuard;
@@ -206,7 +206,9 @@ mod tests {
     #[test]
     fn a_change_from_outside_wakes_at_once_and_our_own_waits_for_the_tick() {
         let paused = Arc::new(AtomicBool::new(false));
-        let event = SharedEventGuard::create(false).map(Arc::new).expect("event");
+        let event = SharedEventGuard::create(false)
+            .map(Arc::new)
+            .expect("event");
         let signal = VolumeSignal::new(Arc::clone(&paused), Some(Arc::clone(&event)));
         let callback = callback::new(Arc::clone(&signal));
 

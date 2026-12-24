@@ -273,6 +273,22 @@ mod tests {
         assert_eq!(history.points().len(), 45);
     }
 
+    /// 三段更新速度與 Windows 省電模式（每 3 秒）：同一段時間都畫成一樣長的曲線。
+    #[test]
+    fn every_update_rate_draws_the_same_time_axis() {
+        for period_ms in [500, 1_000, 2_000, 3_000_u64] {
+            let mut history = History::seconds();
+            let mut at = 0;
+            while at <= 30_000 {
+                // 每一拍都會晚到幾十毫秒
+                history.record(START + at + (at / 7) % 60, 25.0);
+                at += period_ms;
+            }
+            assert_eq!(history.points(), padded(&[0.25; 31]), "{period_ms}");
+            assert_eq!(history.span(), "過去 31 秒", "{period_ms}");
+        }
+    }
+
     /// 同一秒內先衝高再回落：曲線與目前數字一致，峰值仍記得最高點，離開畫面後才忘記。
     #[test]
     fn peaks_are_the_highest_reading_and_expire_with_time() {

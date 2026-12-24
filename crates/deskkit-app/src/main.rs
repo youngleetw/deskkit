@@ -76,10 +76,10 @@ use deskkit_common::package::{
     load_package_source_dir, serialize_config_kv, stage_package_removal,
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
+use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::widget_config::{
     LoadedWidgetConfig, load_instance_config_state, save_user_edited_widget_config_with_cipher,
 };
-use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
     RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
@@ -2599,11 +2599,11 @@ fn resolve_enabled_instances(
 }
 
 /// 依活躍套件清單動態計算所有需訂閱之遙測頻道並啟動背景工作執行緒。
-/// 桌面上所有小工具以目前模式需要的遙測頻道（去重）。
+/// 桌面上所有小工具以目前模式與尺寸會顯示的遙測頻道（去重）。
 fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
     let mut active_channels: Vec<TelemetryChannel> = Vec::new();
     for w in widgets {
-        for perm in w.pkg.manifest.active_telemetry(&w.config_values) {
+        for perm in w.pkg.manifest.shown_telemetry(&w.config_values, w.size) {
             if let Some(ch) = TelemetryChannel::from_permission_name(perm) {
                 if !active_channels.contains(&ch) {
                     active_channels.push(ch);
@@ -3072,12 +3072,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
 
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
-    let mut worker =
-        spawn_telemetry_worker_for_widgets(
-            &widgets,
-            persisted.update_rate,
-            shared_settings::policy(&persisted),
-        );
+    let mut worker = spawn_telemetry_worker_for_widgets(
+        &widgets,
+        persisted.update_rate,
+        shared_settings::policy(&persisted),
+    );
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();

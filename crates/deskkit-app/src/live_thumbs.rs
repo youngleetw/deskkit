@@ -1246,8 +1246,7 @@ impl ThumbnailHost {
         let settings = preview_settings(&pkg.manifest, &req.config_values);
         let channels: Vec<TelemetryChannel> = pkg
             .manifest
-            .active_telemetry(&settings)
-            .iter()
+            .shown_telemetry(&settings, req.size)
             .filter_map(|name| TelemetryChannel::from_permission_name(name))
             .collect();
         let local_ready = self.want_local_state(&pkg.manifest, now_ms);

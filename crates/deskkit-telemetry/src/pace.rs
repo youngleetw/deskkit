@@ -80,7 +80,7 @@ impl Pace {
     /// `now` 之後的第一個整秒是否也是一拍。
     #[must_use]
     pub const fn beats_on_next_second(self, now_unix_ms: u64) -> bool {
-        ((now_unix_ms / 1_000 + 1) * 1_000).is_multiple_of(self.period_ms as u64)
+        ((now_unix_ms / 1_000 + 1) * 1_000) % self.period_ms as u64 == 0
     }
 }
 

@@ -18,8 +18,8 @@ use super::gallery::{self, SidebarRow};
 use super::gallery_paint;
 use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
 use super::instances::{self, InstanceState};
-use super::update_rate_ui;
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
+use super::update_rate_ui;
 use super::{
     CARD_PAD, CollapsibleGroup, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB,
     MANAGER_HEIGHT_DIP, MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView,
@@ -1347,11 +1347,8 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
     }
     if let HitId::UpdateRateSeg(i) = hit {
         let (name, title, selected) = update_rate_ui::describe(ui, *i);
-        let mut d = Description::radio(
-            name,
-            selected,
-            radio_group("group:rate".to_string(), title),
-        );
+        let mut d =
+            Description::radio(name, selected, radio_group("group:rate".to_string(), title));
         d.help = update_rate_ui::CAPTION.to_string();
         return d;
     }

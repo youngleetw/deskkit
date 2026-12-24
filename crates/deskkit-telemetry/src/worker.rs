@@ -273,9 +273,7 @@ impl TelemetryWorker {
                 let mut last_published_ms = 0;
                 let mut volume_read_at: Option<Instant> = None;
                 // 計時器目前是否在跑；暫停期間取消，恢復時重新啟動
-                let mut timer_armed = timer
-                    .as_ref()
-                    .is_some_and(|t| t.arm_coalesced(pace));
+                let mut timer_armed = timer.as_ref().is_some_and(|t| t.arm_coalesced(pace));
 
                 // 計時器的首拍對齊整拍：啟動時先立即採集一次，小工具不必等到下一秒
                 if let Some(wake) = wake_ev_bg.as_ref() {
@@ -517,8 +515,11 @@ impl TelemetryWorker {
         self.notify_enabled.load(Ordering::Acquire)
             && !self.suspended.load(Ordering::Acquire)
             && !self.power_saver.load(Ordering::Acquire)
-            && Pace::new(UpdateRate::from_index(self.rate.load(Ordering::Acquire)), false)
-                .beats_on_next_second(current_unix_ms())
+            && Pace::new(
+                UpdateRate::from_index(self.rate.load(Ordering::Acquire)),
+                false,
+            )
+            .beats_on_next_second(current_unix_ms())
     }
 
     /// 在工作執行緒上就地重建系統採集器（睡眠／休眠喚醒後 PDH 與網路控制代碼可能失效），並立即採集一次。

@@ -701,3 +701,27 @@ fn no_text_is_smaller_than_the_caption_minimum() {
         }
     }
 }
+
+#[path = "../../shown_telemetry.rs"]
+mod shown_telemetry;
+
+/// 看不到的頻道不該採集：Manifest 列出的尺寸與每一種外觀實際畫出來的一致。
+#[test]
+fn the_manifest_knows_which_sizes_show_each_channel() {
+    let mut looks = looks();
+    for style in ["list", "bars"] {
+        looks.push(format!(
+            "mode = processes\nsort_by = memory\nprocesses_display_style = {style}"
+        ));
+    }
+    let loads = [12.0, 95.0].map(|pct| {
+        (0..10)
+            .map(|seq| (telemetry(pct, seq), performance(pct)))
+            .collect::<Vec<_>>()
+    });
+    shown_telemetry::assert_manifest_matches_the_cards::<SystemMonitorWidget>(
+        include_str!("../manifest.toml"),
+        &looks,
+        &loads,
+    );
+}

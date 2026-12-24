@@ -302,8 +302,7 @@ impl Bench<'_> {
                 }
                 let channels = pkg
                     .manifest
-                    .active_telemetry(&config)
-                    .iter()
+                    .shown_telemetry(&config, *size)
                     .filter_map(|name| TelemetryChannel::from_permission_name(name))
                     .collect();
                 x += 220;
