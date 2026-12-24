@@ -6876,6 +6876,10 @@ fn toggle_autostart(enable: bool) -> AutostartView {
     autostart_view_from(&state, current_startup_approval())
 }
 
+/// 同一張天氣卡片同一個城市兩次連線的最短間隔；比小工具「立即更新」的 10 秒略短。
+static WEATHER_GATE: deskkit_connect::sync_gate::SyncGate =
+    deskkit_connect::sync_gate::SyncGate::new(Duration::from_secs(8));
+
 /// 執行管理中心中各小工具觸發的專屬動作並處理其 Host API 回呼。
 fn dispatch_manager_actions(
     widgets: &mut [ActiveWidget],
@@ -7148,6 +7152,18 @@ fn execute_host_actions(
                             let tx_bg = tx.clone();
                             let target_id = widget.id().to_string();
                             let city = city_raw.trim().to_string();
+                            // 剛更新過就不再連線；還沒有資料時（剛載入）一定要抓
+                            let gate_key = format!("{target_id}|{city}");
+                            if !WEATHER_GATE.admit(&gate_key)
+                                && widget.config_values.contains_key("weather_live_state")
+                            {
+                                deskkit_connect::report_refresh(
+                                    tx,
+                                    &target_id,
+                                    deskkit_common::refresh::Outcome::TooSoon,
+                                );
+                                continue;
+                            }
                             let _ = std::thread::Builder::new()
                                 .name("deskkit-weather-sync".to_string())
                                 .spawn(move || match fetch_live_weather_state(&city) {
@@ -7169,6 +7185,7 @@ fn execute_host_actions(
                                             error = %err,
                                             "Open-Meteo 即時天氣同步略過（離線或連線逾時）"
                                         );
+                                        WEATHER_GATE.release(&gate_key);
                                         deskkit_connect::report_refresh(
                                             &tx_bg,
                                             &target_id,

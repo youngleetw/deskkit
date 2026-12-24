@@ -140,6 +140,8 @@ pub struct WeatherWidget {
     local_offset_minutes: i32,
     /// 標題列的「立即更新」按鈕
     refresh: Refresh,
+    /// 宿主最近一次的更新結果（原文）
+    last_refresh_result: String,
 }
 
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
@@ -162,6 +164,7 @@ impl Default for WeatherWidget {
             clock_ms: 0,
             local_offset_minutes: DEFAULT_OFFSET_MINUTES,
             refresh: Refresh::new("sync_weather", REFRESH_GAP_MS),
+            last_refresh_result: String::new(),
         }
     }
 }
@@ -289,6 +292,12 @@ impl WeatherWidget {
     fn apply_refresh_result(&mut self, raw: &str) {
         let was_updating = self.refresh.is_updating();
         self.refresh.apply_result(Some(raw));
+        // 宿主剛連線過、這次沒有連線：不是失敗，不必等到逾時。舊的回報會隨設定再送來，只算一次
+        let fresh = raw != self.last_refresh_result;
+        raw.clone_into(&mut self.last_refresh_result);
+        if fresh && refresh::Outcome::from_wire(raw) == Some(refresh::Outcome::TooSoon) {
+            self.sync_requested = false;
+        }
         if !was_updating || self.refresh.is_updating() {
             return;
         }
@@ -2726,5 +2735,20 @@ mod tests {
         assert!(!w.sync_requested);
         assert_eq!(w.sync_state(), SyncState::Ready);
         assert_eq!(w.status(), Some(("剛更新過", SemanticColor::Secondary)));
+    }
+
+    /// 不是使用者按的同步被宿主擋下（剛連線過）：不必等到逾時，也不標示失敗；同一筆回報只算一次。
+    #[test]
+    fn a_background_sync_held_back_by_the_host_is_not_a_failure() {
+        let mut w = live_widget();
+        w.trigger_sync();
+        let held = refresh::Outcome::TooSoon.to_wire(1);
+        let push = format!("{} = {held}", refresh::RESULT_KEY);
+        assert!(w.on_config_changed(&push).is_ok());
+        assert!(!w.sync_requested);
+        assert_eq!(w.sync_state(), SyncState::Ready);
+        w.trigger_sync();
+        assert!(w.on_config_changed(&push).is_ok());
+        assert!(w.sync_requested, "舊的回報不影響新的要求");
     }
 }
