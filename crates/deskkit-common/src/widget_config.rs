@@ -377,6 +377,7 @@ pub fn load_instance_config_state(
         }
         None => BTreeSet::new(),
     };
+    crate::host_options::upgrade(manifest, &mut values);
     LoadedWidgetConfig {
         values,
         user_set,

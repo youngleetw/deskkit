@@ -404,7 +404,31 @@ fn target_selection_and_keyword() {
         title("target_mode = host\ndevice_keyword = airpods"),
         "AirPods"
     );
-    assert_eq!(title("target_mode = host\ndevice_keyword = none"), "本機");
+    assert_eq!(title("target_mode = device:AirPods"), "AirPods");
+    assert_eq!(title("target_mode = match:mx"), "MX Master");
+    assert_eq!(title("target_mode = nope"), "K3");
+}
+
+/// 同名的兩部以順序分辨；選的那一部不在時說明，不改成另一部。
+#[test]
+fn a_chosen_device_is_never_replaced_by_another() {
+    let both = batch(
+        Some(70),
+        vec![device("AirPods", 8, false), device("AirPods", 64, false)],
+    );
+    let second = "mode = single-device\ntarget_mode = device#2:AirPods";
+    let one = batch(Some(70), vec![device("AirPods", 8, false)]);
+    for size in SIZES {
+        assert!(has(&widget(second, &both), size, "64%"), "{size:?}");
+        let alone = widget(second, &one);
+        assert!(!says(&alone, size, "8%"), "{size:?}");
+        assert!(says(&alone, size, "沒有連線"), "{size:?}");
+    }
+    assert!(has(
+        &widget(second, &one),
+        WidgetSize::Medium4x2,
+        "AirPods（第 2 部）"
+    ));
 }
 
 #[test]
@@ -412,22 +436,16 @@ fn missing_targets_explain_themselves() {
     let data = batch(None, vec![device("A", 50, false)]);
     let shows = |config: &str, text: &str| {
         let widget = widget(&format!("mode = single-device\n{config}"), &data);
-        SIZES.into_iter().all(|size| {
-            // 1×2 一行只有四個字：不寫是哪一部
-            let text = if size == WidgetSize::Narrow1x2 && text.starts_with("找不到") {
-                "找不到這部裝置"
-            } else {
-                text
-            };
-            says(&widget, size, text)
-        })
+        SIZES.into_iter().all(|size| says(&widget, size, text))
     };
     assert!(shows("target_mode = host", "未偵測到電池"));
-    assert!(shows("target_mode = slot_3", "找不到 第 3 台裝置"));
+    assert!(shows("target_mode = slot_3", "這部裝置沒有連線"));
     assert!(shows(
         "target_mode = slot_3\ndevice_keyword = Buds",
-        "找不到 Buds"
+        "這部裝置沒有連線"
     ));
+    let named = widget("mode = single-device\ndevice_keyword = Buds", &data);
+    assert!(has(&named, WidgetSize::Medium4x2, "Buds"));
 }
 
 #[test]
@@ -726,13 +744,38 @@ fn earbuds_show_three_values_where_there_is_room() {
     for text in ["左耳", "右耳", "充電盒"] {
         assert!(has(&tall, WidgetSize::Tall2x4, text), "{text}");
     }
-    let widget = widget(STYLES[0], &list);
-    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-        let line = texts(&widget, size)
+    let bars = widget(STYLES[0], &list);
+    for (widget, size) in [
+        (&bars, WidgetSize::Small2x2),
+        (&bars, WidgetSize::Large4x4),
+        (&widget(STYLES[1], &list), WidgetSize::XLarge6x4),
+    ] {
+        let line = texts(widget, size)
             .into_iter()
             .find(|t| t.contains('左') && t.contains('右') && t.contains("71"));
         assert!(line.is_some_and(|line| !line.contains('盒')), "{size:?}");
     }
+    // 6×4 條列的三個部位各有一條電量條
+    for text in ["左", "右", "71%", "盒", "--"] {
+        assert!(has(&bars, WidgetSize::XLarge6x4, text), "{text}");
+    }
+}
+
+/// 6×4 不留大片空白：單一裝置的圓環佔滿左欄；兩台時各自列出細節。
+#[test]
+fn extra_large_cards_use_their_area() {
+    let mut data = batch(Some(80), vec![device("A", 40, false)]);
+    if let Some(battery) = data.battery.as_mut() {
+        battery.health_pct = Some(90);
+    }
+    let pair = widget(STYLES[0], &data);
+    for text in ["電池健康度", "連線方式", "低電量提醒"] {
+        assert!(has(&pair, WidgetSize::XLarge6x4, text), "{text}");
+    }
+    data.wireless_devices = Some(["A", "B", "C"].map(|n| device(n, 40, false)).to_vec());
+    data.battery = batch(None, Vec::new()).battery;
+    let three = texts(&widget(STYLES[0], &data), WidgetSize::XLarge6x4);
+    assert_eq!(three.iter().filter(|t| *t == "藍牙").count(), 3);
 }
 
 /// 舊讀數變淡並寫出時間：不算低電量、不顯示充電，也不記進電量紀錄。

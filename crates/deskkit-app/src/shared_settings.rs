@@ -31,6 +31,7 @@ fn switch(key: &str, label: &str, description: &str) -> WidgetConfigField {
         field_type: ConfigFieldType::Bool,
         default: "false".to_string(),
         options: Vec::new(),
+        options_from: String::new(),
         min: None,
         max: None,
         step: None,
