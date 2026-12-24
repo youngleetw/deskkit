@@ -687,7 +687,7 @@ fn event_reminders_follow_the_mode() {
     assert!(!has(&texts(&w, WidgetSize::Large4x4), "設計評審"));
     push(&mut w, "mode = clock");
     let _ = w.on_wakeup(TS + 120_000);
-    assert!(pending_notification_ids().is_empty());
+    assert_eq!(pending_notification_ids(), Vec::<String>::new());
     // 沒有打開時完全不預約
     let _ = take_notify_calls();
     let mut quiet = with_events("");

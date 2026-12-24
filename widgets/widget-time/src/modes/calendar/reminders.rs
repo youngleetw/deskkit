@@ -221,7 +221,7 @@ mod tests {
         off.sync(&events("ok", REVIEW), env(NOW));
         off.set_lead("off");
         off.sync(&events("ok", REVIEW), env(NOW));
-        assert!(take_notify_calls().is_empty());
+        assert_eq!(take_notify_calls(), []);
         let mut r = on("10");
         r.sync(
             &events(
@@ -230,7 +230,7 @@ mod tests {
             ),
             env(NOW),
         );
-        assert!(take_notify_calls().is_empty());
+        assert_eq!(take_notify_calls(), []);
     }
 
     #[test]
@@ -250,7 +250,7 @@ mod tests {
         for now in [NOW + MINUTE_MS, at, at + MINUTE_MS] {
             r.sync(&events("ok", REVIEW), env(now));
         }
-        assert!(take_notify_calls().is_empty());
+        assert_eq!(take_notify_calls(), []);
         // 改提前時間：同一個 id 換時間
         let mut r = on("10");
         r.sync(&events("ok", REVIEW), env(NOW));
@@ -261,7 +261,7 @@ mod tests {
         r.set_lead("off");
         r.sync(&events("ok", REVIEW), env(NOW));
         assert_eq!(take_notify_calls().len(), 1);
-        assert!(pending_notification_ids().is_empty());
+        assert_eq!(pending_notification_ids(), Vec::<String>::new());
     }
 
     #[test]
@@ -279,11 +279,11 @@ mod tests {
         let new = pending_notification_ids();
         assert!(new.len() == 1 && new != old);
         r.sync(&events("ok", ""), env(NOW + MINUTE_MS));
-        assert!(pending_notification_ids().is_empty());
+        assert_eq!(pending_notification_ids(), Vec::<String>::new());
         // 移除最後一個來源
         r.sync(&events("ok", REVIEW), env(NOW + MINUTE_MS));
         r.sync(&events("none", ""), env(NOW + MINUTE_MS));
-        assert!(pending_notification_ids().is_empty());
+        assert_eq!(pending_notification_ids(), Vec::<String>::new());
     }
 
     #[test]
@@ -296,14 +296,14 @@ mod tests {
         let mut same = on("10");
         same.restore(&saved);
         same.sync(&events("ok", REVIEW), env(NOW));
-        assert!(take_notify_calls().is_empty());
+        assert_eq!(take_notify_calls(), []);
         let mut gone = on("10");
         gone.restore(&saved);
         // 剛載入還沒有行程：先不動
         gone.sync(&EventsState::default(), env(NOW));
-        assert!(take_notify_calls().is_empty());
+        assert_eq!(take_notify_calls(), []);
         gone.sync(&events("ok", ""), env(NOW));
-        assert!(pending_notification_ids().is_empty());
+        assert_eq!(pending_notification_ids(), Vec::<String>::new());
     }
 
     #[test]
