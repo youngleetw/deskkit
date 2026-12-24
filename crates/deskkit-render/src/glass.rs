@@ -29,6 +29,8 @@ const READABLE: f32 = 4.5;
 /// 中等亮度的底上，對比公式低估白字、高估深字（門檻 [`FLIP_LUMA`] 處白字約 3:1、深墨字約 6:1，看起來卻差不多）；
 /// 選字色時白字的對比乘上這個倍數。
 const LIGHT_LOOKS: f32 = 1.45;
+/// 低於這個對比就很難讀，每差一倍另加這麼多：真的看不清楚時才拆開同一行。
+const HARD_TO_READ: (f32, f32) = (3.0, 1.5);
 /// 狀態色在兩種版本都不夠清楚時，與字色同樣深淺的一版乘上這個倍數再比。
 const OWN_LOOKS: f32 = 1.5;
 /// 對比高於這個值就夠清楚了，再高也不多算。
@@ -285,8 +287,10 @@ pub(crate) struct Seen {
 impl Seen {
     /// 用白字、深墨字各有多難讀：`0.0` 為清楚；夠清楚之後再好的部分只算一點點。
     pub(crate) fn cost(self) -> [f32; 2] {
-        [self.firmed[0] * LIGHT_LOOKS, self.firmed[1]]
-            .map(|c| (READABLE / c).log2().max(0.0) + 0.1 * (ENOUGH / c).log2().max(0.0))
+        let short = |of: f32, c: f32| (of / c).log2().max(0.0);
+        [self.firmed[0] * LIGHT_LOOKS, self.firmed[1]].map(|c| {
+            short(READABLE, c) + 0.1 * short(ENOUGH, c) + HARD_TO_READ.1 * short(HARD_TO_READ.0, c)
+        })
     }
 
     /// 兩段文字中較差的對比。
