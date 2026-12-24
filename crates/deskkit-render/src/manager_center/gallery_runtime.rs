@@ -39,7 +39,7 @@ use super::search_field::{
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
     ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll, window_visibility,
+    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
@@ -916,7 +916,7 @@ impl WindowRuntime<'_, '_> {
         }
         let missing = if !self.ui.thumbnails_outstanding() {
             ThumbPump::Idle
-        } else if window_visibility(hwnd) != WindowVisibility::Shown {
+        } else if self.visibility(hwnd) != WindowVisibility::Shown {
             // 最小化或在其他虛擬桌面：回來時再做
             self.ui.thumb_progress.refresh.active = false;
             return ThumbPump::Idle;
@@ -988,7 +988,7 @@ impl WindowRuntime<'_, '_> {
             .collect();
         due.sort_by_key(|(want, _)| refresh.last_slot(&want.key));
         if !due.is_empty() {
-            let shown = window_visibility(hwnd) == WindowVisibility::Shown;
+            let shown = self.visibility(hwnd) == WindowVisibility::Shown;
             if !may_refresh(self.ui.window_active, shown, self.desktop_paused()) {
                 self.ui.thumb_progress.refresh.active = false;
                 return ThumbPump::Idle;

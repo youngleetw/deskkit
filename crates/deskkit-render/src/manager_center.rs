@@ -93,6 +93,7 @@ use crate::typography::{FontSystem, soften_weight};
 
 mod a11y;
 mod accounts;
+pub mod bench;
 pub mod card_tilt;
 mod collate;
 mod colors;
@@ -2647,6 +2648,8 @@ enum Presenter {
     Composition(CompositionHost),
     /// 系統合成器無法建立時的後備：直接以 `DirectComposition` 表面呈現（無陰影與材質）
     Legacy(WidgetSurface),
+    /// 量測用的離屏位圖，沒有視窗（[`bench`]）
+    Offscreen(bench::Canvas),
 }
 
 /// 縮放比例改變後管理中心視窗的新位置與大小（實體像素）。
@@ -3673,7 +3676,7 @@ impl WindowRuntime<'_, '_> {
                         false
                     }
                 }
-                Presenter::Pending => true,
+                Presenter::Pending | Presenter::Offscreen(_) => true,
             };
             if !resized_ok {
                 // 後備：原地縮放失敗時重建承載層
@@ -3707,6 +3710,10 @@ impl WindowRuntime<'_, '_> {
     }
 
     fn ensure_anim_timer(&mut self, hwnd: HWND) {
+        if matches!(self.presenter, Presenter::Offscreen(_)) {
+            // 沒有視窗可以掛計時器：由量測的迴圈推進
+            return;
+        }
         // 一次性的喚醒（安裝完成回饋開始淡出或到期）：只在沒有逐格動畫時需要
         let wake = (!self.ui.animating)
             .then(|| self.ui.pending_wake(Instant::now()))
@@ -3749,9 +3756,44 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
+    /// 是否看得到（量測用的離屏內容一律看得到）。
+    fn visibility(&self, hwnd: HWND) -> WindowVisibility {
+        if matches!(self.presenter, Presenter::Offscreen(_)) {
+            WindowVisibility::Shown
+        } else {
+            window_visibility(hwnd)
+        }
+    }
+
+    /// 滾輪轉動：側邊欄或右側內容往目標捲動 `step`（DIP）。
+    fn wheel_scroll(&mut self, hwnd: HWND, in_sidebar: bool, step: f32) {
+        if in_sidebar {
+            let max = compute_max_sidebar_scroll(&self.ui);
+            let next = (self.ui.sidebar_scroll.target + step).clamp(0.0, max);
+            self.ui.sidebar_scroll.set(next);
+        } else {
+            let max = compute_max_content_scroll(&self.ui);
+            let next = (self.ui.content_scroll.target + step).clamp(0.0, max);
+            self.ui.content_scroll.set(next);
+        }
+        let _ = self.ui.end_card_hover(Instant::now());
+        self.ui.animating = true;
+        self.ui.last_frame = Instant::now();
+        self.redraw(hwnd);
+    }
+
     fn redraw(&mut self, hwnd: HWND) {
         match &mut self.presenter {
             Presenter::Pending => return,
+            Presenter::Offscreen(canvas) => {
+                self.ui.dpi_scale = self.dpi_scale;
+                if matches!(
+                    canvas.draw(self.gpu, &mut self.ui),
+                    Err(RenderError::DeviceLost(_))
+                ) {
+                    self.ui.drop_gpu_thumbnails();
+                }
+            }
             Presenter::Composition(host) => {
                 self.ui.dpi_scale = self.dpi_scale;
                 if let Ok(ctx) = host.begin_draw(self.metrics) {
@@ -3796,8 +3838,10 @@ impl WindowRuntime<'_, '_> {
             self.ui.content_scroll = SpringVal::new(max_scroll);
             self.ui.animating = true;
         }
-        self.sync_search_field(hwnd);
-        self.sync_inline_field(hwnd);
+        if !matches!(self.presenter, Presenter::Offscreen(_)) {
+            self.sync_search_field(hwnd);
+            self.sync_inline_field(hwnd);
+        }
         self.thumb_clock.frame_drawn();
         self.sync_uia();
         self.ui.recheck_card_hover(Instant::now());
@@ -7706,19 +7750,7 @@ unsafe extern "system" fn manager_wndproc(
                         } else {
                             false
                         };
-                        if in_sidebar {
-                            let max_sb = compute_max_sidebar_scroll(&rt.ui);
-                            let next = (rt.ui.sidebar_scroll.target + step).clamp(0.0, max_sb);
-                            rt.ui.sidebar_scroll.set(next);
-                        } else {
-                            let max_ct = compute_max_content_scroll(&rt.ui);
-                            let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
-                            rt.ui.content_scroll.set(next);
-                        }
-                        let _ = rt.ui.end_card_hover(Instant::now());
-                        rt.ui.animating = true;
-                        rt.ui.last_frame = Instant::now();
-                        rt.redraw(hwnd);
+                        rt.wheel_scroll(hwnd, in_sidebar, step);
                     }
                     Some(LRESULT(0))
                 }

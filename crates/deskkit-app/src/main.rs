@@ -30,6 +30,7 @@ mod launcher_host;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
+mod manager_bench;
 mod notifications;
 mod package_file;
 mod package_migration;
@@ -2413,7 +2414,11 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     }
 
     if opts.bench_thumbnails {
-        return thumb_bench::run(opts, &registry);
+        return if manager_bench::wanted(opts) {
+            manager_bench::run(opts, &registry)
+        } else {
+            thumb_bench::run(opts, &registry)
+        };
     }
 
     run_live_desktop_host(opts, process_started)

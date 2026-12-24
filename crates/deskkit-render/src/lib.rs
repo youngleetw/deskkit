@@ -39,6 +39,7 @@ pub use layout::{
     ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, LayoutIssueKind, PrimitiveKind,
     TextMeasurer, compute_layout_flat,
 };
+pub use manager_center::bench::{ManagerBench, ManagerBenchAct, ManagerBenchReport};
 pub use manager_center::{
     AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE,
     MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
@@ -60,7 +61,9 @@ pub use manager_center::{
     manager_text_scale_layout, manager_thumbnail_requests, render_manager_preview_png_with,
     show_manager_center,
 };
-pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
+pub use painter::{
+    BenchSurface, OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface,
+};
 pub use theme::verify_high_contrast_palettes;
 pub use typography::FontSystem;
 pub use wallpaper::{DesktopWallpaperBuild, WallpaperBlurCache};

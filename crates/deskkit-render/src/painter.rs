@@ -66,9 +66,12 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
+mod bench_surface;
 mod motion;
 mod text_layer;
 mod tile_paint;
+
+pub use bench_surface::BenchSurface;
 
 /// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
