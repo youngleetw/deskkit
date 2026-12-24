@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use deskkit_sdk::time::HOST_TZ_CONFIG_KEY;
 use deskkit_sdk::{FlatNodeKind, FlatUiNode, SemanticColor, UiNode};
 
 /// 套件識別碼。
@@ -34,7 +35,7 @@ impl FocusMode {
 }
 
 /// Manifest 設定與宿主回寫狀態的鍵；其他行都是待辦內容。
-const CONFIG_KEYS: [&str; 12] = [
+const CONFIG_KEYS: [&str; 13] = [
     "mode",
     "display_style",
     "todo_layout",
@@ -47,6 +48,7 @@ const CONFIG_KEYS: [&str; 12] = [
     "apple_app_password",
     "todo_state",
     "todo_account_state",
+    HOST_TZ_CONFIG_KEY,
 ];
 /// 待辦內容在宿主設定中的鍵。
 const NOTES_KEY: &str = "notes_raw";
@@ -166,4 +168,92 @@ pub fn row(gap: f32, children: Vec<UiNode>) -> UiNode {
 #[must_use]
 pub fn centered(node: UiNode) -> UiNode {
     row(0.0, vec![UiNode::Spacer, node, UiNode::Spacer])
+}
+
+/// 佔滿整欄並置中的一行文字（數字等寬）。
+#[must_use]
+pub fn centered_text(
+    text: impl AsRef<str>,
+    size: f32,
+    weight: u16,
+    color: SemanticColor,
+    ellipsis: bool,
+) -> UiNode {
+    UiNode::Text {
+        content: format!("[center]{}", text.as_ref()),
+        size,
+        weight,
+        color,
+        tabular_nums: true,
+        ellipsis,
+    }
+}
+
+/// 估算文字寬度 (DIP)：全形 1 em，半形依字母大小估計，略寬於實際。
+fn text_width(text: &str, size: f32) -> f32 {
+    let ems: f32 = text
+        .chars()
+        .map(|c| match c {
+            _ if u32::from(c) >= 0x2E80 => 1.0,
+            'M' | 'W' | 'm' | 'w' => 0.9,
+            'A'..='Z' => 0.7,
+            ' ' | '-' | '.' | '\'' | 'i' | 'l' => 0.35,
+            _ => 0.58,
+        })
+        .sum();
+    ems * size
+}
+
+/// 把一項待辦排進 `width_dip`，至多兩行：第一行盡量排滿，中日韓文字可在任意字之間換行，
+/// 英文只在空白處換行；第二行放不下的部分由引擎省略。
+#[must_use]
+pub fn wrap_two(text: &str, size: f32, width_dip: f32) -> Vec<String> {
+    if text_width(text, size) <= width_dip {
+        return vec![text.to_string()];
+    }
+    let wide = |c: char| u32::from(c) >= 0x2E80;
+    // 句讀與右括號不放到行首，左括號不留在行尾
+    let closing = |c: char| "）」』】〉》、，。：；！？)]".contains(c);
+    let opening = |c: char| "（「『【〈《([".contains(c);
+    let mut best = None;
+    let mut before = ' ';
+    for (at, c) in text.char_indices() {
+        let boundary = at > 0 && (c == ' ' || before == ' ' || wide(before) || wide(c));
+        if boundary
+            && !closing(c)
+            && !opening(before)
+            && text_width(text[..at].trim_end(), size) <= width_dip
+        {
+            best = Some(at);
+        }
+        before = c;
+    }
+    best.map_or_else(
+        || vec![text.to_string()],
+        |at| {
+            vec![
+                text[..at].trim_end().to_string(),
+                text[at..].trim_start().to_string(),
+            ]
+        },
+    )
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_two;
+
+    #[test]
+    fn long_titles_wrap_at_sensible_places() {
+        assert_eq!(wrap_two("買牛奶", 13.0, 52.0), ["買牛奶"]);
+        assert_eq!(wrap_two("預約牙醫回診", 13.0, 52.0), ["預約牙醫", "回診"]);
+        // 頓號不放到行首
+        assert_eq!(wrap_two("買全脂奶、蛋", 13.0, 52.0), ["買全脂", "奶、蛋"]);
+        assert_eq!(wrap_two("Call mum back", 13.0, 70.0), ["Call mum", "back"]);
+        // 沒有空白的長字不硬拆，由引擎省略
+        assert_eq!(
+            wrap_two("Supercalifragilistic", 13.0, 52.0),
+            ["Supercalifragilistic"]
+        );
+    }
 }

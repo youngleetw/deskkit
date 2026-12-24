@@ -3,12 +3,7 @@ use deskkit_sdk::{FlatNodeKind, ThemeMode, WidgetSize};
 
 use super::*;
 
-const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
 const TODO: &str = "display_style=ring_focus\nmode=todo\nphase=work\nwork_minutes=25";
 const POMODORO: &str = "display_style=ring_focus\nmode=pomodoro\nphase=work\nwork_minutes=25";
@@ -17,7 +12,7 @@ fn texts(w: &FocusWidget, size: WidgetSize) -> Vec<String> {
     w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
         .into_iter()
         .filter_map(|n| match n.kind {
-            FlatNodeKind::Text { content, .. } => Some(content),
+            FlatNodeKind::Text { content, .. } => Some(content.replace("[center]", "")),
             FlatNodeKind::RingGauge { value_text, .. } => Some(value_text),
             _ => None,
         })
@@ -127,8 +122,8 @@ fn actions_reach_their_own_mode_and_only_redraw_when_visible() {
     let _ = take_notify_calls();
     let mut w = FocusWidget::default();
     assert!(w.on_init(POMODORO).is_ok());
-    // 番茄鐘畫面上從管理中心新增待辦：存得進去、不影響計時、不需重繪
-    assert!(!w.on_action_with_payload("add_note", Some("寄信")));
+    // 番茄鐘畫面上從管理中心新增待辦：存得進去、不影響計時；大尺寸列出待辦，要重繪
+    assert!(w.on_action_with_payload("add_note", Some("寄信")));
     assert!(w.todo.serialize_items().starts_with("[ ] 寄信"));
     assert!(w.on_action("start_pause"));
     assert!(!w.on_wakeup(0));
@@ -149,11 +144,17 @@ fn each_mode_shows_only_its_own_content() {
     for size in SIZES {
         let mut w = FocusWidget::default();
         assert!(w.on_init(TODO).is_ok());
-        assert!(texts(&w, size).iter().any(|t| t == "待辦事項"));
+        // 1×2 與 2×1 沒有標題列，直接寫狀態
+        let own = if size.is_slim() {
+            "沒有待辦"
+        } else {
+            "待辦事項"
+        };
+        assert!(texts(&w, size).iter().any(|t| t == own), "{size:?}");
         assert!(!texts(&w, size).iter().any(|t| t == "25:00"));
         assert!(w.on_config_changed(POMODORO).is_ok());
         assert!(texts(&w, size).iter().any(|t| t == "25:00"), "{size:?}");
-        assert!(!texts(&w, size).iter().any(|t| t == "待辦事項"));
+        assert!(!texts(&w, size).iter().any(|t| t == own));
     }
 }
 

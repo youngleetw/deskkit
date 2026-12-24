@@ -5,44 +5,46 @@
 
 #![forbid(unsafe_code)]
 
+mod large;
+
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext, SemanticColor, UiNode,
-    Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
+    CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext,
+    SemanticColor, UiNode, Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
+    time::parse_host_tz,
 };
 
-use crate::shared::{PACKAGE_ID, card_title, centered, column, flatten, row, split_config};
+use crate::history::{Clock, DayLog};
+use crate::shared::{
+    PACKAGE_ID, card_title, centered, centered_text, column, flatten, row, split_config, wrap_two,
+};
 
 /// 本機待辦在隔離 KV 中的鍵名（沿用舊待辦便條）。
 pub const NOTES_KV_KEY: &str = "notes_v1";
+/// 每天完成數在隔離 KV 中的鍵名。
+pub const LOG_KV_KEY: &str = "todo_history";
 /// 已連結雲端帳號時，兩次背景同步的最短間隔。
 const SYNC_INTERVAL_MS: u64 = 60_000;
+
+/// 本機待辦的項目上限；到達上限時拒絕新增，不動既有的項目。
+const MAX_LOCAL_ITEMS: usize = 100;
+/// 整份本機清單的長度上限（位元組）：宿主拒收超過 16 KiB 的儲存動作（含動作名稱），
+/// 沒存進設定的變更會在下次啟動時被舊內容蓋掉。
+const MAX_LIST_BYTES: usize = 16_000;
+/// 「清單已滿」說明在卡片上停留的時間（毫秒）。
+const FULL_NOTICE_MS: u64 = 120_000;
+/// 拒絕新增時的說明。
+const FULL_NOTICE: &str = "清單已滿，這一項沒有加入";
 
 /// 標題列「+」鈕（卡面唯一的新增入口）的動作識別碼。
 const ADD_ACTION: &str = "prompt_add";
 /// 小尺寸（高兩格）單欄最多列數。
 const SHORT_ROWS: usize = 3;
-/// 4×4 與 6×4 單欄最多列數。
-const TALL_ROWS: usize = 7;
-/// 6×4 摘要欄旁與左右兩欄時，每欄最多列數。
-const WIDE_COLUMN_ROWS: usize = 6;
-/// 項目不超過此數時採寬鬆字級，4×4 並在底部顯示完成進度。
-const ROOMY_ROWS: usize = 5;
 /// 列數寬鬆時的項目字級 (DIP)。
 const ROOMY_TEXT_SIZE: f32 = 15.0;
 /// 列數緊湊時的項目字級 (DIP)。
 const COMPACT_TEXT_SIZE: f32 = 13.0;
-/// 一列待辦的高度 (DIP)：勾選鈕的點擊範圍。
-const ROW_HEIGHT: f32 = 30.0;
 /// 小尺寸的列距 (DIP)。
 const SHORT_ROW_GAP: f32 = 3.0;
-/// 大尺寸列與分隔線之間的最大間距 (DIP)：列距約 51 DIP，再寬就不像同一份清單。
-const MAX_ROW_GAP: f32 = 10.0;
-/// 大尺寸標題列以下可用的清單高度 (DIP)。
-const TALL_LIST_HEIGHT: f32 = 256.0;
-/// 完成進度區（分隔線、進度條與間距）的高度 (DIP)。
-const PROGRESS_HEIGHT: f32 = 55.0;
-/// 雲端狀態列連同間距的高度 (DIP)。
-const CLOUD_HEIGHT: f32 = 24.0;
 /// 勾選圈與文字的間距 (DIP)。
 const CHECK_GAP: f32 = 8.0;
 /// 文字起點與列左緣的距離 (DIP)：24 DIP 勾選圈加上間距。
@@ -58,16 +60,12 @@ const ROOT_PADDING: f32 = CARD_PADDING - HEADER_LIFT;
 const ADD_KEY_DIP: f32 = 30.0;
 /// 4×2 左側摘要欄寬 (DIP)。
 const MEDIUM_SUMMARY_WIDTH: f32 = 84.0;
-/// 6×4 左側摘要欄寬 (DIP)。
-const WIDE_SUMMARY_WIDTH: f32 = 156.0;
-/// 4×4 清單寬 (DIP)。
-const LARGE_LIST_WIDTH: f32 = 304.0;
-/// 6×4 單欄清單寬 (DIP)。
-const XLARGE_LIST_WIDTH: f32 = 480.0;
-/// 「焦點」在 2×2、4×2 與 4×4 的待完成數字級 (DIP)。
-const FOCUS_COUNT_SIZES: [f32; 3] = [20.0, 40.0, 32.0];
-/// 6×4 左右兩欄清單的欄寬 (DIP)：內容寬 480 扣除兩個 16 DIP 欄距與分隔線後均分。
-const WIDE_COLUMN_WIDTH: f32 = 223.5;
+/// 1×2 的內容寬 (DIP)。
+const NARROW_WIDTH: f32 = 52.0;
+/// 2×1「焦點」中間文字欄的寬度 (DIP)：扣除圓環、勾選圈與兩個間距。
+const SHORT_TEXT_WIDTH: f32 = 54.0;
+/// 「焦點」在 2×2 與 4×2 的待完成數字級 (DIP)。
+const FOCUS_COUNT_SIZES: [f32; 2] = [20.0, 40.0];
 /// 卡片標題：清單名稱（狀態改由標題列右側的完成數與清單下方的完成提示表達）。
 const TITLE: &str = "待辦事項";
 /// 宿主回寫項目資料的設定鍵（`deskkit-connect` 的 todo 模組）。
@@ -205,6 +203,9 @@ struct TodoItem {
     cloud: Option<(TodoSource, String)>,
 }
 
+/// 清單的一項：原始索引（勾選動作使用）與內容。
+type Entry<'a> = (usize, &'a TodoItem);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotesStyle {
     /// 清單：每個尺寸都是一欄
@@ -239,6 +240,14 @@ pub struct TodoMode {
     cloud: CloudSync,
     /// 最近一次喚醒的時間戳（毫秒，宿主時鐘）；帳號訊息 TTL 以此為準。
     last_timestamp_ms: u64,
+    /// 因清單已滿而拒絕新增的時間
+    refused_at_ms: Option<u64>,
+    /// 目前時間與本機時區
+    clock: Clock,
+    /// 每天完成的待辦數
+    log: DayLog,
+    /// 今天記過完成的項目（日期、項目）：改回未完成時才知道要不要從今天扣掉
+    counted: Vec<(i64, String)>,
     /// 最近一次要求雲端同步的時間（毫秒）；尚未要求過時為 `None`。
     last_sync_ms: Option<u64>,
 }
@@ -252,6 +261,10 @@ impl Default for TodoMode {
             accounts: AccountLinks::default(),
             cloud: CloudSync::default(),
             last_timestamp_ms: 0,
+            refused_at_ms: None,
+            clock: Clock::default(),
+            log: DayLog::default(),
+            counted: Vec::new(),
             last_sync_ms: None,
         }
     }
@@ -273,13 +286,14 @@ impl TodoMode {
             .join("\n")
     }
 
-    /// 將筆記內容行解析為本機項目（最多 12 筆；`[x]` / `[X]` 前綴為已完成）。
+    /// 將筆記內容行解析為本機項目（`[x]` / `[X]` 前綴為已完成）。
+    ///
+    /// 全部保留：下一次儲存會寫回整份清單，在這裡截斷就等於刪除使用者的待辦。
     fn parse_note_lines(lines: &[&str]) -> Vec<TodoItem> {
         lines
             .iter()
             .copied()
             .filter(|l| !l.is_empty())
-            .take(12)
             .map(|line| {
                 if let Some(rest) = line
                     .strip_prefix("[x] ")
@@ -311,13 +325,23 @@ impl TodoMode {
     /// Manifest 設定行，再重建清單（本機項目在前、雲端項目在後）。
     fn apply_config(&mut self, config: &str) {
         let split = split_config(config);
+        if let Some(offset) = parse_host_tz(&split.settings) {
+            self.clock.offset_min = Some(offset);
+        }
         for (key, value) in split
             .settings
             .lines()
             .filter_map(|line| line.split_once('='))
         {
             match key.trim() {
-                STATE_KEY => self.cloud = Self::parse_cloud_state(value.trim()),
+                STATE_KEY => {
+                    let next = Self::parse_cloud_state(value.trim());
+                    let changes = Self::cloud_changes(&self.cloud.tasks, &self.items, &next.tasks);
+                    self.cloud = next;
+                    for (key, done) in changes {
+                        self.record_done(key, done);
+                    }
+                }
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
                 LAYOUT_KEY => {
                     let layout = NotesStyle::from_setting(value.trim());
@@ -456,36 +480,41 @@ impl TodoMode {
         let _ = host_open_uri(&format!("deskkit-action://notes/save\n{payload}"));
     }
 
+    /// 圓形勾選鈕。
+    fn check_key(idx: usize, item: &TodoItem) -> UiNode {
+        UiNode::Button {
+            action_id: format!("toggle:{idx}"),
+            label: String::new(),
+            icon: Some(if item.done { "check" } else { "circle" }.to_string()),
+        }
+    }
+
     /// 單列待辦：圓形勾選圖示鈕 + 純文字（已完成項目以次要色呈現）。
     fn item_row(idx: usize, item: &TodoItem, size: f32) -> UiNode {
+        let text = UiNode::Text {
+            content: item.text.clone(),
+            size,
+            weight: if item.done { 400 } else { 500 },
+            color: if item.done {
+                SemanticColor::Secondary
+            } else {
+                SemanticColor::Primary
+            },
+            tabular_nums: false,
+            ellipsis: true,
+        };
         row(
             CHECK_GAP,
             vec![
-                UiNode::Button {
-                    action_id: format!("toggle:{idx}"),
-                    label: String::new(),
-                    icon: Some(if item.done { "check" } else { "circle" }.to_string()),
-                },
+                Self::check_key(idx, item),
                 // 文字取用勾選圈以外的寬度，過長時由排版引擎省略，不擠壓勾選圈
-                UiNode::Text {
-                    content: item.text.clone(),
-                    size,
-                    weight: if item.done { 400 } else { 500 },
-                    color: if item.done {
-                        SemanticColor::Secondary
-                    } else {
-                        SemanticColor::Primary
-                    },
-                    tabular_nums: false,
-                    ellipsis: true,
-                }
-                .with_flex_share(1.0),
+                text.with_flex_share(1.0),
             ],
         )
     }
 
     /// 將項目轉為一欄的列節點；超過 `cap` 列時最後一列改為「還有 N 項」，與項目文字對齊。
-    fn column_rows(entries: &[(usize, &TodoItem)], cap: usize, size: f32) -> Vec<UiNode> {
+    fn column_rows(entries: &[Entry<'_>], cap: usize, size: f32) -> Vec<UiNode> {
         let shown = if entries.len() > cap {
             cap.saturating_sub(1)
         } else {
@@ -522,100 +551,19 @@ impl TodoMode {
         }
     }
 
-    /// 大尺寸清單可用的高度：扣除雲端狀態列。
-    fn tall_list_height(&self) -> f32 {
-        if self.cloud_status().is_some() {
-            TALL_LIST_HEIGHT - CLOUD_HEIGHT
-        } else {
-            TALL_LIST_HEIGHT
-        }
-    }
-
-    /// 大尺寸單欄最多列數：有雲端狀態列時少一列。
-    fn tall_rows(&self, cap: usize) -> usize {
-        if self.cloud_status().is_some() {
-            cap - 1
-        } else {
-            cap
-        }
-    }
-
-    /// 帶細分隔線的清單。列高固定，列距由可用高度決定但不超過 [`MAX_ROW_GAP`]：
-    /// 項目少時不會被拉散，項目多時平均收緊。
-    fn divided_list(entries: &[(usize, &TodoItem)], cap: usize, size: f32, height: f32) -> UiNode {
-        let rows = Self::column_rows(entries, cap, size);
-        let gap = row_gap(rows.len(), height);
-        let mut children = Vec::with_capacity(rows.len() * 2);
-        for (idx, node) in rows.into_iter().enumerate() {
-            if idx > 0 {
-                children.push(UiNode::divider());
-            }
-            children.push(node);
-        }
-        column(gap, children)
-    }
-
-    /// 完成進度條（大尺寸卡片底部或左側摘要用；清單為空時不顯示）。
-    fn progress_bar(&self) -> Option<UiNode> {
-        let total = self.items.len();
-        if total == 0 {
-            return None;
-        }
-        let done = self.items.iter().filter(|it| it.done).count();
-        #[allow(clippy::cast_precision_loss)]
-        let ratio = (done as f32 / total as f32).clamp(0.0, 1.0);
-        Some(UiNode::ProgressBar {
-            label: "完成進度".to_string(),
-            ratio,
-            value_text: format!("{done} / {total}"),
-            color: if done == total {
-                SemanticColor::Success
-            } else {
-                SemanticColor::Accent
-            },
-        })
-    }
-
-    /// 4×4 與 6×4 的單欄清單：項目不多時於底部放完成進度，收束版面。
-    fn tall_list(&self, entries: &[(usize, &TodoItem)], width_dip: f32) -> UiNode {
-        let size = tall_text_size(entries, entries.len(), width_dip);
-        let height = self.tall_list_height();
-        let progress = (entries.len() <= self.tall_rows(ROOMY_ROWS))
-            .then(|| self.progress_bar())
-            .flatten();
-        let Some(bar) = progress else {
-            return Self::divided_list(entries, self.tall_rows(TALL_ROWS), size, height);
-        };
-        column(
-            8.0,
-            vec![
-                Self::divided_list(entries, ROOMY_ROWS, size, height - PROGRESS_HEIGHT),
-                UiNode::Spacer,
-                UiNode::divider(),
-                bar,
-            ],
-        )
-        .with_flex_share(1.0)
-    }
-
     /// 待完成數的大數字與說明（「焦點」樣式）。
     fn summary(pending_count: usize, size: f32) -> [UiNode; 2] {
-        let (color, label) = if pending_count == 0 {
-            (SemanticColor::Success, "全部完成")
-        } else {
-            (SemanticColor::Accent, "項待完成")
-        };
         [
             UiNode::Text {
                 content: pending_count.to_string(),
                 size,
                 weight: 500,
-                color,
+                color: SemanticColor::Accent,
                 tabular_nums: true,
                 ellipsis: false,
             },
             UiNode::Text {
-                content: label.to_string(),
+                content: "項待完成".to_string(),
                 size: 13.0,
                 weight: 500,
                 color: SemanticColor::Secondary,
@@ -623,33 +571,6 @@ impl TodoMode {
                 ellipsis: true,
             },
         ]
-    }
-
-    /// 6×4：左欄為待完成數與完成進度，右欄為互動清單，中間以細線區隔。
-    fn wide_summary_body(&self, entries: &[(usize, &TodoItem)], pending_count: usize) -> UiNode {
-        let mut left: Vec<UiNode> = Self::summary(pending_count, 56.0).into();
-        left.push(UiNode::Spacer);
-        left.extend(self.progress_bar());
-        let right = if entries.is_empty() {
-            Self::finished_hint()
-        } else {
-            Self::divided_list(
-                entries,
-                self.tall_rows(WIDE_COLUMN_ROWS),
-                ROOMY_TEXT_SIZE,
-                self.tall_list_height(),
-            )
-            .with_flex_share(1.0)
-        };
-        row(
-            20.0,
-            vec![
-                column(2.0, left).with_width(WIDE_SUMMARY_WIDTH),
-                UiNode::v_divider(),
-                right,
-            ],
-        )
-        .with_flex_share(1.0)
     }
 
     /// 空狀態提示：勾勾圖示與一行說明，於剩餘空間垂直置中。
@@ -708,6 +629,9 @@ impl TodoMode {
 
     /// 需要使用者知道的雲端訊息：同步結果、帳號狀態或同步失敗。
     fn cloud_message(&self) -> Option<&str> {
+        if self.refused_at_ms.is_some() {
+            return Some(FULL_NOTICE);
+        }
         self.cloud
             .message
             .as_deref()
@@ -736,24 +660,48 @@ impl TodoMode {
         (!connected.is_empty()).then(|| format!("雲端同步：{}", connected.join("、")))
     }
 
-    /// 標題列右側「N 項已完成」說明（12 DIP 次要色，與標題同列垂直置中）。
-    fn done_caption(done: usize) -> UiNode {
-        UiNode::Text {
-            content: format!("{done} 項已完成"),
-            size: 12.0,
-            weight: 400,
-            color: SemanticColor::Secondary,
-            tabular_nums: true,
-            ellipsis: false,
+    /// 2×4 的雲端狀態：寫不下兩個以上的帳號名稱，改寫帳號數。
+    fn column_cloud_status(&self) -> Option<String> {
+        let links = [
+            self.accounts.google,
+            self.accounts.microsoft,
+            self.accounts.apple,
+        ];
+        let connected = links.iter().filter(|l| **l == AccountLink::Connected);
+        match connected.count() {
+            count @ 2.. if self.cloud_message().is_none() => {
+                Some(format!("雲端同步：{count} 個帳號"))
+            }
+            _ => self.cloud_status(),
         }
     }
 
-    /// 標題列：標題與「+」圓鍵垂直置中，左右各縮排 [`HEADER_LIFT`]，兩端落在卡片內距線上。
-    fn header(done: Option<usize>) -> UiNode {
+    /// 1×2 與 2×1 的雲端異常短句：完整說明寫在較大的尺寸。
+    fn slim_alert(&self) -> Option<&'static str> {
+        let accounts = &self.accounts;
+        if self.refused_at_ms.is_some() {
+            Some("清單已滿")
+        } else if matches!(self.cloud.status, SyncStatus::Err | SyncStatus::Partial) {
+            Some("同步失敗")
+        } else if [accounts.google, accounts.microsoft, accounts.apple]
+            .contains(&AccountLink::Error)
+        {
+            Some("連結失敗")
+        } else {
+            None
+        }
+    }
+
+    /// 標題列：標題、`note`（雲端狀態）、`progress`（完成進度）與「+」圓鍵垂直置中，左右各縮排 [`HEADER_LIFT`]，兩端落在卡片內距線上。
+    fn header(note: Option<String>, progress: Option<UiNode>) -> UiNode {
         let mut children = vec![inset(HEADER_LIFT), card_title(TITLE), UiNode::Spacer];
-        if let Some(done) = done {
-            children.push(Self::done_caption(done));
+        if let Some(note) = note {
+            children.push(inset(12.0));
+            children.push(UiNode::caption(note, FONT_SECONDARY_MIN_DIP, false));
             children.push(inset(10.0));
+        }
+        if let Some(progress) = progress {
+            children.extend([inset(6.0), progress, inset(12.0)]);
         }
         children.push(
             UiNode::Button {
@@ -774,22 +722,72 @@ impl TodoMode {
         row(6.0, children)
     }
 
-    /// 左右等寬兩欄，數量盡量相等（奇數時左欄多一項）；每欄最多 `cap` 列，
-    /// 右欄放不下時顯示「還有 N 項」。
-    fn two_columns(
-        entries: &[(usize, &TodoItem)],
-        cap: usize,
-        size: f32,
-        list: impl Fn(&[(usize, &TodoItem)], f32) -> UiNode,
-        divided: bool,
-    ) -> UiNode {
-        let (left, right) = entries.split_at(entries.len().div_ceil(2).min(cap));
-        let mut children = vec![list(left, size).with_flex_share(1.0)];
-        if divided {
-            children.push(UiNode::v_divider());
+    /// 4×2 左右等寬兩欄，數量盡量相等（奇數時左欄多一項）；右欄放不下時顯示「還有 N 項」。
+    fn two_columns(&self, entries: &[Entry<'_>]) -> UiNode {
+        let split = entries.len().div_ceil(2).min(self.short_rows());
+        let (left, right) = entries.split_at(split);
+        let list = |side| {
+            self.short_list(side, COMPACT_TEXT_SIZE)
+                .with_flex_share(1.0)
+        };
+        row(16.0, vec![list(left), list(right)]).with_flex_share(1.0)
+    }
+
+    /// 沒有顯示待辦時仍要知道現在的時間：在番茄鐘的卡片上勾選也會記在正確的日子。
+    pub(crate) fn track_time(&mut self, now_ms: u64) {
+        self.last_timestamp_ms = now_ms;
+        self.clock.tick(now_ms);
+    }
+
+    /// 記下或取消今天的一次完成；還不知道現在時間時不記，前幾天完成的項目改回未完成也不影響今天。
+    fn record_done(&mut self, key: String, done: bool) {
+        let Some(today) = self.clock.today() else {
+            return;
+        };
+        let entry = (today, key);
+        if done {
+            self.counted.retain(|(day, _)| *day == today);
+            self.counted.push(entry);
+            self.log.add(today, 0);
+        } else if let Some(at) = self.counted.iter().position(|seen| *seen == entry) {
+            self.counted.swap_remove(at);
+            self.log.undo(today);
+        } else {
+            return;
         }
-        children.push(list(right, size).with_flex_share(1.0));
-        row(16.0, children).with_flex_share(1.0)
+        let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
+    }
+
+    /// 雲端項目在別的地方完成或改回未完成：比較同步前後同一個項目的狀態。
+    fn cloud_changes(
+        before: &[CloudTask],
+        items: &[TodoItem],
+        after: &[CloudTask],
+    ) -> Vec<(String, bool)> {
+        let known = |task: &CloudTask| {
+            // 卡片上剛勾選的狀態優先：同步回來的結果相同時不重複計算
+            let on_card = items.iter().find(|it| {
+                it.cloud
+                    .as_ref()
+                    .is_some_and(|(src, handle)| *src == task.src && *handle == task.handle)
+            });
+            let synced = before
+                .iter()
+                .find(|old| old.src == task.src && old.handle == task.handle);
+            on_card.map(|it| it.done).or(synced.map(|old| old.done))
+        };
+        after
+            .iter()
+            .filter(|task| known(task).is_some_and(|was| was != task.done))
+            .map(|task| (cloud_key(task.src, &task.handle), task.done))
+            .collect()
+    }
+
+    /// 是否還能新增一項；上限只計本機項目，雲端待辦不佔名額。
+    fn has_room_for(&self, text: &str) -> bool {
+        let local = self.items.iter().filter(|it| it.cloud.is_none()).count();
+        let bytes = self.serialize_items().len() + "\n[ ] ".len() + text.len();
+        local < MAX_LOCAL_ITEMS && bytes <= MAX_LIST_BYTES
     }
 
     /// 目前項目總數。
@@ -815,6 +813,9 @@ impl Widget for TodoMode {
         if let Some(saved) = host_kv_get(NOTES_KV_KEY) {
             self.restore_items(&saved);
         }
+        if let Some(saved) = host_kv_get(LOG_KV_KEY) {
+            self.log = DayLog::from_wire(&saved);
+        }
         self.apply_config(config);
         Ok(())
     }
@@ -831,13 +832,19 @@ impl Widget for TodoMode {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
-        let had_message = self.fresh_account_message().is_some();
+        let had_message = self.fresh_account_message().is_some() || self.refused_at_ms.is_some();
         self.last_timestamp_ms = timestamp_ms;
+        let new_day = self.clock.tick(timestamp_ms);
         if self.sync_due(timestamp_ms) {
             let _ = host_open_uri("deskkit-action://todo/sync");
         }
-        // 帳號訊息到期時重繪一次，換回一般的同步狀態
-        had_message != self.fresh_account_message().is_some()
+        self.refused_at_ms = self
+            .refused_at_ms
+            .filter(|at| timestamp_ms.saturating_sub(*at) < FULL_NOTICE_MS);
+        // 訊息到期時重繪一次，換回一般的同步狀態
+        new_day
+            || had_message
+                != (self.fresh_account_message().is_some() || self.refused_at_ms.is_some())
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -867,12 +874,12 @@ impl Widget for TodoMode {
             // 待辦以一行一項保存，貼上的多行文字合成一行
             let text = payload.map(|raw| raw.lines().map(str::trim).collect::<Vec<_>>().join(" "));
             if let Some(text) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                // 上限只針對本機項目：避免新的本機項目把雲端待辦擠出清單。
-                if self.items.iter().filter(|it| it.cloud.is_none()).count() >= 12 {
-                    if let Some(pos) = self.items.iter().rposition(|it| it.cloud.is_none()) {
-                        self.items.remove(pos);
-                    }
+                // 滿了就拒絕新的一項並在卡片上說明，絕不擠掉既有的項目
+                if !self.has_room_for(text) {
+                    self.refused_at_ms = Some(self.last_timestamp_ms);
+                    return true;
                 }
+                self.refused_at_ms = None;
                 self.items.insert(
                     0,
                     TodoItem {
@@ -898,6 +905,7 @@ impl Widget for TodoMode {
             let before = self.items.len();
             self.items.retain(|it| !it.done);
             if self.items.len() != before {
+                self.refused_at_ms = None;
                 self.persist();
                 return true;
             }
@@ -907,6 +915,8 @@ impl Widget for TodoMode {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if let Some(item) = self.items.get_mut(idx) {
                     item.done = !item.done;
+                    let done = item.done;
+                    let key = item.key();
                     let target = item
                         .cloud
                         .as_ref()
@@ -921,6 +931,7 @@ impl Widget for TodoMode {
                         // 本機項目：持久化到宿主 KV
                         self.persist();
                     }
+                    self.record_done(key, done);
                     return true;
                 }
             }
@@ -934,49 +945,50 @@ impl Widget for TodoMode {
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         // 未完成在前、已完成在後（保留原始索引供勾選動作使用）
-        let pending: Vec<(usize, &TodoItem)> = self
+        let pending: Vec<Entry<'_>> = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, it)| !it.done)
             .collect();
-        let done: Vec<(usize, &TodoItem)> = self
+        let done: Vec<Entry<'_>> = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, it)| it.done)
             .collect();
-        let ordered: Vec<(usize, &TodoItem)> = if self.style == NotesStyle::FocusTop {
+        let ordered: Vec<Entry<'_>> = if self.style == NotesStyle::FocusTop {
             pending.clone()
         } else {
             pending.iter().chain(done.iter()).copied().collect()
         };
 
-        let tall = matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
-        // 大尺寸在標題列顯示完成數；6×4「焦點」的摘要欄已有進度條
-        let summary = ctx.size == WidgetSize::XLarge6x4 && self.style == NotesStyle::FocusTop;
-        let done_count = (tall && !summary && !done.is_empty()).then_some(done.len());
-
-        // 根直欄內距比卡片內距少 `HEADER_LIFT`；清單主體再包一層同量內距補回
-        let mut body = Vec::with_capacity(3);
-        if tall {
-            body.push(UiNode::divider());
+        if ctx.size.is_slim() {
+            return self.render_slim(ctx.size, &pending);
         }
-        // 小尺寸把空間留給待辦，只在有訊息時才佔用一行
-        let status = if tall {
-            self.cloud_status()
-        } else {
-            self.cloud_message().map(str::to_string)
-        };
-        body.extend(status.map(|text| UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false)));
+
+        if matches!(
+            ctx.size,
+            WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+        ) {
+            return self.render_tall(ctx.size, &pending, &done);
+        }
+
+        // 根直欄內距比卡片內距少 `HEADER_LIFT`；清單主體再包一層同量內距補回。
+        // 高兩格的卡片把空間留給待辦，只在有訊息時才佔用一行
+        let mut body = Vec::with_capacity(2);
+        body.extend(
+            self.cloud_message()
+                .map(|text| UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false)),
+        );
         body.push(self.body(ctx.size, &ordered, pending.len()));
         UiNode::VStack {
-            gap: if tall { 8.0 } else { 2.0 },
+            gap: 2.0,
             padding: ROOT_PADDING,
             children: vec![
-                Self::header(done_count),
+                Self::header(None, None),
                 UiNode::VStack {
-                    gap: if tall { 9.0 } else { SHORT_ROW_GAP },
+                    gap: SHORT_ROW_GAP,
                     padding: HEADER_LIFT,
                     children: body,
                 }
@@ -988,107 +1000,210 @@ impl Widget for TodoMode {
 
 impl TodoMode {
     /// 依尺寸與樣式排出清單主體（`ordered` 為依樣式排序、篩選後要列出的項目）。
-    fn body(
-        &self,
-        size: WidgetSize,
-        ordered: &[(usize, &TodoItem)],
-        pending_count: usize,
-    ) -> UiNode {
-        match size {
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 if ordered.is_empty() => {
-                let text = if self.items.is_empty() {
-                    "沒有待辦事項"
-                } else {
-                    "全部完成"
-                };
-                UiNode::Text {
-                    content: text.to_string(),
-                    size: COMPACT_TEXT_SIZE,
-                    weight: 500,
-                    color: SemanticColor::Secondary,
-                    tabular_nums: false,
-                    ellipsis: true,
-                }
-            }
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 if self.items.is_empty() => {
-                Self::empty_list()
-            }
-            _ => match self.style {
-                NotesStyle::Checklist => self.list_body(size, ordered),
-                NotesStyle::CompactGrid => self.grid_body(size, ordered),
-                NotesStyle::FocusTop => self.focus_body(size, ordered, pending_count),
-            },
+    fn body(&self, size: WidgetSize, ordered: &[Entry<'_>], pending_count: usize) -> UiNode {
+        if self.items.is_empty() {
+            return Self::empty_list();
+        }
+        if ordered.is_empty() {
+            return Self::finished_hint();
+        }
+        match (self.style, size) {
+            (NotesStyle::FocusTop, _) => self.focus_body(size, ordered, pending_count),
+            // 兩格寬的卡片放不下兩欄，與清單相同
+            (NotesStyle::CompactGrid, WidgetSize::Medium4x2) => self.two_columns(ordered),
+            _ => self.short_list(ordered, COMPACT_TEXT_SIZE),
         }
     }
 
+    /// 1×2 與 2×1：待完成的數量，加上可以直接勾選的下一項；沒有未完成的項目時可以新增。
+    fn render_slim(&self, size: WidgetSize, pending: &[Entry<'_>]) -> UiNode {
+        let narrow = size == WidgetSize::Narrow1x2;
+        let children = match pending.first() {
+            None => self.slim_rest(narrow),
+            Some((idx, item)) if narrow => self.narrow_next(*idx, item, pending.len()),
+            Some((idx, item)) => self.short_next(*idx, item, pending.len()),
+        };
+        // 2×1 的「清單」是上下兩列，其餘依卡片的方向排列
+        let stacked = narrow || (!pending.is_empty() && self.style != NotesStyle::FocusTop);
+        if stacked {
+            UiNode::VStack {
+                gap: if narrow { 0.0 } else { 2.0 },
+                padding: CARD_PADDING_SLIM_DIP,
+                children,
+            }
+        } else {
+            UiNode::HStack {
+                gap: CHECK_GAP,
+                padding: CARD_PADDING_SLIM_DIP,
+                children,
+            }
+        }
+    }
+
+    /// 1×2 與 2×1 沒有未完成的項目：圖示、一行說明與「+」鈕。
+    fn slim_rest(&self, narrow: bool) -> Vec<UiNode> {
+        let (icon, text) = if self.items.is_empty() {
+            ("icon:checklist:secondary:plain@28", "沒有待辦")
+        } else {
+            ("icon:check:success@36", "全部完成")
+        };
+        let icon = UiNode::Image {
+            asset_id: icon.to_string(),
+            corner_radius: if self.items.is_empty() { 0.0 } else { 18.0 },
+        };
+        let add = UiNode::Button {
+            action_id: ADD_ACTION.to_string(),
+            label: String::new(),
+            icon: Some("plus".to_string()),
+        }
+        .with_width(ADD_KEY_DIP);
+        let line = |content: &str, color| UiNode::Text {
+            content: content.to_string(),
+            size: if narrow {
+                FONT_SECONDARY_MIN_DIP
+            } else {
+                COMPACT_TEXT_SIZE
+            },
+            weight: 500,
+            color,
+            tabular_nums: false,
+            ellipsis: true,
+        };
+        let mut lines = vec![line(text, SemanticColor::Secondary)];
+        lines.extend(
+            self.slim_alert()
+                .map(|alert| line(alert, SemanticColor::Warning)),
+        );
+        if narrow {
+            let mut children = vec![UiNode::Spacer, centered(icon), inset_height(8.0)];
+            children.extend(lines.into_iter().map(centered));
+            children.extend([UiNode::Spacer, centered(add)]);
+            children
+        } else {
+            vec![icon, column(1.0, lines).with_flex_share(1.0), add]
+        }
+    }
+
+    /// 完成進度的小圓環，中央為待完成的數量（1×2 與 2×1 的「焦點」）。
+    fn count_ring(&self, pending_count: usize, diameter: f32) -> UiNode {
+        let total = self.items.len().max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = (total.saturating_sub(pending_count) as f32 / total as f32).clamp(0.0, 1.0);
+        UiNode::RingGauge {
+            label: String::new(),
+            ratio,
+            value_text: pending_count.to_string(),
+            color: SemanticColor::Accent,
+        }
+        .with_value_font_size(18.0)
+        .with_stroke_width(5.0)
+        .with_width(diameter)
+    }
+
+    /// 1×2：上為待完成的數量（「焦點」為圓環），中間為下一項，最下面為勾選圈。
+    fn narrow_next(&self, idx: usize, item: &TodoItem, pending_count: usize) -> Vec<UiNode> {
+        let caption =
+            |text: &str, color| centered_text(text, FONT_SECONDARY_MIN_DIP, 500, color, false);
+        let alert = self
+            .slim_alert()
+            .map(|text| caption(text, SemanticColor::Warning));
+        let focus = self.style == NotesStyle::FocusTop;
+        let mut lines = wrap_two(&item.text, COMPACT_TEXT_SIZE, NARROW_WIDTH);
+        let mut children = if focus {
+            vec![self.count_ring(pending_count, NARROW_WIDTH)]
+        } else {
+            vec![centered_text(
+                pending_count.to_string(),
+                28.0,
+                600,
+                SemanticColor::Primary,
+                false,
+            )]
+        };
+        if focus {
+            // 圓環較高：有異常訊息時下一項只留一行
+            if alert.is_some() {
+                lines = vec![item.text.clone()];
+            }
+            children.extend(alert);
+            children.push(UiNode::Spacer);
+        } else {
+            children.push(alert.unwrap_or_else(|| caption("項待完成", SemanticColor::Secondary)));
+            children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer]);
+        }
+        children.extend(
+            lines.into_iter().map(|line| {
+                centered_text(line, COMPACT_TEXT_SIZE, 500, SemanticColor::Primary, true)
+            }),
+        );
+        children.push(UiNode::Spacer);
+        children.push(centered(Self::check_key(idx, item)));
+        children
+    }
+
+    /// 2×1：「焦點」為圓環、下一項與勾選圈；其他樣式為數量一列、下一項一列。
+    fn short_next(&self, idx: usize, item: &TodoItem, pending_count: usize) -> Vec<UiNode> {
+        let alert = self.slim_alert();
+        let text = |content: String, size: f32, weight: u16, color| UiNode::Text {
+            content,
+            size,
+            weight,
+            color,
+            tabular_nums: true,
+            ellipsis: true,
+        };
+        if self.style == NotesStyle::FocusTop {
+            let mut lines = if alert.is_some() {
+                vec![item.text.clone()]
+            } else {
+                wrap_two(&item.text, COMPACT_TEXT_SIZE, SHORT_TEXT_WIDTH)
+            }
+            .into_iter()
+            .map(|line| text(line, COMPACT_TEXT_SIZE, 500, SemanticColor::Primary))
+            .collect::<Vec<_>>();
+            lines.extend(alert.map(|alert| {
+                text(
+                    alert.to_string(),
+                    FONT_SECONDARY_MIN_DIP,
+                    500,
+                    SemanticColor::Warning,
+                )
+            }));
+            return vec![
+                self.count_ring(pending_count, 46.0),
+                column(1.0, lines).with_flex_share(1.0),
+                Self::check_key(idx, item),
+            ];
+        }
+        let (label, color) = alert.map_or(("項待完成", SemanticColor::Secondary), |alert| {
+            (alert, SemanticColor::Warning)
+        });
+        vec![
+            row(
+                4.0,
+                vec![
+                    text(pending_count.to_string(), 15.0, 600, SemanticColor::Primary),
+                    text(label.to_string(), FONT_SECONDARY_MIN_DIP, 500, color),
+                    UiNode::Spacer,
+                ],
+            ),
+            Self::item_row(idx, item, COMPACT_TEXT_SIZE),
+        ]
+    }
+
     /// 高兩格的卡片的一欄清單。
-    fn short_list(&self, entries: &[(usize, &TodoItem)], text_size: f32) -> UiNode {
+    fn short_list(&self, entries: &[Entry<'_>], text_size: f32) -> UiNode {
         column(
             SHORT_ROW_GAP,
             Self::column_rows(entries, self.short_rows(), text_size),
         )
     }
 
-    /// 清單：每個尺寸都是一欄。
-    fn list_body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
-        match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4
-            | WidgetSize::Medium4x2 => self.short_list(ordered, COMPACT_TEXT_SIZE),
-            WidgetSize::Large4x4 => self.tall_list(ordered, LARGE_LIST_WIDTH),
-            WidgetSize::XLarge6x4 => self.tall_list(ordered, XLARGE_LIST_WIDTH),
-        }
-    }
-
-    /// 雙欄：左右兩欄；2×2 的寬度放不下兩欄，與清單相同。
-    fn grid_body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
-        let (cap, text_size) = match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => return self.list_body(size, ordered),
-            WidgetSize::Medium4x2 => {
-                let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
-                    self.short_list(entries, text_size)
-                };
-                let rows = self.short_rows();
-                return Self::two_columns(ordered, rows, COMPACT_TEXT_SIZE, list, false);
-            }
-            WidgetSize::Large4x4 => (self.tall_rows(TALL_ROWS), COMPACT_TEXT_SIZE),
-            WidgetSize::XLarge6x4 => (
-                self.tall_rows(WIDE_COLUMN_ROWS),
-                tall_text_size(ordered, ordered.len().div_ceil(2), WIDE_COLUMN_WIDTH),
-            ),
-        };
-        let height = self.tall_list_height();
-        let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
-            Self::divided_list(entries, cap, text_size, height)
-        };
-        Self::two_columns(ordered, cap, text_size, list, true)
-    }
-
-    /// 焦點：待完成的數量，加上字級較大的未完成項目。
-    fn focus_body(
-        &self,
-        size: WidgetSize,
-        ordered: &[(usize, &TodoItem)],
-        pending_count: usize,
-    ) -> UiNode {
-        let [small, medium, large] = FOCUS_COUNT_SIZES;
-        match size {
-            // 數量已寫在上面，放不下的項目不必再占一列說明
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => {
-                let rows = ordered.len().min(self.short_rows() - 1);
-                let mut children = vec![Self::summary_line(pending_count, small)];
-                children.extend(Self::column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE));
-                column(SHORT_ROW_GAP, children)
-            }
-            WidgetSize::Medium4x2 => row(
+    /// 高兩格的「焦點」：待完成的數量，加上字級較大的未完成項目。
+    fn focus_body(&self, size: WidgetSize, ordered: &[Entry<'_>], pending_count: usize) -> UiNode {
+        let [small, medium] = FOCUS_COUNT_SIZES;
+        if size == WidgetSize::Medium4x2 {
+            return row(
                 16.0,
                 vec![
                     column(0.0, Self::summary(pending_count, medium).into())
@@ -1096,22 +1211,28 @@ impl TodoMode {
                     self.short_list(ordered, ROOMY_TEXT_SIZE)
                         .with_flex_share(1.0),
                 ],
-            ),
-            WidgetSize::Large4x4 if ordered.is_empty() => Self::finished_hint(),
-            WidgetSize::Large4x4 => column(
-                8.0,
-                vec![
-                    Self::summary_line(pending_count, large),
-                    Self::divided_list(
-                        ordered,
-                        self.tall_rows(ROOMY_ROWS),
-                        ROOMY_TEXT_SIZE,
-                        self.tall_list_height() - PROGRESS_HEIGHT,
-                    ),
-                ],
-            ),
-            WidgetSize::XLarge6x4 => self.wide_summary_body(ordered, pending_count),
+            );
         }
+        // 數量已寫在上面，放不下的項目不必再占一列說明
+        let rows = ordered.len().min(self.short_rows() - 1);
+        let mut children = vec![Self::summary_line(pending_count, small)];
+        children.extend(Self::column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE));
+        column(SHORT_ROW_GAP, children)
+    }
+}
+
+/// 雲端項目的識別字串：帳號與項目代號。
+fn cloud_key(src: TodoSource, handle: &str) -> String {
+    format!("{}~{handle}", src.wire_char())
+}
+
+impl TodoItem {
+    /// 同一個項目的識別字串：雲端項目為帳號與代號，本機項目為內容。
+    fn key(&self) -> String {
+        self.cloud.as_ref().map_or_else(
+            || self.text.clone(),
+            |(src, handle)| cloud_key(*src, handle),
+        )
     }
 }
 
@@ -1120,31 +1241,13 @@ fn inset(width_dip: f32) -> UiNode {
     column(0.0, Vec::new()).with_width(width_dip)
 }
 
-/// 大尺寸的項目字級：項目少、且每一項都放得進 `width_dip` 時放大。
-/// 字寬以全形 1.02 em、半形 0.6 em 估算，略寬於實際。
-fn tall_text_size(entries: &[(usize, &TodoItem)], rows: usize, width_dip: f32) -> f32 {
-    let fits = |text: &str| {
-        let ems: f32 = text
-            .chars()
-            .map(|ch| if ch.is_ascii() { 0.6 } else { 1.02 })
-            .sum();
-        ems * ROOMY_TEXT_SIZE <= width_dip - TEXT_INDENT
-    };
-    if rows <= ROOMY_ROWS && entries.iter().all(|(_, item)| fits(&item.text)) {
-        ROOMY_TEXT_SIZE
-    } else {
-        COMPACT_TEXT_SIZE
+/// 固定高度的留白。
+fn inset_height(height_dip: f32) -> UiNode {
+    UiNode::VStack {
+        gap: 0.0,
+        padding: height_dip / 2.0,
+        children: Vec::new(),
     }
-}
-
-/// `rows` 列（列間各一條分隔線）放進 `height` 時，列與分隔線之間的間距。
-fn row_gap(rows: usize, height: f32) -> f32 {
-    let Some(breaks) = rows.checked_sub(1).filter(|n| *n > 0) else {
-        return 0.0;
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let (rows, breaks) = (rows as f32, breaks as f32);
-    ((height - rows * ROW_HEIGHT - breaks) / (2.0 * breaks)).clamp(2.0, MAX_ROW_GAP)
 }
 
 #[cfg(test)]
