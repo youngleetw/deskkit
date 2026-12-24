@@ -293,7 +293,7 @@ fn reset_countdowns() {
 
 // ---- 卡面 ----
 
-/// 4×4 與設計圖相同的資料：最上方是剩餘最少的一項，其餘與設計圖相同——區塊順序、名稱、方案、額度名稱、百分比、重置倒數與頁尾。
+/// 4×4 與設計圖相同的資料：區塊順序、名稱、方案、額度名稱、百分比、重置倒數與頁尾。
 #[test]
 fn large_card_matches_the_reference_content() {
     use SemanticColor::{Accent, Coral, Teal, Warning};
@@ -301,10 +301,6 @@ fn large_card_matches_the_reference_content() {
     configure(&mut w, "show_openrouter = false");
     let flat = flat_for(&w, WidgetSize::Large4x4);
     let expected = [
-        "剩餘最少",
-        "Claude 每週",
-        "12/31 10:20 重置",
-        "剩 18%",
         "Google Antigravity",
         "Google AI Pro",
         "Gemini · 每週",
@@ -342,7 +338,7 @@ fn large_card_matches_the_reference_content() {
         .iter()
         .filter(|n| matches!(n.kind, FlatNodeKind::Divider { .. }))
         .count();
-    assert_eq!(dividers, 3);
+    assert_eq!(dividers, 2);
 }
 
 /// 服務拒絕連線：保留上一次的數值並寫明原因；恢復後標示消失。
@@ -1255,6 +1251,20 @@ fn derived_facts_are_plain_arithmetic() {
     }
     assert_eq!(allowance(&half(30), NOW_MS).as_deref(), Some("每天 20%"));
     assert_eq!(allowance(&half(99), NOW_MS).as_deref(), Some("每天不到 1%"));
+    // 接近重置：剩下的額度要撐得過剩下的時間
+    for (used, elapsed, wanted) in [
+        (93, 83, Pace::Fast),
+        (85, 83, Pace::Even),
+        (50, 50, Pace::Even),
+        (95, 96, Pace::Even),
+        (30, 4, Pace::New),
+        (100, 99, Pace::Spent),
+    ] {
+        let left = 7 * DAY * (100 - elapsed) / 100;
+        let quota = quota(week, used, Some(left));
+        assert_eq!(elapsed_pct(&quota, NOW_MS).map(u64::from), Some(elapsed));
+        assert_eq!(pace(&quota, NOW_MS), Some(wanted), "{used}/{elapsed}");
+    }
     let hours = quota(Window::Seconds(5 * HOUR), 50, Some(2 * HOUR));
     assert_eq!(allowance(&hours, NOW_MS).as_deref(), Some("每小時 25%"));
     for unknown in [
@@ -1461,4 +1471,35 @@ fn gaps_are_joined_and_old_records_are_not_drawn() {
     );
     let later = NOW_MS + 5 * HOUR_MS;
     assert_eq!(w.history.trend("codex", &codex.quotas[0], later), None);
+}
+
+/// 三、四個服務：每項倒數都在進度條下方各佔一行，4×4 沒有「剩餘最少」；
+/// 每項額度都有重置時間（最高的情況）時也一樣。
+#[test]
+fn four_services_keep_every_countdown_under_its_bar() {
+    let at = |left: u64| NOW_S + left;
+    let (h5, week) = (at(2 * HOUR), at(3 * DAY));
+    let two = format!(";,18000,40,{h5};,604800,60,{week}");
+    let all = format!(
+        "ai_live_state = v2|ok|{NOW_S}|codex;ok;Plus{two}|claude;ok;Pro{two}|openrouter;ok;;,credits,10,|gemini;ok;Google AI Pro;Gemini,604800,20,{week};Gemini,18000,10,{h5};Claude/GPT,604800,30,{week};Claude/GPT,18000,0,{h5}"
+    );
+    let without = |id: &str| {
+        let kept: Vec<&str> = all.split('|').filter(|e| !e.starts_with(id)).collect();
+        kept.join("|")
+    };
+    for (wire, countdowns) in [
+        (all.clone(), 8),
+        (without("openrouter"), 8),
+        (without("claude"), 6),
+    ] {
+        for (size, extra) in [(WidgetSize::Large4x4, 0), (WidgetSize::XLarge6x4, 1)] {
+            let flat = flat_for(&widget(&format!("host_tz_offset_min=480\n{wire}")), size);
+            let below = texts(&flat)
+                .iter()
+                .filter(|t| t.ends_with("後重置"))
+                .count();
+            assert_eq!(below, countdowns + extra, "{size:?} {:?}", texts(&flat));
+            assert_eq!(count(&flat, "剩餘最少"), extra, "{size:?}");
+        }
+    }
 }

@@ -59,11 +59,14 @@ pub fn elapsed_pct(quota: &Quota, now_ms: u64) -> Option<u8> {
 
 pub fn pace(quota: &Quota, now_ms: u64) -> Option<Pace> {
     let elapsed = elapsed_pct(quota, now_ms)?;
+    // 接近重置時差幾個百分點就差很多：剩下的額度不到剩下時間的四分之三也是用得快
+    let left = |pct: u8| u16::from(100_u8.saturating_sub(pct));
+    let short_by_quarter = left(quota.used_pct) * 4 < left(elapsed) * 3;
     Some(if quota.used_pct >= 100 {
         Pace::Spent
     } else if elapsed < JUDGE_FROM_PCT {
         Pace::New
-    } else if quota.used_pct > elapsed.saturating_add(EVEN_PCT) {
+    } else if quota.used_pct > elapsed.saturating_add(EVEN_PCT) || short_by_quarter {
         Pace::Fast
     } else if elapsed > quota.used_pct.saturating_add(EVEN_PCT) {
         Pace::Slow

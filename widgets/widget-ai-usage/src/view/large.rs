@@ -1,6 +1,7 @@
 //! 4×4 與 6×4：不只列出各服務的額度，還回答「哪一項先用完、什麼時候重置、用得快不快」。
 //!
-//! - 4×4 由上而下：剩餘最少的一項、各服務區塊、接下來的重置時間、頁尾。
+//! - 4×4 三、四個服務是使用者指定的版面：一個服務一個區塊，倒數都在進度條下方。
+//!   兩個服務時上方加一行「剩餘最少」、下方加走勢或對照表；五個以上時一個服務一列。
 //! - 6×4 左側是各服務區塊與用量和時間的對照，右側是剩餘最少的一項與重置時間表；
 //!   五個以上的服務改為左右兩欄，重置時間橫排在下方。
 //! - 只有一個服務時每項額度各佔一欄，寫出全部細節。
@@ -645,9 +646,7 @@ impl<'a> View<'a> {
             .into_iter()
             .map(|scale| Column::new(std::slice::from_ref(section), false, width, scale))
             .find(|column| column.height() + 5.0 * FACT_ROW <= budget)
-            .unwrap_or_else(|| {
-                Self::blocks(std::slice::from_ref(section), false, width, true).shrink_to(budget)
-            });
+            .unwrap_or_else(|| Self::blocks(std::slice::from_ref(section), false, width, budget).0);
         let left = budget - column.height() - SEPARATOR - 20.0;
         let charts = self.trend_row(std::slice::from_ref(section));
         let left = left - charts.as_ref().map_or(0.0, |_| CHART + SEPARATOR);
@@ -675,24 +674,50 @@ impl<'a> View<'a> {
         rows.max().filter(|n| *n >= 2).unwrap_or(0)
     }
 
-    /// 服務區塊：倒數各佔一行；`inline` 時接在時段後面，不多佔高度。
-    fn blocks(sections: &[Section<'a>], quiet: bool, width: f32, inline: bool) -> Column<'a> {
-        let column = Column::new(sections, quiet, width, Scale::NORMAL);
-        if inline {
-            column.with_inline_resets()
-        } else {
-            column
+    /// 四個以內的服務區塊：每項倒數都在進度條下方各佔一行。放不下時先收緊區塊之間的距離
+    /// （第二個回傳值，見 [`Self::stack_gap`]），額度異常多時才把倒數接在時段後面並收起額度。
+    fn blocks(
+        sections: &[Section<'a>],
+        quiet: bool,
+        width: f32,
+        budget: f32,
+    ) -> (Column<'a>, bool) {
+        let whole = [Scale::ROOMY, Scale::COZY, Scale::NORMAL]
+            .into_iter()
+            .map(|scale| Column::new(sections, quiet, width, scale))
+            .find(|column| column.height() <= budget);
+        if let Some(column) = whole {
+            return (column, false);
         }
+        let column = Column::new(sections, quiet, width, Scale::NORMAL);
+        let gaps = (sections.len() + usize::from(quiet)).saturating_sub(1);
+        if column.height() - count(gaps) * 4.0 * STACK_GAP <= budget {
+            return (column, true);
+        }
+        (column.with_inline_resets().shrink_to(budget), false)
+    }
+
+    /// 區塊、分隔線與彈性間隔之間的距離：四個服務的倒數全部寫出時是 0。
+    const fn stack_gap(tight: bool) -> f32 {
+        if tight { 0.0 } else { STACK_GAP }
     }
 
     /// 4×4。
     pub fn large(&self, page: &Page, rest: &[usize]) -> UiNode {
         let sections = self.sections(&page.data);
-        let (mut children, hidden) = if let ([only], true) = (sections.as_slice(), rest.is_empty())
-        {
-            self.solo(only, LARGE_WIDTH, LARGE_BUDGET, true)
-        } else {
-            self.large_blocks(&sections, page, rest)
+        let quiet = !rest.is_empty();
+        let mut tight = false;
+        let (mut children, hidden) = match sections.as_slice() {
+            [only] if !quiet => self.solo(only, LARGE_WIDTH, LARGE_BUDGET, true),
+            [_] | [_, _] => self.large_pair(&sections, page, rest),
+            many if many.len() > DETAILED_MAX => (self.large_rows(many, page, rest), 0),
+            many => {
+                // 三、四個服務：只有各服務的區塊，與使用者指定的版面相同
+                let (column, close) = Self::blocks(many, quiet, LARGE_WIDTH, LARGE_BUDGET);
+                tight = close;
+                let parts = self.column_parts(&column, rest, false);
+                (separated(parts), column.hidden)
+            }
         };
         children.push(UiNode::Spacer);
         children.push(self.footer(
@@ -701,107 +726,99 @@ impl<'a> View<'a> {
             page.others,
             FONT_SECONDARY_MIN_DIP,
         ));
-        card(STACK_GAP, children)
+        card(Self::stack_gap(tight), children)
     }
 
-    /// 4×4 一、兩個服務：（倒數是否各佔一行, 走勢或用量與時間的對照）。
-    fn large_extra(
-        &self,
-        sections: &[Section<'_>],
-        main: &dyn Fn(bool) -> f32,
-    ) -> Option<(bool, UiNode)> {
-        if sections.len() > 2 {
-            return None;
+    /// 剩餘最少的一項額度，放在最上方的一行或一段。
+    fn top(&self, page: &Page, top: Top) -> Option<UiNode> {
+        match self.critical(&page.data)? {
+            Critical::Quota(section, quota) if top != Top::None => {
+                Some(self.least(&section, quota, top))
+            }
+            _ => None,
         }
-        let left = |notes| LARGE_BUDGET - main(notes) - Top::Line.height() - SEPARATOR;
-        if let Some(charts) = self.trend_row(sections) {
-            let notes = [true, false].into_iter().find(|n| left(*n) >= CHART)?;
-            return Some((notes, charts));
-        }
-        [true, false].into_iter().find_map(|notes| {
-            let rows = Self::table_rows(left(notes) - 20.0);
-            Some((notes, self.pace_table(sections, rows, true, true, false)?))
-        })
     }
 
-    /// 4×4 兩個以上的服務：剩餘最少的一項、各服務，有空間時再加走勢、對照表或重置時間。
-    fn large_blocks(
+    /// 4×4 兩個服務：各服務的區塊，剩下的高度依序給走勢或對照表、最上方的「剩餘最少」。
+    fn large_pair(
         &self,
         sections: &[Section<'a>],
         page: &Page,
         rest: &[usize],
     ) -> (Vec<UiNode>, usize) {
+        let quiet = !rest.is_empty();
+        let normal = Column::new(sections, quiet, LARGE_WIDTH, Scale::NORMAL);
+        let left = LARGE_BUDGET - normal.height();
+        let charts = self.trend_row(sections);
+        let extra = |left: f32| {
+            let left = left - SEPARATOR;
+            if let Some(charts) = &charts {
+                return (left >= CHART).then(|| charts.clone());
+            }
+            let rows = Self::table_rows(left - 20.0);
+            self.pace_table(sections, rows, true, true, false)
+        };
+        // 只有一個服務有資料時，下方的區塊就是剩餘最少的一項
+        let line = (sections.len() > 1)
+            .then(|| self.top(page, Top::Line))
+            .flatten();
+        if let Some(line) = line
+            && let Some(extra) = extra(left - Top::Line.height())
+        {
+            let mut parts = vec![line];
+            parts.extend(self.column_parts(&normal, rest, false));
+            parts.push(extra);
+            return (separated(parts), 0);
+        }
+        if let Some(extra) = extra(left) {
+            let mut parts = self.column_parts(&normal, rest, false);
+            parts.push(extra);
+            return (separated(parts), 0);
+        }
+        let column = Self::fit(sections, quiet, LARGE_WIDTH, LARGE_BUDGET);
+        let parts = self.column_parts(&column, rest, false);
+        (separated(parts), column.hidden)
+    }
+
+    /// 4×4 五個以上的服務：剩餘最少的一項，下方一個服務一列，放得下時再加倒數與重置時間。
+    fn large_rows(&self, sections: &[Section<'a>], page: &Page, rest: &[usize]) -> Vec<UiNode> {
         const STRIP_COLUMNS: usize = 3;
         let quiet = !rest.is_empty();
-        let mut parts: Vec<UiNode> = Vec::new();
-        let mut hidden = 0;
-        let critical = self.critical(&page.data);
-        let critical = match &critical {
-            Some(Critical::Quota(section, quota)) => Some((section, *quota)),
-            _ => None,
-        };
         let resets = self.resets(sections);
-        let tops: &[Top] = if critical.is_some() && sections.len() > DETAILED_MAX {
-            &[Top::Full, Top::Line, Top::None]
-        } else if critical.is_some() {
-            // 下方的區塊已經有同一項額度，最上方只寫一行
-            &[Top::Line, Top::None]
-        } else {
-            &[Top::None]
-        };
-        let compact = sections.len() > DETAILED_MAX;
-        let rows = sections.len() + usize::from(quiet);
-        // 主要內容的高度：每種寫法（倒數各佔一行、不佔一行）
+        let rows = count(sections.len());
         let main = |notes: bool| {
-            if compact {
-                let row = Scale::NORMAL.row() + if notes { line(SMALL) } else { 0.0 };
-                let quiet = if quiet { ROW } else { 0.0 };
-                count(sections.len()) * row + quiet + count(rows - 1) * SEPARATOR
+            let row = Scale::NORMAL.row() + if notes { line(SMALL) } else { 0.0 };
+            let (quiet, gaps) = if quiet {
+                (ROW, rows)
             } else {
-                Self::blocks(sections, quiet, LARGE_WIDTH, !notes).height()
-            }
+                (0.0, rows - 1.0)
+            };
+            rows * row + quiet + gaps * SEPARATOR
         };
-        let strip = if resets.len() >= 2 {
-            STRIP + SEPARATOR
-        } else {
-            0.0
-        };
-        let table = self.large_extra(sections, &main);
         // 由資訊最多的開始：先保留倒數，再保留最上方，最後才是重置時間
         let plans = [true, false].into_iter().flat_map(|notes| {
-            tops.iter()
-                .flat_map(move |&top| [true, false].map(|strip| (notes, top, strip)))
+            [Top::Full, Top::Line, Top::None]
+                .into_iter()
+                .flat_map(move |top| [true, false].map(|strip| (notes, top, strip)))
         });
-        let (notes, top, with_strip) = plans
-            .filter(|&(notes, top, _)| !notes || top != Top::None || critical.is_none())
-            .find(|&(notes, top, with)| {
-                let strip = if with { strip } else { 0.0 };
+        let (notes, top, strip) = plans
+            .filter(|&(notes, top, strip)| {
+                (!notes || top != Top::None) && (!strip || resets.len() >= 2)
+            })
+            .find(|&(notes, top, strip)| {
+                let strip = if strip { STRIP + SEPARATOR } else { 0.0 };
                 main(notes) + top.height() + strip <= LARGE_BUDGET
             })
             .unwrap_or((false, Top::None, false));
-        let (notes, top, with_strip) = match &table {
-            Some((notes, _)) => (*notes, tops[0], false),
-            None => (notes, top, with_strip),
-        };
-        if let Some((section, quota)) = critical.filter(|_| top != Top::None) {
-            parts.push(self.least(section, quota, top));
+        let mut parts: Vec<UiNode> = self.top(page, top).into_iter().collect();
+        parts.extend(sections.iter().map(|s| self.compact_row(s, notes)));
+        if quiet {
+            parts.push(self.quiet_row(rest));
         }
-        if compact {
-            parts.extend(sections.iter().map(|s| self.compact_row(s, notes)));
-            if quiet {
-                parts.push(self.quiet_row(rest));
-            }
-        } else {
-            let column = Self::blocks(sections, quiet, LARGE_WIDTH, !notes);
-            let column = column.shrink_to(LARGE_BUDGET - top.height());
-            hidden = column.hidden;
-            parts.extend(self.column_parts(&column, rest, false));
-        }
-        parts.extend(table.map(|(_, node)| node));
-        if with_strip && resets.len() >= 2 {
+        if strip {
             parts.push(self.strip(&resets, STRIP_COLUMNS));
         }
-        (separated(parts), hidden)
+        separated(parts)
     }
 
     /// 6×4。
@@ -872,27 +889,32 @@ impl<'a> View<'a> {
             let body = vstack(STACK_GAP, body);
             return card(CARD_GAP_TIGHT_DIP, vec![body, footer(hidden)]);
         }
-        let (mut main, hidden) = {
-            let mut column = Self::blocks(&sections, quiet, MAIN, false);
-            if column.height() > BUDGET {
-                column = Self::blocks(&sections, quiet, MAIN, true);
+        // 沒有頁尾上方的間距時多 4 DIP：四個服務的倒數才全部放得下
+        let (mut main, hidden, tight) = {
+            let budget = BUDGET + CARD_GAP_TIGHT_DIP;
+            let (mut column, tight) = Self::blocks(&sections, quiet, MAIN, budget);
+            let table =
+                |column: &Column<'_>| Self::table_rows(BUDGET - column.height() - SEPARATOR - 20.0);
+            // 間距收小一點就放得下對照表時，以對照表優先
+            let normal = Column::new(&sections, quiet, MAIN, Scale::NORMAL);
+            if table(&column) == 0 && table(&normal) > 0 {
+                column = normal;
             }
-            let column = column.shrink_to(BUDGET);
             let mut parts = self.column_parts(&column, rest, false);
-            let rows = Self::table_rows(BUDGET - column.height() - SEPARATOR - 20.0);
+            let rows = table(&column);
             parts.extend(self.pace_table(&sections, rows, false, true, false));
-            (separated(parts), column.hidden)
+            (separated(parts), column.hidden, tight)
         };
         main.push(UiNode::Spacer);
         let critical = self.critical(&page.data);
         let columns = hstack(
             COLUMN_GAP,
             vec![
-                vstack(STACK_GAP, main).with_flex_share(1.0),
+                vstack(Self::stack_gap(tight), main).with_flex_share(1.0),
                 UiNode::v_divider(),
                 self.rail(critical.as_ref(), &resets, BUDGET),
             ],
         );
-        card(CARD_GAP_TIGHT_DIP, vec![columns, footer(hidden)])
+        card(0.0, vec![columns, footer(hidden)])
     }
 }
