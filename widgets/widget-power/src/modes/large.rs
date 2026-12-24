@@ -13,7 +13,7 @@ use super::multi_device::{
     roomy_rows, short_lines, tile, title, trailing,
 };
 use super::single_device::{Style, big_ring, hero_number, wrapped_title};
-use crate::history::Trend;
+use crate::history::{LastCharge, Trend};
 use crate::shared::{
     Card, Device, PowerData, bolt, column, duration_text, icon, label, refresh_header, row,
 };
@@ -94,14 +94,14 @@ fn watt_hours(mwh: f64) -> String {
 
 /// 上次充電的時間；正在充電（狀態已經寫明）或紀錄中沒有充電過時為 `None`。
 fn charged_ago(data: &PowerData, dev: &Device) -> Option<String> {
-    let hours = data
+    let charge = data
         .history
-        .hours_since_charge(&dev.name)
+        .last_charge(&dev.name, dev.clear_rise())
         .filter(|_| !dev.charging)?;
-    Some(if hours == 0 {
-        "不到 1 小時前".to_string()
-    } else {
-        format!("{hours} 小時前")
+    Some(match charge {
+        LastCharge::HoursAgo(0) => "不到 1 小時前".to_string(),
+        LastCharge::HoursAgo(hours) => format!("{hours} 小時前"),
+        LastCharge::WithinHours(hours) => format!("{hours} 小時內"),
     })
 }
 
