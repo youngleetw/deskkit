@@ -69,7 +69,8 @@ impl Face<'_> {
     }
 
     fn term(&self) -> Option<&'static str> {
-        self.once_a_day(|c| &mut c.term, || current_term(self.now().epoch_day))
+        let make = || current_term(self.now().epoch_day).unwrap_or_default();
+        Some(self.once_a_day(|c| &mut c.term, make)).filter(|term| !term.is_empty())
     }
 
     /// 本機時區對應的城市；不在城市表內時為 `None`。

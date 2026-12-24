@@ -129,8 +129,8 @@ pub(crate) struct Clock {
 #[derive(Debug, Default)]
 struct DayCache {
     day: Option<i64>,
-    /// 目前的節氣
-    term: Option<Option<&'static str>>,
+    /// 目前的節氣；沒有時為空字串
+    term: Option<&'static str>,
     /// 接下來的節氣與節日，共 [`large::MAX_OCCASIONS`] 行
     occasions: Option<Vec<UiNode>>,
     /// 接下來七天，`[沒有小字, 有小字]`
