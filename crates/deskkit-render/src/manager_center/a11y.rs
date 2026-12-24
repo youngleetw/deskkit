@@ -18,6 +18,7 @@ use super::gallery::{self, SidebarRow};
 use super::gallery_paint;
 use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
 use super::instances::{self, InstanceState};
+use super::update_rate_ui;
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
     CARD_PAD, CollapsibleGroup, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB,
@@ -306,6 +307,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         }
         HitId::ThemeSeg(i) => format!("theme:{i}"),
         HitId::AccentSeg(i) => format!("accent:{i}"),
+        HitId::UpdateRateSeg(i) => format!("rate:{i}"),
         HitId::ToggleLocked => "locked".to_string(),
         HitId::ToggleHidden => "hidden".to_string(),
         HitId::ToggleSonomaFade => "fade".to_string(),
@@ -1342,6 +1344,16 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
                 deskkit_common::ui_copy::LABEL_ACCENT_COLOR,
             ),
         );
+    }
+    if let HitId::UpdateRateSeg(i) = hit {
+        let (name, title, selected) = update_rate_ui::describe(ui, *i);
+        let mut d = Description::radio(
+            name,
+            selected,
+            radio_group("group:rate".to_string(), title),
+        );
+        d.help = update_rate_ui::CAPTION.to_string();
+        return d;
     }
     describe_system_toggle(ui, hit)
         .or_else(|| describe_gallery(ui, hit))
@@ -2843,6 +2855,7 @@ default = ""
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: deskkit_common::update_rate::UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),

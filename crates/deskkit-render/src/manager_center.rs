@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
+use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     ColorRgba, ConfigFieldType, ConfigPresentation, ConfigTier, ConsentSummary, CustomCategory,
     HOST_VERSION, ImportedFontEntry, RECOMMENDED_OPEN_SOURCE_FONTS, ThemeMode, WidgetActionDecl,
@@ -123,6 +124,7 @@ mod tiles;
 mod tone_model;
 mod tone_ui;
 mod uia;
+mod update_rate_ui;
 mod update_ui;
 
 pub use accounts::{
@@ -551,6 +553,8 @@ pub struct ManagerCenterInput {
     pub sonoma_fade: bool,
     /// 「強調色：跟隨系統」（`false` 為固定 DeskKit 藍；`FP-23`）
     pub accent_follows_system: bool,
+    /// 「更新速度」：系統數字多久採集一次
+    pub update_rate: UpdateRate,
     /// 多螢幕拓撲與解析度摘要
     pub topology_summary: String,
     /// 引擎自我健康監控摘要
@@ -664,6 +668,8 @@ pub struct ManagerCenterResult {
     pub sonoma_fade: bool,
     /// 「強調色：跟隨系統」（`false` 為固定 DeskKit 藍；`FP-23`）
     pub accent_follows_system: bool,
+    /// 「更新速度」：系統數字多久採集一次
+    pub update_rate: UpdateRate,
     /// 是否要求依多螢幕重新排列
     pub reset_layout: bool,
     /// 各小工具獨立更新結果（各自寫回獨立設定檔 `configs/<widget-id>.toml`）
@@ -938,6 +944,8 @@ enum HitId {
     ThemeSeg(usize),
     /// 「強調色」分段（0 跟隨系統、1 DeskKit 藍；`FP-23`）
     AccentSeg(usize),
+    /// 「更新速度」分段（順序同 [`UpdateRate::ALL`]）
+    UpdateRateSeg(usize),
     ToggleLocked,
     ToggleHidden,
     ToggleSonomaFade,
@@ -1596,6 +1604,7 @@ struct ManagerUiState {
     sonoma_fade: bool,
     /// 強調色跟隨 Windows（否則固定 DeskKit 藍；`FP-23`）
     accent_follows_system: bool,
+    update_rate: UpdateRate,
     reset_layout: bool,
     topology_summary: String,
     health_summary: String,
@@ -1659,6 +1668,7 @@ struct ManagerUiState {
     sidebar_widget_pill_y: SpringVal,
     theme_seg_x: SpringVal,
     accent_seg_x: SpringVal,
+    rate_seg_x: SpringVal,
     toggle_locked_anim: SpringVal,
     toggle_hidden_anim: SpringVal,
     toggle_sonoma_anim: SpringVal,
@@ -1945,6 +1955,7 @@ impl ManagerUiState {
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
             accent_follows_system: input.accent_follows_system,
+            update_rate: input.update_rate,
             reset_layout: false,
             topology_summary: input.topology_summary.clone(),
             health_summary: input.health_summary.clone(),
@@ -2004,6 +2015,7 @@ impl ManagerUiState {
                 theme_to_seg_index(input.theme_follows_system, input.theme) as f32,
             ),
             accent_seg_x: SpringVal::new(accent_to_seg_index(input.accent_follows_system)),
+            rate_seg_x: SpringVal::new(update_rate_ui::position(input.update_rate)),
             toggle_locked_anim: SpringVal::new(if input.locked { 1.0 } else { 0.0 }),
             toggle_hidden_anim: SpringVal::new(if input.hidden_all { 1.0 } else { 0.0 }),
             toggle_sonoma_anim: SpringVal::new(if input.sonoma_fade { 1.0 } else { 0.0 }),
@@ -2296,6 +2308,8 @@ impl ManagerUiState {
             .set(theme_to_seg_index(self.theme_follows_system, self.preferred_theme) as f32);
         self.accent_seg_x
             .set(accent_to_seg_index(self.accent_follows_system));
+        self.rate_seg_x
+            .set(update_rate_ui::position(self.update_rate));
         self.toggle_locked_anim
             .set(if self.locked { 1.0 } else { 0.0 });
         self.toggle_hidden_anim
@@ -2391,6 +2405,7 @@ impl ManagerUiState {
             &mut self.content_slide_y,
             &mut self.theme_seg_x,
             &mut self.accent_seg_x,
+            &mut self.rate_seg_x,
         ] {
             spring.snap();
         }
@@ -2444,6 +2459,7 @@ impl ManagerUiState {
         }
         active |= self.theme_seg_x.step(dt, 24.0);
         active |= self.accent_seg_x.step(dt, 24.0);
+        active |= self.rate_seg_x.step(dt, 24.0);
         active |= self.toggle_locked_anim.step(dt, toggle_omega);
         active |= self.toggle_hidden_anim.step(dt, toggle_omega);
         active |= self.toggle_sonoma_anim.step(dt, toggle_omega);
@@ -2543,6 +2559,7 @@ impl ManagerUiState {
             hidden_all: self.hidden_all,
             sonoma_fade: self.sonoma_fade,
             accent_follows_system: self.accent_follows_system,
+            update_rate: self.update_rate,
             reset_layout: self.reset_layout,
             widgets: updates,
             triggered_actions: self.triggered_actions.clone(),
@@ -4640,6 +4657,9 @@ impl WindowRuntime<'_, '_> {
                     self.ui.animating = true;
                     live_changed = true;
                 }
+            }
+            HitId::UpdateRateSeg(idx) => {
+                live_changed = update_rate_ui::choose(&mut self.ui, idx);
             }
             HitId::ThemeSeg(idx) => {
                 if self.ui.system_high_contrast {
@@ -11590,6 +11610,8 @@ unsafe fn paint_tab_packages_and_health(
         y = update_ui::paint_update_rows(page, ui, y)?;
         y += GROUP_GAP;
 
+        y = update_rate_ui::paint_row(page, ui, y)?;
+
         // 通知、情境、堆疊：可收合群組（漸進式揭露，預設收合；復原提示為浮動膠囊不受收合影響）
         y = notify_ui::paint_notify_group(page, ui, y)?;
         y = scene_ui::paint_scenes_group(page, ui, y)?;
@@ -16195,6 +16217,7 @@ mod tests {
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -16662,6 +16685,7 @@ mod tests {
                 hidden_all: false,
                 sonoma_fade: false,
                 accent_follows_system: true,
+                update_rate: UpdateRate::default(),
                 topology_summary: String::new(),
                 health_summary: String::new(),
                 wireless_summary: String::new(),
@@ -16774,6 +16798,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: "已偵測 1 個螢幕：主螢幕 2560×1392 @ 100%".to_string(),
             health_summary: "Handles: 256 · GDI: 0 · USER: 14 · 記憶體: 12.0 MiB（健康）"
                 .to_string(),
@@ -16900,6 +16925,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -17037,6 +17063,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -17087,6 +17114,7 @@ default = "true"
                 hidden_all: false,
                 sonoma_fade: false,
                 accent_follows_system: true,
+                update_rate: UpdateRate::default(),
                 topology_summary: String::new(),
                 health_summary: String::new(),
                 wireless_summary: String::new(),
@@ -17193,6 +17221,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),

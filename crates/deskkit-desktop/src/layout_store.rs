@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
+use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, effective_category_id,
     sanitize_categories, sanitize_font_family,
@@ -205,6 +206,14 @@ pub struct PersistedLayout {
     /// 沒有這個欄位或內容看不懂時一律為 `false`。
     #[serde(default, deserialize_with = "only_true")]
     pub phone_link_battery: bool,
+    /// 「更新速度」：系統數字多久採集一次。沒有這個欄位或內容看不懂時為「標準」。
+    #[serde(default, deserialize_with = "known_rate")]
+    pub update_rate: UpdateRate,
+}
+
+/// 看不懂的更新速度為「標準」，不讓整份檔案失敗。
+fn known_rate<'de, D: serde::Deserializer<'de>>(from: D) -> Result<UpdateRate, D::Error> {
+    Ok(deskkit_common::lenient(from)?.unwrap_or_default())
 }
 
 /// 只有明確寫著 `true` 才算開啟；其他內容不讓整份檔案失敗。
@@ -244,6 +253,7 @@ impl Default for PersistedLayout {
             manager_shelf_size: None,
             try_unverified_batteries: false,
             phone_link_battery: false,
+            update_rate: UpdateRate::default(),
         }
     }
 }
@@ -811,6 +821,27 @@ mod tests {
         let saved = serde_json::to_string(&chosen).expect("serialize");
         let round = parse_and_migrate_layout(&saved).expect("round trip");
         assert!(!round.accent_follows_system);
+    }
+
+    #[test]
+    fn update_rate_defaults_to_standard_and_round_trips() {
+        for old in [
+            r#"{"schema_version": 3, "locked": false, "theme": "light"}"#,
+            r#"{"schema_version": 3, "locked": false, "theme": "light", "update_rate": "warp"}"#,
+            r#"{"schema_version": 3, "locked": false, "theme": "light", "update_rate": 5}"#,
+        ] {
+            let parsed = parse_and_migrate_layout(old).expect("parses");
+            assert_eq!(parsed.update_rate, UpdateRate::Standard, "{old}");
+        }
+        for update_rate in UpdateRate::ALL {
+            let chosen = PersistedLayout {
+                update_rate,
+                ..PersistedLayout::default()
+            };
+            let saved = serde_json::to_string(&chosen).expect("serialize");
+            let round = parse_and_migrate_layout(&saved).expect("round trip");
+            assert_eq!(round.update_rate, update_rate);
+        }
     }
 
     #[test]

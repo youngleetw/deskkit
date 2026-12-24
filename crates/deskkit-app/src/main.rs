@@ -79,6 +79,7 @@ use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_h
 use deskkit_common::widget_config::{
     LoadedWidgetConfig, load_instance_config_state, save_user_edited_widget_config_with_cipher,
 };
+use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
     RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
@@ -2616,13 +2617,11 @@ fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
 /// 啟動整個工作階段共用的背景遙測執行緒（之後只以 [`sync_telemetry_worker`] 就地調整）。
 fn spawn_telemetry_worker_for_widgets(
     widgets: &[ActiveWidget],
+    rate: UpdateRate,
     wireless: WirelessPolicy,
 ) -> TelemetryWorker {
     TelemetryWorker::spawn(TelemetryWorkerConfig {
-        // 更新速度（wave 7）：250ms 為工作執行緒合併計時器下限（`.max(250)`），4Hz 空拍
-        // 仍由各頻道最小採集間隔閘門擋住——沒有快速頻道時採集成本趨近於零
-        period_ms: 250,
-        tolerable_delay_ms: 50,
+        rate,
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
@@ -3074,7 +3073,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
     let mut worker =
-        spawn_telemetry_worker_for_widgets(&widgets, shared_settings::policy(&persisted));
+        spawn_telemetry_worker_for_widgets(
+            &widgets,
+            persisted.update_rate,
+            shared_settings::policy(&persisted),
+        );
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();
@@ -4997,6 +5000,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted.manager_window_dip = Some([w, h]);
                                     }
                                     persisted.manager_shelf_size = Some(res.shelf_size);
+                                    persisted.update_rate = res.update_rate;
+                                    worker.set_rate(res.update_rate);
                                     shared_settings::apply(
                                         &res.shared_settings,
                                         &mut persisted,
@@ -5999,7 +6004,7 @@ fn step_desktop_widgets_frame(
         }
     }
     if refresh_audio_devices(widgets) {
-        worker.trigger_refresh();
+        worker.refresh_volume();
     }
 
     let snap = worker.latest_snapshot();
@@ -6731,6 +6736,7 @@ fn build_manager_input(
         hidden_all,
         sonoma_fade,
         accent_follows_system: persisted.accent_follows_system,
+        update_rate: persisted.update_rate,
         topology_summary: format_topology_summary(monitors),
         health_summary,
         wireless_summary,
@@ -7438,7 +7444,11 @@ fn run_live_benchmark(
     }
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
 
-    let worker = spawn_telemetry_worker_for_widgets(&widgets, WirelessPolicy::default());
+    let worker = spawn_telemetry_worker_for_widgets(
+        &widgets,
+        UpdateRate::default(),
+        WirelessPolicy::default(),
+    );
     // 等待背景遙測執行緒完成首拍熱身（PDH / COM / 藍牙裝置列舉初始化），再開始量測穩態待機 CPU 與 Handle 穩定度
     let warmup_end = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < warmup_end {
@@ -7950,6 +7960,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         hidden_all: false,
         sonoma_fade: false,
         accent_follows_system: deskkit_common::system_prefs::accent_follows_system(),
+        update_rate: UpdateRate::default(),
         topology_summary: format_topology_summary(&preview_monitors),
         health_summary: format!(
             "Handles: {} · GDI: {} · USER: {} · 記憶體: {priv_mib:.1} MiB（健康）",
