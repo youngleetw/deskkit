@@ -9,7 +9,8 @@ use super::compact::{fit_price, narrow_pct, text_width};
 use super::{
     CARD_PADDING_DIP, Entry, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, Quote, SemanticColor,
     StockStyle, StocksWidget, Trend, UiNode, column, detail_row, flush_right, format_pct,
-    format_price, in_session, is_tw_symbol, period_caption, row, small_text, text_node,
+    format_price, in_session, is_tw_symbol, is_us_symbol, period_caption, row, small_text,
+    text_node,
 };
 
 /// 大卡片內容的高度 (DIP)。
@@ -161,12 +162,12 @@ impl StocksWidget {
         }
     }
 
-    /// 這一檔的市場狀態。國定假日無從得知，所以開盤時段內沒有新報價時不說明。
+    /// 這一檔的市場狀態；只說明知道交易時段的台股與美股。國定假日無從得知，所以開盤時段內沒有新報價時不說明。
     pub(crate) fn market_state(entry: &Entry, now_ms: u64) -> Option<&'static str> {
         let quote = entry.quote.as_ref()?;
         let open = if is_tw_symbol(&entry.symbol) {
             in_session(now_ms, 8 * 3600, 9 * 60, 13 * 60 + 30)
-        } else if quote.currency == "USD" {
+        } else if is_us_symbol(&entry.symbol, &quote.currency) {
             // 涵蓋夏令與冬令時間
             in_session(now_ms, 0, 13 * 60 + 30, 21 * 60)
         } else {

@@ -222,6 +222,29 @@ fn is_tw_symbol(symbol: &str) -> bool {
             && code.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// 是否為美股：一般代號（可帶股別，如 `BRK-B`）或美國的指數，而且以美元計價。
+///
+/// 其他以美元計價的商品（加密貨幣 `BTC-USD`、匯率 `EURUSD=X`、期貨 `GC=F`、
+/// 倫敦等交易所的 `.L`…）各有自己的時段，不算在內。
+fn is_us_symbol(symbol: &str, currency: &str) -> bool {
+    const INDICES: [&str; 12] = [
+        "^GSPC", "^DJI", "^IXIC", "^NDX", "^RUT", "^VIX", "^SOX", "^NYA", "^OEX", "^MID", "^DJT",
+        "^DJU",
+    ];
+    if INDICES.contains(&symbol) {
+        return true;
+    }
+    let (ticker, class) = symbol.split_once(['-', '.']).unwrap_or((symbol, "A"));
+    let letters = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_uppercase());
+    // `.` 後面接的多半是交易所（`.L`、`.T`、`.F`、`.V`）：只有 A、B 是股別；`-` 後面至多兩碼
+    let share_class = if symbol.contains('.') {
+        matches!(class, "A" | "B")
+    } else {
+        letters(class) && class.len() <= 2
+    };
+    currency == "USD" && letters(ticker) && ticker.len() <= 5 && share_class
+}
+
 /// 這個代號的市場是否開盤中：台股 09:00–13:35（UTC+8）；美股以 UTC 13:30–21:05 涵蓋夏令與冬令時間。
 fn market_open(symbol: &str, now_ms: u64) -> bool {
     if is_tw_symbol(symbol) {
@@ -1778,6 +1801,44 @@ stocks_live_state = {LIVE}"
         w.on_wakeup(open);
         assert!(!w.on_wakeup(open + 1_000));
         assert!(w.on_wakeup(open + 3_600_000));
+    }
+
+    /// 只有知道交易時段的台股與美股才說「已收盤」；全天或時段不同的商品一律不說明。
+    #[test]
+    fn only_taiwan_and_us_symbols_have_a_market_state() {
+        // 2026-12-12（週六）：台股與美股都休市
+        let saturday = 1_797_040_800_000_u64;
+        let state = |symbol: &str, currency: &str| {
+            let w = widget_with(&format!(
+                "symbols = {symbol}\nstocks_live_state = 1|1|480;{symbol}|x|{currency}|1|1|1|"
+            ));
+            assert!(w.entries[0].quote.is_some(), "{symbol}");
+            StocksWidget::market_state(&w.entries[0], saturday)
+        };
+        for (symbol, currency) in [
+            ("2330", "TWD"),
+            ("6488.TWO", "TWD"),
+            ("^TWII", "TWD"),
+            ("AAPL", "USD"),
+            ("BRK-B", "USD"),
+            ("BRK.B", "USD"),
+            ("^GSPC", "USD"),
+        ] {
+            assert_eq!(state(symbol, currency), Some("已收盤"), "{symbol}");
+        }
+        for (symbol, currency) in [
+            ("BTC-USD", "USD"),
+            ("EURUSD=X", "USD"),
+            ("GC=F", "USD"),
+            ("CSPX.L", "USD"),
+            ("7203.T", "JPY"),
+            ("0700.HK", "HKD"),
+            ("^N225", "JPY"),
+            ("DX-Y.NYB", "USD"),
+            ("SHOP", "CAD"),
+        ] {
+            assert_eq!(state(symbol, currency), None, "{symbol}");
+        }
     }
 
     #[test]
