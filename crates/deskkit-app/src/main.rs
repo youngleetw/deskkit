@@ -1437,9 +1437,18 @@ fn settle_instances(
         return (scenes, notice);
     }
     // 情境（`R-27`）：其他情境用到的額外實例不在啟用清單中，但設定與資料不可被清除
-    let keep = keys_in_use(persisted, &scenes, startup.data_dir);
-    let swept = removal::sweep_removed_instances(&keep, startup.removal_paths);
-    if forget_removed_instance_looks(persisted, &keep) || pruned || !swept.is_empty() {
+    let mut keep = keys_in_use(persisted, &scenes, startup.data_dir);
+    let waiting = persisted.removed_instances.since_ms.clone();
+    let swept = removal::sweep_removed_instances(
+        &keep,
+        persisted,
+        startup.removal_paths,
+        current_unix_ms(),
+    );
+    // 還在保留期限內的副本，外觀與位置也一起留著
+    keep.extend(persisted.removed_instances.since_ms.keys().cloned());
+    let forgotten = forget_removed_instance_looks(persisted, &keep);
+    if forgotten || pruned || waiting != persisted.removed_instances.since_ms {
         tracing::info!(count = swept.len(), "已清除移除的額外實例資料");
         if let Err(err) = persist::save_layout_debounced(startup.layout_path, persisted) {
             tracing::warn!(error = %err, "更新佈局失敗");
@@ -1587,7 +1596,7 @@ fn migration_failed_notice(err: Option<&anyhow::Error>) -> (String, String) {
 }
 
 /// 把右鍵選單的「調整大小」或「從桌面移除」寫入佈局。第一個實例移除只是停用（保留設定）；
-/// 額外的實例移除後就不存在了，它的設定與資料在下次啟動時由 [`sweep_removed_instances`] 清除。
+/// 額外的實例移除後，設定與資料保留 7 天，之後啟動時由 [`removal::sweep_removed_instances`] 清除。
 fn apply_widget_menu_layout_change(
     persisted: &mut PersistedLayout,
     widget_id: &str,
@@ -4768,22 +4777,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::UndoResetLayout => {
                                     if let Some((saved_fp, saved)) = pre_reset_snapshot.take() {
-                                        for (wid, mon_dev, rect) in saved {
-                                            if let Some(w) =
-                                                widgets.iter_mut().find(|w| w.id() == wid)
-                                            {
-                                                if let Some(mon) = monitors
-                                                    .iter()
-                                                    .find(|m| m.device_name == mon_dev)
-                                                    .or_else(|| {
-                                                        find_monitor_for_rect(&monitors, rect)
-                                                    })
-                                                    .or_else(|| monitors.first())
-                                                {
-                                                    move_widget_to(&gpu, w, mon, rect, (0.0, 0.0));
-                                                }
-                                            }
-                                        }
+                                        stack_desktop::move_cards_back(
+                                            &gpu,
+                                            &mut widgets,
+                                            &persisted.smart_stacks,
+                                            &monitors,
+                                            &saved,
+                                        );
                                         if saved_fp != monitor_fp {
                                             // 重設之後換過螢幕：舊位置可能在畫面外，依現在的螢幕調整
                                             let evicted = adapt_widgets_to_monitors(
@@ -5212,19 +5212,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     if res.reset_layout {
                                         pre_reset_snapshot = Some((
                                             monitor_fp.clone(),
-                                            widgets
-                                                .iter()
-                                                .map(|w| {
-                                                    (
-                                                        w.id().to_string(),
-                                                        w.monitor_device.clone(),
-                                                        w.glide.map_or_else(
-                                                            || w.window.screen_rect(),
-                                                            |g| g.target,
-                                                        ),
-                                                    )
-                                                })
-                                                .collect(),
+                                            stack_desktop::card_spots(&widgets),
                                         ));
                                         // 與系統匣「重新排列」一致：暫時不在桌面上的小工具不保留舊位置
                                         persisted.monitor_layouts.remove(&monitor_fp);
@@ -5896,7 +5884,7 @@ fn pending_tray_commands(
 }
 
 /// 重設版面前的螢幕組合，以及每個小工具的 ID、螢幕與位置。
-type ResetSnapshot = (String, Vec<(String, String, RectI32)>);
+type ResetSnapshot = (String, Vec<smart_stack::CardSpot>);
 
 /// 主迴圈與管理中心背景影格處理桌布、螢幕變更時要更新的狀態。
 struct BackdropTargets<'a> {
@@ -6423,7 +6411,7 @@ fn apply_widget_update(
     let package = deskkit_common::package_of(key);
     let primary = package == key;
     if uninstall_ids.iter().any(|id| id == package) {
-        // 其他實例的尺寸與外觀保留到下次啟動（復原時一併放回；之後由啟動時的清理忘掉）
+        // 其他實例的尺寸與外觀保留 7 天（復原時一併放回；之後由啟動時的清理忘掉）
         if primary {
             persisted.widget_tones.remove(key);
             persisted.widget_fonts.remove(key);
@@ -6441,7 +6429,7 @@ fn apply_widget_update(
         }
         persisted.enabled_widgets.push(key.to_string());
     } else if !primary {
-        // 關閉額外的實例就是移除它。設定與資料留到下次啟動才清除（管理中心可在 20 秒內「復原」），
+        // 關閉額外的實例就是移除它。設定與資料保留 7 天才清除（管理中心可在 20 秒內「復原」），
         // 之後配置新實例時也會先清掉同序號的殘留
         return;
     }
@@ -12499,6 +12487,7 @@ fn update_widget_placements(
     persisted
         .monitor_layouts
         .insert(monitor_fp.to_string(), merged);
+    removal::note_enabled_instances(persisted, current_unix_ms());
 }
 
 /// 卡片矩形（螢幕實體像素）換算成存檔用的邏輯網格位置。

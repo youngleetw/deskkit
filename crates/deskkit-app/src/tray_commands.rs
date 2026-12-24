@@ -23,9 +23,10 @@ use super::{
     UNPLACED_RETRY_INTERVAL, USER_ACTION_ICON_QUERY_TIMEOUT, apply_backdrop_command, card_dialogs,
     crash_recovery, effective_theme, host_lifecycle, invalidate_all_widgets, merge_widget_notes,
     notifications, persist, persist_widget_positions, relayout_widgets_multi_monitor, save_status,
-    scenes, sync_all_widget_exclusions, theme_follows_system, usable_monitors, virtual_desktops,
-    wake_all_widgets,
+    scenes, smart_stack, stack_desktop, sync_all_widget_exclusions, theme_follows_system,
+    usable_monitors, virtual_desktops, wake_all_widgets,
 };
+use crate::smart_stack::DeskBefore;
 use crate::widget_menu_host::ManagerRequest;
 
 /// 不由 [`apply_desk_command`] 處理的指令。
@@ -241,6 +242,19 @@ fn reset_layout(t: &mut DeskTargets<'_>) {
     let d = &mut t.desk;
     *d.monitors = usable_monitors();
     *d.monitor_fp = compute_topology_fingerprint(d.monitors);
+    let before = smart_stack::snapshot_rearrange(
+        DeskBefore {
+            monitor_fp: d.monitor_fp.clone(),
+            cards: stack_desktop::card_spots(d.widgets),
+            placements: d
+                .persisted
+                .monitor_layouts
+                .get(d.monitor_fp.as_str())
+                .cloned()
+                .unwrap_or_default(),
+        },
+        &d.persisted.smart_stacks,
+    );
     *d.desktop_icons = d
         .icon_watcher
         .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
@@ -262,6 +276,7 @@ fn reset_layout(t: &mut DeskTargets<'_>) {
         d.widgets,
         d.monitors,
     );
+    stack_desktop::notify_rearranged(d.widgets, t.stack_ops, before);
 }
 
 /// `explorer.exe` 重新啟動：把卡片掛到新的桌面宿主。

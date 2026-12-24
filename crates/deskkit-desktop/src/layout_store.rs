@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io;
@@ -184,6 +184,13 @@ pub struct PersistedLayout {
     /// 分配新序號時都視為仍在使用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_instances: Vec<String>,
+    /// 已從桌面移除、設定與資料還保留一段時間的額外實例（`#n`）
+    #[serde(
+        default,
+        skip_serializing_if = "RemovedInstances::is_empty",
+        deserialize_with = "lenient_or_default"
+    )]
+    pub removed_instances: RemovedInstances,
     /// 最近一次「舊套件整併」的編號：與整併日誌相同時，代表這份版面已是整併後的內容
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_migration: Option<String>,
@@ -201,6 +208,32 @@ pub struct PersistedLayout {
     /// 沒有這個欄位或內容看不懂時一律為 `false`；目前只能直接改設定檔，下次啟動生效。
     #[serde(default, deserialize_with = "only_true")]
     pub try_unverified_batteries: bool,
+}
+
+/// 已移除、等著清除資料的額外實例。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedInstances {
+    /// 看過的最晚系統時間（UNIX ms）。系統時間被往回調時以它記錄，之後調回來才不會提早清除
+    #[serde(default)]
+    pub latest_ms: u64,
+    /// 實例鍵 → 從什麼時候開始計算保留期限（UNIX ms）
+    #[serde(default)]
+    pub since_ms: BTreeMap<String, u64>,
+}
+
+impl RemovedInstances {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 看不懂的內容當成沒有，不讓整份檔案失敗。
+fn lenient_or_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(deskkit_common::lenient(from)?.unwrap_or_default())
 }
 
 /// 只有明確寫著 `true` 才算開啟；其他內容不讓整份檔案失敗。
@@ -235,6 +268,7 @@ impl Default for PersistedLayout {
             widget_font: String::new(),
             widget_fonts: HashMap::new(),
             retained_instances: Vec::new(),
+            removed_instances: RemovedInstances::default(),
             package_migration: None,
             manager_window_dip: None,
             manager_shelf_size: None,

@@ -75,9 +75,9 @@ pub use launcher_shell::{
     launch_vetted, resolve_and_vet, wake_thread,
 };
 pub use layout_store::{
-    LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, default_layout_path,
-    load_layout, load_layout_checked, refresh_backups_after_migration, resolve_effective_theme,
-    save_layout_atomic, serialize_layout, write_layout_bytes,
+    LAYOUT_SCHEMA_VERSION, PersistedLayout, RemovedInstances, SmartStackGroup, WidgetPlacement,
+    default_layout_path, load_layout, load_layout_checked, refresh_backups_after_migration,
+    resolve_effective_theme, save_layout_atomic, serialize_layout, write_layout_bytes,
 };
 pub use monitors::{
     MonitorDescriptor, compute_topology_fingerprint, enumerate_monitors, find_monitor_for_rect,
