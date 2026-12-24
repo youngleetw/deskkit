@@ -230,6 +230,7 @@ pub fn from_wit_batch(
                     percent: d.percent,
                     charging: d.charging,
                     protocol: d.protocol,
+                    details: None,
                 })
                 .collect()
         }),

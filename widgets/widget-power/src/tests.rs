@@ -25,6 +25,7 @@ fn device(name: &str, percent: u8, charging: bool) -> WirelessDeviceBattery {
         percent,
         charging,
         protocol: "BLE".to_string(),
+        details: None,
     }
 }
 

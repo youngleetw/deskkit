@@ -1048,6 +1048,7 @@ fn power() -> Vec<AuditSample> {
         percent,
         charging,
         protocol: "Bluetooth".to_string(),
+        details: None,
     };
     let devices = [
         device(

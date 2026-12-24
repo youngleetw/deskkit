@@ -40,6 +40,7 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
         percent,
         charging,
         protocol: protocol.to_string(),
+        details: None,
     };
     MaskedTelemetryBatch {
         timestamp_ms: now_ms,

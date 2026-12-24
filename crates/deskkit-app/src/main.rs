@@ -10621,6 +10621,7 @@ fn feed_preview_samples(
                 percent: 78,
                 charging: false,
                 protocol: "HID++".to_string(),
+                details: None,
             },
             WirelessDeviceBattery {
                 name: "Keychron K3 Pro".to_string(),
@@ -10628,6 +10629,7 @@ fn feed_preview_samples(
                 percent: 54,
                 charging: true,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             },
             WirelessDeviceBattery {
                 name: "AirPods Pro".to_string(),
@@ -10635,6 +10637,7 @@ fn feed_preview_samples(
                 percent: 12,
                 charging: false,
                 protocol: "BLE".to_string(),
+                details: None,
             },
         ]);
     }

@@ -119,6 +119,9 @@ pub mod refresh;
 /// 卡片尺寸在存檔中的寫法：新增的尺寸不讓舊版本讀不了整份檔案。
 pub mod size_wire;
 
+/// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
+pub mod wireless_details;
+
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
 
@@ -165,6 +168,7 @@ pub use design::{
     concentric_radius, snap_to_4px,
 };
 pub use host_actions::{HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission};
+pub use wireless_details::{BatteryEvidence, BatteryPart, BatteryPartKind, WirelessBatteryDetails};
 
 /// 宿主（`DeskKit` 主程式）版本，與工作區 `[workspace.package] version` 一致；
 /// 用於比對 Manifest 的 `min_host_version`。
@@ -2193,6 +2197,9 @@ pub struct WirelessDeviceBattery {
     /// 偵測協定來源（如 `"Bluetooth"`、`"XInput"`、`"HID++"`），電量不是實測百分比時附有
     /// `;step` 或 `;level`，見 [`Self::precision`] 與 [`Self::source`]
     pub protocol: String,
+    /// 左右耳與充電盒、過時的讀數等細項；沒有細項時為 `None`（WIT 元件目前收不到這個欄位）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<WirelessBatteryDetails>,
 }
 
 /// 無線裝置電量的精確程度。
@@ -3667,6 +3674,7 @@ preferred_interval_ms = 1000
                 percent: 82,
                 charging: false,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             }]),
             gpu: Some(GpuSnapshot {
                 utilization_pct: 33.0,
@@ -3704,6 +3712,7 @@ preferred_interval_ms = 1000
             name: "手把".to_string(),
             percent: 70,
             protocol: "XInput".to_string(),
+            details: None,
             ..WirelessDeviceBattery::default()
         };
         // 沒有標記的舊資料一律是精確百分比
@@ -3741,6 +3750,7 @@ preferred_interval_ms = 1000
                 percent: 82,
                 charging: false,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             }]),
             ..MaskedTelemetryBatch::default()
         };

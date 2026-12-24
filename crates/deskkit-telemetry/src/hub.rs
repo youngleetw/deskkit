@@ -512,6 +512,7 @@ mod tests {
                 percent: 76,
                 charging: false,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             }]);
         }
 
