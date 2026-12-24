@@ -499,6 +499,10 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 `days_in_month`、`weekday_from_days`（0 = 週一）、`parse_date("YYYY-MM-DD")`、`LocalDateTime::day_of_year`、
 `seconds_of_day`。
 
+鬧鐘（`[notifications] style = "alarm"`）只開放給官方小工具：通知會留在畫面上並持續響鈴，宿主把每次的結果以
+`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面，另附下一次時差變動 `host_tz_next=<UNIX ms>;<之後的分鐘數>`。
+其他小工具宣告這個樣式時，manifest 驗證會失敗。
+
 ## 8. `manifest.toml` 完整欄位
 
 ```toml
