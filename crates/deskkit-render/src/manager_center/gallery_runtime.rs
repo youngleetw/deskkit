@@ -414,6 +414,7 @@ pub fn thumb_state_from(result: Result<ManagerThumbnail, String>) -> ThumbState 
             pixels: Some(t.bgra_pixels),
             outset_dip: t.outset_dip * THUMB_SCALE,
             revision: t.revision,
+            sample: t.sample,
         }),
         Err(reason) => ThumbState::Failed(reason),
     }
@@ -461,6 +462,7 @@ pub fn manager_thumbnail_requests(
                         outset_dip: THUMB_OUTSET_DIP,
                         config_values: config.clone(),
                         mode: mode.clone(),
+                        allow_sample: true,
                         known_revision: None,
                         unchanged: false,
                         result: None,
@@ -1213,6 +1215,7 @@ impl WindowRuntime<'_, '_> {
             outset_dip: THUMB_OUTSET_DIP,
             config_values: gallery::config_for_mode(&entry.config_values, want.mode.as_deref()),
             mode: want.mode.clone(),
+            allow_sample: true,
             known_revision,
             unchanged: false,
             result: None,
@@ -1786,6 +1789,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             bgra_pixels: vec![0; 8],
             outset_dip: 16.0,
             revision: 0,
+            sample: false,
         }));
         assert!(matches!(&ok, ThumbState::Ready(img)
             if img.pixels.as_ref().map(Vec::len) == Some(8)

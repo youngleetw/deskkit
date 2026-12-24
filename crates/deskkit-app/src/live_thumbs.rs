@@ -12,7 +12,9 @@
 //! - **沙盒**：每個「套件＋模式」一個暫時性沙盒（KV 只在記憶體、不能發通知），最多 [`MAX_LIVE_SANDBOXES`]
 //!   個；同模式的不同尺寸共用。每秒更新時不會為了重新載入沙盒而擠掉其他看得見的卡片。
 //! - **內容版次**：UI 節點與背景都沒變時回覆 `unchanged`，不繪製、不回讀、不上傳。
-//! - **沒有資料時**：只把真實狀態（未登入、沒有資料）告訴小工具，由它自己畫空狀態；這裡不提供任何示意資料。
+//! - **沒有資料時**：改畫固定的示意內容（[`crate::sample_previews`]），並在回覆中標明
+//!   （[`deskkit_render::ManagerThumbnail::sample`]），由管理中心標示「示意」；真實資料一到就換回即時預覽。示意內容
+//!   只送進這裡的暫時性沙盒，不會到桌面、設定檔、快取或帳號。
 //!
 //! 預覽圖不寫入磁碟：內容可能含行程標題等個人資料，而且一秒後就過期。
 
@@ -39,6 +41,7 @@ use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmCompo
 use deskkit_telemetry::{TelemetryChannel, TelemetryWorker};
 
 use crate::ActiveWidget;
+use crate::sample_previews::{self, REAL_GRACE_MS, Readings, Sample};
 use crate::thumbnails::{Backdrop, RenderFailure, rasterize};
 
 /// 同時保留的沙盒實例上限（每個「套件＋模式」一個）。官方套件共 22 種「套件＋模式」：全部看得見時也不會
@@ -441,7 +444,7 @@ fn has_host_data(config: &BTreeMap<String, String>) -> bool {
 }
 
 /// 股票線路資料中至少有一筆報價（`代號|名稱|幣別|價格|…`）。
-fn has_quote(wire: &str) -> bool {
+pub fn has_quote(wire: &str) -> bool {
     wire.split(';')
         .skip(1)
         .any(|record| record.split('|').nth(3).is_some_and(|p| !p.is_empty()))
@@ -682,7 +685,7 @@ fn read_local(data_dir: &Path, query: LocalQuery) -> LocalAnswer {
     }
 }
 
-/// 組出這張預覽的設定：桌面上或本機已有的真實資料；沒有時如實告知小工具，不補造任何內容。
+/// 組出這張預覽的設定：桌面上或本機已有的真實資料；沒有時如實告知小工具。
 fn preview_config(
     manifest: &WidgetManifest,
     settings: BTreeMap<String, String>,
@@ -775,6 +778,13 @@ impl Rendered {
     }
 }
 
+/// 沙盒顯示的內容；示意內容與真實資料各用一個沙盒，不會混在一起。
+enum Content {
+    Real,
+    /// 已送入的示意內容；還沒送入時為 `None`
+    Sample(Option<Sample>),
+}
+
 /// 一個「套件＋模式」的預覽沙盒。
 struct LiveInstance {
     package: String,
@@ -790,6 +800,7 @@ struct LiveInstance {
     epoch: u64,
     rendered: HashMap<WidgetSize, Rendered>,
     last_used_ms: u64,
+    content: Content,
 }
 
 impl LiveInstance {
@@ -797,6 +808,7 @@ impl LiveInstance {
         wasm_host: &WasmComponentHost,
         pkg: &InstalledWidgetPackage,
         mode: String,
+        sample: bool,
         defaults_dir: &Path,
     ) -> Result<Self, String> {
         let (sandbox, _) =
@@ -815,6 +827,11 @@ impl LiveInstance {
             epoch: 0,
             rendered: HashMap::new(),
             last_used_ms: 0,
+            content: if sample {
+                Content::Sample(None)
+            } else {
+                Content::Real
+            },
         })
     }
 
@@ -867,6 +884,31 @@ impl LiveInstance {
             self.push_config();
             let _ = self.sandbox.take_host_actions();
         }
+    }
+
+    /// 送進示意內容（設定改變或時間太舊時才重新送入）；回傳內容的時間。之後的繪製固定在這個時間，
+    /// 所以每秒確認時內容不變、不會重畫。
+    fn show_sample(
+        &mut self,
+        manifest: &WidgetManifest,
+        settings: &BTreeMap<String, String>,
+        now_ms: u64,
+    ) -> u64 {
+        let shown = match &self.content {
+            Content::Sample(shown) => shown.as_ref(),
+            Content::Real => None,
+        };
+        let at_ms = shown
+            .map(|s| s.at_ms)
+            .filter(|at| now_ms.abs_diff(*at) < sample_previews::REFRESH_MS)
+            .unwrap_or(now_ms);
+        let next = Sample::new(manifest, settings, at_ms);
+        if shown != Some(&next) {
+            next.feed(&mut self.sandbox, &self.mode);
+            self.content = Content::Sample(Some(next));
+            self.epoch += 1;
+        }
+        at_ms
     }
 
     fn push_config(&mut self) {
@@ -939,6 +981,26 @@ const fn opposite_theme(req: &ManagerThumbnailRequest) -> Option<ThemeMode> {
     }
 }
 
+/// 沒有真實資料（`empty`）時要不要換成示意內容。讀數短暫中斷（`momentary`：資料來自遙測，例如換歌）
+/// 時先維持真實的畫面。
+fn shows_sample(
+    last_real_ms: &mut HashMap<(String, String), u64>,
+    content: (&str, &str),
+    empty: bool,
+    momentary: bool,
+    now_ms: u64,
+) -> bool {
+    let key = (content.0.to_string(), content.1.to_string());
+    if !empty {
+        last_real_ms.insert(key, now_ms);
+        return false;
+    }
+    !(momentary
+        && last_real_ms
+            .get(&key)
+            .is_some_and(|at| now_ms.abs_diff(*at) < REAL_GRACE_MS))
+}
+
 /// 沙盒已滿時要擠掉哪一個（`last_used` 為各沙盒最近使用的時間）。
 ///
 /// 每秒更新（`refresh`）不擠掉正在畫面上的沙盒：回傳 `None`，那張卡片這一輪維持原圖，
@@ -978,6 +1040,8 @@ pub struct ThumbnailHost {
     feed: Option<LiveFeed>,
     history: History,
     leases: ChannelLeases,
+    /// 各「套件＋模式」最近一次有真實資料的時間
+    last_real_ms: HashMap<(String, String), u64>,
     /// 背景執行緒最近一次讀到的本機狀態
     local: LocalState,
     probe: LocalProbe,
@@ -1006,6 +1070,7 @@ impl ThumbnailHost {
             feed: None,
             history: History::default(),
             leases: ChannelLeases::default(),
+            last_real_ms: HashMap::new(),
             local: LocalState {
                 // 讀到結果以前不宣稱未登入
                 ai_credentials: deskkit_common::ai_providers::offered_ai_providers()
@@ -1135,6 +1200,30 @@ impl ThumbnailHost {
         }
     }
 
+    /// 宿主手上最新的資料裡，這種內容是否沒有東西可以顯示。讀數還沒到時不下結論（`false`）。
+    fn has_no_data(
+        &self,
+        package: &str,
+        mode: &str,
+        values: &BTreeMap<String, String>,
+        channels: &[TelemetryChannel],
+        readiness: Readiness,
+    ) -> bool {
+        let latest = if readiness == Readiness::Fresh {
+            self.feed.as_ref().map(|f| (&f.telemetry, &f.performance))
+        } else {
+            let trusted = self.history.since(0, channels, &self.leases).last();
+            trusted.map(|(telemetry, performance)| (telemetry, performance))
+        };
+        latest.is_some_and(|(telemetry, performance)| {
+            let readings = Readings {
+                telemetry,
+                performance,
+            };
+            sample_previews::needs_sample(package, mode, values, readings)
+        })
+    }
+
     fn render_package(
         &mut self,
         gpu: &SharedGpuDevice,
@@ -1189,8 +1278,16 @@ impl ThumbnailHost {
                 .filter(|state| settings.iter().all(|(k, v)| state.config.get(k) == Some(v)))
                 .and_then(|state| state.tiles.clone()),
         };
-        let config = preview_config(&pkg.manifest, settings, desktop, &self.local);
-        let Some(index) = self.instance_index(wasm_host, pkg, mode, now_ms, req)? else {
+        let config = preview_config(&pkg.manifest, settings.clone(), desktop, &self.local);
+        let empty = self.has_no_data(pkg.id(), &mode, &config.values, &channels, readiness);
+        let sample = shows_sample(
+            &mut self.last_real_ms,
+            (pkg.id(), &mode),
+            empty,
+            !channels.is_empty(),
+            now_ms,
+        ) && req.allow_sample;
+        let Some(index) = self.instance_index(wasm_host, pkg, (mode, sample), now_ms, req)? else {
             req.unchanged = true;
             return Ok(());
         };
@@ -1198,14 +1295,15 @@ impl ThumbnailHost {
             return Ok(());
         };
         instance.last_used_ms = now_ms;
-        instance.advance(
-            pkg,
-            &config,
-            (&self.history, &self.leases, &channels),
-            now_ms,
-        );
+        let at_ms = if sample {
+            instance.show_sample(&pkg.manifest, &settings, now_ms)
+        } else {
+            let readings = (&self.history, &self.leases, channels.as_slice());
+            instance.advance(pkg, &config, readings, now_ms);
+            now_ms
+        };
         let (nodes, revision) = instance
-            .nodes_for(req, backdrop.signature(), now_ms, &mut self.revisions)
+            .nodes_for(req, backdrop.signature(), at_ms, &mut self.revisions)
             .map_err(RenderFailure::Message)?;
         // 卡片投影的模糊依尺寸與深淺各做一次：趁每秒更新先備好另一個主題，切換主題時才不必等
         if let Some(other) = opposite_theme(req).filter(|_| {
@@ -1229,6 +1327,7 @@ impl ThumbnailHost {
         let mut thumb = rasterize(&mut self.offscreen, gpu, req, nodes, &backdrop)?;
         self.stats.raster_time += began.elapsed();
         thumb.revision = revision;
+        thumb.sample = sample;
         self.device_rebuilds = 0;
         self.stats.rendered += 1;
         req.result = Some(Ok(thumb));
@@ -1255,12 +1354,12 @@ impl ThumbnailHost {
             || self.probe.want(LocalQuery::Audio, now_ms)
     }
 
-    /// 取得（必要時載入）這個「套件＋模式」的沙盒；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
+    /// 取得（必要時載入）這個「套件＋模式」的沙盒（`sample` 為示意內容用的那一個）；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
     fn instance_index(
         &mut self,
         wasm_host: &WasmComponentHost,
         pkg: &InstalledWidgetPackage,
-        mode: String,
+        (mode, sample): (String, bool),
         now_ms: u64,
         req: &ManagerThumbnailRequest,
     ) -> Result<Option<usize>, RenderFailure> {
@@ -1269,11 +1368,11 @@ impl ThumbnailHost {
             i.package != pkg.id()
                 || i.sandbox.manifest().widget.version == pkg.manifest.widget.version
         });
-        if let Some(index) = self
-            .live
-            .iter()
-            .position(|i| i.package == pkg.id() && i.mode == mode)
-        {
+        if let Some(index) = self.live.iter().position(|i| {
+            i.package == pkg.id()
+                && i.mode == mode
+                && matches!(i.content, Content::Sample(_)) == sample
+        }) {
             return Ok(Some(index));
         }
         if let Some((_, reason)) = self
@@ -1290,7 +1389,7 @@ impl ThumbnailHost {
                 None => return Ok(None),
             }
         }
-        match LiveInstance::load(wasm_host, pkg, mode, &self.defaults_dir) {
+        match LiveInstance::load(wasm_host, pkg, mode, sample, &self.defaults_dir) {
             Ok(instance) => {
                 self.live.push(instance);
                 self.stats.sandbox_loads += 1;
@@ -1754,6 +1853,30 @@ mod tests {
             matching_desktop(WEATHER_ID, &settings, &desktop)
                 .is_some_and(|s| s.config.contains_key(WEATHER_STATE_KEY))
         );
+    }
+
+    #[test]
+    fn a_short_gap_keeps_the_real_preview_and_real_data_returns_at_once() {
+        let mut last = HashMap::new();
+        let mut ask = |empty, momentary, now| {
+            shows_sample(
+                &mut last,
+                ("com.deskkit.media", "now-playing"),
+                empty,
+                momentary,
+                now,
+            )
+        };
+        // 開啟時就沒有在播放：立刻顯示示意內容
+        assert!(ask(true, true, 1_000));
+        // 開始播放：立刻換成真實內容
+        assert!(!ask(false, true, 2_000));
+        // 換歌的空檔不閃回示意內容，真的停了才換
+        assert!(!ask(true, true, 2_000 + REAL_GRACE_MS - 1));
+        assert!(ask(true, true, 2_000 + REAL_GRACE_MS));
+        // 宿主回寫的狀態（換城市、登出）沒有空檔可言
+        assert!(!ask(false, false, 9_000));
+        assert!(ask(true, false, 9_001));
     }
 
     #[test]

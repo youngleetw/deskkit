@@ -1,13 +1,14 @@
 //! 小工具預覽的共用繪製，以及預覽圖與版面稽核共用的固定示意資料。
 //!
-//! 管理中心開著時的預覽用真實資料（[`crate::live_thumbs`]）；這裡的示意資料只給 `--render-preview` 與
-//! `--audit-layout`：遙測與裝置清單一律使用 [`demo_telemetry_batch`] / [`demo_performance_batch`]，
+//! 管理中心開著時的預覽用真實資料（[`crate::live_thumbs`]），沒有資料時才用這裡的固定數值組成示意內容
+//! （[`crate::sample_previews`]）。`--render-preview` 與 `--audit-layout`：遙測與裝置清單一律使用 [`demo_telemetry_batch`] / [`demo_performance_batch`]，
 //! 時間固定在 [`DEMO_NOW_MS`]，每次輸出相同。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
 use deskkit_common::{
@@ -284,20 +285,20 @@ pub fn rasterize(
         bgra_pixels: frame.bgra_pixels,
         outset_dip: req.outset_dip,
         revision: 0,
+        sample: false,
     })
 }
 
 /// 餵入示意資料的沙盒與它目前的設定。
 struct DemoInstance {
     package: String,
-    /// 不餵示意資料，只有「沒有資料／未登入」的真實狀態
+    /// 沒有任何真實資料時的樣子：與實機相同，需要資料的內容改用 [`crate::sample_previews`]
     empty: bool,
     sandbox: SandboxedComponentWidget,
     config: BTreeMap<String, String>,
 }
 
 /// `--render-preview` 的縮圖：與實機相同的參數與繪製方式、固定的示意資料，同一組參數只產生一次。
-/// 示意資料只供開發時的預覽圖使用，不會出現在使用者看到的展示架。
 pub struct PreviewThumbnails {
     wasm_host: WasmComponentHost,
     offscreen: OffscreenRenderer,
@@ -336,7 +337,7 @@ impl PreviewThumbnails {
     }
 
     /// `input` 在小工具庫與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
-    /// 與實機上無法載入的套件相同。`empty` 為真時畫各小工具沒有資料的樣子。
+    /// 與實機上無法載入的套件相同。`empty` 為真時畫沒有任何真實資料時的樣子（示意內容）。
     pub fn for_input(
         &mut self,
         gpu: &SharedGpuDevice,
@@ -403,11 +404,15 @@ impl PreviewThumbnails {
             origin_px: (300, 200),
             ..Backdrop::default()
         };
-        rasterize(&mut self.offscreen, gpu, req, &nodes, &backdrop).map_err(|failure| match failure
-        {
-            RenderFailure::DeviceLost => ui_copy::THUMB_RENDER_FAILED.to_string(),
-            RenderFailure::Message(reason) => reason,
-        })
+        let mut thumb =
+            rasterize(&mut self.offscreen, gpu, req, &nodes, &backdrop).map_err(|failure| {
+                match failure {
+                    RenderFailure::DeviceLost => ui_copy::THUMB_RENDER_FAILED.to_string(),
+                    RenderFailure::Message(reason) => reason,
+                }
+            })?;
+        thumb.sample = empty && lacks_data(pkg, &req.config_values);
+        Ok(thumb)
     }
 
     /// 以 `req` 的設定取得 UI 節點（設定改變時重新餵示意資料：部分小工具此時會清掉即時狀態）。
@@ -471,28 +476,43 @@ impl PreviewThumbnails {
     }
 }
 
+/// 剛安裝、什麼都還沒連結的桌機（沒有電池與無線裝置，也沒有在播放）上，這種內容是否沒有資料。
+fn lacks_data(pkg: &InstalledWidgetPackage, config: &BTreeMap<String, String>) -> bool {
+    let telemetry = MaskedTelemetryBatch {
+        battery: None,
+        wireless_devices: None,
+        media: None,
+        ..demo_telemetry_batch(DEMO_NOW_MS)
+    };
+    let mode = config.get(MODE_CONFIG_KEY).map_or("", String::as_str);
+    let readings = crate::sample_previews::Readings {
+        telemetry: &telemetry,
+        performance: &demo_performance_batch(),
+    };
+    crate::sample_previews::needs_sample(pkg.id(), mode, config, readings)
+}
+
 fn feed_demo(
     instance: &mut DemoInstance,
     pkg: &InstalledWidgetPackage,
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
-    if instance.empty {
-        // 這張預覽指定的狀態（例如示範的帳號已經登入）優先
-        let given = |wire: &String| {
-            let key = wire.split_once('=').map_or("", |(key, _)| key.trim());
-            instance.config.contains_key(key)
-        };
-        let mut wires = crate::audit_samples::empty_state_wires(pkg.id());
-        wires.retain(|wire| !given(wire));
-        for wire in &wires {
-            let _ = instance.sandbox.on_config_changed(wire);
-        }
+    if instance.empty && lacks_data(pkg, &instance.config) {
+        let mode = instance
+            .config
+            .get(MODE_CONFIG_KEY)
+            .map_or("", String::as_str);
+        crate::sample_previews::Sample::new(&pkg.manifest, &instance.config, DEMO_NOW_MS)
+            .feed(&mut instance.sandbox, mode);
+        return;
+    }
+    if instance.empty && instance.config.keys().any(|key| key.ends_with("_state")) {
+        // 這張預覽指定了宿主的狀態（例如示範的帳號已經登入）：以它為準
         let _ = instance.sandbox.on_wakeup(DEMO_NOW_MS);
-        // 喚醒時要求的同步以同樣的狀態回覆
-        for wire in &wires {
-            let _ = instance.sandbox.on_config_changed(wire);
-        }
+        let _ = instance
+            .sandbox
+            .on_config_changed(&serialize_config_kv(&instance.config));
         return;
     }
     crate::feed_preview_samples(

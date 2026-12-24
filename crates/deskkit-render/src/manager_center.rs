@@ -107,6 +107,7 @@ mod inline_field;
 mod instances;
 mod keyboard;
 mod list_field;
+mod modal_ticks;
 mod notify_ui;
 mod scene_ui;
 mod search_field;
@@ -167,8 +168,6 @@ const SHADOW_MARGIN_DIP: f32 = 72.0;
 const ANIM_TIMER_ID: usize = 9001;
 /// 一次性的喚醒（不需要逐格重畫、但之後要再看一次的狀態）。
 const WAKE_TIMER_ID: usize = 9005;
-/// 原生系統檔案／資料夾選擇器開啟期間持續推進桌面小工具的計時器（避免時鐘等卡片停住，對應 A1）。
-const DESKTOP_TICK_TIMER_ID: usize = 9002;
 /// 系統偏好／倍率變更遇到 `WindowRuntime` 借用中（重入）時的重試計時器（`FP-23`）：保留「已投遞」
 /// 旗標，稍後再投遞一次，不遺失這次變更，也不會在模態迴圈中忙碌重投。
 const PREFS_RETRY_TIMER_ID: usize = 9004;
@@ -330,6 +329,8 @@ pub struct ManagerThumbnail {
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
     pub revision: u64,
+    /// 這種內容目前沒有真實資料，畫面是固定的示意內容：管理中心在圖片旁標示「示意」
+    pub sample: bool,
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
@@ -355,6 +356,8 @@ pub struct ManagerThumbnailRequest {
     pub config_values: BTreeMap<String, String>,
     /// 展示架選的模式（`None` 為小工具目前的設定；`config_values` 已套用）
     pub mode: Option<String>,
+    /// 沒有真實資料時可以改畫示意內容（圖片旁會標示「示意」）；會出現在桌面上的圖片為 `false`
+    pub allow_sample: bool,
     /// 管理中心已有的同一張縮圖版次（每秒更新時填入）；內容沒變時宿主設 `unchanged`，不重繪也不填 `result`
     pub known_revision: Option<u64>,
     /// 宿主回報內容與 `known_revision` 相同
@@ -687,6 +690,14 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 管理中心開啟期間的背景桌面影格推進（持續執行拖移落點預覽、磁吸自動歸位、彈簧滑移、懸停與遙測更新）
     DesktopTick,
+    /// 詢問桌面上發生、管理中心要跟上的事（右鍵選單的動作、堆疊變更、卡片要求開啟設定頁）。每個影格在
+    /// [`Self::DesktopTick`] 之後詢問，管理中心送出下一次變更前一定已經跟上
+    PollDesktopRequest {
+        /// 現在可以切換頁面；否則宿主保留 [`ManagerDesktopRequest::focus`]，下次再給
+        can_switch: bool,
+        /// 宿主填入
+        request: &'a mut ManagerDesktopRequest,
+    },
     /// 向宿主索取目前桌布的摘要（沒有桌布時為 `0`）；改變時所有縮圖重畫一次
     BackdropSignature(&'a mut u64),
     /// 套件清單改變（安裝、移除或還原）後向宿主索取最新狀態；宿主把新的輸入填入此欄位
@@ -841,6 +852,21 @@ pub enum ManagerHostEvent<'a> {
     AccountCommand(ManagerAccountCommand),
     /// 將文字寫入系統剪貼簿（單一小工具設定頁「複製識別碼」）
     CopyToClipboard(String),
+}
+
+/// 桌面要管理中心跟上的事（[`ManagerHostEvent::PollDesktopRequest`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagerDesktopRequest {
+    /// 桌面上的小工具或它們的尺寸改變了：重新索取清單
+    pub refresh: bool,
+    /// 剛從桌面的右鍵選單移除的小工具（實例鍵）：提供與在管理中心移除時相同的「復原」
+    pub removed: Option<String>,
+    /// 管理中心的「復原」已經沒有意義（例如同一個實例鍵又被使用）
+    pub drop_undo: bool,
+    /// 切到這個小工具的設定頁（實例鍵或 [`MANAGER_FOCUS_APPEARANCE`]）
+    pub focus: Option<String>,
+    /// 把視窗帶到前景
+    pub raise: bool,
 }
 
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
@@ -1130,6 +1156,77 @@ fn take_transient_interaction(ui: &mut ManagerUiState) -> TransientInteraction {
         inline_edit: ui.inline_edit.take(),
         list_edit: ui.list_edit.take(),
         drag_hint: ui.drag_hint,
+    }
+}
+
+impl TransientInteraction {
+    /// 小工具清單改變後，指向某一列的操作改指向同一個實例；它不在清單裡了就結束操作。
+    fn rebase(mut self, rows: &RowMap) -> Self {
+        if rows.unchanged() {
+            return self;
+        }
+        self.press = PressTracker::default();
+        if let Some(mut edit) = self.inline_edit.take() {
+            let row = if edit.scene.is_some() {
+                Some(edit.w_idx)
+            } else {
+                rows.row(edit.w_idx)
+            };
+            if let Some(row) = row {
+                edit.w_idx = row;
+                self.inline_edit = Some(edit);
+            }
+        }
+        if let Some((ToneTarget::Widget(old), kind, track)) = self.dragging_slider {
+            self.dragging_slider = rows
+                .row(old)
+                .map(|row| (ToneTarget::Widget(row), kind, track));
+        }
+        self
+    }
+}
+
+/// 重新整理前後，每一列小工具的對應（以實例鍵為準）。
+struct RowMap(Vec<Option<usize>>);
+
+impl RowMap {
+    fn between(old: &[ManagerWidgetEntry], new: &[ManagerWidgetEntry]) -> Self {
+        Self(
+            old.iter()
+                .map(|o| new.iter().position(|n| n.instance_key == o.instance_key))
+                .collect(),
+        )
+    }
+
+    fn unchanged(&self) -> bool {
+        self.0.iter().enumerate().all(|(i, row)| *row == Some(i))
+    }
+
+    fn row(&self, old: usize) -> Option<usize> {
+        self.0.get(old).copied().flatten()
+    }
+
+    /// 鍵盤焦點的鍵（`nav:<分頁>`、`w<列>:…`）改指向同一個實例；它不在了就沒有焦點。
+    fn focus_key(&self, key: &str) -> Option<String> {
+        if let Some(tab) = key
+            .strip_prefix("nav:")
+            .and_then(|t| t.parse::<usize>().ok())
+        {
+            return match tab.checked_sub(MANAGER_FIRST_WIDGET_TAB) {
+                Some(old) => self
+                    .row(old)
+                    .map(|row| format!("nav:{}", row + MANAGER_FIRST_WIDGET_TAB)),
+                None => Some(key.to_string()),
+            };
+        }
+        let row = key
+            .strip_prefix('w')
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest)));
+        match row {
+            Some((old, rest)) => self.row(old).map(|row| format!("w{row}:{rest}")),
+            None => Some(key.to_string()),
+        }
     }
 }
 
@@ -3108,6 +3205,8 @@ struct ManagerWindowSlot<'a, 'b> {
     /// `SetWindowPos` 之後第二次借用失敗、尚未完成的倍率變更 `(版面, 倍率相同)`；重試時先完成它，
     /// 避免 `zoom_resizing` 卡在 `true`
     pending_zoom_finish: Cell<Option<(DpiLayout, bool)>>,
+    /// 系統的巢狀訊息迴圈（移動、縮放、視窗選單、對話框）期間的影格
+    ticks: modal_ticks::ModalTicks,
     runtime: RefCell<WindowRuntime<'a, 'b>>,
 }
 
@@ -3167,6 +3266,26 @@ impl ManagerWindowSlot<'_, '_> {
             self.pending_zoom_finish.set(Some((layout, same_scale)));
             self.retry_prefs_later(hwnd);
         }
+    }
+}
+
+/// [`WindowRuntime::pump_frame`] 之後、釋放借用才能做的事，以及可以等多久。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrameOutcome {
+    exit_pending: bool,
+    wait_ms: u32,
+    release_capture: bool,
+    raise: bool,
+}
+
+/// 還原（最小化時）並把管理中心帶到前景。呼叫時不可借用 `runtime`（會同步送出 `WM_SIZE` 等訊息）。
+fn raise_manager_window(hwnd: HWND) {
+    // SAFETY: 本執行緒建立的有效視窗。
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -3751,6 +3870,7 @@ impl WindowRuntime<'_, '_> {
             self.ui.active_tab
         };
         self.ui.close_menu();
+        let rows = RowMap::between(&self.ui.widgets, &input.widgets);
         let banner = self.ui.status_banner.take();
         // 安裝完成的回饋（FP-33）：安裝本身就會觸發重新整理，須跨重新整理保留，
         // 否則 `poll_host_task` 設立的回饋會被 `from_input` 抹掉而永遠看不到。
@@ -3772,10 +3892,11 @@ impl WindowRuntime<'_, '_> {
         let consent = self.ui.consent.take();
         // 進行中的操作狀態：與已保留的 `consent`、`inline_hwnd` 一致，重新整理不重置，
         // 避免拖曳中的滑桿、列內改名或同意面板捲動被重置。
-        let interaction = take_transient_interaction(&mut self.ui);
+        let interaction = take_transient_interaction(&mut self.ui).rebase(&rows);
         let sidebar_scroll = self.ui.sidebar_scroll;
         let content_scroll = self.ui.content_scroll;
-        let focus = std::mem::take(&mut self.ui.focus);
+        let mut focus = std::mem::take(&mut self.ui.focus);
+        focus.current = focus.current.take().and_then(|key| rows.focus_key(&key));
         let window_active = self.ui.window_active;
         let query = std::mem::take(&mut self.ui.gallery_query);
         let sidebar_view = self.ui.sidebar_view;
@@ -4080,6 +4201,115 @@ impl WindowRuntime<'_, '_> {
         self.ui.sync_targets();
         self.ui.animating = true;
         true
+    }
+
+    /// 桌面上的變更（右鍵選單、堆疊、情境）與卡片要求開啟的設定頁。回傳 `(需要重畫, 帶到前景)`。
+    fn poll_desktop_request(&mut self) -> (bool, bool) {
+        let mut request = ManagerDesktopRequest::default();
+        // 工作表開著時不換頁：關閉後才切過去
+        let can_switch = self.ui.consent.is_none()
+            && self.ui.scenes.sheet.is_none()
+            && !self.ui.accounts.sheet_open();
+        let _ = (self.on_event)(ManagerHostEvent::PollDesktopRequest {
+            can_switch,
+            request: &mut request,
+        });
+        let ManagerDesktopRequest {
+            refresh,
+            removed,
+            drop_undo,
+            focus,
+            raise,
+        } = request;
+        if drop_undo && self.ui.undo.take().is_some() {
+            clear_expired_undo_banner(&mut self.ui);
+        }
+        if let Some(row) = self.row_of(removed.as_deref()) {
+            self.arm_instance_undo(row);
+        }
+        if refresh {
+            self.refresh_from_host();
+        }
+        let tab = focus.as_deref().and_then(|key| {
+            if key == MANAGER_FOCUS_APPEARANCE {
+                Some(MANAGER_TAB_APPEARANCE)
+            } else {
+                self.row_of(Some(key))
+                    .map(|row| row + MANAGER_FIRST_WIDGET_TAB)
+            }
+        });
+        if let Some(tab) = tab {
+            self.switch_tab(tab);
+        }
+        (refresh || drop_undo || tab.is_some(), raise)
+    }
+
+    /// 實例鍵目前在清單的第幾列。
+    fn row_of(&self, instance_key: Option<&str>) -> Option<usize> {
+        let key = instance_key?;
+        self.ui.widgets.iter().position(|w| w.instance_key == key)
+    }
+
+    /// 對話框要處理的小工具（實例鍵）。
+    fn modal_target(&self, modal: &PendingModal) -> Option<String> {
+        let row = match modal {
+            PendingModal::ActionPrompt { w_idx, .. } => Some(*w_idx),
+            PendingModal::AddCategory { assign_widget } => *assign_widget,
+            _ => None,
+        };
+        row.and_then(|row| self.ui.widgets.get(row))
+            .map(|w| w.instance_key.clone())
+    }
+
+    /// 管理中心開著時的一個影格：推進桌面小工具，再處理宿主送來的狀態、預覽與背景工作。
+    /// `show_manager_center` 的迴圈與系統巢狀迴圈（移動、縮放、視窗選單）共用。
+    fn pump_frame(&mut self, hwnd: HWND) -> FrameOutcome {
+        // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
+        let mut exit_pending = false;
+        let _ = (self.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
+        if exit_pending {
+            return FrameOutcome {
+                exit_pending,
+                ..FrameOutcome::default()
+            };
+        }
+        // 桌面小工具的拖移落點預覽、磁吸歸位、彈簧動畫與遙測刷新
+        let desktop_busy = (self.on_event)(ManagerHostEvent::DesktopTick);
+        let (desktop_changed, raise) = self.poll_desktop_request();
+        self.poll_shelf_drag(hwnd);
+        // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
+        self.poll_install_request();
+        if desktop_changed
+            | self.poll_backdrop()
+            | self.poll_show_updates()
+            | self.poll_host_task()
+            | self.poll_update()
+            | self.expire_undo(Instant::now())
+            | self.poll_stacks(Instant::now())
+            | self.poll_scenes(Instant::now())
+            | self.poll_accounts(hwnd)
+        {
+            self.ui.last_frame = Instant::now();
+            self.redraw(hwnd);
+        }
+        // 縮圖：每格最多 `THUMB_FRAME_BUDGET`，之間回到訊息迴圈（輸入一到就讓出）
+        let thumbs = self.pump_thumbnails(hwnd);
+        let wait_ms = match thumbs {
+            gallery_runtime::ThumbPump::Busy => 0,
+            _ if desktop_busy || self.ui.animating || self.shelf_drag.is_active() => 8,
+            gallery_runtime::ThumbPump::Waiting => {
+                let poll = self.ui.thumb_progress.poll_wait_ms(Instant::now());
+                poll.min(self.refresh_wait_ms())
+            }
+            // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
+            gallery_runtime::ThumbPump::Idle => self.idle_wait_ms().min(self.refresh_wait_ms()),
+        };
+        FrameOutcome {
+            exit_pending: false,
+            wait_ms,
+            release_capture: self.shelf_drag.take_release_capture(),
+            raise,
+        }
     }
 
     /// 有待處理的 `.dkwidget` 安裝要求時切到「系統」並排入審閱（同意面板開著或背景工作進行中時等下一輪）。
@@ -5787,13 +6017,14 @@ pub fn show_manager_center(
     // 以 `ManagerWindowSlot`（無鎖 `edit_colors` + `RefCell<WindowRuntime>`）封裝執行期狀態（A1 / P0-2）：
     // 1. `WM_CTLCOLOREDIT` 無鎖回應，即使同步重入也不會白底黑字閃爍；
     // 2. `manager_wndproc` 永遠只透過 `try_borrow_mut()` 取得唯一可變參考，徹底消除 Rust `&mut` 重入別名風險；
-    // 3. 系統檔案／資料夾／輸入對話框開啟期間由 `DESKTOP_TICK_TIMER_ID` 持續喚醒桌面小工具，時鐘與遙測不凍結。
+    // 3. 系統對話框、視窗移動與縮放期間由 `modal_ticks` 推進影格，桌面小工具與動畫不停住。
     let (init_win_w, init_win_h) = clamp_manager_window_dip(input.window_size_dip);
     let slot = Box::new(ManagerWindowSlot {
         edit_colors: Rc::clone(&edit_colors),
         prefs_dirty: Cell::new(false),
         monitor: Cell::new(0),
         pending_zoom_finish: Cell::new(None),
+        ticks: modal_ticks::ModalTicks::default(),
         runtime: RefCell::new(WindowRuntime {
             gpu,
             presenter: Presenter::Pending,
@@ -6047,9 +6278,12 @@ pub fn show_manager_center(
             let pending_modal = slot.runtime.borrow_mut().pending_modal.take();
             if let Some(modal) = pending_modal {
                 // 桌面暫停中（隱藏、鎖定、睡眠）不必在對話框期間喚醒（`FP-11`）
-                if !slot.runtime.borrow_mut().desktop_paused() {
-                    let _ = SetTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID, 100, None);
+                let paused = slot.runtime.borrow_mut().desktop_paused();
+                if !paused {
+                    slot.ticks.begin(hwnd, modal_ticks::ModalLoop::Dialog);
                 }
+                // 對話框期間可以在桌面上增刪小工具：以實例鍵記住對象，不用當時的索引
+                let modal_target = slot.runtime.borrow().modal_target(&modal);
                 match modal {
                     modal @ (PendingModal::InstallPackage
                     | PendingModal::InstallPackageFile
@@ -6060,12 +6294,9 @@ pub fn show_manager_center(
                             PendingModal::ReviewPath(path) => Some(path),
                             _ => None,
                         };
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(path) = picked {
                             rt.review_install_path(&path);
                         }
@@ -6074,12 +6305,9 @@ pub fn show_manager_center(
                     }
                     PendingModal::ImportFont => {
                         let picked = pick_font_file(hwnd.0 as isize);
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(path) = picked {
                             if rt.apply_import_font_path(&path) {
                                 rt.emit_live_change();
@@ -6090,24 +6318,18 @@ pub fn show_manager_center(
                     }
                     PendingModal::PickListTarget { folder } => {
                         let picked = pick_link_target(hwnd.0 as isize, folder);
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         rt.list_target_picked(hwnd, picked.as_deref());
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
                     }
                     PendingModal::ExportDiagnostics => {
                         let picked = pick_export_folder(hwnd.0 as isize);
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(dir) = picked {
                             let mut error: Option<String> = None;
                             let _ = (rt.on_event)(ManagerHostEvent::ExportDiagnostics {
@@ -6133,14 +6355,12 @@ pub fn show_manager_center(
                             dark_mode,
                         };
                         let raw = prompt_text(&req);
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(text) = raw {
-                            if rt.apply_add_custom_category(assign_widget, &text) {
+                            let row = assign_widget.and(rt.row_of(modal_target.as_deref()));
+                            if rt.apply_add_custom_category(row, &text) {
                                 rt.emit_live_change();
                             }
                         }
@@ -6164,12 +6384,9 @@ pub fn show_manager_center(
                             dark_mode,
                         };
                         let raw = prompt_text(&req);
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(text) = raw {
                             if rt.apply_rename_custom_category(&cat_id, &text) {
                                 rt.emit_live_change();
@@ -6178,7 +6395,7 @@ pub fn show_manager_center(
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
                     }
-                    PendingModal::ActionPrompt { w_idx, action } => {
+                    PendingModal::ActionPrompt { action, .. } => {
                         let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
                         let title = if action.prompt_title.is_empty() {
                             action.label.as_str()
@@ -6193,15 +6410,14 @@ pub fn show_manager_center(
                             dark_mode,
                         };
                         let entered = prompt_text(&req);
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(val) = entered.filter(|s| !s.trim().is_empty()) {
-                            if let Some(widget_id) =
-                                rt.ui.widgets.get(w_idx).map(|e| e.instance_key.clone())
+                            // 對話框期間已從桌面移除：沒有對象可以執行
+                            if let Some(widget_id) = modal_target
+                                .clone()
+                                .filter(|key| rt.row_of(Some(key)).is_some())
                             {
                                 rt.ui.status_banner = Some(format!("已執行「{}」", action.label));
                                 rt.ui.triggered_actions.push(ManagerActionTrigger {
@@ -6223,12 +6439,9 @@ pub fn show_manager_center(
                             &mut *prompt_text,
                             &mut *pick_layout_file,
                         );
-                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-                        if slot.runtime.borrow().done {
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
-                        }
-                        let _ = SetForegroundWindow(hwnd);
-                        let mut rt = slot.runtime.borrow_mut();
+                        };
                         if let Some(result) = result {
                             rt.apply_scene_modal(result);
                         }
@@ -6238,62 +6451,21 @@ pub fn show_manager_center(
                 }
                 continue;
             }
-            let (exit_pending, wait_ms, release_capture) = {
-                let mut runtime = slot.runtime.borrow_mut();
-                // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
-                let mut exit_pending = false;
-                let _ = (runtime.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
-                if exit_pending {
-                    (true, 0, false)
-                } else {
-                    // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
-                    let desktop_busy = (runtime.on_event)(ManagerHostEvent::DesktopTick);
-                    runtime.poll_shelf_drag(hwnd);
-                    // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
-                    runtime.poll_install_request();
-                    if runtime.poll_backdrop()
-                        | runtime.poll_show_updates()
-                        | runtime.poll_host_task()
-                        | runtime.poll_update()
-                        | runtime.expire_undo(Instant::now())
-                        | runtime.poll_stacks(Instant::now())
-                        | runtime.poll_scenes(Instant::now())
-                        | runtime.poll_accounts(hwnd)
-                    {
-                        runtime.ui.last_frame = Instant::now();
-                        runtime.redraw(hwnd);
-                    }
-                    // 縮圖：每格最多 `THUMB_FRAME_BUDGET`，之間回到上面處理訊息（輸入一到就讓出）
-                    let thumbs = runtime.pump_thumbnails(hwnd);
-                    let wait = match thumbs {
-                        gallery_runtime::ThumbPump::Busy => 0,
-                        _ if desktop_busy
-                            || runtime.ui.animating
-                            || runtime.shelf_drag.is_active() =>
-                        {
-                            8
-                        }
-                        gallery_runtime::ThumbPump::Waiting => {
-                            let poll = runtime.ui.thumb_progress.poll_wait_ms(Instant::now());
-                            poll.min(runtime.refresh_wait_ms())
-                        }
-                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
-                        gallery_runtime::ThumbPump::Idle => {
-                            runtime.idle_wait_ms().min(runtime.refresh_wait_ms())
-                        }
-                    };
-                    (false, wait, runtime.shelf_drag.take_release_capture())
-                }
-            };
+            // 巢狀迴圈已結束而沒有收到結束訊息：計時器不留到外面
+            slot.ticks.end(hwnd);
+            let frame = slot.runtime.borrow_mut().pump_frame(hwnd);
             // 拖移由宿主或 Esc 結束：釋放借用後才放開滑鼠擷取
-            if release_capture {
+            if frame.release_capture {
                 shelf_drag::release_own_capture(hwnd);
             }
-            if exit_pending {
+            if frame.exit_pending {
                 skip_exit_animation = true;
                 break;
             }
-            let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            if frame.raise {
+                raise_manager_window(hwnd);
+            }
+            let _ = MsgWaitForMultipleObjects(None, false, frame.wait_ms, QS_ALLINPUT);
         }
 
         let play_exit = {
@@ -6302,7 +6474,7 @@ pub fn show_manager_center(
                 let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                 runtime.timer_running = false;
             }
-            let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+            slot.ticks.end(hwnd);
             // 拖移中關閉（Alt+F4、系統匣結束）：先收掉分身並恢復不透明，再播退場動畫
             runtime.cancel_shelf_drag(hwnd, ManagerDragCancel::Closed);
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
@@ -7232,6 +7404,11 @@ unsafe extern "system" fn manager_wndproc(
                 return res;
             }
         }
+        // 系統的移動、縮放與視窗選單有自己的訊息迴圈，`show_manager_center` 的迴圈在那期間不會執行：
+        // 由計時器與移動訊息推進影格，桌面小工具與預覽照常更新
+        if slot.on_modal_loop_message(hwnd, msg, wparam, lparam) {
+            return LRESULT(0);
+        }
         // 未處理的訊息（含 `WM_NCLBUTTONDOWN`/`WM_SYSCOMMAND` 等會進入系統模態移動／縮放迴圈的訊息）
         // 不借用 `slot.runtime` 直接轉交 `DefWindowProcW`，確保重入的 `WM_WINDOWPOSCHANGED`/`WM_SIZE`
         // 永遠可正常同步陰影與版面（徹底修正 A15）。
@@ -7493,10 +7670,6 @@ unsafe extern "system" fn manager_wndproc(
                 WM_TIMER if wparam.0 == PREFS_RETRY_TIMER_ID => {
                     let _ = KillTimer(Some(hwnd), PREFS_RETRY_TIMER_ID);
                     let _ = PostMessageW(Some(hwnd), WM_SYSTEM_PREFS_CHANGED, WPARAM(0), LPARAM(0));
-                    Some(LRESULT(0))
-                }
-                WM_TIMER if wparam.0 == DESKTOP_TICK_TIMER_ID => {
-                    let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
                     Some(LRESULT(0))
                 }
                 WM_MOUSEWHEEL => {
@@ -16802,6 +16975,361 @@ default = "true"
         }
     }
 
+    /// 管理中心視窗的執行期狀態（沒有畫面、不建立任何視窗）。
+    fn stub_slot<'a, 'b>(
+        gpu: &'a SharedGpuDevice,
+        ui: ManagerUiState,
+        on_event: &'b mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
+    ) -> ManagerWindowSlot<'a, 'b> {
+        let edit_colors = Rc::new(EditColorTable::default());
+        ManagerWindowSlot {
+            edit_colors: Rc::clone(&edit_colors),
+            prefs_dirty: Cell::new(false),
+            monitor: Cell::new(0),
+            pending_zoom_finish: Cell::new(None),
+            ticks: modal_ticks::ModalTicks::default(),
+            runtime: RefCell::new(WindowRuntime {
+                gpu,
+                presenter: Presenter::Pending,
+                shadow_hwnd: None,
+                metrics: HostMetrics {
+                    card_width: MANAGER_WIDTH_DIP,
+                    card_height: MANAGER_HEIGHT_DIP,
+                    margin: SHADOW_MARGIN_DIP,
+                    radius: MANAGER_RADIUS_DIP,
+                    scale: 1.0,
+                },
+                ui,
+                dpi_scale: 1.0,
+                ui_zoom: 1.0,
+                zoom_resizing: false,
+                on_event,
+                edit_colors,
+                resizing: false,
+                shadow_dirty: false,
+                tracking_mouse: false,
+                timer_running: false,
+                stale_while_hidden: false,
+                accepted: false,
+                done: false,
+                want_material: false,
+                shadow_alpha: 0.36,
+                uia: None,
+                search: None,
+                inline_field: None,
+                pending_window_cmd: None,
+                pending_modal: None,
+                thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+                shelf_drag: shelf_drag::ShelfDrag::default(),
+            }),
+        }
+    }
+
+    fn widget_entry_stub() -> ManagerWidgetEntry {
+        let manifest = WidgetManifest::from_toml_str(
+            "[widget]\nid = \"com.example.a\"\nname = \"A\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+        )
+        .expect("manifest");
+        ManagerWidgetEntry {
+            instance_key: manifest.widget.id.clone(),
+            instance_index: 1,
+            manifest,
+            source: PackageSource::UserInstalled,
+            enabled: false,
+            selected_size: WidgetSize::Small2x2,
+            config_values: BTreeMap::new(),
+            status_note: None,
+            load_failed: false,
+            safe_mode_paused: false,
+            card_changed_settings: Vec::new(),
+            content_tag: String::new(),
+            tone_override: None,
+            category_id: "other".to_string(),
+            font_override: None,
+        }
+    }
+
+    /// 以真正的視窗程序處理訊息、但從不顯示的管理中心視窗。
+    struct HiddenManager(HWND);
+
+    impl HiddenManager {
+        fn new(slot: &ManagerWindowSlot<'_, '_>) -> Self {
+            register_manager_class();
+            // SAFETY: `slot` 由測試持有到視窗銷毀之後；視窗沒有 `WS_VISIBLE`，也從不呼叫 `ShowWindow`。
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    MANAGER_CLASS,
+                    w!("DeskKit test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    200,
+                    200,
+                    None,
+                    None,
+                    GetModuleHandleW(None).ok().map(Into::into),
+                    Some(std::ptr::from_ref(slot).cast()),
+                )
+            }
+            .expect("hidden window");
+            Self(hwnd)
+        }
+
+        fn send(&self, msg: u32) {
+            // SAFETY: 有效視窗；同步送到同一執行緒的視窗程序。
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.0, msg, None, None);
+            }
+        }
+
+        /// 模擬系統巢狀迴圈：只取訊息與分派，不執行管理中心自己的迴圈。
+        fn system_loop(for_ms: u64) {
+            let end = Instant::now() + Duration::from_millis(for_ms);
+            let mut msg = MSG::default();
+            while Instant::now() < end {
+                // SAFETY: 標準訊息排空；只處理這個測試執行緒的訊息。
+                unsafe {
+                    while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&raw const msg);
+                    }
+                    let _ = MsgWaitForMultipleObjects(None, false, 5, QS_ALLINPUT);
+                }
+            }
+        }
+    }
+
+    impl Drop for HiddenManager {
+        fn drop(&mut self) {
+            // SAFETY: 先中斷視窗程序對 `slot` 的使用再銷毀視窗。
+            unsafe {
+                SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_desktop_keeps_ticking_inside_the_system_move_and_menu_loops() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_MOVING,
+        };
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let ui = ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_PACKAGES);
+        let ticks = Cell::new(0_u32);
+        let updates = Cell::new(0_u32);
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            match event {
+                // 桌面上有動畫
+                ManagerHostEvent::DesktopTick => {
+                    ticks.set(ticks.get() + 1);
+                    true
+                }
+                ManagerHostEvent::QueryUpdate(..) => {
+                    updates.set(updates.get() + 1);
+                    false
+                }
+                _ => false,
+            }
+        };
+        let slot = stub_slot(&gpu, ui, &mut on_event);
+        let window = HiddenManager::new(&slot);
+        // 平常沒有計時器：巢狀迴圈以外不會多醒來
+        HiddenManager::system_loop(60);
+        assert_eq!(ticks.get(), 0);
+
+        for (enter, exit) in [
+            (WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE),
+            (WM_ENTERMENULOOP, WM_EXITMENULOOP),
+        ] {
+            ticks.set(0);
+            updates.set(0);
+            window.send(enter);
+            HiddenManager::system_loop(400);
+            assert!(ticks.get() >= 8, "動畫的節奏，只有 {} 格", ticks.get());
+            assert!(updates.get() >= 8, "管理中心自己的狀態也照常處理");
+            window.send(exit);
+            let after = ticks.get();
+            HiddenManager::system_loop(60);
+            assert_eq!(ticks.get(), after, "放開後計時器立即移除");
+        }
+
+        // 滑鼠訊息塞滿佇列時計時器輪不到：移動訊息本身也推進影格，但不會每則都跑
+        window.send(WM_ENTERSIZEMOVE);
+        ticks.set(0);
+        window.send(WM_MOVING);
+        window.send(WM_MOVING);
+        assert_eq!(ticks.get(), 1);
+        window.send(WM_EXITSIZEMOVE);
+
+        // 影格進行中（借用中）重入：略過，不 panic
+        window.send(WM_ENTERSIZEMOVE);
+        ticks.set(0);
+        {
+            let _busy = slot.runtime.borrow_mut();
+            window.send(WM_MOVING);
+            assert_eq!(ticks.get(), 0);
+        }
+        window.send(WM_EXITSIZEMOVE);
+    }
+
+    #[test]
+    fn a_dialog_ticks_only_the_desktop() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let ui = ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_PACKAGES);
+        let ticks = Cell::new(0_u32);
+        let polls = Cell::new(0_u32);
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            match event {
+                ManagerHostEvent::DesktopTick => ticks.set(ticks.get() + 1),
+                ManagerHostEvent::PollDesktopRequest { .. } => polls.set(polls.get() + 1),
+                _ => {}
+            }
+            matches!(event, ManagerHostEvent::DesktopTick)
+        };
+        let slot = stub_slot(&gpu, ui, &mut on_event);
+        let window = HiddenManager::new(&slot);
+        slot.ticks.begin(window.0, modal_ticks::ModalLoop::Dialog);
+        HiddenManager::system_loop(200);
+        slot.ticks.end(window.0);
+        assert!(ticks.get() >= 4);
+        assert_eq!(polls.get(), 0, "清單等對話框關閉、結果套用之前才更新");
+    }
+
+    #[test]
+    fn rows_follow_their_instance_when_the_desktop_list_changes() {
+        let entry = |key: &str| {
+            let mut e = widget_entry_stub();
+            e.instance_key = key.to_string();
+            e
+        };
+        let old = [entry("a"), entry("a#2"), entry("b")];
+        let rows = RowMap::between(&old, &[entry("a"), entry("b")]);
+        assert!(!rows.unchanged());
+        assert_eq!(
+            (rows.row(0), rows.row(1), rows.row(2), rows.row(9)),
+            (Some(0), None, Some(1), None)
+        );
+        // 焦點跟著小工具走，不會變成另一個的「移除」
+        assert_eq!(
+            rows.focus_key("w2:row:remove").as_deref(),
+            Some("w1:row:remove")
+        );
+        assert_eq!(rows.focus_key("w1:row:remove"), None);
+        assert_eq!(rows.focus_key("nav:5").as_deref(), Some("nav:4"));
+        assert_eq!(rows.focus_key("nav:1").as_deref(), Some("nav:1"));
+        assert_eq!(rows.focus_key("welcome").as_deref(), Some("welcome"));
+        assert!(RowMap::between(&old, &old).unchanged());
+
+        // 正在編輯的欄位：同一個小工具繼續，已移除的收起
+        let editing = |w_idx| {
+            let mut ui =
+                ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_PACKAGES);
+            ui.inline_edit = Some(InlineEditState {
+                w_idx,
+                key: "city".to_string(),
+                sensitive: false,
+                revealed: false,
+                draft: "台北".to_string(),
+                field_rect: None,
+                scene: None,
+            });
+            take_transient_interaction(&mut ui)
+                .rebase(&rows)
+                .inline_edit
+                .map(|e| e.w_idx)
+        };
+        assert_eq!(editing(2), Some(1));
+        assert_eq!(editing(1), None);
+    }
+
+    /// 桌面上移除、開啟設定與工作表開著時的處理。
+    #[test]
+    fn desktop_requests_update_the_list_the_undo_and_the_page() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let input = |keys: &[&str]| {
+            let mut input = manager_input_stub();
+            input.widgets = keys
+                .iter()
+                .map(|key| {
+                    let mut e = widget_entry_stub();
+                    e.instance_key = (*key).to_string();
+                    e.enabled = true;
+                    e
+                })
+                .collect();
+            input
+        };
+        // 正在看「b」的設定頁時，從桌面移除「a#2」
+        let before = input(&["a", "a#2", "b"]);
+        let after = input(&["a", "b"]);
+        let ui = ManagerUiState::from_input(&before, false, MANAGER_FIRST_WIDGET_TAB + 2);
+        let next = RefCell::new(ManagerDesktopRequest {
+            refresh: true,
+            removed: Some("a#2".to_string()),
+            ..ManagerDesktopRequest::default()
+        });
+        let could_switch = Cell::new(false);
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            match event {
+                ManagerHostEvent::PollDesktopRequest {
+                    can_switch,
+                    request,
+                } => {
+                    could_switch.set(can_switch);
+                    *request = next.take();
+                }
+                ManagerHostEvent::Refresh(slot) => *slot = Some(after.clone()),
+                _ => {}
+            }
+            false
+        };
+        let slot = stub_slot(&gpu, ui, &mut on_event);
+        let mut rt = slot.runtime.borrow_mut();
+        assert_eq!(rt.poll_desktop_request(), (true, false));
+        assert!(could_switch.get());
+        assert_eq!(rt.ui.widgets.len(), 2);
+        assert_eq!(
+            rt.ui.active_tab,
+            MANAGER_FIRST_WIDGET_TAB + 1,
+            "仍在 b 的頁面"
+        );
+        assert_eq!(
+            rt.ui.undo.as_ref().map(|u| u.widget_id.as_str()),
+            Some("a#2")
+        );
+        // 之後送出的變更不含已移除的實例
+        assert!(
+            rt.ui
+                .to_result()
+                .widgets
+                .iter()
+                .all(|w| w.widget_id != "a#2")
+        );
+
+        // 沒有事情：不重畫、不改變
+        assert_eq!(rt.poll_desktop_request(), (false, false));
+
+        // 選單的「設定」：切到那一頁並帶到前景
+        next.replace(ManagerDesktopRequest {
+            focus: Some("a".to_string()),
+            raise: true,
+            ..ManagerDesktopRequest::default()
+        });
+        assert_eq!(rt.poll_desktop_request(), (true, true));
+        assert_eq!(rt.ui.active_tab, MANAGER_FIRST_WIDGET_TAB);
+
+        // 已不存在的小工具：留在原來的頁面
+        next.replace(ManagerDesktopRequest {
+            focus: Some("gone".to_string()),
+            drop_undo: true,
+            ..ManagerDesktopRequest::default()
+        });
+        let _ = rt.poll_desktop_request();
+        assert_eq!(rt.ui.active_tab, MANAGER_FIRST_WIDGET_TAB);
+        assert!(rt.ui.undo.is_none());
+    }
+
     #[test]
     fn collapsed_groups_survive_refresh_from_host() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP device");
@@ -16853,6 +17381,7 @@ default = "true"
             prefs_dirty: Cell::new(false),
             monitor: Cell::new(0),
             pending_zoom_finish: Cell::new(None),
+            ticks: modal_ticks::ModalTicks::default(),
             runtime: RefCell::new(runtime),
         };
         // 展開「情境」（預設收合），其餘維持預設

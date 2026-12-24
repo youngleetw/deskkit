@@ -294,6 +294,8 @@ AI 代理在產出或修改任何程式碼時，**絕對不可出現以下特徵
 | **錯誤降級** | 保留舊資料＋標記「已 N 天未更新／無法取得」；不閃退、不空白 | `stocks`：`last_failed` →「無法取得報價」、stale →「已 N 天未更新」；`time` 行事曆的 `SyncStatus::Failed` |
 | **尺寸變體** | manifest 宣告的每個尺寸都是獨立完整版面；代碼分支與 manifest 一致 | 全部 10 個（`--audit-layout --audit-strict` 檢查） |
 
+上表規定桌面上的卡片。管理中心的預覽在沒有資料時改用標示「示意」的示意內容，規則見 `DESIGN_LANGUAGE.md` 的「誠實空狀態」。
+
 更新頻率規則（效能面）：
 - 畫面每分鐘才變 → `on_wakeup` 尾端 `host_request_wakeup(下一個整分)`。
 - 內容沒變 → 回傳 `false`（比對「顯示值」而非原始值）。

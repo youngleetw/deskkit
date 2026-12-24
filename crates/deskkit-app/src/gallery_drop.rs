@@ -450,6 +450,8 @@ impl GalleryDrop {
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             config_values: look.config.clone(),
             mode: look.mode.clone(),
+            // 這張圖會畫在桌面上：不用示意內容
+            allow_sample: false,
             known_revision: picture.revision,
             unchanged: false,
             result: None,
@@ -980,6 +982,7 @@ mod tests {
             bgra_pixels: vec![0; 64],
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             revision,
+            sample: false,
         };
         let mut desk = Desk::new();
         assert!(desk.drop.picture_due(desk.now, ThemeMode::Dark).is_none());
@@ -988,6 +991,7 @@ mod tests {
             .drop
             .picture_due(desk.now, ThemeMode::Light)
             .expect("the first picture is due at once");
+        assert!(!request.allow_sample, "示意內容不出現在桌面上");
         assert!((request.pixels_per_dip - 1.0).abs() < f32::EPSILON);
         assert_eq!(request.theme, ThemeMode::Light);
         assert_eq!(request.known_revision, None);

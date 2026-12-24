@@ -36,6 +36,7 @@ mod perf_report;
 mod persist;
 mod policy;
 mod removal;
+mod sample_previews;
 mod save_status;
 mod scenes;
 mod smart_stack;
@@ -47,6 +48,7 @@ mod thumbnails;
 mod updater;
 mod virtual_desktops;
 mod wake_plan;
+mod widget_menu_host;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -82,25 +84,24 @@ use deskkit_desktop::{
     DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId,
     PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
     SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
-    WidgetMenuSpec, WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd,
-    WindowsDpapiCipher, accessible_button_name, attach_parent_console, build_accessible_summary,
-    build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
-    default_layout_path, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
-    enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
-    install_crash_diagnostics_hook, install_unhandled_exception_filter, is_desktop_foreground,
-    is_monitor_covered_by_fullscreen, is_standalone_console, is_system_high_contrast,
-    is_system_light_theme, load_layout_checked, locate_desktop_shell, lock_workstation,
-    monitor_id_for_window, notify_running_instance, notify_running_instance_install,
-    open_folder_in_explorer, open_safe_external_uri, open_task_manager,
-    open_windows_startup_settings, pick_folder_dialog_owned, pick_font_file_dialog,
-    pick_launch_target_dialog, pick_package_file_dialog, pick_package_folder_dialog_owned,
-    plan_drag_end_z_order, plan_drag_start_z_order, primary_monitor_work_area,
-    pump_pending_messages, query_autostart, query_desktop_icon_layout,
+    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, WindowsDpapiCipher,
+    accessible_button_name, attach_parent_console, build_accessible_summary, claim_single_instance,
+    compute_topology_fingerprint, default_layout_path, enable_per_monitor_dpi_v2,
+    enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
+    find_monitor_for_rect, format_topology_summary, install_crash_diagnostics_hook,
+    install_unhandled_exception_filter, is_desktop_foreground, is_monitor_covered_by_fullscreen,
+    is_standalone_console, is_system_high_contrast, is_system_light_theme, load_layout_checked,
+    locate_desktop_shell, lock_workstation, monitor_id_for_window, notify_running_instance,
+    notify_running_instance_install, open_folder_in_explorer, open_safe_external_uri,
+    open_task_manager, open_windows_startup_settings, pick_folder_dialog_owned,
+    pick_font_file_dialog, pick_launch_target_dialog, pick_package_file_dialog,
+    pick_package_folder_dialog_owned, plan_drag_end_z_order, plan_drag_start_z_order,
+    primary_monitor_work_area, pump_pending_messages, query_autostart, query_desktop_icon_layout,
     query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
     register_application_restart, register_ui_thread, request_running_instance_quit,
     resolve_effective_theme, sample_process_health, set_autostart, show_error_dialog,
-    show_note_input_dialog, show_widget_context_menu, spawn_waking_relay, wait_for_dwm_vsync,
-    wait_for_instance_exit, wait_for_ui_event, write_clipboard_text,
+    show_note_input_dialog, spawn_waking_relay, wait_for_dwm_vsync, wait_for_instance_exit,
+    wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
@@ -1299,91 +1300,6 @@ fn effective_theme(opts: &CliOptions, persisted: &PersistedLayout) -> ThemeMode 
 /// 系統匣選單是否勾選「自動（跟隨系統）」。
 const fn theme_follows_system(opts: &CliOptions, persisted: &PersistedLayout) -> bool {
     opts.theme_explicit.is_none() && persisted.theme_follows_system
-}
-
-/// 取出小工具卡片上的右鍵要求並顯示選單；回傳被右鍵的小工具 ID 與使用者選的指令。
-fn poll_widget_context_menu(
-    widgets: &mut [ActiveWidget],
-    registry: &PackageRegistry,
-    persisted: &PersistedLayout,
-    configs_dir: &Path,
-    (locked, stack_undo): (bool, (Option<stack_ops::LastUndo>, &[String])),
-) -> Option<(String, WidgetMenuCommand, Vec<String>)> {
-    let mut request = None;
-    for (idx, w) in widgets.iter_mut().enumerate() {
-        if let Some(point) = w.window.take_context_menu_request() {
-            request.get_or_insert((idx, point));
-        }
-    }
-    let (idx, (x, y)) = request?;
-    let w = widgets.get(idx)?;
-    let widget = &w.pkg.manifest.widget;
-    let can_duplicate = instance_count_of(persisted, w.package_id())
-        < usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
-    let name = w.display_name();
-    // 選單裡要從好幾個之中挑一個：同名的加上分辨文字
-    let name_of = |key: &str| desktop_name(registry, persisted, configs_dir, key);
-    let stack_index = smart_stack::stack_index_of(&persisted.smart_stacks, w.id());
-    let stack = stack_index.map(|i| persisted.smart_stacks[i].auto_rotate);
-    // 堆疊成員（「顯示 ▸」子選單）與成員不支援的尺寸（整組改尺寸時變灰並註明是誰）
-    let available = if stack_index.is_some() {
-        stack_desktop::available_instance_keys(registry, persisted)
-    } else {
-        Vec::new()
-    };
-    let mut stack_members: Vec<(String, bool)> = Vec::new();
-    let mut size_blockers: Vec<(WidgetSize, String)> = Vec::new();
-    let mut stack_current = 0;
-    if let Some(i) = stack_index {
-        for (pos, key) in persisted.smart_stacks[i].widget_ids.iter().enumerate() {
-            if key == w.id() {
-                stack_current = pos;
-            }
-            let pkg =
-                deskkit_common::InstanceKey::parse(key).and_then(|k| registry.get(k.package()));
-            let member_name = name_of(key);
-            if let Some(p) = pkg {
-                for &size in &widget.sizes {
-                    if !p.manifest.widget.sizes.contains(&size)
-                        && !size_blockers.iter().any(|(s, _)| *s == size)
-                    {
-                        size_blockers.push((size, member_name.clone()));
-                    }
-                }
-            }
-            stack_members.push((member_name, available.iter().any(|a| a == key)));
-        }
-    }
-    let candidates = stack_menu_candidates(widgets, &persisted.smart_stacks, idx, &name_of);
-    let stack_names: Vec<(String, bool)> = candidates
-        .iter()
-        .map(|(_, name, stacked)| (name.clone(), *stacked))
-        .collect();
-    let entries = build_widget_menu_entries(&WidgetMenuSpec {
-        widget_name: &name,
-        can_refresh: w.pkg.manifest.refresh_action(&w.config_values).is_some(),
-        sizes: &widget.sizes,
-        current: w.size,
-        can_rearrange: !locked,
-        can_duplicate,
-        stack_auto_rotate: stack,
-        stack_members: &stack_members,
-        stack_current,
-        size_blockers: &size_blockers,
-        stack_candidates: &stack_names,
-        // 「復原…」只列在堆疊中的卡片與這個操作涉及的卡片（例如剛解散、移出的成員）
-        stack_undo: stack_ops::menu_undo_label(
-            stack_undo.0,
-            stack.is_some(),
-            stack_undo.1.iter().any(|k| k == w.id()),
-        ),
-    });
-    let command = show_widget_context_menu(w.window.hwnd(), &entries, x, y)?;
-    Some((
-        w.id().to_string(),
-        command,
-        candidates.into_iter().map(|(key, ..)| key).collect(),
-    ))
 }
 
 /// 把啟用清單中舊版的 stem（`widget_system_usage`）換成對應的套件 ID。回傳是否有改變。
@@ -3205,6 +3121,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
     let mut open_manager_on_start =
         opts.open_manager || (is_first_run && opts.duration_secs.is_none() && !opts.benchmark);
+    // 小工具的右鍵選單（在自己的執行緒上顯示；管理中心開啟前後是同一個）
+    let mut widget_menu = widget_menu_host::WidgetMenuHost::default();
     // 右鍵選單「設定此小工具」要直接開啟的設定頁
     let mut manager_focus: Option<String> = None;
     // 等待使用者確認的安裝（同意面板開啟中）
@@ -3511,27 +3429,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             });
         }
 
-        // 啟動器（`BW-10`）：背景取得的系統圖示、無法開啟的提示與「其他 N 個」（開啟設定）
-        let (launcher_notices, launcher_configure) =
-            launcher_host::poll(&mut widgets, &configs_dir);
-        for notice in launcher_notices {
-            stack_desktop::notify_launcher(&widgets, &mut stack_ops, notice);
-        }
-        if let Some(widget_id) = launcher_configure {
-            manager_focus = Some(widget_id);
-            open_manager_on_start = true;
-        }
-
-        // 剛中斷連結的帳號：同一個套件的每一個小工具都放掉存過的密碼
-        accounts::apply_cleared(&mut widgets);
-
-        // 卡片上的登入要先說明，或要新增帳號：開啟那張卡片的設定頁
-        if let Some(widget_id) = accounts::requested_page() {
-            manager_focus = Some(widget_id);
-            open_manager_on_start = true;
-        }
-
-        // 小工具通知（`FP-34`）：送出到期的排程；使用者點了通知時顯示那個小工具（或在管理中心開啟它）
+        // 小工具通知（`FP-34`）：送出到期的排程
         notifier.tick(notifications::NotifyTick {
             now_ms: current_unix_ms(),
             registry: &registry,
@@ -3539,163 +3437,60 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             configs_dir: &configs_dir,
             tray: tray.as_mut(),
         });
-        for (key, action) in notifier.take_clicks() {
-            if let Some(focus) =
-                notifications::handle_click(&mut widgets, &persisted, hidden_all, &key, action)
-            {
-                manager_focus = Some(focus);
-                open_manager_on_start = true;
-            }
-        }
-
-        // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）；開啟選單時可復原的
-        // 堆疊操作（`FP-95`）
-        let menu_undo = stack_ops.last_undo_entry(Instant::now());
-        if let Some((widget_id, command, stack_targets)) = poll_widget_context_menu(
+        // 卡片、啟動器或通知要求開啟設定頁
+        if let Some(page) = widget_menu_host::poll_settings_requests(
             &mut widgets,
-            &registry,
             &persisted,
             &configs_dir,
-            (
-                locked,
-                (menu_undo, stack_ops.watched_members().unwrap_or_default()),
-            ),
+            &mut stack_ops,
+            &mut notifier,
+            hidden_all,
         ) {
-            match command {
-                // 與點卡片上的更新按鈕相同；小工具依回報的狀態自己重繪
-                WidgetMenuCommand::Refresh => {
-                    let action = widgets
-                        .iter()
-                        .find(|w| w.id() == widget_id)
-                        .and_then(|w| w.pkg.manifest.refresh_action(&w.config_values))
-                        .map(str::to_string);
-                    if let Some(action_id) = action {
-                        let trigger = ManagerActionTrigger {
-                            widget_id,
-                            action_id,
-                            payload: None,
-                        };
-                        if dispatch_manager_actions(
-                            &mut widgets,
-                            &[trigger],
-                            &configs_dir,
-                            Some(&weather_tx),
-                        ) {
-                            worker.trigger_refresh();
-                        }
-                    }
-                }
-                WidgetMenuCommand::OpenManager => open_manager_on_start = true,
-                WidgetMenuCommand::Configure => {
-                    manager_focus = Some(widget_id);
-                    open_manager_on_start = true;
-                }
-                WidgetMenuCommand::ToggleAutoRotate => {
-                    if smart_stack::toggle_auto_rotate(&mut persisted.smart_stacks, &widget_id)
-                        .is_some()
-                    {
-                        for w in &mut widgets {
-                            w.stack.stale = true;
-                        }
-                        save_status::check_layout(persist::save_layout_debounced(
-                            &layout_path,
-                            &persisted,
-                        ));
-                    }
-                }
-                WidgetMenuCommand::ShowInStack(i) => {
-                    let target = smart_stack::stack_index_of(&persisted.smart_stacks, &widget_id)
-                        .and_then(|s| {
-                            persisted.smart_stacks[s]
-                                .widget_ids
-                                .get(usize::from(i))
-                                .cloned()
-                        });
-                    if let (Some(target), Some(w)) =
-                        (target, widgets.iter_mut().find(|w| w.id() == widget_id))
-                    {
-                        w.stack.request = Some(StackRequest::Show(target));
-                    }
-                }
-                WidgetMenuCommand::StackWith(i) => {
-                    if let Some(target) = stack_targets.get(usize::from(i)) {
-                        stack_with(&gpu, &mut widgets, &monitors, &widget_id, target);
-                    }
-                }
-                WidgetMenuCommand::Unstack => {
-                    stack_ops.push(QueuedStackOp::Unstack(widget_id));
-                }
-                WidgetMenuCommand::DissolveStack => {
-                    stack_ops.push(QueuedStackOp::Dissolve(widget_id));
-                }
-                // 提示消失後 60 秒內仍可復原上一個堆疊操作（`FP-95`）；選單開著時已失效則由
-                // `run_undo` 拒絕並說明「無法復原」
-                WidgetMenuCommand::UndoStackOp => {
-                    if let Some(op_id) = menu_undo.map(|e| e.op_id).filter(|_| !locked) {
-                        stack_ops.push(QueuedStackOp::Undo(op_id));
-                    }
-                }
-                // 從桌面移除堆疊中的成員：走堆疊佇列（下一個成員在原位接手，可一步復原，`FP-69`）
-                WidgetMenuCommand::RemoveFromDesktop
-                    if smart_stack::stack_index_of(&persisted.smart_stacks, &widget_id)
-                        .is_some() =>
-                {
-                    stack_ops.push(QueuedStackOp::Remove(widget_id));
-                }
-                WidgetMenuCommand::Resize(_)
-                | WidgetMenuCommand::RemoveFromDesktop
-                | WidgetMenuCommand::Duplicate => {
-                    if command == WidgetMenuCommand::Duplicate {
-                        // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
-                        flush_widget_storage(&mut widgets);
-                        let _ = InstanceAdder {
-                            registry: &registry,
-                            paths: &removal_paths,
-                            reserved: reserved_keys(&persisted, &scenes, &data_dir, &removal_paths),
-                        }
-                        .duplicate(&mut persisted, &widget_id);
-                    } else {
-                        apply_widget_menu_layout_change(&mut persisted, &widget_id, command);
-                        // 堆疊整組改尺寸時，不支援這個尺寸的成員不留下無效的尺寸紀錄
-                        persisted.widget_sizes.retain(|key, size| {
-                            registry
-                                .get(deskkit_common::package_of(key))
-                                .is_none_or(|p| p.manifest.widget.sizes.contains(size))
-                        });
-                    }
-                    if let Some(ref mut preview) = drop_preview {
-                        preview.hide();
-                    }
-                    reload_and_rebuild(
-                        SpawnContext {
-                            gpu: &gpu,
-                            wasm_host: &wasm_host,
-                            desktop_owner,
-                            opts,
-                            configs_dir: &configs_dir,
-                        },
-                        &mut InstalledApplyState {
-                            registry: &mut registry,
-                            persisted: &mut persisted,
-                            active_specs: &mut active_specs,
-                            widgets: &mut widgets,
-                            widget_notes: &mut widget_notes,
-                            worker: &mut worker,
-                            last_telemetry_ts: &mut last_telemetry_ts,
-                        },
-                        &InstalledApplyEnv {
-                            monitors: &monitors,
-                            desktop_icons: &desktop_icons,
-                            monitor_fp: &monitor_fp,
-                            layout_path: &layout_path,
-                            weather_tx: &weather_tx,
-                            locked,
-                            hidden_all,
-                            held: None,
-                        },
-                    );
-                }
+            manager_focus = Some(page);
+            open_manager_on_start = true;
+        }
+
+        // 小工具卡片上的右鍵選單：開啟、收取選擇並執行（管理中心開著時由 `DesktopTick` 呼叫同一段）
+        let menu_effect = widget_menu.poll(
+            SpawnContext {
+                gpu: &gpu,
+                wasm_host: &wasm_host,
+                desktop_owner,
+                opts,
+                configs_dir: &configs_dir,
+            },
+            &mut InstalledApplyState {
+                registry: &mut registry,
+                persisted: &mut persisted,
+                active_specs: &mut active_specs,
+                widgets: &mut widgets,
+                widget_notes: &mut widget_notes,
+                worker: &mut worker,
+                last_telemetry_ts: &mut last_telemetry_ts,
+            },
+            &InstalledApplyEnv {
+                monitors: &monitors,
+                desktop_icons: &desktop_icons,
+                monitor_fp: &monitor_fp,
+                layout_path: &layout_path,
+                weather_tx: &weather_tx,
+                locked,
+                hidden_all,
+                held: None,
+            },
+            widget_menu_host::MenuTargets {
+                ops: &mut stack_ops,
+                drop_preview: drop_preview.as_mut(),
+                scenes: &scenes,
+                removal_paths: &removal_paths,
+                data_dir: &data_dir,
+            },
+        );
+        if let Some(request) = menu_effect.manager {
+            if let widget_menu_host::ManagerRequest::Settings(widget_id) = request {
+                manager_focus = Some(widget_id);
             }
+            open_manager_on_start = true;
         }
 
         // 0. 處理系統匣與 macOS 管理中心（動態獨立小工具設定 + 套件獨立安裝/升級/移除）
@@ -3803,20 +3598,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut pre_reset_snapshot: Option<ResetSnapshot> = None;
                         // 剛從桌面移除的小工具（管理中心的「復原」放回原位、原本的堆疊與順序）
                         let mut removed_instance: Option<RemovedInstance> = None;
+                        // 管理中心開著時，桌面上的變更與要求經由它轉交
+                        let mut manager_link = widget_menu_host::ManagerLink::new(&persisted);
                         let mut gallery_drop = gallery_drop::GalleryDrop::default();
                         let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
                         let mut account_desk = accounts::AccountDesk::default();
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
-                                    // 管理中心開啟時不顯示小工具右鍵選單：選單上的動作都已在管理中心內提供，
-                                    // 舊選單與新介面並存會造成兩套入口。對應關係——
-                                    // 尺寸 → 小工具設定頁的尺寸區段；從桌面移除與再放一個 → 側邊欄「桌面中」的列與
-                                    // 設定頁開頭的「複製此實例」「從桌面移除」；
-                                    // 堆疊相關 → 「系統」分頁的「堆疊」群組。
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
-                                        let _ = w.window.take_context_menu_request();
                                         w.sandbox.flush_storage_if_due();
                                     }
                                     for parked in parked_sandboxes_mut(&mut widgets) {
@@ -3889,7 +3680,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut wallpaper,
                                         &mut widgets,
                                     );
-                                    // 管理中心開著時通知照常送出（點擊留到管理中心關閉後處理）
+                                    // 管理中心開著時通知照常送出，點擊也照常處理
                                     notifier.tick(notifications::NotifyTick {
                                         now_ms: current_unix_ms(),
                                         registry: &registry,
@@ -3897,6 +3688,78 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
                                     });
+                                    let notification_clicks =
+                                        tray.as_mut().map_or_else(Vec::new, |t| {
+                                            t.drain_matching(|c| {
+                                                matches!(c, TrayCommand::NotificationClicked(_))
+                                            })
+                                        });
+                                    for cmd in notification_clicks {
+                                        if let TrayCommand::NotificationClicked(token) = cmd {
+                                            notifier.tray_clicked(token);
+                                        }
+                                    }
+                                    manager_link.settings_page(
+                                        widget_menu_host::poll_settings_requests(
+                                            &mut widgets,
+                                            &persisted,
+                                            &configs_dir,
+                                            &mut stack_ops,
+                                            &mut notifier,
+                                            hidden_all,
+                                        ),
+                                    );
+                                    // 桌面小工具的右鍵選單與平常完全相同；動作立即套用，並在管理中心送出下一次
+                                    // 變更之前讓它跟上（見 `PollDesktopRequest`）
+                                    let menu_effect = widget_menu.poll(
+                                        SpawnContext {
+                                            gpu: &gpu,
+                                            wasm_host: &wasm_host,
+                                            desktop_owner,
+                                            opts,
+                                            configs_dir: &configs_dir,
+                                        },
+                                        &mut InstalledApplyState {
+                                            registry: &mut registry,
+                                            persisted: &mut persisted,
+                                            active_specs: &mut active_specs,
+                                            widgets: &mut widgets,
+                                            widget_notes: &mut widget_notes,
+                                            worker: &mut worker,
+                                            last_telemetry_ts: &mut last_telemetry_ts,
+                                        },
+                                        &InstalledApplyEnv {
+                                            monitors: &monitors,
+                                            desktop_icons: &desktop_icons,
+                                            monitor_fp: &monitor_fp,
+                                            layout_path: &layout_path,
+                                            weather_tx: &weather_tx,
+                                            locked,
+                                            hidden_all,
+                                            held: gallery_drop.held(),
+                                        },
+                                        widget_menu_host::MenuTargets {
+                                            ops: &mut stack_ops,
+                                            drop_preview: drop_preview.as_mut(),
+                                            scenes: &scenes,
+                                            removal_paths: &removal_paths,
+                                            data_dir: &data_dir,
+                                        },
+                                    );
+                                    if let Some(request) = menu_effect.manager {
+                                        manager_link.request(request);
+                                    }
+                                    if let Some(removed) = menu_effect.removed {
+                                        manager_link.removed(removed.key());
+                                        removed_instance = Some(removed);
+                                    }
+                                    // 可復原的那一個又回到桌面（同一個實例鍵被沿用）：不能再復原
+                                    if removed_instance.as_ref().is_some_and(|r| {
+                                        persisted.enabled_widgets.iter().any(|k| k == r.key())
+                                    }) {
+                                        removed_instance = None;
+                                        manager_link.drop_undo();
+                                    }
                                     // 從小工具庫拖到桌面：鎖定或套件被移除時取消，並推進分身與交接
                                     let drag_busy = if gallery_drop.is_idle() {
                                         false
@@ -4057,6 +3920,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 || w.stack.request.is_some()
                                         })
                                 }
+                                ManagerHostEvent::PollDesktopRequest {
+                                    can_switch,
+                                    request,
+                                } => {
+                                    *request = manager_link.take(&persisted, can_switch);
+                                    false
+                                }
                                 ManagerHostEvent::Refresh(slot) => {
                                     let mut fresh = build_manager_input(
                                         &registry,
@@ -4071,7 +3941,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &worker.latest_snapshot(),
                                     );
                                     fresh.update = updates.view();
+                                    fresh.notify = notifier.manager_view(&registry);
                                     *slot = Some(fresh);
+                                    manager_link.synced(&persisted);
                                     false
                                 }
                                 ManagerHostEvent::QueryUpdate(seen, slot) => {
@@ -5254,6 +5126,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut dummy_d,
                                         );
                                     }
+                                    manager_link.synced(&persisted);
                                     false
                                 }
                                 // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
@@ -8238,7 +8111,7 @@ fn render_manager_previews(
             || tab_idx >= MANAGER_FIRST_WIDGET_TAB)
             && !name.contains("loading");
         if wants_thumbnails && overlay.thumbnails.is_empty() {
-            // 「沒有資料」：未登入、尚未更新時各小工具自己畫的空狀態
+            // 「沒有資料」：未登入、尚未更新時改畫示意內容，旁邊標示「示意」
             overlay.thumbnails = thumbs.for_input(gpu, registry, &input, name.contains("empty"));
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
@@ -10008,6 +9881,10 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         ("empty_time_820", category("time", in_window(820.0, 1000.0))),
         ("empty_all_1600", category("all", in_window(1600.0, 1000.0))),
+        (
+            "empty_opened_1200",
+            opened("time", Some("calendar"), in_window(1200.0, 1000.0)),
+        ),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (

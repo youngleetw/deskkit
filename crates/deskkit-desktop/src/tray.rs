@@ -40,13 +40,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, EndMenu, FindWindowW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
-    LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION,
-    SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    DestroyMenu, DestroyWindow, FindWindowW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HICON, HMENU, ICONINFO, IDI_APPLICATION, IsIconic, LoadIconW,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
+    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
     WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
     WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
@@ -54,6 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::DesktopError;
+use crate::popup_menu::{self, MenuPlacement};
 
 pub(crate) const TRAY_WINDOW_CLASS: PCWSTR = w!("DeskKitTrayControlWindowClass");
 /// 系統匣控制視窗的類別名稱（第二個實例以它找到既有實例，見 [`crate::single_instance`]）。
@@ -66,6 +66,8 @@ const WM_TRAY_ICON: u32 = WM_APP + 0x201;
 const WM_UISETTINGS_CHANGED: u32 = WM_APP + 0x202;
 /// 桌面設定的登錄值改變（見 [`WallpaperWatch`]）。
 const WM_DESKTOP_KEY_CHANGED: u32 = WM_APP + 0x203;
+/// 系統匣選單的選擇（`wParam` = 指令 ID，`lParam` = 選單開啟時可復原的操作識別）。
+const WM_TRAY_MENU_CHOICE: u32 = WM_APP + 0x204;
 use deskkit_common::system_prefs::{
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED, setting_change_affects_appearance,
 };
@@ -240,7 +242,7 @@ pub const fn exit_signal_response(signal: ExitSignal) -> (Option<TrayCommand>, i
 
 /// 這個結束訊號是否要先關掉本執行緒開著的選單（系統匣或小工具右鍵選單）。
 ///
-/// 選單的模態迴圈開著時主迴圈停住；關掉選單（`EndMenu`）讓控制權回到主迴圈，盡快寫入資料並結束。
+/// 選單的模態迴圈開著時主迴圈停住；關掉選單讓控制權回到主迴圈，盡快寫入資料並結束。
 /// 登出被取消時不動使用者的選單。
 #[must_use]
 pub const fn exit_signal_cancels_menus(signal: ExitSignal) -> bool {
@@ -969,13 +971,108 @@ unsafe fn add_tray_icon(hwnd: HWND, custom_icon: HICON) -> bool {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
-    // SAFETY: 建立暫時性 Win32 彈出選單並在選取後立即 `DestroyMenu`，絕不殘留 GDI/USER 物件。
+/// 開啟系統匣選單時的狀態（選單在另一條執行緒建立與顯示，見 [`crate::popup_menu`]）。
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+struct TrayMenuSnapshot {
+    hidden_all: bool,
+    peeking: bool,
+    locked: bool,
+    theme: ThemeMode,
+    theme_auto: bool,
+    /// 「復原…」的 (文字, 可點選)；不列出時為 `None`
+    undo: Option<(String, bool)>,
+    scenes: Vec<String>,
+    active_scene: Option<usize>,
+}
+
+/// 在游標位置打開系統匣選單並立即返回；選擇以 [`WM_TRAY_MENU_CHOICE`] 送回系統匣視窗。
+fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
+    let undo = tray_undo_item(
+        state
+            .stack_undo
+            .as_ref()
+            .map(|(label, at, op)| (label.as_str(), *at, *op)),
+        Instant::now(),
+        state.locked,
+    );
+    let undo_op = undo.map_or(0, |(_, _, op)| op);
+    let snapshot = TrayMenuSnapshot {
+        hidden_all: state.hidden_all,
+        peeking: state.peeking,
+        locked: state.locked,
+        theme: state.theme,
+        theme_auto: state.theme_auto,
+        undo: undo.map(|(label, enabled, _)| (label.to_string(), enabled)),
+        scenes: state.scenes.clone(),
+        active_scene: state.active_scene,
+    };
+    let mut pt = POINT::default();
+    // SAFETY: 寫入本地變數。
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
+        let _ = GetCursorPos(&raw mut pt);
+    }
+    // HWND 不是 `Send`：以整數保存，回呼中再還原
+    let target = hwnd.0 as isize;
+    let _ = popup_menu::show(
+        MenuPlacement {
+            align: TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            at: (pt.x, pt.y),
+            focus_after: hwnd,
+        },
+        // SAFETY: 建立新的選單並交給 `popup_menu` 顯示與銷毀。
+        move || unsafe { build_tray_menu(&snapshot) },
+        move |chosen| {
+            if chosen == 0 {
+                return;
+            }
+            // SAFETY: `PostMessageW` 可從任何執行緒呼叫；視窗已銷毀時只會回傳錯誤。
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut c_void)),
+                    WM_TRAY_MENU_CHOICE,
+                    WPARAM(chosen),
+                    LPARAM(isize::try_from(undo_op).unwrap_or(0)),
+                );
+            }
+        },
+    );
+}
+
+/// 系統匣選單的指令 ID 對應的指令；`undo_op` 為選單開啟時可復原的操作識別。
+fn tray_menu_command(chosen: usize, undo_op: u64) -> Option<TrayCommand> {
+    Some(match chosen {
+        CMD_OPEN_MANAGER => TrayCommand::OpenManager,
+        CMD_OPEN_UPDATES => TrayCommand::OpenUpdates,
+        CMD_TOGGLE_PEEK => TrayCommand::TogglePeek,
+        CMD_TOGGLE_HIDE => TrayCommand::ToggleHideAll,
+        CMD_TOGGLE_LOCK => TrayCommand::ToggleLockLayout,
+        CMD_THEME_AUTO => TrayCommand::SetThemeAuto,
+        CMD_THEME_DARK => TrayCommand::SetTheme(ThemeMode::Dark),
+        CMD_THEME_LIGHT => TrayCommand::SetTheme(ThemeMode::Light),
+        CMD_THEME_TINTED => TrayCommand::SetTheme(ThemeMode::Tinted),
+        CMD_THEME_HIGH_CONTRAST => TrayCommand::SetTheme(ThemeMode::HighContrast),
+        CMD_RESET_LAYOUT => TrayCommand::ResetLayout,
+        CMD_UNDO_STACK => TrayCommand::UndoStackOp(undo_op),
+        CMD_QUIT => TrayCommand::Quit,
+        id @ CMD_SCENE_FIRST..=CMD_SCENE_LAST => {
+            TrayCommand::SwitchScene(u8::try_from(id - CMD_SCENE_FIRST).ok()?)
+        }
+        CMD_SCENE_SAVE_DESKTOP => TrayCommand::SaveSceneFromDesktop,
+        CMD_SCENE_MANAGE => TrayCommand::OpenScenes,
+        _ => return None,
+    })
+}
+
+/// 建立系統匣選單。
+///
+/// # Safety
+/// 回傳的選單由呼叫端銷毀。
+#[allow(clippy::too_many_lines)]
+unsafe fn build_tray_menu(state: &TrayMenuSnapshot) -> Option<HMENU> {
+    // SAFETY: 選單剛建立且尚未顯示；字串存活至每次呼叫返回。
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
 
         let hide_flags = MF_STRING
             | if state.hidden_all {
@@ -1007,18 +1104,9 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         // 復原上一個堆疊操作（`FP-95`）：不需要卡片取得焦點；只在能復原時列出（與卡片的右鍵選單
         // 相同），版面鎖定時變灰。選了就交回選單開啟時的操作識別
-        let undo = tray_undo_item(
-            state
-                .stack_undo
-                .as_ref()
-                .map(|(label, at, op)| (label.as_str(), *at, *op)),
-            Instant::now(),
-            state.locked,
-        );
-        let undo_op = undo.map(|(_, _, op)| op);
-        if let Some((label, enabled, _)) = undo {
-            let label = HSTRING::from(label);
-            let flags = if enabled {
+        if let Some((label, enabled)) = &state.undo {
+            let label = HSTRING::from(label.as_str());
+            let flags = if *enabled {
                 MF_STRING
             } else {
                 MF_STRING | MF_GRAYED
@@ -1126,49 +1214,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let scenes_menu = append_scenes_submenu(menu, state);
+        // 子選單隨父選單一起銷毀（`DestroyMenu` 遞迴銷毀子選單）
+        append_scenes_submenu(menu, state);
         let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, &rearrange_label);
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("結束 DeskKit"));
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&raw mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenuEx(
-            menu,
-            (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
-        // 子選單隨父選單一起銷毀（`DestroyMenu` 遞迴銷毀子選單）
-        let _ = scenes_menu;
-        let _ = DestroyMenu(menu);
-
-        let cmd = match usize::try_from(chosen.0).unwrap_or(0) {
-            CMD_OPEN_MANAGER => Some(TrayCommand::OpenManager),
-            CMD_OPEN_UPDATES => Some(TrayCommand::OpenUpdates),
-            CMD_TOGGLE_PEEK => Some(TrayCommand::TogglePeek),
-            CMD_TOGGLE_HIDE => Some(TrayCommand::ToggleHideAll),
-            CMD_TOGGLE_LOCK => Some(TrayCommand::ToggleLockLayout),
-            CMD_THEME_AUTO => Some(TrayCommand::SetThemeAuto),
-            CMD_THEME_DARK => Some(TrayCommand::SetTheme(ThemeMode::Dark)),
-            CMD_THEME_LIGHT => Some(TrayCommand::SetTheme(ThemeMode::Light)),
-            CMD_THEME_TINTED => Some(TrayCommand::SetTheme(ThemeMode::Tinted)),
-            CMD_THEME_HIGH_CONTRAST => Some(TrayCommand::SetTheme(ThemeMode::HighContrast)),
-            CMD_RESET_LAYOUT => Some(TrayCommand::ResetLayout),
-            CMD_UNDO_STACK => undo_op.map(TrayCommand::UndoStackOp),
-            CMD_QUIT => Some(TrayCommand::Quit),
-            id @ CMD_SCENE_FIRST..=CMD_SCENE_LAST => u8::try_from(id - CMD_SCENE_FIRST)
-                .ok()
-                .map(TrayCommand::SwitchScene),
-            CMD_SCENE_SAVE_DESKTOP => Some(TrayCommand::SaveSceneFromDesktop),
-            CMD_SCENE_MANAGE => Some(TrayCommand::OpenScenes),
-            _ => None,
-        };
-        if let Some(c) = cmd {
-            state.queue.borrow_mut().push_back(c);
-        }
+        Some(menu)
     }
 }
 
@@ -1185,18 +1236,17 @@ pub fn tray_undo_item(
 }
 
 /// 附加「情境」子選單（`R-27`）：情境名稱為單選項目（作用中者打勾），沒有情境時為停用的「尚無情境」，
-/// 分隔線後是「將目前桌面儲存為情境…」與「管理情境…」。回傳子選單（建立失敗時為 `None`）。
-unsafe fn append_scenes_submenu(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    state: &TrayState,
-) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
+/// 分隔線後是「將目前桌面儲存為情境…」與「管理情境…」。
+unsafe fn append_scenes_submenu(menu: HMENU, state: &TrayMenuSnapshot) {
     use deskkit_common::ui_copy;
     use windows::Win32::UI::WindowsAndMessaging::{
         CheckMenuRadioItem, MF_BYCOMMAND, MF_GRAYED, MF_POPUP,
     };
     // SAFETY: 子選單附加到 `menu` 後由父選單擁有，`DestroyMenu(menu)` 時一併銷毀；字串存活至呼叫返回。
     unsafe {
-        let sub = CreatePopupMenu().ok()?;
+        let Ok(sub) = CreatePopupMenu() else {
+            return;
+        };
         if state.scenes.is_empty() {
             let empty = HSTRING::from(ui_copy::SCENES_EMPTY_TITLE);
             let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &empty);
@@ -1227,9 +1277,7 @@ unsafe fn append_scenes_submenu(
         if AppendMenuW(menu, MF_POPUP, sub.0 as usize, &title).is_err() {
             // 沒有掛上父選單：不會隨父選單銷毀，自己釋放
             let _ = DestroyMenu(sub);
-            return None;
         }
-        Some(sub)
     }
 }
 
@@ -1286,8 +1334,8 @@ unsafe extern "system" fn tray_wnd_proc(
                     state.queue.borrow_mut().push_back(command);
                 }
                 if exit_signal_cancels_menus(signal) {
-                    // 沒有開著的選單時 EndMenu 什麼都不做（回傳錯誤，忽略即可）
-                    let _ = EndMenu();
+                    // 小工具與系統匣的選單都在自己的執行緒上：要求它關閉
+                    popup_menu::cancel_open_menu();
                 }
                 return LRESULT(result);
             }
@@ -1339,6 +1387,17 @@ unsafe extern "system" fn tray_wnd_proc(
                     show_tray_context_menu(hwnd, state);
                     return LRESULT(0);
                 }
+            }
+            if msg == WM_TRAY_MENU_CHOICE {
+                if let Some(command) =
+                    tray_menu_command(wparam.0, u64::try_from(lparam.0).unwrap_or(0))
+                {
+                    // 管理中心已開啟：帶到前景即可，不在關閉後又打開一次
+                    if command != TrayCommand::OpenManager || !bring_own_manager_to_front() {
+                        state.queue.borrow_mut().push_back(command);
+                    }
+                }
+                return LRESULT(0);
             }
             if msg == WM_DISPLAYCHANGE {
                 state
@@ -1463,6 +1522,48 @@ unsafe extern "system" fn tray_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_menu_choices_map_to_commands() {
+        assert_eq!(tray_menu_command(0, 7), None);
+        assert_eq!(
+            tray_menu_command(CMD_UNDO_STACK, 7),
+            Some(TrayCommand::UndoStackOp(7)),
+            "復原選單開啟時的那個操作"
+        );
+        assert_eq!(
+            tray_menu_command(CMD_SCENE_LAST, 0),
+            Some(TrayCommand::SwitchScene(11))
+        );
+        assert_eq!(tray_menu_command(CMD_SCENE_LAST + 1, 0), None);
+        assert_eq!(tray_menu_command(CMD_QUIT, 0), Some(TrayCommand::Quit));
+    }
+
+    #[test]
+    fn the_tray_menu_is_built_from_a_snapshot() {
+        use windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
+        let snapshot = |undo: Option<(String, bool)>| TrayMenuSnapshot {
+            hidden_all: false,
+            peeking: false,
+            locked: false,
+            theme: ThemeMode::Dark,
+            theme_auto: true,
+            undo,
+            scenes: vec!["工作".to_string()],
+            active_scene: Some(0),
+        };
+        let count = |undo| {
+            // SAFETY: 本測試建立的選單，只檢查、不顯示，之後立即銷毀。
+            unsafe {
+                let menu = build_tray_menu(&snapshot(undo)).expect("menu");
+                let n = GetMenuItemCount(Some(menu));
+                let _ = DestroyMenu(menu);
+                n
+            }
+        };
+        // 能復原時多出「復原…」與一條分隔線
+        assert_eq!(count(Some(("復原疊放".to_string(), true))), count(None) + 2);
+    }
 
     #[test]
     fn the_wallpaper_watch_is_rearmed_only_when_its_notice_is_taken() {

@@ -609,7 +609,14 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
             Description {
                 container: Some(block),
                 focus_group: Some("shelf:contents".to_string()),
-                ..Description::button(format!("{name}，看每種尺寸"), help)
+                ..Description::button(
+                    if gallery_paint::shelf_card_is_sample(ui, *w, mode.as_deref()) {
+                        format!("{name}（示意預覽），看每種尺寸")
+                    } else {
+                        format!("{name}，看每種尺寸")
+                    },
+                    help,
+                )
             }
         }
         HitId::ShelfAdd(w, mode, size) => {
@@ -630,7 +637,15 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 container: Some(block),
                 ..Description::new(
                     Role::Text,
-                    format!("預覽：{name}，{}", gallery::size_name(*size)),
+                    format!(
+                        "預覽{}：{name}，{}",
+                        if gallery_paint::shows_sample(ui, *w, *size, mode.as_deref()) {
+                            "（示意）"
+                        } else {
+                            ""
+                        },
+                        gallery::size_name(*size)
+                    ),
                     help,
                 )
             }
@@ -3466,6 +3481,38 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let card = item(&ui, "g0:card:cpu:4x2");
         assert_eq!((card.role, card.focusable), (Role::Text, false));
         assert_eq!(card.name, "預覽：處理器，中型 4×2");
+    }
+
+    #[test]
+    fn sample_previews_say_so_and_stop_when_real_data_arrives() {
+        let mut ui = gallery_page(0.0);
+        let medium = WidgetSize::Medium4x2;
+        let picture = |sample| {
+            super::super::gallery_runtime::thumb_state_from(Ok(crate::ManagerThumbnail {
+                width_px: 1,
+                height_px: 1,
+                bgra_pixels: vec![0; 4],
+                outset_dip: 0.0,
+                revision: 1,
+                sample,
+            }))
+        };
+        let key = gallery_paint::thumb_key(&ui, 0, medium, Some("cpu")).expect("key");
+        ui.store_thumbnail(key.clone(), picture(true));
+        refresh(&mut ui);
+        assert_eq!(
+            item(&ui, "g0:open:cpu").name,
+            "處理器（示意預覽），看每種尺寸"
+        );
+        assert_eq!(
+            item(&ui, "g0:card:cpu:4x2").name,
+            "預覽（示意）：處理器，中型 4×2"
+        );
+        // 只標示那一張
+        assert_eq!(item(&ui, "g0:open:memory").name, "記憶體，看每種尺寸");
+        ui.store_thumbnail(key, picture(false));
+        refresh(&mut ui);
+        assert_eq!(item(&ui, "g0:open:cpu").name, "處理器，看每種尺寸");
     }
 
     #[test]
