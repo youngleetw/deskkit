@@ -31,7 +31,7 @@ type Placed = (
     (f32, f32),
 );
 
-const CARDS: [Placed; 6] = [
+const CARDS: [Placed; 9] = [
     (
         "com.deskkit.weather",
         &[],
@@ -67,6 +67,24 @@ const CARDS: [Placed; 6] = [
         &[],
         WidgetSize::Medium4x2,
         (40.0, 408.0),
+    ),
+    (
+        "com.deskkit.power",
+        &[("mode", "multi-device")],
+        WidgetSize::XLarge6x4,
+        (40.0, 224.0),
+    ),
+    (
+        "com.deskkit.power",
+        &[("mode", "single-device")],
+        WidgetSize::Large4x4,
+        (400.0, 224.0),
+    ),
+    (
+        "com.deskkit.power",
+        &[("mode", "single-device")],
+        WidgetSize::XLarge6x4,
+        (40.0, 40.0),
     ),
 ];
 

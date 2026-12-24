@@ -98,15 +98,10 @@ pub fn needs_sample(
             !((on("include_host_battery") && battery()) || (on("show_wireless") && wireless() > 0))
         }
         ("com.deskkit.power", "single-device") => {
-            // 指定了名稱時由小工具說明有沒有找到
-            let named = !wire("device_keyword").trim().is_empty();
-            let slot = |n: usize| wireless() >= n;
+            // 指定的那一部不在時由小工具說明；完全沒有裝置時才用示意內容
             !match wire("target_mode") {
-                "host" if !named => battery(),
-                "slot_1" if !named => slot(1),
-                "slot_2" if !named => slot(2),
-                "slot_3" if !named => slot(3),
-                _ => battery() || slot(1),
+                "host" => battery(),
+                _ => battery() || wireless() > 0,
             }
         }
         ("com.deskkit.system-monitor", "gpu") => {
@@ -173,6 +168,10 @@ impl Sample {
             if let Some(value) = config.get_mut(key) {
                 value.clear();
             }
+        }
+        // 指定的無線裝置不會在示意內容裡
+        if let Some(value) = config.get_mut("target_mode").filter(|v| *v != "host") {
+            value.clear();
         }
         let mut set = |key: &str, value: &str| {
             config.insert(key.to_string(), value.to_string());

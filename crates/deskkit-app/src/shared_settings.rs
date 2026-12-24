@@ -27,6 +27,7 @@ pub fn add_to(entry: &mut ManagerWidgetEntry, persisted: &PersistedLayout) {
         field_type: ConfigFieldType::Bool,
         default: "false".to_string(),
         options: Vec::new(),
+        options_from: String::new(),
         min: None,
         max: None,
         step: None,

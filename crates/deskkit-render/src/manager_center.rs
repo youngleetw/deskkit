@@ -102,6 +102,7 @@ mod font_ui;
 mod gallery;
 mod gallery_paint;
 mod gallery_runtime;
+mod host_options;
 mod ia;
 mod inline_field;
 mod instances;
@@ -851,6 +852,12 @@ pub enum ManagerHostEvent<'a> {
     SceneCommand(ManagerSceneCommand),
     /// 定期向宿主查詢帳號狀態。第一個值為管理中心看過的版本：宿主只在版本不同時填入（新版本, 內容）
     QueryAccounts(u64, &'a mut Option<(u64, ManagerAccountsView)>),
+    /// 定期向宿主索取 `options_from` 的選項。第一個值為管理中心看過的版本：宿主只在版本不同時填入
+    /// （新版本, 內容）
+    QueryHostOptions(
+        u64,
+        &'a mut Option<(u64, Vec<deskkit_common::host_options::HostOptionList>)>,
+    ),
     /// 使用者對帳號的操作（登入、取消、立即更新、登出；結果以下次 `QueryAccounts` 回報）
     AccountCommand(ManagerAccountCommand),
     /// 將文字寫入系統剪貼簿（單一小工具設定頁「複製識別碼」）
@@ -1581,6 +1588,8 @@ struct ManagerUiState {
     scenes: scene_ui::SceneUiState,
     /// 設定頁的「帳號」清單
     accounts: accounts::AccountUi,
+    /// 由宿主提供的下拉選項
+    host_options: host_options::HostOptions,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -1928,6 +1937,7 @@ impl ManagerUiState {
             undo_list: None,
             scenes: scene_ui::SceneUiState::default(),
             accounts: accounts::AccountUi::default(),
+            host_options: host_options::HostOptions::default(),
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -3893,6 +3903,7 @@ impl WindowRuntime<'_, '_> {
         let undo_banner = self.ui.undo_banner.take();
         let scenes = std::mem::take(&mut self.ui.scenes);
         let accounts = std::mem::take(&mut self.ui.accounts);
+        let host_options = std::mem::take(&mut self.ui.host_options);
         // 「加入」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
         let last_instance_add = self.ui.last_instance_add.take();
         let hovered = self.ui.hovered.take();
@@ -3949,6 +3960,8 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_banner = undo_banner;
         self.ui.scenes = scenes;
         self.ui.accounts = accounts;
+        self.ui.host_options = host_options;
+        self.ui.fill_host_options();
         self.ui.last_instance_add = last_instance_add;
         self.ui.hovered = hovered;
         self.ui.font_links_expanded = font_links_expanded;
@@ -4307,6 +4320,7 @@ impl WindowRuntime<'_, '_> {
             | self.poll_stacks(Instant::now())
             | self.poll_scenes(Instant::now())
             | self.poll_accounts(hwnd)
+            | self.poll_host_options(Some(Instant::now()))
         {
             self.ui.last_frame = Instant::now();
             self.redraw(hwnd);
@@ -4695,6 +4709,8 @@ impl WindowRuntime<'_, '_> {
             HitId::ConfigDropdown(w_idx, key) => {
                 // 再按一次同一個控制項：關閉
                 if !self.ui.close_menu() {
+                    let _ = self.poll_host_options(None);
+                    self.ui.fill_host_options();
                     if let Some(menu) = config_choice_menu(&self.ui, w_idx, &key) {
                         self.open_menu(hwnd, menu);
                         return;
@@ -6270,6 +6286,7 @@ pub fn show_manager_center(
             // 第一個畫格就有情境清單（不先閃過空狀態）
             let _ = runtime.poll_scenes(Instant::now());
             let _ = runtime.poll_accounts(hwnd);
+            let _ = runtime.poll_host_options(None);
             runtime.redraw(hwnd);
             if let Presenter::Composition(host) = &runtime.presenter {
                 host.play_entrance();
@@ -6644,6 +6661,8 @@ pub struct ManagerPreviewOverlay {
     pub look_open: bool,
     /// 小工具設定頁開啟指定設定（`config` 鍵名）的下拉選單
     pub open_dropdown: Option<String>,
+    /// 由宿主提供的下拉選項
+    pub host_options: Vec<deskkit_common::host_options::HostOptionList>,
     /// 預覽「帳號」清單的狀態、選單、輸入步驟與確認工作表
     pub accounts: Option<ManagerPreviewAccounts>,
     /// 預覽清單設定的新增、編輯或選單
@@ -6901,6 +6920,9 @@ fn preview_ui_state(
     }
     if let Some(edit_key) = &overlay.inline_edit_key {
         preview_inline_edit(&mut ui, edit_key, tab);
+    }
+    if !overlay.host_options.is_empty() {
+        ui.set_host_options(overlay.host_options.clone());
     }
     if let Some(preview) = &overlay.accounts {
         accounts::apply_preview(&mut ui, preview, tab);
@@ -12227,6 +12249,7 @@ fn fits_segmented(
 ) -> bool {
     (2..=deskkit_common::MAX_SEGMENTED_OPTIONS).contains(&listed)
         && field.presentation != Some(ConfigPresentation::Dropdown)
+        && field.options_from.is_empty()
         && segment_width <= inner * 0.6
 }
 
@@ -12295,6 +12318,9 @@ fn config_choice_menu(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<Me
         .map(|(i, o)| {
             MenuEntry::Item(MenuItem {
                 checked: i == selected,
+                icon: Some(o.extra.icon).filter(|icon| !icon.is_empty()),
+                detail: o.extra.detail.clone(),
+                disabled: o.extra.disabled,
                 ..MenuItem::new(o.value.clone(), o.label.clone())
             })
         })
@@ -17893,7 +17919,7 @@ label = "重新整理"
         }
     }
 
-    fn form_ui(values: &[(&str, &str)]) -> ManagerUiState {
+    pub(super) fn form_ui(values: &[(&str, &str)]) -> ManagerUiState {
         let mut input = manager_input_stub();
         input.widgets = vec![form_entry(values)];
         let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
@@ -18230,6 +18256,7 @@ label = "重新整理"
                 label: format!("選項 {n}"),
                 legacy: false,
                 picture: "dial".to_string(),
+                ..Default::default()
             });
         }
         use_tiles(
@@ -18502,6 +18529,7 @@ label = "重新整理"
                 label: format!("選項 {n}"),
                 legacy: false,
                 picture: String::new(),
+                ..Default::default()
             });
         }
         let mut menu = config_choice_menu(&ui, 0, "mode").expect("menu");
@@ -18576,12 +18604,14 @@ label = "重新整理"
                 label: "更舊的".to_string(),
                 legacy: true,
                 picture: String::new(),
+                ..Default::default()
             });
             f.options.push(deskkit_common::ConfigChoiceOption {
                 value: "third".to_string(),
                 label: "點陣".to_string(),
                 legacy: false,
                 picture: String::new(),
+                ..Default::default()
             });
         }
         ui.widgets[0]
