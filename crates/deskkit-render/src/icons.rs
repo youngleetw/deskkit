@@ -39,7 +39,7 @@ pub enum ButtonStyle {
     Busy,
     /// `:done`：剛完成，短暫顯示勾號後回到 `:quiet`
     Done,
-    /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）
+    /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）；`:plain` 的鍵寫 `:plain:disabled`，不畫底色
     Disabled,
 }
 
@@ -65,11 +65,20 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     } else if let Some(base) = name.strip_suffix(":done") {
         (base, ButtonStyle::Done)
     } else if let Some(base) = name.strip_suffix(":disabled") {
-        (base, ButtonStyle::Disabled)
+        (
+            base.strip_suffix(":plain").unwrap_or(base),
+            ButtonStyle::Disabled,
+        )
     } else {
         (name, ButtonStyle::Standard)
     };
     ((!base.is_empty()).then_some(base), style)
+}
+
+/// 停用的 `:plain` 鍵（`:plain:disabled`）：只把圖示變淡，不畫底色。
+#[must_use]
+pub(crate) fn is_plain_disabled(icon: Option<&str>) -> bool {
+    icon.is_some_and(|name| name.ends_with(":plain:disabled"))
 }
 
 /// 解析行內圖示前綴（如 `"[mouse] MX Master 3S"` -> `(Some("mouse"), "MX Master 3S")`）。
@@ -2217,6 +2226,10 @@ mod tests {
             (Some("play"), ButtonStyle::Primary)
         );
         assert_eq!(button_style(Some(":primary")), (None, ButtonStyle::Primary));
+        assert_eq!(
+            button_style(Some("refresh:plain:disabled")),
+            (Some("refresh"), ButtonStyle::Disabled)
+        );
         assert_eq!(
             button_style(Some("vol_up:disabled")),
             (Some("vol_up"), ButtonStyle::Disabled)
