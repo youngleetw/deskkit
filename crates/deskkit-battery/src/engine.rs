@@ -547,14 +547,19 @@ fn report(
     seen: &mut Vec<Sighting>,
 ) {
     let entry = job.entry;
+    // 充電線接上後接收器不再送出電量：最後的讀數留著，並標為充電中
+    let plugged = entry.plug.is_some_and(|cable| {
+        let same = |hid: &HidInterface| (hid.vendor, hid.product) == (entry.vendor, cable);
+        interfaces.iter().any(same)
+    });
     track
         .slots
-        .retain(|_, memory| now.saturating_sub(memory.at_ms) <= entry.keep_ms());
+        .retain(|_, memory| plugged || now.saturating_sub(memory.at_ms) <= entry.keep_ms());
     let bus = job.members.first().map_or(Bus::Usb, |m| interfaces[*m].bus);
     let wired = entry.by == By::Cable;
     for (slot, memory) in &track.slots {
         let mut reading = memory.reading.clone();
-        if wired {
+        if (wired && !entry.asks_power) || plugged {
             reading.charging = Some(true);
         }
         // 接收器項目的名稱只是代稱，不能用來判斷是不是同一部裝置
@@ -620,6 +625,10 @@ fn report_standard(
         evidence: BatteryEvidence::Specified,
     })
 }
+
+#[cfg(test)]
+#[path = "whole_table.rs"]
+mod whole_table;
 
 #[cfg(test)]
 mod tests {

@@ -4,11 +4,16 @@
 //! 「嘗試讀取未實測的裝置」才送出；只聽不問的裝置一律可用（規格要求預設關閉者除外）。
 
 mod atk;
+mod atk_headset;
+mod atk_keyboard;
 mod aurora;
 mod b5;
 mod beken;
 mod bytech;
+mod cherry;
 mod compx;
+mod dareu;
+mod darmoshark;
 mod evision;
 mod extreme;
 mod frame55;
@@ -16,14 +21,19 @@ mod keychron;
 mod mchose;
 mod nordic;
 mod pixart;
+mod pulsar;
 mod qmk;
 mod rapoo;
 mod rongyuan;
 mod scyrox;
 mod semico;
 mod single;
+mod sinowealth;
 mod sonix;
 mod telink;
+mod zowie;
+
+pub use atk_headset::{FIRST as SERIAL_FIRST, PACKET as SERIAL_PACKET};
 
 use deskkit_common::WirelessDeviceKind;
 
@@ -36,11 +46,16 @@ use crate::registry::{By, Entry, Place, Protocol, Scene, Spot};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     Atk(atk::Style),
+    AtkHeadset(atk_headset::Style),
+    AtkKeyboard(atk_keyboard::Style),
     Aurora(aurora::Style),
     B5(b5::Style),
     Beken(beken::Style),
     Bytech(bytech::Style),
+    Cherry(cherry::Style),
     Compx(compx::Style),
+    Dareu(dareu::Style),
+    Darmoshark(darmoshark::Style),
     Evision(evision::Style),
     Extreme(extreme::Style),
     Frame55(frame55::Style),
@@ -48,14 +63,17 @@ pub enum Style {
     McHose(mchose::Style),
     Nordic(nordic::Style),
     PixArt(pixart::Style),
+    Pulsar(pulsar::Style),
     Qmk(qmk::Style),
     Rapoo(rapoo::Style),
     RongYuan(rongyuan::Style),
     Scyrox,
     Semico(semico::Style),
     Single(single::Style),
+    Sinowealth(sinowealth::Style),
     Sonix(sonix::Style),
     Telink(telink::Style),
+    Zowie(zowie::Style),
 }
 
 impl Style {
@@ -63,26 +81,49 @@ impl Style {
     pub const fn access(self) -> Access {
         match self {
             Self::Atk(_)
+            | Self::AtkHeadset(_)
+            | Self::AtkKeyboard(_)
             | Self::B5(_)
+            | Self::Cherry(_)
             | Self::Evision(_)
             | Self::Extreme(_)
             | Self::McHose(_)
             | Self::Qmk(_)
             | Self::Scyrox
-            | Self::Sonix(_) => Access::Converse,
+            | Self::Sonix(_)
+            | Self::Zowie(_) => Access::Converse,
             Self::Aurora(_) | Self::RongYuan(_) => Access::FeatureOnly,
             Self::Beken(_) => Access::Standby,
             Self::Bytech(style) => style.access(),
             Self::Compx(style) => style.access(),
+            Self::Dareu(style) => style.access(),
+            Self::Darmoshark(style) => style.access(),
             Self::Frame55(style) => style.access(),
             Self::Keychron(style) => style.access(),
             Self::Nordic(style) => style.access(),
             Self::PixArt(style) => style.access(),
+            Self::Pulsar(style) => style.access(),
             Self::Rapoo(style) => style.access(),
             Self::Semico(style) => style.access(),
             Self::Single(style) => style.access(),
+            Self::Sinowealth(style) => style.access(),
             Self::Telink(style) => style.access(),
         }
+    }
+
+    /// 規格禁止固定請求（或收聽）之外的任何動作，連系統的標準電量欄位也不讀取。
+    pub const fn allows_nothing_else(self) -> bool {
+        matches!(
+            self,
+            Self::Zowie(_)
+                | Self::Pulsar(pulsar::Style::Sonix | pulsar::Style::SonixEvents)
+                | Self::Sinowealth(sinowealth::Style::GloriousPush)
+        )
+    }
+
+    /// 經由 USB 虛擬序列埠而不是 HID 收發。
+    pub const fn uses_serial_port(self) -> bool {
+        matches!(self, Self::AtkHeadset(_))
     }
 
     /// 查詢會重設鍵盤的睡眠計時：問過一次之後只聽事件。
@@ -103,12 +144,17 @@ impl Style {
 pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<SlotState>> {
     let state = match style {
         Style::RongYuan(style) => return rongyuan::read(style, link),
+        Style::Dareu(style) => return dareu::read(style, link, scene),
         Style::Atk(style) => atk::read(style, link, scene),
+        Style::AtkHeadset(style) => atk_headset::read(style, link),
+        Style::AtkKeyboard(style) => atk_keyboard::read(style, link, scene),
         Style::Aurora(style) => aurora::read(style, link, scene),
         Style::B5(style) => b5::read(style, link),
         Style::Beken(style) => beken::read(style, link, scene),
         Style::Bytech(style) => bytech::read(style, link, scene),
+        Style::Cherry(style) => cherry::read(style, link),
         Style::Compx(style) => compx::read(style, link, scene),
+        Style::Darmoshark(style) => darmoshark::read(style, link),
         Style::Evision(style) => evision::read(style, link),
         Style::Extreme(style) => extreme::read(style, link),
         Style::Frame55(style) => frame55::read(style, link, scene),
@@ -116,13 +162,16 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<
         Style::McHose(style) => mchose::read(style, link),
         Style::Nordic(style) => nordic::read(style, link, scene),
         Style::PixArt(style) => pixart::read(style, link, scene),
+        Style::Pulsar(style) => pulsar::read(style, link, scene),
         Style::Qmk(style) => qmk::read(style, link),
         Style::Rapoo(style) => rapoo::read(style, link, scene),
         Style::Scyrox => scyrox::read(link, scene),
         Style::Semico(style) => semico::read(style, link, scene),
         Style::Single(style) => single::read(style, link, scene),
+        Style::Sinowealth(style) => sinowealth::read(style, link),
         Style::Sonix(style) => sonix::read(style, link),
         Style::Telink(style) => telink::read(style, link, scene),
+        Style::Zowie(style) => zowie::read(style, link),
     };
     state.map(State::alone)
 }
@@ -150,6 +199,14 @@ pub fn entries() -> Vec<Entry> {
         qmk::entries(),
         semico::entries(),
         sonix::entries(),
+        zowie::entries(),
+        sinowealth::entries(),
+        pulsar::entries(),
+        dareu::entries(),
+        cherry::entries(),
+        darmoshark::entries(),
+        atk_keyboard::entries(),
+        atk_headset::entries(),
     ]
     .concat()
 }
@@ -351,7 +408,7 @@ mod tests {
             assert!(find(ids).count() > 0, "{ids:08X} 應該列入");
             assert!(find(ids).all(Entry::needs_opt_in), "{ids:08X}");
         }
-        let excluded: [u32; 40] = [
+        let excluded: [u32; 39] = [
             0x3654_6901,
             0x3151_5007,
             0x38A6_2915,
@@ -390,7 +447,6 @@ mod tests {
             0x258A_015D,
             0x258A_0167,
             0x258A_01C8,
-            0x3710_5402,
             0x36A7_A887,
         ];
         for ids in excluded {

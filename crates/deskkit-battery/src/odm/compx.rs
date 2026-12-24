@@ -30,11 +30,11 @@ impl Style {
     }
 }
 
-const LEVEL: u8 = 0x04;
-const ONLINE: u8 = 0x03;
+pub const LEVEL: u8 = 0x04;
+pub const ONLINE: u8 = 0x03;
 
 /// 讀取用的請求：總和為 55。
-fn request(command: u8) -> [u8; 17] {
+pub fn request(command: u8) -> [u8; 17] {
     let mut frame = [0; 17];
     frame[0] = 0x08;
     frame[1] = command;
@@ -43,7 +43,7 @@ fn request(command: u8) -> [u8; 17] {
 }
 
 /// 檢查長度、指令與檢查碼；部分韌體以 09 回覆卻仍以 08 計算檢查碼。
-fn is_reply(r: &[u8], command: u8) -> bool {
+pub fn is_reply(r: &[u8], command: u8) -> bool {
     let [id @ (0x08 | 0x09), got, 0x00, ..] = *r else {
         return false;
     };
@@ -53,7 +53,7 @@ fn is_reply(r: &[u8], command: u8) -> bool {
         && (total == 0x55 || total.wrapping_sub(id).wrapping_add(0x08) == 0x55)
 }
 
-fn battery(r: &[u8]) -> Option<State> {
+pub fn battery(r: &[u8]) -> Option<State> {
     if !is_reply(r, LEVEL) || byte(r, 5)? < 2 {
         return None;
     }
@@ -119,14 +119,18 @@ fn atk_8k(link: &mut dyn Link, wired: bool) -> LinkResult<State> {
 pub fn entries() -> Vec<Entry> {
     const PIKACHU: &str = "ATK F1 V3 PIKACHU Edition";
     const EITHER: &[Model] = &[
-        ("ATK", "Dragonfly F1 4K", &[0x3554_F505], &[]),
         ("ATK", "Dragonfly F1 Pro", &[], &[0x3554_F502]),
-        ("ATK", "Dragonfly F1 Pro Max", &[], &[0x3554_F506]),
+        (
+            "ATK",
+            "Dragonfly F1 Pro Max",
+            &[0x3554_F505],
+            &[0x3554_F506],
+        ),
         ("ATK", "Dragonfly F1", &[0x3554_F503, 0x3554_F50B], &[]),
         ("ATK", "Dragonfly F1S", &[], &[0x3554_F50A]),
-        ("VXE", "R1", &[0x3554_F58A, 0x3554_F58E], &[0x3554_F58F]),
+        ("VXE", "R1", &[0x3554_F58E], &[0x3554_F58F]),
         ("VXE", "R1 4K", &[0x3554_F58D], &[]),
-        ("VXE", "R1 Pro", &[], &[0x3554_F58C]),
+        ("VXE", "R1 Pro", &[0x3554_F58A], &[0x3554_F58C]),
         ("VXE", "無線滑鼠", &[0x3554_FB12], &[]),
     ];
     const FF04: &[Model] = &[
@@ -156,8 +160,6 @@ pub fn entries() -> Vec<Entry> {
         ("ATK", "A9 Max Ultra 2.0", &[0x373B_11FE], &[0x373B_1270]),
         ("ATK", "A9 Ultimate", &[0x373B_11D9], &[0x373B_11B6]),
         ("ATK", "F1 Ultimate", &[0x373B_1031], &[0x373B_102E]),
-        ("Dareu", "A950 Air", &[0x260D_1175], &[0x260D_1193]),
-        ("Dareu", "A950 Wing", &[0x260D_1154], &[0x260D_1196]),
         ("G-Wolves", "Lycan", &[0x33E4_3854], &[0x33E4_4719]),
         ("Hitscan", "Hyperlight", &[0x3770_0300], &[]),
         ("Kysona", "M600", &[0x3554_F57C], &[0x3554_F57D]),
@@ -188,12 +190,7 @@ pub fn entries() -> Vec<Entry> {
     ];
     const FEATURE: &[Model] = &[
         ("AJAZZ", "AJ199", &[0x25A7_FA7C], &[0x25A7_FA7B]),
-        ("Cherry", "XTRFY 無線滑鼠", &[0x046A_0330], &[]),
         ("Endgame Gear", "XM2we", &[0x3367_1961], &[]),
-    ];
-    const DAREU: &[Model] = &[
-        ("Dareu", "A950 / A955", &[0x260D_1074], &[0x260D_1084]),
-        ("Dareu", "A955", &[], &[0x260D_1097]),
     ];
     let ff02 = Spot::exact(0xFF02, 0x0002);
     let frame = |spot: Spot| spot.both(0x08, exactly(17));
@@ -218,7 +215,6 @@ pub fn entries() -> Vec<Entry> {
         ..make(Style::Feature, ask)
     };
     all.extend(models(pair(ff02, Spot::vendor()), FEATURE));
-    all.extend(models(pair(Spot::vendor(), Spot::vendor()).held(), DAREU));
 
     let eight_k = make(Style::Atk8k, first.mi(1).feat_len(0));
     all.extend(models(eight_k, &[("ATK", "8K M", &[0x373B_1303], &[])]));
@@ -245,6 +241,22 @@ mod tests {
         );
         r[16] = check;
         r
+    }
+
+    /// 這些 373B 產品使用別的協定，不得送 Compx。
+    #[test]
+    fn other_373b_products_never_get_this_protocol() {
+        let others = [
+            0x10D8, 0x10EC, 0x10F0, 0x10F1, 0x112D, 0x1178, 0x1147, 0x1148, 0x1196, 0x2151, 0x2152,
+            0x215E, 0x1154, 0x1155, 0x12F5, 0x124F, 0x11CA, 0x11CB, 0x1203, 0x1204, 0x1012, 0x305F,
+            0x1028, 0x1029, 0x11DB, 0x11DC, 0x1216, 0x1223, 0x1224, 0x124C, 0x1263, 0x1264, 0x129E,
+            0x12CD, 0x12DC, 0x1305, 0x1312, 0x133F,
+        ];
+        for e in crate::registry::entries() {
+            let compx = matches!(e.protocol, crate::registry::Protocol::Odm(Odm::Compx(_)));
+            let other = e.vendor == 0x373B && others.contains(&e.product);
+            assert!(!(compx && other), "{:04X}", e.product);
+        }
     }
 
     #[test]

@@ -113,7 +113,7 @@ pub fn entries() -> Vec<Entry> {
         models(ml7, &[("ThundeRobot", "ML7", &[0x1A2C_8FFF], &[])]),
         models(
             seen(Keyboard, Odm::Semico(Style::A98), a98),
-            &[("Dareu", "A98", &[0x260D_0037], &[])],
+            &[("DAREU", "A98", &[0x260D_0037], &[])],
         ),
     ]
     .concat()

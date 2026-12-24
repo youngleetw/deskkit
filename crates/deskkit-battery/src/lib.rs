@@ -28,6 +28,8 @@ mod centurion;
 mod controllers;
 mod corsair;
 mod engine;
+#[cfg(test)]
+mod frames;
 mod headsets;
 mod hidpp;
 mod hyperx;

@@ -190,7 +190,8 @@ pub fn entries() -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Script, padded};
+    use crate::interface::Bus;
+    use crate::testing::{Script, only, padded, read_entry};
 
     fn full(bytes: &[u8]) -> Vec<u8> {
         padded(bytes, 64)
@@ -255,6 +256,42 @@ mod tests {
                 0x50, 0x23, 0x0A, 0x00, 0x03, 0x11, 0x00, 0x05, 0x00, 0x00, 0x01, 0x01, 0x04
             ]
         );
+    }
+
+    /// 對照表的每一款都走完整個問答，順便核對送出的內容。
+    #[test]
+    fn every_listed_headset_is_read() {
+        for entry in crate::registry::entries() {
+            let Protocol::Centurion(style) = entry.protocol else {
+                continue;
+            };
+            let reply = |body: &[u8]| full(&frame(style.prefix, body));
+            let ask = |body: &[u8]| frame(style.prefix, body);
+            let level = [0x5A, 0x00, 0x00];
+            let mut link = if style.bridged {
+                let find = [3, 0x1A, 0, 5, 0, 0, 0x0A, 1, 4];
+                Script::new()
+                    .expect(&ask(&[0, 0x0A, 0, 3]), &[&reply(&[0, 0x0A, 3, 0, 0])])
+                    .expect(
+                        &ask(&find),
+                        &[&reply(&[3, 0x10, 0, 4, 0, 0, 0x0A, 4])],
+                    )
+                    .expect(
+                        &ask(&[3, 0x1A, 0, 3, 0, 4, 0x0A]),
+                        &[&reply(&[&[3, 0x10, 0, 6, 0, 4, 0x0A], &level[..]].concat())],
+                    )
+            } else {
+                Script::new()
+                    .expect(&ask(&[0, 0x0A, 1, 4]), &[&reply(&[0, 0x0A, 4, 0, 0])])
+                    .expect(
+                        &ask(&[4, 0x0A]),
+                        &[&reply(&[&[4, 0x0A], &level[..]].concat())],
+                    )
+            };
+            let reading = only(read_entry(entry, Bus::Usb, &[], &mut link));
+            assert_eq!(reading.percent, Some(90), "{}", entry.name);
+            link.finished();
+        }
     }
 
     #[test]

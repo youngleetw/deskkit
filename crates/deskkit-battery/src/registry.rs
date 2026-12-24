@@ -226,6 +226,28 @@ impl Spot {
         self
     }
 
+    /// 填出剛好符合這個條件的集合。
+    #[cfg(test)]
+    pub(crate) fn fill(&self, hid: &mut HidInterface) {
+        hid.usage_page = self.page.0;
+        let free = |usage: &u16| !self.not_usages.contains(usage);
+        hid.usage = self.usage.or((1..9).find(free)).unwrap_or_default();
+        (hid.number, hid.collection) = (self.number, self.collection);
+        hid.bus = self.bus.unwrap_or(hid.bus);
+        for (at, (want, ids, len)) in [
+            (self.input, &mut hid.input_ids, &mut hid.input_len),
+            (self.output, &mut hid.output_ids, &mut hid.output_len),
+            (self.feature, &mut hid.feature_ids, &mut hid.feature_len),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ids.extend(want.map(|want| want.id));
+            let declared = want.map(|want| want.len.map_or(64, |(_, max)| max));
+            *len = self.lens[at].or(declared).unwrap_or(0);
+        }
+    }
+
     /// 這個集合是否相符。
     #[must_use]
     pub fn matches(&self, hid: &HidInterface) -> bool {
@@ -270,6 +292,8 @@ pub enum Place {
     Pair(Spot, Spot),
     /// 同一部裝置還必須有其他幾個集合，才能確認是哪一種產品
     Among(Spot, &'static [Spot]),
+    /// 兩種集合合計恰好一個
+    Either(Spot, Spot),
     /// Logitech `HID++`：短訊息與長訊息分屬兩個集合
     Hidpp(hidpp::Pages),
 }
@@ -330,6 +354,11 @@ pub struct Entry {
     pub untested: bool,
     /// 規格要求預設關閉，即使只是被動收資料
     pub held: bool,
+    /// 以充電線連接，但充電狀態以裝置的回答為準；沒有回答就是未知
+    pub asks_power: bool,
+    /// 同一款產品接上充電線時另外出現的產品 ID；出現時接收器不再送出電量，
+    /// 沿用最後的讀數並顯示充電中
+    pub plug: Option<u16>,
     /// 兩次詢問至少相隔幾分鐘；0 為不另外限制
     pub rest_mins: u8,
     /// 協定
@@ -359,6 +388,8 @@ impl Entry {
             evidence: BatteryEvidence::Independent,
             untested: false,
             held: false,
+            asks_power: false,
+            plug: None,
             rest_mins: 0,
             protocol,
         }
@@ -389,6 +420,13 @@ impl Entry {
     #[must_use]
     pub const fn held(mut self) -> Self {
         self.held = true;
+        self
+    }
+
+    /// 接上充電線時另外出現的產品 ID。
+    #[must_use]
+    pub const fn plug(mut self, product: u16) -> Self {
+        self.plug = Some(product);
         self
     }
 
@@ -432,6 +470,12 @@ impl Entry {
             Protocol::Odm(style) => matches!(style.access(), Access::Listen | Access::Standby),
             _ => false,
         }
+    }
+
+    /// 是否經由 USB 虛擬序列埠收發。
+    #[must_use]
+    pub const fn uses_serial_port(&self) -> bool {
+        matches!(self.protocol, Protocol::Odm(style) if style.uses_serial_port())
     }
 
     /// 開啟方式。
@@ -512,6 +556,13 @@ impl Entry {
                     first
                 };
                 only(spot).map(|index| vec![index])
+            }
+            Place::Either(first, second) => {
+                let mut all = hits(first);
+                all.extend(hits(second));
+                all.sort_unstable();
+                all.dedup();
+                (all.len() == 1).then_some(all)
             }
             Place::Pair(ask, answer) => {
                 let (ask, answer) = (only(ask)?, only(answer)?);
@@ -608,9 +659,27 @@ pub fn needs_text(vendor: u16, product: u16) -> bool {
         .any(|e| e.text != Text::Any || e.name.is_empty())
 }
 
-/// 除了收聽之外什麼都不能做的產品：對照表的每一項都只聽不問，也不讀取系統的標準電量欄位。
+/// 由序列埠的裝置路徑建立集合；不是列出的產品時為 `None`，這種埠不會被開啟。
+#[must_use]
+pub fn serial_port(path: &str) -> Option<HidInterface> {
+    let port = HidInterface::serial_port(path, odm::SERIAL_PACKET, odm::SERIAL_FIRST)?;
+    entries()
+        .iter()
+        .any(|e| e.uses_serial_port() && (e.vendor, e.product) == (port.vendor, port.product))
+        .then_some(port)
+}
+
+/// 除了對照表列出的動作之外什麼都不能做的產品，也不讀取系統的標準電量欄位。
 #[must_use]
 pub fn must_not_be_asked(vendor: u16, product: u16) -> bool {
+    let only_listed_actions =
+        |e: &Entry| matches!(e.protocol, Protocol::Odm(style) if style.allows_nothing_else());
+    if entries()
+        .iter()
+        .any(|e| (e.vendor, e.product) == (vendor, product) && only_listed_actions(e))
+    {
+        return true;
+    }
     vendor == 0x24AE && is_listed(vendor, product) && {
         let own = |e: &&Entry| (e.vendor, e.product) == (vendor, product);
         entries().iter().filter(own).all(Entry::is_passive)

@@ -1,4 +1,4 @@
-//! 65 位元組 feature 協定（LAMZU、WLmouse、LunaFury、Oyrein、ThundeRobot 等）。
+//! 65 位元組 feature 協定（LAMZU、LunaFury、Oyrein、ThundeRobot 等）。
 
 use deskkit_common::WirelessDeviceKind::Mouse;
 
@@ -127,8 +127,6 @@ pub fn entries() -> Vec<Entry> {
         ("ThundeRobot", "X7s Pro", &[0x3973_0210, 0x3973_0211], &[]),
         ("ThundeRobot", "X7s Ultra", &[0x3973_0214, 0x3973_0215], &[]),
     ];
-    const WLMOUSE: &[Model] = &[("WLmouse", "Beast X 8K", &[0x36A7_A883], &[0x36A7_A884])];
-    const GLORIOUS: &[Model] = &[("Glorious", "Model O Wireless", &[0x258A_2022], &[])];
 
     let feature = |spot: Spot| spot.feat(0, exactly(65));
     let settings = feature(Spot::exact(0xFFFF, 0x0000));
@@ -137,16 +135,13 @@ pub fn entries() -> Vec<Entry> {
     let known = |spot| public(Mouse, Odm::Aurora(Style::Usual), spot);
     let targeted = |first| make(Style::Targeted { first }, bare.mi(2));
     let x7s = feature(Spot::exact(0xFFA0, 0x0002));
-    let glorious = make(Style::Short, feature(Spot::page(0xFFA0))).held();
     [
         models(known(bare), PUBLIC),
         models(known(settings), LAMZU),
-        models(make(Style::Usual, settings), WLMOUSE),
         models(make(Style::Akitsu, bare), AKITSU),
         models(targeted(200), LUNA),
         models(targeted(100), OYREIN),
         models(make(Style::Short, x7s), X7S),
-        models(glorious, GLORIOUS),
     ]
     .concat()
 }

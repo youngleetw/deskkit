@@ -10,6 +10,7 @@
 
 mod hid;
 mod names;
+mod serial;
 mod system;
 
 use std::collections::HashSet;
@@ -248,7 +249,8 @@ impl Round {
         let mut seen = bluetooth_sightings(&bluetooth);
         seen.extend(system::xinput_batteries().into_iter().map(xinput_sighting));
 
-        self.hids.refresh();
+        // 序列埠裝置都屬於未實測的查詢：開關關閉時連列舉都不做
+        self.hids.refresh(policy.try_unverified);
         let known: HashSet<_> = seen.iter().filter_map(|s| s.place).collect();
         let mut host = hid::HidHost {
             list: &self.hids,
