@@ -14,7 +14,7 @@ use deskkit_common::package::{PackageRegistry, serialize_config_kv};
 use deskkit_common::{FlatUiNode, SemanticColor, ThemeMode, UiNode, WidgetSize, WidgetToneConfig};
 use deskkit_desktop::PerfProcessSample;
 use deskkit_render::{
-    BenchSurface, GAUGE_STEP, PaintResourceCache, RenderPacket, SharedGpuDevice,
+    BenchSurface, Drawn, GAUGE_STEP, PaintResourceCache, RenderPacket, SharedGpuDevice,
     WallpaperBlurCache, WidgetAnimator,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget};
@@ -67,6 +67,8 @@ fn packet(
         },
         font_family: None,
         tile_images: None,
+        photos: None,
+        card_hover: 0.0,
     }
 }
 
@@ -115,15 +117,15 @@ impl Bench<'_> {
             } else {
                 card.animator.moving_nodes()
             };
-            card.surface.draw_frame(
+            let shown = card.surface.draw_frame(
                 self.gpu,
                 &mut card.resources,
                 &packet,
                 self.wallpaper,
                 moving,
             )?;
-            drawn += 1;
-            if !card.animator.is_animating() || drawn > 200 {
+            drawn += usize::from(shown != Drawn::Nothing);
+            if !card.animator.is_animating() {
                 return Ok(drawn);
             }
         }
@@ -156,22 +158,29 @@ impl Bench<'_> {
             self.play(&mut card, tree, (100, 100))?;
             let _ = card.surface.pixels()?;
             let before = PerfProcessSample::capture();
-            let frames = 120;
+            let (frames, mut drawn) = (120, 0);
             for at in 0..frames {
                 std::thread::sleep(Duration::from_millis(16));
                 let x = 100 + at * 9;
                 let packet = packet(tree, size, glass_pct, (x, 100 + at * 3));
-                card.surface.draw_frame(
+                let shown = card.surface.draw_frame(
                     self.gpu,
                     &mut card.resources,
                     &packet,
                     self.wallpaper,
                     &[],
                 )?;
+                drawn += usize::from(shown != Drawn::Nothing);
             }
             let _ = card.surface.pixels()?;
-            let frames = usize::try_from(frames)?;
-            report("拖移", glass, size, &before, frames, frames);
+            report(
+                "拖移",
+                glass,
+                size,
+                &before,
+                usize::try_from(frames)?,
+                drawn,
+            );
         }
         Ok(())
     }

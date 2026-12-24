@@ -69,7 +69,7 @@ pub use manager_center::{
     render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{
-    BenchSurface, OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface,
+    BenchSurface, Drawn, OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface,
 };
 pub use theme::verify_high_contrast_palettes;
 pub use typography::FontSystem;

@@ -1,0 +1,992 @@
+//! 桌面卡片的每一格要畫多少：什麼都不畫、只畫改變的範圍，或整張重畫。
+//!
+//! 每張卡片記得上一次真正畫出來的內容（[`Painted`]，只有排版結果與配色，沒有位圖）。新的一格與它逐項比較：
+//! 改變的原語、按鈕與頁碼各自換算成最多會畫到的範圍（[`extent`]，含透明卡片上文字陰影散開的距離），
+//! 在合起來的範圍內把整張卡片照常重畫，結果與整張重畫相同。只要有一項無法確定，就整張重畫。
+
+#![allow(unsafe_code)]
+
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, ID2D1Bitmap1, ID2D1DeviceContext,
+};
+
+use super::motion::{self, Still};
+use super::{
+    BlockLooks, DirectWriteMeasurer, FrameLook, GAUGE_LABEL_BAND, InkMemory, PaintResourceCache,
+    Part, card_heavier, card_tone, draw_part, frame_look,
+};
+use crate::device::SharedGpuDevice;
+use crate::glass::TextShadow;
+use crate::layout::{DrawPrimitive, PrimitiveKind};
+use crate::photo::PhotoSet;
+use crate::wallpaper::WallpaperBlurCache;
+use crate::{ButtonVisualState, RenderError, RenderPacket, StackIndicator, TileImages};
+
+/// 改變的範圍超過卡片的這個比例時整張重畫；動畫以外的變化目前一律整張重畫。
+const MOST_OF_CARD: f32 = 0.0;
+/// 反鋸齒與線寬最多超出計算範圍多少（DIP）。
+pub(super) const PAD: f32 = 3.0;
+/// 模糊的陰影最遠到標準差的幾倍。
+const BLUR_REACH: f32 = 3.0;
+/// 動畫中圓環與長條的末端移動不到這麼多像素時，看不出差別。
+const VISIBLE_STEP_PX: f32 = 0.5;
+/// 這一格畫了什麼。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Drawn {
+    /// 與畫面上相同，沒有畫也不必送出
+    #[default]
+    Nothing,
+    /// 只有這個範圍（像素，由表面左上角算起）
+    Part(RECT),
+    /// 整張表面
+    Whole,
+}
+
+/// 除了內容、按鈕、頁碼與桌布之外，決定卡片長相的全部條件。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Scene {
+    size: [u32; 4],
+    /// 不透明度、縮放、拿起的程度
+    pose: [f32; 3],
+    theme: deskkit_common::ThemeMode,
+    tone: deskkit_common::WidgetToneConfig,
+    fade: u32,
+    /// 只在滑鼠移入時出現的按鈕
+    card_hover: u32,
+    /// 頁碼另外比較，這裡一律是 `None`
+    stack: crate::StackVisual,
+    font: Option<String>,
+    high_contrast: Option<crate::HighContrastPalette>,
+    /// 字型重新載入後不同
+    fonts: u64,
+}
+
+impl Scene {
+    fn new(packet: &RenderPacket, fonts: u64) -> Self {
+        // 逐欄列出：封包多了新的欄位時，這裡編譯不過，不會漏了比較
+        let RenderPacket {
+            width_dip,
+            height_dip,
+            dpi_scale,
+            theme,
+            screen_origin_px: _,
+            nodes: _,
+            opacity,
+            sonoma_fade,
+            stack,
+            scale,
+            outset_dip,
+            lift,
+            button_states: _,
+            high_contrast,
+            tone: _,
+            font_family,
+            tile_images: _,
+            photos: _,
+            card_hover,
+        } = packet;
+        Self {
+            size: [*width_dip, *height_dip, *dpi_scale, *outset_dip].map(f32::to_bits),
+            pose: [*opacity, *scale, *lift],
+            theme: *theme,
+            tone: card_tone(packet),
+            fade: sonoma_fade.to_bits(),
+            card_hover: card_hover.to_bits(),
+            stack: crate::StackVisual {
+                indicator: None,
+                ..*stack
+            },
+            font: font_family.clone(),
+            high_contrast: *high_contrast,
+            fonts,
+        }
+    }
+
+    /// 卡片本身沒有在動（進場、拿起、換堆疊成員）：位置能直接換算，不必整張重畫。
+    fn calm(&self) -> bool {
+        let [opacity, scale, lift] = self.pose;
+        opacity >= 0.999
+            && (scale - 1.0).abs() <= 0.0005
+            && lift <= 0.0
+            && self.stack.content_alpha >= 0.999
+            && self.stack.content_offset_dip.abs() <= 0.01
+            && self.stack.drop_hint_alpha <= 0.004
+    }
+}
+
+/// 畫一格需要比較的全部內容。
+#[derive(Clone, PartialEq)]
+pub(super) struct Frame {
+    scene: Scene,
+    origin: (i32, i32),
+    wallpaper: Option<ID2D1Bitmap1>,
+    indicator: Option<StackIndicator>,
+    buttons: Vec<ButtonVisualState>,
+    tiles: Shared<TileImages>,
+    photos: Shared<PhotoSet>,
+}
+
+/// 宿主提供的一份圖片；同一份才算相同。只記得是哪一份，不讓換掉的圖片留在記憶體裡。
+struct Shared<T>(Option<Weak<T>>);
+
+impl<T> Shared<T> {
+    fn new(images: Option<&Arc<T>>) -> Self {
+        Self(images.map(Arc::downgrade))
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            // 還有人記得時位址不會被重複使用
+            (Some(a), Some(b)) => Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Frame {
+    pub(super) fn new(
+        resources: &PaintResourceCache,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Self {
+        let (x, y) = packet.screen_origin_px;
+        let mut buttons = packet.button_states.clone();
+        buttons.sort_by(|a, b| a.action_id.cmp(&b.action_id));
+        Self {
+            scene: Scene::new(packet, resources.fonts_epoch),
+            origin: packet.screen_origin_px,
+            wallpaper: wallpaper.map(|w| w.at(x, y).bitmap().clone()),
+            indicator: packet.stack.indicator,
+            buttons,
+            tiles: Shared::new(packet.tile_images.as_ref()),
+            photos: Shared::new(packet.photos.as_ref()),
+        }
+    }
+
+    /// 可以把會動的內容分開畫。
+    pub(super) fn splits(&self) -> bool {
+        self.scene.calm()
+            && self.tiles.0.is_none()
+            && self.photos.0.is_none()
+            && f32::from_bits(self.scene.card_hover) <= 0.0
+    }
+
+    fn button(&self, action_id: &str) -> Option<&ButtonVisualState> {
+        self.buttons.iter().find(|b| b.action_id == action_id)
+    }
+
+    /// 這個原語以外的條件（按鈕狀態、圖示）與另一格相同。
+    fn same_extras(&self, other: &Self, p: &DrawPrimitive) -> bool {
+        let (PrimitiveKind::Button { action_id, .. } | PrimitiveKind::Slider { action_id, .. }) =
+            &p.kind
+        else {
+            return true;
+        };
+        // 舊的那一份已經釋放時無從比較，當作不同
+        let image = |frame: &Self| match &frame.tiles.0 {
+            None => Some(None),
+            Some(tiles) => {
+                let tiles = tiles.upgrade()?;
+                Some(
+                    tiles
+                        .get(action_id)
+                        .map(|t| Arc::as_ptr(&t.bgra).cast::<u8>()),
+                )
+            }
+        };
+        let same_image =
+            self.tiles == other.tiles || image(self).is_some_and(|a| image(other) == Some(a));
+        same_image && self.button(action_id) == other.button(action_id)
+    }
+}
+
+/// 上一次畫出來的內容。
+struct Painted {
+    frame: Frame,
+    primitives: Vec<DrawPrimitive>,
+    look: Rc<FrameLook>,
+    /// 這個範圍（DIP）是動畫中分開畫的，陰影還不精確：下一次一定要重畫
+    rough: Option<D2D_RECT_F>,
+}
+
+/// 與上一次相比要畫多少。
+enum Change {
+    Nothing,
+    /// 卡片座標（DIP）
+    Area(D2D_RECT_F),
+    Whole,
+}
+
+impl Painted {
+    /// 動畫的這一格看不出與畫面上不同：文字相同，長條與圓環末端的移動不到半個像素。
+    fn looks_the_same(&self, frame: &Frame, primitives: &[DrawPrimitive]) -> bool {
+        self.frame == *frame
+            && self.primitives.len() == primitives.len()
+            && self
+                .primitives
+                .iter()
+                .zip(primitives)
+                .all(|(a, b)| identical(a, b) || nearly(a, b, frame.scale()))
+    }
+
+    fn change(&self, frame: &Frame, primitives: &[DrawPrimitive], look: &FrameLook) -> Change {
+        // 照片畫在內容底下，日期的字色也看照片：有任何不同就整張重畫
+        let photos = self.frame.photos != frame.photos;
+        if photos
+            || self.frame.scene != frame.scene
+            || !self.look.same_surface(look, &self.frame, frame)
+        {
+            return Change::Whole;
+        }
+        let same = |i: usize, j: usize| {
+            let (a, b) = (&self.primitives[i], &primitives[j]);
+            identical(a, b)
+                && self.look.of(i) == look.of(j)
+                && self.look.caption(i) == look.caption(j)
+                && self.frame.same_extras(frame, b)
+        };
+        let (before, after) = (self.primitives.len(), primitives.len());
+        let mut area = self.rough;
+        let mut add = |rect: D2D_RECT_F| area = Some(area.map_or(rect, |a| motion::union(a, rect)));
+        if before == after {
+            let pairs = self.primitives.iter().zip(primitives).enumerate();
+            for (at, (old, new)) in pairs.filter(|(at, _)| !same(*at, *at)) {
+                add(self.look.extent(old, at));
+                add(look.extent(new, at));
+            }
+        } else {
+            // 多了或少了幾項：前後相同的不動，中間的都算改變
+            let shorter = before.min(after);
+            let head = (0..shorter).take_while(|at| same(*at, *at)).count();
+            let tail = (0..shorter - head)
+                .take_while(|at| same(before - 1 - at, after - 1 - at))
+                .count();
+            let gone = self.primitives.iter().enumerate();
+            for (at, p) in gone.take(before - tail).skip(head) {
+                add(self.look.extent(p, at));
+            }
+            let new = primitives.iter().enumerate();
+            for (at, p) in new.take(after - tail).skip(head) {
+                add(look.extent(p, at));
+            }
+        }
+        if self.frame.indicator != frame.indicator {
+            for f in [&self.frame, frame] {
+                if let Some(rect) = f.indicator_extent() {
+                    add(rect);
+                }
+            }
+        }
+        match area {
+            None => Change::Nothing,
+            Some(_) if !frame.scene.calm() || frame.photos.0.is_some() => Change::Whole,
+            Some(area) => Change::Area(area),
+        }
+    }
+}
+
+impl Frame {
+    fn scale(&self) -> f32 {
+        f32::from_bits(self.scene.size[2]).max(0.5)
+    }
+
+    fn indicator_extent(&self) -> Option<D2D_RECT_F> {
+        let indicator = self.indicator?;
+        let [width, height, ..] = self.scene.size.map(f32::from_bits);
+        let layout = crate::stack_dots::layout_on(
+            width,
+            height,
+            indicator.total,
+            indicator.position,
+            indicator.side,
+        );
+        let (_, top, _, bottom) = layout.platter;
+        let half = crate::stack_dots::PLATTER_WIDTH * 0.5;
+        Some(grow(
+            D2D_RECT_F {
+                left: layout.center_x - half,
+                top,
+                right: layout.center_x + half,
+                bottom,
+            },
+            PAD,
+        ))
+    }
+}
+
+impl FrameLook {
+    fn of(&self, at: usize) -> Option<&(crate::theme::ThemePalette, bool)> {
+        self.blocks.as_ref()?.palette(at)
+    }
+
+    fn caption(&self, at: usize) -> Option<&(crate::theme::ThemePalette, bool)> {
+        let captions = &self.blocks.as_ref()?.captions;
+        captions.iter().find(|(of, _)| *of == at).map(|(_, l)| l)
+    }
+
+    /// 卡片底下沒有畫桌布（完全透明）：移動時不必跟著重畫。
+    fn follows_nothing(&self) -> bool {
+        self.card.blur <= 0.001
+    }
+
+    /// 內容以外的部分（底色、桌布、陰影、邊框）畫出來相同，文字陰影也相同。
+    fn same_surface(&self, other: &Self, frame: &Frame, next: &Frame) -> bool {
+        let backdrop = |look: &Self, frame: &Frame| {
+            let place = |r: D2D_RECT_F| [r.left, r.top, r.right, r.bottom].map(f32::to_bits);
+            (!look.follows_nothing())
+                .then(|| (frame.wallpaper.clone(), look.card.src_rect.map(place)))
+        };
+        let shadows = |look: &Self| look.blocks.as_ref().map(|b| b.shadows);
+        let layered =
+            |s: &Option<[Option<TextShadow>; 2]>| s.map(|s| s.iter().any(Option::is_some));
+        let (a, b) = (shadows(self), shadows(other));
+        self.card.palette == other.card.palette
+            && self.card.blur.to_bits() == other.card.blur.to_bits()
+            && backdrop(self, frame) == backdrop(other, next)
+            && layered(&a) == layered(&b)
+            // 某一種字剛出現或全部不見時，用到它的原語都算改變；兩邊都有就要相同
+            && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a == b || a.is_none() || b.is_none())
+    }
+
+    /// 一個原語最多畫到哪裡；透明卡片上連同它的文字陰影。
+    pub(super) fn extent(&self, p: &DrawPrimitive, at: usize) -> D2D_RECT_F {
+        let own = grow(extent(p), PAD);
+        let Some(blocks) = self.blocks.as_deref().filter(|_| motion::has_text(p)) else {
+            return own;
+        };
+        grow(own, blocks.shadow_reach(p, at))
+    }
+}
+
+impl BlockLooks {
+    fn shadow_reach(&self, p: &DrawPrimitive, at: usize) -> f32 {
+        let used = motion::inks_used(std::slice::from_ref(p), &[true], |_| {
+            self.palette(at).map(|(_, dark)| *dark)
+        });
+        let layers = self.shadows.iter().zip(used).filter(|(_, used)| *used);
+        layers
+            .filter_map(|(shadow, _)| shadow.as_ref())
+            .flat_map(|s| std::iter::once(s.contact).chain(s.air))
+            .map(|layer| BLUR_REACH * layer.sigma + layer.dy.abs() + 1.0)
+            .fold(0.0, f32::max)
+    }
+}
+
+pub(super) fn grow(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left - by,
+        top: r.top - by,
+        right: r.right + by,
+        bottom: r.bottom + by,
+    }
+}
+
+fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// 畫出來一定相同。走勢圖以負號表示還沒有資料的部分，`-0.0` 與 `0.0` 因此不同。
+fn identical(a: &DrawPrimitive, b: &DrawPrimitive) -> bool {
+    let signs = |p: &DrawPrimitive| match &p.kind {
+        PrimitiveKind::Sparkline {
+            primary, secondary, ..
+        } => primary
+            .iter()
+            .chain(secondary.iter().flatten())
+            .map(|v| v.is_sign_negative())
+            .collect(),
+        _ => Vec::new(),
+    };
+    a == b && signs(a) == signs(b)
+}
+
+/// 只有長條或圓環的比例不同，而且末端移動不到 [`VISIBLE_STEP_PX`]。
+fn nearly(a: &DrawPrimitive, b: &DrawPrimitive, scale: f32) -> bool {
+    let mut moved = b.clone();
+    let (from, to, length) = match (&a.kind, &mut moved.kind) {
+        (
+            PrimitiveKind::RingGauge { ratio: from, .. },
+            PrimitiveKind::RingGauge { ratio: to, .. },
+        )
+        | (
+            PrimitiveKind::ArcGauge { ratio: from, .. },
+            PrimitiveKind::ArcGauge { ratio: to, .. },
+        ) => {
+            let across = a.width.min(a.height);
+            (*from, to, across * std::f32::consts::PI)
+        }
+        (
+            PrimitiveKind::ProgressBar { ratio: from, .. },
+            PrimitiveKind::ProgressBar { ratio: to, .. },
+        ) => (*from, to, a.width),
+        _ => return false,
+    };
+    // 接近空或滿時畫法不同，照實畫
+    let middle = |v: f32| (0.01..0.99).contains(&v);
+    if !middle(from) || !middle(*to) || (from - *to).abs() * length * scale >= VISIBLE_STEP_PX {
+        return false;
+    }
+    *to = from;
+    *a == moved
+}
+
+/// 一個原語最多畫到的範圍（DIP，不含反鋸齒）。寧可大一點；各種原語的實際筆畫由測試逐一核對。
+pub(super) fn extent(p: &DrawPrimitive) -> D2D_RECT_F {
+    let own = D2D_RECT_F {
+        left: p.x,
+        top: p.y,
+        right: p.x + p.width.max(1.0),
+        bottom: p.y + p.height.max(1.0),
+    };
+    let (cx, cy) = (p.x + p.width * 0.5, p.y + p.height * 0.5);
+    let around = |x: f32, y: f32| D2D_RECT_F {
+        left: cx - x,
+        top: cy - y,
+        right: cx + x,
+        bottom: cy + y,
+    };
+    let from_corner = |w: f32, h: f32| D2D_RECT_F {
+        left: p.x,
+        top: p.y,
+        right: p.x + w,
+        bottom: p.y + h,
+    };
+    let more = match &p.kind {
+        PrimitiveKind::Text { content, size, .. } if content.starts_with('[') => {
+            // 今天的圓底、日期下方的小圓點與行內圖示都可能超出文字框
+            let dot = around(3.0, size * 0.72 + 5.0);
+            motion::union(
+                motion::union(around(17.5, 17.5), dot),
+                from_corner(22.0, 22.0),
+            )
+        }
+        PrimitiveKind::RingGauge {
+            label,
+            value_font_size,
+            stroke_width,
+            ..
+        }
+        | PrimitiveKind::ArcGauge {
+            label,
+            value_font_size,
+            stroke_width,
+            ..
+        } => gauge_extent(p, label, *value_font_size, *stroke_width),
+        PrimitiveKind::ProgressBar { .. } => from_corner(34.0, 28.0),
+        PrimitiveKind::RangeBar { .. } => around(p.width * 0.5 + 2.0, 4.0),
+        PrimitiveKind::Button { icon, .. } => {
+            let tile = icon
+                .as_deref()
+                .and_then(deskkit_common::tile_icon::TileIcon::parse);
+            tile.map_or_else(
+                || motion::union(around(15.0, 14.0), from_corner(36.0, 1.0)),
+                |tile| {
+                    let side = f32::from(tile.side_dip);
+                    let bottom = deskkit_common::tile_icon::TILE_TOP_INSET_DIP
+                        + side
+                        + deskkit_common::tile_icon::TILE_LABEL_GAP_DIP
+                        + deskkit_common::tile_icon::TILE_LABEL_LINE_DIP;
+                    motion::union(around(side * 0.5, 1.0), from_corner(4.0, bottom))
+                },
+            )
+        }
+        PrimitiveKind::Slider { .. } => around((p.width * 0.5).max(13.0), 15.0),
+        PrimitiveKind::Text { .. }
+        | PrimitiveKind::AnalogClock { .. }
+        | PrimitiveKind::Divider { .. }
+        | PrimitiveKind::Sparkline { .. }
+        | PrimitiveKind::Image { .. } => own,
+    };
+    motion::union(own, more)
+}
+
+/// 圓環、中央數值與下方標籤；算法與 `draw_radial_gauge` 相同。
+fn gauge_extent(
+    p: &DrawPrimitive,
+    label: &str,
+    value_font: Option<f32>,
+    stroke: Option<f32>,
+) -> D2D_RECT_F {
+    let band = if label.is_empty() {
+        0.0
+    } else {
+        GAUGE_LABEL_BAND
+    };
+    let avail = p.width.min(p.height - band);
+    let stroke = stroke.map_or(12.0, |w| w.clamp(3.0, 18.0));
+    let ring = (avail * 0.5).max(14.0) + stroke * 0.5 + 1.0;
+    // 「數值 單位」分兩行時最高
+    let font = value_font.map_or(42.0, |s| s.clamp(8.0, 56.0));
+    let half = ring.max(font * 0.72 + 9.0);
+    let (cx, cy) = (p.x + p.width * 0.5, p.y + (p.height - band) * 0.5);
+    D2D_RECT_F {
+        left: cx - half,
+        top: cy - half,
+        right: cx + half,
+        bottom: cy + half + if label.is_empty() { 0.0 } else { 20.0 },
+    }
+}
+
+/// 卡片座標的範圍換算成表面上的像素（往外取整）與對應的 DIP；不在表面上時為 `None`。
+pub(super) fn to_pixels(
+    area: D2D_RECT_F,
+    packet: &RenderPacket,
+    surface: (u32, u32),
+) -> Option<(RECT, D2D_RECT_F)> {
+    let scale = packet.dpi_scale.max(0.5);
+    let outset = packet.outset_dip.max(0.0);
+    let px = |dip: f32| (dip + outset) * scale;
+    let limit = |size: u32| i32::try_from(size).unwrap_or(i32::MAX);
+    #[allow(clippy::cast_possible_truncation)]
+    let rect = RECT {
+        left: (px(area.left).floor() as i32).clamp(0, limit(surface.0)),
+        top: (px(area.top).floor() as i32).clamp(0, limit(surface.1)),
+        right: (px(area.right).ceil() as i32).clamp(0, limit(surface.0)),
+        bottom: (px(area.bottom).ceil() as i32).clamp(0, limit(surface.1)),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let dip = |px: i32| px as f32 / scale;
+    (rect.right > rect.left && rect.bottom > rect.top).then(|| {
+        let area = D2D_RECT_F {
+            left: dip(rect.left),
+            top: dip(rect.top),
+            right: dip(rect.right),
+            bottom: dip(rect.bottom),
+        };
+        (rect, area)
+    })
+}
+
+/// 在表面上開始繪製這個範圍（`None` 為整張）、呼叫傳入的函式、再結束繪製。
+/// 傳入的裝置內容的變換把表面左上角對到整數像素。
+pub(super) type Present<'a> = dyn FnMut(
+        Option<RECT>,
+        &mut dyn FnMut(&ID2D1DeviceContext) -> Result<(), RenderError>,
+    ) -> Result<(), RenderError>
+    + 'a;
+
+/// 一張卡片跨越每一格的狀態；換了表面就要整個丟掉。
+#[derive(Default)]
+pub(super) struct CardFrames {
+    /// 這張卡片上一次選的字色，避免拖移時在門檻附近來回切換
+    inks: InkMemory,
+    /// 數值或走勢圖動畫中才有：卡片不動的部分
+    still: Option<Box<Still>>,
+    painted: Option<Painted>,
+    last: Drawn,
+}
+
+impl CardFrames {
+    /// 不沿用畫面上的內容：下一格整張重畫。字色的記憶保留。
+    pub(super) fn forget(&mut self) {
+        self.still = None;
+        self.painted = None;
+    }
+
+    pub(super) const fn last(&self) -> Drawn {
+        self.last
+    }
+
+    /// 排版並畫出這一格需要的部分；參數與 [`super::WidgetSurface::draw_frame`] 相同。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        resources: &mut PaintResourceCache,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+        moving: &[usize],
+        surface: (u32, u32),
+        present: &mut Present<'_>,
+    ) -> Result<Vec<DrawPrimitive>, RenderError> {
+        let measurer = DirectWriteMeasurer {
+            dwrite: &gpu.dwrite_factory,
+            formats: &resources.formats,
+            fonts: &resources.fonts,
+            audit_family: None,
+            heavier: card_heavier(packet),
+        };
+        let primitives = resources.layout_engine.compute_flat(
+            &packet.nodes,
+            packet.width_dip,
+            packet.height_dip,
+            &measurer,
+        )?;
+        // 字色的記憶屬於這張卡片：換入、畫完換回
+        std::mem::swap(&mut resources.held, &mut self.inks);
+        let drawn = self.step(
+            gpu,
+            resources,
+            packet,
+            &primitives,
+            wallpaper,
+            moving,
+            surface,
+            present,
+        );
+        std::mem::swap(&mut resources.held, &mut self.inks);
+        match drawn {
+            Ok(drawn) => self.last = drawn,
+            Err(err) => {
+                // 不知道畫到哪裡
+                self.forget();
+                return Err(err);
+            }
+        }
+        Ok(primitives)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        resources: &mut PaintResourceCache,
+        packet: &RenderPacket,
+        primitives: &[DrawPrimitive],
+        wallpaper: Option<&WallpaperBlurCache>,
+        moving: &[usize],
+        surface: (u32, u32),
+        present: &mut Present<'_>,
+    ) -> Result<Drawn, RenderError> {
+        let frame = Frame::new(resources, packet, wallpaper);
+        // 動畫的最後一格（`moving` 為空）一定畫到準確的位置
+        if !moving.is_empty() {
+            if let Some(painted) = &self.painted {
+                if painted.looks_the_same(&frame, primitives) {
+                    return Ok(Drawn::Nothing);
+                }
+            }
+        }
+
+        // 從這裡起畫面會改變；中途失敗時不留下不正確的記錄
+        let before = self.painted.take();
+        let (still, region) = motion::plan(
+            self.still.take(),
+            gpu,
+            resources,
+            packet,
+            primitives,
+            wallpaper,
+            &frame,
+            moving,
+            surface,
+        )?;
+        if let Some(mut still) = still {
+            let rect = region.map(|(rect, _)| rect);
+            let area = region.map(|(_, area)| area);
+            present(rect, &mut |ctx| {
+                // SAFETY: `present` 在有效的繪製區間內呼叫，裝置內容與 `gpu` 屬於同一個裝置。
+                unsafe { still.paint(ctx, gpu, resources, packet, primitives, wallpaper, area) }
+            })?;
+            let mut rough = still.rough(primitives);
+            if let (Some(before), true) = (before.and_then(|b| b.rough), region.is_some()) {
+                rough = Some(rough.map_or(before, |now| motion::union(now, before)));
+            }
+            self.painted = Some(Painted {
+                frame,
+                primitives: primitives.to_vec(),
+                look: still.look(),
+                rough,
+            });
+            // 動畫結束：不保留位圖
+            self.still = (!moving.is_empty()).then_some(still);
+            return Ok(region.map_or(Drawn::Whole, |(rect, _)| Drawn::Part(rect)));
+        }
+
+        let look = Rc::new(frame_look(resources, packet, primitives, wallpaper));
+        let sharp = wallpaper.is_some_and(|w| {
+            let (x, y) = packet.screen_origin_px;
+            resources.under_glass.get(w.at(x, y)).is_some()
+        });
+        let change = before
+            .as_ref()
+            .filter(|_| !sharp)
+            .map_or(Change::Whole, |b| b.change(&frame, primitives, &look));
+        let mut region = None;
+        match change {
+            Change::Nothing => {
+                // 完全透明的卡片移動後長得一樣：只更新位置
+                self.painted = before.map(|b| Painted { frame, look, ..b });
+                return Ok(Drawn::Nothing);
+            }
+            Change::Area(area) => {
+                region = to_pixels(area, packet, surface)
+                    .filter(|(rect, _)| !most_of_card(rect, packet));
+            }
+            Change::Whole => {}
+        }
+
+        // 陰影會散開：附近的文字也要在場，範圍內的像素才與整張重畫相同
+        let outset = packet.outset_dip.max(0.0);
+        let flags: Option<Vec<bool>> = region.map(|(_, area)| {
+            let area = D2D_RECT_F {
+                left: area.left - outset,
+                top: area.top - outset,
+                right: area.right - outset,
+                bottom: area.bottom - outset,
+            };
+            let touches = |(at, p)| meets(&look.extent(p, at), &area);
+            primitives.iter().enumerate().map(touches).collect()
+        });
+        present(region.map(|(rect, _)| rect), &mut |ctx| {
+            let part = flags.as_deref().map_or(Part::All, Part::Only);
+            // SAFETY: `present` 在有效的繪製區間內呼叫；裁切成對還原，`draw_part` 會還原變換。
+            unsafe {
+                if let Some((_, area)) = &region {
+                    ctx.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                let drawn = draw_part(
+                    ctx, gpu, resources, packet, primitives, wallpaper, &look, part,
+                );
+                if region.is_some() {
+                    ctx.PopAxisAlignedClip();
+                }
+                drawn
+            }
+        })?;
+        self.painted = Some(Painted {
+            frame,
+            primitives: primitives.to_vec(),
+            look,
+            rough: None,
+        });
+        Ok(region.map_or(Drawn::Whole, |(rect, _)| Drawn::Part(rect)))
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn most_of_card(rect: &RECT, packet: &RenderPacket) -> bool {
+    let scale = packet.dpi_scale.max(0.5);
+    let card = packet.width_dip * packet.height_dip * scale * scale;
+    let area = (rect.right - rect.left) as f32 * (rect.bottom - rect.top) as f32;
+    area > card * MOST_OF_CARD
+}
+
+#[cfg(test)]
+mod tests {
+    use deskkit_common::{SemanticColor, ThemeMode, UiNode, WidgetToneConfig};
+
+    use super::super::BenchSurface;
+    use super::*;
+
+    const SIZE: (f32, f32) = (340.0, 160.0);
+
+    fn packet(scale: f32, glass_pct: u8, tree: &UiNode) -> RenderPacket<'static> {
+        let mut packet =
+            RenderPacket::from_tree(SIZE.0, SIZE.1, scale, ThemeMode::Dark, (0, 0), tree);
+        packet.outset_dip = 24.0;
+        packet.tone = WidgetToneConfig {
+            glass_pct,
+            ..WidgetToneConfig::default()
+        };
+        packet
+    }
+
+    fn card(value: &str, note: &str, ratio: f32) -> UiNode {
+        UiNode::VStack {
+            gap: 4.0,
+            padding: 14.0,
+            children: vec![
+                UiNode::text("記憶體", 12.0, false),
+                UiNode::text(value, 28.0, true),
+                UiNode::ProgressBar {
+                    label: "已使用".to_string(),
+                    ratio,
+                    value_text: "12 GB".to_string(),
+                    color: SemanticColor::Accent,
+                },
+                UiNode::text(note, 11.0, false),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_bar_that_moves_less_than_half_a_pixel_is_not_painted_until_it_settles() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut resources = PaintResourceCache::new(&gpu);
+        let mut card_surface = BenchSurface::scribbling();
+        let mut draw = |ratio, moving: &[usize]| {
+            let packet = packet(1.0, 80, &card("7%", "共 32 GB", ratio));
+            card_surface
+                .draw_frame(&gpu, &mut resources, &packet, None, moving)
+                .expect("draw")
+        };
+        assert_eq!(draw(0.5, &[]), Drawn::Whole);
+        assert_eq!(draw(0.5005, &[3]), Drawn::Nothing);
+        // 累積的移動照樣算：與畫面上的比較，不是與上一格比較
+        assert_ne!(draw(0.505, &[3]), Drawn::Nothing);
+        assert_ne!(draw(0.5055, &[]), Drawn::Nothing, "停下來一定準確");
+    }
+
+    /// 每一種原語（含最小與較大的範圍）實際畫到的像素都在 [`extent`] 之內。
+    #[test]
+    fn every_primitive_paints_inside_its_extent() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut resources = PaintResourceCache::new(&gpu);
+        for kind in kinds() {
+            for (width, height) in [(6.0, 6.0), (24.0, 12.0), (60.0, 60.0), (120.0, 40.0)] {
+                for busy in [false, true] {
+                    let p = DrawPrimitive {
+                        x: 100.0,
+                        y: 60.0,
+                        width,
+                        height,
+                        kind: kind.clone(),
+                    };
+                    let mut packet = packet(1.0, 80, &UiNode::text("", 12.0, false));
+                    if busy {
+                        packet.button_states.push(ButtonVisualState {
+                            action_id: "a".to_string(),
+                            hover: 1.0,
+                            press: 1.0,
+                            spin: Some(0.1),
+                            check: 1.0,
+                        });
+                    }
+                    let mut paint = |primitives: &[DrawPrimitive]| {
+                        let look = frame_look(&mut resources, &packet, primitives, None);
+                        // SAFETY: `capture_offscreen` 在有效的繪製區間內呼叫，裝置相同。
+                        unsafe {
+                            super::super::capture_offscreen(&gpu, 388, 208, 96.0, &mut |ctx| {
+                                draw_part(
+                                    ctx,
+                                    &gpu,
+                                    &mut resources,
+                                    &packet,
+                                    primitives,
+                                    None,
+                                    &look,
+                                    Part::All,
+                                )
+                            })
+                        }
+                        .expect("frame")
+                    };
+                    let (empty, full) = (paint(&[]), paint(std::slice::from_ref(&p)));
+                    let area = grow(extent(&p), PAD);
+                    let pixels = empty.bgra_pixels.chunks_exact(4);
+                    for (at, (a, b)) in pixels.zip(full.bgra_pixels.chunks_exact(4)).enumerate() {
+                        #[allow(clippy::cast_precision_loss)]
+                        let (x, y) = ((at % 388) as f32 - 24.0, (at / 388) as f32 - 24.0);
+                        assert!(
+                            a == b
+                                || (x >= area.left - 1.0
+                                    && x <= area.right
+                                    && y >= area.top - 1.0
+                                    && y <= area.bottom),
+                            "{p:?} 畫到 ({x}, {y})，範圍 {area:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn kinds() -> Vec<PrimitiveKind> {
+        let text = |content: &str, size| PrimitiveKind::Text {
+            content: content.to_string(),
+            size,
+            weight: 700,
+            color: SemanticColor::Primary,
+            tabular_nums: true,
+            ellipsis: true,
+        };
+        let ring = |label: &str, value: &str, font, stroke| PrimitiveKind::RingGauge {
+            label: label.to_string(),
+            ratio: 0.8,
+            value_text: value.to_string(),
+            color: SemanticColor::Accent,
+            value_font_size: font,
+            stroke_width: stroke,
+        };
+        let button = |label: &str, icon: Option<&str>| PrimitiveKind::Button {
+            action_id: "a".to_string(),
+            label: label.to_string(),
+            icon: icon.map(str::to_string),
+            size_hint: None,
+        };
+        let chart = |secondary, auto_scale| PrimitiveKind::Sparkline {
+            primary: vec![0.0, 1.0, 0.2, 0.9, 1.0],
+            secondary,
+            auto_scale,
+            color: SemanticColor::Accent,
+            grid_lines: 3,
+        };
+        vec![
+            text("88%", 12.0),
+            text("[today]25", 12.0),
+            text("[dot]25", 16.0),
+            text("[bar]", 12.0),
+            text("[col]", 12.0),
+            text("[center]88", 12.0),
+            ring("", "88%", None, None),
+            ring("處理器", "88 GB", Some(20.0), Some(6.0)),
+            PrimitiveKind::ArcGauge {
+                label: "溫度".to_string(),
+                ratio: 0.8,
+                value_text: "88 °C".to_string(),
+                color: SemanticColor::Danger,
+                value_font_size: None,
+                stroke_width: Some(18.0),
+            },
+            PrimitiveKind::AnalogClock {
+                hour: 10,
+                minute: 9,
+                second: 37,
+                show_seconds: true,
+                minimal_face: false,
+            },
+            PrimitiveKind::ProgressBar {
+                label: "已使用".to_string(),
+                ratio: 0.7,
+                value_text: "12 GB".to_string(),
+                color: SemanticColor::Accent,
+            },
+            PrimitiveKind::ProgressBar {
+                label: String::new(),
+                ratio: 1.0,
+                value_text: String::new(),
+                color: SemanticColor::Accent,
+            },
+            PrimitiveKind::RangeBar {
+                start: 0.0,
+                end: 1.0,
+                marker: Some(1.0),
+                start_color: SemanticColor::Accent,
+                end_color: SemanticColor::Danger,
+            },
+            PrimitiveKind::Divider { vertical: false },
+            PrimitiveKind::Divider { vertical: true },
+            chart(None, false),
+            chart(Some(vec![1.0, 0.0, 1.0, 0.3, 0.0]), true),
+            button("開始", None),
+            button("開始", Some("play")),
+            button("", Some("play")),
+            button("", Some("sync:busy")),
+            button("瀏覽器", Some("tile:32:0A84FF:sym:globe")),
+            PrimitiveKind::Image {
+                asset_id: "icon:bell:warning".to_string(),
+                corner_radius: 8.0,
+            },
+            PrimitiveKind::Slider {
+                action_id: "a".to_string(),
+                ratio: 1.0,
+                color: SemanticColor::Accent,
+            },
+        ]
+    }
+}

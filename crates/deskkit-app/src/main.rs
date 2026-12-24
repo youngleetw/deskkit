@@ -12796,10 +12796,14 @@ fn render_dirty_widgets(
             .draw_frame(gpu, resources, &packet, wallpaper, moving)?;
         draw_us_out.push(u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0));
         // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
-        w.window
-            .set_accessible_buttons(accessible_buttons(&prims, &w.last_nodes));
+        let painted = w.surface.last_draw() != deskkit_render::Drawn::Nothing;
+        if painted || need_wasm {
+            w.window
+                .set_accessible_buttons(accessible_buttons(&prims, &w.last_nodes));
+        }
         w.last_primitives = prims;
-        drawn += 1;
+        // 看不出變化的那一格沒有畫，也不必送出
+        drawn += usize::from(painted);
     }
 
     if drawn > 0 {
