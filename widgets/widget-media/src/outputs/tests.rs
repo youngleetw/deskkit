@@ -5,9 +5,10 @@ use crate::modes::{now_playing::NowPlayingMode, volume_mixer::VolumeMixerMode};
 
 const A: &str = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
 const B: &str = "{0.0.0.00000000}.{66666666-7777-8888-9999-000000000000}";
-const SIZES: [WidgetSize; 4] = [
+const SIZES: [WidgetSize; 5] = [
     WidgetSize::Small2x2,
     WidgetSize::Medium4x2,
+    WidgetSize::Tall2x4,
     WidgetSize::Large4x4,
     WidgetSize::XLarge6x4,
 ];
@@ -67,7 +68,7 @@ fn choices(w: &dyn Widget, size: WidgetSize) -> Vec<String> {
 
 fn checked(w: &dyn Widget, size: WidgetSize) -> Vec<String> {
     let all = buttons(w, size).into_iter();
-    all.filter(|b| b.2 == "check").map(|b| b.0).collect()
+    all.filter(|b| b.2 == "check:plain").map(|b| b.0).collect()
 }
 
 fn says(w: &dyn Widget, size: WidgetSize, wanted: &str) -> bool {

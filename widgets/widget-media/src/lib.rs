@@ -8,6 +8,7 @@
 
 pub mod modes;
 pub mod outputs;
+pub mod panel;
 pub mod shared;
 
 use deskkit_sdk::{FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget};

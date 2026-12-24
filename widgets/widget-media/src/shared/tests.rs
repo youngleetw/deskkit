@@ -83,3 +83,50 @@ fn font_size_steps_down_with_length_and_stops_at_the_smallest() {
     assert!((fit_font_size("六個全形文字", 100.0, &sizes) - 15.0).abs() < f32::EPSILON);
     assert!((fit_font_size(&"長".repeat(50), 100.0, &sizes) - 13.0).abs() < f32::EPSILON);
 }
+
+/// 曲名換行：英文在空白處、中文在字間；標點不在行首，開括號不在行尾，內容一字不漏。
+#[test]
+fn titles_wrap_where_a_reader_would_break_them() {
+    assert_eq!(
+        wrap_lines("Midnight City", 52.0, 12.0, 2),
+        ["Midnight", "City"]
+    );
+    assert_eq!(
+        wrap_lines("Midnight City", 128.0, 14.0, 2),
+        ["Midnight City"]
+    );
+    assert_eq!(wrap_lines("未在播放", 52.0, 12.0, 2), ["未在播放"]);
+    assert_eq!(wrap_lines("Supercalifragilistic", 52.0, 12.0, 2).len(), 1);
+    let long = "雨夜的便利商店與最後一班開往海邊的電車（2026 年巡迴演唱會完整版）";
+    for width in [52.0, 90.0, 128.0, 220.0] {
+        for max in 1..=4 {
+            let lines = wrap_lines(long, width, 14.0, max);
+            assert!(lines.len() <= max);
+            assert_eq!(lines.concat().replace(' ', ""), long.replace(' ', ""));
+            assert!(lines.iter().skip(1).all(|l| !l.starts_with(['，', '）'])));
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| l.chars().count() < 2 || !l.ends_with('（'))
+            );
+        }
+    }
+    assert_eq!(
+        wrap_lines("Counterrevolution Radio", 52.0, 12.0, 2),
+        ["Counterrevolution", "Radio"]
+    );
+    // 一行放得下時不為了大字分成兩行；放不下才換行
+    let sizes = [17.0, 15.0, 14.0];
+    assert_eq!(wrap_title("Midnight City", 128.0, &sizes, 2).1.len(), 1);
+    assert_eq!(
+        wrap_title("Bohemian Rhapsody Live", 128.0, &sizes, 2)
+            .1
+            .len(),
+        2
+    );
+    assert_eq!(
+        wrap_title(long, 128.0, &sizes, 2).0.to_bits(),
+        14.0_f32.to_bits()
+    );
+    assert_eq!(wrap_lines("", 52.0, 12.0, 2), [""]);
+}

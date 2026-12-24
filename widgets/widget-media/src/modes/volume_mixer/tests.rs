@@ -2,12 +2,7 @@ use deskkit_sdk::{AudioSnapshot, FlatNodeKind, ThemeMode};
 
 use super::*;
 
-const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
 fn flat(w: &VolumeMixerMode, size: WidgetSize) -> Vec<FlatUiNode> {
     w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
@@ -17,7 +12,8 @@ fn texts(w: &VolumeMixerMode, size: WidgetSize) -> Vec<String> {
     flat(w, size)
         .into_iter()
         .filter_map(|n| match n.kind {
-            FlatNodeKind::Text { content, .. } => Some(content),
+            // 「[center]」是宿主的置中標記，不是文字內容
+            FlatNodeKind::Text { content, .. } => Some(content.replace("[center]", "")),
             _ => None,
         })
         .collect()
@@ -93,25 +89,34 @@ fn ids(w: &VolumeMixerMode, size: WidgetSize) -> Vec<String> {
     buttons(w, size).into_iter().map(|b| b.0).collect()
 }
 
-/// 每個尺寸都只有一條可拖曳的主音量滑桿，靜音時歸零並換成警示色。
+/// 每個尺寸都只有一條可拖曳的主音量滑桿（1×2 是加減鍵），靜音時歸零並換成警示色。
 #[test]
 fn the_master_volume_is_one_slider_at_every_size() {
     let mut w = mixer(TWO);
     assert_readable(&w);
     for size in SIZES {
         let s = sliders(&w, size);
+        if size == WidgetSize::Narrow1x2 {
+            assert_eq!(s.len(), 0);
+            assert_eq!(ids(&w, size), ["vol_up", "toggle_mute", "vol_down"]);
+            assert!(has(&w, size, "82%"));
+            continue;
+        }
         assert_eq!(s.len(), 1, "{size:?}");
         assert_eq!(s[0].0, "volume_set");
         assert!((s[0].1 - 0.82).abs() < 0.001);
         assert_eq!(s[0].2, SemanticColor::Accent);
-        // 音量只以大數字出現一次
-        assert_eq!(texts(&w, size).iter().filter(|t| *t == "82%").count(), 1);
+        // 音量是大數字；4×4 與 6×4 的裝置列各寫自己的音量，使用中的也一樣
+        let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+        let times = texts(&w, size).iter().filter(|t| *t == "82%").count();
+        assert_eq!(times, 1 + usize::from(large));
     }
     assert!(w.on_action("toggle_mute"));
     for size in SIZES {
-        let s = sliders(&w, size);
-        assert!(s[0].1.abs() < f32::EPSILON);
-        assert_eq!(s[0].2, SemanticColor::Warning);
+        for s in sliders(&w, size) {
+            assert!(s.1.abs() < f32::EPSILON);
+            assert_eq!(s.2, SemanticColor::Warning);
+        }
         assert!(has(&w, size, "靜音"), "{size:?}");
     }
 }
@@ -127,32 +132,61 @@ fn small_sizes_have_volume_keys_and_large_sizes_a_mute_key_per_device() {
         assert!(shows_device(&w, size, "Realtek Audio"));
     }
     assert!(w.on_action("toggle_mute:1"));
+    // 大尺寸：快速設定、使用中的裝置，以及另一台自己的三顆鍵與音量
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-        assert_eq!(
-            ids(&w, size),
-            [
-                "vol_down",
-                "vol_up",
-                "set_device:d1",
-                "toggle_mute:0",
-                "set_device:d2",
-                "toggle_mute:1"
-            ]
-        );
-        let rows: Vec<_> = buttons(&w, size)
-            .into_iter()
-            .skip(2)
-            .map(|b| (b.1, b.2))
+        let shown = ids(&w, size);
+        for wanted in [
+            "vol_down",
+            "toggle_mute",
+            "vol_up",
+            "volume_preset:20",
+            "volume_preset:80",
+            "set_device:d1",
+            "set_device:d2",
+            "vol_down:1",
+            "vol_up:1",
+            "toggle_mute:1",
+        ] {
+            assert!(shown.iter().any(|id| id == wanted), "{size:?} {wanted}");
+        }
+        assert!(has(&w, size, "靜音") && has(&w, size, "耳機"), "{size:?}");
+        let level = flat(&w, size)
+            .iter()
+            .filter(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+            .count();
+        assert!(level >= 1, "{size:?}");
+    }
+}
+
+/// 裝置越多，每台寫得越少，但卡片上都看得到名稱與音量；大數字不隨卡片放大。
+#[test]
+fn large_cards_adapt_to_the_number_of_devices() {
+    for count in 1..=12_usize {
+        let list: Vec<String> = (1..=count)
+            .map(|i| format!("d{i}|裝置 {i}|{}|0|{}", i + 20, u8::from(i == 1)))
             .collect();
-        assert_eq!(
-            rows,
-            [
-                ("Realtek Audio · 使用中".into(), "check".into()),
-                (String::new(), "speaker:plain".into()),
-                ("AirPods Pro · 靜音".into(), "speaker_mute".into()),
-                (String::new(), "speaker_mute:plain".into()),
-            ]
-        );
+        let w = mixer(&format!("audio_devices_state = {}", list.join(";")));
+        for (size, max) in [(WidgetSize::Large4x4, 5), (WidgetSize::XLarge6x4, 8)] {
+            let shown = ids(&w, size);
+            let rows = shown
+                .iter()
+                .filter(|i| i.starts_with("set_device:"))
+                .count();
+            let wanted = match count {
+                1 => 0,
+                n if n <= max => n,
+                _ => max - 1,
+            };
+            assert_eq!(rows, wanted, "{size:?} {count}");
+            let biggest = flat(&w, size)
+                .iter()
+                .filter_map(|n| match n.kind {
+                    FlatNodeKind::Text { size, .. } => Some(size),
+                    _ => None,
+                })
+                .fold(0.0, f32::max);
+            assert!(biggest <= 36.0, "{size:?} {count} {biggest}");
+        }
     }
 }
 
@@ -163,10 +197,15 @@ fn a_single_device_uses_the_whole_card() {
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
         assert!(has(&w, size, "Realtek Audio"), "{size:?}");
     }
-    assert_eq!(
-        ids(&w, WidgetSize::Large4x4),
-        ["vol_down", "toggle_mute", "vol_up"]
-    );
+    for size in [
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        assert_eq!(ids(&w, size)[..3], ["vol_down", "toggle_mute", "vol_up"]);
+        // 沒有清單的空間改寫裝置資料
+        assert!(has(&w, size, "類型") && has(&w, size, "使用中"), "{size:?}");
+    }
 }
 
 #[test]
@@ -200,16 +239,34 @@ fn device_pushes_follow_the_windows_default() {
     assert!(!shows_device(&w, small, "Realtek Audio"));
     // 空推送：全部拔除
     assert!(w.on_config_changed("audio_devices_state = ").is_ok());
-    assert!(has(&w, small, "沒有輸出裝置"));
-    // 沒有東西可調：按鍵都變淡、不能按
+    // 沒有東西可調：只有說明，不留下不能用的滑桿與按鍵
     for size in SIZES {
-        let keys = buttons(&w, size);
-        assert!(!keys.is_empty(), "{size:?}");
-        assert!(
-            keys.iter().all(|(_, _, icon)| icon.ends_with(":disabled")),
-            "{size:?} {keys:?}"
-        );
+        assert_eq!(texts(&w, size).concat(), "沒有輸出裝置", "{size:?}");
+        assert!(buttons(&w, size).is_empty() && sliders(&w, size).is_empty());
     }
+}
+
+/// 2×4：使用中的裝置只寫名稱，其他裝置各有自己的音量；放不下時最後一列打開完整清單。
+#[test]
+fn the_tall_card_lists_each_device_with_its_volume() {
+    let size = WidgetSize::Tall2x4;
+    let w = mixer(&format!("{TWO};d3|DELL U2723QE|40|1|0|display"));
+    let list = |w: &VolumeMixerMode| -> Vec<(String, String)> {
+        let rows = buttons(w, size).into_iter().skip(3);
+        rows.map(|b| (b.1, b.2)).collect()
+    };
+    assert_eq!(
+        list(&w),
+        [
+            ("Realtek Audio".into(), "check:plain".into()),
+            ("AirPods Pro".into(), "headset:plain".into()),
+            ("DELL U2723QE".into(), "speaker_mute:plain".into()),
+        ]
+    );
+    assert!(has(&w, size, "55%") && has(&w, size, "靜音"));
+    let four = mixer(&format!("{TWO};d3|C|40|0|0;d4|D|30|0|0"));
+    assert_eq!(list(&four).len(), 3);
+    assert_eq!(list(&four)[2], ("其他 2 台".into(), "more:plain".into()));
 }
 
 #[test]
@@ -254,7 +311,7 @@ fn a_stale_device_push_keeps_the_live_volume() {
     assert!(has(&w, WidgetSize::Small2x2, "30%"));
 }
 
-/// 名稱再長，按鈕上的音量與「使用中」也看得見，靜音鍵不被擠掉。
+/// 名稱再長，每台的音量與鍵也都在。
 #[test]
 fn long_device_names_leave_the_volume_alone() {
     let name = "Meeting Room Wireless Conference Speakerphone Extended Edition Number Two";
@@ -262,21 +319,8 @@ fn long_device_names_leave_the_volume_alone() {
         "audio_devices_state = d1|{name}|82|0|1;d2|{name} B|100|0|0"
     ));
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-        let rows = buttons(&w, size);
-        let label = |id: &str| rows.iter().find(|b| b.0 == id).map(|b| b.1.clone());
-        for (id, status) in [
-            ("set_device:d1", "… · 使用中"),
-            ("set_device:d2", "… · 100%"),
-        ] {
-            let label = label(id).unwrap_or_default();
-            assert!(label.starts_with("Meeting Room"), "{size:?} {label}");
-            assert!(label.ends_with(status), "{size:?} {label}");
-        }
-        assert_eq!(
-            rows.iter()
-                .filter(|b| b.0.starts_with("toggle_mute:"))
-                .count(),
-            2
-        );
+        assert!(has(&w, size, "82%") && has(&w, size, "100%"), "{size:?}");
+        let shown = ids(&w, size);
+        assert!(shown.iter().any(|id| id == "toggle_mute:1"), "{size:?}");
     }
 }
