@@ -12,6 +12,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
+mod album_host;
 mod apply_update;
 mod audit_samples;
 mod backdrop_sync;
@@ -3293,7 +3294,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let fullscreen_poll = (last_suspended
                 && !(hidden_all || session_locked || power_suspended))
                 || (!paused && widgets.iter().any(|w| w.covered));
-            let [w0, w1, w2, w3, w4, w5] = wake_plan::desktop_inputs(
+            let [w0, w1, w2, w3, w4, w5, w6] = wake_plan::desktop_inputs(
                 now,
                 paused,
                 worker.paces_ui_thread(),
@@ -3307,6 +3308,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 w3,
                 w4,
                 w5,
+                w6,
                 WakeInput::always(removals.next_due(), WakeReason::Removal),
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
@@ -6217,6 +6219,9 @@ fn step_desktop_widgets_frame(
             let hovered_id =
                 hover_opt.and_then(|(hx, hy)| hit_test_action(&w.last_primitives, hx, hy));
             let _ = w.animator.set_hovered_action(hovered_id);
+            if hover_opt.is_none() || album_host::has_hover_keys(&w.last_primitives) {
+                let _ = w.animator.set_card_hovered(hover_opt.is_some());
+            }
         }
         if let Some(press_opt) = w.window.take_press_change() {
             let pressed_id =
@@ -6380,6 +6385,7 @@ fn step_desktop_widgets_frame(
     if trigger_worker_refresh {
         worker.trigger_refresh();
     }
+    album_host::step(widgets, configs_dir, paint_resources);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -7226,6 +7232,7 @@ fn execute_host_actions(
                     }
                     if launcher_host::handle(widget, action_path, configs_dir)
                         || card_dialogs::handle_prompt(widget, action_path)
+                        || album_host::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -7647,6 +7654,8 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 dpi_scale: 1.5,
                 theme,
                 screen_origin_px: (origin_x, origin_y),
+                photos: album_host::sample_photos(&nodes),
+                card_hover: 0.0,
                 nodes: nodes.into(),
                 opacity: 1.0,
                 sonoma_fade: 0.0,
@@ -7814,6 +7823,8 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190,
                         120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
                     ),
+                    photos: album_host::sample_photos(&nodes),
+                    card_hover: 0.0,
                     nodes: nodes.into(),
                     opacity: 1.0,
                     sonoma_fade: 0.0,
@@ -7838,6 +7849,20 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         let _ = sandbox.on_config_changed(&serialize_config_kv(&preview_config));
         if pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID {
             launcher_preview::render_samples(
+                &mut launcher_preview::PreviewTarget {
+                    gpu: &gpu,
+                    offscreen: &mut offscreen,
+                    wallpaper: preview_wallpaper.as_ref(),
+                    out_dir,
+                    now_ms,
+                },
+                &mut sandbox,
+                &pkg.manifest.widget.sizes,
+                &preview_config,
+            )?;
+        }
+        if pkg.id() == "com.deskkit.album" {
+            album_host::preview::render(
                 &mut launcher_preview::PreviewTarget {
                     gpu: &gpu,
                     offscreen: &mut offscreen,
@@ -10468,6 +10493,8 @@ impl LayoutAuditor<'_> {
                 dpi_scale: scale,
                 theme: self.theme,
                 screen_origin_px: (0, 0),
+                photos: album_host::sample_photos(nodes),
+                card_hover: 0.0,
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
                 sonoma_fade: 0.0,
@@ -12740,6 +12767,8 @@ fn render_dirty_widgets(
             tone: w.tone,
             font_family: w.font_family.clone(),
             tile_images: launcher_host::tile_images(w),
+            photos: album_host::photos(w, show_outgoing),
+            card_hover: w.animator.card_hover(),
         };
 
         let draw_started = Instant::now();

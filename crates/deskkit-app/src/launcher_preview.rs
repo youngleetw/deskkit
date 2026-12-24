@@ -184,6 +184,8 @@ fn render_shot(
         tone: WidgetToneConfig::default(),
         font_family: None,
         tile_images: shot.tile_images.clone(),
+        photos: None,
+        card_hover: 0.0,
     };
     let frame = target
         .offscreen
