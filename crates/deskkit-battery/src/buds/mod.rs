@@ -44,13 +44,12 @@ use crate::reading::{Reading, Sighting, Source};
 const MINUTE_MS: u64 = 60_000;
 /// 兩次成功讀取的間隔。
 const INTERVAL_MS: u64 = 10 * MINUTE_MS;
-/// 連續失敗後的等待。
-const BACKOFF_MS: [u64; 4] = [
-    5 * MINUTE_MS,
-    10 * MINUTE_MS,
-    20 * MINUTE_MS,
-    30 * MINUTE_MS,
-];
+/// 連續失敗後的等待，每次約為前一次的四倍。
+///
+/// 第一次失敗多半是耳機剛好在忙（換歌、接電話、剛連上），幾分鐘後就好，所以很快再試。
+/// 再失敗就像是這部裝置不回答，而每次連線都占用藍牙，因此快速拉長。上限取 45 分鐘：
+/// 耳機一次能用約 5 小時以上，情況好轉時當天仍讀得到。
+const BACKOFF_MS: [u64; 3] = [3 * MINUTE_MS, 12 * MINUTE_MS, 45 * MINUTE_MS];
 /// 同一部裝置的兩次連線至少相隔這麼久，不論原因。
 const SPACING_MS: u64 = MINUTE_MS;
 /// 剛連上的裝置先讓聲音開始。

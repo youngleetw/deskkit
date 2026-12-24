@@ -369,7 +369,7 @@ impl Bench<'_> {
             tolerable_delay_ms: 50,
             channels: desk.borrow().channels(),
             notify_ui_thread: true,
-            wireless: Default::default(),
+            wireless: deskkit_telemetry::WirelessPolicy::default(),
         });
         let thumbs = RefCell::new(ThumbnailHost::new(
             self.gpu,
