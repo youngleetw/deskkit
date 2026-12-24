@@ -448,6 +448,28 @@ fn week_section_appears_only_with_real_records() {
     assert!(!has_week(&w, WidgetSize::Large4x4));
 }
 
+/// 只連結一個帳號時標題列已寫出來源，每一列不再重複；來自不同帳號時才標。
+#[test]
+fn accounts_are_named_on_rows_only_when_they_differ() {
+    let tags = |second: &str| {
+        let mut w = TodoMode::default();
+        let rows: Vec<String> = (0..20).map(|i| format!("[ ] 本機 {i}")).collect();
+        assert!(w.on_init(&rows.join("\n")).is_ok());
+        let state = format!(
+            "todo_account_state=v1;g=connected;m=connected\ntodo_state=v1;st=ok;at=1;t=g~a~0~甲;t={second}~b~0~乙"
+        );
+        assert!(w.on_config_changed(&state).is_ok());
+        // 雲端項目排在前面，一定看得到
+        w.items.reverse();
+        let ctx = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
+        let all = texts(&w.on_render_flat(&ctx));
+        let count = |name: &str| all.iter().filter(|(t, _)| t == name).count();
+        (count("Google"), count("Microsoft"))
+    };
+    assert_eq!(tags("g"), (0, 0));
+    assert_eq!(tags("m"), (1, 1));
+}
+
 /// 在手機上完成的雲端項目也算今天完成；第一次同步與卡片上已勾選的不重複計算。
 #[test]
 fn cloud_completions_are_counted_once() {

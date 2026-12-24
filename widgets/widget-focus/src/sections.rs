@@ -7,11 +7,10 @@ use deskkit_sdk::{FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNo
 use crate::history::{Day, weekday_char};
 use crate::shared::{centered_text, column, row};
 
-/// 直條的寬度 (DIP)：以 [`BAR_LINES`] 條 3 DIP 的 `[bar]` 並排而成。
-const BAR_DIP: f32 = 12.0;
-const BAR_LINES: usize = 4;
-/// 一條 `[bar]` 的寬度 (DIP)；緊鄰排列，半透明的顏色也不會重疊出條紋。
-const BAR_PITCH: f32 = 3.0;
+/// 直條的寬度 (DIP)：一條 `[bar]` 的固定寬度。
+///
+/// 並排幾條可以更寬，但邊緣落在像素之間時會露出接縫，圓頭也讓頂端不平；一條則在任何縮放比例都平整。
+const BAR_DIP: f32 = 3.0;
 /// 最矮的直條 (DIP)：引擎的 `[bar]` 至少這麼高，數量很少的日子以此代表。
 const MIN_COLUMN_DIP: f32 = 12.0;
 
@@ -176,11 +175,8 @@ pub fn week_columns(
 /// 一根 `height` 高的直條。
 fn solid_bar(height: f32, color: SemanticColor) -> UiNode {
     // 引擎的 `[bar]` 高為字級的 1.25 倍，上下各留 1 DIP
-    let line = || {
-        let bar = value("[bar]", (height + 2.0) / 1.25, 400, color);
-        column(0.0, vec![bar]).with_width(BAR_PITCH)
-    };
-    row(0.0, (0..BAR_LINES).map(|_| line()).collect()).with_width(BAR_DIP)
+    let bar = value("[bar]", (height + 2.0) / 1.25, 400, color);
+    column(0.0, vec![bar]).with_width(BAR_DIP)
 }
 
 /// 名稱在左、數值靠右的多列資料。
@@ -205,4 +201,31 @@ pub fn ratio(part: u32, whole: u32) -> f32 {
     #[allow(clippy::cast_precision_loss)]
     let ratio = part as f32 / whole.max(1) as f32;
     ratio.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskkit_sdk::FlatNodeKind;
+
+    /// 每天只有一條 `[bar]`：任何縮放比例都是平整的一塊，不會有接縫。
+    #[test]
+    fn week_columns_are_single_flat_bars() {
+        let week: [Day; 7] = std::array::from_fn(|i| Day {
+            day: 20_000 + i64::try_from(i).unwrap_or(0),
+            count: 3,
+            ..Day::default()
+        });
+        let flat = week_columns(&week, |d| d.count, 36.0, UiNode::Spacer).to_flat_nodes();
+        let bars: Vec<SemanticColor> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, color, .. } if content == "[bar]" => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 7);
+        assert_eq!(bars[6], SemanticColor::Accent);
+        assert!(bars[..6].iter().all(|c| *c == SemanticColor::Tertiary));
+    }
 }

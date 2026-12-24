@@ -250,12 +250,26 @@ impl TodoMode {
         row(10.0, vec![bar, count])
     }
 
+    /// 項目是否來自兩個以上的雲端帳號；只有一個時標題列已經寫出是哪一個，每一列不再重複。
+    fn mixed_sources(&self) -> bool {
+        let mut sources = self
+            .items
+            .iter()
+            .filter_map(|it| Some(it.cloud.as_ref()?.0));
+        sources
+            .next()
+            .is_some_and(|first| sources.any(|src| src != first))
+    }
+
     /// 清單的一列；`source` 為是否在右側寫出帳號。
     fn dense_row((idx, item): Entry<'_>, shape: RowShape, source: bool) -> UiNode {
         let (weight, color) = if item.done {
             (400, SemanticColor::Secondary)
-        } else {
+        } else if matches!(shape, RowShape::Roomy) {
             (500, SemanticColor::Primary)
+        } else {
+            // 緊密的清單用一般字重，整片才不會太重
+            (400, SemanticColor::Primary)
         };
         let (size, height, lines) = match shape {
             RowShape::Dense => (
@@ -418,7 +432,7 @@ impl TodoMode {
             Self::open_and_done(pending, done, height, note),
             width,
             height,
-            !narrow,
+            !narrow && self.mixed_sources(),
         ));
         if let Some(week) = week {
             children.extend([UiNode::Spacer, UiNode::divider(), space(6.0)]);
@@ -450,7 +464,7 @@ impl TodoMode {
         let mut right = vec![Self::blocks(vec![done], WIDE_RIGHT, 0.0, false)];
         right.extend(week.map(|week| week.titled_chart(true)));
         side_by_side(
-            Self::blocks(vec![open], WIDE_LEFT, height, true).with_width(WIDE_LEFT),
+            Self::blocks(vec![open], WIDE_LEFT, height, self.mixed_sources()).with_width(WIDE_LEFT),
             stack(right).with_width(WIDE_RIGHT),
         )
     }
@@ -557,12 +571,13 @@ impl TodoMode {
         if let Some(block) = right.last_mut().filter(|_| !done.is_empty()) {
             block.note = self.today_note(week.is_some());
         }
+        let tagged = wide && self.mixed_sources();
         let lists = row(
             16.0,
             vec![
-                Self::blocks(left, width, list_height, wide).with_flex_share(1.0),
+                Self::blocks(left, width, list_height, tagged).with_flex_share(1.0),
                 UiNode::v_divider(),
-                Self::blocks(right, width, list_height, wide).with_flex_share(1.0),
+                Self::blocks(right, width, list_height, tagged).with_flex_share(1.0),
             ],
         );
         let mut children = Vec::new();
@@ -668,7 +683,8 @@ impl TodoMode {
         }
         let budget = left - BREAK;
         if let Some(block) = more_block("接下來", rest, rows_in(budget - HEADING)) {
-            parts.push(Self::blocks(vec![block], width, budget, !narrow));
+            let tagged = !narrow && self.mixed_sources();
+            parts.push(Self::blocks(vec![block], width, budget, tagged));
         }
         parts.extend(week.map(|week| match size {
             WidgetSize::Tall2x4 => week.titled_chart(true),
