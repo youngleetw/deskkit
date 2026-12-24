@@ -29,6 +29,9 @@ fn widget(alarms: &str) -> AlarmWidget {
     w
 }
 
+/// 鍵的動作與它的位置（x、y、寬、高）。
+type Spot = (&'static str, [f32; 4]);
+
 fn scheduled() -> Vec<(String, u64, String, String)> {
     take_notify_calls()
         .into_iter()
@@ -91,7 +94,7 @@ fn a_one_time_alarm_turns_itself_off_after_ringing() {
         at + MIN,
     );
     assert!(!w.book.alarms()[0].on);
-    assert!(scheduled().is_empty());
+    assert_eq!(scheduled(), Vec::new());
 }
 
 #[test]
@@ -408,7 +411,7 @@ fn fixed_controls_do_not_move() {
         format!("{EIGHT}@unanswered=6"),
     ];
     // 每一個清單都有的鍵與它的位置（設計簡報 §C.3、§0.9）
-    let want: [(WidgetSize, &[(&str, [f32; 4])]); 7] = [
+    let want: [(WidgetSize, &[Spot]); 7] = [
         (
             WidgetSize::Narrow1x2,
             &[("toggle_next", [0.0, 110.0, 52.0, 30.0])],
@@ -587,5 +590,5 @@ fn the_manifest_asks_the_host_to_ring() {
 #[test]
 fn preview_content_is_never_saved_or_scheduled() {
     let _ = staged(EIGHT);
-    assert!(scheduled().is_empty());
+    assert_eq!(scheduled(), Vec::new());
 }

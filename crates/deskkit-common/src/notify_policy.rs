@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(parse_events(&events_to_wire(&events)), events);
         assert_eq!(NotifyStore::from_json(&store.to_json()), store);
         assert_eq!(parse_events("x|1;a;boom;2|3;b;late;4").len(), 1);
-        assert!(parse_events("").is_empty());
+        assert_eq!(parse_events(""), Vec::new());
     }
 
     #[test]
@@ -912,7 +912,7 @@ mod tests {
             last.map(|e| (e.id, e.outcome)),
             Some(("b".to_string(), NotifyOutcome::Unanswered))
         );
-        assert!(store.close_interrupted(T0 + 10).is_empty());
+        assert_eq!(store.close_interrupted(T0 + 10), Vec::<String>::new());
     }
 
     const T0: u64 = 1_800_000_000_000;

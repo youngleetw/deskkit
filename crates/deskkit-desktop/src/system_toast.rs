@@ -620,12 +620,12 @@ mod tests {
         }
     }
 
-    fn alarm(sound: AlarmSound) -> Option<ToastAlarm> {
-        Some(ToastAlarm {
+    fn alarm(sound: AlarmSound) -> ToastAlarm {
+        ToastAlarm {
             snooze: Some("稍後提醒".to_string()),
             dismiss: Some("關閉".to_string()),
             sound,
-        })
+        }
     }
 
     /// 只建立內容、不送出。
@@ -638,7 +638,7 @@ mod tests {
 
     #[test]
     fn alarm_toasts_stay_ring_and_offer_two_buttons() {
-        let ringing = xml(&request(alarm(AlarmSound::Loop)));
+        let ringing = xml(&request(Some(alarm(AlarmSound::Loop))));
         for part in [
             "scenario=\"alarm\"",
             "Notification.Looping.Alarm",
@@ -651,9 +651,9 @@ mod tests {
         ] {
             assert!(ringing.contains(part), "{part}: {ringing}");
         }
-        let chime = xml(&request(alarm(AlarmSound::Chime)));
+        let chime = xml(&request(Some(alarm(AlarmSound::Chime))));
         assert!(chime.contains("Notification.Default") && !chime.contains("Looping"));
-        assert!(xml(&request(alarm(AlarmSound::Silent))).contains("silent=\"true\""));
+        assert!(xml(&request(Some(alarm(AlarmSound::Silent)))).contains("silent=\"true\""));
         let plain = xml(&request(None));
         assert!(!plain.contains("scenario") && !plain.contains("<audio"));
     }

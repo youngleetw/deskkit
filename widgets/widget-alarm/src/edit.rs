@@ -69,13 +69,13 @@ fn minute(alarm: &Alarm) -> Vec<Cell> {
 fn day_keys(alarm: &Alarm, x: f32, y: f32, w: f32, from: usize, count: usize) -> Vec<Cell> {
     let mut left = x;
     let mut out = Vec::with_capacity(count);
-    for i in from..from + count {
+    for (i, name) in WEEKDAYS.iter().enumerate().skip(from).take(count) {
         let icon = if alarm.days & (1 << i) != 0 {
             ":primary"
         } else {
             ""
         };
-        let button = key(&format!("day:{i}"), WEEKDAYS[i], icon, 28.0);
+        let button = key(&format!("day:{i}"), name, icon, 28.0);
         out.push(key_at(left, y, w, button));
         left += w + 4.0;
     }

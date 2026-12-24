@@ -52,11 +52,7 @@ impl<'a> View<'a> {
                 half: None,
             };
         }
-        let twelve = if hour.is_multiple_of(12) {
-            12
-        } else {
-            hour % 12
-        };
+        let twelve = (hour + 11) % 12 + 1;
         Clock {
             digits: format!("{twelve}:{minute:02}"),
             half: Some(if hour < 12 { "上午" } else { "下午" }),
@@ -109,7 +105,7 @@ impl<'a> View<'a> {
     /// 「8 小時後」。
     fn short_wait(&self, at: u64) -> String {
         let minutes = self.minutes_until(at);
-        if minutes >= 60 && minutes < 24 * 60 {
+        if (60..24 * 60).contains(&minutes) {
             format!("{} 小時後", minutes / 60)
         } else {
             self.long_wait(at)
@@ -273,7 +269,7 @@ pub fn render(view: &View<'_>, size: WidgetSize, padding: f32) -> UiNode {
         WidgetSize::Tall2x4 => tall(view),
         WidgetSize::Large4x4 => large(view),
         WidgetSize::XLarge6x4 => return wide(view, padding, overview(view)),
-        _ => small(view),
+        WidgetSize::Small2x2 => small(view),
     };
     stack(padding, bands)
 }

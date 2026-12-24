@@ -24,6 +24,7 @@ fn dismiss(x: f32, y: f32, w: f32, h: f32) -> Cell {
 
 /// 響鈴畫面；`first` 為這次響鈴的第一個鬧鐘（時間與重複方式取自它）。
 #[must_use]
+#[allow(clippy::too_many_lines)] // 每種尺寸一段，拆開反而難對照
 pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, padding: f32) -> UiNode {
     let labels = v.book.labels(ring);
     let name = if labels.is_empty() {
@@ -133,7 +134,7 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
             ];
             return wide(v, padding, left);
         }
-        _ => vec![
+        WidgetSize::Small2x2 => vec![
             band(
                 64.0,
                 vec![cells(

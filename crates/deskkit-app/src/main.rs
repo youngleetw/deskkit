@@ -3488,7 +3488,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             configs_dir: &configs_dir,
             tray: tray.as_mut(),
         });
-        notifier.push_alarm_results(notifications::AlarmTargets {
+        notifier.push_alarm_results(&mut notifications::AlarmTargets {
             now_ms: current_unix_ms(),
             widgets: &mut widgets,
             persisted: &persisted,
@@ -3748,7 +3748,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
                                     });
-                                    notifier.push_alarm_results(notifications::AlarmTargets {
+                                    notifier.push_alarm_results(&mut notifications::AlarmTargets {
                                         now_ms: current_unix_ms(),
                                         widgets: &mut widgets,
                                         persisted: &persisted,

@@ -380,7 +380,7 @@ impl Notifier {
     }
 
     /// 把新的結果交給小工具並讓它排下一次：桌面上的卡片、暫存的堆疊成員，或暫時載入沒有顯示的成員。
-    pub(crate) fn push_alarm_results(&mut self, to: AlarmTargets<'_>) {
+    pub(crate) fn push_alarm_results(&mut self, to: &mut AlarmTargets<'_>) {
         let (changed, rung) = {
             let mut center = self.center.lock();
             if center.alarms.changed.is_empty() {

@@ -87,9 +87,8 @@ pub fn needs_sample(
             on("show_events") && !wire("calendar_events_state").contains(";ev=")
         }
         // 待辦內容不帶進預覽（`preview_settings`），所以預覽永遠沒有真實項目
-        ("com.deskkit.focus", "todo") => true,
-        // 鬧鐘存在小工具自己的 KV，預覽讀不到
-        ("com.deskkit.alarm", _) => true,
+        // 鬧鐘存在小工具自己的 KV，預覽也讀不到
+        ("com.deskkit.focus", "todo") | ("com.deskkit.alarm", _) => true,
         ("com.deskkit.media", "now-playing") => {
             t.media.as_ref().is_none_or(|m| m.title.trim().is_empty())
         }
@@ -376,7 +375,7 @@ mod tests {
         // 小工具、模式、看哪個鍵；各個值要不要換成示意內容
         type Case<'a> = ((&'a str, &'a str, &'a str), &'a [(&'a str, bool)]);
         let none = MaskedTelemetryBatch::default();
-        let cases: [Case<'_>; 9] = [
+        let cases: [Case<'_>; 10] = [
             (
                 ("weather", "", "weather_live_state"),
                 &[

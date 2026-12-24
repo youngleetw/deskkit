@@ -77,6 +77,7 @@ fn expire<T>(slot: &mut Option<Timed<T>>, now: u64, keep_ms: u64) -> bool {
 
 /// 鬧鐘小工具。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的旗標，不構成狀態機
 pub struct AlarmWidget {
     book: Book,
     zone: Zone,
@@ -265,7 +266,7 @@ impl AlarmWidget {
             "hour_inc" => self.edit(id, |a| a.hour = (a.hour + 1) % 24),
             // 每次 5 分、循環且不進位到時；精確到分用對話框
             "min_dec" => self.edit(id, |a| {
-                a.minute = if a.minute.is_multiple_of(5) {
+                a.minute = if a.minute % 5 == 0 {
                     (a.minute + 55) % 60
                 } else {
                     a.minute / 5 * 5
