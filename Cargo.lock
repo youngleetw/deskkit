@@ -456,6 +456,7 @@ dependencies = [
  "deskkit-common",
  "serde_json",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

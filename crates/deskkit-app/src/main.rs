@@ -121,8 +121,10 @@ use deskkit_runtime::{
 use deskkit_telemetry::{
     AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
     TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, control_audio_device,
-    control_master_audio, control_media_playback, enumerate_audio_output_devices,
-    fetch_live_weather_state, serialize_audio_devices_state, try_set_default_audio_device,
+    control_master_audio, control_media_playback, current_output_devices,
+    enumerate_audio_output_devices, fetch_live_weather_state, request_output_switch,
+    serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
+    watch_audio_devices,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
@@ -6166,6 +6168,9 @@ fn step_desktop_widgets_frame(
             w.dirty = true;
         }
     }
+    if refresh_audio_devices(widgets) {
+        worker.trigger_refresh();
+    }
 
     let snap = worker.latest_snapshot();
     let batch = if snap.timestamp_ms != 0 && snap.timestamp_ms != *last_telemetry_ts {
@@ -7125,6 +7130,13 @@ fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> boo
         return false;
     };
     match plan {
+        // 裝置剛被拔除：不改動其他裝置
+        AudioControlPlan::DeviceAdjust {
+            device: Some(id), ..
+        }
+        | AudioControlPlan::DeviceMute(Some(id))
+            if !enumerate_audio_output_devices()
+                .is_ok_and(|devices| devices.iter().any(|d| d.id == id)) => {}
         AudioControlPlan::DeviceAdjust { delta, device } => {
             let _ = control_audio_device(
                 device.as_deref(),
@@ -7135,7 +7147,9 @@ fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> boo
             let _ = control_audio_device(device.as_deref(), AudioControlCommand::ToggleMute);
         }
         AudioControlPlan::SetDefault(id) => {
-            let _ = try_set_default_audio_device(&id);
+            // 結果確認後由 `refresh_audio_devices` 推送
+            request_output_switch(widget.id(), &id);
+            return true;
         }
         AudioControlPlan::SetVolume(pct) => {
             let _ = control_master_audio(AudioControlCommand::SetVolumePercent(pct));
@@ -10856,7 +10870,7 @@ fn push_demo_states(
     if pkg.manifest.has_telemetry_permission("audio.volume") {
         // 稽核與縮圖使用固定的裝置清單（結果可重現）；預覽圖優先使用本機實際裝置
         let live_devs = if live_devices {
-            enumerate_audio_output_devices()
+            enumerate_audio_output_devices().unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -11847,7 +11861,12 @@ fn inject_audio_devices(
     config_values: &mut BTreeMap<String, String>,
 ) {
     if pkg.manifest.has_telemetry_permission("audio.volume") {
-        let devs = enumerate_audio_output_devices();
+        // 之後的插拔與切換由 Windows 通知（見 `refresh_audio_devices`）
+        watch_audio_devices(deskkit_desktop::wake_ui_thread);
+        // 讀不到（與沒有裝置不同）時不推送，讀到後由 `refresh_audio_devices` 補上
+        let Some(devs) = current_output_devices() else {
+            return;
+        };
         // 空清單也要推送（明確的「目前沒有輸出裝置」狀態）：小工具收到空字串會清除
         // 殘留的幽靈裝置；若只在非空時推送，拔光所有裝置後舊清單會永遠留在卡面上。
         config_values.insert(
@@ -12503,17 +12522,89 @@ fn dodge_overlapping_desktop_icons(
     (changed, notes)
 }
 
+/// 設定中存放輸出裝置清單的鍵。
+const AUDIO_DEVICES_KEY: &str = "audio_devices_state";
+/// 附在清單後面、告訴小工具「剛才的切換沒有成功」的標記；不留在設定裡。
+const AUDIO_SWITCH_FAILED: &str = ";!switch-failed";
+
 /// 讀取系統最新音訊輸出端點清單並即時推送回小工具（供音量與混音器毫秒級同步硬體狀態）。
 fn sync_audio_devices_into_widget(widget: &mut ActiveWidget) {
-    let devs = enumerate_audio_output_devices();
-    // 空清單也推送：小工具據此清除幽靈裝置並改為「沒有輸出裝置」（見 `parse_devices_state`）。
-    widget.config_values.insert(
-        "audio_devices_state".to_string(),
-        serialize_audio_devices_state(&devs),
-    );
-    let kv = serialize_config_kv(&widget.config_values);
+    if let Some(devices) = current_output_devices() {
+        push_audio_devices(widget, Some(&devices), false);
+    }
+}
+
+/// 把輸出裝置清單寫進小工具的設定並推送。
+///
+/// 空清單也推送：小工具據此清除幽靈裝置並改為「沒有輸出裝置」（見 `parse_devices_state`）。
+/// `None` 表示現在讀不到，沿用設定裡最後一次的清單。
+fn push_audio_devices(
+    widget: &mut ActiveWidget,
+    devices: Option<&[deskkit_telemetry::AudioOutputDevice]>,
+    switch_failed: bool,
+) {
+    let kv = audio_devices_push(&mut widget.config_values, devices, switch_failed);
     let _ = widget.sandbox.on_config_changed(&kv);
     widget.dirty = true;
+}
+
+/// 更新設定值中的清單，回傳要推送的內容；失敗標記只在這一次推送裡。
+fn audio_devices_push(
+    values: &mut BTreeMap<String, String>,
+    devices: Option<&[deskkit_telemetry::AudioOutputDevice]>,
+    switch_failed: bool,
+) -> String {
+    let state = match devices {
+        Some(devices) => serialize_audio_devices_state(devices),
+        None => match values.get(AUDIO_DEVICES_KEY) {
+            Some(last) => last.clone(),
+            None => return serialize_config_kv(values),
+        },
+    };
+    if switch_failed {
+        values.insert(
+            AUDIO_DEVICES_KEY.to_string(),
+            format!("{state}{AUDIO_SWITCH_FAILED}"),
+        );
+        let kv = serialize_config_kv(values);
+        values.insert(AUDIO_DEVICES_KEY.to_string(), state);
+        return kv;
+    }
+    values.insert(AUDIO_DEVICES_KEY.to_string(), state);
+    serialize_config_kv(values)
+}
+
+/// Windows 通知裝置插拔、改名或預設裝置改變，或卡片要求的切換有結果後，更新所有顯示音量的小工具（含堆疊中暫存的成員）。
+/// 回傳是否需要立即重新取樣主音量。
+fn refresh_audio_devices(widgets: &mut [ActiveWidget]) -> bool {
+    if !take_audio_devices_changed() {
+        return false;
+    }
+    // 要求切換的卡片已先移動勾號：有結果時即使清單沒變也要推送；失敗時附上標記，由它說明「無法切換」
+    let report = take_switch_report();
+    if report.as_ref().is_some_and(|r| !r.switched) {
+        tracing::warn!("無法切換音訊輸出裝置");
+    }
+    let devices = current_output_devices();
+    let state = devices.as_deref().map(serialize_audio_devices_state);
+    let mut any = false;
+    for w in widgets {
+        if w.pkg.manifest.has_telemetry_permission("audio.volume") {
+            any = true;
+            let failed = report
+                .as_ref()
+                .is_some_and(|r| !r.switched && r.requester == w.id());
+            let changed = state.is_some()
+                && (report.is_some() || w.config_values.get(AUDIO_DEVICES_KEY) != state.as_ref());
+            if failed || changed {
+                push_audio_devices(w, devices.as_deref(), failed);
+            }
+        }
+        if let Some(devices) = &devices {
+            stack_desktop::push_audio_to_parked(w, devices);
+        }
+    }
+    any
 }
 
 fn persist_widget_positions(
@@ -13026,6 +13117,40 @@ label = "開始／暫停"
         );
         assert!(
             authorize_host_request(&report, &open("deskkit-action://devices/copy-report")).is_ok()
+        );
+    }
+
+    /// 失敗標記只出現在那一次推送，不留在設定裡；裝置代碼原樣經過動作路徑。
+    #[test]
+    fn a_failed_switch_is_pushed_once_and_never_kept() {
+        const ID: &str = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+        let devices = [deskkit_telemetry::AudioOutputDevice {
+            id: ID.to_string(),
+            name: "喇叭".to_string(),
+            volume_pct: 50,
+            muted: false,
+            is_default: true,
+            kind: deskkit_telemetry::OutputKind::Display,
+        }];
+        let mut values = BTreeMap::new();
+        let clean = format!("{ID}|喇叭|50|0|1|display");
+        let kv = audio_devices_push(&mut values, Some(&devices), true);
+        assert!(kv.contains(&format!("{clean};!switch-failed")), "{kv}");
+        assert_eq!(values.get(AUDIO_DEVICES_KEY), Some(&clean));
+        let kv = audio_devices_push(&mut values, Some(&devices), false);
+        assert!(kv.contains(&clean) && !kv.contains("switch-failed"), "{kv}");
+
+        // 讀不到清單：失敗說明附在最後一次的清單後面，不會變成「沒有輸出裝置」
+        let kv = audio_devices_push(&mut values, None, true);
+        assert!(kv.contains(&format!("{clean};!switch-failed")), "{kv}");
+        assert_eq!(values.get(AUDIO_DEVICES_KEY), Some(&clean));
+        let mut unknown = BTreeMap::new();
+        assert!(!audio_devices_push(&mut unknown, None, true).contains(AUDIO_DEVICES_KEY));
+        assert!(unknown.is_empty());
+
+        assert_eq!(
+            parse_audio_host_action(&format!("audio/set-default?{ID}")),
+            Some(AudioControlPlan::SetDefault(ID.to_string()))
         );
     }
 

@@ -35,6 +35,18 @@ impl MediaMode {
     }
 }
 
+/// 輸出裝置的種類（決定圖示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceKind {
+    /// 喇叭或其他
+    #[default]
+    Speaker,
+    /// 耳機類：Windows 回報，或名稱看得出來
+    Headset,
+    /// 螢幕或電視：只依 Windows 回報，不從名稱猜測
+    Display,
+}
+
 /// 音訊輸出裝置（宿主經 `audio_devices_state` 注入）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MixerDevice {
@@ -42,8 +54,8 @@ pub struct MixerDevice {
     pub id: String,
     /// 卡面顯示的名稱（見 [`short_device_name`]）
     pub name: String,
-    /// 是否為耳機類裝置
-    pub headset: bool,
+    /// 裝置種類
+    pub kind: DeviceKind,
     /// 音量（0–100）
     pub volume_pct: u8,
     /// 是否靜音
@@ -53,13 +65,23 @@ pub struct MixerDevice {
 }
 
 impl MixerDevice {
-    /// 裝置類型圖示：靜音時為劃線喇叭，耳機類為耳機，其餘為喇叭。
+    /// 裝置種類的圖示：耳機、螢幕或喇叭。
+    #[must_use]
+    pub const fn kind_icon(&self) -> &'static str {
+        match self.kind {
+            DeviceKind::Speaker => "speaker",
+            DeviceKind::Headset => "headset",
+            DeviceKind::Display => "monitor",
+        }
+    }
+
+    /// 裝置列的圖示：靜音時為劃線喇叭，否則為裝置種類。
     #[must_use]
     pub const fn icon(&self) -> &'static str {
         if self.muted {
             return "speaker_mute";
         }
-        if self.headset { "headset" } else { "speaker" }
+        self.kind_icon()
     }
 
     /// 音量文字：百分比，或「靜音」。
@@ -89,7 +111,7 @@ pub fn volume_text(volume_pct: u8, muted: bool) -> String {
     }
 }
 
-/// 解析 `{id}|{名稱}|{音量}|{靜音}|{預設}` 以分號分隔的裝置清單，並決定要換成哪份清單。
+/// 解析 `{id}|{名稱}|{音量}|{靜音}|{預設}`（後面可以再有 `|{種類}`）以分號分隔的裝置清單，並決定要換成哪份清單。
 ///
 /// 空字串是宿主明確的「目前沒有輸出裝置」，回傳空清單；有內容但沒有任何有效條目時回傳 `None`，
 /// 由呼叫端保留舊清單，避免畫面閃爍。
@@ -145,11 +167,16 @@ fn parse_device(entry: &str) -> Option<MixerDevice> {
     let volume_pct = parts.next()?.trim().parse::<u8>().ok()?.min(100);
     let muted = parts.next()?.trim() == "1";
     let is_default = parts.next().is_some_and(|s| s.trim() == "1");
-    let headset = is_headset(&name);
+    let kind = match parts.next().map(str::trim) {
+        Some("display") => DeviceKind::Display,
+        Some("headphones") => DeviceKind::Headset,
+        _ if is_headset(&name) => DeviceKind::Headset,
+        _ => DeviceKind::Speaker,
+    };
     (!id.is_empty() && !name.is_empty()).then_some(MixerDevice {
         id,
         name,
-        headset,
+        kind,
         volume_pct,
         muted,
         is_default,

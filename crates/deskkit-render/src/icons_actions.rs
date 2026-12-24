@@ -29,6 +29,9 @@ pub fn is_action_icon(name: &str) -> bool {
             | "copy"
             | "gear"
             | "chevron_right"
+            | "chevron_left"
+            | "close"
+            | "monitor"
             | "chevron_down"
             | "swap"
             | "eye"
@@ -246,6 +249,15 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 pen.line(-0.26, -0.56, 0.30, 0.0);
                 pen.line(0.30, 0.0, -0.26, 0.56);
             }
+            "close" => {
+                pen.line(-0.46, -0.46, 0.46, 0.46);
+                pen.line(0.46, -0.46, -0.46, 0.46);
+            }
+            "monitor" => draw_monitor(pen),
+            "chevron_left" => {
+                pen.line(0.26, -0.56, -0.30, 0.0);
+                pen.line(-0.30, 0.0, 0.26, 0.56);
+            }
             "chevron_down" => {
                 pen.line(-0.56, -0.26, 0.0, 0.30);
                 pen.line(0.0, 0.30, 0.56, -0.26);
@@ -342,6 +354,16 @@ impl IconPen<'_> {
             self.arc_at(0.0, 0.62, 1.06, 216.0, 324.0)?;
             self.arc_at(0.0, -0.62, 1.06, 36.0, 144.0)
         }
+    }
+}
+
+/// 螢幕外框與底座。
+unsafe fn draw_monitor(pen: &IconPen<'_>) {
+    // SAFETY: 由 `draw_action_icon` 在有效繪製階段呼叫。
+    unsafe {
+        pen.round_rect(-0.84, -0.68, 0.84, 0.40, 0.18, false);
+        pen.line(0.0, 0.40, 0.0, 0.74);
+        pen.line(-0.38, 0.76, 0.38, 0.76);
     }
 }
 

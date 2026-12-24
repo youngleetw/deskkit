@@ -239,9 +239,9 @@ fn device_rows_mark_the_default_and_switch_output() {
             assert_eq!(
                 rows,
                 [
-                    ("set_device:0".into(), "喇叭 80%".into(), "check".into()),
+                    ("set_device:spk1".into(), "喇叭 80%".into(), "check".into()),
                     (
-                        "set_device:1".into(),
+                        "set_device:bt2".into(),
                         "Headphones 靜音".into(),
                         "speaker_mute".into()
                     ),
@@ -249,8 +249,8 @@ fn device_rows_mark_the_default_and_switch_output() {
                 "{style} {size:?}"
             );
         }
-        assert!(w.on_action("set_device:1"));
-        for bad in ["set_device:9", "set_device:x", "set_device:"] {
+        assert!(w.on_action("set_device:bt2"));
+        for bad in ["set_device:1", "set_device:x", "set_device:"] {
             assert!(!w.on_action(bad));
         }
     }
@@ -276,7 +276,8 @@ fn long_device_names_never_hide_their_volume() {
         assert_eq!(labels.len(), 2, "{size:?}");
         assert!(labels[0].0.starts_with("會議室") && labels[0].0.ends_with("… 100%"));
         assert!(labels[1].0.ends_with("… 靜音"), "{size:?}");
-        assert_eq!(labels[0].1, format!("{name} 100%"));
+        assert_eq!(labels[0].1, format!("{name}，使用中，100%"));
+        assert_eq!(labels[1].1, format!("改用 {name} 2"));
     }
 }
 
@@ -290,7 +291,7 @@ fn the_footer_keeps_its_distance_from_the_devices() {
             let parent = |id: Option<u32>| nodes.iter().find(|n| Some(n.id) == id);
             let gap = nodes
                 .iter()
-                .find(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "set_device:0"))
+                .find(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "set_device:spk1"))
                 .and_then(|button| parent(button.parent))
                 .and_then(|rows| parent(rows.parent))
                 .map(|block| block.style.gap);
@@ -362,9 +363,10 @@ fn source_state_and_volume_stay_visible_with_devices() {
 #[test]
 fn the_active_device_row_follows_the_live_volume() {
     let label = |w: &NowPlayingMode, idx: usize| {
+        let id = ["spk1", "bt2"][idx];
         buttons(w, WidgetSize::Large4x4)
             .into_iter()
-            .find(|b| b.0 == format!("set_device:{idx}"))
+            .find(|b| b.0 == format!("set_device:{id}"))
             .map(|b| b.1)
     };
     let mut w = player(DEVICES);

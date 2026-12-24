@@ -7,6 +7,7 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 pub mod modes;
+pub mod outputs;
 pub mod shared;
 
 use deskkit_sdk::{FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget};
@@ -52,6 +53,10 @@ impl Widget for MediaWidget {
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
         if let Some(mode) = MediaMode::from_config(config) {
+            if mode != self.mode {
+                self.now_playing.close_outputs();
+                self.mixer.close_outputs();
+            }
             self.mode = mode;
         }
         self.now_playing.on_config_changed(config)?;

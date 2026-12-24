@@ -11,10 +11,10 @@ use deskkit_sdk::{
     UiNode, Widget, WidgetSize, host_open_uri,
 };
 
+use crate::outputs::{self, OutputPicker};
 use crate::shared::{
     MixerDevice, PACKAGE_ID, apply_device_push, card, column, fit_font_size, flatten, icon_button,
-    label, row, sync_default_device, trailing_value, value, volume_from_payload, volume_slider,
-    volume_text,
+    label, row, sync_default_device, value, volume_from_payload, volume_slider, volume_text,
 };
 
 /// 音量與多輸出裝置混音器小工具。
@@ -28,6 +28,7 @@ pub struct VolumeMixerMode {
     wait: DataWait,
     selected_idx: usize,
     volume_step: u8,
+    outputs: OutputPicker,
 }
 
 impl Default for VolumeMixerMode {
@@ -40,11 +41,17 @@ impl Default for VolumeMixerMode {
             wait: DataWait::default(),
             selected_idx: 0,
             volume_step: 5,
+            outputs: OutputPicker::default(),
         }
     }
 }
 
 impl VolumeMixerMode {
+    /// 關閉卡片內的裝置清單。
+    pub fn close_outputs(&mut self) {
+        self.outputs.close();
+    }
+
     fn apply_config(&mut self, config: &str) {
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -67,9 +74,10 @@ impl VolumeMixerMode {
     /// 解析宿主推送的裝置清單。空字串是宿主明確的「目前沒有任何輸出裝置」推送
     /// （全部拔除／驅動重載）：清除清單並重置選取，避免幽靈裝置殘留；
     /// 格式錯誤的推送（欄位不足）不視為空推送，保留舊清單。
-    /// 選取一律跟隨 Windows 預設裝置——卡面沒有獨立的選取 UI，
+    /// 選取一律跟隨 Windows 預設裝置：在卡片上改用別的裝置就是改變預設裝置，
     /// 「選取≡預設」是唯一的不變量（見 `active_output`）。
     fn parse_devices_state(&mut self, raw: &str) {
+        let (raw, failed) = outputs::split_failed(raw);
         let mut live = self.volume_pct.map(|pct| (pct, self.muted));
         apply_device_push(&mut self.devices, raw, &mut live);
         self.no_devices = raw.trim().is_empty();
@@ -78,6 +86,7 @@ impl VolumeMixerMode {
         if let Some((_, muted)) = live {
             self.muted = muted;
         }
+        self.outputs.on_devices(&self.devices, failed);
     }
 
     /// 卡片上調整過的是預設裝置時，主音量跟著更新，之後重推的舊清單才不會把它改回去。
@@ -216,10 +225,16 @@ impl Widget for VolumeMixerMode {
         }
         // 開機時間屬於系統資訊，不在音量卡面上顯示，因此不因它重繪
         let has_data = self.volume_pct.is_some() || self.no_devices || !self.devices.is_empty();
-        self.wait.observe(batch.timestamp_ms, has_data) || changed
+        let notice = self.outputs.tick(batch.timestamp_ms);
+        self.wait.observe(batch.timestamp_ms, has_data) || changed || notice
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
+        if let Some(changed) = self.outputs.on_action(action_id, &mut self.devices) {
+            self.selected_idx = self.devices.iter().position(|d| d.is_default).unwrap_or(0);
+            self.follow_default_device();
+            return changed;
+        }
         let step = i8::try_from(self.volume_step.clamp(2, 20)).unwrap_or(5);
         // vol_down:<idx> / vol_up:<idx>：指定裝置的音量調整。目前卡面沒有對應按鈕
         // （4×4／6×4 的裝置列各只有一顆靜音鍵），保留供未來裝置列的音量按鈕使用。
@@ -266,10 +281,15 @@ impl Widget for VolumeMixerMode {
     }
 
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
-        flatten(&self.on_render(ctx))
+        let mut flat = flatten(&self.on_render(ctx));
+        outputs::name_buttons(&mut flat, &self.devices);
+        flat
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        if self.outputs.is_open(&self.devices) {
+            return self.outputs.render(ctx, &self.devices);
+        }
         let width = ctx.width_dip - 2.0 * CARD_PADDING_DIP;
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small(width),
@@ -339,6 +359,15 @@ impl VolumeMixerMode {
         }
     }
 
+    /// 2×2 與 4×2 的裝置名稱：有其他裝置可選時是打開清單的按鈕，否則只是文字。
+    fn device_name(&self, out: &ActiveOutput, width: f32) -> UiNode {
+        if self.devices.len() > 1 {
+            outputs::name_button(&out.name, width, NAME_KEY_DIP)
+        } else {
+            out.name_node(width, &[13.0, 12.0])
+        }
+    }
+
     fn title() -> UiNode {
         label("音量", 13.0, 600, SemanticColor::Secondary)
     }
@@ -374,7 +403,7 @@ impl VolumeMixerMode {
         card(
             0.0,
             vec![
-                out.name_node(width, &[13.0, 12.0]),
+                self.device_name(&out, width),
                 UiNode::Spacer,
                 Self::hero(&out, 32.0),
                 out.slider(),
@@ -389,11 +418,23 @@ impl VolumeMixerMode {
         let out = self.active_output();
         // 「靜音」兩字的行高比數字高，縮小一級滑桿才不會超出下緣內距
         let hero_size = if out.muted { 36.0 } else { 40.0 };
+        // 名稱是按鈕時和標題同一列，下方的大數字與滑桿位置不變
+        let header = if self.devices.len() > 1 {
+            row(
+                8.0,
+                vec![
+                    Self::title(),
+                    UiNode::Spacer,
+                    self.device_name(&out, width - TITLE_WIDTH),
+                ],
+            )
+        } else {
+            column(2.0, vec![Self::title(), self.device_name(&out, width)])
+        };
         card(
             2.0,
             vec![
-                Self::title(),
-                out.name_node(width, &[13.0, 12.0]),
+                header,
                 UiNode::Spacer,
                 row(
                     0.0,
@@ -443,7 +484,7 @@ impl VolumeMixerMode {
                 self.device_list(
                     LARGE_DEVICE_ROWS,
                     width,
-                    if self.devices.len() > 3 { 4.0 } else { 10.0 },
+                    if self.devices.len() > 3 { 5.0 } else { 10.0 },
                 ),
             ],
         )
@@ -498,110 +539,53 @@ impl VolumeMixerMode {
         }
     }
 
-    /// 「輸出裝置」小標與前 `max_rows` 台裝置列。
+    /// 「輸出裝置」小標與裝置列；超過 `max_rows` 台時最後一列是「其他 N 台」，打開完整的清單。
     fn device_list(&self, max_rows: usize, width: f32, gap: f32) -> UiNode {
-        let active = self.selected_idx.min(self.devices.len().saturating_sub(1));
-        let rows = self
-            .devices
+        let overflow = self.devices.len() > max_rows;
+        let shown = outputs::shown_devices(&self.devices, max_rows - usize::from(overflow));
+        let mut rows: Vec<UiNode> = shown
             .iter()
-            .take(max_rows)
-            .enumerate()
-            .map(|(idx, dev)| Self::device_row(idx, dev, idx == active, width))
+            .filter_map(|&idx| Some(Self::device_row(idx, self.devices.get(idx)?, width)))
             .collect();
-        column(
-            10.0,
-            vec![
-                label("輸出裝置", 13.0, 600, SemanticColor::Secondary),
-                column(gap, rows),
-            ],
-        )
+        if overflow {
+            rows.push(
+                UiNode::Button {
+                    action_id: outputs::OPEN.to_string(),
+                    label: format!("其他 {} 台裝置", self.devices.len() - shown.len()),
+                    icon: Some("more".to_string()),
+                }
+                .with_size_hint(outputs::TALL_ROW_DIP)
+                .with_width(width - MUTE_KEY_WIDTH - ROW_GAP),
+            );
+        }
+        column(10.0, vec![self.outputs.title(), column(gap, rows)])
     }
 
-    /// 單一裝置列：名稱獨佔一行，其下為音量條與百分比，列尾為靜音鍵。
-    ///
-    /// 使用中的裝置以勾號標示；它的音量就是卡片的大數字與滑桿，列上只寫「使用中」不重複。
-    fn device_row(idx: usize, dev: &MixerDevice, active: bool, width: f32) -> UiNode {
-        let (marker, marker_color) = if active {
-            ("checkmark", SemanticColor::Accent)
-        } else {
-            (dev.icon(), SemanticColor::Secondary)
-        };
-        let name_width = width - MUTE_KEY_WIDTH - ROW_GAP - MARKER_WIDTH;
-        let name = row(
-            0.0,
-            vec![
-                value(format!("[{marker}]"), 13.0, 600, marker_color).with_width(MARKER_WIDTH),
-                label(
-                    &dev.name,
-                    fit_font_size(&dev.name, name_width, &[13.0, 12.0]),
-                    if active { 600 } else { 500 },
-                    SemanticColor::Primary,
-                )
-                .with_flex_share(1.0),
-            ],
-        );
-        let detail = if active {
-            label(
-                if dev.muted {
-                    "使用中 · 靜音"
-                } else {
-                    "使用中"
-                },
-                12.0,
-                500,
-                SemanticColor::Secondary,
-            )
-        } else {
-            row(
-                8.0,
-                vec![
-                    UiNode::ProgressBar {
-                        label: String::new(),
-                        ratio: dev.ratio(),
-                        value_text: String::new(),
-                        color: SemanticColor::Accent,
-                    }
-                    .with_flex_share(1.0),
-                    trailing_value(
-                        value(
-                            dev.value_text(),
-                            12.0,
-                            600,
-                            if dev.muted {
-                                SemanticColor::Danger
-                            } else {
-                                SemanticColor::Primary
-                            },
-                        ),
-                        VALUE_WIDTH,
-                    ),
-                ],
-            )
-        };
+    /// 單一裝置列：整顆按鈕改用這個裝置，旁邊是它自己的靜音鍵。
+    fn device_row(idx: usize, dev: &MixerDevice, width: f32) -> UiNode {
         row(
             ROW_GAP,
             vec![
-                column(
-                    1.0,
-                    vec![
-                        name,
-                        row(
-                            0.0,
-                            vec![
-                                column(0.0, Vec::new()).with_width(MARKER_WIDTH),
-                                detail.with_flex_share(1.0),
-                            ],
-                        ),
-                    ],
+                outputs::device_button(
+                    dev,
+                    width - MUTE_KEY_WIDTH - ROW_GAP,
+                    outputs::TALL_ROW_DIP,
+                    true,
+                ),
+                icon_button(
+                    format!("toggle_mute:{idx}"),
+                    &format!("{}:plain", mute_state_icon(dev.muted)),
                 )
-                .with_flex_share(1.0),
-                icon_button(format!("toggle_mute:{idx}"), mute_state_icon(dev.muted))
-                    .with_width(MUTE_KEY_WIDTH),
+                .with_width(MUTE_KEY_WIDTH),
             ],
         )
     }
 }
 
+/// 4×2 標題「音量」與間距的寬度 (DIP)。
+const TITLE_WIDTH: f32 = 48.0;
+/// 2×2 與 4×2 裝置名稱按鈕的高度 (DIP)。
+const NAME_KEY_DIP: f32 = 24.0;
 /// 4×2「− / 靜音 / +」整組寬度 (DIP)。
 const KEYS_WIDTH: f32 = 160.0;
 /// 4×4「− / +」整組寬度 (DIP)。
@@ -617,11 +601,7 @@ const WIDE_COLUMN_GAP: f32 = 20.0;
 /// 裝置列靜音鍵寬度 (DIP)。
 const MUTE_KEY_WIDTH: f32 = 40.0;
 /// 裝置列內容與靜音鍵的間距 (DIP)。
-const ROW_GAP: f32 = 12.0;
-/// 裝置名稱前的圖示欄寬 (DIP)。
-const MARKER_WIDTH: f32 = 20.0;
-/// 裝置列百分比的固定寬度 (DIP)：數字變動時音量條長度不變。
-const VALUE_WIDTH: f32 = 34.0;
+const ROW_GAP: f32 = 8.0;
 
 #[cfg(test)]
 mod tests;

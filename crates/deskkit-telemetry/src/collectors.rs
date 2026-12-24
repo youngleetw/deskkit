@@ -715,6 +715,8 @@ pub struct WindowsTelemetryProvider {
     wireless_battery_cache: Option<(Instant, Vec<WirelessDeviceBattery>)>,
     audio_enumerator: Option<IMMDeviceEnumerator>,
     audio_endpoint: Option<IAudioEndpointVolume>,
+    /// 快取 `audio_endpoint` 時的 [`crate::audio_mixer::default_output_generation`]
+    audio_generation: u64,
     /// 進階效能採集器（各頻道第一次被取樣時才開啟查詢，無人訂閱時零成本）
     performance: PerformanceCollectors,
 }
@@ -746,6 +748,7 @@ impl WindowsTelemetryProvider {
             wireless_battery_cache: None,
             audio_enumerator,
             audio_endpoint: None,
+            audio_generation: 0,
             performance: PerformanceCollectors::new(logical_cores),
         }
     }
@@ -995,7 +998,13 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 
     fn sample_audio(&mut self, batch: &mut MaskedTelemetryBatch) {
-        // 優先複用已快取的 `IAudioEndpointVolume`（零 COM 重建與零 Handle 震盪）；僅在預設裝置變更失敗時重建
+        // 預設裝置換過：快取的舊裝置仍讀得到音量，但已經不是正在使用的裝置
+        let generation = crate::audio_mixer::default_output_generation();
+        if generation != self.audio_generation {
+            self.audio_generation = generation;
+            self.audio_endpoint = None;
+        }
+        // 優先複用已快取的 `IAudioEndpointVolume`（零 COM 重建與零 Handle 震盪）；僅在換過裝置或讀取失敗時重建
         if let Some(ref ep) = self.audio_endpoint {
             // SAFETY: `ep` 為有效快取之 Core Audio COM 介面。
             if let Some(audio) = unsafe { read_endpoint_audio_snapshot(ep) } {
