@@ -122,6 +122,11 @@ struct ParkedMember {
     parked_at: Instant,
 }
 
+/// 暫存中成員的實例鍵；第一個是剛換走的那一個。
+pub(super) fn parked_keys(w: &ActiveWidget) -> impl Iterator<Item = &str> {
+    w.stack.parked.iter().map(|m| m.instance_key.as_str())
+}
+
 /// 可以顯示在桌面上的實例鍵（已啟用、套件存在、沒有被安全模式暫停），不論是否在堆疊中被蓋住。
 /// 不複製套件資料（每次換成員都會用到）。
 pub(super) fn available_instance_keys(

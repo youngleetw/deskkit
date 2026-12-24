@@ -216,7 +216,7 @@ fn refusals_back_off_and_never_switch_to_another_service() {
     let mut buds = Buds::new();
     let devices = [device("x", &[fastpair::STREAM, nothing::SERVICE])];
     let mut at = Vec::new();
-    for minute in 0..100_u64 {
+    for minute in 0..160_u64 {
         let before = radio.opened.len();
         buds.round(&devices, &[], ON, &mut radio);
         if radio.opened.len() > before {
@@ -224,7 +224,7 @@ fn refusals_back_off_and_never_switch_to_another_service() {
         }
         radio.wait(MINUTE_MS);
     }
-    assert_eq!(at, [1, 6, 16, 36, 66, 96]);
+    assert_eq!(at, [1, 4, 16, 61, 106, 151]);
     assert!(radio.opened.iter().all(|s| *s == fastpair::STREAM));
     assert_eq!(buds.take_changes().len(), 1, "同一種狀態只記一次");
 }

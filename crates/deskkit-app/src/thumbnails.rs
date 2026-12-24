@@ -292,6 +292,8 @@ pub fn rasterize(
         tone: req.tone,
         font_family: req.font_family.clone(),
         tile_images: backdrop.tiles.clone(),
+        photos: crate::album_host::sample_photos(nodes),
+        card_hover: 0.0,
     };
     let frame = offscreen
         .render_over_wallpaper(gpu, &packet, backdrop.wallpaper)

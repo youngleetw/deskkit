@@ -190,6 +190,8 @@ const ENTRANCE_START_SCALE: f32 = 0.94;
 const LIFT_SCALE_DELTA: f32 = 0.04;
 
 /// 單一小工具視窗之微動畫控制器（平滑儀表、進度條、卡片進場、拖移拿起、Sonoma 前景淡化與按鈕懸停／按壓）。
+// 各個布林值是互相獨立的狀態（懸停、換片中……），不是狀態機
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct WidgetAnimator {
     ratios: HashMap<u32, SmoothScalar>,
@@ -238,7 +240,21 @@ pub struct WidgetAnimator {
     content_outgoing: bool,
     /// 使用者點了這張卡片的通知（`FP-34`）：輕輕浮起一次再落回
     attention: SmoothScalar,
+    /// 滑鼠停在卡片上的進度（`:hover` 按鈕的不透明度）
+    card_hover: f32,
+    /// 滑鼠是否停在卡片上
+    card_hovered: bool,
+    /// 照片換片中（進度由宿主計算，這裡只負責持續要下一幀）
+    photo_moving: bool,
+    /// 進行中的只有換片：高更新率螢幕上每秒最多約 90 幀
+    photo_only: bool,
 }
+
+/// 換片時兩幀的最小間隔：60 Hz 螢幕每次垂直同步都畫，120 Hz 以上隔一次才畫。
+const PHOTO_MIN_STEP: Duration = Duration::from_millis(11);
+/// 照片上的按鈕淡入與淡出的時間（秒）。
+const CARD_HOVER_IN: f32 = 0.12;
+const CARD_HOVER_OUT: f32 = 0.20;
 
 /// 通知提示浮起時的放大量（減少動態效果時只加深投影）。
 const ATTENTION_SCALE_DELTA: f32 = 0.03;
@@ -308,7 +324,50 @@ impl WidgetAnimator {
             content_alpha: 1.0,
             content_outgoing: false,
             attention: SmoothScalar::new(0.0),
+            card_hover: 0.0,
+            card_hovered: false,
+            photo_moving: false,
+            photo_only: false,
         }
+    }
+
+    /// 設定滑鼠是否停在卡片上（只有帶 `:hover` 按鈕的卡片需要）；改變時回傳 `true`。
+    pub fn set_card_hovered(&mut self, hovered: bool) -> bool {
+        if self.card_hovered == hovered {
+            return false;
+        }
+        self.card_hovered = hovered;
+        if reduce_motion() {
+            self.card_hover = f32::from(u8::from(hovered));
+        }
+        self.wake();
+        true
+    }
+
+    /// `:hover` 按鈕目前的不透明度。
+    #[must_use]
+    pub const fn card_hover(&self) -> f32 {
+        self.card_hover
+    }
+
+    /// 換片進行中：在設回 `false` 之前持續要求下一幀。
+    pub fn set_photo_moving(&mut self, moving: bool) {
+        if moving && !self.photo_moving {
+            self.wake();
+        }
+        self.photo_moving = moving;
+    }
+
+    /// 推進照片上按鈕的淡入淡出；回傳是否仍在進行。
+    fn advance_card_hover(&mut self, dt: f32) -> bool {
+        let (target, time) = if self.card_hovered {
+            (1.0, CARD_HOVER_IN)
+        } else {
+            (0.0, CARD_HOVER_OUT)
+        };
+        let step = dt / time;
+        self.card_hover += (target - self.card_hover).clamp(-step, step);
+        (self.card_hover - target).abs() > 0.001
     }
 
     /// 播放一次「在這裡」的提示：卡片輕輕浮起再落回（使用者點了這個小工具的通知）。
@@ -709,6 +768,7 @@ impl WidgetAnimator {
         }
         self.active = true;
         self.gauges_only = false;
+        self.photo_only = false;
     }
 
     /// 根據最新一幀的 [`FlatUiNode`] 更新所有儀表與進度條的目標比例，並同步推進全部彈簧一步。
@@ -758,6 +818,7 @@ impl WidgetAnimator {
         still_animating |= self.advance_content_transition(now);
         still_animating |= self.lift.advance_bouncy(dt, LIFT_OMEGA, LIFT_DAMPING_RATIO);
         still_animating |= self.advance_attention(dt);
+        still_animating |= self.advance_card_hover(dt);
 
         for springs in self.buttons.values_mut() {
             still_animating |= springs.hover.advance(dt, HOVER_OMEGA);
@@ -778,6 +839,8 @@ impl WidgetAnimator {
         self.overrides.clear();
         self.count_overrides.clear();
         self.chart_overrides.clear();
+        self.photo_only = self.photo_moving && !still_animating;
+        still_animating |= self.photo_moving;
         let others_animating = still_animating;
         // 轉動與勾號用儀表的步進頻率就夠順，不必鎖定垂直同步
         still_animating |= self.advance_busy(nodes, now);
@@ -1070,6 +1133,7 @@ impl WidgetAnimator {
     #[must_use]
     pub fn step_due(&self, now: Instant) -> bool {
         self.active
+            && (!self.photo_only || now >= self.last_tick + PHOTO_MIN_STEP)
             && self
                 .next_step()
                 .is_none_or(|due| now + GAUGE_STEP / 2 >= due)

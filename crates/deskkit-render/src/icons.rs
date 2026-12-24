@@ -41,6 +41,8 @@ pub enum ButtonStyle {
     Busy,
     /// `:done`：剛完成，短暫顯示勾號後回到 `:quiet`
     Done,
+    /// `:hover`：滑鼠停在卡片上時才淡入，後面可再加 `:disabled`（照片上的播放鍵）
+    Hover,
     /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）；`:plain` 的鍵寫 `:plain:disabled`，不畫底色
     Disabled,
 }
@@ -68,15 +70,29 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
         (base, ButtonStyle::Busy)
     } else if let Some(base) = name.strip_suffix(":done") {
         (base, ButtonStyle::Done)
+    } else if let Some(base) = name.strip_suffix(":hover") {
+        (base, ButtonStyle::Hover)
     } else if let Some(base) = name.strip_suffix(":disabled") {
         (
-            base.strip_suffix(":plain").unwrap_or(base),
+            base.strip_suffix(":hover")
+                .or_else(|| base.strip_suffix(":plain"))
+                .unwrap_or(base),
             ButtonStyle::Disabled,
         )
     } else {
         (name, ButtonStyle::Standard)
     };
     ((!base.is_empty()).then_some(base), style)
+}
+
+/// 按鈕是否只在滑鼠停在卡片上時出現（`:hover` 或 `:hover:disabled`）。
+#[must_use]
+pub fn is_hover_only(icon: Option<&str>) -> bool {
+    icon.is_some_and(|name| {
+        name.strip_suffix(":disabled")
+            .unwrap_or(name)
+            .ends_with(":hover")
+    })
 }
 
 /// 停用的 `:plain` 鍵（`:plain:disabled`）：只把圖示變淡，不畫底色。
@@ -2238,6 +2254,16 @@ mod tests {
             button_style(Some("vol_up:disabled")),
             (Some("vol_up"), ButtonStyle::Disabled)
         );
+        assert_eq!(
+            button_style(Some("next:hover:disabled")),
+            (Some("next"), ButtonStyle::Disabled)
+        );
+        assert_eq!(
+            button_style(Some("next:hover")),
+            (Some("next"), ButtonStyle::Hover)
+        );
+        assert!(super::is_hover_only(Some("next:hover:disabled")));
+        assert!(!super::is_hover_only(Some("next:disabled")));
         assert_eq!(
             button_style(Some("next:plain")),
             (Some("next"), ButtonStyle::Plain)

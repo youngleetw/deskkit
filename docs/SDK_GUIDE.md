@@ -432,6 +432,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `calendar.accounts` | `calendar/connect`、`calendar/disconnect` | 點擊 | 登入或登出行事曆帳號（憑證依小工具隔離） |
 | `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
+| `album.control` | `album/next`、`prev`、`toggle`、`pick-folder`、`rescan` | 點擊 | 換照片、暫停與選擇照片資料夾（目前只開放官方小工具） |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
@@ -551,8 +552,9 @@ label = "顯示樣式"
 description = ""                      # 選填，顯示在標籤下方
 type = "choice"                       # bool / choice / text / number
 default = "bars"
-presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text / list），見下方說明
+presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text / list / folder），見下方說明
 tier = "basic"                        # 選填：advanced 收在「進階設定」；internal 不在設定頁顯示（小工具自己維護的狀態）
+host_only = false                     # 選填：true 表示只有宿主使用（例如資料夾路徑），不會送給小工具
 [[config.options]]                    # 只有 choice 需要
 value = "bars"
 label = "進度條"
@@ -620,10 +622,18 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
 | 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
+| 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
+
+**資料夾（`presentation = "folder"`）**：設定頁顯示路徑與「選擇資料夾…」。只能用在 `type = "text"`，而且必須同時寫
+`host_only = true`：小工具不會收到路徑，由宿主讀取內容。DeskKit、Windows 與程式安裝資料夾不能選。
+
+**照片**：`photo:<格>:fill` 或 `photo:<格>:<左>,<上>,<寬>,<高>`（DIP，格為 0–2）的 `Image` 由宿主畫上目前的照片，後面加 `:shade`
+會依亮度壓暗上緣讓文字清楚，加 `:probe` 只告訴宿主格子大小。宿主以設定鍵 `album_state` 送回
+`v1;狀態;第幾張;總數;暫停;日期;略過數`。按鈕圖示加 `:hover`（例如 `next:hover`）時只在滑鼠移入卡片時出現。目前只有官方相簿會有照片。
 
 **清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
 只能用在 `type = "text"`，細節寫在 `list`：

@@ -31,6 +31,23 @@ pub(crate) const COMPACT_W: f32 = 64.0;
 pub(crate) const COMPACT_H: f32 = 40.0;
 /// 圖示的邊長（DIP）。
 const ICON_SIDE: f32 = 22.0;
+/// 一張照片：底色、太陽與山。
+#[allow(clippy::many_single_char_names)]
+fn photo_frame(s: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32) {
+    s.push(Shape::Block(x, y, w, h, Ink::Track));
+    let sun = (h * 0.11).max(2.5);
+    s.push(Shape::Dot(x + w * 0.74, y + h * 0.28, sun, Ink::Accent));
+    let ridge = [
+        (0.10, 0.82),
+        (0.36, 0.42),
+        (0.55, 0.68),
+        (0.68, 0.54),
+        (0.90, 0.82),
+    ];
+    let points = ridge.map(|(u, v)| (x + w * u, y + h * v)).to_vec();
+    s.push(Shape::Line(points, 2.4, Ink::Strong));
+}
+
 /// `icon:` 可用的圖示。
 const ICONS: &[&str] = &[
     "activity",
@@ -632,6 +649,48 @@ fn art(name: &str) -> Option<Vec<Shape>> {
                 s.push(block(52.0, y - 2.5, w, 5.0, Strong));
             }
         }
+        // ---- 相簿 ----
+        "album_collage" => {
+            photo_frame(&mut s, 8.0, 8.0, 48.0, 48.0);
+            s.push(block(58.0, 8.0, 30.0, 23.0, Accent));
+            s.push(block(58.0, 33.0, 30.0, 23.0, Green));
+        }
+        "album_single" => photo_frame(&mut s, 8.0, 8.0, 80.0, 48.0),
+        "album_fade" => {
+            // 兩張疊在一起，前面那張半透明
+            s.push(block(10.0, 10.0, 48.0, 36.0, Track));
+            s.push(block(24.0, 14.0, 48.0, 36.0, Track));
+            photo_frame(&mut s, 38.0, 18.0, 48.0, 36.0);
+        }
+        "album_slide" => {
+            s.push(block(6.0, 14.0, 22.0, 36.0, Track));
+            photo_frame(&mut s, 32.0, 14.0, 48.0, 36.0);
+            s.push(Shape::Line(
+                vec![(84.0, 26.0), (89.0, 32.0), (84.0, 38.0)],
+                2.0,
+                Strong,
+            ));
+        }
+        "album_zoom" => {
+            // 四個角往內收的括號：從略大縮回原尺寸
+            photo_frame(&mut s, 24.0, 16.0, 48.0, 32.0);
+            for (x, y, dx, dy) in [
+                (10.0, 6.0, 1.0, 1.0),
+                (86.0, 6.0, -1.0, 1.0),
+                (10.0, 58.0, 1.0, -1.0),
+                (86.0, 58.0, -1.0, -1.0),
+            ] {
+                s.push(Shape::Line(
+                    vec![(x + 9.0 * dx, y), (x, y), (x, y + 9.0 * dy)],
+                    2.0,
+                    Strong,
+                ));
+            }
+        }
+        "album_none" => {
+            photo_frame(&mut s, 8.0, 14.0, 36.0, 36.0);
+            s.push(block(52.0, 14.0, 36.0, 36.0, Track));
+        }
         // ---- 番茄鐘 ----
         "timer_ring" => {
             s.push(Shape::Ring(31.0, 32.0, 19.0, 5.0, 0.7, Accent));
@@ -923,6 +982,12 @@ mod tests {
         "quote_chart",
         "up_red",
         "up_green",
+        "album_collage",
+        "album_single",
+        "album_fade",
+        "album_slide",
+        "album_zoom",
+        "album_none",
         "todo_list",
         "todo_grid",
         "todo_focus",

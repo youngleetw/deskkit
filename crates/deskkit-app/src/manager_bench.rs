@@ -155,6 +155,8 @@ impl Desk {
                 tone: self.tone,
                 font_family: None,
                 tile_images: None,
+                photos: None,
+                card_hover: 0.0,
             };
             let moving = if card.animator.wants_vsync() {
                 &[]
@@ -367,7 +369,7 @@ impl Bench<'_> {
             tolerable_delay_ms: 50,
             channels: desk.borrow().channels(),
             notify_ui_thread: true,
-            wireless: Default::default(),
+            wireless: deskkit_telemetry::WirelessPolicy::default(),
         });
         let thumbs = RefCell::new(ThumbnailHost::new(
             self.gpu,

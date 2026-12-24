@@ -282,6 +282,8 @@ pub fn run(
                     },
                     font_family: None,
                     tile_images: None,
+                    photos: None,
+                    card_hover: 0.0,
                 };
                 let name = format!("{n}_{}_{glass_pct}", crate::preview_theme_tag(theme));
                 let full = offscreen.render_to_frame(&gpu, &packet, Some(&blur))?;
