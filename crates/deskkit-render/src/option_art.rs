@@ -32,6 +32,7 @@ pub(crate) const COMPACT_H: f32 = 40.0;
 /// 圖示的邊長（DIP）。
 const ICON_SIDE: f32 = 22.0;
 /// 一張照片：底色、太陽與山。
+#[allow(clippy::many_single_char_names)]
 fn photo_frame(s: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32) {
     s.push(Shape::Block(x, y, w, h, Ink::Track));
     let sun = (h * 0.11).max(2.5);

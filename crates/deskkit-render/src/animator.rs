@@ -190,6 +190,8 @@ const ENTRANCE_START_SCALE: f32 = 0.94;
 const LIFT_SCALE_DELTA: f32 = 0.04;
 
 /// 單一小工具視窗之微動畫控制器（平滑儀表、進度條、卡片進場、拖移拿起、Sonoma 前景淡化與按鈕懸停／按壓）。
+// 各個布林值是互相獨立的狀態（懸停、換片中……），不是狀態機
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct WidgetAnimator {
     ratios: HashMap<u32, SmoothScalar>,

@@ -120,10 +120,7 @@ mod tests {
     fn notes_are_plain_sentences() {
         assert_eq!(scan_note("0;0"), None);
         assert_eq!(scan_note(""), None);
-        assert_eq!(
-            scan_note("3;0").as_deref(),
-            Some("略過 3 個無法讀取的檔案")
-        );
+        assert_eq!(scan_note("3;0").as_deref(), Some("略過 3 個無法讀取的檔案"));
         assert_eq!(
             scan_note("2;1").as_deref(),
             Some("只使用前 5,000 張，略過 2 個無法讀取的檔案")

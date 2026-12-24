@@ -344,7 +344,7 @@ fn darkened(average: [f32; 3]) -> [f32; 3] {
     const LIGHTNESS: f32 = 0.18;
     let max = average.iter().copied().fold(0.0_f32, f32::max);
     let min = average.iter().copied().fold(1.0_f32, f32::min);
-    let light = (max + min) * 0.5;
+    let light = f32::midpoint(max, min);
     let span = 1.0 - 2.0_f32.mul_add(light, -1.0).abs();
     let saturation = if span > 0.001 {
         ((max - min) / span).min(1.0)
@@ -527,33 +527,38 @@ mod tests {
     fn shade_keeps_the_hue_and_darkens() {
         let shade = darkened([0.6, 0.75, 0.9]);
         assert!(shade[2] > shade[1] && shade[1] > shade[0]);
-        let light = (shade[2] + shade[0]) * 0.5;
+        let light = f32::midpoint(shade[2], shade[0]);
         assert!((light - 0.18).abs() < 0.01);
         assert_eq!(darkened([0.5; 3]), [0.18; 3]);
         // 白字在壓暗後的中等亮度照片上仍有足夠對比
         assert!(luma(shade) < 0.25);
     }
 
-    /// 本行程（含繪圖驅動程式的執行緒）到目前為止使用的 CPU 時間（毫秒）。
-    fn cpu_ms() -> f64 {
+    /// 到目前為止使用的 CPU 時間（毫秒）：(整個行程含驅動程式的執行緒, 只有目前執行緒)。
+    fn cpu_ms() -> (f64, f64) {
         use windows::Win32::Foundation::FILETIME;
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-        let mut times = [FILETIME::default(); 4];
-        let [created, exited, kernel, user] = &mut times;
-        // SAFETY: 目前行程的偽代碼不需關閉；四個輸出都是有效的可寫結構。
-        unsafe {
-            GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user).expect("times");
-        }
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
+        };
         let ms = |t: &FILETIME| {
             f64::from(t.dwHighDateTime).mul_add(4_294_967_296.0, f64::from(t.dwLowDateTime)) / 1e4
         };
-        ms(kernel) + ms(user)
+        let (mut a, mut b) = ([FILETIME::default(); 4], [FILETIME::default(); 4]);
+        let [c0, e0, k0, u0] = &mut a;
+        let [c1, e1, k1, u1] = &mut b;
+        // SAFETY: 目前行程與執行緒的偽代碼不需關閉；所有輸出都是有效的可寫結構。
+        unsafe {
+            GetProcessTimes(GetCurrentProcess(), c0, e0, k0, u0).expect("process");
+            GetThreadTimes(GetCurrentThread(), c1, e1, k1, u1).expect("thread");
+        }
+        (ms(k0) + ms(u0), ms(k1) + ms(u1))
     }
 
     /// 量測：6×4 拼貼在 200% 縮放、每秒 60 幀轉場時的 CPU（重複使用同一個繪圖目標，與桌面表面相同，
-    /// 不含回讀與 DWM 合成）。`cargo test -p deskkit-render transition_cpu -- --ignored --nocapture`
+    /// 不含回讀與 DWM 合成）。沒有顯示卡的電腦由軟體填像素，整個行程的時間會高很多。`cargo test -p deskkit-render transition_cpu -- --ignored --nocapture`
     #[test]
     #[ignore = "量測用：需要實際的顯示卡，時間依機器而定"]
+    #[allow(clippy::too_many_lines)]
     fn transition_cpu() {
         use std::time::{Duration, Instant};
 
@@ -567,6 +572,15 @@ mod tests {
 
         const FRAMES: u16 = 600;
         let gpu = SharedGpuDevice::new().expect("gpu");
+        // SAFETY: 唯讀查詢這個裝置的顯示卡名稱。
+        let name = unsafe {
+            use windows::core::Interface as _;
+            let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice =
+                gpu.d3d_device.cast().expect("dxgi");
+            let desc = dxgi.GetAdapter().expect("adapter").GetDesc().expect("desc");
+            String::from_utf16_lossy(&desc.Description)
+        };
+        println!("顯示卡：{}", name.trim_end_matches('\0'));
         let mut resources = PaintResourceCache::new(&gpu);
         let picture = |w: u32, h: u32, shade: u8| {
             let bytes = vec![shade; usize::try_from(w * h * 4).expect("size")];
@@ -624,7 +638,7 @@ mod tests {
                 PhotoTransition::Slide,
                 PhotoTransition::Zoom,
             ] {
-                let (mut started, mut before) = (Instant::now(), 0.0);
+                let (mut started, mut before) = (Instant::now(), (0.0, 0.0));
                 for frame in 0..FRAMES + 30 {
                     if frame == 30 {
                         (started, before) = (Instant::now(), cpu_ms());
@@ -682,12 +696,13 @@ mod tests {
                         std::thread::sleep(due.saturating_duration_since(Instant::now()));
                     }
                 }
-                let used = cpu_ms() - before;
+                let after = cpu_ms();
+                let (used, own) = (after.0 - before.0, after.1 - before.1);
                 let wall = started.elapsed().as_secs_f64() * 1000.0;
                 println!(
-                    "{kind:?}: {:.3} ms/幀，{:.2}% 一個核心（{:.1} fps）",
-                    used / f64::from(FRAMES),
+                    "{kind:?}: 行程 {:.1}%、繪圖執行緒 {:.1}% 一個核心（{:.1} fps）",
                     used / wall * 100.0,
+                    own / wall * 100.0,
                     f64::from(FRAMES) * 1000.0 / wall
                 );
             }

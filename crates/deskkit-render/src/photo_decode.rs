@@ -261,6 +261,7 @@ struct Plan {
 }
 
 impl Plan {
+    #[allow(clippy::many_single_char_names)]
     fn new(source: (u32, u32), orientation: u8, target: (u32, u32)) -> Self {
         let swap = |(w, h): (u32, u32)| if orientation >= 5 { (h, w) } else { (w, h) };
         let (ow, oh) = swap(source);

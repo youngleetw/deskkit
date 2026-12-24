@@ -7819,6 +7819,20 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 &preview_config,
             )?;
         }
+        if pkg.id() == "com.deskkit.album" {
+            album_host::preview::render(
+                &mut launcher_preview::PreviewTarget {
+                    gpu: &gpu,
+                    offscreen: &mut offscreen,
+                    wallpaper: preview_wallpaper.as_ref(),
+                    out_dir,
+                    now_ms,
+                },
+                &mut sandbox,
+                &pkg.manifest.widget.sizes,
+                &preview_config,
+            )?;
+        }
     }
 
     render_manager_previews(opts, &gpu, registry, &configs_dir, out_dir)

@@ -118,9 +118,8 @@ fn the_folder_button_stays_put_in_every_empty_state() {
         ] {
             let config = format!("album_state=v1;{state};0;0;0;;0");
             let found = keys(&drawn(size, &config));
-            let [(id, rect)] = found.as_slice() else {
-                panic!("{size:?} {state}: {found:?}");
-            };
+            assert_eq!(found.len(), 1, "{size:?} {state}: {found:?}");
+            let (id, rect) = &found[0];
             assert_eq!(id, "pick");
             assert!(
                 near(*rect, *first.get_or_insert(*rect), 0.5),
@@ -232,7 +231,7 @@ fn manifest_keeps_the_folder_on_the_host() {
         .map(|f| f.key.as_str())
         .collect();
     assert_eq!(private, ["folder", "album_cursor", "album_scan"]);
-    assert!(manifest.permissions.network_http.is_empty());
+    assert_eq!(manifest.permissions.network_http, [""; 0]);
     let values = manifest.default_config_map();
     assert_eq!(manifest.menu_actions(&values).len(), 5);
     assert_eq!(manifest.menu_settings(&values).len(), 1);

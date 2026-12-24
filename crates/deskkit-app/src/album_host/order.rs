@@ -79,7 +79,8 @@ fn next(state: &mut u64) -> u64 {
 }
 
 fn shuffled(seed: u64, round: i64, count: usize) -> Vec<u32> {
-    let mut state = seed ^ round.cast_unsigned().wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let mut state =
+        seed ^ u64::from_ne_bytes(round.to_ne_bytes()).wrapping_mul(0xD6E8_FEB8_6659_FD93);
     let mut order: Vec<u32> = (0..u32::try_from(count).unwrap_or(0)).collect();
     for i in (1..order.len()).rev() {
         #[allow(clippy::cast_possible_truncation)]

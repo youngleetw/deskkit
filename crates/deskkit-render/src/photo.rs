@@ -169,6 +169,7 @@ impl PhotoImage {
 }
 
 /// 亮度格與平均顏色。
+#[allow(clippy::many_single_char_names)]
 fn measure(w: usize, h: usize, bgra: &[u8]) -> ([[f32; LUMA_GRID]; LUMA_GRID], [f32; 3]) {
     let mut sums = [[(0.0_f32, 0.0_f32); LUMA_GRID]; LUMA_GRID];
     let mut total = [0.0_f32; 3];
@@ -479,7 +480,7 @@ fn mountains(x: f32, y: f32) -> [f32; 3] {
         ],
         x,
     ) {
-        return rgb(0x403A50);
+        return rgb(0x0040_3A50);
     }
     if y > ridge(
         &[
@@ -491,29 +492,29 @@ fn mountains(x: f32, y: f32) -> [f32; 3] {
         ],
         x,
     ) {
-        return rgb(0x7E5E70);
+        return rgb(0x007E_5E70);
     }
     if (x - 0.72).hypot(y - 0.27) < 0.09 {
-        return rgb(0xFFF0BE);
+        return rgb(0x00FF_F0BE);
     }
-    blend(rgb(0xF6B26E), rgb(0xF3DCB4), y / 0.7)
+    blend(rgb(0x00F6_B26E), rgb(0x00F3_DCB4), y / 0.7)
 }
 
 fn sea(x: f32, y: f32) -> [f32; 3] {
     if y > 0.56 {
-        return blend(rgb(0x2B7DB8), rgb(0x174B78), (y - 0.56) / 0.44);
+        return blend(rgb(0x002B_7DB8), rgb(0x0017_4B78), (y - 0.56) / 0.44);
     }
     // 帆與船身
     if (0.36..0.53).contains(&y) && x < 0.655 && x > 0.655 - (y - 0.36) * 0.62 {
         return [1.0; 3];
     }
     if (0.545..0.56).contains(&y) && (0.55..0.70).contains(&x) {
-        return rgb(0xF4F1EA);
+        return rgb(0x00F4_F1EA);
     }
     if ((x - 0.26) / 0.13).hypot((y - 0.21) / 0.035) < 1.0 {
         return [1.0; 3];
     }
-    blend(rgb(0x8FC7F2), rgb(0xE6F3FB), y / 0.56)
+    blend(rgb(0x008F_C7F2), rgb(0x00E6_F3FB), y / 0.56)
 }
 
 fn city(x: f32, y: f32) -> [f32; 3] {
@@ -533,15 +534,15 @@ fn city(x: f32, y: f32) -> [f32; 3] {
             #[allow(clippy::cast_possible_truncation)]
             let pick = (u.floor() as i32 * 7 + v.floor() as i32 * 5 + (left * 31.0) as i32) % 6;
             if v > 1.0 && y < 0.94 && lit(u) && lit(v) && pick == 0 {
-                return rgb(0xFFC978);
+                return rgb(0x00FF_C978);
             }
-            return rgb(0x17142C);
+            return rgb(0x0017_142C);
         }
     }
     if y < 0.55 {
-        blend(rgb(0x2E2450), rgb(0x8A3F74), y / 0.55)
+        blend(rgb(0x002E_2450), rgb(0x008A_3F74), y / 0.55)
     } else {
-        blend(rgb(0x8A3F74), rgb(0xF08C62), (y - 0.55) / 0.45)
+        blend(rgb(0x008A_3F74), rgb(0x00F0_8C62), (y - 0.55) / 0.45)
     }
 }
 

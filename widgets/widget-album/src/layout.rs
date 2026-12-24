@@ -107,10 +107,8 @@ fn photos(size: WidgetSize, settings: Settings, state: &AlbumState) -> UiNode {
         top.push(margin(12.0));
         children.push(space(8.0));
         children.push(row(0.0, top));
-        children.push(UiNode::Spacer);
-    } else {
-        children.push(UiNode::Spacer);
     }
+    children.push(UiNode::Spacer);
 
     let hover = |id: &str, icon: &str, off: bool| {
         let off = if off { ":disabled" } else { "" };
@@ -147,11 +145,10 @@ fn words(phase: Phase, width: Width) -> (&'static str, &'static [&'static str]) 
         (Phase::None, Width::Narrow) => ("選資料夾", &[]),
         (Phase::None, Width::Short) => ("選擇資料夾", &[]),
         (Phase::None, _) => ("選擇放照片的資料夾", &[]),
-        (Phase::Scanning, _) => ("讀取中…", &[]),
-        (Phase::ScanningLong, Width::Wide) => ("資料夾很大，還在讀取…", &[]),
-        (Phase::ScanningLong, Width::Narrow) => ("讀取中…", &[]),
-        (Phase::ScanningLong, Width::Short) => ("還在讀取…", &[]),
-        (Phase::ScanningLong, Width::Square) => ("資料夾很大", &["還在讀取…"]),
+        (Phase::ScanningLong, Width::Wide) => ("資料夾很大，還在讀取中…", &[]),
+        (Phase::Scanning, _) | (Phase::ScanningLong, Width::Narrow) => ("讀取中…", &[]),
+        (Phase::ScanningLong, Width::Short) => ("還在讀取中…", &[]),
+        (Phase::ScanningLong, Width::Square) => ("資料夾很大", &["還在讀取中…"]),
         (Phase::Ok, _) => ("", &[]),
         (Phase::Empty, Width::Narrow | Width::Short) => ("沒有照片", &[]),
         (Phase::Empty, _) => ("這個資料夾沒有照片", &[]),

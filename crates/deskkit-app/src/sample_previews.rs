@@ -87,10 +87,9 @@ pub fn needs_sample(
         ("com.deskkit.time", "calendar") => {
             on("show_events") && !wire("calendar_events_state").contains(";ev=")
         }
-        // 使用者的照片只出現在桌面的卡片上：預覽一律是示意圖片
-        ("com.deskkit.album", _) => true,
-        // 待辦內容不帶進預覽（`preview_settings`），所以預覽永遠沒有真實項目
-        ("com.deskkit.focus", "todo") => true,
+        // 待辦內容不帶進預覽（`preview_settings`），所以預覽永遠沒有真實項目；
+        // 使用者的照片也只出現在桌面的卡片上
+        ("com.deskkit.focus", "todo") | ("com.deskkit.album", _) => true,
         ("com.deskkit.media", "now-playing") => {
             t.media.as_ref().is_none_or(|m| m.title.trim().is_empty())
         }

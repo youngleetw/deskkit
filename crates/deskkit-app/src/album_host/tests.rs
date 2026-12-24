@@ -485,7 +485,7 @@ fn measure() {
         listed.skipped
     );
 
-    // 500 次換片，每次都畫轉場的三幀與靜止的一幀
+    // 1,000 次換片，每次都畫轉場的三幀與靜止的一幀
     let gpu = SharedGpuDevice::new().expect("gpu");
     let mut offscreen = OffscreenRenderer::new(&gpu);
     let nodes = UiNode::VStack {
@@ -527,11 +527,33 @@ fn measure() {
             .render_to_frame(&gpu, &packet, None)
             .expect("draw");
     };
+    // 對照組：只離屏繪製（沒有照片）、只解碼（不繪製）
+    let mut control = |name: &str, step: &mut dyn FnMut()| {
+        for round in 0..=4 {
+            for _ in 0..500 {
+                step();
+            }
+            let used = mib(PerfProcessSample::capture().private_bytes);
+            println!("對照 {name} {}: {used:.1} MiB", (round + 1) * 500);
+        }
+    };
+    control("只繪製", &mut || draw(&stage));
+    let mut index = 0;
+    control("只解碼", &mut || {
+        let path = root.join(format!("photos/IMG_{}.jpg", index % 12));
+        index += 1;
+        drop(
+            stage
+                .decoder
+                .decode(&path, cells[index % 3])
+                .expect("decode"),
+        );
+    });
     draw(&stage);
     let empty = PerfProcessSample::capture();
     stage.player.set_cells(&cells, (1024, 672));
     let mut marks = Vec::new();
-    for switch in 0..=500 {
+    for switch in 0..=1000 {
         while let Some(job) = stage.player.next_job("card", stage.now) {
             let Reply::Work { ticket, done, .. } = perform(job, Some(&stage.decoder)) else {
                 unreachable!();
@@ -542,7 +564,7 @@ fn measure() {
             stage.pass(ms);
             draw(&stage);
         }
-        if [0, 20, 100, 200, 300, 400, 500].contains(&switch) {
+        if [0, 20, 100, 250, 500, 750, 1000].contains(&switch) {
             let held = u64::try_from(stage.player.image_bytes()).expect("bytes");
             marks.push((switch, PerfProcessSample::capture(), held));
         }

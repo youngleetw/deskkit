@@ -10,12 +10,13 @@
 
 mod order;
 mod player;
+pub mod preview;
 mod scan;
 mod worker;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -411,7 +412,7 @@ fn save_progress(widget: &mut ActiveWidget, card: &mut Card, configs_dir: &Path,
 }
 
 /// 使用者在卡片上選了資料夾。
-fn use_folder(widget: &mut ActiveWidget, folder: &PathBuf, configs_dir: &Path) {
+fn use_folder(widget: &mut ActiveWidget, folder: &Path, configs_dir: &Path) {
     if is_rejected_folder(folder) {
         push_notice(LauncherNotice {
             widget_id: widget.id().to_string(),
