@@ -8132,6 +8132,7 @@ unsafe fn paint_manager_window(
     ui.thumb_wants.clear();
     ui.frame.cards.clear();
     ui.frame.list = None;
+    ui.frame.title_bar = false;
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.title_bar_rect = None;
@@ -8565,6 +8566,16 @@ unsafe fn paint_manager_window(
             ctx.PopLayer();
         }
         let content_end = tab_res?;
+        if ui.active_tab != MANAGER_TAB_GALLERY {
+            // 右緣留給捲軸
+            ui.frame.list = Some(D2D_RECT_F {
+                left: SIDEBAR_WIDTH_DIP + 2.0,
+                top: slide_y + TITLE_BAR_H,
+                right: w - 16.0,
+                bottom: h,
+            });
+            ui.frame.title_bar = true;
+        }
         ui.content_extent = content_end - content_top + 8.0 + 22.0;
         let content_bar_top = if ui.list_clip_top > 0.0 {
             ui.list_clip_top + 2.0
