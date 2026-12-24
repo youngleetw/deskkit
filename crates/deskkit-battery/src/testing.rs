@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use crate::frames::Action;
 use crate::interface::{Bus, HidInterface};
 use crate::link::{Link, LinkError, LinkResult};
 use crate::reading::{Reading, SlotState, State};
@@ -23,6 +24,8 @@ pub struct Script {
     late: VecDeque<Vec<u8>>,
     steps: VecDeque<Step>,
     sent: Vec<Vec<u8>>,
+    /// 對裝置做過的所有動作，供允許清單核對
+    actions: Vec<Action>,
 }
 
 impl Script {
@@ -67,6 +70,7 @@ impl Script {
     }
 
     fn write(&mut self, report: &[u8]) -> LinkResult<()> {
+        self.actions.push(Action::Output(report.to_vec()));
         self.sent.push(report.to_vec());
         match self.steps.pop_front() {
             Some(Step::Send(expected, replies)) => {
@@ -126,6 +130,7 @@ impl Link for Script {
     }
 
     fn set_feature(&mut self, report: &[u8]) -> LinkResult<()> {
+        self.actions.push(Action::Feature(report.to_vec()));
         self.sent.push(report.to_vec());
         match self.steps.pop_front() {
             Some(Step::SetFeature(expected)) => {
@@ -138,10 +143,12 @@ impl Link for Script {
     }
 
     fn get_feature(&mut self, id: u8) -> LinkResult<Vec<u8>> {
+        self.actions.push(Action::ReadFeature(id));
         self.read(id)
     }
 
     fn get_input(&mut self, id: u8) -> LinkResult<Vec<u8>> {
+        self.actions.push(Action::ReadInput(id));
         self.read(id)
     }
 }
@@ -186,7 +193,9 @@ pub fn read_entry(
         last: None,
         try_unverified: true,
     };
-    entry.read(link, &scene).expect("收發失敗")
+    let states = entry.read(link, &scene).expect("收發失敗");
+    crate::frames::check(entry, &link.actions);
+    states
 }
 
 /// 只有一個讀數時取出它。

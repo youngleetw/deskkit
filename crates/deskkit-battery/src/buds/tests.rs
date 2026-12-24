@@ -8,9 +8,11 @@ use super::*;
 
 const ON: Policy = Policy {
     try_unverified: true,
+    phone_link: false,
 };
 const OFF: Policy = Policy {
     try_unverified: false,
+    phone_link: false,
 };
 const HOME: u64 = 0x5C10_2030_4050;
 const PLACE: PlaceId = [7; 16];

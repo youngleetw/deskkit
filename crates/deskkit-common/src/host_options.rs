@@ -1,0 +1,520 @@
+//! 由宿主提供的設定選項（`[[config]] options_from`）：選項不是寫死在資訊清單裡，而是目前實際有的東西。
+//!
+//! 目前只有一個來源 [`POWER_DEVICES`]：本機電池與現在讀得到電量的無線裝置。
+//!
+//! - 宿主以 [`power_devices`] 建立清單，管理中心與卡片選單以 [`fill`] 併進欄位的選項，兩邊的內容相同。
+//! - 選了的裝置不在時，選項仍然留著並註明沒有連線，不會悄悄改成別的裝置。
+//! - 存下來的值是裝置名稱；同名的裝置加上第幾部。不含路徑、序號與位址。
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::{
+    BatterySnapshot, ConfigChoiceOption, WidgetConfigField, WidgetManifest, WirelessDeviceBattery,
+    WirelessDeviceKind,
+};
+
+/// 來源：本機電池與現在讀得到電量的無線裝置。值的格式見 [`DeviceChoice`]。
+pub const POWER_DEVICES: &str = "power.devices";
+/// 使用 [`POWER_DEVICES`] 需要的遙測權限。
+pub const POWER_DEVICES_PERMISSION: &str = "power.wireless_devices";
+/// 以前另外指定裝置名稱的設定；[`upgrade`] 把它併進選項的值。
+const DEVICE_KEYWORD: &str = "device_keyword";
+
+const NOT_CONNECTED: &str = "沒有連線";
+const NO_DEVICES: &str = "目前沒有偵測到無線裝置";
+
+/// 選項由宿主補上的部分；資訊清單裡的選項全部是預設值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OptionOrigin {
+    /// 資訊清單宣告的
+    #[default]
+    Declared,
+    /// 資訊清單宣告的舊選項（`legacy`），宿主確認現在可用而列出
+    Revived,
+    /// 宿主提供的
+    Host,
+}
+
+/// 只在執行期使用、不寫進資訊清單的選項內容。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OptionExtra {
+    /// 選項從哪裡來
+    pub origin: OptionOrigin,
+    /// 圖示名稱；沒有時為空字串
+    pub icon: &'static str,
+    /// 右側的次要文字（電量等）
+    pub detail: String,
+    /// 只是說明，不能選
+    pub disabled: bool,
+}
+
+/// 一個來源目前的選項。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostOptionList {
+    /// 來源名稱（`options_from`）
+    pub source: String,
+    /// 選項，依名稱排序
+    pub options: Vec<ConfigChoiceOption>,
+    /// 無線裝置的名稱，依宿主回報的順序；舊設定的「第幾台」以此為準
+    names: Vec<String>,
+}
+
+/// 存在設定裡的「哪一部裝置」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceChoice {
+    /// 電量最低的裝置
+    Lowest,
+    /// 本機電池
+    Host,
+    /// 名稱完全相同的第幾部（從 0 起算）
+    Named(String, usize),
+    /// 舊設定：名稱包含這段文字的第一部
+    Matching(String),
+    /// 舊設定：第幾台無線裝置（從 0 起算）
+    Slot(usize),
+}
+
+impl DeviceChoice {
+    /// 解析設定值；不認得的值為 [`Self::Lowest`]。
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        let value = value.trim();
+        if let Some(name) = value.strip_prefix("device:") {
+            return Self::Named(clean(name), 0);
+        }
+        if let Some((nth, name)) = value
+            .strip_prefix("device#")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            let nth = nth.parse::<usize>().unwrap_or(1).max(1);
+            return Self::Named(clean(name), nth - 1);
+        }
+        if let Some(text) = value.strip_prefix("match:") {
+            return Self::Matching(clean(text));
+        }
+        match value {
+            "host" => Self::Host,
+            "slot_1" => Self::Slot(0),
+            "slot_2" => Self::Slot(1),
+            "slot_3" => Self::Slot(2),
+            _ => Self::Lowest,
+        }
+    }
+
+    /// 這個選擇是 `names`（無線裝置的名稱，依宿主的順序）中的哪一部；
+    /// 不是指定某一部無線裝置，或那一部不在時為 `None`。
+    pub fn position<'a>(&self, mut names: impl Iterator<Item = &'a str>) -> Option<usize> {
+        match self {
+            Self::Lowest | Self::Host => None,
+            Self::Slot(index) => names.nth(*index).map(|_| *index),
+            Self::Named(name, nth) => names
+                .enumerate()
+                .filter(|(_, other)| clean(other) == *name)
+                .nth(*nth)
+                .map(|(index, _)| index),
+            Self::Matching(text) => {
+                let text = text.to_lowercase();
+                names.position(|other| other.to_lowercase().contains(&text))
+            }
+        }
+    }
+
+    /// 給人看的名稱；[`Self::Lowest`]、[`Self::Host`] 與 [`Self::Slot`] 沒有。
+    #[must_use]
+    pub fn name(&self) -> Option<String> {
+        match self {
+            Self::Named(name, nth) => Some(label(name, *nth)),
+            Self::Matching(text) => Some(text.clone()),
+            Self::Lowest | Self::Host | Self::Slot(_) => None,
+        }
+    }
+
+    /// 舊設定（第幾台、部分名稱）換成它現在指的那一部；那一部不在，或本來就不是舊設定時為 `None`。
+    #[must_use]
+    pub fn settled(&self, names: &[String]) -> Option<Self> {
+        if !matches!(self, Self::Slot(_) | Self::Matching(_)) {
+            return None;
+        }
+        let index = self.position(names.iter().map(String::as_str))?;
+        let name = clean(&names[index]);
+        let nth = names[..index].iter().filter(|n| clean(n) == name).count();
+        Some(Self::Named(name, nth))
+    }
+}
+
+impl fmt::Display for DeviceChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lowest => f.write_str("auto_lowest"),
+            Self::Host => f.write_str("host"),
+            Self::Named(name, 0) => write!(f, "device:{name}"),
+            Self::Named(name, nth) => write!(f, "device#{}:{name}", nth + 1),
+            Self::Matching(text) => write!(f, "match:{text}"),
+            Self::Slot(index) => write!(f, "slot_{}", index + 1),
+        }
+    }
+}
+
+/// 設定檔與小工具的設定都是一行一項：控制字元換成空白，前後的空白不算。
+fn clean(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    name.trim().to_string()
+}
+
+fn label(name: &str, nth: usize) -> String {
+    if nth == 0 {
+        name.to_string()
+    } else {
+        format!("{name}（第 {} 部）", nth + 1)
+    }
+}
+
+fn option(value: String, label: String, extra: OptionExtra) -> ConfigChoiceOption {
+    ConfigChoiceOption {
+        value,
+        label,
+        legacy: false,
+        picture: String::new(),
+        extra,
+    }
+}
+
+/// [`POWER_DEVICES`] 目前的清單；`now_unix_ms` 用來寫出舊讀數是多久以前的。
+#[must_use]
+pub fn power_devices(
+    battery: Option<&BatterySnapshot>,
+    wireless: &[WirelessDeviceBattery],
+    now_unix_ms: u64,
+) -> HostOptionList {
+    let extra = |icon, detail| OptionExtra {
+        origin: OptionOrigin::Host,
+        icon,
+        detail,
+        disabled: false,
+    };
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut devices: Vec<ConfigChoiceOption> = wireless
+        .iter()
+        .map(|dev| {
+            let name = clean(&dev.name);
+            let count = seen.entry(name.clone()).or_default();
+            let nth = std::mem::replace(count, *count + 1);
+            let icon = match dev.kind {
+                WirelessDeviceKind::Mouse => "mouse",
+                WirelessDeviceKind::Keyboard => "keyboard",
+                WirelessDeviceKind::Headset => "headset",
+                WirelessDeviceKind::Gamepad => "gamepad",
+                WirelessDeviceKind::Other => "battery",
+            };
+            let detail = match dev.age_secs(now_unix_ms).map(|secs| (secs / 60).max(1)) {
+                None => dev.level_text(),
+                Some(mins @ 0..60) => format!("{} · {mins} 分鐘前", dev.level_text()),
+                Some(mins) => format!("{} · {} 小時前", dev.level_text(), mins / 60),
+            };
+            let text = label(&name, nth);
+            option(
+                DeviceChoice::Named(name, nth).to_string(),
+                text,
+                extra(icon, detail),
+            )
+        })
+        .collect();
+    devices.sort_by_cached_key(|o| (o.label.to_lowercase(), o.value.clone()));
+    let host = battery.and_then(|b| b.percent).map(|percent| {
+        let detail = format!("{}%", percent.min(100));
+        option(
+            DeviceChoice::Host.to_string(),
+            "本機電池".to_string(),
+            extra("laptop", detail),
+        )
+    });
+    HostOptionList {
+        source: POWER_DEVICES.to_string(),
+        options: host.into_iter().chain(devices).collect(),
+        names: wireless.iter().map(|dev| dev.name.clone()).collect(),
+    }
+}
+
+/// 把 `lists` 中這個欄位的來源併進選項；重複呼叫的結果相同。欄位沒有 `options_from` 時不變。
+///
+/// 資訊清單宣告的選項排在前面。`value` 是目前的設定值：舊的寫法找得到裝置時改成新的寫法；
+/// 找不到對應的選項時補上一項並註明沒有連線。
+pub fn fill(field: &mut WidgetConfigField, value: &mut String, lists: &[HostOptionList]) {
+    if field.options_from.is_empty() {
+        return;
+    }
+    field.options.retain_mut(|o| {
+        o.legacy |= o.extra.origin == OptionOrigin::Revived;
+        let declared = o.extra.origin != OptionOrigin::Host;
+        o.extra = OptionExtra::default();
+        declared
+    });
+    let list = lists.iter().find(|list| list.source == field.options_from);
+    if let Some(settled) = list.and_then(|list| DeviceChoice::parse(value).settled(&list.names)) {
+        *value = settled.to_string();
+    }
+    for fresh in list.iter().flat_map(|list| &list.options) {
+        match field.options.iter_mut().find(|o| o.value == fresh.value) {
+            Some(declared) => {
+                declared.extra = fresh.extra.clone();
+                if std::mem::take(&mut declared.legacy) {
+                    declared.extra.origin = OptionOrigin::Revived;
+                } else {
+                    declared.extra.origin = OptionOrigin::Declared;
+                }
+            }
+            None => field.options.push(fresh.clone()),
+        }
+    }
+    let host_only = |text: String, value: String, disabled| {
+        let extra = OptionExtra {
+            origin: OptionOrigin::Host,
+            disabled,
+            ..OptionExtra::default()
+        };
+        option(value, text, extra)
+    };
+    match field.options.iter_mut().find(|o| o.value == *value) {
+        Some(current) if current.legacy && list.is_some() => {
+            current.extra.detail = NOT_CONNECTED.to_string();
+        }
+        Some(_) => {}
+        None => {
+            if let Some(name) = DeviceChoice::parse(value).name() {
+                // 宿主還沒給清單時不能說沒有連線
+                let text = if list.is_some() {
+                    format!("{name}（{NOT_CONNECTED}）")
+                } else {
+                    name
+                };
+                field.options.push(host_only(text, value.clone(), false));
+            }
+        }
+    }
+    if list.is_some_and(|list| list.names.is_empty()) {
+        let text = NO_DEVICES.to_string();
+        field.options.push(host_only(text, String::new(), true));
+    }
+}
+
+/// 舊版另外一項的「依名稱指定裝置」併進選項的值；名稱優先於原本的選擇，與以前相同。
+pub fn upgrade(manifest: &WidgetManifest, values: &mut BTreeMap<String, String>) {
+    let Some(field) = manifest
+        .config
+        .iter()
+        .find(|field| field.options_from == POWER_DEVICES)
+    else {
+        return;
+    };
+    let keyword = values.get_mut(DEVICE_KEYWORD).map(std::mem::take);
+    let keyword = keyword.map(|text| clean(&text)).unwrap_or_default();
+    if !keyword.is_empty() {
+        let choice = DeviceChoice::Matching(keyword).to_string();
+        values.insert(field.key.clone(), choice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigFieldType, WirelessBatteryDetails};
+
+    fn device(name: &str, percent: u8) -> WirelessDeviceBattery {
+        WirelessDeviceBattery {
+            name: name.to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            percent,
+            ..WirelessDeviceBattery::default()
+        }
+    }
+
+    fn list(names: &[&str]) -> Vec<HostOptionList> {
+        let devices: Vec<_> = (50..).zip(names).map(|(p, n)| device(n, p)).collect();
+        let battery = BatterySnapshot {
+            percent: Some(80),
+            ..BatterySnapshot::default()
+        };
+        vec![power_devices(Some(&battery), &devices, 0)]
+    }
+
+    fn manifest() -> WidgetManifest {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../widgets/widget-power/manifest.toml"
+        );
+        let raw = std::fs::read_to_string(path).expect("manifest");
+        WidgetManifest::from_toml_str(&raw).expect("valid")
+    }
+
+    fn field() -> WidgetConfigField {
+        let config = manifest().config;
+        let mut all = config.into_iter();
+        all.find(|f| f.options_from == POWER_DEVICES)
+            .expect("field")
+    }
+
+    /// 填入後看得到的選項與目前的值。
+    fn shown(value: &str, lists: &[HostOptionList]) -> (Vec<String>, String) {
+        let mut field = field();
+        let mut value = value.to_string();
+        fill(&mut field, &mut value, lists);
+        let once = field.clone();
+        fill(&mut field, &mut value, lists);
+        assert_eq!(field, once, "重複填入的結果相同");
+        let labels = field
+            .options
+            .iter()
+            .filter(|o| !o.legacy || o.value == value)
+            .map(|o| format!("{}|{}", o.label, o.extra.detail))
+            .collect();
+        (labels, value)
+    }
+
+    #[test]
+    fn the_list_is_what_is_connected_now() {
+        let (labels, value) = shown("auto_lowest", &list(&["雷柏 VT9 Pro", "AirPods Pro"]));
+        assert_eq!(value, "auto_lowest");
+        assert_eq!(
+            labels,
+            [
+                "電量最低的裝置|",
+                "本機電池|80%",
+                "AirPods Pro|51%",
+                "雷柏 VT9 Pro|50%"
+            ]
+        );
+        let (labels, _) = shown("auto_lowest", &[power_devices(None, &[], 0)]);
+        assert_eq!(labels, ["電量最低的裝置|", "目前沒有偵測到無線裝置|"]);
+        let mut field = field();
+        fill(
+            &mut field,
+            &mut "auto_lowest".to_string(),
+            &[power_devices(None, &[], 0)],
+        );
+        assert!(field.options.last().is_some_and(|o| o.extra.disabled));
+        // 宿主還沒給清單時不能說沒有裝置
+        assert_eq!(shown("auto_lowest", &[]).0, ["電量最低的裝置|"]);
+    }
+
+    #[test]
+    fn identical_names_are_told_apart() {
+        let lists = list(&["AirPods Pro", "雷柏 VT9 Pro", "AirPods Pro"]);
+        let (labels, value) = shown("device#2:AirPods Pro", &lists);
+        assert_eq!(value, "device#2:AirPods Pro");
+        assert_eq!(
+            labels[2..4],
+            ["AirPods Pro|50%", "AirPods Pro（第 2 部）|52%"]
+        );
+        let names = ["AirPods Pro", "雷柏 VT9 Pro", "AirPods Pro"];
+        let at = |value: &str| DeviceChoice::parse(value).position(names.into_iter());
+        assert_eq!(at("device:AirPods Pro"), Some(0));
+        assert_eq!(at("device#2:AirPods Pro"), Some(2));
+        assert_eq!(at("device#3:AirPods Pro"), None);
+        assert_eq!(at("device:AirPods"), None, "名稱要完全相同");
+    }
+
+    #[test]
+    fn a_missing_device_stays_chosen() {
+        for value in ["device:雷柏 VT9 Pro", "match:雷柏 VT9 Pro"] {
+            let (labels, kept) = shown(value, &list(&["AirPods"]));
+            assert_eq!(kept, value);
+            assert_eq!(labels.last().unwrap(), "雷柏 VT9 Pro（沒有連線）|");
+        }
+        let (labels, _) = shown("device#2:A", &list(&["A"]));
+        assert_eq!(labels.last().unwrap(), "A（第 2 部）（沒有連線）|");
+        // 接回來之後就是一般的選項
+        let (labels, _) = shown("device:雷柏 VT9 Pro", &list(&["雷柏 VT9 Pro"]));
+        assert_eq!(labels.last().unwrap(), "雷柏 VT9 Pro|50%");
+        // 桌機選了本機電池
+        let (labels, value) = shown("host", &[power_devices(None, &[device("A", 9)], 0)]);
+        assert_eq!(
+            (labels[1].as_str(), value.as_str()),
+            ("本機電池|沒有連線", "host")
+        );
+    }
+
+    /// 舊設定的每一種寫法：找得到就換成那一部，找不到就維持並註明。
+    #[test]
+    fn old_settings_point_at_the_same_device() {
+        let lists = list(&["AirPods", "滑鼠", "滑鼠"]);
+        for (old, new) in [
+            ("slot_1", "device:AirPods"),
+            ("slot_2", "device:滑鼠"),
+            ("slot_3", "device#2:滑鼠"),
+            ("match:airpods", "device:AirPods"),
+            ("match:鼠", "device:滑鼠"),
+            ("match:沒有", "match:沒有"),
+            ("host", "host"),
+            ("auto_lowest", "auto_lowest"),
+            ("", ""),
+        ] {
+            assert_eq!(shown(old, &lists).1, new, "{old}");
+        }
+        let (labels, value) = shown("slot_3", &list(&["AirPods"]));
+        assert_eq!(value, "slot_3");
+        assert!(labels.contains(&"第 3 台無線裝置|沒有連線".to_string()));
+
+        let values = |target: &str, keyword: &str| {
+            let mut values: BTreeMap<_, _> = [
+                ("target_mode".to_string(), target.to_string()),
+                (DEVICE_KEYWORD.to_string(), keyword.to_string()),
+            ]
+            .into();
+            upgrade(&manifest(), &mut values);
+            let again = values.clone();
+            upgrade(&manifest(), &mut values);
+            assert_eq!(values, again);
+            assert_eq!(values[DEVICE_KEYWORD], "");
+            values["target_mode"].clone()
+        };
+        assert_eq!(values("slot_2", ""), "slot_2");
+        assert_eq!(values("host", " AirPods "), "match:AirPods");
+        assert_eq!(values("device:A", ""), "device:A");
+    }
+
+    #[test]
+    fn values_are_one_line_and_survive_a_round_trip() {
+        let odd = power_devices(None, &[device(" A=B\n# 7:x ", 5)], 0);
+        let value = odd.options[0].value.clone();
+        assert_eq!(value, "device:A=B # 7:x");
+        assert_eq!(DeviceChoice::parse(&value).to_string(), value);
+        let names = [" A=B\n# 7:x "];
+        assert_eq!(
+            DeviceChoice::parse(&value).position(names.into_iter()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn old_readings_say_how_old_they_are() {
+        let mut old = device("A", 74);
+        old.details = Some(WirelessBatteryDetails {
+            old_since_ms: Some(0),
+            ..WirelessBatteryDetails::default()
+        });
+        let detail = |now| {
+            power_devices(None, &[old.clone()], now).options[0]
+                .extra
+                .detail
+                .clone()
+        };
+        assert_eq!(detail(12 * 60_000), "74% · 12 分鐘前");
+        assert_eq!(detail(3 * 3_600_000), "74% · 3 小時前");
+    }
+
+    #[test]
+    fn a_source_needs_a_choice_and_its_permission() {
+        assert_eq!(field().field_type, ConfigFieldType::Choice);
+        let mut manifest = manifest();
+        manifest.validate().expect("valid");
+        manifest.permissions.telemetry.clear();
+        manifest.permissions.telemetry_by_mode.clear();
+        assert!(manifest.validate().is_err());
+    }
+}

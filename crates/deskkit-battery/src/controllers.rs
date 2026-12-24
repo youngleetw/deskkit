@@ -86,15 +86,7 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
         })?,
         Style::BeitongPlain => ask(link, &[0x02, 0x15], WINDOW_MS, beitong)?,
         Style::BeitongScrambled => {
-            let mut request = [0; 64];
-            request[0] = 0x02;
-            request[1] = 0x15;
-            request[1..].iter_mut().for_each(|b| *b = scramble(*b));
-            ask(link, &request, WINDOW_MS, |r| {
-                let (id, rest) = r.split_first()?;
-                let plain: Vec<u8> = rest.iter().map(|b| unscramble(*b)).collect();
-                beitong(&[&[*id], &plain[..]].concat())
-            })?
+            ask(link, &scrambled(), WINDOW_MS, |r| beitong(&unscrambled(r)?))?
         }
         Style::FlydigiNew { id, tenths } => {
             ask(link, &[id, 0x5A, 0xA5, 0x01, 0x02, 0x00], WINDOW_MS, |r| {
@@ -123,7 +115,7 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
 }
 
 /// 0% 視為還沒有資料。
-fn nonzero(percent: u8, charging: Option<bool>) -> State {
+pub fn nonzero(percent: u8, charging: Option<bool>) -> State {
     if percent == 0 && charging != Some(true) {
         return State::Silent;
     }
@@ -145,7 +137,7 @@ fn level_or_charging(value: u8) -> State {
 }
 
 /// 位元 0–6 為百分比，位元 7 為充電中。
-fn flagged(value: u8) -> State {
+pub fn flagged(value: u8) -> State {
     nonzero(value & 0x7F, Some(value & 0x80 != 0))
 }
 
@@ -223,7 +215,7 @@ fn retro_87(link: &mut dyn Link) -> LinkResult<State> {
     })
 }
 
-fn beitong(r: &[u8]) -> Option<State> {
+pub fn beitong(r: &[u8]) -> Option<State> {
     let [0x02, 0x15, percent, _, state, ..] = *r else {
         return None;
     };
@@ -233,6 +225,9 @@ fn beitong(r: &[u8]) -> Option<State> {
         // 自己送出的查詢原樣返回時沒有狀態
         _ => return None,
     };
+    if percent > 100 {
+        return None;
+    }
     Some(nonzero(percent, charging))
 }
 
@@ -243,6 +238,21 @@ const NIBBLES: [u8; 16] = [
 
 fn unscramble(value: u8) -> u8 {
     (NIBBLES[usize::from(value >> 4)] << 4) | ((value & 0x0F) ^ 0x08)
+}
+
+/// 只有指令加擾，補零保持 00。
+pub fn scrambled() -> [u8; 64] {
+    let mut request = [0; 64];
+    request[0] = 0x02;
+    request[1] = scramble(0x15);
+    request
+}
+
+/// 還原收到的報告；報告 ID 沒有加擾。
+pub fn unscrambled(r: &[u8]) -> Option<Vec<u8>> {
+    let (id, rest) = r.split_first()?;
+    let plain = rest.iter().map(|b| unscramble(*b));
+    Some(std::iter::once(*id).chain(plain).collect())
 }
 
 fn scramble(value: u8) -> u8 {
@@ -657,7 +667,7 @@ mod tests {
             assert_eq!(unscramble(scramble(value)), value);
         }
         let mut request = vec![0x02, 0xAD];
-        request.resize(64, 0x08);
+        request.resize(64, 0x00);
         let answer = [0x02, 0xAD, 0xC8, 0x08, 0xC9, 0x08];
         let mut link = Script::new().expect(&request, &[&answer]);
         let reading = only(read_as(0x20BC, 0x5127, &mut link));

@@ -102,25 +102,29 @@ pub fn entries() -> Vec<Entry> {
     };
     let (legacy, latest) = (Style::Legacy, Style::New);
     let modern = Spot::exact(0xFF32, 0x0074);
-    vec![
-        new(
-            (0x9886, 0x0037),
+    let older = Spot::exact(0xFF00, 0x0074);
+    let third = Spot::exact(0xFF31, 0x0074);
+    let mut all = Vec::new();
+    for (name, spot, products) in [
+        (
             "A20 Wireless",
-            legacy,
-            Spot::exact(0xFF00, 0x0074),
-        )
-        .observed(),
-        new(
-            (0x9886, 0x0015),
-            "A50 Gen 3",
-            legacy,
-            Spot::exact(0xFF31, 0x0074),
-        )
-        .observed(),
+            older,
+            &[0x0038, 0x0039, 0x0043, 0x0044, 0x0045][..],
+        ),
+        ("A50 Gen 3", third, &[0x0014, 0x0018, 0x001D, 0x0026]),
+        ("A50 Gen 4", modern.mi(6), &[0x002A, 0x002D]),
+    ] {
+        let one = |product: &u16| new((0x9886, *product), name, legacy, spot).observed();
+        all.extend(products.iter().map(one));
+    }
+    all.extend([
+        new((0x9886, 0x0037), "A20 Wireless", legacy, older).observed(),
+        new((0x9886, 0x0015), "A50 Gen 3", legacy, third).observed(),
         new((0x9886, 0x002C), "A50 Gen 4", legacy, modern.mi(6)),
         new((0x046D, 0x0B1C), "A50 Gen 5", latest, modern.mi(8)),
         new((0x046D, 0x0B0B), "A50 X", latest, modern).observed(),
-    ]
+    ]);
+    all
 }
 
 #[cfg(test)]

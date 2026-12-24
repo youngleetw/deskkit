@@ -402,7 +402,7 @@ pub fn read(role: Role, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<Sl
         }
         Role::Direct => {
             let devices: &[u8] = match scene.bus {
-                Bus::Usb => &[SELF],
+                Bus::Usb | Bus::Serial => &[SELF],
                 Bus::Bluetooth => &[0x00, SELF],
             };
             let mut last = State::Silent;

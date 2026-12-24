@@ -6,7 +6,7 @@
 
 use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 
-use crate::list::{View, day_letters, split, time_node};
+use crate::list::{View, WIDE_ROW, cells_two, day_letters, name_of, split, time_node};
 use crate::model::{Alarm, EVERY_DAY, WEEKDAYS, WEEKEND, WORKDAYS};
 use crate::place::{
     Cell, band, cell, cells, centered, key, key_at, middle, note, stack, text, title,
@@ -231,6 +231,9 @@ fn large(v: &View<'_>, alarm: &Alarm, armed: bool) -> Vec<UiNode> {
     ]
 }
 
+/// 6×4 編輯時右邊最多列幾個。
+const OTHERS: usize = 6;
+
 /// 6×4 右邊：其他鬧鐘（只看）。
 fn others(v: &View<'_>, editing: &Alarm) -> Vec<UiNode> {
     let mut list = vec![band(32.0, vec![cell(0.0, 5.0, 160.0, title("其他鬧鐘"))])];
@@ -246,17 +249,28 @@ fn others(v: &View<'_>, editing: &Alarm) -> Vec<UiNode> {
             vec![cell(0.0, 0.0, 160.0, note("沒有其他鬧鐘", Tertiary))],
         ));
     }
-    for alarm in rest {
+    let more = rest.len().saturating_sub(OTHERS);
+    for alarm in rest.into_iter().take(OTHERS) {
         let ink = if alarm.on { Secondary } else { Tertiary };
         let clock = v.clock(alarm.hour, alarm.minute);
-        let time = text(clock.digits, 16.0, 500, ink);
+        let digits = text(clock.digits, 16.0, 500, ink);
+        // 12 小時制把上午、下午放在時間下面
+        let time = match clock.half {
+            None => vec![(middle(35.0, &digits), digits)],
+            Some(half) => vec![(0.0, digits), (21.0, text(half, 11.5, 500, Tertiary))],
+        };
+        let name = text(name_of(alarm), 12.8, 500, ink);
         list.push(band(
-            34.0,
+            WIDE_ROW,
             vec![
-                cells(0.0, 52.0, vec![(5.0, time)]),
-                cell(54.0, 8.0, 106.0, day_letters(alarm)),
+                cells(0.0, 52.0, time),
+                cells_two(54.0, 106.0, name, day_letters(alarm)),
             ],
         ));
+    }
+    if more > 0 {
+        let line = note(format!("還有 {more} 個"), Tertiary);
+        list.push(band(20.0, vec![cell(0.0, 2.0, 160.0, line)]));
     }
     list
 }

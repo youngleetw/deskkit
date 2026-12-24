@@ -12,6 +12,8 @@ const BATTERY: u8 = 0x0F;
 const CHARGING: u8 = 0x10;
 const FIRMWARE: u8 = 0x13;
 const PRODUCT: u8 = 0x12;
+/// 已連上的配對裝置：位元 n 代表對象 08+n。
+const CONNECTED: u8 = 0x36;
 
 /// USB 裝置本身。
 const ITSELF: u8 = 0x08;
@@ -23,6 +25,8 @@ const PAIRED: u8 = 0x09;
 pub enum Style {
     /// 鍵鼠；詢問從 `first` 起的 `count` 個對象
     Peripheral { first: u8, count: u8 },
+    /// 鍵鼠接收器：先問接收器有哪些裝置連上，再逐一詢問
+    Mapped,
     /// 耳機；`wake` 為要先讀三個屬性才會回答電量的接收器
     Headset { target: u8, wake: bool },
     /// 較舊的鍵鼠協定
@@ -151,6 +155,32 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<
             }
             Ok(found)
         }
+        Style::Mapped => {
+            let mut talk = Talk {
+                link,
+                lead: &[0x00],
+                headset: false,
+            };
+            let connected = match talk.get(ITSELF, CONNECTED)? {
+                Asked::Value(map) => map,
+                Asked::Muddled => return Ok(State::Muddled.alone()),
+                Asked::Refused | Asked::Nothing => return Ok(State::Silent.alone()),
+            };
+            let mut found = Vec::new();
+            for slot in 0..7 {
+                let state = if connected >> (slot + 1) & 1 == 0 {
+                    State::Away
+                } else {
+                    talk.battery(PAIRED + slot)?
+                };
+                let muddled = state == State::Muddled;
+                found.push(SlotState { slot, state });
+                if muddled {
+                    break;
+                }
+            }
+            Ok(found)
+        }
         Style::Headset { target, wake } => {
             // 公開來源在部分產品多寫一個 00；以裝置宣告的報告 ID 為準
             let lead: &[u8] = if scene.output_ids.contains(&0x02) {
@@ -258,6 +288,10 @@ pub fn entries() -> Vec<Entry> {
     let (radio, waking) = (headset(PAIRED, false), headset(PAIRED, true));
     all.extend([
         new(0x1BA6, "Slipstream 無線裝置", Other, several, unnumbered),
+        new(0x2B00, "無線裝置", Other, Style::Mapped, unnumbered).observed(),
+        new(0x2B22, "Scimitar Elite SE", Mouse, itself, unnumbered)
+            .cable()
+            .observed(),
         new(0x2B07, "K65 PLUS Wireless", Keyboard, paired, unnumbered).observed(),
         new(0x1BDC, "M75 Wireless", Mouse, paired, unnumbered).observed(),
         new(0x0A97, "HS80 MAX Wireless", Headset, waking, property.mi(4)),
@@ -467,5 +501,26 @@ mod tests {
         assert_eq!(older(&[0, 0, 0, 0, 6, 2]).and_then(|r| r.percent), None);
         assert_eq!(older(&[0; 6]), None);
         assert_eq!(older(&[0; 4]), None);
+    }
+
+    /// 規格範例：屬性 36 的值 06 代表目標 09 與 0A。
+    #[test]
+    fn receivers_say_which_devices_are_connected() {
+        let entry = crate::testing::entry(0x1B1C, 0x2B00, 0);
+        let mut link = Script::new()
+            .expect(&[0, 8, 2, 0x36], &[&[0, 0, 2, 0, 0x06, 0]])
+            .expect(&[0, 9, 2, 0x0F], &[&[0, 1, 2, 0, 0xF4, 0x01]])
+            .expect(&[0, 9, 2, 0x10], &[&[0, 1, 2, 0, 2, 0]])
+            .expect(&[0, 0x0A, 2, 0x0F], &[&[0, 1, 2, 0, 0x20, 0x03]])
+            .expect(&[0, 0x0A, 2, 0x10], &[&[0, 1, 2, 0, 1, 0]]);
+        let found = crate::testing::read_entry(entry, crate::Bus::Usb, &[], &mut link);
+        link.finished();
+        let level = |i: usize| match &found[i].state {
+            State::Level(reading) => (reading.percent, reading.charging),
+            other => unreachable!("{other:?}"),
+        };
+        assert_eq!(level(0), (Some(50), Some(false)));
+        assert_eq!(level(1), (Some(80), Some(true)));
+        assert!(found[2..].iter().all(|one| one.state == State::Away));
     }
 }

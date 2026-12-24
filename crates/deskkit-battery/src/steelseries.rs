@@ -41,6 +41,10 @@ pub enum Style {
     NovaElite,
     /// 第 10 組：先問連線再問五段電量
     ArctisPro,
+    /// Aerox 第二代：狀態與百分比分開
+    AeroxGen2(By),
+    /// Rival Pro
+    RivalPro,
 }
 
 /// 最多讀四次、每次 150 毫秒。
@@ -80,6 +84,15 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
                 None => Ok(State::Silent),
             }
         }
+        Style::AeroxGen2(by) => {
+            let command = if by == By::Radio { 0xD2 } else { 0x92 };
+            query(link, &[0x00, command], |r| aerox_gen_2(r, command))
+        }
+        // 位置 4 是備用電池，不顯示
+        Style::RivalPro => query(link, &[0x00, 0x92], |r| {
+            r.starts_with(&[0x92, 0x00])
+                .then(|| byte(r, 2).map(|p| State::of(known(p))))?
+        }),
         Style::Rival => query(link, &[0x00, 0xAA, 0x01], rival),
         Style::Arctis1 => query(link, &[0x06, 0x12], arctis_1),
         Style::Arctis7 { link_first } => {
@@ -104,8 +117,8 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
         Style::Nova5 => query(link, &status, nova_5),
         Style::Nova7 { in_steps } => query(link, &status, |r| nova_7(r, in_steps)),
         Style::NovaPro => query(link, &[0x06, 0xB0], nova_pro),
-        Style::NovaOmni => query(link, &[0x01, 0xB0], |r| nova_9(r, false)),
-        Style::NovaElite => query(link, &[0x01, 0xB0], |r| nova_9(r, true)),
+        Style::NovaOmni => query(link, &[0x01, 0xB0], nova_omni),
+        Style::NovaElite => query(link, &[0x01, 0xB0], nova_elite),
         Style::ArctisPro => {
             let linked = ask_any_pipe(link, &[0x41, 0xAA], WINDOW_MS, |r| byte(body(r), 0))?;
             match linked {
@@ -145,6 +158,26 @@ fn aerox(r: &[u8], command: u8) -> Option<State> {
     }
     let reading = steps(level - 1, 5, 20).charging(Some(value & 0x80 != 0));
     Some(State::of(reading))
+}
+
+/// `D2 狀態 百分比`：0 放電、1 充電、2 已滿但仍接線；FF 是還沒量到。
+fn aerox_gen_2(r: &[u8], command: u8) -> Option<State> {
+    let [first, state, percent, ..] = *r else {
+        return None;
+    };
+    if first != command {
+        return None;
+    }
+    let charging = match state {
+        0 => Some(false),
+        1 | 2 => Some(true),
+        _ => None,
+    };
+    Some(match (state, percent) {
+        (0, 0) => State::Away,
+        (_, 0) => State::of(Reading::unknown_level(charging)),
+        _ => State::of(Reading::percent(percent).charging(charging)),
+    })
 }
 
 fn rival(r: &[u8]) -> Option<State> {
@@ -268,12 +301,26 @@ fn nova_pro(r: &[u8]) -> Option<State> {
     Some(powered(state, reading))
 }
 
-fn nova_9(r: &[u8], elite: bool) -> Option<State> {
+/// 回答中的位置 14 是電源、15 是充電；另有兩種主動送出的報告。
+fn nova_elite(r: &[u8]) -> Option<State> {
+    let level = |percent, charging: u8| {
+        State::of(Reading::percent(percent).charging(Some(charging == 0x02)))
+    };
+    match *r {
+        [0x07, 0xB7, percent, _, charging, ..] => Some(level(percent, charging)),
+        [0x07, 0xB5, _, _, 0x01, ..] => Some(State::Away),
+        [0x01, 0xB0, ..] => Some(match byte(r, 14)? {
+            0x01 => State::Away,
+            0x02 => level(byte(r, 6)?, 0x02),
+            _ => level(byte(r, 6)?, byte(r, 15)?),
+        }),
+        _ => None,
+    }
+}
+
+fn nova_omni(r: &[u8]) -> Option<State> {
     if !r.starts_with(&[0x01, 0xB0]) {
         return None;
-    }
-    if elite && byte(r, 14)? == 0x01 {
-        return Some(State::Away);
     }
     Some(powered(byte(r, 15)?, Reading::percent(byte(r, 6)?)))
 }
@@ -317,6 +364,22 @@ pub fn entries() -> Vec<Entry> {
     }
     let apex = Spot::exact(0xFFC0, 0x0001).mi(3).both(0x00, LEN);
     let rival_650 = mouse.mi(0);
+    let gen_2 = |product, by| {
+        let style = Style::AeroxGen2(by);
+        new(product, "Aerox 3 Wireless Gen 2", Mouse, style, mouse).untested()
+    };
+    all.extend([
+        gen_2(0x1890, By::Radio),
+        gen_2(0x1892, By::Cable).cable(),
+        new(
+            0x1880,
+            "Rival Pro",
+            Mouse,
+            Style::RivalPro,
+            Spot::vendor().mi(2).both(0x00, LEN),
+        )
+        .untested(),
+    ]);
     all.extend([
         new(
             0x1624,
@@ -342,7 +405,7 @@ pub fn entries() -> Vec<Entry> {
     let nova_pro = Spot::vendor().mi(4).both(0x06, LEN06);
     let arctis_7 = |link_first| Style::Arctis7 { link_first };
     let nova = |in_steps| Style::Nova7 { in_steps };
-    all.extend([
+    all.extend(vec![
         headset(0x12B3, "Arctis 1 Wireless", Style::Arctis1, old(3)),
         headset(0x12B6, "Arctis 1 Wireless Xbox", Style::Arctis1, old(3)),
         headset(0x12D5, "Arctis 7P", Style::Arctis1, old(3)),
@@ -385,6 +448,10 @@ pub fn entries() -> Vec<Entry> {
             Style::NovaPro,
             nova_pro,
         ),
+        headset(0x2255, "Arctis Nova 5X", Style::Nova5, status).observed(),
+        headset(0x2264, "Arctis Nova 5X", Style::Nova5, status).observed(),
+        headset(0x22AB, "Arctis Nova 7 WoW", nova(false), nova_7).observed(),
+        headset(0x225D, "Arctis Nova Pro Wireless", Style::NovaPro, nova_pro).observed(),
         headset(
             0x2290,
             "Arctis Nova Pro Omni",
@@ -473,6 +540,34 @@ mod tests {
         assert_eq!(buds.parts[1], part(Right, 75, None));
     }
 
+    /// 第二輪的規格範例。
+    #[test]
+    fn second_round_examples() {
+        assert_eq!(
+            answer(0x1880, &[0x00, 0x92], &[0x92, 0x00, 0x50, 0x00, 0x64]),
+            State::Level(Reading::percent(80))
+        );
+        assert_eq!(
+            answer(0x1890, &[0x00, 0xD2], &[0xD2, 0x00, 0x39]),
+            State::Level(level(57, Some(false)))
+        );
+        assert_eq!(
+            answer(0x1890, &[0x00, 0xD2], &[0xD2, 0x00, 0x00]),
+            State::Away
+        );
+        assert_eq!(
+            answer(0x1892, &[0x00, 0x92], &[0x92, 0x01, 0xFF]),
+            State::Level(Reading::unknown_level(Some(true)))
+        );
+        let push = |r: &[u8]| nova_elite(&padded(r, 64));
+        assert_eq!(
+            push(&[0x07, 0xB7, 0x5D, 0x40, 0x00]),
+            Some(State::Level(level(93, Some(false))))
+        );
+        assert_eq!(push(&[0x07, 0xB5, 0, 0, 1]), Some(State::Away));
+        assert_eq!(push(&[0x07, 0xB5, 0, 0, 2]), None);
+    }
+
     #[test]
     fn a_real_three_percent_is_not_a_step() {
         let reading = nova_7(&[0xB0, 3, 3, 3], false);
@@ -516,7 +611,7 @@ mod tests {
             Some(true)
         );
         let decoders: [Decode; 6] = [arctis_7_plus, arctis_9, gamebuds, nova_5, nova_pro, |r| {
-            nova_9(r, true)
+            nova_elite(r)
         }];
         for decode in decoders {
             assert_eq!(decode(&[]), None);
@@ -539,7 +634,7 @@ mod tests {
 
         let mut r = vec![0; 64];
         (r[0], r[1], r[6], r[14], r[15]) = (1, 0xB0, 70, 1, 8);
-        assert_eq!(nova_9(&r, true), Some(State::Away));
-        assert!(matches!(nova_9(&r, false), Some(State::Level(_))));
+        assert_eq!(nova_elite(&r), Some(State::Away));
+        assert!(matches!(nova_omni(&r), Some(State::Level(_))));
     }
 }

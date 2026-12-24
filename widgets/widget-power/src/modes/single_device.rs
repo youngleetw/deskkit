@@ -2,26 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+use deskkit_sdk::host_options::DeviceChoice;
 use deskkit_sdk::{FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
 use super::large::{single_large, single_tall, single_xlarge};
 use crate::shared::{
-    Card, Device, MEDIUM_INFO_DIP, NOT_FOUND, Notice, PowerData, SLIM_RING_DIP, beside_ring, bolt,
-    column, duration_text, header, icon, label, refresh_header, row, text_width, with_bolt,
+    Card, Device, MEDIUM_INFO_DIP, Notice, PowerData, SLIM_RING_DIP, beside_ring, bolt, column,
+    duration_text, header, icon, label, refresh_header, row, text_width, with_bolt,
     wrap_name_anywhere,
 };
-
-/// 要追蹤的裝置。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Target {
-    /// 未充電且電量最低的無線裝置，沒有時為本機
-    #[default]
-    AutoLowest,
-    /// 本機電池
-    Host,
-    /// 第 n 台無線裝置（從 0 起算）
-    Slot(usize),
-}
 
 /// 電量的呈現方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,27 +23,30 @@ pub enum Style {
 }
 
 /// 這個模式的設定。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Settings {
-    target: Target,
+    target: DeviceChoice,
+    /// 舊版的設定：名稱包含這段文字的裝置，優先於 `target`
     keyword: String,
     style: Style,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            target: DeviceChoice::Lowest,
+            keyword: String::new(),
+            style: Style::default(),
+        }
+    }
 }
 
 impl Settings {
     /// 套用一個設定鍵；不屬於這個模式的鍵略過。
     pub fn apply(&mut self, key: &str, value: &str) {
         match key {
-            "target_mode" => {
-                self.target = match value {
-                    "host" => Target::Host,
-                    "slot_1" => Target::Slot(0),
-                    "slot_2" => Target::Slot(1),
-                    "slot_3" => Target::Slot(2),
-                    _ => Target::AutoLowest,
-                };
-            }
-            "device_keyword" => self.keyword = value.to_string(),
+            "target_mode" => self.target = DeviceChoice::parse(value),
+            "device_keyword" => self.keyword = value.trim().to_string(),
             "single_device_display_style" => {
                 self.style = if value == "horizontal_bar" {
                     Style::Bar
@@ -66,24 +58,28 @@ impl Settings {
         }
     }
 
-    /// 名稱符合關鍵字的裝置優先；沒有關鍵字或找不到時依 `target_mode`。
-    fn resolve(&self, data: &PowerData) -> Option<Device> {
-        let keyword = self.keyword.to_lowercase();
-        if !keyword.is_empty() {
-            let named = data
-                .wireless()
-                .find(|d| d.name.to_lowercase().contains(&keyword));
-            if named.is_some() {
-                return named;
-            }
+    /// 使用者選的裝置。
+    fn choice(&self) -> DeviceChoice {
+        if self.keyword.is_empty() {
+            self.target.clone()
+        } else {
+            DeviceChoice::Matching(self.keyword.clone())
         }
-        match self.target {
-            Target::AutoLowest => data
+    }
+
+    /// 要顯示的裝置；指定的那一部不在時為 `None`，不改成別的裝置。
+    fn resolve(&self, data: &PowerData) -> Option<Device> {
+        match self.choice() {
+            DeviceChoice::Lowest => data
                 .wireless()
                 .min_by_key(|d| (d.charging, d.percent))
                 .or_else(|| data.host()),
-            Target::Host => data.host(),
-            Target::Slot(index) => data.wireless().nth(index),
+            DeviceChoice::Host => data.host(),
+            choice => {
+                let devices: Vec<Device> = data.wireless().collect();
+                let at = choice.position(devices.iter().map(|dev| dev.name.as_str()))?;
+                devices.into_iter().nth(at)
+            }
         }
     }
 
@@ -92,22 +88,21 @@ impl Settings {
         if data.is_loading() {
             return Notice::loading(data);
         }
-        let missing = |name: &str| Notice {
-            headline: format!("{NOT_FOUND}{name}"),
-            short: &["找不到", "這部裝置"],
-            details: &["確認裝置已開機並連線"],
-        };
-        if !self.keyword.is_empty() {
-            return missing(&format!(" {}", self.keyword));
-        }
-        match self.target {
-            Target::AutoLowest => Notice::no_devices(),
-            Target::Host => Notice {
+        let choice = self.choice();
+        match choice {
+            DeviceChoice::Lowest => Notice::no_devices(),
+            DeviceChoice::Host => Notice {
                 headline: "未偵測到電池".to_string(),
                 short: &["未偵測到", "電池"],
                 details: &["這台電腦沒有內建電池"],
+                title: None,
             },
-            Target::Slot(index) => missing(&format!("第 {} 台裝置", index + 1)),
+            _ => Notice {
+                headline: "這部裝置沒有連線".to_string(),
+                short: &["這部裝置", "沒有連線"],
+                details: &["確認裝置已開機並連線"],
+                title: choice.name(),
+            },
         }
     }
 }
