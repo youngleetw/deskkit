@@ -41,6 +41,7 @@ fn switch(key: &str, label: &str, description: &str) -> WidgetConfigField {
         presentation: None,
         list: None,
         menu: false,
+        host_only: false,
     }
 }
 

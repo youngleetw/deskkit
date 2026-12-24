@@ -99,6 +99,7 @@ mod collate;
 mod colors;
 mod dropdown;
 mod focus_ring;
+mod folder_field;
 mod font_ui;
 mod gallery;
 mod gallery_paint;
@@ -1538,6 +1539,11 @@ enum PendingModal {
     /// 清單設定：選擇檔案或資料夾填入「目標」
     PickListTarget {
         folder: bool,
+    },
+    /// 資料夾設定（`presentation = "folder"`）：選好後直接寫入
+    PickConfigFolder {
+        w_idx: usize,
+        key: String,
     },
     /// 新增情境：輸入名稱（預填不重複的預設名稱）
     AddScene {
@@ -4867,7 +4873,11 @@ impl WindowRuntime<'_, '_> {
                 live_changed = true;
             }
             HitId::ConfigTextEdit(w_idx, key) => {
-                self.open_inline_edit(hwnd, w_idx, &key);
+                if folder_field::is_folder(&self.ui, w_idx, &key) {
+                    self.pending_modal = Some(PendingModal::PickConfigFolder { w_idx, key });
+                } else {
+                    self.open_inline_edit(hwnd, w_idx, &key);
+                }
             }
             HitId::Account(w_idx, hit) => self.handle_account_click(hwnd, w_idx, hit),
             HitId::List(w_idx, key, hit) => {
@@ -6494,6 +6504,17 @@ pub fn show_manager_center(
                             break;
                         };
                         rt.list_target_picked(hwnd, picked.as_deref());
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::PickConfigFolder { w_idx, key } => {
+                        let picked = pick_link_target(hwnd.0 as isize, true);
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
+                            break;
+                        };
+                        if picked.is_some_and(|path| rt.config_folder_picked(w_idx, &key, &path)) {
+                            rt.emit_live_change();
+                        }
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
                     }
@@ -12590,6 +12611,10 @@ enum FieldControl {
     Text {
         editing: bool,
     },
+    /// 資料夾：路徑與「選擇資料夾…」；帶掃描結果的補充說明
+    Folder {
+        note: Option<String>,
+    },
     /// 項目清單：標題列右側為「＋ 新增」，項目在下方
     List(list_field::ListLayout),
 }
@@ -12728,6 +12753,12 @@ impl PageCtx<'_> {
                 let value_w = measure_ui_text(self.dwrite(), &text, 13.0, 400) + 2.0;
                 (FieldControl::Stepper, STEPPER_W + 8.0 + value_w)
             }
+            ConfigFieldType::Text
+                if field.effective_presentation() == ConfigPresentation::Folder =>
+            {
+                let (note, width) = folder_field::measure(self, values, value);
+                (FieldControl::Folder { note }, width)
+            }
             ConfigFieldType::Text => {
                 let editing = ui
                     .inline_edit
@@ -12773,6 +12804,7 @@ impl PageCtx<'_> {
             } => tiles::PAD_Y * 2.0 + tiles::TITLE_H + captions + grid.height(),
             FieldControl::Tiles { grid, .. } => (tiles::PAD_Y * 2.0 + grid.height()).max(described),
             FieldControl::List(layout) => described + layout.height,
+            FieldControl::Folder { note: Some(_) } => described + CAPTION_LINE_H,
             _ => described,
         };
     }
@@ -13036,6 +13068,10 @@ unsafe fn paint_config_row(
                     tiles::paint_tile(page, rect, &tile)?;
                     ui.hits.push(HitZone { id, rect });
                 }
+            }
+            FieldControl::Folder { note } => {
+                let note = note.as_deref();
+                folder_field::paint(page, ui, w_idx, (row, y), cur_val, note)?;
             }
             FieldControl::List(layout) => {
                 let head_h = rh - layout.height;

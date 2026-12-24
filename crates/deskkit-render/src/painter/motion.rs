@@ -65,7 +65,9 @@ impl Key {
             && stack.content_alpha >= 0.999
             && stack.content_offset_dip.abs() <= 0.01
             && stack.drop_hint_alpha <= 0.004
-            && packet.tile_images.is_none();
+            && packet.tile_images.is_none()
+            && packet.photos.is_none()
+            && packet.card_hover <= 0.0;
         calm.then(|| Self {
             size: [
                 packet.width_dip,
