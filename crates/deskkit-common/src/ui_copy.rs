@@ -156,7 +156,7 @@ pub const SCENE_RENAME_CANCEL_A11Y: &str = "取消重新命名";
 /// 情境：列內改名「取消」的無障礙說明。
 pub const SCENE_RENAME_CANCEL_HELP: &str = "保留原本的名稱（Esc）";
 /// 情境：輸入框確認按鈕。
-pub const SCENE_NAME_CONFIRM: &str = "儲存 (Enter)";
+pub const SCENE_NAME_CONFIRM: &str = "儲存";
 /// 情境：預設的新情境名稱（`{n}` 為序號）。
 pub const SCENE_DEFAULT_NAME: &str = "情境 {n}";
 /// 情境：匯入檔案沒有名稱時的預設名稱。
@@ -179,6 +179,10 @@ pub const SCENE_APPLY_TIMED_OUT: &str = "寫入小工具設定花了太久，已
 pub const SCENE_LIMIT_CAPTION: &str = "最多 12 個情境";
 /// 情境：名稱是空的。
 pub const SCENE_NAME_EMPTY: &str = "請輸入情境名稱。";
+/// 情境：名稱欄空白時的提示文字。
+pub const SCENE_NAME_PLACEHOLDER: &str = "例如：工作";
+/// 情境：已經有同名的情境（輸入框內，不加句號）。
+pub const SCENE_NAME_TAKEN: &str = "已經有同名的情境";
 /// 情境：已經有同名的情境。
 pub const SCENE_NAME_DUPLICATE: &str = "已經有同名的情境。";
 /// 匯出成功。
@@ -305,11 +309,25 @@ pub const THUMB_RENDER_FAILED: &str = "這個小工具目前無法產生預覽";
 /// 啟動器：新增項目輸入框的標題。
 pub const LAUNCHER_ADD_TITLE: &str = "加入啟動器";
 /// 啟動器：新增項目輸入框的提示文字（輸入框空白時顯示）。
-pub const LAUNCHER_ADD_PLACEHOLDER: &str = "網址或路徑";
+pub const LAUNCHER_ADD_PLACEHOLDER: &str = "貼上網址，或選擇檔案、資料夾";
+/// 啟動器：新增項目輸入框還沒有內容時，欄位下方的說明。
+pub const LAUNCHER_ADD_HINT: &str = "可以加入網址、App、檔案或資料夾";
+/// 啟動器：名稱欄的名稱（螢幕閱讀器）。
+pub const LAUNCHER_NAME_LABEL: &str = "名稱";
+/// 啟動器：名稱欄空白時的提示文字。
+pub const LAUNCHER_NAME_PLACEHOLDER: &str = "名稱（自動帶入）";
+/// 啟動器：讀到的是網址。
+pub const LAUNCHER_KIND_WEB: &str = "網址";
+/// 啟動器：讀到的是電子郵件。
+pub const LAUNCHER_KIND_MAIL: &str = "電子郵件";
+/// 啟動器：讀到的是資料夾。
+pub const LAUNCHER_KIND_FOLDER: &str = "資料夾";
+/// 啟動器：讀到的是 App。
+pub const LAUNCHER_KIND_APP: &str = "App";
+/// 啟動器：讀到的是檔案。
+pub const LAUNCHER_KIND_FILE: &str = "檔案";
 /// 啟動器：新增項目輸入框的送出按鈕。
 pub const LAUNCHER_ADD_CONFIRM: &str = "加入";
-/// 啟動器：新增項目輸入框的取消按鈕。
-pub const LAUNCHER_ADD_CANCEL: &str = "取消";
 /// 啟動器：新增項目輸入框中開啟檔案選擇器的按鈕。
 pub const LAUNCHER_BROWSE_LABEL: &str = "選擇檔案…";
 /// 啟動器：新增項目輸入框中開啟資料夾選擇器的按鈕。
@@ -365,18 +383,15 @@ pub const LAUNCHER_ERR_URL: &str = "網址格式不正確";
 /// 啟動器目標錯誤：電子郵件格式不正確。
 pub const LAUNCHER_ERR_MAIL: &str = "電子郵件地址格式不正確，或含有不支援的欄位";
 /// 啟動器目標錯誤：不是完整路徑。
-pub const LAUNCHER_ERR_RELATIVE: &str =
-    "請填完整路徑，例如 C:\\Users\\你\\Downloads 或 %USERPROFILE%\\Desktop";
+pub const LAUNCHER_ERR_RELATIVE: &str = "請填完整路徑，例如 C:\\Users\\你\\Downloads";
 /// 啟動器目標錯誤：網路位置。
 pub const LAUNCHER_ERR_NETWORK: &str = "不支援網路位置（網路共用資料夾或網路磁碟機）";
 /// 啟動器目標錯誤：指令碼、安裝程式或系統設定檔。
 pub const LAUNCHER_ERR_SCRIPT: &str = "指令碼、安裝程式與系統設定檔不能從啟動器開啟";
 /// 啟動器目標錯誤：不在可開啟清單中的檔案類型。
-pub const LAUNCHER_ERR_FILE_TYPE: &str =
-    "啟動器不開啟這種檔案類型（可開啟 App、捷徑、資料夾與常見文件、圖片、影音）";
+pub const LAUNCHER_ERR_FILE_TYPE: &str = "不支援這種檔案，請選 App、捷徑、文件、圖片或影音";
 /// 啟動器目標錯誤：捷徑指向不允許的目標。
-pub const LAUNCHER_ERR_SHORTCUT: &str =
-    "這個捷徑指向網路位置、指令碼或帶參數的命令列工具，無法開啟";
+pub const LAUNCHER_ERR_SHORTCUT: &str = "這個捷徑指向不支援的項目（網路位置、指令碼或命令列工具）";
 /// 啟動器目標錯誤：捷徑指向 Windows 內建程式又帶參數。
 pub const LAUNCHER_ERR_SYSTEM_ARGS: &str =
     "Windows 內建程式的捷徑不能帶參數；請直接釘選要開啟的檔案";
@@ -389,16 +404,14 @@ pub const LAUNCHER_ERR_SHELL_FOLDER: &str = "這是由系統元件接管的特�
 /// 啟動器目標錯誤：環境變數不存在。
 pub const LAUNCHER_ERR_VARIABLE: &str = "路徑開頭的 %環境變數% 不存在";
 /// 啟動器目標錯誤：檔案或資料夾不存在。
-pub const LAUNCHER_ERR_NOT_FOUND: &str = "找不到這個檔案或資料夾";
+pub const LAUNCHER_ERR_NOT_FOUND: &str = "找不到這個檔案或資料夾，請確認路徑";
 
 /// 便條輸入框標題（卡面「+」鈕觸發的新增待辦視窗）。
 pub const NOTE_ADD_TITLE: &str = "新增待辦事項";
 /// 便條輸入框的確認按鈕。
 pub const NOTE_ADD_CONFIRM: &str = "新增";
-/// 便條輸入框的取消按鈕。
-pub const NOTE_ADD_CANCEL: &str = "取消";
 /// 便條輸入框的提示文字（輸入框空白時顯示）。
-pub const NOTE_ADD_PLACEHOLDER: &str = "輸入待辦事項";
+pub const NOTE_ADD_PLACEHOLDER: &str = "要做什麼？";
 /// 通用「取消」按鈕（輔助輸入框等無脈絡用詞的情境）。
 pub const LABEL_CANCEL: &str = "取消";
 
@@ -637,6 +650,11 @@ pub const PACKAGE_FILE_MISSING: &str =
 /// `.dkwidget` 錯誤：找不到檔案（`{path}`）
 pub const PACKAGE_FILE_NOT_FOUND: &str =
     "找不到 .dkwidget 套件檔：{path}。請確認檔案仍在原處後再試。";
+
+// ── 小對話框與卡片右鍵選單 ──
+
+/// 小工具沒有指定時，輸入框的確認按鈕。
+pub const PROMPT_CONFIRM_DEFAULT: &str = "確定";
 
 #[cfg(test)]
 mod tests {

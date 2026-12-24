@@ -430,6 +430,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
 | `calendar.accounts` | `calendar/connect`、`calendar/disconnect` | 點擊 | 登入或登出行事曆帳號（憑證依小工具隔離） |
+| `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
@@ -575,7 +576,14 @@ mirrors_setting = ""                  # 選填：這個動作只是在卡片上�
 description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
-prompt_title = ""
+prompt_title = ""                     # 輸入框標題；省略時用 label
+prompt_placeholder = ""               # 輸入框空白時的提示字
+prompt_confirm = ""                   # 確認按鈕（最多 6 字；省略時為「確定」）
+prompt_kind = "text"                  # 送出前的檢查：text、duration（25、3:30、1:30:00）、clock（7:30 起床）；
+                                      # 小工具用 deskkit_sdk::time_text 的同一個函式解析
+menu = false                          # true 時列在卡片的右鍵選單（同時最多 6 個，遵守 visible_when）；
+                                      # 帶 prompt_text 的先開輸入框。[[config]] 的 choice 也能寫 menu = true，
+                                      # 會列成子選單、目前的值打勾（最多 2 個）
 refresh = false                       # true 表示這個動作是「立即更新」，右鍵選單也會列出，見第 6 節「立即更新」
 card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）

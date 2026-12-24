@@ -1059,6 +1059,11 @@ impl SceneHost {
         false
     }
 
+    /// 已有的情境名稱。
+    pub(super) fn names(&self) -> Vec<&str> {
+        self.file.scenes.iter().map(|s| s.name.as_str()).collect()
+    }
+
     /// 預設的新情境名稱（「情境 N」，不重複）。
     pub(super) fn default_new_name(&self) -> String {
         let n = self.file.scenes.len() + 1;

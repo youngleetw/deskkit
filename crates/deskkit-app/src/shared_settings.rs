@@ -35,6 +35,7 @@ pub fn add_to(entry: &mut ManagerWidgetEntry, persisted: &PersistedLayout) {
         tier: ConfigTier::Advanced,
         presentation: None,
         list: None,
+        menu: false,
     });
     entry.config_values.insert(
         TRY_UNVERIFIED.to_string(),

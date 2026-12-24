@@ -150,7 +150,8 @@ pub(super) fn apply_desk_command(
         TrayCommand::SwitchScene(index) => t.scenes.request_switch_index(usize::from(index)),
         TrayCommand::SaveSceneFromDesktop => t.dialogs.ask_scene_name(
             t.scenes.default_new_name(),
-            matches!(*t.flags.theme, ThemeMode::Dark),
+            &t.scenes.names(),
+            *t.flags.theme,
         ),
         TrayCommand::NotificationClicked(token) => t.notifier.tray_clicked(token),
         TrayCommand::SessionEndCanceled => {

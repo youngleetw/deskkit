@@ -594,6 +594,26 @@ impl WidgetSurface {
         width_px: u32,
         height_px: u32,
     ) -> Result<Self, RenderError> {
+        Self::attach_layer(gpu, hwnd, width_px, height_px, true)
+    }
+
+    /// 同 [`Self::attach`]，但畫在子視窗後面：原生的輸入欄疊在自繪的面板上。
+    pub(crate) fn attach_behind_children(
+        gpu: &SharedGpuDevice,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<Self, RenderError> {
+        Self::attach_layer(gpu, hwnd, width_px, height_px, false)
+    }
+
+    fn attach_layer(
+        gpu: &SharedGpuDevice,
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        topmost: bool,
+    ) -> Result<Self, RenderError> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         let dcomp = gpu.dcomp_desktop()?;
@@ -601,7 +621,7 @@ impl WidgetSurface {
         // SAFETY: 所有 DirectComposition 物件透過共享 `IDCompositionDesktopDevice` 建立並綁定於 `WidgetSurface`。
         unsafe {
             let dcomp_target = dcomp
-                .CreateTargetForHwnd(hwnd, true)
+                .CreateTargetForHwnd(hwnd, topmost)
                 .map_err(|e| classify_dx_error("CreateTargetForHwnd", &e))?;
             let dcomp_visual = dcomp
                 .CreateVisual()
@@ -1328,7 +1348,7 @@ impl OffscreenRenderer {
 ///
 /// # Safety
 /// `draw` 只能在傳入的裝置內容上繪製（呼叫期間位於 `BeginDraw`/`EndDraw` 區間內）。
-unsafe fn capture_offscreen(
+pub(crate) unsafe fn capture_offscreen(
     gpu: &SharedGpuDevice,
     width_px: u32,
     height_px: u32,
