@@ -96,6 +96,12 @@ pub fn local_utc_offset_minutes() -> i32 {
     local_time::utc_offset_minutes()
 }
 
+/// 接下來 60 天內的下一次時差變動（日光節約開始或結束）：`(發生的時間 UNIX ms, 之後的偏移分鐘)`。
+#[must_use]
+pub fn next_utc_offset_change(now_ms: u64) -> Option<(u64, i32)> {
+    local_time::next_change(now_ms, local_time::offset_at)
+}
+
 /// 嘗試把宿主動作路徑交給連結層處理。
 ///
 /// 回傳 `true` 表示此路徑屬於連結層且已受理（工作於背景執行緒進行，不阻塞 UI）。
