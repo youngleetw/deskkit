@@ -14,6 +14,9 @@
 //!   版本較新或部分欄位損壞時保留讀得懂的開關；完全讀不懂時全域開關視為**關閉**，
 //!   不讓使用者關掉的通知因檔案損壞而重新開啟。
 //!
+//! 鬧鐘（manifest `[notifications] style = "alarm"`）另有規則：不受連發限制（[`NotifyLimiter::admit_alarm`]）、
+//! 晚了也全部響、每一次的結果（[`NotifyEvent`]）都記下來交給小工具。
+//!
 //! 這裡不碰時鐘、檔案或 Win32：時間一律由呼叫端傳入（UNIX ms），可直接單元測試。
 
 #![forbid(unsafe_code)]
@@ -54,6 +57,13 @@ pub const SCHEDULE_CHANGE_REFILL_MS: u64 = 15_000;
 pub const GLOBAL_PER_MINUTE: usize = 6;
 /// 相同標題與內文不重複送出的時間。
 pub const DEDUPE_MS: u64 = 60_000;
+
+/// 鬧鐘的通知最多響多久（毫秒）：沒有人理會就由宿主收掉。
+pub const ALARM_RING_MS: u64 = 5 * 60_000;
+/// 每個實例保留最近幾筆通知結果。
+pub const MAX_NOTIFY_EVENTS: usize = 8;
+/// 宿主把通知結果附在設定字串後面的鍵名（只給 `[notifications] style = "alarm"` 的小工具）。
+pub const NOTIFY_EVENTS_CONFIG_KEY: &str = "notify_events";
 
 const DAY_MS: u64 = 86_400_000;
 const MINUTE_MS: u64 = 60_000;
@@ -207,6 +217,87 @@ impl Notification {
     }
 }
 
+/// 一則鬧鐘通知的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotifyOutcome {
+    /// 準時顯示
+    Fired,
+    /// 晚了才顯示（睡眠醒來、剛啟動）
+    Late,
+    /// 沒有顯示：逾時、被上限擋下，或通知被關閉
+    Dropped,
+    /// 使用者按了稍後提醒（時間為下一次響的時間）
+    Snoozed,
+    /// 使用者關閉了它
+    Dismissed,
+    /// 響了 [`ALARM_RING_MS`] 都沒有人理會，或程式在響的時候結束
+    Unanswered,
+}
+
+impl NotifyOutcome {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::Fired, "fired"),
+        (Self::Late, "late"),
+        (Self::Dropped, "dropped"),
+        (Self::Snoozed, "snoozed"),
+        (Self::Dismissed, "dismissed"),
+        (Self::Unanswered, "unanswered"),
+    ];
+
+    /// 這個結果之後不會再有同一次響鈴的其他結果。
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        !matches!(self, Self::Fired | Self::Late)
+    }
+}
+
+/// 宿主回報給小工具的一筆通知結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyEvent {
+    /// 遞增的序號；小工具記住處理到哪一號，重複送來的不再處理
+    pub seq: u64,
+    /// 排程 id
+    pub id: String,
+    /// 結果
+    pub outcome: NotifyOutcome,
+    /// 原訂的時間（UNIX ms）；[`NotifyOutcome::Snoozed`] 為下一次響的時間
+    pub at_ms: u64,
+}
+
+/// 通知結果的設定值：`序號;排程 id;結果;時間`，以 `|` 分隔，舊的在前。
+#[must_use]
+pub fn events_to_wire(events: &[NotifyEvent]) -> String {
+    let row = |e: &NotifyEvent| {
+        let name = NotifyOutcome::ALL
+            .into_iter()
+            .find(|(outcome, _)| *outcome == e.outcome)
+            .map_or("", |(_, name)| name);
+        format!("{};{};{name};{}", e.seq, e.id, e.at_ms)
+    };
+    events.iter().map(row).collect::<Vec<_>>().join("|")
+}
+
+/// 解析 [`events_to_wire`] 的內容；讀不懂的項目略過。
+#[must_use]
+pub fn parse_events(wire: &str) -> Vec<NotifyEvent> {
+    let one = |row: &str| {
+        let mut fields = row.trim().split(';');
+        let seq = fields.next()?.parse().ok()?;
+        let id = fields.next().filter(|id| !id.is_empty())?.to_string();
+        let name = fields.next()?;
+        let (outcome, _) = NotifyOutcome::ALL.into_iter().find(|(_, n)| *n == name)?;
+        let at_ms = fields.next()?.parse().ok()?;
+        fields.next().is_none().then_some(NotifyEvent {
+            seq,
+            id,
+            outcome,
+            at_ms,
+        })
+    };
+    wire.split('|').filter_map(one).collect()
+}
+
 /// 頻率檢查的結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admit {
@@ -268,9 +359,27 @@ impl WidgetBudget {
 pub struct NotifyLimiter {
     per_widget: BTreeMap<String, WidgetBudget>,
     global: VecDeque<u64>,
+    /// 鬧鐘另外計算：每個套件 24 小時內響過的時間
+    alarms: BTreeMap<String, VecDeque<u64>>,
 }
 
 impl NotifyLimiter {
+    /// 檢查並記帳一則鬧鐘：不受連發與回補限制，也不和其他小工具的通知搶額度；只保留每天
+    /// [`DAILY_CAP`] 則、每分鐘 [`GLOBAL_PER_MINUTE`] 則的上限，擋住失控的重複排程。
+    ///
+    /// # Errors
+    /// 超出上限時回傳 [`NotifyError::RateLimited`]（不記帳）。
+    pub fn admit_alarm(&mut self, widget_id: &str, now_ms: u64) -> Result<(), NotifyError> {
+        let sent = self.alarms.entry(widget_id.to_string()).or_default();
+        sent.retain(|&t| t <= now_ms && now_ms - t < DAY_MS);
+        let last_minute = sent.iter().filter(|&&t| now_ms - t < MINUTE_MS).count();
+        if sent.len() >= DAILY_CAP || last_minute >= GLOBAL_PER_MINUTE {
+            return Err(NotifyError::RateLimited);
+        }
+        sent.push_back(now_ms);
+        Ok(())
+    }
+
     /// 檢查並（通過時）記帳一則通知。
     ///
     /// # Errors
@@ -361,6 +470,9 @@ pub struct ScheduledNotification {
     pub at_ms: u64,
     /// 通知內容（已清理）
     pub notification: Notification,
+    /// 以鬧鐘的方式響（manifest `[notifications] style = "alarm"`）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alarm: bool,
 }
 
 impl ScheduledNotification {
@@ -376,8 +488,10 @@ impl ScheduledNotification {
 pub struct DueNotifications {
     /// 要送出的排程
     pub fire: Vec<ScheduledNotification>,
-    /// 逾時太久、不再補發的數量
+    /// 逾時太久、不再補發的數量（鬧鐘另外列在 `missed`）
     pub expired: usize,
+    /// 逾時太久、沒有響的鬧鐘（要回報給小工具）
+    pub missed: Vec<ScheduledNotification>,
     /// 同一小工具有多則補發時，只留最新一則而略過的數量
     pub coalesced: usize,
 }
@@ -461,6 +575,12 @@ impl NotifySchedule {
         Ok(())
     }
 
+    /// 放回一個剛送出的排程（稍後提醒）：不受數量上限影響，排在最前面，重新載入時也先保留它。
+    pub fn put_back(&mut self, entry: ScheduledNotification) {
+        self.cancel(&entry.instance_key, &entry.id);
+        self.entries.insert(0, entry);
+    }
+
     /// 取消一個排程；回傳是否真的有取消。
     pub fn cancel(&mut self, instance_key: &str, id: &str) -> bool {
         let before = self.entries.len();
@@ -497,7 +617,7 @@ impl NotifySchedule {
     }
 
     /// 取出已到期的排程：逾時太久的丟掉；晚了超過 [`LATE_GRACE_MS`] 的補發，同一小工具只留最新一則
-    /// （睡眠醒來或重新啟動時不連發一串）。準時到期的照常全部送出。
+    /// （睡眠醒來或重新啟動時不連發一串）。準時到期的與鬧鐘照常全部送出。
     pub fn take_due(&mut self, now_ms: u64) -> DueNotifications {
         let mut due = DueNotifications::default();
         let mut late: Vec<ScheduledNotification> = Vec::new();
@@ -510,8 +630,12 @@ impl NotifySchedule {
             let entry = self.entries.remove(i);
             let lateness = now_ms - entry.at_ms;
             if lateness > entry.notification.expires_ms() {
-                due.expired += 1;
-            } else if lateness > LATE_GRACE_MS {
+                if entry.alarm {
+                    due.missed.push(entry);
+                } else {
+                    due.expired += 1;
+                }
+            } else if lateness > LATE_GRACE_MS && !entry.alarm {
                 late.push(entry);
             } else {
                 due.fire.push(entry);
@@ -521,7 +645,7 @@ impl NotifySchedule {
         late.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
         for entry in late {
             let widget = entry.widget_id().to_string();
-            if due.fire.iter().any(|f| f.widget_id() == widget) {
+            if due.fire.iter().any(|f| !f.alarm && f.widget_id() == widget) {
                 due.coalesced += 1;
             } else {
                 due.fire.push(entry);
@@ -548,6 +672,9 @@ pub struct NotifyStore {
     /// 尚未送出的排程
     #[serde(default)]
     pub scheduled: Vec<ScheduledNotification>,
+    /// 各實例最近的鬧鐘結果（舊的在前，最多 [`MAX_NOTIFY_EVENTS`] 筆）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, Vec<NotifyEvent>>,
 }
 
 impl Default for NotifyStore {
@@ -557,6 +684,7 @@ impl Default for NotifyStore {
             global_enabled: true,
             per_widget: BTreeMap::new(),
             scheduled: Vec::new(),
+            events: BTreeMap::new(),
         }
     }
 }
@@ -573,6 +701,46 @@ pub enum StoreLoad {
 }
 
 impl NotifyStore {
+    /// 記下一筆結果。序號以時間為底、一定比上一筆大：檔案遺失後重新起算，小工具仍認得是新的。
+    pub fn record(
+        &mut self,
+        instance_key: &str,
+        id: &str,
+        outcome: NotifyOutcome,
+        at_ms: u64,
+        now_ms: u64,
+    ) {
+        let events = self.events.entry(instance_key.to_string()).or_default();
+        let seq = events.last().map_or(now_ms, |e| now_ms.max(e.seq + 1));
+        events.push(NotifyEvent {
+            seq,
+            id: id.to_string(),
+            outcome,
+            at_ms,
+        });
+        let excess = events.len().saturating_sub(MAX_NOTIFY_EVENTS);
+        events.drain(..excess);
+    }
+
+    /// 程式在鬧鐘響的時候被結束（沒有來得及記下結果）：補記為沒有回應。回傳有補記的實例鍵。
+    pub fn close_interrupted(&mut self, now_ms: u64) -> Vec<String> {
+        let mut open = Vec::new();
+        for (key, events) in &self.events {
+            for (i, e) in events.iter().enumerate() {
+                let answered = events[i + 1..].iter().any(|later| later.id == e.id);
+                if !e.outcome.is_final() && !answered {
+                    open.push((key.clone(), e.id.clone(), e.at_ms));
+                }
+            }
+        }
+        for (key, id, at_ms) in &open {
+            self.record(key, id, NotifyOutcome::Unanswered, *at_ms, now_ms);
+        }
+        let mut keys: Vec<String> = open.into_iter().map(|(key, ..)| key).collect();
+        keys.dedup();
+        keys
+    }
+
     /// 解析檔案內容（見 [`Self::load_json`]）。
     #[must_use]
     pub fn from_json(raw: &str) -> Self {
@@ -661,7 +829,90 @@ mod tests {
             id: id.to_string(),
             at_ms,
             notification: note(id),
+            alarm: false,
         }
+    }
+
+    fn alarm(id: &str, at_ms: u64) -> ScheduledNotification {
+        let mut entry = scheduled("com.deskkit.alarm", id, at_ms);
+        entry.notification.expires_after_secs = Some(300);
+        entry.alarm = true;
+        entry
+    }
+
+    #[test]
+    fn alarms_are_never_held_back_by_the_burst_limit() {
+        let mut l = NotifyLimiter::default();
+        // 其他小工具已經用完這一分鐘的額度
+        for i in 0..GLOBAL_PER_MINUTE {
+            let _ = l.admit(&format!("w{i}"), &note("x"), T0);
+        }
+        for i in 0..5 {
+            assert_eq!(l.admit_alarm("a", T0 + i * 60_000), Ok(()), "{i}");
+        }
+        // 失控的重複排程仍有上限
+        let burst = (0..20).filter(|_| l.admit_alarm("b", T0).is_ok()).count();
+        assert_eq!(burst, GLOBAL_PER_MINUTE);
+    }
+
+    #[test]
+    fn late_alarms_all_ring_and_expired_ones_are_reported() {
+        let mut s = NotifySchedule::default();
+        for (id, ago) in [("a1", 360), ("a2", 240), ("a3", 120), ("a4", 0)] {
+            s.upsert(alarm(id, T0 - ago * 1_000), 0).expect(id);
+        }
+        // 同一個套件的一般通知仍只補發一則，不會因為有鬧鐘就被略過
+        s.upsert(scheduled("com.deskkit.alarm", "n", T0 - 120_000), 0)
+            .expect("n");
+        let due = s.take_due(T0);
+        let ids: Vec<&str> = due.fire.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a2", "a3", "n", "a4"]);
+        assert_eq!(due.missed.len(), 1);
+        assert_eq!(due.missed[0].id, "a1");
+        assert_eq!((due.expired, due.coalesced), (0, 0));
+    }
+
+    #[test]
+    fn a_snoozed_alarm_comes_back_even_when_the_schedule_is_full() {
+        let mut s = NotifySchedule::default();
+        for i in 0..MAX_PENDING_PER_INSTANCE as u64 {
+            s.upsert(alarm(&format!("a{i}"), T0 + i), 0).expect("room");
+        }
+        s.put_back(alarm("snoozed", T0 + 600_000));
+        assert_eq!(s.entries().len(), MAX_PENDING_PER_INSTANCE + 1);
+        let reloaded = NotifySchedule::from_entries(s.entries().to_vec());
+        assert!(reloaded.entries().iter().any(|e| e.id == "snoozed"));
+    }
+
+    #[test]
+    fn results_round_trip_and_keep_the_latest() {
+        let mut store = NotifyStore::default();
+        for i in 0..10 {
+            store.record("k", &format!("a{i}"), NotifyOutcome::Fired, T0 + i, T0);
+        }
+        let events = store.events["k"].clone();
+        assert_eq!(events.len(), MAX_NOTIFY_EVENTS);
+        assert!(events.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert_eq!(parse_events(&events_to_wire(&events)), events);
+        assert_eq!(NotifyStore::from_json(&store.to_json()), store);
+        assert_eq!(parse_events("x|1;a;boom;2|3;b;late;4").len(), 1);
+        assert!(parse_events("").is_empty());
+    }
+
+    #[test]
+    fn a_ring_cut_off_by_a_crash_counts_as_unanswered() {
+        let mut store = NotifyStore::default();
+        store.record("k", "a", NotifyOutcome::Fired, T0, T0);
+        store.record("k", "a", NotifyOutcome::Dismissed, T0, T0 + 1);
+        store.record("k", "b", NotifyOutcome::Late, T0, T0 + 2);
+        store.record("other", "c", NotifyOutcome::Dropped, T0, T0);
+        assert_eq!(store.close_interrupted(T0 + 9), ["k"]);
+        let last = store.events["k"].last().cloned();
+        assert_eq!(
+            last.map(|e| (e.id, e.outcome)),
+            Some(("b".to_string(), NotifyOutcome::Unanswered))
+        );
+        assert!(store.close_interrupted(T0 + 10).is_empty());
     }
 
     const T0: u64 = 1_800_000_000_000;

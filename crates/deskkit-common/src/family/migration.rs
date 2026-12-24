@@ -1347,6 +1347,7 @@ mod tests {
                 preferred_interval_ms: 1000,
                 local_time: false,
             },
+            notifications: None,
             config: Vec::new(),
             actions: Vec::new(),
         }

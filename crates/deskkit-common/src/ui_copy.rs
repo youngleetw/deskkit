@@ -643,6 +643,13 @@ pub const PACKAGE_FILE_NOT_FOUND: &str =
 /// 小工具沒有指定時，輸入框的確認按鈕。
 pub const PROMPT_CONFIRM_DEFAULT: &str = "確定";
 
+// ── 鬧鐘 ──
+
+/// 鬧鐘通知上的按鈕：幾分鐘後再響一次。
+pub const ALARM_SNOOZE: &str = "稍後提醒";
+/// 鬧鐘通知上的按鈕：停止響鈴。
+pub const ALARM_DISMISS: &str = "關閉";
+
 #[cfg(test)]
 mod tests {
     use super::*;
