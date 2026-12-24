@@ -331,7 +331,7 @@ fn action_focused(ui: &ManagerUiState, hit: &HitId) -> bool {
 
 /// 列的右側要浮出的說明 `(第幾個小工具, 文字)`：指著（或鍵盤焦點在）按鈕時是它的名稱，指著需要處理的
 /// 列時是原因。
-fn row_tip(ui: &ManagerUiState) -> Option<(usize, String)> {
+pub(super) fn row_tip(ui: &ManagerUiState) -> Option<(usize, String)> {
     let w = ui.sidebar.rows.iter().find_map(|(row, _)| match row {
         gallery::SidebarRow::Widget(w) if row_actions_visible(ui, *w) => Some(*w),
         _ => None,

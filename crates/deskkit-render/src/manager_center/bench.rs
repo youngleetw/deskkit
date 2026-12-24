@@ -5,11 +5,11 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -23,12 +23,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
 };
 
+use super::retained::Damage;
 use super::{
     EditColorTable, HostMetrics, MANAGER_RADIUS_DIP, ManagerCenterInput, ManagerHostEvent,
     ManagerUiState, Presenter, SHADOW_MARGIN_DIP, WindowRuntime, clamp_manager_window_dip,
-    compute_max_content_scroll, gallery_runtime, paint_manager_window, shelf_drag,
+    compute_max_content_scroll, gallery_runtime, retained, shelf_drag,
 };
 use crate::RenderError;
+use crate::composition_host::copy_pixels;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 
 /// `SetTimer` 的 8 ms 在預設時鐘解析度下實際觸發的間隔。
@@ -46,6 +48,7 @@ pub(super) struct Canvas {
     probe: ID2D1Bitmap1,
     /// 每次重畫的開始與畫完
     frames: RefCell<Vec<(Instant, Instant)>>,
+    began: Cell<Instant>,
 }
 
 impl Canvas {
@@ -80,28 +83,33 @@ impl Canvas {
                 target,
                 probe,
                 frames: RefCell::new(Vec::new()),
+                began: Cell::new(Instant::now()),
             })
         }
     }
 
-    /// 畫一次並等它畫完。
-    pub(super) fn draw(
-        &self,
-        gpu: &SharedGpuDevice,
-        ui: &mut ManagerUiState,
-    ) -> Result<(), RenderError> {
-        let began = Instant::now();
+    /// 開始重畫一次。
+    pub(super) fn begin(&self) {
+        self.began.set(Instant::now());
+    }
+
+    /// 把 `source` 的 `area` 換上「視窗」，並等繪圖裝置全部畫完。
+    pub(super) fn present(&self, source: &ID2D1Bitmap1, area: RECT) -> Result<(), RenderError> {
+        let from = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        let at = POINT {
+            x: area.left,
+            y: area.top,
+        };
         // SAFETY: `BeginDraw`/`EndDraw` 與 `Map`/`Unmap` 成對；讀回的範圍在目標之內。
         unsafe {
             self.ctx.BeginDraw();
-            let painted = paint_manager_window(&self.ctx, gpu, ui, false);
+            copy_pixels(&self.ctx, source, area, at);
             let ended = self.ctx.EndDraw(None, None);
-            let from = D2D_RECT_U {
-                left: 0,
-                top: 0,
-                right: 1,
-                bottom: 1,
-            };
             if self
                 .probe
                 .CopyFromBitmap(None, &self.target, Some(&raw const from))
@@ -110,8 +118,9 @@ impl Canvas {
             {
                 let _ = self.probe.Unmap();
             }
-            self.frames.borrow_mut().push((began, Instant::now()));
-            painted?;
+            self.frames
+                .borrow_mut()
+                .push((self.began.get(), Instant::now()));
             ended.map_err(|e| classify_dx_error("EndDraw(bench)", &e))
         }
     }
@@ -126,6 +135,17 @@ pub enum ManagerBenchAct {
     Scroll,
     /// 滑鼠在卡片上移動
     Hover,
+}
+
+/// 局部重畫與整個重畫不同的地方。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ManagerBenchDrift {
+    /// 不同的像素數
+    pub pixels: usize,
+    /// 最大的色階差
+    pub worst: u8,
+    /// 範圍（左、上、右、下；像素）
+    pub bounds: Option<(usize, usize, usize, usize)>,
 }
 
 /// 一段量測的結果。
@@ -200,6 +220,7 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+            retained: retained::RetainedFrame::default(),
             shelf_drag: shelf_drag::ShelfDrag::default(),
         };
         runtime.redraw(HWND::default());
@@ -220,6 +241,71 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
     #[must_use]
     pub fn thumbnails(&self) -> usize {
         self.runtime.ui.thumbs.len()
+    }
+
+    /// 目前的畫面與整個重畫相比不同的地方（局部重畫應該完全相同）。
+    ///
+    /// # Errors
+    /// 位圖無法讀回時回傳 [`RenderError`]。
+    pub fn drift(&mut self) -> Result<ManagerBenchDrift, RenderError> {
+        // 已經換了內容、還在等這一輪做完的卡片先畫上去
+        self.runtime
+            .redraw_damage(HWND::default(), &Damage::Areas(Vec::new()));
+        let before = self.pixels()?;
+        self.runtime.redraw(HWND::default());
+        let after = self.pixels()?;
+        let width = self.runtime.metrics.card_px().0 as usize;
+        let mut out = ManagerBenchDrift::default();
+        let pixels = before.chunks_exact(4).zip(after.chunks_exact(4));
+        for (i, (a, b)) in pixels.enumerate() {
+            let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+            let worst = worst.unwrap_or(0);
+            if worst > 0 {
+                let (x, y) = (i % width.max(1), i / width.max(1));
+                out.pixels += 1;
+                out.worst = out.worst.max(worst);
+                let b = out.bounds.get_or_insert((x, y, x, y));
+                *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+            }
+        }
+        Ok(out)
+    }
+
+    fn pixels(&self) -> Result<Vec<u8>, RenderError> {
+        let (Presenter::Offscreen(canvas), Some(bitmap)) =
+            (&self.runtime.presenter, self.runtime.retained.bitmap())
+        else {
+            return Ok(Vec::new());
+        };
+        // SAFETY: 讀回用的位圖與來源同大、同一個裝置；`Map` 的範圍在 `Unmap` 以前有效，每列只讀
+        // `width * 4` 位元組。
+        unsafe {
+            let size = bitmap.GetPixelSize();
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: bitmap.GetPixelFormat(),
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let copy = canvas
+                .ctx
+                .CreateBitmap(size, None, 0, &raw const props)
+                .map_err(|e| classify_dx_error("CreateBitmap(bench readback)", &e))?;
+            copy.CopyFromBitmap(None, bitmap, None)
+                .map_err(|e| classify_dx_error("CopyFromBitmap(bench readback)", &e))?;
+            let map = copy
+                .Map(D2D1_MAP_OPTIONS_READ)
+                .map_err(|e| classify_dx_error("Map(bench readback)", &e))?;
+            let row = size.width as usize * 4;
+            let mut out = Vec::with_capacity(row * size.height as usize);
+            for y in 0..size.height as usize {
+                let line = map.bits.add(y * map.pitch as usize);
+                out.extend_from_slice(std::slice::from_raw_parts(line, row));
+            }
+            let _ = copy.Unmap();
+            Ok(out)
+        }
     }
 
     /// 執行 `act` 一段時間。
@@ -247,7 +333,7 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
                     // 與 `WM_TIMER` 相同：錯過的不補
                     next_timer = Some(Instant::now() + TIMER_TICK);
                     self.runtime.ui.step_animations(Instant::now());
-                    self.runtime.redraw(hwnd);
+                    self.runtime.redraw_step(hwnd);
                 }
             } else {
                 next_timer = None;
@@ -308,9 +394,11 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
         );
         let hovered = ui.hit_at(at.0, at.1);
         let outline = ui.point_shelf_card(hovered.as_ref(), at, Instant::now());
-        if hovered != ui.hovered || outline {
+        if outline {
             ui.hovered = hovered;
             self.runtime.redraw(hwnd);
+        } else if hovered != ui.hovered {
+            self.runtime.change_hover(hwnd, hovered);
         }
     }
 }

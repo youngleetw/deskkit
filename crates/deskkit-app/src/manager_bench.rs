@@ -332,6 +332,31 @@ impl Bench<'_> {
         }
     }
 
+    /// 操作途中不時停下來，比較局部重畫的畫面與整個重畫。
+    fn compare_pixels(manager: &mut ManagerBench<'_, '_>) -> Result<()> {
+        for (act, label) in [
+            (ManagerBenchAct::Scroll, "捲動"),
+            (ManagerBenchAct::Idle, "停下"),
+            (ManagerBenchAct::Hover, "滑過"),
+            (ManagerBenchAct::Idle, "停下"),
+        ] {
+            let mut found = Vec::new();
+            for _ in 0..60 {
+                let _ = manager.run(act, Duration::from_millis(97));
+                found.push(manager.drift()?);
+            }
+            found.retain(|d| d.pixels > 0);
+            println!(
+                "[BENCH-MANAGER] {label}：60 次比較中 {} 次不同",
+                found.len()
+            );
+            for drift in found.iter().take(12) {
+                println!("[BENCH-MANAGER]   {drift:?}");
+            }
+        }
+        Ok(())
+    }
+
     fn scenario(&self, name: &str, kind: &str) -> Result<()> {
         let desk = RefCell::new(self.desk());
         let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
@@ -439,6 +464,9 @@ impl Bench<'_> {
             for _ in 0..3 {
                 let _ = manager.run(ManagerBenchAct::Scroll, Duration::from_secs(8));
             }
+        }
+        if kind == "manager-pixels" {
+            return Self::compare_pixels(&mut manager);
         }
         let act = match kind {
             "manager-scroll" => ManagerBenchAct::Scroll,

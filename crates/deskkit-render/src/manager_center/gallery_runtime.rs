@@ -32,6 +32,7 @@ use super::a11y::Region;
 use super::gallery::{self, THUMB_OUTSET_DIP, THUMB_SCALE, ThumbImage, ThumbLookup, ThumbState};
 use super::gallery_paint::{self, SEARCH_KEY, ThumbWant};
 use super::keyboard::NavKey;
+use super::retained::Damage;
 use super::search_field::{
     self, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, SearchField, SearchStyle, WM_APP_SEARCH_KEY,
     WM_CTLCOLOREDIT,
@@ -127,6 +128,8 @@ pub struct RefreshSchedule {
     budget: ThumbBudget,
     /// 第一張換了內容、還沒重畫到視窗上的時間
     dirty_since: Option<Instant>,
+    /// 換了內容、還沒重畫的卡片
+    changed: Vec<super::ThumbKey>,
     /// 這個時間以前不更新（傾斜或捲動中，或剛畫完一張）
     hold_until: Option<Instant>,
     /// 正在每秒更新（決定訊息迴圈要不要在下一格醒來）
@@ -163,6 +166,7 @@ impl Default for RefreshSchedule {
             cards: std::collections::HashMap::new(),
             budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
             dirty_since: None,
+            changed: Vec::new(),
             hold_until: None,
             active: false,
         }
@@ -261,6 +265,7 @@ impl RefreshSchedule {
     fn clear(&mut self) {
         self.cards.clear();
         self.dirty_since = None;
+        self.changed.clear();
         self.hold_until = None;
         self.active = false;
     }
@@ -335,6 +340,17 @@ impl ThumbProgress {
     /// 開始淡入 `key`。
     pub fn start_fade(&mut self, key: super::ThumbKey, now: Instant) {
         self.fades.insert(key, now);
+    }
+
+    /// 取出每秒更新中換了內容、還沒重畫的卡片。
+    pub fn take_changed(&mut self) -> Vec<super::ThumbKey> {
+        self.refresh.dirty_since = None;
+        std::mem::take(&mut self.refresh.changed)
+    }
+
+    /// `key` 是否正在淡入。
+    pub fn is_fading(&self, key: &super::ThumbKey) -> bool {
+        self.fades.contains_key(key)
     }
 
     /// 移除已完成的淡入；還有淡入中的縮圖時回傳 `true`（動畫計時器繼續跑）。
@@ -1020,6 +1036,7 @@ impl WindowRuntime<'_, '_> {
                 ThumbReply::New(state) => {
                     refresh.done(want.key.clone(), slot);
                     refresh.dirty_since.get_or_insert(began);
+                    refresh.changed.push(want.key.clone());
                     self.ui.store_thumbnail(want.key, state);
                     let left = total - asked - 1;
                     if left > 0 {
@@ -1040,9 +1057,10 @@ impl WindowRuntime<'_, '_> {
     fn redraw_refreshed(&mut self, hwnd: HWND, left: usize) {
         let now = Instant::now();
         if self.ui.thumb_progress.refresh.should_redraw(left, now) {
-            self.ui.thumb_progress.refresh.dirty_since = None;
-            self.ui.last_frame = now;
-            self.redraw(hwnd);
+            if !self.ui.animating {
+                self.ui.last_frame = now;
+            }
+            self.redraw_damage(hwnd, &Damage::Areas(Vec::new()));
         }
     }
 
@@ -1061,6 +1079,7 @@ impl WindowRuntime<'_, '_> {
             .collect();
         let order = gallery::thumb_schedule(&flags);
         let mut produced = 0usize;
+        let mut changed = Vec::new();
         let mut runnable_left = false;
         for (pos, &index) in order.iter().enumerate() {
             let Some(want) = self.ui.thumb_wants.get(index).cloned() else {
@@ -1100,6 +1119,7 @@ impl WindowRuntime<'_, '_> {
                         .thumb_progress
                         .refresh
                         .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
+                    changed.push(want.key.clone());
                     self.store_new_thumbnail(want.key, state);
                     produced += 1;
                 }
@@ -1110,8 +1130,9 @@ impl WindowRuntime<'_, '_> {
         }
         self.thumb_clock.add_batch(start.elapsed());
         if produced > 0 {
-            self.ui.last_frame = Instant::now();
-            self.redraw(hwnd);
+            // 還在捲動時不重設 `last_frame`：產生縮圖的時間要算進下一步，捲動才不會變慢
+            let damage = self.ui.thumb_damage(changed.iter());
+            self.redraw_damage(hwnd, &damage);
         }
         if !self.ui.thumbnails_outstanding() {
             self.settle_thumbnails();

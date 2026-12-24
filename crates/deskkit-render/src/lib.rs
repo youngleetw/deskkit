@@ -39,7 +39,9 @@ pub use layout::{
     ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, LayoutIssueKind, PrimitiveKind,
     TextMeasurer, compute_layout_flat,
 };
-pub use manager_center::bench::{ManagerBench, ManagerBenchAct, ManagerBenchReport};
+pub use manager_center::bench::{
+    ManagerBench, ManagerBenchAct, ManagerBenchDrift, ManagerBenchReport,
+};
 pub use manager_center::{
     AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE,
     MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
