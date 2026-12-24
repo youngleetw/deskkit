@@ -312,11 +312,12 @@ impl PowerData {
     }
 
     /// 圓環，中央為 `value`（百分比或裝置圖示）。
-    pub fn ring(&self, dev: &Device, value: String) -> UiNode {
+    pub fn ring(&self, dev: &Device, value: &str) -> UiNode {
         UiNode::RingGauge {
             label: String::new(),
             ratio: dev.ratio(),
-            value_text: value,
+            // 圓環把一般空白後面當成小字的單位：「約 70%」要維持一行
+            value_text: value.replace(' ', "\u{a0}"),
             color: self.level_color(dev),
         }
     }

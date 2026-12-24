@@ -219,7 +219,7 @@ fn narrow_card(data: &PowerData, dev: &Device, style: Style) -> Card {
             .fixed(row(
                 0.0,
                 vec![
-                    data.ring(dev, format!("[{}]", dev.icon))
+                    data.ring(dev, &format!("[{}]", dev.icon))
                         .with_width(SLIM_RING_DIP),
                 ],
             ))
@@ -260,7 +260,7 @@ fn short_card(data: &PowerData, dev: &Device, style: Style) -> Card {
             card.fixed(row(
                 10.0,
                 vec![
-                    data.ring(dev, format!("[{}]", dev.icon))
+                    data.ring(dev, &format!("[{}]", dev.icon))
                         .with_width(SLIM_RING_DIP),
                     column(0.0, vec![row(4.0, value), caption]).with_flex_share(1.0),
                 ],
@@ -414,11 +414,11 @@ fn hero_number(dev: &Device, size: f32) -> UiNode {
 }
 
 fn ring_row(data: &PowerData, dev: &Device) -> UiNode {
-    row(0.0, vec![data.ring(dev, dev.percent_text())])
+    row(0.0, vec![data.ring(dev, &dev.percent_text())])
 }
 
 fn big_ring(data: &PowerData, dev: &Device, value_size: f32) -> UiNode {
-    data.ring(dev, dev.percent_text())
+    data.ring(dev, &dev.percent_text())
         .with_value_font_size(value_size)
 }
 

@@ -68,7 +68,9 @@ fn texts(widget: &PowerWidget, size: WidgetSize) -> Vec<String> {
 }
 
 fn has(widget: &PowerWidget, size: WidgetSize, text: &str) -> bool {
-    texts(widget, size).iter().any(|t| t == text)
+    texts(widget, size)
+        .iter()
+        .any(|t| t.replace('\u{a0}', " ") == text)
 }
 
 /// 一句話可能排成兩行：接起來再比對，不計空白。

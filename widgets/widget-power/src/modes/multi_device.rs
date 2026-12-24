@@ -147,7 +147,7 @@ fn icon_rings(data: &PowerData, devices: &[Device], gap: f32) -> UiNode {
         gap,
         devices
             .iter()
-            .map(|d| data.ring(d, format!("[{}]", d.icon)).with_flex_share(1.0))
+            .map(|d| data.ring(d, &format!("[{}]", d.icon)).with_flex_share(1.0))
             .collect(),
     )
 }
@@ -278,7 +278,7 @@ fn narrow_rings(data: &PowerData, devices: &[Device]) -> Card {
                 0.0,
                 vec![
                     UiNode::Spacer,
-                    data.ring(dev, format!("[{}]", dev.icon)).with_width(48.0),
+                    data.ring(dev, &format!("[{}]", dev.icon)).with_width(48.0),
                     UiNode::Spacer,
                 ],
             ))
@@ -320,7 +320,7 @@ fn short_rings(data: &PowerData, devices: &[Device]) -> Card {
                     0.0,
                     vec![
                         UiNode::Spacer,
-                        data.ring(dev, format!("[{}]", dev.icon)).with_width(36.0),
+                        data.ring(dev, &format!("[{}]", dev.icon)).with_width(36.0),
                         UiNode::Spacer,
                     ],
                 ),
@@ -398,7 +398,7 @@ fn tall_rings(data: &PowerData, devices: &[Device]) -> Card {
         row(
             10.0,
             vec![
-                data.ring(dev, format!("[{}]", dev.icon))
+                data.ring(dev, &format!("[{}]", dev.icon))
                     .with_width(SLIM_RING_DIP),
                 column(0.0, info).with_flex_share(1.0),
             ],
@@ -454,7 +454,7 @@ fn small_rings(data: &PowerData, devices: &[Device]) -> Card {
     let shown = &devices[..devices.len().min(2)];
     let pair = shown
         .iter()
-        .map(|d| data.ring(d, format!("[{}]", d.icon)).with_width(60.0))
+        .map(|d| data.ring(d, &format!("[{}]", d.icon)).with_width(60.0))
         .collect();
     Card::new(CARD_GAP_TIGHT_DIP)
         .fixed(title(data, devices.len(), shown.len()))
@@ -714,7 +714,7 @@ fn xlarge_rings(data: &PowerData, devices: &[Device]) -> Card {
             shown.chunks(columns).fold(card, |card, line| {
                 let mut rings: Vec<UiNode> = line
                     .iter()
-                    .map(|d| data.ring(d, d.percent_text()).with_flex_share(1.0))
+                    .map(|d| data.ring(d, &d.percent_text()).with_flex_share(1.0))
                     .collect();
                 // 末列不足時以空欄補齊，圓環與下方文字的欄位才會對上
                 rings.resize_with(columns, || column(0.0, Vec::new()).with_flex_share(1.0));
@@ -748,7 +748,7 @@ fn tile(data: &PowerData, dev: &Device) -> UiNode {
         vec![row(
             12.0,
             vec![
-                data.ring(dev, dev.percent_text()).with_width(104.0),
+                data.ring(dev, &dev.percent_text()).with_width(104.0),
                 column(2.0, info).with_flex_share(1.0),
             ],
         )],
