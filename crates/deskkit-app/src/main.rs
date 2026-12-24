@@ -123,8 +123,8 @@ use deskkit_runtime::{
 };
 use deskkit_telemetry::{
     AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
-    TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, control_audio_device,
-    control_master_audio, control_media_playback, current_output_devices,
+    TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, WirelessPolicy,
+    control_audio_device, control_master_audio, control_media_playback, current_output_devices,
     enumerate_audio_output_devices, fetch_live_weather_state, request_output_switch,
     serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
     watch_audio_devices,
@@ -2601,7 +2601,10 @@ fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
 }
 
 /// 啟動整個工作階段共用的背景遙測執行緒（之後只以 [`sync_telemetry_worker`] 就地調整）。
-fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWorker {
+fn spawn_telemetry_worker_for_widgets(
+    widgets: &[ActiveWidget],
+    try_unverified: bool,
+) -> TelemetryWorker {
     TelemetryWorker::spawn(TelemetryWorkerConfig {
         // 更新速度（wave 7）：250ms 為工作執行緒合併計時器下限（`.max(250)`），4Hz 空拍
         // 仍由各頻道最小採集間隔閘門擋住——沒有快速頻道時採集成本趨近於零
@@ -2610,8 +2613,7 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
-        // 「嘗試讀取未實測的裝置」還沒有設定項目，一律關閉
-        ..TelemetryWorkerConfig::default()
+        wireless: WirelessPolicy { try_unverified },
     })
 }
 
@@ -3058,7 +3060,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
 
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
-    let mut worker = spawn_telemetry_worker_for_widgets(&widgets);
+    let mut worker =
+        spawn_telemetry_worker_for_widgets(&widgets, persisted.try_unverified_batteries);
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();
@@ -7390,7 +7393,7 @@ fn run_live_benchmark(
     }
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
 
-    let worker = spawn_telemetry_worker_for_widgets(&widgets);
+    let worker = spawn_telemetry_worker_for_widgets(&widgets, false);
     // 等待背景遙測執行緒完成首拍熱身（PDH / COM / 藍牙裝置列舉初始化），再開始量測穩態待機 CPU 與 Handle 穩定度
     let warmup_end = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < warmup_end {

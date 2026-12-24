@@ -111,11 +111,12 @@
     - **macOS 簡約視覺呈現**：2×2 / 4×2 圓環清單顯示各裝置電量百分比，低電量（`<= 15%`）切 `Danger` 紅框警示、充電中顯示 `⚡` 圖示，裝置篩選與隱藏清單收容於系統匣管理中心。
 - **確認項目**：`[x]` 已將 `Wireless-Device-Battery-Monitor` 規格納入 `BW-04b` 未來開發規劃
 - **實際支援範圍（2026-12-24，全部依規格撰寫，沒有在任何裝置上實機驗證）**：協定在 `crates/deskkit-battery`，Windows 收發在 `crates/deskkit-telemetry/src/wireless`；完整清單以 `deskkit_battery::registry` 為準。
-  - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP。
-  - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9，以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
-  - 預設關閉（「嘗試讀取未實測的裝置」，目前只有程式參數，沒有設定項目）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP。
+  - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP，以及格式有公開資料佐證的代工方案滑鼠與鍵盤（`crates/deskkit-battery/src/odm`）。
+  - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT 系列第二代（含 MAX、V2）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
+  - 預設關閉（「嘗試讀取未實測的裝置」；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉，還沒有設定畫面，改了下次啟動才生效）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、雷柏第一代（MT760、VT9 Air／Pro、VT3 PRO 等）與只有型號清單的雷柏機種。
+  - 沒有回應的處理：睡眠、關機或沒有回應的裝置不會停用，間隔由 1 分鐘逐步拉長到 30 分鐘；答非所問，或顯示醒著卻沒有電量，連續 3 次才停用到重新插拔。
   - 系統來源：藍牙電量屬性、XInput（四段）、標準 HID 電量欄位（usage page 06、0D、85）。
-  - 不支援：需要切換接收器模式的 Razer Barracuda／BlackShark V3 等、需要獨占序列埠的 INZONE H7／H9、雷柏與其他代工方案的 2.4G 裝置。
+  - 不支援：需要切換接收器模式的 Razer Barracuda／BlackShark V3 等、需要獨占序列埠的 INZONE H7／H9、必須即時逐段確認的 Bytech「Wireless 8K」接收器、Keychron Nape Pro（數值意義未明），以及多款產品共用識別碼又沒有名稱可分辨的裝置。
   - 左右耳、充電盒與「多久以前的讀數」已在宿主端的資料中，尚未經 WIT 傳給小工具，小工具目前仍顯示單一數值。
 
 ---
