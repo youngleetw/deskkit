@@ -638,6 +638,11 @@ pub const PACKAGE_FILE_MISSING: &str =
 pub const PACKAGE_FILE_NOT_FOUND: &str =
     "找不到 .dkwidget 套件檔：{path}。請確認檔案仍在原處後再試。";
 
+// ── 小對話框與卡片右鍵選單 ──
+
+/// 小工具沒有指定時，輸入框的確認按鈕。
+pub const PROMPT_CONFIRM_DEFAULT: &str = "確定";
+
 #[cfg(test)]
 mod tests {
     use super::*;
