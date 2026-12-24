@@ -21,10 +21,12 @@ pub const LABEL: &str = "手機連結";
 
 const FILE: &str =
     r"Packages\Microsoft.YourPhone_8wekyb3d8bbwe\LocalState\StartMenu\StartMenuCompanion.json";
-/// 這麼大的檔案不讀。
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// 檔案這麼久沒有更新就是舊值。
-const FRESH: Duration = Duration::from_secs(3 * 60 * 60);
+/// 這麼大的檔案不讀。這張卡片主要是文字，但可能內嵌縮圖，所以留得寬；
+/// 上限只是避免異常的檔案占用太多記憶體，內容讀完就釋放。
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// 檔案這麼久沒有更新就是舊值。閒置的手機一兩個小時可能只掉 1%，太短會把仍然正確的
+/// 電量標成舊的；使用中的手機兩小時就會差很多，再長則會誤導。
+const FRESH: Duration = Duration::from_secs(2 * 60 * 60);
 /// 允許別人同時讀、寫、刪除。
 const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 
@@ -211,13 +213,13 @@ fn level(text: &str) -> Option<Level> {
         "Battery # remaining, charging" => Some(true),
         // 日文的充電字樣沒有紀錄；省電中沒有說明是否充電
         "Battery # remaining, power saving" | "バッテリー 残量 #" => None,
-        other => chinese_charging(&other.replacen('#', " ", 1))?,
+        other => return chinese_level(percent, &other.replacen('#', " ", 1)),
     };
     Some((percent, charging))
 }
 
-/// 中文電量字樣的充電狀態；沒有提到充電時為未知。不是電量的說法時外層為 `None`。
-fn chinese_charging(text: &str) -> Option<Option<bool>> {
+/// 中文電量字樣的電量與充電狀態；沒有提到充電時為未知。不是電量的說法時為 `None`。
+fn chinese_level(percent: u8, text: &str) -> Option<Level> {
     let found = words(text, BATTERY)?;
     if !found
         .iter()
@@ -226,7 +228,8 @@ fn chinese_charging(text: &str) -> Option<Option<bool>> {
         return None;
     }
     let state = found.iter().find(|w| w.contains(['充']));
-    Some(state.map(|w| !w.contains(['未', '沒', '没'])))
+    let charging = state.map(|w| !w.contains(['未', '沒', '没']));
+    Some((percent, charging))
 }
 
 /// 取出唯一的百分比，並把它換成 `#`。格式跟著 Windows 的地區設定：`63%`、`63 %`、`%63`。
@@ -392,15 +395,15 @@ mod tests {
         std::fs::write(&path, "").expect("寫入");
         assert!(read_file(&path, now).is_none());
         std::fs::write(&path, card(EN, &["Battery 63% remaining"])).expect("寫入");
-        let fresh = read_file(&path, later(2)).expect("手機");
+        let fresh = read_file(&path, later(1)).expect("手機");
         assert_eq!((fresh.name.as_str(), fresh.age_ms), ("Test Phone", None));
         assert_eq!(fresh.label, LABEL);
-        assert!(read_file(&path, later(4)).expect("手機").age_ms.is_some());
+        assert!(read_file(&path, later(3)).expect("手機").age_ms.is_some());
         let past = now - Duration::from_secs(9_000);
         assert_eq!(read_file(&path, past).expect("手機").age_ms, None);
         // 太大的檔案不讀
         let mut big = card(EN, &["Battery 63% remaining"]);
-        big.push_str(&" ".repeat(4 * 1024 * 1024));
+        big.push_str(&" ".repeat(8 * 1024 * 1024));
         std::fs::write(&path, big).expect("寫入");
         assert!(read_file(&path, now).is_none());
         std::fs::remove_dir_all(&dir).expect("清除");
