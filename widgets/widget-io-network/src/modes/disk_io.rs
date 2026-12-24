@@ -251,7 +251,7 @@ impl DiskIo {
     fn peak(&self) -> Option<UiNode> {
         self.history
             .peak()
-            .map(|peak| peak_note(&Rate::bytes(peak)))
+            .map(|peak| peak_note(&Rate::bytes(peak), self.history.window_secs()))
     }
 
     /// 逐磁碟活動時間（標題 + 每顆一條）；`skip` 略過已由圓環呈現的磁碟。
@@ -306,6 +306,7 @@ impl DiskIo {
 
     /// 依尺寸產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
+        self.history.begin_frame(size);
         let ring = self.style == Style::Ring;
         let heading = title("磁碟活動");
         if size == WidgetSize::Small2x2 {
@@ -539,7 +540,7 @@ mod tests {
         }
         mode.on_performance(&quiet, 2_000);
         assert!(
-            texts(&mode.render(WidgetSize::Medium4x2)).contains(&"60 秒峰值 12.0 MB/s".to_string())
+            texts(&mode.render(WidgetSize::Medium4x2)).contains(&"30 秒峰值 12.0 MB/s".to_string())
         );
     }
 
@@ -566,9 +567,9 @@ mod tests {
         assert!(!mode.on_performance(&batch(37.0), 1_250));
         assert!(!mode.on_performance(&batch(37.2), 1_500));
         assert!(mode.on_performance(&batch(38.0), 1_750));
-        // 走勢仍為水平線時，推進一秒也不重繪；有起伏時才重繪
+        // 還沒畫滿時，每秒從右邊多一格
         assert!(mode.on_performance(&batch(38.0), 2_000));
-        assert!(!mode.on_performance(&batch(38.0), 3_000));
+        assert!(mode.on_performance(&batch(38.0), 3_000));
         let mut burst = batch(38.0);
         if let Some(io) = burst.disk_io.as_mut() {
             io.devices[0].write_bytes_per_sec *= 9;
@@ -576,6 +577,11 @@ mod tests {
         assert!(mode.on_performance(&burst, 4_000));
         assert!(mode.on_performance(&burst, 5_000));
         assert_eq!(mode.history.len(), 5);
+        // 整條畫滿同一個值時，推進一秒也不重繪
+        for second in 6..=55 {
+            mode.on_performance(&batch(38.0), second * 1_000);
+        }
+        assert!(!mode.on_performance(&batch(38.0), 56_000));
     }
 
     #[test]

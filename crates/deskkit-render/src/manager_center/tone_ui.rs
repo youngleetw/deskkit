@@ -37,7 +37,6 @@ use super::{
 };
 use super::{a11y, font_ui};
 use crate::RenderError;
-use crate::backdrop::BackdropRange;
 use crate::device::classify_dx_error;
 use crate::glass;
 use crate::option_art::COMPACT_H;
@@ -298,30 +297,24 @@ enum Look {
     Corner(WidgetToneConfig),
 }
 
-/// 迷你桌布的明暗範圍（不含圓點；示意文字不會壓在圓點上）。
-const fn mini_wallpaper_range(theme: ThemeMode) -> BackdropRange {
-    let (lo, hi) = if matches!(theme, ThemeMode::Light) {
-        (0.68, 0.79)
+/// 迷你桌布的平均色（不含圓點；示意文字不會壓在圓點上）。
+const fn mini_wallpaper_average(theme: ThemeMode) -> ColorRgba {
+    if matches!(theme, ThemeMode::Light) {
+        ColorRgba::new(0.76, 0.68, 0.88, 1.0)
     } else {
-        (0.25, 0.38)
-    };
-    BackdropRange {
-        lo,
-        mean: f32::midpoint(lo, hi),
-        hi,
-        soft: (lo, hi),
+        ColorRgba::new(0.24, 0.28, 0.49, 1.0)
     }
 }
 
 /// 迷你桌布上這張卡片的配色。
 fn mini_palette(theme: ThemeMode, tone: WidgetToneConfig) -> ThemePalette {
-    let range = mini_wallpaper_range(theme);
+    let average = mini_wallpaper_average(theme);
     let toned = ThemePalette::for_mode(theme).apply_widget_tone_with_backdrop(
         theme,
         tone,
-        Some(range.mean),
+        Some(glass::luma(average)),
     );
-    glass::apply(&toned, theme, tone, Some(range)).0
+    glass::apply(&toned, theme, tone, Some(average)).0
 }
 
 /// 迷你桌布上的圓點：在卡片外是銳利的，毛玻璃底下是糊開的，看得出玻璃透不透明。
@@ -1585,13 +1578,12 @@ unsafe fn draw_mini_preview_card(
             radiusX: 8.0,
             radiusY: 8.0,
         };
-        let track_col = ColorRgba::new(
-            card_pal.accent.r,
-            card_pal.accent.g,
-            card_pal.accent.b,
-            0.26,
+        ctx.DrawEllipse(
+            &raw const ring_el,
+            &solid(ctx, card_pal.gauge_track)?,
+            crate::glass::track_width(&card_pal, 2.6),
+            None,
         );
-        ctx.DrawEllipse(&raw const ring_el, &solid(ctx, track_col)?, 2.6, None);
         if let Ok(path) = page.gpu.d2d_factory.CreatePathGeometry() {
             if let Ok(sink) = path.Open() {
                 let rad = 8.0_f32;

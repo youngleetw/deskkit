@@ -2,15 +2,16 @@
 //!
 //! 版面規則：走勢圖旁的欄位一律固定寬度，或與走勢圖同以比例分寬，數值長短不會推動圖形。
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP,
-    SemanticColor, UiNode,
+    NO_SAMPLE, SemanticColor, UiNode, WidgetSize,
 };
 
-/// 走勢視窗的長度（秒，每秒一格）。
-pub const HISTORY_LEN: usize = 60;
+/// 保存的秒數（每秒一格），也是最寬的走勢圖的點數。
+pub const HISTORY_LEN: usize = 45;
 /// 4×2 走勢圖左側數據欄的寬度 (DIP)：放得下 34 DIP 的四字元速率與單位。
 pub const SIDE_WIDTH: f32 = 128.0;
 /// 6×4 左側數據欄的寬度 (DIP)。
@@ -123,13 +124,38 @@ impl Rate {
 /// 時鐘小幅回撥（校時）時仍併入目前這一秒的容許秒數；超過視為時間重設。
 const CLOCK_STEP_TOLERANCE_SECS: u64 = 5;
 
-/// 兩個方向最近 60 秒的速率歷史：每秒一格，與批次到達的頻率無關。
-#[derive(Debug, Default)]
+/// 這個尺寸的走勢圖有幾秒：每一格約 6–8 DIP，線條不擠在一起，窄的圖也較快畫滿。
+fn visible_secs(size: WidgetSize) -> usize {
+    let (width, height) = size.dip_dimensions();
+    if width < 200.0 {
+        20
+    } else if width < 400.0 && height < 200.0 {
+        // 左側有數據欄，圖只占約六成寬
+        30
+    } else {
+        HISTORY_LEN
+    }
+}
+
+/// 兩個方向最近的速率歷史：每秒一格，與批次到達的頻率無關。
+#[derive(Debug)]
 pub struct FlowHistory {
     /// 每格為（讀取／下載、寫入／上傳）在該秒內的最高速率
     slots: VecDeque<(f32, f32)>,
     /// 最後一格的時間（Unix 秒）
     last_sec: u64,
+    /// 目前的版面顯示最近幾秒；峰值也只計這幾秒
+    visible: Cell<usize>,
+}
+
+impl Default for FlowHistory {
+    fn default() -> Self {
+        Self {
+            slots: VecDeque::new(),
+            last_sec: 0,
+            visible: Cell::new(HISTORY_LEN),
+        }
+    }
 }
 
 impl FlowHistory {
@@ -150,7 +176,7 @@ impl FlowHistory {
                 return std::mem::replace(slot, raised) != raised;
             }
         }
-        let was_flat = self.slots.len() > 1 && self.is_flat();
+        let was_flat = self.looks_flat();
         let missing = if self.slots.is_empty() { 1 } else { elapsed };
         for _ in 0..missing {
             if self.slots.len() == HISTORY_LEN {
@@ -159,7 +185,7 @@ impl FlowHistory {
             self.slots.push_back(value);
         }
         self.last_sec = sec;
-        !(was_flat && self.is_flat())
+        !(was_flat && self.looks_flat())
     }
 
     /// 清空歷史。
@@ -173,20 +199,49 @@ impl FlowHistory {
         self.slots.len()
     }
 
-    /// 兩條線都是水平線：再推進一格畫面也不會變。
-    fn is_flat(&self) -> bool {
-        self.slots
-            .front()
-            .is_none_or(|first| self.slots.iter().all(|slot| slot == first))
+    /// 開始產生這個尺寸的版面。
+    pub fn begin_frame(&self, size: WidgetSize) {
+        self.visible.set(visible_secs(size));
+    }
+
+    /// 走勢圖與峰值涵蓋的秒數。
+    pub fn window_secs(&self) -> usize {
+        self.visible.get()
+    }
+
+    /// 畫面上的格子（由舊到新）。
+    fn shown(&self) -> impl Iterator<Item = &(f32, f32)> {
+        let hidden = self.slots.len().saturating_sub(self.visible.get());
+        self.slots.iter().skip(hidden)
+    }
+
+    /// 已經畫滿而且兩條線都是水平線：再推進一格畫面也不會變。
+    fn looks_flat(&self) -> bool {
+        self.slots.len() >= self.visible.get()
+            && self
+                .slots
+                .back()
+                .is_some_and(|last| self.shown().all(|slot| slot == last))
+    }
+
+    /// 固定點數的一條線：還沒發生的時間在前面補 [`NO_SAMPLE`]，新的資料由右邊滑進來。
+    /// 補的點不列入 [`Self::peak`]；沒有任何讀數時為空（只畫格線）。
+    fn line(&self, pick: impl Fn(&(f32, f32)) -> f32) -> Vec<f32> {
+        if self.slots.is_empty() {
+            return Vec::new();
+        }
+        let padding = self.visible.get().saturating_sub(self.slots.len());
+        std::iter::repeat_n(NO_SAMPLE, padding)
+            .chain(self.shown().map(pick))
+            .collect()
     }
 
     fn max(&self) -> f32 {
-        self.slots
-            .iter()
+        self.shown()
             .fold(0.0_f32, |acc, slot| acc.max(slot.0).max(slot.1))
     }
 
-    /// 視窗內兩個方向的最大速率，也就是走勢圖頂端代表的速率；尚無資料時為 `None`。
+    /// 畫面上這段期間兩個方向的最大速率，也就是走勢圖頂端代表的速率；尚無資料時為 `None`。
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn peak(&self) -> Option<u64> {
         (!self.slots.is_empty()).then(|| self.max().round() as u64)
@@ -195,8 +250,8 @@ impl FlowHistory {
     /// 雙線走勢圖：主線為讀取／下載，次線為寫入／上傳。
     pub fn chart(&self) -> UiNode {
         UiNode::Sparkline {
-            points: self.slots.iter().map(|slot| slot.0).collect(),
-            secondary: Some(self.slots.iter().map(|slot| slot.1).collect()),
+            points: self.line(|slot| slot.0),
+            secondary: Some(self.line(|slot| slot.1)),
             auto_scale: true,
             color: SemanticColor::Accent,
         }
@@ -209,11 +264,7 @@ impl FlowHistory {
         let top = (self.max() * 1.15).max(0.001);
         let lane = |pick: fn(&(f32, f32)) -> f32, color| {
             UiNode::Sparkline {
-                points: self
-                    .slots
-                    .iter()
-                    .map(|slot| (pick(slot) / top).clamp(0.0, 1.0))
-                    .collect(),
+                points: self.line(|slot| (pick(slot) / top).clamp(0.0, 1.0)),
                 secondary: None,
                 auto_scale: false,
                 color,
@@ -250,10 +301,10 @@ pub fn note(content: impl Into<String>) -> UiNode {
     UiNode::caption(content, FONT_CAPTION_MIN_DIP, true)
 }
 
-/// 走勢圖頂端代表的速率；數字不可截斷，寬度不足時由標題省略。
-pub fn peak_note(peak: &Rate) -> UiNode {
+/// 走勢圖頂端代表的速率與它涵蓋的秒數；數字不可截斷，寬度不足時由標題省略。
+pub fn peak_note(peak: &Rate, secs: usize) -> UiNode {
     UiNode::Text {
-        content: format!("60 秒峰值 {}", peak.text()),
+        content: format!("{secs} 秒峰值 {}", peak.text()),
         size: FONT_CAPTION_MIN_DIP,
         weight: 500,
         color: SemanticColor::Tertiary,

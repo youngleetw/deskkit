@@ -179,7 +179,7 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
     assert!(!widget.on_telemetry(&telemetry_at(5_100, 9 << 20, 0)));
     assert!(has(&widget, "更新中…"));
     assert!(widget.on_telemetry(&telemetry_at(5_250, 2 << 20, 0)));
-    assert!(has(&widget, "2.00") && has(&widget, "60 秒峰值 2.00 MB/s"));
+    assert!(has(&widget, "2.00") && has(&widget, "30 秒峰值 2.00 MB/s"));
 
     widget.on_config_changed("mode = disk-io").expect("config");
     widget.on_telemetry(&telemetry_at(9_000, 0, 0));
@@ -187,7 +187,7 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
     assert!(has(&widget, "更新中…"));
     widget.on_telemetry(&telemetry_at(9_250, 0, 0));
     assert!(widget.on_performance(&performance(3 << 20, 0, 5.0)));
-    assert!(has(&widget, "3.00") && has(&widget, "60 秒峰值 3.00 MB/s"));
+    assert!(has(&widget, "3.00") && has(&widget, "30 秒峰值 3.00 MB/s"));
 
     // 閒置（速率為 0）的相同快照仍立即採用，不會一直等待
     widget.on_telemetry(&telemetry_at(9_500, 0, 0));
@@ -201,18 +201,22 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
     assert!(has(&widget, "0"));
 }
 
-/// 「60 秒峰值」以時間計算：與批次頻率無關，也不受漏拍影響。
+/// 「N 秒峰值」以時間計算：與批次頻率無關，也不受漏拍影響。
 #[test]
-fn history_covers_sixty_seconds_whatever_the_batch_rate() {
-    // 4 Hz：每秒仍只有一格，取該秒最高值；60 秒後峰值才離開視窗
+fn history_covers_the_same_seconds_whatever_the_batch_rate() {
+    // 4 Hz：每秒仍只有一格，取該秒最高值；45 秒後峰值才離開視窗
     let mut history = FlowHistory::default();
     history.record(250, 900, 0);
-    for ms in (500..60_000).step_by(250) {
+    for ms in (500..45_000).step_by(250) {
         history.record(ms, 10, 5);
     }
-    assert_eq!((history.len(), history.peak()), (60, Some(900)));
-    history.record(60_000, 10, 5);
-    assert_eq!((history.len(), history.peak()), (60, Some(10)));
+    assert_eq!((history.len(), history.peak()), (45, Some(900)));
+    // 窄的圖只畫最近 20 秒，峰值也只計這 20 秒
+    history.begin_frame(WidgetSize::Small2x2);
+    assert_eq!((history.window_secs(), history.peak()), (20, Some(10)));
+    history.begin_frame(WidgetSize::Large4x4);
+    history.record(45_000, 10, 5);
+    assert_eq!((history.len(), history.peak()), (45, Some(10)));
 
     // 不規則到達：格數等於經過的秒數，缺漏的秒數以下一筆平均值補上
     let mut history = FlowHistory::default();
@@ -220,14 +224,15 @@ fn history_covers_sixty_seconds_whatever_the_batch_rate() {
         history.record(ms, rate, 0);
     }
     assert_eq!(history.len(), 7);
-    assert_eq!(
-        charts(&history.chart()),
-        [[800.0, 40.0, 30.0, 30.0, 30.0, 30.0, 30.0]]
-    );
-    // 峰值在第 1 秒：第 60 秒仍在視窗內，第 61 秒離開
-    history.record(60_500, 30, 0);
+    // 點數固定：前面還沒發生的時間補上「沒有資料」的點，不列入峰值
+    let chart = &charts(&history.chart())[0];
+    assert_eq!(chart.len(), 45);
+    assert!(chart[..38].iter().all(|v| v.is_sign_negative()));
+    assert_eq!(chart[38..], [800.0, 40.0, 30.0, 30.0, 30.0, 30.0, 30.0]);
+    // 峰值在第 1 秒：第 45 秒仍在視窗內，第 46 秒離開
+    history.record(45_500, 30, 0);
     assert_eq!(history.peak(), Some(800));
-    history.record(61_000, 30, 0);
+    history.record(46_000, 30, 0);
     assert_eq!(history.peak(), Some(40));
 
     // 中斷超過整個視窗（睡眠、全螢幕暫停）或時鐘大幅回撥：重新開始

@@ -423,6 +423,11 @@ impl WidgetSize {
     }
 }
 
+/// 走勢圖裡「還沒有資料」的點：值是 0，但帶負號，畫成很淡的一段，不算讀數。
+///
+/// 即時走勢用它補滿前面還沒發生的時間，點數從頭到尾固定，新的讀數才能由右邊平移進來。
+pub const NO_SAMPLE: f32 = -0.0;
+
 /// 視覺主題模式（對應 `wit/widget.wit` `theme-mode`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

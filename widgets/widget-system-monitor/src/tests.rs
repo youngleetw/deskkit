@@ -145,6 +145,16 @@ fn flat(widget: &SystemMonitorWidget, size: WidgetSize) -> Vec<FlatUiNode> {
     widget.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
 }
 
+/// 走勢只有一筆讀數，其餘都是「還沒有資料」。
+fn only_reading(points: &[f32], value: f32) -> bool {
+    let real: Vec<f32> = points
+        .iter()
+        .copied()
+        .filter(|v| !v.is_sign_negative())
+        .collect();
+    real == [value] && points.last() == Some(&value)
+}
+
 fn texts(nodes: &[FlatUiNode]) -> Vec<String> {
     nodes
         .iter()
@@ -239,7 +249,7 @@ fn returning_to_a_mode_never_shows_old_values() {
             );
             for node in &nodes {
                 if let FlatNodeKind::Sparkline { primary, .. } = &node.kind {
-                    assert_eq!(primary, &vec![0.2, 0.2], "{look} {size:?}");
+                    assert!(only_reading(primary, 0.2), "{look} {size:?} {primary:?}");
                 }
             }
         }
@@ -401,7 +411,7 @@ fn cpu_total_is_the_average_of_the_listed_cores() {
         FlatNodeKind::Sparkline { primary, .. } => Some(primary.clone()),
         _ => None,
     });
-    assert_eq!(points, Some(vec![0.2, 0.2]));
+    assert!(points.is_some_and(|p| only_reading(&p, 0.2)));
 }
 
 /// 核心數由 1 到 128 都放得下：含編號的清單最多 6 列，超過就改為最多 10 列的橫條。

@@ -241,7 +241,7 @@ impl Gpu {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
-        self.history.begin_frame();
+        self.history.begin_frame(size);
         let Some(d) = &self.detail else {
             let message = if self.missing {
                 "未偵測到顯示卡"

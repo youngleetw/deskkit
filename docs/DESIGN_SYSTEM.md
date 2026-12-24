@@ -140,7 +140,7 @@
 - **`LIQUID_GLASS_THRESHOLD_PCT = 52`**：透明度 ≤52% 進入 Liquid Glass 模式，宿主自動：
   - 邊框高光 +0.55 混合、頂緣 sheen +0.50（玻璃感強化）；
   - 次要文字 α 拉高至 ≥0.76（低透明度下保持可讀）；
-  - `text_shadow_alpha = glass_boost × 0.24` —— **零模糊_shader_的可讀性手段**：不用昂貴模糊，用文字陰影維持對比。
+  - 文字陰影：整張卡片的文字合併投影一次，參數見 [DESIGN_LANGUAGE.md](./DESIGN_LANGUAGE.md) §2.3（`glass.rs`、`painter/text_layer.rs`）。
 - 高對比模式（`high_contrast_from`）：全部不透明、`surface_bg` = 系統 COLOR_WINDOW α=0.96、邊框 = WINDOWTEXT、**關閉 sheen 與陰影**。
 
 ### 3.4 語意色對比補償（`resolve_text_semantic`，Light 底自動加深）
@@ -349,7 +349,7 @@ WidgetAnimator           ──宿主──▶    所有狀態轉換動效
 | :--- | :--- | :--- |
 | Liquid Glass | ≤52% 透明度玻璃模式（sheen/邊框增強） | `tone.rs`、`apply_widget_tone_with_backdrop` |
 | Quiet Glass 玻璃四層 | 底色＋sheen＋漸層邊框＋陰影 | `theme.rs` `ThemePalette`、`painter.rs` 卡片路徑 |
-| Vibrancy | 語意色 + 文字陰影補償（零模糊 shader） | `resolve_text_semantic`、`text_shadow_alpha` |
+| Vibrancy | 語意色 + 合併的文字陰影 | `resolve_text_semantic`、`glass.rs` `TextShadow` |
 | Dynamic Type | 光學尺寸規則（DISPLAY_OPTICAL_MIN_SIZE、CJK 0.97） | `typography.rs` |
 | SF Pro 光學字重 | `soften_weight` / `cjk_effective_weight` | `typography.rs` |
 | Hero 字距（−0.02em） | `tracking_for_size` 28–36 帶 | `typography.rs` |
