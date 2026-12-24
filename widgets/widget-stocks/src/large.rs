@@ -15,7 +15,7 @@ use super::{
 
 /// 大卡片內容的高度 (DIP)。
 const CONTENT_HEIGHT: f32 = 304.0;
-/// 標題列與其下的間距。
+/// 標題列或頁尾，與相鄰內容的間距。
 const TITLE_DIP: f32 = 26.0;
 /// 清單各區之間的距離：六檔有走勢線時剛好放得下。
 const LIST_GAP: f32 = 6.0;
@@ -180,32 +180,32 @@ impl StocksWidget {
         live.then_some("交易中")
     }
 
-    /// 4×4 清單：標題列（含更新時間）、摘要、全部股票。
+    /// 4×4 清單：摘要、全部股票，左下角是更新時間。不另寫標題，走勢的期間與更新按鈕放在頁尾，
+    /// 六檔有走勢線或三檔有明細時才都放得下。
     fn large_list(&self, now_ms: u64) -> UiNode {
         let detailed = self.entries.len() <= DETAILED_ROWS && !self.is_empty();
-        let mut title = vec![
-            text_node("股市", 13.0, 600, SemanticColor::Secondary, false),
-            self.status_node(now_ms),
-            UiNode::Spacer,
-        ];
-        title.extend(Self::detailed_period(&self.entries, detailed));
-        title.push(self.refresh.button());
-        let mut children = vec![row(8.0, title)];
         let entries = &self.entries;
-        if detailed {
-            children.extend(self.detailed_rows(entries, now_ms));
-            return card(children, 8.0, false);
-        }
+        let summary = self.summary().filter(|_| !detailed);
+        let mut footer = vec![self.status_node(now_ms), UiNode::Spacer];
+        let mut children = Vec::new();
         let mut available = CONTENT_HEIGHT - TITLE_DIP;
-        if let Some(summary) = self.summary() {
+        if let Some(summary) = summary {
             children.extend([summary, DIVIDER]);
             available -= 50.0;
+        }
+        footer.extend(Self::detailed_period(entries, detailed));
+        footer.push(self.refresh.button());
+        if detailed {
+            children.extend(self.detailed_rows(entries, now_ms));
+            children.push(row(8.0, footer));
+            return card(children, 8.0, false);
         }
         if entries.len() > CHART_ROWS {
             children.push(self.line_rows(entries, available, now_ms));
         } else {
             children.push(self.chart_rows(entries, true, now_ms));
         }
+        children.push(row(8.0, footer));
         card(children, LIST_GAP, false)
     }
 
@@ -408,7 +408,7 @@ impl StocksWidget {
                 extremes.map(|(_, low)| low).filter(|p| *p < 0.0),
             ),
             (quote.time_s > 0)
-                .then(|| detail_row("報價時間", self.format_local_time(quote.time_s, now_ms))),
+                .then(|| detail_row("報價", self.format_local_time(quote.time_s, now_ms))),
         ];
         rows.into_iter().flatten().take(limit).collect()
     }
@@ -667,7 +667,7 @@ impl StocksWidget {
         column(gap, rows.collect())
     }
 
-    /// 每檔列明細時沒有欄首，走勢期間寫在標題列。
+    /// 每檔列明細時沒有欄首，走勢期間寫在標題列（4×4 是頁尾）。
     fn detailed_period(entries: &[Entry], detailed: bool) -> Option<UiNode> {
         (detailed && entries.iter().any(Self::has_spark)).then(period_caption)
     }

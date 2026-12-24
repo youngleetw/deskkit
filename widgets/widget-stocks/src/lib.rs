@@ -1597,6 +1597,34 @@ stocks_live_state = {LIVE}"
         }
     }
 
+    /// 1×2、2×1 的過期提示不是單獨一個日期；4×4 清單的更新時間和其他版面一樣在左下角。
+    #[test]
+    fn stale_quotes_are_explained_on_slim_and_large_cards() {
+        let render_at = |symbols: &str, size: WidgetSize| {
+            let w = widget_with(&format!("symbols = {symbols}\nstocks_live_state = {LIVE}"));
+            let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            ctx.timestamp_ms = NOW_MS + 8 * 86_400_000;
+            texts(&w.on_render_flat(&ctx))
+        };
+        let narrow = render_at("2330", WidgetSize::Narrow1x2);
+        assert!(narrow.iter().any(|t| t == "8 天前"), "{narrow:?}");
+        let short = render_at("2330", WidgetSize::Short2x1);
+        assert!(short.iter().any(|t| t == "12/10 報價"), "{short:?}");
+        for nodes in [&narrow, &short] {
+            assert!(!nodes.iter().any(|t| t == "12/10"));
+        }
+        let large = render_at("2330,AAPL", WidgetSize::Large4x4);
+        assert!(
+            large
+                .iter()
+                .rev()
+                .take(2)
+                .any(|t| t.ends_with("已 8 天未更新")),
+            "{large:?}"
+        );
+        assert!(!large.iter().any(|t| t == "報價時間"));
+    }
+
     /// 2×2 沒有更新時間列：報價過期時只在漲跌同列末尾加 12 DIP 警示色報價日期（唯一的過期提示，
     /// 代號列不再加圓點）；未過期時不出現。
     #[test]

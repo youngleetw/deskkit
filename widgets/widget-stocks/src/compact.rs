@@ -169,6 +169,9 @@ impl StocksWidget {
         if let Some(note) = self.refresh.note() {
             return Some((note.to_string(), SemanticColor::Secondary));
         }
+        if let Some(date) = self.stale_date(now_ms) {
+            return Some((format!("{date} 報價"), SemanticColor::Warning));
+        }
         self.small_mark(first, now_ms).or_else(|| {
             self.outdated_since(first).map(|at| {
                 (
@@ -177,6 +180,12 @@ impl StocksWidget {
                 )
             })
         })
+    }
+
+    /// 過期報價的新舊，例如「4 天前」。
+    fn stale_age(&self, now_ms: u64) -> String {
+        let days = self.last_ok_s.map_or(1, |at| self.stale_days(at, now_ms));
+        format!("{days} 天前")
     }
 
     /// 1×2 頂端兩行：代號（指數為四個字以內的中文名稱，否則英文代碼）與放得下的名稱。
@@ -229,6 +238,10 @@ impl StocksWidget {
             return card(CARD_PADDING_SLIM_DIP, 0.0, children);
         }
         match self.slim_mark(first, now_ms) {
+            // 「12/10 報價」放不下，單獨的日期看不出意思
+            Some((_, SemanticColor::Warning)) => {
+                children.push(small(&self.stale_age(now_ms), SemanticColor::Warning));
+            }
             // 只有時間放得下
             Some((mark, color)) => {
                 let mark = mark.strip_suffix(" 報價").unwrap_or(&mark);
@@ -266,6 +279,15 @@ impl StocksWidget {
             None
         } else {
             self.slim_mark(first, now_ms)
+                .map(|(text, color)| {
+                    let symbol = text_width(&first.symbol, 13.0);
+                    let fits = symbol + 6.0 + text_width(&text, FONT_SECONDARY_MIN_DIP);
+                    if color == SemanticColor::Warning && fits > SHORT_WIDTH {
+                        (self.stale_age(now_ms), color)
+                    } else {
+                        (text, color)
+                    }
+                })
                 .map(|(text, color)| text_node(text, FONT_SECONDARY_MIN_DIP, 500, color, true))
         };
         let head = row(6.0, self.symbol_name_cells(first, 14, hint, now_ms));
