@@ -721,7 +721,8 @@ fn single_columns(card: Card, data: &PowerData, dev: &Device) -> Card {
     let others_dip = match others.len() {
         0 => 0.0,
         1 => RULE_DIP + HEADING_DIP + BLOCK_DIP,
-        _ => RULE_DIP + HEADING_DIP + 2.0 * ROOMY_DIP,
+        // 至少列出三台；細節比裝置先省略
+        n => RULE_DIP + HEADING_DIP + 4.0 + row_count(n.min(3)) * (ROOMY_DIP + ROW_GAP_DIP),
     };
     let rows = rows_in(space - others_dip - RULE_DIP, LINE_DIP, own.len());
     if rows > 0 {
