@@ -69,6 +69,7 @@ use crate::{ButtonVisualState, RenderError, RenderPacket};
 mod bench_surface;
 mod control_paint;
 mod motion;
+mod photo_paint;
 mod text_layer;
 mod tile_paint;
 
@@ -196,6 +197,8 @@ pub struct PaintResourceCache {
     fitted_sizes: std::cell::RefCell<HashMap<FitKey, f32>>,
     /// 圖示磚點陣圖示的 GPU 點陣圖快取（見 `tile_paint`）
     tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
+    /// 相簿照片的 GPU 點陣圖快取（見 `photo_paint`）
+    photo_bitmaps: std::cell::RefCell<photo_paint::PhotoBitmapCache>,
 }
 
 /// [`fit_custom_font_size`] 的快取鍵。
@@ -294,7 +297,13 @@ impl PaintResourceCache {
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
+            photo_bitmaps: std::cell::RefCell::new(photo_paint::PhotoBitmapCache::default()),
         }
+    }
+
+    /// 釋放已經沒有卡片使用的照片點陣圖（卡片移除、收起或換掉資料夾之後）。
+    pub fn trim_photos(&mut self) {
+        self.photo_bitmaps.borrow_mut().evict_stale();
     }
 
     /// 重新載入使用者免安裝字型檔並清空文字格式快取，使新匯入或刪除的字型立即於下一幀生效。
@@ -1883,7 +1892,12 @@ fn frame_look(
     let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
     let card = card_palette(packet, wallpaper, resources.held.card);
     let mut held = std::mem::take(&mut resources.held);
-    let blocks = block_looks(packet, wallpaper, &card, primitives, &mut held);
+    // 照片蓋住玻璃：字色看照片，不看桌布
+    let blocks = if photo_paint::PhotoScene::new(primitives).is_some() {
+        None
+    } else {
+        block_looks(packet, wallpaper, &card, primitives, &mut held)
+    };
     resources.held = held;
     FrameLook { card, blocks }
 }
@@ -2111,6 +2125,21 @@ unsafe fn draw_part(
                 std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
                 ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
             }
+            let photo_scene = photo_paint::PhotoScene::new(primitives);
+            let photos = packet.photos.as_deref();
+            if let Some(scene) = photo_scene.as_ref().filter(|_| backdrop) {
+                let caption = primitives
+                    .iter()
+                    .find(|p| matches!(p.kind, PrimitiveKind::Text { .. }));
+                let drawn = scene.draw(ctx, resources, packet, &palette, &card_shape, caption);
+                if let Err(e) = drawn {
+                    if content_layer {
+                        ctx.SetTransform(&raw const content_base);
+                        ctx.PopLayer();
+                    }
+                    return Err(e);
+                }
+            }
             let only_air = std::cell::Cell::new(false);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
                 for (at, primitive) in primitives.iter().enumerate() {
@@ -2131,12 +2160,49 @@ unsafe fn draw_part(
                     if let (Some(inks), Some((_, dark))) = (&resources.inks, own) {
                         resources.ink = Some(inks[usize::from(*dark)].clone());
                     }
+                    let mut palette = own.map_or(palette, |(palette, _)| *palette);
+                    if let Some(scene) = &photo_scene {
+                        let y = scene.luma_behind(photos, primitive).unwrap_or(0.5);
+                        match &primitive.kind {
+                            // 照片已經畫在底下
+                            PrimitiveKind::Image { asset_id, .. }
+                                if asset_id.starts_with("photo:") =>
+                            {
+                                continue;
+                            }
+                            PrimitiveKind::Button {
+                                action_id, label, ..
+                            } if label.is_empty() => {
+                                let state = button_visual_state(&packet.button_states, action_id);
+                                let hover = packet.card_hover;
+                                photo_paint::draw_key(
+                                    target, gpu, resources, &palette, primitive, y, state, hover,
+                                )?;
+                                continue;
+                            }
+                            PrimitiveKind::Text { .. } if palette.high_contrast => {
+                                photo_paint::draw_text_plate(
+                                    target, gpu, resources, &palette, primitive,
+                                )?;
+                            }
+                            _ => {}
+                        }
+                        palette = photo_paint::text_palette(&palette, y);
+                    } else if let PrimitiveKind::Button { icon, .. } = &primitive.kind {
+                        if crate::icons::is_hover_only(icon.as_deref()) {
+                            if packet.card_hover <= 0.004 {
+                                continue;
+                            }
+                            let shown = packet.card_hover.min(1.0);
+                            palette = photo_paint::hover_palette(&palette, shown);
+                        }
+                    }
                     draw_primitive(
                         target,
                         gpu,
                         resources,
                         primitive,
-                        own.map_or(&palette, |(palette, _)| palette),
+                        &palette,
                         &packet.button_states,
                         packet.tile_images.as_deref(),
                     )?;
@@ -3066,6 +3132,8 @@ unsafe fn draw_primitive(
                     )?;
                 }
             }
+            // 只占位置的照片（`:probe`），或照片卡片以外的繪製路徑
+            PrimitiveKind::Image { asset_id, .. } if asset_id.starts_with("photo:") => {}
             PrimitiveKind::Image {
                 asset_id,
                 corner_radius,

@@ -91,7 +91,7 @@ fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn push_notice(notice: LauncherNotice) {
+pub fn push_notice(notice: LauncherNotice) {
     let mut state = shared();
     // 連點同一個壞掉的項目時只留最後一則
     state.notices.retain(|n| n.widget_id != notice.widget_id);

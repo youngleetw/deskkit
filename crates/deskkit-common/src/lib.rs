@@ -98,6 +98,9 @@ pub mod ui_copy;
 /// Windows 系統偏好（強調色、減少動態、文字大小）的快取與純邏輯（`FP-23`）。
 pub mod system_prefs;
 
+/// 相簿的照片資料夾規則。
+pub mod photo_folder;
+
 /// 啟動器小工具的項目格式、目標驗證與分類（小工具與宿主共用；檔案系統檢查僅於原生宿主編譯）。
 pub mod launcher;
 
@@ -2701,6 +2704,8 @@ pub enum ConfigPresentation {
     AccountSource,
     /// 可增減的項目清單（`text`）；細節由 [`WidgetConfigField::list`] 指定
     List,
+    /// 資料夾選擇列（`text`，必須同時寫 `host_only = true`）：顯示路徑與「選擇資料夾…」按鈕
+    Folder,
 }
 
 /// 分段控制最多容納的選項數。
@@ -2778,6 +2783,9 @@ pub struct WidgetConfigField {
     /// 只限 `choice`，最多列出 [`MAX_MENU_SETTINGS`] 個
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub menu: bool,
+    /// 為 `true` 時值只留在宿主：照常儲存並顯示在管理中心，但不會出現在傳給小工具的設定字串
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_only: bool,
 }
 
 impl WidgetConfigField {
@@ -2812,6 +2820,10 @@ impl WidgetConfigField {
             ConfigPresentation::Stepper => self.field_type == ConfigFieldType::Number,
             ConfigPresentation::Text | ConfigPresentation::List => {
                 self.field_type == ConfigFieldType::Text
+            }
+            // 路徑含使用者名稱：只有宿主自己讀的欄位才能用資料夾選擇列
+            ConfigPresentation::Folder => {
+                self.field_type == ConfigFieldType::Text && self.host_only
             }
             ConfigPresentation::AccountSource => self.field_type != ConfigFieldType::Number,
         };
