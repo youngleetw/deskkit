@@ -455,6 +455,8 @@ impl GalleryDrop {
             known_revision: picture.revision,
             unchanged: false,
             result: None,
+            may_defer: false,
+            deferred: false,
             pending: false,
         })
     }

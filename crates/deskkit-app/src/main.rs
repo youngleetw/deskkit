@@ -31,6 +31,7 @@ mod launcher_host;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
+mod manager_bench;
 mod notifications;
 mod package_file;
 mod package_migration;
@@ -2420,7 +2421,11 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     }
 
     if opts.bench_thumbnails {
-        return thumb_bench::run(opts, &registry);
+        return if manager_bench::wanted(opts) {
+            manager_bench::run(opts, &registry)
+        } else {
+            thumb_bench::run(opts, &registry)
+        };
     }
 
     run_live_desktop_host(opts, process_started)
@@ -5317,6 +5322,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         if let Some(th) = thumb_host.take() {
                             let stats = th.stats();
                             drop(th);
+                            wasm_host.release_preview_components();
                             sync_telemetry_worker(&worker, &widgets);
                             tracing::info!(
                                 rendered = stats.rendered,
@@ -6775,6 +6781,9 @@ fn log_thumbnail_stats(
         sandbox_renders = counts.rendered,
         unchanged = counts.unchanged,
         sandbox_loads = counts.sandbox_loads,
+        longest_load_ms = counts.longest_load.as_millis(),
+        longest_content_ms = counts.longest_content.as_millis(),
+        longest_raster_ms = counts.longest_raster.as_millis(),
         gpu_bitmaps = stats.gpu_bitmaps,
         gpu_kib = stats.gpu_bytes / 1024,
         cached = stats.cached,

@@ -568,6 +568,8 @@ pub struct WasmComponentHost {
     limits: SandboxLimits,
     data_root: Option<PathBuf>,
     component_cache: Mutex<HashMap<ComponentCacheKey, Component>>,
+    /// 預覽載入、不在桌面上的元件：同一套件的各種內容共用，預覽結束時整組釋放
+    preview_components: Mutex<HashMap<ComponentCacheKey, Component>>,
     /// 允許反序列化的 `.cwasm`（`(widget-id, .cwasm SHA-256, manifest SHA-256)`）；預設為空，即拒絕所有 `.cwasm`
     trusted: Mutex<TrustedArtifacts>,
     epoch_gate: Arc<EpochGate>,
@@ -672,6 +674,16 @@ impl WasmComponentHost {
     pub fn evict_widget(&self, widget_id: &str) {
         if let Ok(mut guard) = self.component_cache.lock() {
             guard.retain(|(id, _), _| id != widget_id);
+        }
+        if let Ok(mut guard) = self.preview_components.lock() {
+            guard.retain(|(id, _), _| id != widget_id);
+        }
+    }
+
+    /// 釋放預覽共用的元件（管理中心關閉、預覽沙盒都放掉之後呼叫）。
+    pub fn release_preview_components(&self) {
+        if let Ok(mut guard) = self.preview_components.lock() {
+            guard.clear();
         }
     }
 
@@ -806,6 +818,7 @@ impl WasmComponentHost {
             limits,
             data_root,
             component_cache: Mutex::new(HashMap::new()),
+            preview_components: Mutex::new(HashMap::new()),
             trusted: Mutex::new(TrustedArtifacts::new()),
             epoch_gate,
             epoch_thread,
@@ -980,7 +993,8 @@ impl WasmComponentHost {
     /// 暫時性的實例（小工具庫縮圖等用完即丟的預覽，`FP-15`）：與桌面實例共用同一個引擎、Linker
     /// 與元件快取（快取命中時不再反序列化），但
     /// - KV 與隔離檔案**一律只在記憶體**，不讀寫小工具在磁碟上的資料；
-    /// - 快取未命中時反序列化的元件**不放進共用快取**：實例釋放後程式碼頁隨之歸還，
+    /// - 快取未命中時反序列化的元件**不放進共用快取**，只在預覽期間共用：
+    ///   [`Self::release_preview_components`] 之後程式碼頁隨實例歸還，
     ///   不會因為開過一次小工具庫就讓常駐記憶體多出沒在桌面上的小工具。
     ///
     /// 信任驗證與 [`Self::instantiate_precompiled_cached`] 完全相同（每次都比對 `.cwasm` 與 Manifest 雜湊）。
@@ -1045,7 +1059,12 @@ impl WasmComponentHost {
             .component_cache
             .lock()
             .ok()
-            .and_then(|guard| guard.get(&key).cloned());
+            .and_then(|guard| guard.get(&key).cloned())
+            .or_else(|| {
+                (mode == InstanceMode::Ephemeral)
+                    .then(|| self.preview_components.lock().ok()?.get(&key).cloned())
+                    .flatten()
+            });
         if let Some(component) = cached {
             return self.instantiate_loaded_component(
                 manifest,
@@ -1078,10 +1097,12 @@ impl WasmComponentHost {
             storage_key,
             mode,
         )?;
-        if mode == InstanceMode::Resident {
-            if let Ok(mut guard) = self.component_cache.lock() {
-                guard.insert(key, component);
-            }
+        let cache = match mode {
+            InstanceMode::Resident => &self.component_cache,
+            InstanceMode::Ephemeral => &self.preview_components,
+        };
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, component);
         }
         Ok(widget)
     }

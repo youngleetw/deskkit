@@ -29,6 +29,7 @@ use super::gallery::{
     THUMB_SCALE, ThumbKey, ThumbLookup, ThumbState,
 };
 use super::ia;
+use super::retained::{CardFrame, culled};
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
     ManagerUiState, PageCtx, SYS_NAV_LABELS, SpringVal, button_width, compute_max_content_scroll,
@@ -84,6 +85,8 @@ pub struct ThumbWant {
     pub mode: Option<String>,
     /// 相對於捲動視窗的位置（看得見的先做、較遠的不做）
     pub priority: gallery::ThumbPriority,
+    /// 卡片中央在視窗中的高度（DIP；由近到遠備好較遠的卡片）
+    pub center: f32,
 }
 
 /// 高對比系統色攤平成數列（外觀摘要用）。
@@ -781,6 +784,12 @@ pub unsafe fn paint_tab_gallery(
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
         let list_res = paint_gallery_list(&list_page, ui, list_clip);
+        ui.frame.list = Some(D2D_RECT_F {
+            left: page.x0 - 8.0,
+            top: list_clip,
+            right: page.x1 + 8.0,
+            bottom: ui.window_height_dip,
+        });
         ctx.PopAxisAlignedClip();
         let list_end = list_res?;
 
@@ -1258,7 +1267,9 @@ unsafe fn paint_cells(
     unsafe {
         let mut pictures = Vec::new();
         for cell in cells.iter().filter(|cell| shown(cell.tile.frame)) {
-            draw_group_card(page.ctx, rect(cell.tile.frame), page.colors)?;
+            if !culled(&rect(cell.tile.frame)) {
+                draw_group_card(page.ctx, rect(cell.tile.frame), page.colors)?;
+            }
             let mode = cell.content.mode.as_deref();
             let id = ui.shelf_card_id(cell.content.widget, mode, cell.size);
             let layer = id
@@ -1271,7 +1282,14 @@ unsafe fn paint_cells(
             let mode = cell.content.mode.as_deref();
             if let Some(key) = thumb_key(ui, cell.content.widget, cell.size, mode) {
                 let tile = &cell.tile;
-                draw_thumbnail(page, ui, &key, tile.picture, tile.scale, id.as_ref())?;
+                let widget = cell.content.widget;
+                let (frame, picture) = (rect(tile.frame), rect(tile.picture));
+                let card = CardFrame::new(key.clone(), id.clone(), widget, frame, picture);
+                let skip = culled(&card.reach);
+                ui.frame.cards.push(card);
+                if !skip {
+                    draw_thumbnail(page, ui, &key, tile.picture, tile.scale, id.as_ref())?;
+                }
             }
         }
         for cell in cells {
@@ -1369,6 +1387,7 @@ unsafe fn paint_cell_labels(
             size,
             mode: mode.clone(),
             priority: gallery::thumb_priority(top, bottom, list_clip, ui.window_height_dip),
+            center: f32::midpoint(top, bottom),
         });
     }
     let open = HitId::ShelfOpen(w, mode.clone());
@@ -1797,6 +1816,7 @@ pub unsafe fn paint_detail_preview(
                 size: entry.selected_size,
                 mode: None,
                 priority: gallery::ThumbPriority::Visible,
+                center: f32::midpoint(card.top, card.bottom),
             });
             draw_thumbnail(page, ui, &key, card, scale, None)?;
         }
