@@ -847,3 +847,132 @@ fn unknown_charging_is_left_out() {
     }
     assert!(seen, "知道的時候會寫");
 }
+
+// ---- 低電量通知 ----
+
+/// 這批讀數送出的通知：`(標題, 內文)`。
+fn alerts(widget: &mut PowerWidget, batch: &MaskedTelemetryBatch) -> Vec<(String, String)> {
+    use deskkit_sdk::notify_stub::{NotifyCall, take_notify_calls};
+    let _ = take_notify_calls();
+    widget.on_telemetry(batch);
+    take_notify_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            NotifyCall::Notify(n) => Some((n.title, n.body)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_low_device_is_announced_once_per_discharge() {
+    let mut w = PowerWidget::default();
+    w.on_init("").expect("init");
+    let mut sent = Vec::new();
+    for (percent, charging) in [
+        (20, false),
+        (14, false),
+        (13, false),
+        (13, true),
+        (14, false),
+        // 門檻附近的起伏不算充過電
+        (18, false),
+        (14, false),
+        (24, false),
+        (15, false),
+        // 換電池：高出門檻 10 個百分點
+        (25, false),
+        (15, false),
+    ] {
+        let batch = batch(None, vec![device("MX Master", percent, charging)]);
+        sent.push(alerts(&mut w, &batch).len());
+    }
+    assert_eq!(sent, [0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+    let mut w = PowerWidget::default();
+    w.on_init("").expect("init");
+    assert_eq!(
+        alerts(&mut w, &batch(None, vec![device("MX Master", 14, false)])),
+        [(
+            "MX Master 電量偏低".to_string(),
+            "剩下 14%，記得充電。".to_string()
+        )]
+    );
+}
+
+#[test]
+fn old_readings_charging_devices_and_the_switch_stay_quiet() {
+    let old = |percent| WirelessDeviceBattery {
+        details: Some(WirelessBatteryDetails {
+            old_since_ms: Some(1),
+            ..WirelessBatteryDetails::default()
+        }),
+        ..device("耳機", percent, false)
+    };
+    let mut stale = batch(None, vec![old(5)]);
+    stale.timestamp_ms = 3 * 3_600_000;
+    assert!(
+        stale
+            .wireless_devices
+            .as_ref()
+            .is_some_and(|d| d[0].age_secs(stale.timestamp_ms).is_some())
+    );
+    let mut w = PowerWidget::default();
+    w.on_init("").expect("init");
+    assert_eq!(alerts(&mut w, &stale), []);
+    assert_eq!(
+        alerts(&mut w, &batch(None, vec![device("耳機", 5, true)])),
+        []
+    );
+    // 已經通知過，之後的舊讀數（電量較高）不代表充過電
+    assert_eq!(
+        alerts(&mut w, &batch(None, vec![device("耳機", 5, false)])).len(),
+        1
+    );
+    let mut high = batch(None, vec![old(90)]);
+    high.timestamp_ms = stale.timestamp_ms;
+    assert_eq!(alerts(&mut w, &high), []);
+    assert_eq!(
+        alerts(&mut w, &batch(None, vec![device("耳機", 5, false)])),
+        []
+    );
+    // 關閉開關：不通知；打開後電量仍低才通知
+    let mut w = PowerWidget::default();
+    w.on_init("low_battery_notify = false").expect("init");
+    let low = batch(Some(9), vec![]);
+    let mut low_host = low.clone();
+    if let Some(b) = &mut low_host.battery {
+        b.ac_powered = false;
+    }
+    assert_eq!(alerts(&mut w, &low_host), []);
+    w.on_config_changed("low_battery_notify = true")
+        .expect("config");
+    assert_eq!(
+        alerts(&mut w, &low_host),
+        [(
+            "本機電量偏低".to_string(),
+            "剩下 9%，記得充電。".to_string()
+        )]
+    );
+}
+
+/// 只通知這張卡片會顯示的裝置；重新載入後不再通知同一次。
+#[test]
+fn only_devices_on_the_card_are_announced_and_reloads_remember() {
+    let two = batch(None, vec![device("A", 8, false), device("B", 9, false)]);
+    for (config, count) in [
+        ("mode = multi-device", 2),
+        ("mode = multi-device\nshow_wireless = false", 0),
+        ("mode = single-device", 2),
+        ("mode = single-device\ndevice_keyword = B", 1),
+        ("mode = single-device\ntarget_mode = slot_1", 1),
+        ("mode = multi-device\nlow_battery_warn = 5", 0),
+    ] {
+        let mut w = PowerWidget::default();
+        w.on_init(config).expect("init");
+        assert_eq!(alerts(&mut w, &two).len(), count, "{config}");
+    }
+    let mut again = PowerWidget::default();
+    again.on_init("").expect("init");
+    again.alerts.restore("mouse|A\nmouse|B");
+    assert_eq!(alerts(&mut again, &two), []);
+}

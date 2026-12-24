@@ -57,7 +57,7 @@ impl Settings {
     }
 
     /// 要顯示的裝置，電量低者優先；電量相同時本機在前，其餘維持宿主的順序。
-    fn devices(&self, data: &PowerData) -> Vec<Device> {
+    pub fn devices(&self, data: &PowerData) -> Vec<Device> {
         let host = data.host().filter(|_| self.include_host);
         let wireless = data.wireless().filter(|_| self.show_wireless);
         let mut devices: Vec<Device> = host.into_iter().chain(wireless).collect();

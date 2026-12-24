@@ -248,6 +248,11 @@ impl Device {
         Some(lines.iter().find(|l| fits(l)).unwrap_or(tight).clone())
     }
 
+    /// 電量的精確程度。
+    pub const fn precision(&self) -> BatteryPrecision {
+        self.precision
+    }
+
     /// 來源回報的不是實測百分比時的說明。
     pub const fn precision_note(&self) -> Option<&'static str> {
         match self.precision {

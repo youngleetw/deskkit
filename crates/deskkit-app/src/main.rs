@@ -8839,6 +8839,7 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     const LAUNCHER: &str = "com.deskkit.launcher";
     const STOCKS: &str = "com.deskkit.stocks";
     const TIME: &str = "com.deskkit.time";
+    const POWER: &str = "com.deskkit.power";
     let typed =
         |name: &str, text: &str| ManagerPreviewList::Add(name.to_string(), text.to_string());
     let page = (820.0, 760.0);
@@ -8878,6 +8879,8 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         (TIME, false, Some(typed("", "")), page, 330.0, dark, "cities_add_dark"),
         (TIME, false, None, page, 560.0, light, "event_reminder_light"),
         (TIME, false, None, page, 560.0, dark, "event_reminder_dark"),
+        (POWER, false, None, page, 9_999.0, light, "low_battery_light"),
+        (POWER, false, None, page, 9_999.0, dark, "low_battery_dark"),
     ];
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (id, pinned, list, window, scroll, theme, name) in rows {
@@ -8926,6 +8929,7 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             window_size_dip: Some(window),
             content_scroll: scroll,
             list,
+            advanced_open: id == POWER,
             open_dropdown: (reminder && theme == dark).then(|| "event_reminder".to_string()),
             ..ManagerPreviewOverlay::default()
         };
