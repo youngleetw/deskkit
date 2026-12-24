@@ -36,8 +36,8 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -66,6 +66,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
+mod motion;
 mod text_layer;
 mod tile_paint;
 
@@ -177,6 +178,8 @@ pub struct PaintResourceCache {
     held: InkMemory,
     /// 透明卡片上，目前這個圓環下方標籤的配色與字色（可與圓環不同）
     caption: Option<(ThemePalette, bool)>,
+    /// 接下來這段文字開頭的 ▲▼ 用的顏色（數字已經改用一般字色時）
+    glyph: std::cell::Cell<Option<ColorRgba>>,
     /// 量測對比時只畫背景與文字陰影，不畫內容
     hide_content: std::cell::Cell<bool>,
     /// 透明卡片底下要自己畫上的清楚桌布（只有管理中心的預覽圖使用）
@@ -280,6 +283,7 @@ impl PaintResourceCache {
             inks: None,
             held: InkMemory::default(),
             caption: None,
+            glyph: std::cell::Cell::new(None),
             hide_content: std::cell::Cell::new(false),
             under_glass: crate::wallpaper::SharpWallpapers::default(),
             text_layer: None,
@@ -565,6 +569,8 @@ pub struct WidgetSurface {
     motion: CompositionMotion,
     /// 這張卡片上一次選的字色，避免拖移時在門檻附近來回切換
     inks: InkMemory,
+    /// 數值或走勢圖動畫中才有：卡片不動的部分
+    still: Option<Box<motion::Still>>,
 }
 
 /// [`WidgetSurface`] 的 DirectComposition 動態支援（第一次使用時判斷，之後沿用）。
@@ -624,6 +630,7 @@ impl WidgetSurface {
                 height_px: h,
                 motion: CompositionMotion::Unknown,
                 inks: InkMemory::default(),
+                still: None,
             })
         }
     }
@@ -659,6 +666,7 @@ impl WidgetSurface {
                 .map_err(|e| classify_dx_error("SetContent(resize)", &e))?;
             let _ = &self.dcomp_target;
             self.dcomp_surface = new_surface;
+            self.still = None;
             self.width_px = w;
             self.height_px = h;
             Ok(())
@@ -743,6 +751,8 @@ impl WidgetSurface {
     /// 繪製單幀至 `IDCompositionSurface`（**不呼叫 `Commit()`**，由呼叫端畫完所有變動小工具後統一 `gpu.commit()`）。
     ///
     /// 回傳本幀排版後的 [`DrawPrimitive`] 清單（可供宿主快取按鈕座標進行點擊 Hit-Test）。
+    /// `moving` 為數值或走勢圖動畫中的節點索引（[`crate::WidgetAnimator::moving_nodes`]）：
+    /// 有的話不動的內容只畫一次，之後每一格只重畫會動的範圍；空的就整張重畫。
     ///
     /// # Errors
     /// 排版、Direct2D 繪製或裝置遺失時回傳 [`RenderError`]。
@@ -752,6 +762,7 @@ impl WidgetSurface {
         resources: &mut PaintResourceCache,
         packet: &RenderPacket,
         wallpaper: Option<&WallpaperBlurCache>,
+        moving: &[usize],
     ) -> Result<Vec<DrawPrimitive>, RenderError> {
         let measurer = DirectWriteMeasurer {
             dwrite: &gpu.dwrite_factory,
@@ -767,29 +778,68 @@ impl WidgetSurface {
             &measurer,
         )?;
 
+        // 字色的記憶屬於這個視窗：換入、畫完換回
+        std::mem::swap(&mut resources.held, &mut self.inks);
+        let drawn = self.draw_primitives(gpu, resources, packet, &primitives, wallpaper, moving);
+        std::mem::swap(&mut resources.held, &mut self.inks);
+        if drawn.is_err() {
+            self.still = None;
+        }
+        drawn.map(|()| primitives)
+    }
+
+    fn draw_primitives(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        resources: &mut PaintResourceCache,
+        packet: &RenderPacket,
+        primitives: &[DrawPrimitive],
+        wallpaper: Option<&WallpaperBlurCache>,
+        moving: &[usize],
+    ) -> Result<(), RenderError> {
+        let size = (self.width_px, self.height_px);
+        let (mut still, region) = motion::plan(
+            self.still.take(),
+            gpu,
+            resources,
+            packet,
+            primitives,
+            wallpaper,
+            moving,
+            size,
+        )?;
+
         let dpi_scale = packet.dpi_scale.max(0.5);
         let dpi = dpi_scale * 96.0;
         let mut offset = POINT::default();
+        let rect = region.map(|(rect, _)| rect);
 
         // SAFETY: `IDCompositionSurface::BeginDraw` 與 `EndDraw` 成對執行；回傳的 `ID2D1DeviceContext` 必須在 `EndDraw` 前釋放。
+        // 只更新一部分時，`rect` 在呼叫期間存活且位於表面之內（建立或換尺寸後的第一幀一定整張重畫）。
         unsafe {
             let ctx: ID2D1DeviceContext = self
                 .dcomp_surface
-                .BeginDraw(None, &raw mut offset)
+                .BeginDraw(rect.as_ref().map(std::ptr::from_ref), &raw mut offset)
                 .map_err(|e| classify_dx_error("IDCompositionSurface::BeginDraw", &e))?;
 
             ctx.SetDpi(dpi, dpi);
+            // 傳回的位移對應更新範圍的左上角
+            let (left, top) = rect.map_or((0, 0), |r| (r.left, r.top));
             #[allow(clippy::cast_precision_loss)]
-            let tx = (offset.x as f32) / dpi_scale;
+            let tx = ((offset.x - left) as f32) / dpi_scale;
             #[allow(clippy::cast_precision_loss)]
-            let ty = (offset.y as f32) / dpi_scale;
+            let ty = ((offset.y - top) as f32) / dpi_scale;
             ctx.SetTransform(&Matrix3x2::translation(tx, ty));
 
-            // 字色的記憶屬於這個視窗：換入、畫完換回
-            std::mem::swap(&mut resources.held, &mut self.inks);
-            let draw_res =
-                draw_packet_into_context(&ctx, gpu, resources, packet, &primitives, wallpaper);
-            std::mem::swap(&mut resources.held, &mut self.inks);
+            let area = region.map(|(_, area)| area);
+            let draw_res = match &mut still {
+                Some(still) => {
+                    still.paint(&ctx, gpu, resources, packet, primitives, wallpaper, area)
+                }
+                None => {
+                    draw_packet_into_context(&ctx, gpu, resources, packet, primitives, wallpaper)
+                }
+            };
 
             // 必須先 drop `ID2D1DeviceContext` 再呼叫 `IDCompositionSurface::EndDraw`
             drop(ctx);
@@ -801,8 +851,10 @@ impl WidgetSurface {
 
             draw_res?;
             end_res?;
-            Ok(primitives)
         }
+        // 動畫結束：不保留位圖
+        self.still = still.filter(|_| !moving.is_empty());
+        Ok(())
     }
 
     /// 繪製一幀桌面輕量提示（`FP-69`；**不呼叫 `Commit()`**）。表面尺寸應為提示本體加上
@@ -1455,6 +1507,7 @@ fn block_looks(
         })
     };
     // 每一組內容的範圍；圓環下方的標籤各自成組，接在後面
+    let mut statuses: Vec<[Option<glass::StatusSeen>; 3]> = vec![[None; 3]; blocks.ids.len()];
     let mut parts: Vec<Vec<DrawPrimitive>> = vec![Vec::new(); blocks.ids.len()];
     let mut ids: Vec<u64> = blocks.ids.iter().map(|id| u64::from(*id)).collect();
     let mut captions = Vec::new();
@@ -1464,6 +1517,20 @@ fn block_looks(
             matches!(p.kind, PrimitiveKind::Divider { .. }),
         ) {
             part.push(p.clone());
+        }
+        if let (Some(status), Some(rect), Some(wallpaper), Some(own)) = (
+            status_of(p),
+            behind(&inked(p)),
+            wallpaper,
+            statuses.get_mut(*block),
+        ) {
+            let seen = glass::status_seen(&look.toned, tone, status, |visit| {
+                wallpaper.grid().each(rect, visit);
+            });
+            if let Some(seen) = seen {
+                let slot = &mut own[status];
+                *slot = Some(slot.map_or(seen, |s| std::array::from_fn(|v| s[v].min(seen[v]))));
+            }
         }
         if let Some(rect) = caption_rect(p) {
             captions.push((at, parts.len()));
@@ -1475,18 +1542,27 @@ fn block_looks(
         .iter()
         .map(|part| {
             let (mut sum, mut weight) = ([0.0_f32; 3], 0.0_f32);
-            let seen = glass::seen(&look.toned, tone, |visit| {
-                let Some(wallpaper) = wallpaper else { return };
-                for rect in part.iter().filter_map(behind) {
-                    wallpaper.grid().each(rect, |cell, area| {
-                        for (total, v) in sum.iter_mut().zip([cell.r, cell.g, cell.b]) {
-                            *total += v * area;
-                        }
-                        weight += area;
-                        visit(cell, area);
-                    });
-                }
-            });
+            // 有文字的一組只看文字：每一段各自量，以最差的一段為準
+            let texts = part
+                .iter()
+                .any(|p| matches!(p.kind, PrimitiveKind::Text { .. }));
+            let seen = part
+                .iter()
+                .filter(|p| !texts || matches!(p.kind, PrimitiveKind::Text { .. }))
+                .filter_map(|p| {
+                    let rect = behind(&inked(p))?;
+                    let wallpaper = wallpaper?;
+                    glass::seen(&look.toned, tone, |visit| {
+                        wallpaper.grid().each(rect, |cell, area| {
+                            for (total, v) in sum.iter_mut().zip([cell.r, cell.g, cell.b]) {
+                                *total += v * area;
+                            }
+                            weight += area;
+                            visit(cell, area);
+                        });
+                    })
+                })
+                .reduce(glass::Seen::worse);
             let local = seen.map(|_| {
                 let [r, g, b] = sum.map(|total| total / weight);
                 ColorRgba::new(r, g, b, 1.0)
@@ -1495,7 +1571,13 @@ fn block_looks(
         })
         .collect();
     // 重複的幾列排成的一欄（與並排圓環的標籤）一起決定字色
-    let mut inks = vec![(card, 0.0_f32); parts.len()];
+    let mut inks = vec![
+        glass::Choice {
+            dark: card,
+            ..glass::Choice::default()
+        };
+        parts.len()
+    ];
     for column in crate::ink_blocks::columns(&parts, blocks.ids.len()) {
         let before: Option<Vec<bool>> = (held.card == Some(card))
             .then(|| {
@@ -1507,39 +1589,60 @@ fn block_looks(
             })
             .flatten();
         let members: Vec<_> = column.iter().map(|part| seen[*part].0).collect();
-        let chosen = glass::column_ink(tone, card, &members, before.as_deref());
+        let labels = column.iter().any(|part| *part >= blocks.ids.len());
+        let chosen = if labels {
+            glass::sibling_ink(card, &members, before.as_deref())
+        } else {
+            glass::column_ink(tone, card, &members, before.as_deref())
+        };
         // 同一欄的次要文字也一樣濃
         let firm = members
             .iter()
             .zip(&chosen)
             .filter_map(|(seen, dark)| seen.map(|s| s.firm(*dark)))
             .fold(0.0, f32::max);
-        for (part, dark) in column.into_iter().zip(chosen) {
-            inks[part] = (dark, firm);
+        for (part, dark) in column.iter().zip(&chosen) {
+            inks[*part].dark = *dark;
+            inks[*part].firm = firm;
+        }
+        // 同一欄的漲跌與狀態一起決定
+        let coloured: Vec<(usize, usize, (bool, glass::StatusSeen))> = column
+            .iter()
+            .filter_map(|part| Some((*part, statuses.get(*part)?)))
+            .flat_map(|(part, seen)| {
+                let dark = inks[part].dark;
+                seen.iter()
+                    .enumerate()
+                    .filter_map(move |(status, seen)| Some((part, status, (dark, (*seen)?))))
+            })
+            .collect();
+        let entries: Vec<_> = coloured.iter().map(|(.., entry)| *entry).collect();
+        for ((part, status, _), pick) in coloured.iter().zip(glass::status_picks(&entries)) {
+            inks[*part].status[*status] = Some(pick);
         }
     }
     let mut shadows = [None, None];
     let mut looks: Vec<(ThemePalette, bool)> = seen
         .iter()
         .zip(&inks)
-        .map(|((_, local), (dark, firm))| {
+        .map(|((_, local), choice)| {
             let (palette, shadow) = glass::apply_ink(
                 &look.toned,
                 packet.theme,
                 tone,
                 look.average,
                 local.or(look.average),
-                (*dark, *firm),
+                choice,
             );
-            shadows[usize::from(*dark)] = shadow;
-            (palette.apply_sonoma_fade(packet.sonoma_fade), *dark)
+            shadows[usize::from(choice.dark)] = shadow;
+            (palette.apply_sonoma_fade(packet.sonoma_fade), choice.dark)
         })
         .collect();
     *held = InkMemory {
         card: Some(card),
         inks: ids
             .into_iter()
-            .zip(inks.into_iter().map(|(dark, _)| dark))
+            .zip(inks.into_iter().map(|choice| choice.dark))
             .collect(),
     };
     let captions = captions
@@ -1553,6 +1656,42 @@ fn block_looks(
         captions,
         shadows,
     })
+}
+
+/// 用到成功、警告、危險色的文字與圖形：[`glass::status_seen`] 的編號。
+fn status_of(p: &DrawPrimitive) -> Option<usize> {
+    let (PrimitiveKind::Text { color, .. }
+    | PrimitiveKind::Sparkline { color, .. }
+    | PrimitiveKind::RingGauge { color, .. }
+    | PrimitiveKind::ArcGauge { color, .. }
+    | PrimitiveKind::ProgressBar { color, .. }) = &p.kind
+    else {
+        return None;
+    };
+    match color {
+        SemanticColor::Success => Some(0),
+        SemanticColor::Warning => Some(1),
+        SemanticColor::Danger => Some(2),
+        _ => None,
+    }
+}
+
+/// 文字真正著墨的範圍：排版給的寬度常常比字寬，靠左的字只看左邊那一段。其他原語原樣。
+fn inked(p: &DrawPrimitive) -> DrawPrimitive {
+    let mut out = DrawPrimitive {
+        kind: PrimitiveKind::Divider { vertical: false },
+        ..*p
+    };
+    if let PrimitiveKind::Text { content, size, .. } = &p.kind {
+        if !content.starts_with("[center]") && !content.starts_with("[today]") {
+            let em: f32 = content
+                .chars()
+                .map(|c| if c.is_ascii() { 0.6 } else { 1.05 })
+                .sum();
+            out.width = p.width.min(em * size);
+        }
+    }
+    out
 }
 
 /// 圓環下方保留給標籤的高度（DIP）。
@@ -1615,7 +1754,11 @@ fn card_palette(
         .and_then(|(wp, src)| wp.average_behind(src));
     let ink = glass::card_ink(&toned, tone, average, held);
     let palette = ink.map_or(toned, |dark| {
-        glass::apply_ink(&toned, packet.theme, tone, average, average, (dark, 0.0)).0
+        let choice = glass::Choice {
+            dark,
+            ..glass::Choice::default()
+        };
+        glass::apply_ink(&toned, packet.theme, tone, average, average, &choice).0
     });
     CardLook {
         palette: palette.apply_sonoma_fade(packet.sonoma_fade),
@@ -1670,7 +1813,9 @@ unsafe fn fill_shape_with_bitmap(
 }
 
 /// 單幀共用的小工具繪製主程序（同時服務實機 `IDCompositionSurface` 與 WARP 離屏快照）。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+///
+/// # Safety
+/// 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
 unsafe fn draw_packet_into_context(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpuDevice,
@@ -1679,11 +1824,80 @@ unsafe fn draw_packet_into_context(
     primitives: &[DrawPrimitive],
     wallpaper: Option<&WallpaperBlurCache>,
 ) -> Result<(), RenderError> {
+    let look = frame_look(resources, packet, primitives, wallpaper);
+    // SAFETY: 由呼叫端保證。
+    unsafe {
+        draw_part(
+            ctx,
+            gpu,
+            resources,
+            packet,
+            primitives,
+            wallpaper,
+            &look,
+            Part::All,
+        )
+    }
+}
+
+/// 這一幀的配色與字色。
+struct FrameLook {
+    card: CardLook,
+    blocks: Option<BlockLooks>,
+}
+
+/// 依後方的桌布決定配色與字色；上一次的字色由 [`PaintResourceCache::held`] 帶入並更新。
+fn frame_look(
+    resources: &mut PaintResourceCache,
+    packet: &RenderPacket,
+    primitives: &[DrawPrimitive],
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> FrameLook {
     let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
-    let look = card_palette(packet, wallpaper, resources.held.card);
+    let card = card_palette(packet, wallpaper, resources.held.card);
     let mut held = std::mem::take(&mut resources.held);
-    let blocks = block_looks(packet, wallpaper, &look, primitives, &mut held);
+    let blocks = block_looks(packet, wallpaper, &card, primitives, &mut held);
     resources.held = held;
+    FrameLook { card, blocks }
+}
+
+/// 要畫卡片的哪一部分；後兩種的旗標標出會動的原語。
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    All,
+    /// 會動的原語以外的全部
+    Still(&'a [bool]),
+    /// 只有會動的原語（畫在已經貼好的底圖上）
+    Moving(&'a [bool]),
+}
+
+impl Part<'_> {
+    fn draws(self, primitive: usize) -> bool {
+        match self {
+            Part::All => true,
+            Part::Still(moving) => !moving.get(primitive).copied().unwrap_or(false),
+            Part::Moving(moving) => moving.get(primitive).copied().unwrap_or(false),
+        }
+    }
+}
+
+/// 以決定好的配色畫出卡片的一部分。
+///
+/// # Safety
+/// 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn draw_part(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    packet: &RenderPacket,
+    primitives: &[DrawPrimitive],
+    wallpaper: Option<&WallpaperBlurCache>,
+    FrameLook { card: look, blocks }: &FrameLook,
+    part: Part<'_>,
+) -> Result<(), RenderError> {
+    let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
+    let backdrop = !matches!(part, Part::Moving(_));
     let (palette, src_rect) = (look.palette, look.src_rect);
     let blur_opacity = look.blur;
     {
@@ -1698,12 +1912,14 @@ unsafe fn draw_packet_into_context(
     unsafe {
         ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        ctx.Clear(Some(&D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        }));
+        if backdrop {
+            ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
 
         // 卡片原點內縮至外擴邊之內：四周透明區域供投影與拿起放大使用
         let outset = packet.outset_dip.max(0.0);
@@ -1764,7 +1980,7 @@ unsafe fn draw_packet_into_context(
 
             // 0. 沿超橢圓外形的真高斯模糊投影（`FP-166`）：依物理 DPI 執行 `CLSID_D2D1GaussianBlur`
             // 並以「外框扣除卡片超橢圓」幾何遮罩裁切，確保半透明卡片內部絕不滲入黑影
-            if outset > 1.0 && palette.shadow_alpha > 0.001 {
+            if backdrop && outset > 1.0 && palette.shadow_alpha > 0.001 {
                 let light_card =
                     palette.text_primary.r + palette.text_primary.g + palette.text_primary.b < 1.5;
                 draw_card_shadow(
@@ -1792,54 +2008,56 @@ unsafe fn draw_packet_into_context(
                 (CARD_CORNER_RADIUS_DIP - 1.0).max(1.0),
             )?;
 
-            // 1. 自模糊桌布毛玻璃底層（依螢幕座標精準裁切，並以卡片外形幾何遮罩）
-            let card_geometry: ID2D1Geometry = card_shape.clone().into();
-            let glass_tint = if let Some((wp, src_rect)) = wallpaper.zip(src_rect) {
-                // 完全透明時不畫：由 DirectComposition 直接透出桌面
-                let sharp = resources
-                    .under_glass
-                    .get(wp)
-                    .filter(|_| blur_opacity < 0.999);
-                if let Some(sharp) = sharp {
-                    let src = sharp.source_rect(&src_rect);
-                    fill_shape_with_bitmap(
-                        ctx,
-                        &card_geometry,
-                        card_rect,
-                        sharp.bitmap(),
-                        src,
-                        1.0,
-                    );
-                }
-                if blur_opacity > 0.001 {
-                    fill_shape_with_bitmap(
-                        ctx,
-                        &card_geometry,
-                        card_rect,
-                        wp.bitmap(),
-                        src_rect,
-                        blur_opacity,
-                    );
-                }
-                palette.surface_bg
-            } else if blur_opacity <= 0.001 {
-                palette.surface_bg
-            } else {
-                palette.surface_bg_fallback
-            };
+            if backdrop {
+                // 1. 自模糊桌布毛玻璃底層（依螢幕座標精準裁切，並以卡片外形幾何遮罩）
+                let card_geometry: ID2D1Geometry = card_shape.clone().into();
+                let glass_tint = if let Some((wp, src_rect)) = wallpaper.zip(src_rect) {
+                    // 完全透明時不畫：由 DirectComposition 直接透出桌面
+                    let sharp = resources
+                        .under_glass
+                        .get(wp)
+                        .filter(|_| blur_opacity < 0.999);
+                    if let Some(sharp) = sharp {
+                        let src = sharp.source_rect(&src_rect);
+                        fill_shape_with_bitmap(
+                            ctx,
+                            &card_geometry,
+                            card_rect,
+                            sharp.bitmap(),
+                            src,
+                            1.0,
+                        );
+                    }
+                    if blur_opacity > 0.001 {
+                        fill_shape_with_bitmap(
+                            ctx,
+                            &card_geometry,
+                            card_rect,
+                            wp.bitmap(),
+                            src_rect,
+                            blur_opacity,
+                        );
+                    }
+                    palette.surface_bg
+                } else if blur_opacity <= 0.001 {
+                    palette.surface_bg
+                } else {
+                    palette.surface_bg_fallback
+                };
 
-            // 2. 霧面材質著色層（單一均勻色，沒有鏡面高光）
-            let bg_brush = make_brush(ctx, glass_tint)?;
-            ctx.FillGeometry(&card_shape, &bg_brush, None);
+                // 2. 霧面材質著色層（單一均勻色，沒有鏡面高光）
+                let bg_brush = make_brush(ctx, glass_tint)?;
+                ctx.FillGeometry(&card_shape, &bg_brush, None);
 
-            // 3. 邊緣定義：外緣極淡陰影髮絲線（讓卡片在亮色桌布上仍有清晰輪廓）+ 內緣四周均勻的髮絲邊框
-            if palette.surface_edge_shadow.a > 0.001 {
-                let edge_brush = make_brush(ctx, palette.surface_edge_shadow)?;
-                ctx.DrawGeometry(&card_shape, &edge_brush, 1.0, None);
-            }
-            if palette.surface_border.a > 0.001 {
-                let border_brush = make_brush(ctx, palette.surface_border)?;
-                ctx.DrawGeometry(&rim_shape, &border_brush, 1.0, None);
+                // 3. 邊緣定義：外緣極淡陰影髮絲線（讓卡片在亮色桌布上仍有清晰輪廓）+ 內緣四周均勻的髮絲邊框
+                if palette.surface_edge_shadow.a > 0.001 {
+                    let edge_brush = make_brush(ctx, palette.surface_edge_shadow)?;
+                    ctx.DrawGeometry(&card_shape, &edge_brush, 1.0, None);
+                }
+                if palette.surface_border.a > 0.001 {
+                    let border_brush = make_brush(ctx, palette.surface_border)?;
+                    ctx.DrawGeometry(&rim_shape, &border_brush, 1.0, None);
+                }
             }
 
             // 4. 逐一繪製排版後的扁平原語；透明的卡片把文字合併成一層，整層只投一次陰影
@@ -1866,8 +2084,18 @@ unsafe fn draw_packet_into_context(
                 std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
                 ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
             }
+            let only_air = std::cell::Cell::new(false);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
                 for (at, primitive) in primitives.iter().enumerate() {
+                    // 散開的陰影一次投完整張卡片的文字，會動的也算在內
+                    let wanted = if only_air.get() {
+                        !motion::is_art(primitive)
+                    } else {
+                        part.draws(at)
+                    };
+                    if !wanted {
+                        continue;
+                    }
                     let own = blocks.as_ref().and_then(|b| b.palette(at));
                     resources.caption = blocks.as_ref().and_then(|b| {
                         let found = b.captions.iter().find(|(of, _)| *of == at);
@@ -1888,10 +2116,41 @@ unsafe fn draw_packet_into_context(
                 }
                 Ok(())
             };
-            let draw_result: Result<(), RenderError> = match blocks
+            let mut shadows = blocks.as_ref().map(|b| b.shadows);
+            if let (Some([light, dark]), Part::Moving(moving)) = (&mut shadows, part) {
+                // 只有圖形在動時不必動用文字層；仍經由同一種圖層畫，邊緣的像素才與整張重畫完全相同
+                let used = motion::inks_used(primitives, moving, |at| {
+                    let own = blocks.as_ref().and_then(|b| b.palette(at));
+                    own.map(|(_, dark)| *dark)
+                });
+                *light = light.take().filter(|_| used[0]);
+                *dark = dark.take().filter(|_| used[1]);
+            }
+            // 動畫中散開的陰影留在底圖上，每一格只畫會動的文字與它貼近字緣的陰影
+            let mut layers = text_layer::Layers::ALL;
+            match (&shadows, part) {
+                (Some(_), Part::Moving(moving)) => {
+                    layers.air = false;
+                    layers.bounds = motion::text_extent(primitives, moving);
+                }
+                (Some(shadows), Part::Still(moving))
+                    if motion::text_extent(primitives, moving).is_some() =>
+                {
+                    only_air.set(true);
+                    let air = text_layer::Layers {
+                        content: false,
+                        ..layers
+                    };
+                    let size = (packet.width_dip, packet.height_dip);
+                    text_layer::draw(ctx, gpu, resources, size, shadows, air, &mut content)?;
+                    only_air.set(false);
+                    layers.air = false;
+                }
+                _ => {}
+            }
+            let draw_result: Result<(), RenderError> = match shadows
                 .as_ref()
-                .map(|b| &b.shadows)
-                .filter(|s| s.iter().any(Option::is_some))
+                .filter(|s| !backdrop || s.iter().any(Option::is_some))
             {
                 Some(shadows) => text_layer::draw(
                     ctx,
@@ -1899,6 +2158,7 @@ unsafe fn draw_packet_into_context(
                     resources,
                     (packet.width_dip, packet.height_dip),
                     shadows,
+                    layers,
                     &mut content,
                 ),
                 None if resources.hide_content.get() => Ok(()),
@@ -1911,6 +2171,9 @@ unsafe fn draw_packet_into_context(
             }
             draw_result?;
 
+            if !backdrop {
+                return Ok(());
+            }
             // 5. Smart Stack：右側留白正中的頁碼圓點，以及拖移時「放開以疊成堆疊」提示膠囊
             if let Some(indicator) = packet.stack.indicator {
                 if indicator.total > 1 && indicator.alpha > 0.004 {
@@ -2032,6 +2295,8 @@ unsafe fn draw_primitive(
                 // `col` 給今日圓形徽章、行程色條等圖形；文字一律用 `text_col`（淺色卡面壓暗的語意色）
                 let col = palette.resolve_semantic(*color);
                 let text_col = palette.resolve_text_semantic(*color);
+                let glyph = palette.status_ink(*color).map(|ink| ink.glyph);
+                resources.glyph.set(glyph.filter(|g| *g != text_col));
                 if let Some(badge_text) = content.strip_prefix("[today]").map(str::trim) {
                     // Apple 行事曆今日紅色實心圓形徽章
                     // 直徑取字級的 1.9 倍（接近 Apple 行事曆的今日圓），但不超出格子
@@ -3471,6 +3736,9 @@ unsafe fn draw_sparkline_series(
     }
 }
 
+/// 相鄰兩點比這個距離（DIP）近時不必再用曲線連接。
+const DENSE_STEP: f32 = 1.5;
+
 /// 走勢圖的平滑曲線：單調三次插值，峰谷處切線為零（峰頂圓滑、沒有尖角），
 /// 各段保持單調，不會過衝出資料範圍（例如畫出低於零的值）。
 struct Curve<'a> {
@@ -3511,7 +3779,14 @@ impl Curve<'_> {
             } else {
                 sink.BeginFigure(first, D2D1_FIGURE_BEGIN_HOLLOW);
             }
-            for (pair, slope) in coords.windows(2).zip(tangents.windows(2)) {
+            // 滑動中的曲線已經取樣得很密，直接連線就夠平滑
+            #[allow(clippy::cast_precision_loss)]
+            let dense = last.X - first.X < DENSE_STEP * (coords.len() - 1) as f32;
+            if dense {
+                sink.AddLines(&coords[1..]);
+            }
+            let curved = if dense { &[] } else { coords };
+            for (pair, slope) in curved.windows(2).zip(tangents.windows(2)) {
                 let (p1, p2) = (pair[0], pair[1]);
                 let third = (p2.X - p1.X) / 3.0;
                 sink.AddBezier(&D2D1_BEZIER_SEGMENT {
@@ -3637,6 +3912,16 @@ unsafe fn draw_text(
         );
 
         let brush = make_brush(ctx, color)?;
+        if let (Some(glyph), Some('▲' | '▼')) = (resources.glyph.get(), content.chars().next())
+        {
+            let glyph = make_brush(ctx, glyph)?;
+            let first = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: 1,
+            };
+            // 設定失敗時整段用同一種顏色
+            let _ = layout.SetDrawingEffect(&glyph, first);
+        }
         ctx.DrawTextLayout(
             Vector2 {
                 X: rect.left,

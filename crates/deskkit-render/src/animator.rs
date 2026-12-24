@@ -218,6 +218,8 @@ pub struct WidgetAnimator {
     count_overrides: Vec<(usize, String)>,
     /// 本幀平移中的走勢圖：`(節點索引, 主、次線)`
     chart_overrides: Vec<(usize, [Vec<f32>; 2])>,
+    /// 本幀會動的節點索引（儀表、滾動數值、走勢圖）
+    moving: Vec<usize>,
     /// Smart Stack（`FP-31`）：拖移中的卡片正對準這張卡片（往下沉、變淡，表示「放開就疊上來」）
     stack_target: SmoothScalar,
     /// 拖移中的卡片顯示「放開以疊成堆疊」提示膠囊
@@ -296,6 +298,7 @@ impl WidgetAnimator {
             overrides: Vec::new(),
             count_overrides: Vec::new(),
             chart_overrides: Vec::new(),
+            moving: Vec::new(),
             stack_target: SmoothScalar::new(0.0),
             drop_hint: SmoothScalar::new(0.0),
             indicator_alpha: SmoothScalar::new(0.0),
@@ -792,7 +795,9 @@ impl WidgetAnimator {
                 chart_count += 1;
                 let secondary = secondary.as_deref().unwrap_or_default();
                 let chart = self.charts.entry(node.id).or_default();
-                let animate = entrance_live && !reduce_motion();
+                let animate = entrance_live
+                    && !reduce_motion()
+                    && !deskkit_common::system_prefs::plain_motion();
                 chart.update(*auto_scale, primary, secondary, now, animate);
                 if let Some(frame) = chart.frame(now) {
                     self.chart_overrides.push((idx, frame));
@@ -899,6 +904,13 @@ impl WidgetAnimator {
     /// 把本幀的儀表比例與滾動中的百分比文字回填到節點複本；回傳是否需要改用複本繪製。
     fn fill_scratch(&mut self, nodes: &[FlatUiNode]) -> bool {
         // 只有儀表仍在移動時才需要節點複本；`clone_into` 重用既有字串與陣列配置
+        self.moving.clear();
+        self.moving
+            .extend(self.overrides.iter().map(|(idx, _)| *idx));
+        self.moving
+            .extend(self.count_overrides.iter().map(|(idx, _)| *idx));
+        self.moving
+            .extend(self.chart_overrides.iter().map(|(idx, _)| *idx));
         let overridden = !self.overrides.is_empty()
             || !self.count_overrides.is_empty()
             || !self.chart_overrides.is_empty();
@@ -1030,10 +1042,37 @@ impl WidgetAnimator {
         }
         let live_val = entry.current_value();
         let formatted = shown.format_value(live_val);
+        if formatted == shown.raw && entry.progress.current > 0.9 {
+            // 顯示的數字已經到位：剩下的收斂看不出來，不再為它重畫
+            *entry = NumericSpring::settled(shown);
+            return false;
+        }
         if formatted != shown.raw {
             self.count_overrides.push((idx, formatted));
         }
         true
+    }
+
+    /// 最近一次 [`Self::advance`] 之後會動的節點索引：繪製端據此只重畫這幾個節點。
+    #[must_use]
+    pub fn moving_nodes(&self) -> &[usize] {
+        &self.moving
+    }
+
+    /// 這張卡片下一格的時間；靜止或鎖定垂直同步時為 `None`。
+    #[must_use]
+    pub fn next_step(&self) -> Option<Instant> {
+        (self.active && self.gauges_only).then(|| self.last_tick + GAUGE_STEP)
+    }
+
+    /// 現在該畫下一格：互動動畫每一幀都畫；數值與走勢圖以 [`GAUGE_STEP`] 為限，其他卡片以垂直同步
+    /// 步進時也不會跟著變快。相差不到半格的一起畫，好幾張卡片很快就會對齊在同一格。
+    #[must_use]
+    pub fn step_due(&self, now: Instant) -> bool {
+        self.active
+            && self
+                .next_step()
+                .is_none_or(|due| now + GAUGE_STEP / 2 >= due)
     }
 
     /// 是否需要以垂直同步步進：進行中的動畫不只有儀表彈簧（懸停、按壓、進場、拿起等）。

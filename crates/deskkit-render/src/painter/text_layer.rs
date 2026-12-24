@@ -153,19 +153,42 @@ impl TextLayer {
     }
 }
 
+/// 文字層要畫的部分；動畫中的卡片把不動與會動的分開畫（見 `motion`）。
+#[derive(Clone, Copy)]
+pub(super) struct Layers {
+    /// 散開的陰影
+    pub air: bool,
+    /// 貼近字緣的陰影、圖形與文字
+    pub content: bool,
+    /// 文字只在這個範圍內（卡片座標，DIP）；`None` 為整張卡片
+    pub bounds: Option<D2D_RECT_F>,
+}
+
+impl Layers {
+    pub(super) const ALL: Self = Self {
+        air: true,
+        content: true,
+        bounds: None,
+    };
+}
+
+/// 貼近字緣的陰影取樣最多到多遠（DIP）。
+const CONTACT_REACH: f32 = 4.0;
+
 /// 以「文字陰影 → 圖形 → 文字」的順序畫出卡片內容。`content` 以傳入的裝置內容畫圖形；
 /// 文字與圖示由 [`PaintResourceCache::ink`] 轉到文字層；`content` 畫每一組之前以 [`PaintResourceCache::inks`] 切換。
 /// `shadows` 為白字層與深墨字層的陰影，`None` 表示沒有這種字。
 ///
 /// # Safety
 /// `ctx` 必須位於有效的 `BeginDraw`/`EndDraw` 區間、只含縮放與位移的變換，且與 `gpu` 屬於同一個裝置。
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) unsafe fn draw(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpuDevice,
     resources: &mut PaintResourceCache,
     (width, height): (f32, f32),
     shadows: &[Option<TextShadow>; 2],
+    layers: Layers,
     content: &mut dyn FnMut(
         &ID2D1DeviceContext,
         &mut PaintResourceCache,
@@ -207,10 +230,23 @@ pub(super) unsafe fn draw(
                 ink.SetDpi(dpi, dpi);
                 ink.SetTarget(bitmap);
                 ink.BeginDraw();
-                ink.Clear(None);
                 ink.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 ink.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 ink.SetTransform(&(transform * Matrix3x2::translation(-left, -top)));
+                if let Some(b) = layers.bounds {
+                    // 陰影取樣得到的範圍都要清掉；更外面的舊內容不會用到
+                    let around = D2D_RECT_F {
+                        left: b.left - CONTACT_REACH,
+                        top: b.top - CONTACT_REACH,
+                        right: b.right + CONTACT_REACH,
+                        bottom: b.bottom + CONTACT_REACH,
+                    };
+                    ink.PushAxisAlignedClip(&raw const around, D2D1_ANTIALIAS_MODE_ALIASED);
+                    ink.Clear(None);
+                    ink.PopAxisAlignedClip();
+                } else {
+                    ink.Clear(None);
+                }
             }
         }
         art.SetDpi(dpi, dpi);
@@ -241,27 +277,29 @@ pub(super) unsafe fn draw(
             .map_err(|e| classify_dx_error("CommandList::Close", &e))?;
 
         // 陰影不超出卡片
-        let card = D2D_RECT_F {
+        let card = layers.bounds.unwrap_or(D2D_RECT_F {
             left: 0.0,
             top: 0.0,
             right: width,
             bottom: height,
-        };
+        });
         ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
         ctx.SetTransform(&Matrix3x2::translation(left, top));
         let cast: Result<(), RenderError> = (|| {
             for (bitmap, shadow) in bitmaps.iter().zip(shadows) {
                 if let (Some(bitmap), Some(shadow)) = (bitmap, shadow) {
-                    if let Some(air) = &shadow.air {
+                    if let Some(air) = shadow.air.as_ref().filter(|_| layers.air) {
                         cast(ctx, &layer.air, bitmap, air)?;
                     }
-                    cast(ctx, &layer.contact, bitmap, &shadow.contact)?;
+                    if layers.content {
+                        cast(ctx, &layer.contact, bitmap, &shadow.contact)?;
+                    }
                 }
             }
             Ok(())
         })();
         ctx.PopAxisAlignedClip();
-        if cast.is_ok() && !resources.hide_content.get() {
+        if cast.is_ok() && layers.content && !resources.hide_content.get() {
             ctx.SetTransform(&raw const transform);
             ctx.DrawImage(
                 &list,
@@ -270,6 +308,9 @@ pub(super) unsafe fn draw(
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
+            if layers.bounds.is_some() {
+                ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
             ctx.SetTransform(&Matrix3x2::translation(left, top));
             for bitmap in bitmaps.iter().flatten() {
                 ctx.DrawBitmap(
@@ -280,6 +321,9 @@ pub(super) unsafe fn draw(
                     None,
                     None,
                 );
+            }
+            if layers.bounds.is_some() {
+                ctx.PopAxisAlignedClip();
             }
         }
         ctx.SetTransform(&raw const transform);
