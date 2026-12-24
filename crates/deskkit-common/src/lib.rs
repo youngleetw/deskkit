@@ -10,6 +10,27 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// 寬鬆讀取設定檔的一個欄位（`deserialize_with`）：型別不對或名稱看不懂時為 `None`，不讓整份檔案失敗。
+///
+/// # Errors
+/// 資料本身不是合法的格式（例如 JSON 語法錯誤）時回傳錯誤。
+pub fn lenient<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Field<T> {
+        Known(T),
+        Unknown(serde::de::IgnoredAny),
+    }
+    Ok(match Field::deserialize(from)? {
+        Field::Known(value) => Some(value),
+        Field::Unknown(_) => None,
+    })
+}
+
 /// 小工具獨立套件探索、安裝、升級、移除與每小工具獨立設定檔儲存（僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod package;

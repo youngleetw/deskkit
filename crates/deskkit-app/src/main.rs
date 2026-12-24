@@ -14,6 +14,7 @@
 mod accounts;
 mod apply_update;
 mod audit_samples;
+mod backdrop_sync;
 mod background;
 mod callback_timing;
 mod crash_recovery;
@@ -3005,18 +3006,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut gpu_retry = RetryBackoff::new(GPU_RETRY_BASE, GPU_RETRY_MAX);
 
     let mut gpu = SharedGpuDevice::new()?;
-    let mut wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
-        WallpaperBlurCache::try_build_from_desktop(
-            &gpu,
-            u32::try_from(wallpaper_area.width).unwrap_or(1920),
-            u32::try_from(wallpaper_area.height).unwrap_or(1080),
-            28.0,
-        )
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    let mut backdrop_sync = backdrop_sync::BackdropSync::new();
+    let mut wallpaper = backdrop_sync.build(opts, &gpu, wallpaper_area, None);
 
     let wasm_host = new_wasm_host(opts, Some(default_widget_data_root()))?;
     // 小工具通知（`FP-34`）：宿主保存的排程與送出；只有桌面上的宿主會送出通知
@@ -3375,6 +3366,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     WakeReason::PerfReport,
                 ),
                 WakeInput::always(deadline, WakeReason::RunDeadline),
+                WakeInput::always(backdrop_sync.next_due(), WakeReason::Wallpaper),
                 // 介面就緒後完成換版（`FP-24`）：準時開始，背景做完時盡快收結果
                 WakeInput::always(
                     wake_plan::after_ms(now, swap_finish.as_ref().map(|f| f.wait_ms(now))),
@@ -3780,7 +3772,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_folder_dialog_owned("選擇診斷包的存放位置", owner_hwnd)
                         };
                         // 「重新排列小工具」前的位置快照（供 A9 一鍵復原使用）
-                        let mut pre_reset_snapshot: Option<Vec<(String, String, RectI32)>> = None;
+                        // 重設版面前的位置，以及當時的螢幕組合
+                        let mut pre_reset_snapshot: Option<ResetSnapshot> = None;
                         // 剛從桌面移除的小工具（管理中心的「復原」放回原位、原本的堆疊與順序）
                         let mut removed_instance: Option<RemovedInstance> = None;
                         let mut gallery_drop = gallery_drop::GalleryDrop::default();
@@ -3819,14 +3812,37 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &layout_path,
                                         );
                                     }
-                                    // 鎖定、睡眠等系統狀態指令每個影格都處理（與主迴圈共用），
+                                    // 鎖定、睡眠與桌布、螢幕變更每個影格都處理（與主迴圈共用），
                                     // 其餘指令留在佇列等管理中心關閉
                                     let lifecycle = tray.as_mut().map_or_else(Vec::new, |t| {
                                         t.drain_matching(|c| {
                                             host_lifecycle::is_lifecycle_command(*c)
+                                                || backdrop_sync::is_backdrop_command(*c)
                                         })
                                     });
                                     for cmd in lifecycle {
+                                        if backdrop_sync::is_backdrop_command(cmd) {
+                                            apply_backdrop_command(
+                                                cmd,
+                                                &mut BackdropTargets {
+                                                    opts,
+                                                    gpu: &gpu,
+                                                    sync: &mut backdrop_sync,
+                                                    wallpaper: &mut wallpaper,
+                                                    widgets: &mut widgets,
+                                                    widget_notes: &mut widget_notes,
+                                                    active_specs: &active_specs,
+                                                    monitors: &mut monitors,
+                                                    monitor_fp: &mut monitor_fp,
+                                                    icon_watcher: &icon_watcher,
+                                                    desktop_icons: &mut desktop_icons,
+                                                    persisted: &mut persisted,
+                                                    layout_path: &layout_path,
+                                                    last_unplaced_retry: &mut last_unplaced_retry,
+                                                },
+                                            );
+                                            continue;
+                                        }
                                         host_lifecycle::apply_lifecycle_command(
                                             cmd,
                                             &mut host_lifecycle::LifecycleTargets {
@@ -3839,6 +3855,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             },
                                         );
                                     }
+                                    backdrop_sync.recheck_if_due(
+                                        opts,
+                                        &gpu,
+                                        &monitors,
+                                        &mut wallpaper,
+                                        &mut widgets,
+                                    );
                                     // 管理中心開著時通知照常送出（點擊留到管理中心關閉後處理）
                                     notifier.tick(notifications::NotifyTick {
                                         now_ms: current_unix_ms(),
@@ -4238,6 +4261,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         }),
                                         WakeReason::Removal,
                                     ));
+                                    inputs.push(WakeInput::always(
+                                        backdrop_sync.next_due(),
+                                        WakeReason::Wallpaper,
+                                    ));
                                     inputs.push(WakeInput::active(
                                         stack_save_due.map(|_| now),
                                         WakeReason::Stack,
@@ -4262,6 +4289,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     ));
                                     *wait_ms = wake_plan::next_wait(now, desk_paused, &inputs)
                                         .map(|(wait, _)| wake_plan::wait_ms(Some(wait)));
+                                    false
+                                }
+                                ManagerHostEvent::BackdropSignature(signature) => {
+                                    *signature =
+                                        wallpaper.as_ref().map_or(0, WallpaperBlurCache::signature);
                                     false
                                 }
                                 ManagerHostEvent::ExitPending(pending) => {
@@ -4307,6 +4339,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     *high_contrast = is_system_high_contrast();
                                     // 強調色、動畫效果與文字大小（`FP-23`）一併重讀
                                     deskkit_desktop::refresh_system_prefs();
+                                    backdrop_sync.follow_transparency(&mut widgets);
                                     // 顯示中的堆疊復原提示換材質與強調色（與系統匣的系統設定變更相同）
                                     stack_toast.toast.refresh_system_colors();
                                     // 管理中心開啟期間主迴圈暫停：桌面小工具在這裡同步切換主題
@@ -4700,7 +4733,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::UndoResetLayout => {
-                                    if let Some(saved) = pre_reset_snapshot.take() {
+                                    if let Some((saved_fp, saved)) = pre_reset_snapshot.take() {
                                         for (wid, mon_dev, rect) in saved {
                                             if let Some(w) =
                                                 widgets.iter_mut().find(|w| w.id() == wid)
@@ -4716,6 +4749,21 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                     move_widget_to(&gpu, w, mon, rect, (0.0, 0.0));
                                                 }
                                             }
+                                        }
+                                        if saved_fp != monitor_fp {
+                                            // 重設之後換過螢幕：舊位置可能在畫面外，依現在的螢幕調整
+                                            let evicted = adapt_widgets_to_monitors(
+                                                &gpu,
+                                                &mut widgets,
+                                                &monitors,
+                                                &desktop_icons,
+                                            );
+                                            merge_widget_notes(
+                                                &mut widget_notes,
+                                                evicted,
+                                                &widgets,
+                                                &active_specs,
+                                            );
                                         }
                                         sync_all_widget_exclusions(&mut widgets, &desktop_icons);
                                         persist_widget_positions(
@@ -5123,7 +5171,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
 
                                     if res.reset_layout {
-                                        pre_reset_snapshot = Some(
+                                        pre_reset_snapshot = Some((
+                                            monitor_fp.clone(),
                                             widgets
                                                 .iter()
                                                 .map(|w| {
@@ -5137,7 +5186,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                     )
                                                 })
                                                 .collect(),
-                                        );
+                                        ));
                                         // 與系統匣「重新排列」一致：暫時不在桌面上的小工具不保留舊位置
                                         persisted.monitor_layouts.remove(&monitor_fp);
                                         desktop_icons = icon_watcher
@@ -5199,8 +5248,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_layout_file: &mut layout_file_cb,
                             on_event: &mut event_cb,
                         };
-                        if let Some(final_res) =
-                            show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks)
+                        if let Some(final_res) = show_manager_center(&gpu, &center_input, callbacks)
                         {
                             let window = final_res
                                 .window_size_dip
@@ -5376,32 +5424,27 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             &monitors,
                         );
                     }
-                    TrayCommand::DisplayTopologyChanged => {
-                        monitors = usable_monitors();
-                        monitor_fp = compute_topology_fingerprint(&monitors);
-                        // 每個螢幕有自己的桌布與位置
-                        refresh_wallpaper(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
-                        desktop_icons = icon_watcher
-                            .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
-                            .0;
-                        let evicted = adapt_widgets_to_monitors(
-                            &gpu,
-                            &mut widgets,
-                            &monitors,
-                            &desktop_icons,
-                        );
-                        merge_widget_notes(&mut widget_notes, evicted, &widgets, &active_specs);
-                        // 下一輪主迴圈立即為尚未顯示的小工具重新找空位
-                        last_unplaced_retry = Instant::now()
-                            .checked_sub(UNPLACED_RETRY_INTERVAL)
-                            .unwrap_or_else(Instant::now);
-                        sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-                        persist_widget_positions(
-                            &layout_path,
-                            &mut persisted,
-                            &monitor_fp,
-                            &widgets,
-                            &monitors,
+                    TrayCommand::DisplayTopologyChanged
+                    | TrayCommand::WallpaperChanged
+                    | TrayCommand::DesktopKeyChanged => {
+                        apply_backdrop_command(
+                            cmd,
+                            &mut BackdropTargets {
+                                opts,
+                                gpu: &gpu,
+                                sync: &mut backdrop_sync,
+                                wallpaper: &mut wallpaper,
+                                widgets: &mut widgets,
+                                widget_notes: &mut widget_notes,
+                                active_specs: &active_specs,
+                                monitors: &mut monitors,
+                                monitor_fp: &mut monitor_fp,
+                                icon_watcher: &icon_watcher,
+                                desktop_icons: &mut desktop_icons,
+                                persisted: &mut persisted,
+                                layout_path: &layout_path,
+                                last_unplaced_retry: &mut last_unplaced_retry,
+                            },
                         );
                     }
                     TrayCommand::ExplorerRestarted => {
@@ -5422,16 +5465,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             vd_guard.request_check();
                         }
                     }
-                    TrayCommand::WallpaperChanged | TrayCommand::DesktopKeyChanged => {
-                        refresh_wallpaper(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
-                    }
                     TrayCommand::SystemSettingsChanged => {
                         // 強調色、動畫效果與文字大小（`FP-23`）：更新共用快取，動畫與落點框下次使用時即生效
-                        let glass_before = deskkit_common::system_prefs::current().transparency;
                         deskkit_desktop::refresh_system_prefs();
-                        if deskkit_common::system_prefs::current().transparency != glass_before {
-                            invalidate_all_widgets(&mut widgets);
-                        }
+                        backdrop_sync.follow_transparency(&mut widgets);
                         stack_toast.toast.refresh_system_colors();
                         // 系統深淺色（ImmersiveColorSet）或高對比改變：跟隨系統時即時切換
                         let next_theme = effective_theme(opts, &persisted);
@@ -5802,8 +5839,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
             gpu_lost = Some(reason);
         }
+        backdrop_sync.recheck_if_due(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
         if gpu_lost.is_some() && gpu_retry.due(Instant::now()) {
-            match rebuild_gpu_resources(opts, wallpaper_area, &mut widgets) {
+            match rebuild_gpu_resources(opts, wallpaper_area, &mut backdrop_sync, &mut widgets) {
                 Ok((new_gpu, new_paint, new_wallpaper)) => {
                     // 提示的視窗與表面綁著舊裝置：先丟掉（下次顯示時重新建立）
                     stack_toast.toast.reset_gpu();
@@ -6006,42 +6044,64 @@ fn pending_tray_commands(
     commands
 }
 
-/// 桌布或螢幕可能改變：真的不同時才重建模糊桌布並重畫所有卡片（字色依新桌布重選）。
-fn refresh_wallpaper(
-    opts: &CliOptions,
-    gpu: &SharedGpuDevice,
-    monitors: &[MonitorDescriptor],
-    wallpaper: &mut Option<WallpaperBlurCache>,
-    widgets: &mut [ActiveWidget],
-) {
-    if opts.backdrop != BackdropMode::SelfBlurredWallpaper
-        || wallpaper
-            .as_ref()
-            .is_some_and(WallpaperBlurCache::is_current)
-    {
+/// 重設版面前的螢幕組合，以及每個小工具的 ID、螢幕與位置。
+type ResetSnapshot = (String, Vec<(String, String, RectI32)>);
+
+/// 主迴圈與管理中心背景影格處理桌布、螢幕變更時要更新的狀態。
+struct BackdropTargets<'a> {
+    opts: &'a CliOptions,
+    gpu: &'a SharedGpuDevice,
+    sync: &'a mut backdrop_sync::BackdropSync,
+    wallpaper: &'a mut Option<WallpaperBlurCache>,
+    widgets: &'a mut Vec<ActiveWidget>,
+    widget_notes: &'a mut WidgetNotes,
+    active_specs: &'a [ActiveSpec],
+    monitors: &'a mut Vec<MonitorDescriptor>,
+    monitor_fp: &'a mut String,
+    icon_watcher: &'a DesktopIconWatcher,
+    desktop_icons: &'a mut Vec<RectI32>,
+    persisted: &'a mut PersistedLayout,
+    layout_path: &'a Path,
+    last_unplaced_retry: &'a mut Instant,
+}
+
+/// 處理桌布與螢幕變更（[`backdrop_sync::is_backdrop_command`]）。
+fn apply_backdrop_command(cmd: TrayCommand, t: &mut BackdropTargets<'_>) {
+    if cmd != TrayCommand::DisplayTopologyChanged {
+        t.sync
+            .refresh(t.opts, t.gpu, t.monitors, t.wallpaper, t.widgets);
         return;
     }
-    let area = monitors
-        .first()
-        .map_or_else(primary_monitor_work_area, |m| m.bounds);
-    let had_wallpaper = wallpaper.is_some();
-    *wallpaper = WallpaperBlurCache::try_build_from_desktop(
-        gpu,
-        u32::try_from(area.width).unwrap_or(1920),
-        u32::try_from(area.height).unwrap_or(1080),
-        28.0,
-    )
-    .ok()
-    .flatten();
-    if had_wallpaper || wallpaper.is_some() {
-        invalidate_all_widgets(widgets);
-    }
+    *t.monitors = usable_monitors();
+    *t.monitor_fp = compute_topology_fingerprint(t.monitors);
+    // 每個螢幕有自己的桌布與位置
+    t.sync
+        .refresh(t.opts, t.gpu, t.monitors, t.wallpaper, t.widgets);
+    *t.desktop_icons = t
+        .icon_watcher
+        .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
+        .0;
+    let evicted = adapt_widgets_to_monitors(t.gpu, t.widgets, t.monitors, t.desktop_icons);
+    merge_widget_notes(t.widget_notes, evicted, t.widgets, t.active_specs);
+    // 下一輪主迴圈立即為尚未顯示的小工具重新找空位
+    *t.last_unplaced_retry = Instant::now()
+        .checked_sub(UNPLACED_RETRY_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    sync_all_widget_exclusions(t.widgets, t.desktop_icons);
+    persist_widget_positions(
+        t.layout_path,
+        t.persisted,
+        t.monitor_fp,
+        t.widgets,
+        t.monitors,
+    );
 }
 
 /// GPU 裝置遺失後重建共用裝置、繪圖資源、自模糊桌布與所有小工具表面。
 fn rebuild_gpu_resources(
     opts: &CliOptions,
     wallpaper_area: RectI32,
+    backdrop_sync: &mut backdrop_sync::BackdropSync,
     widgets: &mut [ActiveWidget],
 ) -> Result<(
     SharedGpuDevice,
@@ -6050,18 +6110,8 @@ fn rebuild_gpu_resources(
 )> {
     let gpu = SharedGpuDevice::new()?;
     let paint_resources = PaintResourceCache::new(&gpu);
-    let wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
-        WallpaperBlurCache::try_build_from_desktop(
-            &gpu,
-            u32::try_from(wallpaper_area.width).unwrap_or(1920),
-            u32::try_from(wallpaper_area.height).unwrap_or(1080),
-            28.0,
-        )
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    // 舊的桌布屬於遺失的裝置，不能沿用
+    let wallpaper = backdrop_sync.build(opts, &gpu, wallpaper_area, None);
     for w in widgets {
         let (surface_w, surface_h) = w.window.surface_size_px();
         w.surface = WidgetSurface::attach(&gpu, w.window.hwnd(), surface_w, surface_h)?;
@@ -7428,14 +7478,14 @@ fn run_live_benchmark(
         "啟動階段"
     );
     let wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
-        WallpaperBlurCache::try_build_from_desktop(
+        WallpaperBlurCache::build_from_desktop(
             &gpu,
             u32::try_from(primary_area.width).unwrap_or(1920),
             u32::try_from(primary_area.height).unwrap_or(1080),
             28.0,
+            None,
         )
-        .ok()
-        .flatten()
+        .cache
     } else {
         None
     };
@@ -7663,14 +7713,14 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
     let preview_bounds = enumerate_monitors()
         .first()
         .map_or_else(primary_monitor_work_area, |m| m.bounds);
-    let preview_wallpaper = WallpaperBlurCache::try_build_from_desktop(
+    let preview_wallpaper = WallpaperBlurCache::build_from_desktop(
         &gpu,
         u32::try_from(preview_bounds.width).unwrap_or(1920),
         u32::try_from(preview_bounds.height).unwrap_or(1080),
         28.0,
+        None,
     )
-    .ok()
-    .flatten();
+    .cache;
 
     let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
     for ch in [
@@ -8220,6 +8270,26 @@ fn render_glass_previews(
         }
     }
     thumbs.set_wallpaper(None);
+    // Windows 關閉透明效果時的說明
+    let prefs = deskkit_common::system_prefs::current();
+    deskkit_common::system_prefs::store(deskkit_common::system_prefs::SystemPrefs {
+        transparency: false,
+        ..prefs
+    });
+    for (theme, window) in [(ThemeMode::Dark, narrow), (ThemeMode::Light, tall)] {
+        let mut input = base.clone();
+        input.theme = theme;
+        input.widget_tone.glass_pct = 0;
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip: Some(window),
+            ..ManagerPreviewOverlay::default()
+        };
+        let name = format!("manager_glass_opaque_{theme:?}").to_lowercase();
+        let path = out_dir.join(format!("{name}.png"));
+        render_manager_preview_png_with(gpu, &input, &overlay, MANAGER_TAB_APPEARANCE, 1.5, &path)?;
+        println!("[PREVIEW] 已輸出 {}", path.display());
+    }
+    deskkit_common::system_prefs::store(prefs);
     Ok(())
 }
 

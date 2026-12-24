@@ -133,6 +133,30 @@ pub struct RefreshSchedule {
     active: bool,
 }
 
+/// 卡片背後的狀態（桌布、系統透明效果）換過幾次。看得見的縮圖平常每秒會更新，但視窗不在前景時不會，
+/// 捲到畫面外的也不會；列入縮圖快取鍵後，換桌布時全部照外觀改變的流程換新。
+#[derive(Debug, Default)]
+pub struct BackdropEpoch {
+    seen: Option<(u64, bool)>,
+    count: u32,
+}
+
+impl BackdropEpoch {
+    /// 記下目前的狀態；與上次不同時回傳 `true`。第一次只記錄，不算改變。
+    fn observe(&mut self, wallpaper: u64, transparency: bool) -> bool {
+        let changed = self
+            .seen
+            .replace((wallpaper, transparency))
+            .is_some_and(|old| old != (wallpaper, transparency));
+        self.count = self.count.wrapping_add(u32::from(changed));
+        changed
+    }
+
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+}
+
 impl Default for RefreshSchedule {
     fn default() -> Self {
         Self {
@@ -911,6 +935,14 @@ impl WindowRuntime<'_, '_> {
         missing
     }
 
+    /// 桌布或系統透明效果改變時回傳 `true`（要重畫，縮圖隨之換新）。
+    pub(super) fn poll_backdrop(&mut self) -> bool {
+        let mut wallpaper = 0;
+        let _ = (self.on_event)(ManagerHostEvent::BackdropSignature(&mut wallpaper));
+        let transparency = deskkit_common::system_prefs::current().transparency;
+        self.ui.thumb_backdrop.observe(wallpaper, transparency)
+    }
+
     /// 每秒更新到下一次該醒來的毫秒數（沒有在更新時為 `u32::MAX`）。
     pub(super) fn refresh_wait_ms(&self) -> u32 {
         self.ui
@@ -1432,6 +1464,56 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 assert_eq!(gallery_paint::list_label(&rt.ui), "全部");
             },
         );
+    }
+
+    #[test]
+    fn a_new_wallpaper_replaces_every_preview_once() {
+        use super::super::tests::{paint_offscreen, with_runtime};
+        let signature = std::cell::Cell::new(7);
+        with_runtime(
+            long_shelf_ui(),
+            &mut |ev: ManagerHostEvent<'_>| {
+                if let ManagerHostEvent::BackdropSignature(out) = ev {
+                    *out = signature.get();
+                }
+                false
+            },
+            |rt| {
+                // 視窗不在前景也要換：每秒更新只在前景進行
+                rt.ui.window_active = false;
+                assert!(!rt.poll_backdrop(), "剛開啟時的桌布不算改變");
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                let keys = |ui: &super::super::ManagerUiState| {
+                    ui.thumb_wants
+                        .iter()
+                        .map(|w| w.key.clone())
+                        .collect::<Vec<_>>()
+                };
+                let old = keys(&rt.ui);
+                assert!(!old.is_empty() && !rt.poll_backdrop());
+                for key in old.clone() {
+                    rt.ui
+                        .store_thumbnail(key, ThumbState::Failed("測試".to_string()));
+                }
+                assert!(!rt.ui.thumbnails_outstanding());
+                signature.set(8);
+                assert!(rt.poll_backdrop());
+                assert!(!rt.poll_backdrop(), "同一次改變只重畫一次");
+                paint_offscreen(rt.gpu, &mut rt.ui);
+                let new = keys(&rt.ui);
+                assert!(new.len() == old.len() && new.iter().all(|k| !old.contains(k)));
+                assert!(rt.ui.thumbnails_outstanding());
+                // 新圖畫好前先顯示舊的，不閃成空白
+                assert!(matches!(
+                    rt.ui.thumbs.lookup(&new[0]),
+                    ThumbLookup::Stale(..)
+                ));
+            },
+        );
+        // 系統的透明效果開關也算
+        let mut epoch = BackdropEpoch::default();
+        assert!(!epoch.observe(1, true) && epoch.observe(1, false) && !epoch.observe(1, false));
+        assert_eq!(epoch.count(), 1);
     }
 
     #[test]

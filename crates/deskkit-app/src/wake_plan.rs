@@ -54,11 +54,13 @@ pub enum WakeReason {
     PerfReport,
     /// `--seconds` 限時執行結束
     RunDeadline,
+    /// 換桌布後再確認一次（圖片可能還沒寫完）
+    Wallpaper,
 }
 
 impl WakeReason {
     /// 全部原因（報告輸出的固定順序）。
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::WidgetWakeup,
         Self::DeferredAction,
         Self::Stack,
@@ -78,6 +80,7 @@ impl WakeReason {
         Self::Scenes,
         Self::PerfReport,
         Self::RunDeadline,
+        Self::Wallpaper,
     ];
 
     /// 報告中的鍵名。
@@ -103,6 +106,7 @@ impl WakeReason {
             Self::Scenes => "scenes",
             Self::PerfReport => "perf_report",
             Self::RunDeadline => "run_deadline",
+            Self::Wallpaper => "wallpaper",
         }
     }
 

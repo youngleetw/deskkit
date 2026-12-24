@@ -649,7 +649,7 @@ impl SystemTrayHost {
 
     /// 取出目前佇列中的所有系統匣與快捷鍵指令。
     pub fn drain_commands(&mut self) -> Vec<TrayCommand> {
-        self.rearm_wallpaper_watch();
+        self.rearm_wallpaper_watch(|_| true);
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         unsafe {
             if self.state_ptr.is_null() {
@@ -662,6 +662,7 @@ impl SystemTrayHost {
     /// 只取出符合條件的指令，其餘留在佇列（順序不變）。管理中心開啟期間用它先處理鎖定、睡眠等
     /// 系統狀態指令；其他指令等管理中心關閉後由主迴圈照常處理。
     pub fn drain_matching(&mut self, wanted: impl Fn(&TrayCommand) -> bool) -> Vec<TrayCommand> {
+        self.rearm_wallpaper_watch(&wanted);
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         unsafe {
             if self.state_ptr.is_null() {
@@ -799,19 +800,27 @@ impl SystemTrayHost {
 }
 
 impl SystemTrayHost {
-    /// 收到桌面設定變更後，要求下一次通知。先重新監看、再處理這一次，中間的變更才不會漏掉。
-    fn rearm_wallpaper_watch(&self) {
+    /// 這次會取走桌面設定變更時，要求下一次通知。先重新監看、再處理這一次，中間的變更才不會漏掉。
+    fn rearm_wallpaper_watch(&self, wanted: impl Fn(&TrayCommand) -> bool) {
         // SAFETY: `state_ptr` 由 `create` 建立並在 `Drop` 才釋放，只在 UI 執行緒存取。
-        let changed = unsafe {
-            (*self.state_ptr)
-                .queue
-                .borrow()
-                .contains(&TrayCommand::DesktopKeyChanged)
+        let taken = unsafe {
+            !self.state_ptr.is_null()
+                && takes_desktop_change(&(*self.state_ptr).queue.borrow(), wanted)
         };
-        if let Some(watch) = self.wallpaper_watch.as_ref().filter(|_| changed) {
+        if let Some(watch) = self.wallpaper_watch.as_ref().filter(|_| taken) {
             let _ = watch.arm();
         }
     }
+}
+
+/// 這次取出的指令裡有沒有桌面設定變更。留在佇列裡的不算：通知每次只送一次，太早重新監看會一直重複。
+fn takes_desktop_change(
+    queue: &VecDeque<TrayCommand>,
+    wanted: impl Fn(&TrayCommand) -> bool,
+) -> bool {
+    queue
+        .iter()
+        .any(|c| *c == TrayCommand::DesktopKeyChanged && wanted(c))
 }
 
 impl Drop for SystemTrayHost {
@@ -1454,6 +1463,18 @@ unsafe extern "system" fn tray_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wallpaper_watch_is_rearmed_only_when_its_notice_is_taken() {
+        let is_wallpaper = |c: &TrayCommand| *c == TrayCommand::DesktopKeyChanged;
+        let queue = VecDeque::from([TrayCommand::OpenManager, TrayCommand::DesktopKeyChanged]);
+        // 主迴圈取走全部；管理中心開著時只取走看得懂的那幾種
+        assert!(takes_desktop_change(&queue, |_| true));
+        assert!(takes_desktop_change(&queue, is_wallpaper));
+        assert!(!takes_desktop_change(&queue, |c| !is_wallpaper(c)));
+        let empty = VecDeque::from([TrayCommand::WallpaperChanged]);
+        assert!(!takes_desktop_change(&empty, |_| true));
+    }
 
     #[test]
     fn the_tray_undo_item_is_listed_only_until_it_expires() {

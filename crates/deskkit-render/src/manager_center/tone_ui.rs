@@ -25,7 +25,6 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::font_ui;
 pub use super::tone_model::{
     ACCENT_SOURCE_LABELS, GLASS_CHOICES, PREVIEW_ROW_H, SLIDER_ROW_H, SWATCH_DIAMETER,
     SWATCH_PITCH, SWATCH_ROW_H, ToneSliderKind, ToneTarget, apply_slider_ratio, glass_choice,
@@ -36,6 +35,7 @@ use super::{
     draw_gaussian_shadow, draw_ui_text, measure_ui_text, scale_alpha, solid, stroke_inset_rounded,
     tiles, to_d2d,
 };
+use super::{a11y, font_ui};
 use crate::RenderError;
 use crate::backdrop::BackdropRange;
 use crate::device::classify_dx_error;
@@ -45,14 +45,31 @@ use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
 
 /// 完整色調控制區（色盤、三條滑桿、玻璃、邊框、陰影、強調色來源；自訂強調色時再加一條色相滑桿）的高度。
-fn tone_rows_height(tone: WidgetToneConfig) -> f32 {
+fn tone_rows_height(tone: WidgetToneConfig, transparency: bool) -> f32 {
     let accent_slider = if tone.accent_hue_deg.is_some() {
         SLIDER_ROW_H
     } else {
         0.0
     };
-    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + LOOK_ROW_H * 2.0 + ROW_H * 2.0 + accent_slider
+    let note = if glass_note(transparency).is_some() {
+        GLASS_NOTE_H
+    } else {
+        0.0
+    };
+    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + LOOK_ROW_H * 2.0 + ROW_H * 2.0 + accent_slider + note
 }
+
+/// Windows 關閉透明效果時，「玻璃」底下的一句說明（否則使用者不知道選「透明」為什麼沒有變化）。
+const fn glass_note(transparency: bool) -> Option<&'static str> {
+    if transparency {
+        None
+    } else {
+        Some("Windows 的「透明效果」已關閉，卡片會顯示成不透明。")
+    }
+}
+
+/// 上述說明的高度；緊接在圖磚下方。
+const GLASS_NOTE_H: f32 = 24.0;
 
 /// 陰影開關的標題。
 pub(super) const SHADOW_LABEL: &str = "陰影";
@@ -129,7 +146,7 @@ pub unsafe fn paint_global_tone_group(
         }
 
         let tone = ui.widget_tone;
-        let card_h = tone_rows_height(tone) + PREVIEW_ROW_H;
+        let card_h = tone_rows_height(tone, ui.system_transparency) + PREVIEW_ROW_H;
         page.card(y, card_h)?;
 
         let cy = paint_tone_rows(page, ui, ToneTarget::Global, tone, y)?;
@@ -171,6 +188,24 @@ unsafe fn paint_tone_rows(
             cy,
         )?;
         cy += LOOK_ROW_H;
+        if let Some(note) = glass_note(ui.system_transparency) {
+            let rect = D2D_RECT_F {
+                left: page.x0 + CARD_PAD,
+                top: cy - 8.0,
+                right: page.x1 - CARD_PAD,
+                bottom: cy + GLASS_NOTE_H - 8.0,
+            };
+            let color = page.colors.text_secondary;
+            draw_ui_text(page.ctx, page.dwrite(), note, 12.0, 400, rect, color, 0)?;
+            ui.info_zones.push(a11y::InfoZone {
+                key: "glass-note".to_string(),
+                name: note.to_string(),
+                help: String::new(),
+                rect: crate::focus::FocusRect::new(rect.left, rect.top, rect.right, rect.bottom),
+                live: false,
+            });
+            cy += GLASS_NOTE_H;
+        }
         page.divider(cy)?;
         paint_slider_row(page, ui, target, ToneSliderKind::Opacity, tone, cy)?;
         cy += SLIDER_ROW_H;
@@ -592,7 +627,7 @@ pub unsafe fn paint_widget_appearance_body(
     let tone_section_h = if ui.system_high_contrast {
         ROW_H_CAPTION
     } else if tone_custom {
-        ROW_H + tone_rows_height(effective_tone)
+        ROW_H + tone_rows_height(effective_tone, ui.system_transparency)
     } else {
         ROW_H
     };
@@ -1831,6 +1866,32 @@ mod tests {
         ui.content_scroll = super::super::SpringVal::new(scroll);
         paint_offscreen(gpu, &mut ui);
         ui
+    }
+
+    #[test]
+    fn the_glass_row_says_why_cards_are_opaque() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP");
+        let mut ui = appearance(&gpu, 0.0);
+        let mut look = |transparency: bool| {
+            ui.system_transparency = transparency;
+            paint_offscreen(&gpu, &mut ui);
+            let row = ui.slider_tracks[&(ToneTarget::Global, ToneSliderKind::Glass)];
+            let next = ui.slider_tracks[&(ToneTarget::Global, ToneSliderKind::Opacity)];
+            let note = ui
+                .info_zones
+                .iter()
+                .find(|z| z.key == "glass-note")
+                .cloned();
+            (row.bottom, next.top, note)
+        };
+        let (_, usual_top, hidden) = look(true);
+        assert!(hidden.is_none());
+        let (row, next, note) = look(false);
+        let note = note.expect("說明");
+        // 在玻璃與透明度兩列之間，不蓋到任何一列
+        assert!(note.rect.top >= row && note.rect.bottom <= next, "{note:?}");
+        assert!((next - usual_top - GLASS_NOTE_H).abs() < 0.01);
+        assert!(note.name.contains("透明效果"));
     }
 
     #[test]

@@ -84,12 +84,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::RenderError;
 use crate::composition_host::{CompositionHost, EXIT_MS, HostMetrics, system_transparency_enabled};
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::icons::{IconSurface, draw_vector_icon_on};
 use crate::painter::{OffscreenFrame, WidgetSurface};
 use crate::typography::{FontSystem, soften_weight};
-use crate::{RenderError, WallpaperBlurCache};
 
 mod a11y;
 mod accounts;
@@ -687,6 +687,8 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 管理中心開啟期間的背景桌面影格推進（持續執行拖移落點預覽、磁吸自動歸位、彈簧滑移、懸停與遙測更新）
     DesktopTick,
+    /// 向宿主索取目前桌布的摘要（沒有桌布時為 `0`）；改變時所有縮圖重畫一次
+    BackdropSignature(&'a mut u64),
     /// 套件清單改變（安裝、移除或還原）後向宿主索取最新狀態；宿主把新的輸入填入此欄位
     Refresh(&'a mut Option<ManagerCenterInput>),
     /// 每次即時變更後向宿主索取「已啟用卻未顯示」的小工具與原因（套件 ID → 原因）
@@ -1590,6 +1592,10 @@ struct ManagerUiState {
     thumb_bitmaps: HashMap<ThumbKey, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
     /// 這一幀需要的縮圖（繪製時回填；可見的優先產生）
     thumb_wants: Vec<ThumbWant>,
+    /// Windows 的「透明效果」是否開啟（關閉時卡片一律不透明，「玻璃」底下會說明）
+    system_transparency: bool,
+    /// 卡片背後的桌布與系統透明效果改變過幾次（縮圖快取鍵的一部分）
+    thumb_backdrop: gallery_runtime::BackdropEpoch,
     /// 縮圖的執行期進度：宿主背景讀取中的、淡入中的與每格時間預算（`FP-15`）
     thumb_progress: gallery_runtime::ThumbProgress,
     /// 滑鼠停在展示架卡片上時的傾斜（`T2.3`）
@@ -1919,6 +1925,8 @@ impl ManagerUiState {
             thumbs: ThumbCache::default(),
             thumb_bitmaps: HashMap::new(),
             thumb_wants: Vec::new(),
+            system_transparency: deskkit_common::system_prefs::current().transparency,
+            thumb_backdrop: gallery_runtime::BackdropEpoch::default(),
             thumb_progress: gallery_runtime::ThumbProgress::default(),
             shelf_tilt: card_tilt::ShelfTilt::default(),
             search_rect: None,
@@ -4006,6 +4014,7 @@ impl WindowRuntime<'_, '_> {
         });
         self.ui.system_light = light;
         self.ui.system_high_contrast = high_contrast;
+        self.ui.system_transparency = deskkit_common::system_prefs::current().transparency;
         if self.ui.recompute_theme() {
             apply_dwm_chrome(hwnd, !matches!(self.ui.theme, ThemeMode::Light));
         }
@@ -5757,13 +5766,11 @@ impl WindowRuntime<'_, '_> {
 #[allow(clippy::too_many_lines)]
 pub fn show_manager_center(
     gpu: &SharedGpuDevice,
-    wallpaper: Option<&WallpaperBlurCache>,
     input: &ManagerCenterInput,
     callbacks: ManagerHostCallbacks<'_>,
 ) -> Option<ManagerCenterResult> {
     register_manager_class();
 
-    let _ = wallpaper;
     let ManagerHostCallbacks {
         prompt_text,
         pick_package_folder,
@@ -6244,7 +6251,8 @@ pub fn show_manager_center(
                     runtime.poll_shelf_drag(hwnd);
                     // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
                     runtime.poll_install_request();
-                    if runtime.poll_show_updates()
+                    if runtime.poll_backdrop()
+                        | runtime.poll_show_updates()
                         | runtime.poll_host_task()
                         | runtime.poll_update()
                         | runtime.expire_undo(Instant::now())

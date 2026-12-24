@@ -1312,11 +1312,7 @@ impl Backdrop<'_> {
             .transparency
             .hash(&mut hasher);
         if let Some(wallpaper) = self.wallpaper {
-            wallpaper.source_path().hash(&mut hasher);
-            let tint = wallpaper.dominant_tint();
-            for channel in [tint.r, tint.g, tint.b] {
-                channel.to_bits().hash(&mut hasher);
-            }
+            wallpaper.signature().hash(&mut hasher);
             self.origin_px.hash(&mut hasher);
         }
         self.tiles

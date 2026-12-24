@@ -23,18 +23,6 @@ const THIN_GLASS_PCT: u8 = 45;
 /// 石墨灰（中性無彩度）的最大飽和度百分比閾值（色盤、調色盤與滑桿統一使用此常數）。
 pub const GRAPHITE_MAX_SATURATION_PCT: u8 = 6;
 
-const fn default_hue_deg() -> u16 {
-    DEFAULT_TINT_HUE_DEG
-}
-
-const fn default_saturation_pct() -> u8 {
-    DEFAULT_TINT_SATURATION_PCT
-}
-
-const fn default_strength_pct() -> u8 {
-    DEFAULT_TINT_STRENGTH_PCT
-}
-
 /// Apple 風格精選色盤項目。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TintSwatch {
@@ -177,7 +165,7 @@ impl BorderStrength {
 ///
 /// 讀取舊檔時由 [`ToneFile`] 把舊的「不透明度」與「材質」換算成玻璃刻度與陰影。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(from = "ToneFile")]
+#[serde(from = "ToneFile", into = "SavedTone")]
 pub struct WidgetToneConfig {
     /// 是否啟用自訂著色色調（`false` = 維持主題原色／桌布取色）
     pub enabled: bool,
@@ -199,29 +187,79 @@ pub struct WidgetToneConfig {
     pub accent_hue_deg: Option<u16>,
 }
 
-/// 設定檔裡的色調欄位：新舊欄位都接受，缺少的用預設值。
+/// 寫進設定檔的欄位。
+#[derive(Serialize)]
+struct SavedTone {
+    enabled: bool,
+    hue_deg: u16,
+    saturation_pct: u8,
+    strength_pct: u8,
+    glass_pct: u8,
+    /// 給舊版 DeskKit 讀的最接近的不透明度；新版以 `glass_pct` 為準
+    opacity_pct: u8,
+    frost_white: bool,
+    shadow: bool,
+    border: BorderStrength,
+    accent_hue_deg: Option<u16>,
+}
+
+impl From<WidgetToneConfig> for SavedTone {
+    fn from(tone: WidgetToneConfig) -> Self {
+        Self {
+            enabled: tone.enabled,
+            hue_deg: tone.hue_deg,
+            saturation_pct: tone.saturation_pct,
+            strength_pct: tone.strength_pct,
+            glass_pct: tone.glass_pct,
+            opacity_pct: nearest_opacity(tone.glass_pct),
+            frost_white: tone.frost_white,
+            shadow: tone.shadow,
+            border: tone.border,
+            accent_hue_deg: tone.accent_hue_deg,
+        }
+    }
+}
+
+/// 設定檔裡的色調欄位：新舊欄位都接受。缺少或看不懂的欄位用預設值，超出範圍的數字收斂到範圍內；
+/// 一個壞掉的欄位不能讓整份版面讀不出來。
 #[derive(Deserialize)]
 struct ToneFile {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default = "default_hue_deg")]
-    hue_deg: u16,
-    #[serde(default = "default_saturation_pct")]
-    saturation_pct: u8,
-    #[serde(default = "default_strength_pct")]
-    strength_pct: u8,
-    glass_pct: Option<u8>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    hue_deg: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    saturation_pct: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    strength_pct: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    glass_pct: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient")]
     /// 舊欄位（18..=100）
-    opacity_pct: Option<u8>,
-    #[serde(default)]
-    frost_white: bool,
+    opacity_pct: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    frost_white: Option<bool>,
+    #[serde(default, deserialize_with = "crate::lenient")]
     /// 舊欄位
     material: Option<LegacyMaterial>,
+    #[serde(default, deserialize_with = "crate::lenient")]
     shadow: Option<bool>,
-    #[serde(default)]
-    border: BorderStrength,
-    #[serde(default)]
-    accent_hue_deg: Option<u16>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    border: Option<BorderStrength>,
+    #[serde(default, deserialize_with = "crate::lenient")]
+    accent_hue_deg: Option<f64>,
+}
+
+/// 設定檔的數字收斂到 `0..=100`。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn percent(value: f64) -> u8 {
+    value.round().clamp(0.0, 100.0) as u8
+}
+
+/// 設定檔的角度（負數與太大的數字收斂到 `u16` 的範圍，再由 [`WidgetToneConfig::sanitized`] 取一圈內）。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn degrees(value: f64) -> u16 {
+    value.round().clamp(0.0, f64::from(u16::MAX)) as u16
 }
 
 /// 已移除的「材質」。
@@ -238,24 +276,38 @@ enum LegacyMaterial {
 impl From<ToneFile> for WidgetToneConfig {
     fn from(file: ToneFile) -> Self {
         let material = file.material.unwrap_or(LegacyMaterial::Satin);
-        let glass_pct = file.glass_pct.unwrap_or_else(|| {
+        let glass_pct = file.glass_pct.map_or_else(
             // 沒有任何舊欄位時就是預設外觀
-            legacy_glass_pct(file.opacity_pct.unwrap_or(100), material)
-        });
+            || legacy_glass_pct(file.opacity_pct.map_or(100, percent), material),
+            percent,
+        );
+        let base = Self::default();
         Self {
-            enabled: file.enabled,
-            hue_deg: file.hue_deg,
-            saturation_pct: file.saturation_pct,
-            strength_pct: file.strength_pct,
+            enabled: file.enabled.unwrap_or(base.enabled),
+            hue_deg: file.hue_deg.map_or(base.hue_deg, degrees),
+            saturation_pct: file.saturation_pct.map_or(base.saturation_pct, percent),
+            strength_pct: file.strength_pct.map_or(base.strength_pct, percent),
             glass_pct,
-            frost_white: file.frost_white,
+            frost_white: file.frost_white.unwrap_or(base.frost_white),
             shadow: file
                 .shadow
                 .unwrap_or(material != LegacyMaterial::MinimalHairline),
-            border: file.border,
-            accent_hue_deg: file.accent_hue_deg,
+            border: file.border.unwrap_or_default(),
+            accent_hue_deg: file.accent_hue_deg.map(degrees),
         }
+        .sanitized()
     }
+}
+
+/// 玻璃刻度換回最接近的舊不透明度（[`glass_from_opacity`] 的反函數）；比毛玻璃更透明的取最低，
+/// 比主題預設更不透明的取最高。
+#[must_use]
+const fn nearest_opacity(glass_pct: u8) -> u8 {
+    let above = glass_pct.saturating_sub(FROSTED_GLASS_PCT) as u16;
+    let above = if above > 60 { 60 } else { above };
+    #[allow(clippy::cast_possible_truncation)]
+    let step = ((above * 82 + 30) / 60) as u8;
+    18 + step
 }
 
 /// 舊的不透明度（18..=100）在新刻度上的位置；外觀相同。
@@ -758,7 +810,7 @@ mod tests {
             let raw = serde_json::to_string(&tone).unwrap();
             assert_eq!(
                 serde_json::from_str::<WidgetToneConfig>(&raw).unwrap(),
-                tone
+                tone.sanitized()
             );
         }
         for (i, b) in BorderStrength::ALL.into_iter().enumerate() {
@@ -806,21 +858,50 @@ mod tests {
     }
 
     #[test]
-    fn new_fields_win_and_old_fields_are_not_written_back() {
-        let tone: WidgetToneConfig = serde_json::from_str(
+    fn new_fields_win_and_older_versions_get_the_nearest_opacity() {
+        let read = |raw: &str| serde_json::from_str::<WidgetToneConfig>(raw).unwrap();
+        let tone = read(
             r#"{"glass_pct":0,"shadow":true,"opacity_pct":100,"material":"minimal_hairline","later":[1]}"#,
-        )
-        .unwrap();
+        );
         assert_eq!((tone.glass_pct, tone.shadow), (0, true));
-        let raw = serde_json::to_string(&tone).unwrap();
-        assert!(
-            !raw.contains("material") && !raw.contains("opacity_pct"),
-            "{raw}"
+        for glass_pct in 0..=100 {
+            let tone = WidgetToneConfig { glass_pct, ..tone };
+            let saved = serde_json::to_value(tone).unwrap();
+            assert_eq!(saved.get("material"), None);
+            // 新版讀回來一格不差
+            assert_eq!(read(&saved.to_string()), tone);
+            // 舊版只看不透明度：換算回來差最多一格；毛玻璃以下是最淡，預設以上是最濃
+            let old = u8::try_from(saved["opacity_pct"].as_u64().unwrap()).unwrap();
+            assert!((18..=100).contains(&old));
+            let back = glass_from_opacity(old);
+            assert!(
+                back.abs_diff(glass_pct.clamp(20, 80)) <= 1,
+                "{glass_pct} {old} {back}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_values_are_read_leniently() {
+        let read = |raw: &str| serde_json::from_str::<WidgetToneConfig>(raw).unwrap();
+        let base = WidgetToneConfig::default();
+        assert_eq!(read(r#"{"glass_pct":300}"#).glass_pct, 100);
+        assert_eq!(read(r#"{"glass_pct":-4.2}"#).glass_pct, 0);
+        assert_eq!(read(r#"{"glass_pct":70000,"hue_deg":-1}"#).hue_deg, 0);
+        assert_eq!(read(r#"{"opacity_pct":900}"#), base);
+        // 型別不對的欄位用預設值，其他欄位照讀
+        let odd = read(
+            r#"{"glass_pct":"thin","enabled":3,"hue_deg":null,"saturation_pct":[],"shadow":"no",
+                "border":{"a":1},"material":7,"accent_hue_deg":"red","strength_pct":55}"#,
         );
         assert_eq!(
-            serde_json::from_str::<WidgetToneConfig>(&raw).unwrap(),
-            tone
+            odd,
+            WidgetToneConfig {
+                strength_pct: 55,
+                ..base
+            }
         );
+        assert_eq!(read(r#"{"accent_hue_deg":0}"#).accent_hue_deg, Some(360));
     }
 
     #[test]

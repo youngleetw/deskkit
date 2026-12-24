@@ -172,7 +172,9 @@ pub struct PaintResourceCache {
     /// 量測對比時只畫背景與光暈，不畫內容
     hide_content: std::cell::Cell<bool>,
     /// 透明卡片底下要自己畫上的清楚桌布（只有管理中心的預覽圖使用）
-    under_glass: Option<crate::wallpaper::SharpWallpaper>,
+    under_glass: crate::wallpaper::SharpWallpapers,
+    /// 透明玻璃的光暈重複使用的暫存資源（第一次需要時建立）
+    halo: Option<glass_halo::HaloScratch>,
     /// 本幀作用中的自訂字族名稱（空字串代表系統預設）
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
@@ -266,7 +268,8 @@ impl PaintResourceCache {
             shadow_clips: HashMap::with_capacity(8),
             text_shadow_alpha: std::cell::Cell::new(0.0),
             hide_content: std::cell::Cell::new(false),
-            under_glass: None,
+            under_glass: crate::wallpaper::SharpWallpapers::default(),
+            halo: None,
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
@@ -1076,18 +1079,8 @@ impl OffscreenRenderer {
     ) -> Result<OffscreenFrame, RenderError> {
         let here = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
         let clear = here.filter(|_| card_palette(packet, here).blur < 0.999);
-        match clear {
-            None => self.resources.under_glass = None,
-            Some(wp) => {
-                if !self
-                    .resources
-                    .under_glass
-                    .as_ref()
-                    .is_some_and(|s| s.is_for(wp))
-                {
-                    self.resources.under_glass = wp.sharp(gpu).ok();
-                }
-            }
+        if let (Some(all), Some(here)) = (wallpaper, clear) {
+            self.resources.under_glass.prepare(gpu, all, here);
         }
         self.render_to_frame(gpu, packet, wallpaper)
     }
@@ -1528,8 +1521,8 @@ unsafe fn draw_packet_into_context(
                 // 完全透明時不畫：由 DirectComposition 直接透出桌面
                 let sharp = resources
                     .under_glass
-                    .as_ref()
-                    .filter(|s| blur_opacity < 0.999 && s.is_for(wp));
+                    .get(wp)
+                    .filter(|_| blur_opacity < 0.999);
                 if let Some(sharp) = sharp {
                     let src = sharp.source_rect(&src_rect);
                     fill_shape_with_bitmap(

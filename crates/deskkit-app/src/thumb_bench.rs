@@ -99,9 +99,7 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
         .filter_map(|pkg| load_package_sandbox(&wasm_host, pkg, pkg.id(), &configs_dir).ok())
         .map(|(sandbox, _)| sandbox)
         .collect();
-    let wallpaper = WallpaperBlurCache::try_build_from_desktop(&gpu, 1920, 1080, 28.0)
-        .ok()
-        .flatten();
+    let wallpaper = WallpaperBlurCache::build_from_desktop(&gpu, 1920, 1080, 28.0, None).cache;
     let input = preview_manager_input(registry, &configs_dir);
     let requests = one_card_per_mode(manager_thumbnail_requests(&input, BENCH_DPI_SCALE));
     println!(

@@ -161,56 +161,123 @@ pub struct WallpaperBlurCache {
     source: Source,
     /// 其他螢幕的桌布（每個螢幕可以有自己的圖片與位置）
     others: Vec<Self>,
+    /// 建立時桌面上的桌布；讀不出來的螢幕會與實際使用的 `source` 不同
+    wanted: Vec<Source>,
+}
+
+/// [`WallpaperBlurCache::build_from_desktop`] 的結果。
+pub struct DesktopWallpaperBuild {
+    /// 沒有桌布圖片（純色背景）或全部讀不出來時為 `None`
+    pub cache: Option<WallpaperBlurCache>,
+    /// 有螢幕的桌布讀不出來（最後一個原因）：值得稍後再試一次
+    pub failure: Option<String>,
 }
 
 impl WallpaperBlurCache {
-    /// 查詢目前桌面的桌布並建立每個螢幕的模糊快取；沒有桌布圖片（純色背景）時回傳 `Ok(None)`。
+    /// 查詢目前桌面的桌布並建立每個螢幕的模糊快取。大小參數只在查不到各螢幕的桌布時使用。
     ///
-    /// 大小參數只在查不到各螢幕的桌布時使用。
-    ///
-    /// # Errors
-    /// 解碼或 Direct2D 效果繪製失敗時回傳 [`RenderError`]。
-    pub fn try_build_from_desktop(
+    /// `previous` 是同一個 GPU 裝置上一次的結果：沒有改變的螢幕直接沿用；圖片讀不出來（例如還沒寫完）的
+    /// 螢幕先保留原本的桌布，不影響其他螢幕。
+    #[must_use]
+    pub fn build_from_desktop(
         gpu: &SharedGpuDevice,
         screen_width_px: u32,
         screen_height_px: u32,
         blur_sigma: f32,
-    ) -> Result<Option<Self>, RenderError> {
+        previous: Option<&Self>,
+    ) -> DesktopWallpaperBuild {
+        let sources = query_sources(screen_width_px, screen_height_px);
+        Self::assemble(sources, previous, |index, source| {
+            Self::build(gpu, source, blur_sigma, Some(&disk_cache_path(index)))
+        })
+    }
+
+    fn assemble(
+        sources: Vec<Source>,
+        previous: Option<&Self>,
+        mut decode: impl FnMut(usize, Source) -> Result<Self, RenderError>,
+    ) -> DesktopWallpaperBuild {
+        let wanted = sources.clone();
         let mut built: Vec<Self> = Vec::new();
-        for source in query_sources(screen_width_px, screen_height_px) {
+        let mut failure = None;
+        for (index, source) in sources.into_iter().enumerate() {
+            let old = |same: &dyn Fn(&Self) -> bool| {
+                previous
+                    .and_then(|p| p.each().find(|c| same(c)))
+                    .map(Self::single)
+            };
             // 同一張圖、同樣大小的螢幕共用同一份模糊結果
-            let same = built.iter().find(|c| {
+            let shared = built.iter().find(|c| {
                 source.fit != Fit::Span
                     && c.source.path == source.path
                     && c.source.stamp == source.stamp
                     && c.source.fit == source.fit
                     && c.source.size() == source.size()
             });
-            let cache = if let Some(same) = same {
-                Self {
+            let cache = if let Some(unchanged) = old(&|c| c.source == source) {
+                Some(unchanged)
+            } else if let Some(shared) = shared {
+                Some(Self {
                     source,
-                    ..same.clone()
-                }
+                    ..shared.clone()
+                })
             } else {
-                Self::build(gpu, source, blur_sigma, Some(&disk_cache_path(built.len())))?
+                let bounds = source.bounds;
+                decode(index, source)
+                    .map_err(|err| failure = Some(err.to_string()))
+                    .ok()
+                    .or_else(|| old(&|c| c.source.bounds == bounds))
             };
-            built.push(cache);
+            built.extend(cache);
         }
         let mut built = built.into_iter();
-        Ok(built.next().map(|main| Self {
-            others: built.collect(),
-            ..main
-        }))
+        DesktopWallpaperBuild {
+            cache: built.next().map(|main| Self {
+                others: built.collect(),
+                wanted,
+                ..main
+            }),
+            failure,
+        }
     }
 
-    /// 桌面現在的桌布是否仍與這份快取相同。換桌布的通知可能重複送達，相同時不必重建。
+    /// 只有這個螢幕的複本。
+    fn single(&self) -> Self {
+        Self {
+            blurred: self.blurred.clone(),
+            source: self.source.clone(),
+            grid: self.grid.clone(),
+            others: Vec::new(),
+            wanted: Vec::new(),
+            ..*self
+        }
+    }
+
+    /// 所有螢幕的快取，自己在最前面。
+    fn each(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.others)
+    }
+
+    /// 桌面現在的桌布是否仍與建立這份快取時相同。換桌布的通知可能重複送達，相同時不必重建。
     #[must_use]
     pub fn is_current(&self) -> bool {
-        let now = query_sources(self.width_px, self.height_px);
-        now.len() == self.others.len() + 1
-            && now
-                .iter()
-                .eq(std::iter::once(&self.source).chain(self.others.iter().map(|c| &c.source)))
+        query_sources(self.width_px, self.height_px) == self.wanted
+    }
+
+    /// 每個螢幕畫出來的桌布是否都與 `other` 相同。
+    #[must_use]
+    pub fn same_pictures(&self, other: &Self) -> bool {
+        self.each()
+            .map(|c| &c.source)
+            .eq(other.each().map(|c| &c.source))
+    }
+
+    /// 畫面內容的摘要：任何一個螢幕換了圖片、檔案內容或擺放方式都會不同。
+    #[must_use]
+    pub fn signature(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.each().for_each(|c| c.source.hash(&mut hasher));
+        hasher.finish()
     }
 
     /// 螢幕座標所在螢幕的桌布；落在所有螢幕之外時取最近的。
@@ -257,7 +324,6 @@ impl WallpaperBlurCache {
                 .map_err(|e| classify_dx_error("CreateBitmapFromWicBitmap", &e))?;
             Ok(SharpWallpaper {
                 bitmap,
-                source: self.source.clone(),
                 scale: (
                     area.0 as f32 / self.cache_w as f32,
                     area.1 as f32 / self.cache_h as f32,
@@ -436,6 +502,7 @@ impl WallpaperBlurCache {
                 grid,
                 source,
                 others: Vec::new(),
+                wanted: Vec::new(),
             })
         }
     }
@@ -581,7 +648,6 @@ const SHARP_DOWNSCALE: f32 = 0.5;
 /// 沒有模糊的桌布：桌面上的透明卡片直接透出真正的桌布，管理中心的預覽圖則要自己畫。
 pub(crate) struct SharpWallpaper {
     bitmap: ID2D1Bitmap1,
-    source: Source,
     /// 模糊快取座標換算到這張圖的比例與位移
     scale: (f32, f32),
     offset: (f32, f32),
@@ -592,10 +658,6 @@ impl SharpWallpaper {
         &self.bitmap
     }
 
-    pub(crate) fn is_for(&self, cache: &WallpaperBlurCache) -> bool {
-        self.source == cache.source
-    }
-
     /// 模糊快取的裁切區在這張圖裡的位置。
     pub(crate) fn source_rect(&self, blurred: &D2D_RECT_F) -> D2D_RECT_F {
         D2D_RECT_F {
@@ -604,6 +666,44 @@ impl SharpWallpaper {
             right: blurred.right.mul_add(self.scale.0, self.offset.0),
             bottom: blurred.bottom.mul_add(self.scale.1, self.offset.1),
         }
+    }
+}
+
+/// 每個螢幕的清楚桌布；讀不出來的也記住，不會每次重畫都再解碼一次。
+///
+/// 跟著擁有它的繪圖資源釋放（管理中心關閉時）。
+#[derive(Default)]
+pub(crate) struct SharpWallpapers(Vec<(Source, Option<SharpWallpaper>)>);
+
+impl SharpWallpapers {
+    /// 備妥 `here` 的清楚桌布，並丟掉已經換掉的桌布（不在 `all` 任何螢幕上的）。
+    pub(crate) fn prepare(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        all: &WallpaperBlurCache,
+        here: &WallpaperBlurCache,
+    ) {
+        self.prepare_with(all, here, || here.sharp(gpu).ok());
+    }
+
+    fn prepare_with(
+        &mut self,
+        all: &WallpaperBlurCache,
+        here: &WallpaperBlurCache,
+        decode: impl FnOnce() -> Option<SharpWallpaper>,
+    ) {
+        self.0
+            .retain(|(source, _)| all.each().any(|c| c.source == *source));
+        if !self.0.iter().any(|(source, _)| *source == here.source) {
+            self.0.push((here.source.clone(), decode()));
+        }
+    }
+
+    pub(crate) fn get(&self, here: &WallpaperBlurCache) -> Option<&SharpWallpaper> {
+        self.0
+            .iter()
+            .find(|(source, _)| *source == here.source)
+            .and_then(|(_, sharp)| sharp.as_ref())
     }
 }
 
@@ -859,6 +959,7 @@ fn try_load_disk_cache(
             grid,
             source: source.clone(),
             others: Vec::new(),
+            wanted: Vec::new(),
         }))
     }
 }
@@ -992,21 +1093,125 @@ mod tests {
         }
     }
 
+    /// 測試用的純色桌布檔。
+    fn solid_png(dir: &Path, name: &str, v: u8) -> PathBuf {
+        let path = dir.join(name);
+        let frame = crate::painter::OffscreenFrame {
+            width_px: 64,
+            height_px: 64,
+            bgra_pixels: [v, v, v, 255].repeat(64 * 64),
+        };
+        frame.save_png(&path).expect("png");
+        path
+    }
+
+    fn on(path: PathBuf, bounds: [i32; 4]) -> Source {
+        Source {
+            stamp: file_stamp(&path),
+            path,
+            ..source(bounds, Fit::Fill, bounds)
+        }
+    }
+
+    const MAIN: [i32; 4] = [0, 0, 400, 400];
+    const LEFT: [i32; 4] = [-400, 0, 0, 400];
+
+    #[test]
+    fn one_unreadable_wallpaper_does_not_affect_the_other_monitors() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP");
+        let dir = std::env::temp_dir().join(format!("deskkit-wall-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let build = |_: usize, s: Source| WallpaperBlurCache::build(&gpu, s, 28.0, None);
+        let (black, white) = (solid_png(&dir, "a.png", 0), solid_png(&dir, "b.png", 255));
+        // 才剛開始寫的圖片
+        let half = dir.join("half.png");
+        let bytes = std::fs::read(&white).expect("read");
+        std::fs::write(&half, &bytes[..20]).expect("write");
+
+        // 沒有舊的可用：略過那個螢幕，其他螢幕照常
+        let wants = vec![on(half.clone(), MAIN), on(black.clone(), LEFT)];
+        let first = WallpaperBlurCache::assemble(wants.clone(), None, build);
+        assert!(first.failure.is_some());
+        let first = first.cache.expect("另一個螢幕仍有玻璃");
+        assert_eq!((first.each().count(), &first.source.path), (1, &black));
+        assert_eq!(first.wanted, wants, "同樣的通知不會一直重建");
+
+        // 原本是白色桌布：讀不出新圖時先留著白色
+        let good = vec![on(white.clone(), MAIN), on(black.clone(), LEFT)];
+        let good = WallpaperBlurCache::assemble(good, None, build);
+        assert_eq!(good.failure, None);
+        let good = good.cache.expect("built");
+        let kept = WallpaperBlurCache::assemble(wants, Some(&good), build);
+        assert!(kept.failure.is_some());
+        let kept = kept.cache.expect("kept");
+        assert!(kept.same_pictures(&good) && kept.signature() == good.signature());
+
+        // 檔案寫完之後再試一次就換成新圖；沒有改變的螢幕不重做
+        std::fs::write(&half, &bytes).expect("write");
+        let mut rebuilt = Vec::new();
+        let wants = vec![on(half.clone(), MAIN), on(black, LEFT)];
+        let done = WallpaperBlurCache::assemble(wants, Some(&kept), |i, s| {
+            rebuilt.push(i);
+            build(i, s)
+        });
+        assert_eq!((done.failure, rebuilt), (None, vec![0]));
+        let done = done.cache.expect("done");
+        assert_eq!(done.source.path, half);
+        assert!(!done.same_pictures(&good) && done.signature() != good.signature());
+
+        // 有些只寫到一半的圖片讀得出來（缺的部分是空的）：檔案之後變了，再讀一次就會換新
+        let mut early = on(half.clone(), MAIN);
+        early.stamp = (1, 1);
+        let early = WallpaperBlurCache::assemble(vec![early], None, build);
+        let again = WallpaperBlurCache::assemble(vec![on(half, MAIN)], early.cache.as_ref(), build);
+        let (early, again) = (early.cache.expect("early"), again.cache.expect("again"));
+        assert!(!again.same_pictures(&early) && again.signature() != early.signature());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharp_copies_are_kept_per_monitor_and_failures_are_remembered() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP");
+        let dir = std::env::temp_dir().join(format!("deskkit-wall-sharp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let build = |_: usize, s: Source| WallpaperBlurCache::build(&gpu, s, 28.0, None);
+        let (black, white) = (solid_png(&dir, "a.png", 0), solid_png(&dir, "b.png", 255));
+        let both = vec![on(black.clone(), MAIN), on(white, LEFT)];
+        let both = WallpaperBlurCache::assemble(both, None, build)
+            .cache
+            .expect("both");
+        let decodes = std::cell::Cell::new(0);
+        let mut sharp = SharpWallpapers::default();
+        let ask = |sharp: &mut SharpWallpapers, all: &WallpaperBlurCache, x: i32, ok: bool| {
+            let here = all.at(x, 50);
+            sharp.prepare_with(all, here, || {
+                decodes.set(decodes.get() + 1);
+                here.sharp(&gpu).ok().filter(|_| ok)
+            });
+            sharp.get(here).is_some()
+        };
+        // 兩個螢幕輪流畫：各解碼一次；讀不出來的那個不再重試
+        for _ in 0..3 {
+            assert!(ask(&mut sharp, &both, 50, true));
+            assert!(!ask(&mut sharp, &both, -50, false));
+        }
+        assert_eq!(decodes.get(), 2);
+        // 換了桌布：舊的釋放，新的再解碼
+        let grey = vec![on(solid_png(&dir, "c.png", 128), MAIN)];
+        let grey = WallpaperBlurCache::assemble(grey, None, build)
+            .cache
+            .expect("grey");
+        assert!(ask(&mut sharp, &grey, 50, true));
+        assert_eq!((decodes.get(), sharp.0.len()), (3, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn each_monitor_reads_its_own_wallpaper() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP");
         let dir = std::env::temp_dir().join(format!("deskkit-wall-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
-        let solid = |name: &str, v: u8| {
-            let path = dir.join(name);
-            let frame = crate::painter::OffscreenFrame {
-                width_px: 64,
-                height_px: 64,
-                bgra_pixels: [v, v, v, 255].repeat(64 * 64),
-            };
-            frame.save_png(&path).expect("png");
-            path
-        };
+        let solid = |name: &str, v: u8| solid_png(&dir, name, v);
         let make = |path: PathBuf, bounds: [i32; 4], file: Option<&Path>| {
             let source = Source {
                 path,

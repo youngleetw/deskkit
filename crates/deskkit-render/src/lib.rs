@@ -60,7 +60,7 @@ pub use manager_center::{
 pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
 pub use theme::verify_high_contrast_palettes;
 pub use typography::FontSystem;
-pub use wallpaper::WallpaperBlurCache;
+pub use wallpaper::{DesktopWallpaperBuild, WallpaperBlurCache};
 
 /// 渲染引擎錯誤（明確區分 `DeviceLost` 以便觸發 GPU 重建自癒）。
 #[derive(Debug, Error)]

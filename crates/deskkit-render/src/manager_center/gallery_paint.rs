@@ -138,6 +138,7 @@ pub fn thumb_key(
             palette.as_deref(),
             eff_font,
             &fonts_sig,
+            ui.thumb_backdrop.count(),
         ),
         config: gallery::config_signature(&gallery::config_for_mode(&entry.config_values, mode)),
         content: entry.content_tag.clone(),

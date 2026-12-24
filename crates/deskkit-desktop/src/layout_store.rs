@@ -190,7 +190,11 @@ pub struct PersistedLayout {
     #[serde(default)]
     pub manager_window_dip: Option<[u32; 2]>,
     /// 小工具庫上次選的卡片尺寸（`None` 代表使用預設的中型 4×2）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deskkit_common::lenient"
+    )]
     pub manager_shelf_size: Option<WidgetSize>,
 }
 
@@ -765,6 +769,24 @@ mod tests {
         let saved = serde_json::to_string(&chosen).expect("serialize");
         let round = parse_and_migrate_layout(&saved).expect("round trip");
         assert_eq!(round.manager_shelf_size, Some(WidgetSize::Large4x4));
+    }
+
+    #[test]
+    fn one_odd_value_does_not_reject_the_whole_layout() {
+        let raw = r#"{"schema_version": 3, "locked": true, "theme": "light",
+            "enabled_widgets": ["com.deskkit.clock"],
+            "manager_shelf_size": "gigantic8x8",
+            "widget_tone": {"glass_pct": 300}}"#;
+        let parsed = parse_and_migrate_layout(raw).expect("layout is kept");
+        assert_eq!(parsed.manager_shelf_size, None);
+        assert_eq!(parsed.widget_tone.glass_pct, 100);
+        assert!(parsed.locked);
+        assert_eq!(parsed.enabled_widgets, vec!["com.deskkit.clock"]);
+        // JSON 本身壞掉仍然不接受（改讀備份）
+        assert_eq!(
+            parse_and_migrate_layout(&raw[..raw.len() - 2]).map(|_| ()),
+            None
+        );
     }
 
     #[test]

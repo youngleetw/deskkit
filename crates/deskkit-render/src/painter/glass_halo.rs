@@ -1,7 +1,8 @@
 //! 透明玻璃上的可讀性處理：文字與圖形外圍的光暈，以及有色文字（漲跌、降雨機率）底下的小襯底。
 //!
 //! 只在桌布讓內容讀不清楚時才畫，而且逐列決定深度；卡片其他地方保持透明，所以不用整片底色。
-//! 光暈的做法是把內容先畫進與卡片同大小的暫存位圖，經高斯模糊後放大不透明度，再畫在內容之下。
+//! 光暈的做法是把內容先畫進一半解析度的暫存位圖，經高斯模糊後放大不透明度，再放大畫在內容之下；
+//! 模糊之後看不出解析度的差別，運算量卻只有約四分之一。
 
 #![allow(unsafe_code)]
 
@@ -11,14 +12,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+    CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
     D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    ID2D1DeviceContext,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Effect,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows_numerics::Matrix3x2;
 
 use super::{
     CardLook, DirectWriteMeasurer, PaintResourceCache, RenderPacket, draw_primitive, make_brush,
@@ -35,6 +37,8 @@ use crate::wallpaper::WallpaperBlurCache;
 const SIGMA: f32 = 2.4;
 /// 模糊後的不透明度倍率：細筆畫模糊後很淡，放大後文字附近才會達到整片的深度。
 const GAIN: f32 = 10.0;
+/// 計算光暈的最低解析度（像素／DIP）；再低會看得出細筆畫的光暈變粗。
+const MIN_SCALE: f32 = 0.75;
 /// 光暈深度分級：同一級的內容一起模糊，一張卡片通常只有一兩級。
 const LEVEL: f32 = 0.15;
 /// 有色文字襯底比文字多出的邊（左右、上下）與圓角。
@@ -270,22 +274,28 @@ pub(super) unsafe fn draw(
     palette: &ThemePalette,
     locals: &[Local],
 ) -> Result<(), RenderError> {
+    if !locals.iter().any(|l| l.halo > 0.01 || l.chip.is_some()) {
+        return Ok(());
+    }
+    // 取出來用，畫完放回；失敗時丟掉，下次重建
+    let mut scratch: Option<HaloScratch> = resources.halo.take();
     let mut drawn: Vec<f32> = Vec::new();
     for local in locals.iter().filter(|l| l.halo > 0.01) {
         if drawn.iter().any(|h| (h - local.halo).abs() < 0.01) {
             continue;
         }
         drawn.push(local.halo);
-        let mut content = |scratch: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
+        let level = drawn.len() - 1;
+        let mut content = |canvas: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
             for (p, _) in primitives
                 .iter()
                 .zip(locals)
                 .filter(|(_, l)| (l.halo - local.halo).abs() < 0.01)
             {
-                // SAFETY: `scratch` 位於 `draw_level` 的 `BeginDraw`/`EndDraw` 區間內。
+                // SAFETY: `canvas` 位於 `draw_level` 的 `BeginDraw`/`EndDraw` 區間內。
                 unsafe {
                     draw_primitive(
-                        scratch,
+                        canvas,
                         gpu,
                         resources,
                         p,
@@ -298,20 +308,26 @@ pub(super) unsafe fn draw(
             Ok(())
         };
         if let Some(color) = local.scrim {
+            let mut ready = match scratch.take() {
+                Some(ready) => ready,
+                None => HaloScratch::new(gpu)?,
+            };
             // SAFETY: 由呼叫端確保 `ctx` 有效。
             unsafe {
                 draw_level(
                     ctx,
-                    gpu,
+                    &mut ready,
                     resources,
                     (packet.width_dip, packet.height_dip),
                     packet.dpi_scale.max(0.5),
-                    color,
+                    (level, color),
                     &mut content,
                 )?;
             }
+            scratch = Some(ready);
         }
     }
+    resources.halo = scratch;
     for local in locals {
         if let (Some(rect), Some(color)) = (local.chip, local.scrim) {
             let shape = D2D1_ROUNDED_RECT {
@@ -329,138 +345,241 @@ pub(super) unsafe fn draw(
     Ok(())
 }
 
-/// 把 `content` 畫出的外形變成一層光暈，畫在 `ctx` 目前的位置。
-///
-/// # Safety
-/// `ctx` 必須位於有效的 `BeginDraw`/`EndDraw` 區間，且與 `gpu` 屬於同一個裝置。
-#[allow(clippy::type_complexity, clippy::too_many_lines)]
-unsafe fn draw_level(
-    ctx: &ID2D1DeviceContext,
-    gpu: &SharedGpuDevice,
-    resources: &mut PaintResourceCache,
-    (width, height): (f32, f32),
-    scale: f32,
-    color: ColorRgba,
-    content: &mut dyn FnMut(
-        &ID2D1DeviceContext,
-        &mut PaintResourceCache,
-    ) -> Result<(), RenderError>,
-) -> Result<(), RenderError> {
-    let dpi = scale * 96.0;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let px = |dip: f32| (dip * scale).ceil().clamp(1.0, 8192.0) as u32;
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: dpi,
-        dpiY: dpi,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-        ..Default::default()
-    };
-    // SAFETY: 暫存內容與位圖由同一個裝置建立並只在此使用；`BeginDraw`/`EndDraw` 成對；
-    // 效果的輸入在畫完之前都有效。
-    unsafe {
-        let scratch = gpu
-            .d2d_device
-            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-            .map_err(|e| classify_dx_error("CreateDeviceContext(halo)", &e))?;
-        scratch.SetDpi(dpi, dpi);
-        let shape = scratch
-            .CreateBitmap(
-                D2D_SIZE_U {
-                    width: px(width),
-                    height: px(height),
-                },
-                None,
-                0,
-                &raw const props,
-            )
-            .map_err(|e| classify_dx_error("CreateBitmap(halo)", &e))?;
-        scratch.SetTarget(&shape);
-        scratch.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        scratch.BeginDraw();
-        scratch.Clear(None);
-        let drawn = content(&scratch, resources);
-        let ended = scratch
-            .EndDraw(None, None)
-            .map_err(|e| classify_dx_error("EndDraw(halo)", &e));
-        drawn?;
-        ended?;
+/// 光暈的暫存資源。每張卡片每次重畫都會用到，重複使用才不必逐次重建效果與位圖。
+pub(super) struct HaloScratch {
+    ctx: ID2D1DeviceContext,
+    blur: ID2D1Effect,
+    recolor: ID2D1Effect,
+    fade: ID2D1Effect,
+    /// 每一級深度各一張：同一張卡片的繪製指令送出前，前一級的位圖還在使用中
+    masks: Vec<Mask>,
+}
 
-        let effect = |id| {
-            ctx.CreateEffect(id)
-                .map_err(|e| classify_dx_error("CreateEffect(halo)", &e))
-        };
-        let set =
-            |target: &windows::Win32::Graphics::Direct2D::ID2D1Effect, prop: i32, v: &[u8]| {
-                target
-                    .SetValue(
-                        u32::try_from(prop).unwrap_or(0),
-                        D2D1_PROPERTY_TYPE_UNKNOWN,
-                        v,
-                    )
-                    .map_err(|e| classify_dx_error("SetValue(halo)", &e))
+/// 可容納較小卡片的位圖。
+struct Mask {
+    /// 內容的外形
+    shape: ID2D1Bitmap1,
+    /// 模糊並上色後的光暈
+    glow: ID2D1Bitmap1,
+    size: (u32, u32),
+    dpi: f32,
+}
+
+impl HaloScratch {
+    fn new(gpu: &SharedGpuDevice) -> Result<Self, RenderError> {
+        // SAFETY: 內容與效果由 `gpu` 的裝置建立；設定值的長度與屬性的型別相符。
+        unsafe {
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| classify_dx_error("CreateDeviceContext(halo)", &e))?;
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let effect = |id| {
+                ctx.CreateEffect(id)
+                    .map_err(|e| classify_dx_error("CreateEffect(halo)", &e))
             };
-        let blur = effect(&CLSID_D2D1GaussianBlur)?;
-        blur.SetInput(0, &shape, true);
-        set(
-            &blur,
-            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
-            &SIGMA.to_le_bytes(),
-        )?;
-        // 顏色一律換成光暈色，不透明度放大後截在 1，再乘上光暈的深度
-        let recolor = effect(&CLSID_D2D1ColorMatrix)?;
-        let matrix: [[f32; 4]; 5] = [
+            let blur = effect(&CLSID_D2D1GaussianBlur)?;
+            set_value(
+                &blur,
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
+                &SIGMA.to_le_bytes(),
+            )?;
+            let recolor = effect(&CLSID_D2D1ColorMatrix)?;
+            set_value(
+                &recolor,
+                D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0,
+                &1_u32.to_le_bytes(),
+            )?;
+            let fade = effect(&CLSID_D2D1ColorMatrix)?;
+            let blurred = blur
+                .GetOutput()
+                .map_err(|e| classify_dx_error("GetOutput(halo blur)", &e))?;
+            recolor.SetInput(0, &blurred, true);
+            let full = recolor
+                .GetOutput()
+                .map_err(|e| classify_dx_error("GetOutput(halo color)", &e))?;
+            fade.SetInput(0, &full, true);
+            Ok(Self {
+                ctx,
+                blur,
+                recolor,
+                fade,
+                masks: Vec::new(),
+            })
+        }
+    }
+
+    /// 第 `level` 級的位圖，至少 `size` 像素；放不下時換一張較大的。
+    fn mask(
+        &mut self,
+        level: usize,
+        size: (u32, u32),
+        dpi: f32,
+    ) -> Result<(ID2D1Bitmap1, ID2D1Bitmap1), RenderError> {
+        let old = self.masks.get(level).filter(|m| (m.dpi - dpi).abs() < 0.01);
+        if let Some(fits) = old.filter(|m| m.size.0 >= size.0 && m.size.1 >= size.1) {
+            return Ok((fits.shape.clone(), fits.glow.clone()));
+        }
+        let size = old.map_or(size, |m| (m.size.0.max(size.0), m.size.1.max(size.1)));
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        // SAFETY: 沒有初始像素；`props` 在呼叫期間存活。
+        let create = || unsafe {
+            self.ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size.0,
+                        height: size.1,
+                    },
+                    None,
+                    0,
+                    &raw const props,
+                )
+                .map_err(|e| classify_dx_error("CreateBitmap(halo)", &e))
+        };
+        let (shape, glow) = (create()?, create()?);
+        let mask = Mask {
+            shape: shape.clone(),
+            glow: glow.clone(),
+            size,
+            dpi,
+        };
+        match self.masks.get_mut(level) {
+            Some(slot) => *slot = mask,
+            None => self.masks.push(mask),
+        }
+        Ok((shape, glow))
+    }
+
+    /// 顏色一律換成光暈色，不透明度放大後截在 1，再乘上光暈的深度。
+    fn set_color(&self, color: ColorRgba) -> Result<(), RenderError> {
+        let recolor = [
             [0.0; 4],
             [0.0; 4],
             [0.0; 4],
             [0.0, 0.0, 0.0, GAIN],
             [color.r, color.g, color.b, 0.0],
         ];
-        let bytes: Vec<u8> = matrix
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        set(&recolor, D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0, &bytes)?;
-        set(
-            &recolor,
-            D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0,
-            &1_u32.to_le_bytes(),
-        )?;
-        let blurred = blur
-            .GetOutput()
-            .map_err(|e| classify_dx_error("GetOutput(halo blur)", &e))?;
-        recolor.SetInput(0, &blurred, true);
-        let fade = effect(&CLSID_D2D1ColorMatrix)?;
-        let scaled: [[f32; 4]; 5] = [
+        let fade = [
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, color.a],
             [0.0; 4],
         ];
-        let bytes: Vec<u8> = scaled
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        set(&fade, D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0, &bytes)?;
-        let full = recolor
-            .GetOutput()
-            .map_err(|e| classify_dx_error("GetOutput(halo color)", &e))?;
-        fade.SetInput(0, &full, true);
-        let image = fade
+        for (effect, matrix) in [(&self.recolor, recolor), (&self.fade, fade)] {
+            let bytes: Vec<u8> = matrix
+                .iter()
+                .flatten()
+                .flat_map(|v: &f32| v.to_le_bytes())
+                .collect();
+            set_value(effect, D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0, &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn set_value(effect: &ID2D1Effect, prop: i32, value: &[u8]) -> Result<(), RenderError> {
+    // SAFETY: `effect` 有效；長度不符時 Direct2D 傳回錯誤而不會越界讀取。
+    unsafe {
+        effect
+            .SetValue(
+                u32::try_from(prop).unwrap_or(0),
+                D2D1_PROPERTY_TYPE_UNKNOWN,
+                value,
+            )
+            .map_err(|e| classify_dx_error("SetValue(halo)", &e))
+    }
+}
+
+/// 把 `content` 畫出的外形變成一層光暈，畫在 `ctx` 目前的位置。`level` 是這張卡片的第幾級。
+///
+/// # Safety
+/// `ctx` 必須位於有效的 `BeginDraw`/`EndDraw` 區間，且與 `scratch` 屬於同一個裝置。
+#[allow(clippy::type_complexity)]
+unsafe fn draw_level(
+    ctx: &ID2D1DeviceContext,
+    scratch: &mut HaloScratch,
+    resources: &mut PaintResourceCache,
+    (width, height): (f32, f32),
+    scale: f32,
+    (level, color): (usize, ColorRgba),
+    content: &mut dyn FnMut(
+        &ID2D1DeviceContext,
+        &mut PaintResourceCache,
+    ) -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    let scale = (scale * 0.5).max(MIN_SCALE).min(scale);
+    let dpi = scale * 96.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let px = |dip: f32| (dip * scale).ceil().clamp(1.0, 8192.0) as u32;
+    let size = (px(width), px(height));
+    let (shape, glow) = scratch.mask(level, size, dpi)?;
+    // 位圖可能比卡片大：超出卡片的內容照樣裁掉
+    #[allow(clippy::cast_precision_loss)]
+    let card = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: size.0 as f32 / scale,
+        bottom: size.1 as f32 / scale,
+    };
+    // SAFETY: 暫存內容與位圖由同一個裝置建立並只在此使用；`BeginDraw`/`EndDraw` 與裁切成對；
+    // 效果的輸入在畫完之前都有效。
+    unsafe {
+        let canvas = &scratch.ctx;
+        canvas.SetDpi(dpi, dpi);
+        canvas.SetTransform(&Matrix3x2::identity());
+        canvas.SetTarget(&shape);
+        canvas.BeginDraw();
+        canvas.Clear(None);
+        canvas.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
+        let drawn = content(canvas, resources);
+        canvas.PopAxisAlignedClip();
+        let ended = canvas
+            .EndDraw(None, None)
+            .map_err(|e| classify_dx_error("EndDraw(halo)", &e));
+        canvas.SetTarget(None);
+        drawn?;
+        ended?;
+
+        scratch.blur.SetInput(0, &shape, true);
+        scratch.set_color(color)?;
+        let image = scratch
+            .fade
             .GetOutput()
             .map_err(|e| classify_dx_error("GetOutput(halo)", &e))?;
-        ctx.DrawImage(
+        canvas.SetTarget(&glow);
+        canvas.BeginDraw();
+        canvas.Clear(None);
+        canvas.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
+        canvas.DrawImage(
             &image,
             None,
             None,
             D2D1_INTERPOLATION_MODE_LINEAR,
             D2D1_COMPOSITE_MODE_SOURCE_OVER,
+        );
+        canvas.PopAxisAlignedClip();
+        let ended = canvas
+            .EndDraw(None, None)
+            .map_err(|e| classify_dx_error("EndDraw(halo glow)", &e));
+        canvas.SetTarget(None);
+        ended?;
+        ctx.DrawBitmap(
+            &glow,
+            Some(&raw const card),
+            1.0,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            Some(&raw const card),
+            None,
         );
     }
     Ok(())
