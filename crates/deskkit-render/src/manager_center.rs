@@ -329,6 +329,8 @@ pub struct ManagerThumbnail {
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
     pub revision: u64,
+    /// 這種內容目前沒有真實資料，畫面是固定的示意內容：管理中心在圖片旁標示「示意」
+    pub sample: bool,
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
@@ -354,6 +356,8 @@ pub struct ManagerThumbnailRequest {
     pub config_values: BTreeMap<String, String>,
     /// 展示架選的模式（`None` 為小工具目前的設定；`config_values` 已套用）
     pub mode: Option<String>,
+    /// 沒有真實資料時可以改畫示意內容（圖片旁會標示「示意」）；會出現在桌面上的圖片為 `false`
+    pub allow_sample: bool,
     /// 管理中心已有的同一張縮圖版次（每秒更新時填入）；內容沒變時宿主設 `unchanged`，不重繪也不填 `result`
     pub known_revision: Option<u64>,
     /// 宿主回報內容與 `known_revision` 相同

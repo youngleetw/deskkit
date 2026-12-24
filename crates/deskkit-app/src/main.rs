@@ -36,6 +36,7 @@ mod perf_report;
 mod persist;
 mod policy;
 mod removal;
+mod sample_previews;
 mod save_status;
 mod scenes;
 mod smart_stack;
@@ -8097,7 +8098,7 @@ fn render_manager_previews(
             || tab_idx >= MANAGER_FIRST_WIDGET_TAB)
             && !name.contains("loading");
         if wants_thumbnails && overlay.thumbnails.is_empty() {
-            // 「沒有資料」：未登入、尚未更新時各小工具自己畫的空狀態
+            // 「沒有資料」：未登入、尚未更新時改畫示意內容，旁邊標示「示意」
             overlay.thumbnails = thumbs.for_input(gpu, registry, &input, name.contains("empty"));
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
@@ -9855,6 +9856,10 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         ("empty_time_820", category("time", in_window(820.0, 1000.0))),
         ("empty_all_1600", category("all", in_window(1600.0, 1000.0))),
+        (
+            "empty_opened_1200",
+            opened("time", Some("calendar"), in_window(1200.0, 1000.0)),
+        ),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (

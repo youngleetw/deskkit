@@ -279,26 +279,24 @@ const WEATHER_NO_DATA: &str = "weather_live_state = none";
 /// 股票：宿主沒有資料，也沒有正在進行的更新。
 const STOCKS_NO_DATA: &str = "stocks_live_state = none";
 
-/// 沒有登入、也沒有任何資料時，宿主告訴小工具的真實狀態（空狀態的預覽圖使用）。
-#[must_use]
-pub fn empty_state_wires(package_id: &str) -> Vec<String> {
-    match package_id {
-        "com.deskkit.weather" => vec![WEATHER_NO_DATA.to_string()],
-        "com.deskkit.stocks" => vec![STOCKS_NO_DATA.to_string()],
-        "com.deskkit.ai-usage" => {
-            let all = deskkit_common::ai_providers::AI_PROVIDERS
-                .map(|p| format!("{};signed_out;", p.id))
-                .join("|");
-            vec![format!("ai_live_state = v2|ok||{all}")]
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// 股票報價的設定鍵。
 const STOCKS_KEY: &str = "stocks_live_state";
+/// [`DEMO_QUOTES`] 的代號，依序。
+pub const DEMO_SYMBOLS: &str = "2330,0050,AAPL,NVDA,^TWII";
 /// 2026-12-10 實際取得的報價快照（證交所 MIS + Yahoo Finance），僅供離屏預覽。
 pub const DEMO_QUOTES: &str = "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|2110|2115|1796884200|2285,2395,2340,2350,2215,2170,2175,2100,2000,2030,2230,2150,2145,2180,2280,2280,2310,2315,2260,2140,2130,2120,2110;0050|元大台灣50|TWD|91.1|90.45|1796884200|99.7,103.2,100.95,102.5,96.45,94,94.1,90.2,84.45,87,95.7,90.3,92.85,92.4,96.9,97.9,97.3,99.2,96.4,91.65,91.3,90.45,91.1;AAPL|Apple Inc.|USD|352.27|354.05|1796850001|348.51,355.63,354.88,356.27,352.78,351.91,352.45,349.21,342.56,349.08,354.07,355.58,358.54,354,351.19,350.95,346.85,345.87,349.46,354.05,352.27;NVDA|NVIDIA Corporation|USD|132.82|129.86|1796850001|168.89,173.73,166.19,162.85,156.14,155.46,150.96,145.98,125.53,165.05,155.38,149.3,150.49,152.55,156.67,151.72,150.57,138.81,130.87,129.86,132.82;^TWII|加權指數|TWD|38880.12|38633.29|1796880780|42711.9219,44257.1484,43091.8711,43675.1211,41040.0781,40092.1094,40194.9102,38426.8906,36033.2891,36811.8906,40122.3516,38195.4297,39151.8086,39308.0781,41119.5508,41540.0391,41252.0117,42043.0898,40963.4609,38886.2812,38976.8086,38633.2891,38880.12";
+
+/// [`DEMO_QUOTES`]，時間整批移到 `now_ms` 前不久，不會顯示成很久沒更新。
+#[must_use]
+pub fn demo_quotes_at(now_ms: u64) -> String {
+    /// 快照的更新時間，以及各筆報價的成交時間
+    const TIMES: [u64; 4] = [1_796_901_472, 1_796_884_200, 1_796_850_001, 1_796_880_780];
+    let updated = (now_ms / 1_000).saturating_sub(60);
+    TIMES.into_iter().fold(DEMO_QUOTES.to_string(), |wire, at| {
+        let moved = updated.saturating_sub(TIMES[0] - at);
+        wire.replace(&at.to_string(), &moved.to_string())
+    })
+}
 
 /// 把 `wire` 內每一筆報價換成很短（`busy` 為 `false`）或很長的價格，代號、名稱與更新時間不變。
 #[must_use]
@@ -349,7 +347,7 @@ fn weather_wire(now_ms: u64, current: &str, days: &[(u16, i32, i32, Option<u8>)]
 fn ai_wire(now_ms: u64, host_status: &str, providers: &[&str]) -> String {
     format!(
         "ai_live_state = v2|{host_status}|{}|{}",
-        now_ms / 1_000 - 60,
+        (now_ms / 1_000).saturating_sub(60),
         providers.join("|")
     )
 }

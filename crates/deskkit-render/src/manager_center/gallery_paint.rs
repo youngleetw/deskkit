@@ -146,6 +146,72 @@ pub fn thumb_key(
     })
 }
 
+/// 這張預覽目前畫的是不是示意內容（沒有真實資料）。
+pub fn shows_sample(ui: &ManagerUiState, w: usize, size: WidgetSize, mode: Option<&str>) -> bool {
+    thumb_key(ui, w, size, mode).is_some_and(|key| {
+        matches!(
+            ui.thumbs.lookup(&key),
+            ThumbLookup::Exact(ThumbState::Ready(img)) | ThumbLookup::Stale(_, ThumbState::Ready(img))
+                if img.sample
+        )
+    })
+}
+
+/// 展示架清單上的卡片（整頁共用的尺寸）是不是示意內容。
+pub fn shelf_card_is_sample(ui: &ManagerUiState, w: usize, mode: Option<&str>) -> bool {
+    ui.widgets
+        .get(w)
+        .and_then(|e| gallery::nearest_size(&e.manifest.widget.sizes, ui.shelf.size))
+        .is_some_and(|size| shows_sample(ui, w, size, mode))
+}
+
+/// 示意內容旁的標記文字。
+const SAMPLE_LABEL: &str = "示意";
+/// 標記的文字大小與高度，以及與前面文字的距離。
+const SAMPLE_TAG: (f32, f32, f32) = (10.5, 16.0, 6.0);
+
+/// 標記的寬度（不含與前面文字的距離）。
+fn sample_tag_width(page: &PageCtx<'_>) -> f32 {
+    measure_ui_text(page.dwrite(), SAMPLE_LABEL, SAMPLE_TAG.0, 500).ceil() + 12.0
+}
+
+/// 「示意」：畫在圖片外、名稱或尺寸後面的淡底小標記，左緣在 `left`，在 `row` 中垂直置中。
+unsafe fn draw_sample_tag(
+    page: &PageCtx<'_>,
+    left: f32,
+    row: D2D_RECT_F,
+) -> Result<(), RenderError> {
+    let (text, height, _) = SAMPLE_TAG;
+    let top = f32::midpoint(row.top, row.bottom) - height * 0.5;
+    let bounds = FocusRect::new(left, top, left + sample_tag_width(page), top + height);
+    let radius = height * 0.5;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if page.colors.high_contrast {
+            let border = page.colors.text_primary;
+            stroke_inset_rounded(page.ctx, rect(bounds), radius, border, 1.0)?;
+        } else {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(bounds),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let fill = solid(page.ctx, neutral_fill(page.colors, 0.07))?;
+            page.ctx.FillRoundedRectangle(&raw const rr, &fill);
+        }
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            SAMPLE_LABEL,
+            text,
+            500,
+            rect(bounds),
+            page.colors.text_secondary,
+            1,
+        )
+    }
+}
+
 /// 把半透明色 `over` 不透明合成到 `base` 上（維持 alpha=1.0：原生 `EDIT` 的底色契約）。
 fn opaque_composite(base: ColorRgba, over: ColorRgba) -> ColorRgba {
     let a = over.a.clamp(0.0, 1.0);
@@ -1324,15 +1390,15 @@ unsafe fn paint_cell_labels(
             .any(|hit| ui.hovered.as_ref() == Some(hit));
         // SAFETY: 呼叫端確保位於有效繪製階段。
         unsafe {
-            draw_cell_title(page, ui.shelf.size, cell, icon)?;
+            let sample = shows_sample(ui, w, size, mode.as_deref());
+            let title_right = draw_cell_title(page, ui.shelf.size, cell, icon, sample)?;
             // 滑到卡片上時按鈕也亮起：提示要按的是這裡
             draw_add_button(page, label, bounds, lit)?;
             if !placed.is_empty() {
                 let width =
                     |text: &str| measure_ui_text(page.dwrite(), text, COUNT_TEXT, 400).ceil() + 1.0;
                 let room = if one_row {
-                    let name_w = measure_ui_text(page.dwrite(), &cell.content.name, 12.5, 600);
-                    bounds.left - tile.title.left - TITLE_ICON.0 - TITLE_ICON.1 - name_w - 8.0
+                    bounds.left - title_right - 8.0
                 } else {
                     action.right - bounds.right
                 } - 10.0
@@ -1343,6 +1409,10 @@ unsafe fn paint_cell_labels(
                     if width(&full) <= room {
                         text = full;
                     }
+                }
+                // 名稱後面有「示意」而放不下時只留數量（綠點與朗讀內容不變）
+                if width(&text) > room + 3.0 {
+                    text = format!("{} 個", placed.len());
                 }
                 let left = if one_row {
                     bounds.left - 10.0 - COUNT_DOT_W - width(&text)
@@ -1382,44 +1452,52 @@ const COUNT_DOT_W: f32 = 10.0;
 const TITLE_ICON: (f32, f32) = (20.0, 7.0);
 
 /// 卡片名稱：圖示與內容名稱，不支援整頁共用的尺寸時後面寫出實際尺寸；打開中的內容只寫尺寸。
+/// 畫面是示意內容時最後加上「示意」。回傳文字與標記的右緣。
 unsafe fn draw_cell_title(
     page: &PageCtx<'_>,
     shelf_size: WidgetSize,
     cell: &ShelfCell<'_>,
     icon: &str,
-) -> Result<(), RenderError> {
+    sample: bool,
+) -> Result<f32, RenderError> {
     let mut row = rect(cell.tile.title);
     let dwrite = page.dwrite();
     let primary = page.colors.text_primary;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        if cell.opened {
-            let name = gallery::size_name(cell.size);
-            return draw_ui_text(page.ctx, dwrite, name, 12.5, 600, row, primary, 0);
-        }
-        let slot = D2D_RECT_F {
-            right: row.left + TITLE_ICON.0,
-            ..row
+        let name = if cell.opened {
+            gallery::size_name(cell.size)
+        } else {
+            let slot = D2D_RECT_F {
+                right: row.left + TITLE_ICON.0,
+                ..row
+            };
+            draw_icon_badge(
+                page.ctx,
+                page.gpu,
+                page.stroke,
+                icon,
+                slot,
+                page.colors,
+                false,
+            )?;
+            row.left = slot.right + TITLE_ICON.1;
+            cell.content.name.as_str()
         };
-        draw_icon_badge(
-            page.ctx,
-            page.gpu,
-            page.stroke,
-            icon,
-            slot,
-            page.colors,
-            false,
-        )?;
-        row.left = slot.right + TITLE_ICON.1;
-        let name = cell.content.name.as_str();
         draw_ui_text(page.ctx, dwrite, name, 12.5, 600, row, primary, 0)?;
-        if cell.size == shelf_size {
-            return Ok(());
+        let mut right = row.left + measure_ui_text(dwrite, name, 12.5, 600).ceil();
+        if !cell.opened && cell.size != shelf_size {
+            row.left = right + 6.0;
+            let size = instances::size_short(cell.size);
+            let muted = page.colors.text_secondary;
+            draw_ui_text(page.ctx, dwrite, size, 12.0, 400, row, muted, 0)?;
+            right = row.left + measure_ui_text(dwrite, size, 12.0, 400).ceil();
         }
-        row.left += measure_ui_text(dwrite, name, 12.5, 600).ceil() + 6.0;
-        let size = instances::size_short(cell.size);
-        let muted = page.colors.text_secondary;
-        draw_ui_text(page.ctx, dwrite, size, 12.0, 400, row, muted, 0)
+        if sample {
+            draw_sample_tag(page, right + SAMPLE_TAG.2, row)?;
+            right += SAMPLE_TAG.2 + sample_tag_width(page);
+        }
+        Ok(right)
     }
 }
 
@@ -1605,6 +1683,46 @@ const DETAIL_STAGE_INSET: f32 = 6.0;
 /// 設定頁預覽卡上下距漸層舞台邊緣 (DIP)：卡片投影完整落在舞台內。
 const DETAIL_STAGE_PAD: f32 = 16.0;
 
+/// 設定頁預覽下方的說明；`sample` 時後面接「示意」，兩者一起置中。
+///
+/// # Safety
+/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
+unsafe fn draw_detail_caption(
+    page: &PageCtx<'_>,
+    caption: &str,
+    sample: bool,
+    label: FocusRect,
+) -> Result<(), RenderError> {
+    let caption_w = measure_ui_text(page.dwrite(), caption, 11.5, 400).ceil() + 1.0;
+    let tag_w = if sample {
+        SAMPLE_TAG.2 + sample_tag_width(page)
+    } else {
+        0.0
+    };
+    let left = f32::midpoint(label.left, label.right) - f32::midpoint(caption_w, tag_w);
+    let row = D2D_RECT_F {
+        left,
+        ..rect(label)
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            caption,
+            11.5,
+            400,
+            row,
+            page.colors.text_secondary,
+            0,
+        )?;
+        if sample {
+            draw_sample_tag(page, left + caption_w + SAMPLE_TAG.2, row)?;
+        }
+    }
+    Ok(())
+}
+
 /// 設定頁頂端的預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖與快取）。回傳卡片底端的 Y 座標。
 ///
 /// # Safety
@@ -1683,19 +1801,15 @@ pub unsafe fn paint_detail_preview(
                 ""
             }
         );
-        draw_ui_text(
-            page.ctx,
-            page.dwrite(),
-            &caption,
-            11.5,
-            400,
-            rect(label),
-            page.colors.text_secondary,
-            1,
-        )?;
+        let sample = shows_sample(ui, w_idx, entry.selected_size, None);
+        draw_detail_caption(page, &caption, sample, label)?;
         ui.info_zones.push(InfoZone {
             key: format!("w{w_idx}:preview"),
-            name: format!("預覽：{}", entry.manifest.widget.name),
+            name: if sample {
+                format!("預覽（示意）：{}", entry.manifest.widget.name)
+            } else {
+                format!("預覽：{}", entry.manifest.widget.name)
+            },
             help: caption,
             rect: card,
             live: false,
