@@ -364,7 +364,13 @@ impl Processes {
             return empty_card(size, Self::heading(sort), waiting, blank);
         };
         match (size, self.style) {
-            (WidgetSize::Small2x2, Style::List) => {
+            (
+                WidgetSize::Small2x2
+                | WidgetSize::Narrow1x2
+                | WidgetSize::Short2x1
+                | WidgetSize::Tall2x4,
+                Style::List,
+            ) => {
                 let mut children = vec![
                     title(Self::heading(sort)),
                     text(leader.name.clone(), 15.0, 600, SemanticColor::Primary),
@@ -378,7 +384,13 @@ impl Processes {
                 );
                 card(1.0, children)
             }
-            (WidgetSize::Small2x2, Style::Bars) => {
+            (
+                WidgetSize::Small2x2
+                | WidgetSize::Narrow1x2
+                | WidgetSize::Short2x1
+                | WidgetSize::Tall2x4,
+                Style::Bars,
+            ) => {
                 let mut children = vec![title(Self::heading(sort)), UiNode::Spacer];
                 children.extend(Self::bar_rows(sort, entries, 3));
                 card(3.0, children)

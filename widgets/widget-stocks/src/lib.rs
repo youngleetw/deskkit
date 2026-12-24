@@ -1551,7 +1551,10 @@ impl Widget for StocksWidget {
             return self.empty_card(now_ms);
         };
         match ctx.size {
-            WidgetSize::Small2x2 => self.render_small(first, now_ms),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(first, now_ms),
             WidgetSize::Medium4x2 => self.render_medium(first, now_ms),
             WidgetSize::Large4x4 => self.render_large(first, now_ms),
             WidgetSize::XLarge6x4 => self.render_xlarge(first, now_ms),

@@ -183,7 +183,10 @@ impl Countdown {
         }
         let target = self.target_at(&LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes));
         match size {
-            WidgetSize::Small2x2 => self.render_small(&target),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(&target),
             WidgetSize::Medium4x2 => self.render_medium(&target),
             WidgetSize::Large4x4 => self.render_large(&target),
             WidgetSize::XLarge6x4 => self.render_xlarge(&target),

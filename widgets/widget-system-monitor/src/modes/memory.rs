@@ -201,7 +201,10 @@ impl Memory {
             return empty_card(size, HEADING, waiting, blank);
         };
         match size {
-            WidgetSize::Small2x2 => self.render_small(m),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(m),
             WidgetSize::Medium4x2 => self.render_medium(m),
             WidgetSize::Large4x4 => self.render_large(m),
             WidgetSize::XLarge6x4 => self.render_wide(m),

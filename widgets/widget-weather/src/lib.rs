@@ -372,7 +372,12 @@ impl WeatherWidget {
         };
         let mut children = vec![self.city_title()];
         match size {
-            WidgetSize::Small2x2 if self.style == WeatherStyle::Metrics => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+                if self.style == WeatherStyle::Metrics =>
+            {
                 children.extend(self.empty_message());
                 children.push(UiNode::Spacer);
                 for metric in self.metrics(None, false) {
@@ -380,7 +385,10 @@ impl WeatherWidget {
                 }
                 card(1.0, children)
             }
-            WidgetSize::Small2x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => {
                 children.push(UiNode::Spacer);
                 children.extend(self.empty_message());
                 children.push(empty_bar());
@@ -1563,7 +1571,10 @@ impl Widget for WeatherWidget {
             return self.render_empty(ctx.size, ctx.timestamp_ms);
         };
         match ctx.size {
-            WidgetSize::Small2x2 => self.render_small(data),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(data),
             WidgetSize::Medium4x2 => self.render_medium(data, ctx.timestamp_ms),
             WidgetSize::Large4x4 => self.render_large(data, ctx.timestamp_ms),
             WidgetSize::XLarge6x4 => self.render_xlarge(data, ctx.timestamp_ms, ctx.height_dip),

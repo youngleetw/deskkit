@@ -95,7 +95,10 @@ impl Page {
     pub fn new(data: &[usize], quiet: bool, size: WidgetSize, turned: usize) -> Self {
         let quiet = usize::from(quiet);
         let max = match size {
-            WidgetSize::Small2x2 => 1,
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => 1,
             // 多於四列時要留一列給頁尾
             WidgetSize::Medium4x2 if data.len() + quiet <= DETAILED_MAX => DETAILED_MAX,
             WidgetSize::Medium4x2 => 3 - quiet,

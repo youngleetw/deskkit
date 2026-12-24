@@ -70,7 +70,10 @@ impl GridSpec {
     /// 放滿時的欄數與列數：2×2 為 2×2 格、4×2 為 4×2 格、4×4 為 4×4 格。
     const fn full_cells(size: WidgetSize) -> (u8, u8) {
         match size {
-            WidgetSize::Small2x2 => (2, 2),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => (2, 2),
             WidgetSize::Medium4x2 => (4, 2),
             WidgetSize::Large4x4 => (4, 4),
             WidgetSize::XLarge6x4 => (6, 4),
@@ -234,7 +237,10 @@ impl LauncherWidget {
         const HINT: &str = "加入網址、資料夾或 App";
         const FORMAT_HINT: &str = "也可以在設定裡新增";
         let children = match size {
-            WidgetSize::Small2x2 => vec![
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => vec![
                 UiNode::Spacer,
                 Self::add_tile(GridSpec::for_tiles(size, 1, width, height).side),
                 Self::centered(UiNode::caption(

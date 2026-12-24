@@ -275,7 +275,10 @@ impl Gpu {
             }
         };
         match size {
-            WidgetSize::Small2x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => {
                 let mut children = vec![title(name), focus(34.0, None)];
                 let memory = Self::memory_note(d).or_else(|| self.status(d));
                 if self.style == Style::Ring {

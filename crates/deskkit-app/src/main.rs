@@ -1361,6 +1361,7 @@ fn poll_widget_context_menu(
         .collect();
     let entries = build_widget_menu_entries(&WidgetMenuSpec {
         widget_name: &name,
+        can_refresh: w.pkg.manifest.refresh_action(&w.config_values).is_some(),
         sizes: &widget.sizes,
         current: w.size,
         can_rearrange: !locked,
@@ -1690,6 +1691,7 @@ fn apply_widget_menu_layout_change(
         }
         WidgetMenuCommand::Configure
         | WidgetMenuCommand::OpenManager
+        | WidgetMenuCommand::Refresh
         | WidgetMenuCommand::Duplicate
         | WidgetMenuCommand::Unstack
         | WidgetMenuCommand::ToggleAutoRotate
@@ -3560,6 +3562,29 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             ),
         ) {
             match command {
+                // 與點卡片上的更新按鈕相同；小工具依回報的狀態自己重繪
+                WidgetMenuCommand::Refresh => {
+                    let action = widgets
+                        .iter()
+                        .find(|w| w.id() == widget_id)
+                        .and_then(|w| w.pkg.manifest.refresh_action(&w.config_values))
+                        .map(str::to_string);
+                    if let Some(action_id) = action {
+                        let trigger = ManagerActionTrigger {
+                            widget_id,
+                            action_id,
+                            payload: None,
+                        };
+                        if dispatch_manager_actions(
+                            &mut widgets,
+                            &[trigger],
+                            &configs_dir,
+                            Some(&weather_tx),
+                        ) {
+                            worker.trigger_refresh();
+                        }
+                    }
+                }
                 WidgetMenuCommand::OpenManager => open_manager_on_start = true,
                 WidgetMenuCommand::Configure => {
                     manager_focus = Some(widget_id);
@@ -7326,16 +7351,26 @@ fn execute_host_actions(
                                 .spawn(move || match fetch_live_weather_state(&city) {
                                     Ok(state) => {
                                         let _ = tx_bg.send(LiveUpdate {
-                                            widget_id: target_id,
+                                            widget_id: target_id.clone(),
                                             key: "weather_live_state".to_string(),
                                             value: state.to_wire_string(),
                                         });
+                                        deskkit_connect::report_refresh(
+                                            &tx_bg,
+                                            &target_id,
+                                            deskkit_common::refresh::Outcome::Done,
+                                        );
                                     }
                                     Err(err) => {
                                         tracing::debug!(
                                             city = %city,
                                             error = %err,
                                             "Open-Meteo 即時天氣同步略過（離線或連線逾時）"
+                                        );
+                                        deskkit_connect::report_refresh(
+                                            &tx_bg,
+                                            &target_id,
+                                            deskkit_common::refresh::Outcome::Failed,
                                         );
                                     }
                                 });
@@ -7412,6 +7447,8 @@ fn execute_host_actions(
                         "system/taskmgr" => {
                             let _ = open_task_manager();
                         }
+                        // 下一批遙測就是結果，由小工具自己判斷完成
+                        "devices/refresh" => needs_telemetry_refresh = true,
                         "devices/copy-report" => {
                             let devs = deskkit_telemetry::collect_wireless_batteries();
                             let report = if devs.is_empty() {
@@ -10640,19 +10677,14 @@ fn run_layout_audit(
         {
             occupied.push(rect);
         }
-        let oversized: Vec<String> = [
-            WidgetSize::Small2x2,
-            WidgetSize::Medium4x2,
-            WidgetSize::Large4x4,
-            WidgetSize::XLarge6x4,
-        ]
-        .into_iter()
-        .filter(|size| !grid.fits(*size, mon.work_area))
-        .map(|size| {
-            let (cols, rows) = size.grid_span();
-            format!("{cols}x{rows}")
-        })
-        .collect();
+        let oversized: Vec<String> = WidgetSize::ALL
+            .into_iter()
+            .filter(|size| !grid.fits(*size, mon.work_area))
+            .map(|size| {
+                let (cols, rows) = size.grid_span();
+                format!("{cols}x{rows}")
+            })
+            .collect();
         println!(
             "[AUDIT] 螢幕 {}：工作區 {}×{} px，系統縮放 {:.0}%，卡片縮放 {:.1}%，避開圖示後可放 {} 個 2x2{}",
             mon.device_name,

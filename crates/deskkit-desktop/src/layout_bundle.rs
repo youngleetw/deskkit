@@ -86,6 +86,7 @@ pub struct BundleInstance {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// 卡片尺寸
+    #[serde(flatten, with = "deskkit_common::size_wire::one")]
     pub size: WidgetSize,
     /// 所在螢幕（[`BundleMonitor::ref_id`]）
     pub monitor_ref: u32,

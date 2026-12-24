@@ -33,6 +33,12 @@ pub enum ButtonStyle {
     Primary,
     /// `:plain`：只有圖示，平時不畫底色（次要的媒體控制等）
     Plain,
+    /// `:quiet`：與 `:plain` 相同但更安靜：14 DIP 的淡色圖示，滑鼠移上去才變清楚（更新按鈕）
+    Quiet,
+    /// `:busy`：進行中，圖示慢慢轉動（減少動態效果時改為變淡）
+    Busy,
+    /// `:done`：剛完成，短暫顯示勾號後回到 `:quiet`
+    Done,
     /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）
     Disabled,
 }
@@ -52,6 +58,12 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
         (base, ButtonStyle::Primary)
     } else if let Some(base) = name.strip_suffix(":plain") {
         (base, ButtonStyle::Plain)
+    } else if let Some(base) = name.strip_suffix(":quiet") {
+        (base, ButtonStyle::Quiet)
+    } else if let Some(base) = name.strip_suffix(":busy") {
+        (base, ButtonStyle::Busy)
+    } else if let Some(base) = name.strip_suffix(":done") {
+        (base, ButtonStyle::Done)
     } else if let Some(base) = name.strip_suffix(":disabled") {
         (base, ButtonStyle::Disabled)
     } else {
@@ -2213,6 +2225,13 @@ mod tests {
             button_style(Some("next:plain")),
             (Some("next"), ButtonStyle::Plain)
         );
+        for (icon, style) in [
+            ("refresh:quiet", ButtonStyle::Quiet),
+            ("refresh:busy", ButtonStyle::Busy),
+            ("refresh:done", ButtonStyle::Done),
+        ] {
+            assert_eq!(button_style(Some(icon)), (Some("refresh"), style));
+        }
         assert_eq!(
             button_style(Some("refresh")),
             (Some("refresh"), ButtonStyle::Standard)

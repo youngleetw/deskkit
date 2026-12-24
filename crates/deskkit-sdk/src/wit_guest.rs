@@ -71,6 +71,9 @@ pub fn from_wit_ctx(c: wit_types::FrameContext) -> SdkFrameContext {
         wit_types::WidgetSize::Medium4x2 => WidgetSize::Medium4x2,
         wit_types::WidgetSize::Large4x4 => WidgetSize::Large4x4,
         wit_types::WidgetSize::Xlarge6x4 => WidgetSize::XLarge6x4,
+        wit_types::WidgetSize::Narrow1x2 => WidgetSize::Narrow1x2,
+        wit_types::WidgetSize::Short2x1 => WidgetSize::Short2x1,
+        wit_types::WidgetSize::Tall2x4 => WidgetSize::Tall2x4,
     };
     let theme = match c.theme {
         wit_types::ThemeMode::Light => ThemeMode::Light,

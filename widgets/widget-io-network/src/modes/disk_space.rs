@@ -336,7 +336,10 @@ impl DiskSpace {
         let labels = || [USED, FREE, "總容量"].map(|label| detail_row(label, ""));
         let heading = title("儲存空間");
         let children = match size {
-            WidgetSize::Small2x2 => vec![heading, graphic(message)],
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => vec![heading, graphic(message)],
             WidgetSize::Large4x4 => {
                 let mut children = vec![heading, says(), graphic("")];
                 if self.style != Style::Ring {
@@ -465,7 +468,11 @@ impl DiskSpace {
                     .with_flex_share(1.0),
                 );
             }
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+            | WidgetSize::Medium4x2 => {
                 let other = if self.show_free {
                     format!("{USED} {}", format_pair(vol.used_bytes, vol.total_bytes))
                 } else {
@@ -557,7 +564,11 @@ impl DiskSpace {
             WidgetSize::XLarge6x4 => (4, 7),
             WidgetSize::Large4x4 if use_ring => (2, 4),
             WidgetSize::Large4x4 => (3, 5),
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => (0, 3),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+            | WidgetSize::Medium4x2 => (0, 3),
         };
         let rows: Vec<UiNode> = if count <= rich {
             self.volumes.iter().map(rich_row).collect()
@@ -660,7 +671,11 @@ impl DiskSpace {
             WidgetSize::XLarge6x4 if self.volumes.len() == 4 => (2, 4),
             WidgetSize::XLarge6x4 => (3, 6),
             WidgetSize::Large4x4 => (2, 4),
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => (3, 3),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+            | WidgetSize::Medium4x2 => (3, 3),
         };
         let shown: Vec<&DiskVolumeSnapshot> = self.volumes.iter().take(max).collect();
         let hidden = self.volumes.len() - shown.len();

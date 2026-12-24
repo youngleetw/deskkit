@@ -286,7 +286,10 @@ impl<'a> Face<'a> {
     /// 佔滿卡寬的主時間字級（極簡大字與純數字共用；96 為引擎字級上限）。
     const fn giant_size(&self) -> f32 {
         self.pick(match self.size {
-            WidgetSize::Small2x2 => (44.0, 30.0, 34.0, 24.0),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => (44.0, 30.0, 34.0, 24.0),
             WidgetSize::Medium4x2 => (64.0, 60.0, 64.0, 54.0),
             WidgetSize::Large4x4 => (96.0, 72.0, 84.0, 56.0),
             WidgetSize::XLarge6x4 => (96.0, 96.0, 96.0, 88.0),
@@ -393,7 +396,10 @@ impl<'a> Face<'a> {
 
     fn classic(&self) -> UiNode {
         match self.size {
-            WidgetSize::Small2x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => {
                 let mut children = vec![
                     title(self.local_label),
                     UiNode::Spacer,
@@ -485,7 +491,10 @@ impl<'a> Face<'a> {
     fn world(&self) -> UiNode {
         let twelve = !self.clock.use_24h;
         match self.size {
-            WidgetSize::Small2x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => {
                 let size = if twelve { 14.0 } else { 18.0 };
                 let mut rows = Vec::with_capacity(5);
                 for city in &COMPACT_CITIES {
@@ -585,7 +594,10 @@ impl<'a> Face<'a> {
             format!("{} · {}", self.long_date, self.weekday)
         };
         let size = match self.size {
-            WidgetSize::Small2x2 => self.pick((44.0, 30.0, 36.0, 24.0)),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.pick((44.0, 30.0, 36.0, 24.0)),
             WidgetSize::Medium4x2 => self.pick((56.0, 52.0, 56.0, 48.0)),
             WidgetSize::Large4x4 => self.pick((84.0, 68.0, 76.0, 56.0)),
             WidgetSize::XLarge6x4 => self.pick((96.0, 88.0, 88.0, 76.0)),
@@ -608,7 +620,11 @@ impl<'a> Face<'a> {
     /// 圓形時鐘：正方形尺寸由表盤填滿；橫式尺寸左為表盤，右為日期、農曆與其他城市。
     fn analog(&self) -> UiNode {
         let (dial_width, gap, date_size, cities, time_size) = match self.size {
-            WidgetSize::Small2x2 | WidgetSize::Large4x4 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+            | WidgetSize::Large4x4 => {
                 return card(0.0, vec![dial(self.env, false)]);
             }
             WidgetSize::Medium4x2 => (128.0, 20.0, 17.0, 2, 18.0),

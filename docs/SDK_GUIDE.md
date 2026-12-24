@@ -96,8 +96,8 @@ deskkit_sdk::export_widget!(Hello);   // 型別必須實作 Default
 
 | 欄位 | 說明 |
 | :--- | :--- |
-| `size` | `WidgetSize::Small2x2` / `Medium4x2` / `Large4x4` / `XLarge6x4` |
-| `width_dip`, `height_dip` | 卡片大小（DIP）：160×160、336×160、336×336、512×336 |
+| `size` | `WidgetSize::Narrow1x2` / `Short2x1` / `Small2x2` / `Medium4x2` / `Tall2x4` / `Large4x4` / `XLarge6x4`（全部：`WidgetSize::ALL`） |
+| `width_dip`, `height_dip` | 卡片大小（DIP，寬×高）：72×160、160×72、160×160、336×160、160×336、336×336、512×336 |
 | `dpi_scale` | 螢幕縮放比；排版一律用 DIP，通常用不到 |
 | `theme` | 目前主題；顏色請用語意色，通常用不到 |
 | `accent_rgba` | 系統強調色 `0xRRGGBBAA` |
@@ -111,9 +111,16 @@ fn on_render(&self, ctx: &FrameContext) -> UiNode {
         WidgetSize::Small2x2 => self.render_small(),
         WidgetSize::Medium4x2 => self.render_medium(),
         WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => self.render_large(),
+        WidgetSize::Narrow1x2 => self.render_narrow(),
+        WidgetSize::Short2x1 => self.render_short(),
+        WidgetSize::Tall2x4 => self.render_tall(),
     }
 }
 ```
+
+宿主只會用 `manifest.toml` 的 `sizes` 列出的尺寸呼叫。尺寸的名稱是「欄 × 列」：`1x2` 是一欄寬、兩列高。
+`size.card_padding()` 是標準內距（`1x2`、`2x1` 為 10，其餘為 16），`size.content_dimensions()` 是扣掉內距後
+內容可用的寬與高，`size.is_slim()` 判斷是不是 `1x2` 或 `2x1`。
 
 ## 3. 設定
 
@@ -229,7 +236,7 @@ UiNode::HStack {
 | 節點 | 欄位 | 說明 |
 | :--- | :--- | :--- |
 | `Text` | `content`, `size`, `weight`, `color`, `tabular_nums`, `ellipsis` | 文字。`weight` 400 / 500 / 600；數字會跳動時開 `tabular_nums`（等寬數字）；`ellipsis` 讓過長的文字以「…」結尾而不是換行 |
-| `RingGauge` | `label`, `ratio`, `value_text`, `color` | 圓環量表，`ratio` 為 0.0–1.0 |
+| `RingGauge` | `label`, `ratio`, `value_text`, `color` | 圓環量表，`ratio` 為 0.0–1.0。高度至少 64 DIP；`with_width(寬)` 小於 56 時是固定大小的正方形，可放進 `1x2`、`2x1` 與清單列 |
 | `ArcGauge` | `label`, `ratio`, `value_text`, `color` | 半圓弧量表 |
 | `ProgressBar` | `label`, `ratio`, `value_text`, `color` | 進度條；`label` 與 `value_text` 都留空時是較粗的純進度條 |
 | `Sparkline` | `points`, `secondary`, `auto_scale`, `color` | 走勢線；`secondary` 是第二條線（例如上傳與下載） |
@@ -408,6 +415,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 點擊（`refresh-devices` 為背景） | 調整音量與切換音訊裝置；`set-default?<裝置代碼>` 只接受 `audio_devices_state` 目前列出的裝置，沒有成功時下一次推送的清單以 `;!switch-failed` 結尾。清單每筆為 `代碼\|名稱\|音量\|靜音\|預設`，Windows 有回報時再加 `\|headphones` 或 `\|display` |
 | `power.lock` | `power/lock` | 點擊 | 鎖定電腦 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
+| `devices.refresh` | `devices/refresh` | 點擊 | 立即重新讀取電池與已連接裝置的電量；下一批遙測就是結果 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
@@ -415,6 +423,46 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
+
+### 立即更新
+
+取得外部資訊（天氣、報價、用量、電量…）的小工具除了自動更新，也讓使用者按一下就更新。SDK 的 `Refresh` 管理按鈕的
+外觀與狀態，宿主把結果寫進設定鍵 `refresh_result` 送回來：
+
+```toml
+[[actions]]
+id = "refresh"
+label = "立即更新報價"
+button_label = "立即更新"
+refresh = true              # 右鍵選單列出「立即更新」；可搭配 visible_when 只在某個模式提供
+```
+
+```rust
+use deskkit_sdk::{Refresh, refresh};
+
+// 欄位：第二個參數是兩次要求的最短間隔（毫秒），與資料來源的限制一致
+refresh: Refresh::new("refresh", 20_000),
+
+// on_action：更新中或太快再按時 request() 為 false；卡片仍會改變，所以一律回傳 true
+"refresh" => {
+    if self.refresh.request() { let _ = host_open_uri("deskkit-action://stocks/sync?2330"); }
+    true
+}
+// 讀設定時
+refresh::RESULT_KEY => self.refresh.apply_result(Some(value)),
+// on_wakeup / on_telemetry：25 秒沒有結果算失敗，說明 5 秒後收起
+dirty |= self.refresh.observe(now_ms);
+// on_render：標題列的最後一個；沒有標題的卡片放在頁尾列
+children.push(self.refresh.button());
+```
+
+- 平時是 14 DIP 的淡色箭頭，點擊範圍 24 DIP；滑鼠移上去才變清楚。更新中箭頭轉動（減少動態效果時改為變淡），成功時短暫顯示勾號。
+  按鈕不會讓標題列變高，圖形右緣自動對齊內距。
+- 失敗、剛更新過或正在忙時，`note()` 回傳一句短句，放在更新時間或來源等次要文字的位置；平時為 `None`。
+- `1x2` 與 `2x1` 通常放不下按鈕：省略即可，右鍵選單仍有「立即更新」。
+- 會自己預約喚醒的小工具，把 `refresh.next_wakeup()` 與自己的時間取較早的一個，說明才會準時收起。
+- 宿主動作 `weather/sync`、`stocks/sync`、`calendar/sync`、`ai/fetch` 會送回結果；`devices/refresh` 之後的下一批遙測就是結果，
+  收到時呼叫 `refresh.finish(Outcome::Done)`。
 
 降低喚醒頻率的標準寫法（畫面每分鐘才變一次）：
 
@@ -459,7 +507,7 @@ name = "Hello 小工具"                  # 顯示名稱，最多 64 字元
 version = "0.1.0"                     # SemVer；升級時必須提高
 min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
 wit_version = "0.6.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0，目前的宿主（0.6.0）會拒絕載入
-sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
+sizes = ["small_2x2", "medium_4x2"]   # 由小到大：narrow_1x2 / short_2x1 / small_2x2 / medium_4x2 / tall_2x4 / large_4x4 / xlarge_6x4（也可只寫 "2x2"）
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元
 author = "你的名字"                     # 最多 64 字元
@@ -518,6 +566,7 @@ description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
 prompt_title = ""
+refresh = false                       # true 表示這個動作是「立即更新」，右鍵選單也會列出，見第 6 節「立即更新」
 card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
 visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只在設定符合時才有意義，見下方說明
@@ -639,9 +688,10 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 2. `manifest.toml` 改成 `wit_version = "0.6.0"`，`min_host_version` 改成你測試過、支援 WIT 0.6 的 DeskKit 版本，並提高 `version`。
 3. 自行建立 `StyleProps` 或 `FlatUiNode` 的程式要補上新欄位：`width_dip`、`min_width_dip`、`max_width_dip` 填 `None`，
    `flex_basis_zero` 填 `false`，效果與以前相同。只用 `UiNode` 的程式不必改。
-4. 重新執行 `wgt build`，再以 `--dry-run` 與 `--audit-layout` 檢查每個尺寸。
+4. `match ctx.size` 補上新的尺寸 `Narrow1x2`、`Short2x1`、`Tall2x4`。沒有列在 `sizes` 的尺寸不會收到，可以與最接近的尺寸共用版面。
+5. 重新執行 `wgt build`，再以 `--dry-run` 與 `--audit-layout` 檢查每個尺寸。
 
-0.6 新增：固定與限制欄寬（見第 4 節「寬度」），以及分類用的語意色 `Coral` 與 `Teal`。
+0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，以及分類用的語意色 `Coral` 與 `Teal`。
 
 安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
 以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。按鈕為左「取消」、右「安裝」，預設按鈕是「取消」（Enter 與 Esc 都是取消），

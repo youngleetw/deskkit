@@ -18,6 +18,8 @@ use windows::core::{HSTRING, PCWSTR};
 /// 右鍵選單的指令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidgetMenuCommand {
+    /// 立即更新這個小工具的資料
+    Refresh,
     /// 改為指定尺寸
     Resize(WidgetSize),
     /// 開啟管理中心並切到此小工具的設定頁
@@ -79,22 +81,13 @@ impl WidgetMenuEntry {
     }
 }
 
-/// 尺寸在選單中的名稱（與管理中心一致）。
-#[must_use]
-pub const fn size_menu_label(size: WidgetSize) -> &'static str {
-    match size {
-        WidgetSize::Small2x2 => "小（2×2）",
-        WidgetSize::Medium4x2 => "中（4×2）",
-        WidgetSize::Large4x4 => "大（4×4）",
-        WidgetSize::XLarge6x4 => "寬（6×4）",
-    }
-}
-
 /// 產生右鍵選單所需的狀態。
 #[derive(Debug, Clone, Copy)]
 pub struct WidgetMenuSpec<'a> {
     /// 小工具顯示名稱（額外的實例為「名稱 2」）
     pub widget_name: &'a str,
+    /// 這個小工具目前的內容可以「立即更新」
+    pub can_refresh: bool,
     /// 支援的尺寸
     pub sizes: &'a [WidgetSize],
     /// 目前尺寸
@@ -122,7 +115,8 @@ pub struct WidgetMenuSpec<'a> {
 ///
 /// - 能復原上一個堆疊操作時，第一項是「復原疊放」等（後接分隔線；版面鎖定時變灰），與 macOS「編輯」
 ///   選單的「復原」相同位置。
-/// - 尺寸（目前尺寸打勾）；在堆疊中時改稱「堆疊大小」，整組一起改。
+/// - 「立即更新」（取得外部資訊的小工具；最小的尺寸放不下按鈕時也能更新）。
+/// - 「大小 ▸」由小到大列出支援的尺寸（目前尺寸打勾）；在堆疊中時改稱「堆疊大小」，整組一起改。
 /// - 設定與「再放一個」。
 /// - 堆疊：在堆疊中時「顯示 ▸（成員清單）」「自動輪替」「將「X」移出堆疊」「解散堆疊」；不在堆疊中時列出可以
 ///   一起疊成堆疊的鄰近小工具。
@@ -130,7 +124,7 @@ pub struct WidgetMenuSpec<'a> {
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEntry> {
-    let mut entries = Vec::with_capacity(spec.sizes.len() + 12);
+    let mut entries = Vec::with_capacity(16);
     let name = spec.widget_name.trim();
     let stacked = spec.stack_auto_rotate.is_some();
     if let Some(label) = spec.stack_undo {
@@ -140,35 +134,53 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
         });
         entries.push(WidgetMenuEntry::separator());
     }
+    if spec.can_refresh {
+        entries.push(WidgetMenuEntry::item(
+            deskkit_common::refresh::LABEL,
+            WidgetMenuCommand::Refresh,
+        ));
+    }
     if spec.sizes.len() > 1 {
-        let prefix = if stacked {
-            deskkit_common::ui_copy::LABEL_STACK_SIZE
-        } else {
-            "大小"
-        };
-        for &size in spec.sizes {
-            let blocker = spec
-                .size_blockers
-                .iter()
-                .find(|(s, _)| *s == size)
-                .map(|(_, who)| who.as_str());
-            let label = match blocker {
-                Some(who) => format!(
-                    "{prefix}：{}{}",
-                    size_menu_label(size),
-                    deskkit_common::ui_copy::with_name(
-                        deskkit_common::ui_copy::LABEL_SIZE_UNSUPPORTED_BY,
-                        who
-                    )
-                ),
-                None => format!("{prefix}：{}", size_menu_label(size)),
-            };
-            entries.push(WidgetMenuEntry {
-                checked: size == spec.current,
-                enabled: spec.can_rearrange && size != spec.current && blocker.is_none(),
-                ..WidgetMenuEntry::item(label, WidgetMenuCommand::Resize(size))
-            });
-        }
+        let sizes = WidgetSize::ALL
+            .into_iter()
+            .filter(|size| spec.sizes.contains(size))
+            .map(|size| {
+                let blocker = spec
+                    .size_blockers
+                    .iter()
+                    .find(|(s, _)| *s == size)
+                    .map(|(_, who)| who.as_str());
+                let label = match blocker {
+                    Some(who) => format!(
+                        "{}{}",
+                        size.display_name(),
+                        deskkit_common::ui_copy::with_name(
+                            deskkit_common::ui_copy::LABEL_SIZE_UNSUPPORTED_BY,
+                            who
+                        )
+                    ),
+                    None => size.display_name().to_string(),
+                };
+                WidgetMenuEntry {
+                    checked: size == spec.current,
+                    enabled: spec.can_rearrange && size != spec.current && blocker.is_none(),
+                    ..WidgetMenuEntry::item(label, WidgetMenuCommand::Resize(size))
+                }
+            })
+            .collect();
+        entries.push(WidgetMenuEntry {
+            submenu: sizes,
+            label: if stacked {
+                deskkit_common::ui_copy::LABEL_STACK_SIZE.to_string()
+            } else {
+                "大小".to_string()
+            },
+            command: None,
+            checked: false,
+            enabled: true,
+        });
+    }
+    if spec.can_refresh || spec.sizes.len() > 1 {
         entries.push(WidgetMenuEntry::separator());
     }
     let configure = if name.is_empty() {
@@ -376,6 +388,7 @@ mod tests {
     ) -> WidgetMenuSpec<'a> {
         WidgetMenuSpec {
             widget_name: name,
+            can_refresh: false,
             sizes,
             current,
             can_rearrange: true,
@@ -393,15 +406,18 @@ mod tests {
     fn lists_supported_sizes_with_current_checked() {
         let entries = build_widget_menu_entries(&spec(
             "時鐘",
-            &[WidgetSize::Small2x2, WidgetSize::Medium4x2],
+            &[
+                WidgetSize::Medium4x2,
+                WidgetSize::Small2x2,
+                WidgetSize::Narrow1x2,
+            ],
             WidgetSize::Medium4x2,
             &[],
         ));
         assert_eq!(
             commands(&entries),
             [
-                Some(WidgetMenuCommand::Resize(WidgetSize::Small2x2)),
-                Some(WidgetMenuCommand::Resize(WidgetSize::Medium4x2)),
+                None,
                 None,
                 Some(WidgetMenuCommand::Configure),
                 Some(WidgetMenuCommand::Duplicate),
@@ -411,11 +427,32 @@ mod tests {
                 Some(WidgetMenuCommand::OpenManager),
             ]
         );
-        assert!(!entries[0].checked && entries[0].enabled);
-        // 目前尺寸打勾且不可再選
-        assert!(entries[1].checked && !entries[1].enabled);
-        assert_eq!(entries[0].label, "大小：小（2×2）");
-        assert_eq!(entries[3].label, "設定「時鐘」…");
+        // 子選單由小到大；目前尺寸打勾且不可再選
+        assert_eq!(entries[0].label, "大小");
+        let sizes = &entries[0].submenu;
+        assert_eq!(
+            sizes.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["直條 1×2", "小型 2×2", "中型 4×2"]
+        );
+        assert_eq!(
+            sizes[0].command,
+            Some(WidgetMenuCommand::Resize(WidgetSize::Narrow1x2))
+        );
+        assert!(!sizes[0].checked && sizes[0].enabled);
+        assert!(sizes[2].checked && !sizes[2].enabled);
+        assert_eq!(entries[2].label, "設定「時鐘」…");
+    }
+
+    #[test]
+    fn refresh_comes_first_for_widgets_that_fetch_information() {
+        let entries = build_widget_menu_entries(&WidgetMenuSpec {
+            can_refresh: true,
+            ..spec("天氣", &[WidgetSize::Small2x2], WidgetSize::Small2x2, &[])
+        });
+        assert_eq!(entries[0].command, Some(WidgetMenuCommand::Refresh));
+        assert_eq!(entries[0].label, "立即更新");
+        assert!(entries[0].enabled);
+        assert_eq!(entries[1].command, None);
     }
 
     #[test]
@@ -433,11 +470,7 @@ mod tests {
         );
         assert_eq!(single[0].command, Some(WidgetMenuCommand::Configure));
         assert_eq!(single[0].label, "設定此小工具…");
-        assert!(
-            single
-                .iter()
-                .all(|e| !matches!(e.command, Some(WidgetMenuCommand::Resize(_))))
-        );
+        assert!(single.iter().all(|e| e.submenu.is_empty()));
 
         let candidates = [("天氣".to_string(), false)];
         let locked = build_widget_menu_entries(&WidgetMenuSpec {
@@ -453,6 +486,7 @@ mod tests {
         assert!(
             locked
                 .iter()
+                .flat_map(|e| std::iter::once(e).chain(&e.submenu))
                 .filter(|e| matches!(
                     e.command,
                     Some(WidgetMenuCommand::Resize(_) | WidgetMenuCommand::StackWith(_))
@@ -490,8 +524,7 @@ mod tests {
         assert_eq!(
             commands(&entries),
             [
-                Some(WidgetMenuCommand::Resize(WidgetSize::Small2x2)),
-                Some(WidgetMenuCommand::Resize(WidgetSize::Medium4x2)),
+                None,
                 None,
                 Some(WidgetMenuCommand::Configure),
                 Some(WidgetMenuCommand::Duplicate),
@@ -507,10 +540,11 @@ mod tests {
             ]
         );
         // 有成員不支援的尺寸變灰並註明是誰
-        assert_eq!(entries[1].label, "堆疊大小：中（4×2）·「時鐘」不支援");
-        assert!(!entries[1].enabled);
+        assert_eq!(entries[0].label, "堆疊大小");
+        assert_eq!(entries[0].submenu[1].label, "中型 4×2·「時鐘」不支援");
+        assert!(!entries[0].submenu[1].enabled);
         // 「顯示」子選單：目前的打勾、不可用的變灰
-        let show = &entries[6];
+        let show = &entries[5];
         assert_eq!(show.label, "顯示");
         assert_eq!(
             commands(&show.submenu),
@@ -524,10 +558,10 @@ mod tests {
         assert!(show.submenu[1].checked && show.submenu[1].enabled);
         assert!(!show.submenu[2].enabled);
         assert_eq!(show.submenu[2].label, "行事曆（目前無法顯示）");
-        assert!(entries[7].checked);
-        assert_eq!(entries[8].label, "將「天氣」移出堆疊");
-        assert_eq!(entries[9].label, "解散堆疊");
-        assert_eq!(entries[11].label, "從桌面移除「天氣」");
+        assert!(entries[6].checked);
+        assert_eq!(entries[7].label, "將「天氣」移出堆疊");
+        assert_eq!(entries[8].label, "解散堆疊");
+        assert_eq!(entries[10].label, "從桌面移除「天氣」");
     }
 
     #[test]

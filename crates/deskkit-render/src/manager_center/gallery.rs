@@ -69,12 +69,7 @@ pub const THUMB_LABEL_GAP: f32 = 8.0;
 /// 尺寸的完整名稱（展示架卡片、螢幕閱讀器朗讀）。
 #[must_use]
 pub const fn size_name(size: WidgetSize) -> &'static str {
-    match size {
-        WidgetSize::Small2x2 => "小型 2×2",
-        WidgetSize::Medium4x2 => "中型 4×2",
-        WidgetSize::Large4x4 => "大型 4×4",
-        WidgetSize::XLarge6x4 => "寬型 6×4",
-    }
+    size.display_name()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -354,24 +349,12 @@ pub struct ShelfCard {
 }
 
 /// 尺寸選擇由左到右的順序。
-pub const SHELF_SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+pub const SHELF_SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
-/// 支援的尺寸中最接近 `wanted` 的一個（以面積的倍數比較，一樣近時取較小的）。
+/// 支援的尺寸中形狀最接近 `wanted` 的一個（見 [`WidgetSize::nearest_in`]）。
 #[must_use]
 pub fn nearest_size(sizes: &[WidgetSize], wanted: WidgetSize) -> Option<WidgetSize> {
-    let area = |size: WidgetSize| {
-        let (w, h) = size.dip_dimensions();
-        (w * h).max(1.0).ln()
-    };
-    let distance = |size: &WidgetSize| (area(*size) - area(wanted)).abs();
-    by_area(sizes)
-        .into_iter()
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    wanted.nearest_in(sizes)
 }
 
 /// 打開中的內容：看它的每種尺寸。
@@ -514,24 +497,21 @@ pub struct ShelfLayout {
     pub height: f32,
 }
 
-/// 由小到大的尺寸順序（面積），同面積保留原順序。
+/// 由小到大的尺寸順序（與選單、尺寸選擇相同）。
 #[must_use]
 pub fn by_area(sizes: &[WidgetSize]) -> Vec<WidgetSize> {
-    let mut v = sizes.to_vec();
-    v.sort_by(|a, b| {
-        let area = |s: &WidgetSize| {
-            let (w, h) = s.dip_dimensions();
-            w * h
-        };
-        area(a).total_cmp(&area(b))
-    });
-    v
+    WidgetSize::ALL
+        .into_iter()
+        .filter(|size| sizes.contains(size))
+        .collect()
 }
 
 /// 一列要放得下最多張時，卡片畫面可以縮到的比例：寬型 6×4 縮得多一些，一般視窗才能並排兩張。
 const fn min_scale(size: WidgetSize) -> f32 {
     match size {
         WidgetSize::XLarge6x4 => 0.64,
+        // 一格寬或一格高的卡片本來就很小：不再縮
+        WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => DETAIL_PREVIEW_SCALE,
         _ => 0.72,
     }
 }
@@ -577,7 +557,16 @@ fn place_tile(
 /// 展示架清單的版面：整頁共用 `size`，每張卡片等寬等高，一列剛好填滿 `width`。
 #[must_use]
 pub fn layout_shelf(groups: &[Vec<ShelfSlot>], size: WidgetSize, width: f32) -> ShelfLayout {
-    let (full_w, full_h) = size.dip_dimensions();
+    let (mut full_w, mut full_h) = size.dip_dimensions();
+    // 直條、橫條比其他尺寸小很多：有內容改用別的尺寸時，畫面區照最大的一張留，才不會縮到看不清楚
+    if size.is_slim() {
+        for card in groups.iter().flatten() {
+            if let ShelfSlot::Card(card) = card {
+                let (w, h) = card.dip_dimensions();
+                (full_w, full_h) = (full_w.max(w), full_h.max(h));
+            }
+        }
+    }
     let min_w = (full_w * min_scale(size)).max(ACTION_MIN_W) + 2.0 * TILE_PAD;
     let columns = ((width + TILE_GAP) / (min_w + TILE_GAP)).floor().max(1.0);
     let tile_w = (width + TILE_GAP) / columns - TILE_GAP;
@@ -640,10 +629,17 @@ pub fn keep_in_view(old: &ShelfLayout, new: &ShelfLayout, top: f32) -> f32 {
 
 /// 打開一種內容：`sizes`（由小到大）並排，比例相同，大小的差別一眼看得出來。
 ///
-/// 寬度夠時排成兩欄（小型與大型、中型與寬型上下對齊）；不夠時同高的並排，其餘各佔一列。
+/// 只有 2×2、4×2、4×4、6×4 時，寬度夠就排成兩欄（小型與大型、中型與寬型上下對齊）；不夠時同高的
+/// 並排，其餘各佔一列。有直條、橫條或高型時矮的一組、高的一組，各自由小到大排滿一列再換列。
 #[must_use]
 pub fn layout_sizes(sizes: &[WidgetSize], width: f32) -> (Vec<ShelfTile>, f32) {
     let width = width.min(SIZES_MAX_W);
+    if sizes
+        .iter()
+        .any(|size| size.is_slim() || *size == WidgetSize::Tall2x4)
+    {
+        return flow_sizes(sizes, width);
+    }
     let full = |size: &WidgetSize| size.dip_dimensions();
     let pads = |count: usize| {
         #[allow(clippy::cast_precision_loss)]
@@ -711,6 +707,55 @@ pub fn layout_sizes(sizes: &[WidgetSize], width: f32) -> (Vec<ShelfTile>, f32) {
         }
         // 說明排成一列或兩列都對齊到同一條下緣
         let first = tiles.len() - row.len();
+        for tile in &mut tiles[first..] {
+            tile.frame.bottom = bottom;
+        }
+        y = bottom + TILE_GAP;
+    }
+    (tiles, (y - TILE_GAP).max(0.0))
+}
+
+/// [`layout_sizes`] 的換列排法：同一個比例，一列放得下就並排，剩下的寬度平均分給同列的卡片。
+fn flow_sizes(sizes: &[WidgetSize], width: f32) -> (Vec<ShelfTile>, f32) {
+    let widest = sizes
+        .iter()
+        .map(|s| s.dip_dimensions().0)
+        .fold(1.0_f32, f32::max);
+    let scale = ((width - 2.0 * TILE_PAD) / widest).min(DETAIL_PREVIEW_SCALE);
+    let tile_w =
+        |size: WidgetSize| (size.dip_dimensions().0 * scale).max(ACTION_MIN_W) + 2.0 * TILE_PAD;
+    let tall = |size: WidgetSize| size.grid_span().1 > 2;
+    let mut rows: Vec<(Vec<WidgetSize>, f32)> = Vec::new();
+    for &size in sizes {
+        let w = tile_w(size);
+        match rows.last_mut() {
+            Some((row, used))
+                if tall(row[0]) == tall(size) && *used + TILE_GAP + w <= width + 0.5 =>
+            {
+                row.push(size);
+                *used += TILE_GAP + w;
+            }
+            _ => rows.push((vec![size], w)),
+        }
+    }
+    let mut tiles = Vec::with_capacity(sizes.len());
+    let mut y = 0.0_f32;
+    for (row, used) in &rows {
+        #[allow(clippy::cast_precision_loss)]
+        let extra = (width - used).max(0.0) / row.len() as f32;
+        let height = row
+            .iter()
+            .map(|s| s.dip_dimensions().1 * scale)
+            .fold(0.0_f32, f32::max);
+        let first = tiles.len();
+        let (mut x, mut bottom) = (0.0_f32, y);
+        for &size in row {
+            let w = tile_w(size) + extra;
+            let tile = place_tile((x, y), w, (w - 2.0 * TILE_PAD, height), size, scale);
+            bottom = bottom.max(tile.frame.bottom);
+            x += w + TILE_GAP;
+            tiles.push(tile);
+        }
         for tile in &mut tiles[first..] {
             tile.frame.bottom = bottom;
         }
@@ -1459,8 +1504,14 @@ mod tests {
                 assert!((height - end).abs() < 0.01, "{at}");
             }
         }
-        // 四種尺寸排成兩欄，左右對齊
+        // 矮的與高的不排在同一列，同一列等高
         let (tiles, _) = layout_sizes(&SHELF_SIZES, 928.0);
+        let row_of = |i: usize| tiles[i].frame.top;
+        assert!((row_of(0) - row_of(2)).abs() < 0.01 && row_of(4) > row_of(3));
+        assert!((row_of(4) - row_of(5)).abs() < 0.01);
+        assert!((tiles[4].frame.bottom - tiles[5].frame.bottom).abs() < 0.01);
+        // 原本的四種尺寸排成兩欄，左右對齊
+        let (tiles, _) = layout_sizes(&[Small2x2, Medium4x2, Large4x4, XLarge6x4], 928.0);
         assert!((tiles[0].frame.left - tiles[2].frame.left).abs() < 0.01);
         assert!((tiles[1].frame.right - tiles[3].frame.right).abs() < 0.01);
         assert_eq!(layout_sizes(&[], 928.0).0.len(), 0);

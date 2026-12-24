@@ -861,10 +861,20 @@ pub fn is_config_field_visible(
     values: &BTreeMap<String, String>,
     field: &WidgetConfigField,
 ) -> bool {
-    let mut current = field;
+    is_condition_met(fields, values, field.visible_when.as_ref())
+}
+
+/// `visible_when` 的條件（含條件鏈）目前是否成立；沒有條件時一律成立。
+#[must_use]
+pub fn is_condition_met(
+    fields: &[WidgetConfigField],
+    values: &BTreeMap<String, String>,
+    condition: Option<&VisibleWhen>,
+) -> bool {
+    let mut current = condition;
     // 合法的條件鏈最多經過每個欄位一次；超過代表循環
     for _ in 0..=fields.len() {
-        let Some(cond) = &current.visible_when else {
+        let Some(cond) = current else {
             return true;
         };
         let Some(controller) = field_by_key(fields, &cond.key) else {
@@ -876,7 +886,7 @@ pub fn is_config_field_visible(
         if !accepted_values(cond).any(|accepted| accepted == value) {
             return false;
         }
-        current = controller;
+        current = controller.visible_when.as_ref();
     }
     false
 }

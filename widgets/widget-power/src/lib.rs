@@ -13,7 +13,9 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
-use deskkit_sdk::{FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget, host_open_uri};
+use deskkit_sdk::{
+    FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget, host_open_uri, refresh,
+};
 
 use modes::{Mode, multi_device, single_device};
 use shared::{Card, PowerData};
@@ -39,6 +41,7 @@ impl PowerWidget {
                         self.data.low_battery_warn = percent.clamp(5, 40);
                     }
                 }
+                refresh::RESULT_KEY => self.data.refresh.apply_result(Some(value)),
                 "show_protocol" => self.data.show_protocol = shared::parse_bool(value),
                 _ => {
                     self.multi.apply(key, value);
@@ -72,10 +75,19 @@ impl Widget for PowerWidget {
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
-        if action_id == "copy_report" {
-            let _ = host_open_uri("deskkit-action://devices/copy-report");
+        match action_id {
+            "refresh" => {
+                if self.data.refresh.request() {
+                    let _ = host_open_uri("deskkit-action://devices/refresh");
+                }
+                true
+            }
+            "copy_report" => {
+                let _ = host_open_uri("deskkit-action://devices/copy-report");
+                false
+            }
+            _ => false,
         }
-        false
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {

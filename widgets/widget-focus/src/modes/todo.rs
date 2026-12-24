@@ -1032,9 +1032,11 @@ impl TodoMode {
     /// 清單：每個尺寸都是一欄。
     fn list_body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
         match size {
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => {
-                self.short_list(ordered, COMPACT_TEXT_SIZE)
-            }
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+            | WidgetSize::Medium4x2 => self.short_list(ordered, COMPACT_TEXT_SIZE),
             WidgetSize::Large4x4 => self.tall_list(ordered, LARGE_LIST_WIDTH),
             WidgetSize::XLarge6x4 => self.tall_list(ordered, XLARGE_LIST_WIDTH),
         }
@@ -1043,7 +1045,10 @@ impl TodoMode {
     /// 雙欄：左右兩欄；2×2 的寬度放不下兩欄，與清單相同。
     fn grid_body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
         let (cap, text_size) = match size {
-            WidgetSize::Small2x2 => return self.list_body(size, ordered),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => return self.list_body(size, ordered),
             WidgetSize::Medium4x2 => {
                 let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
                     self.short_list(entries, text_size)
@@ -1074,7 +1079,10 @@ impl TodoMode {
         let [small, medium, large] = FOCUS_COUNT_SIZES;
         match size {
             // 數量已寫在上面，放不下的項目不必再占一列說明
-            WidgetSize::Small2x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => {
                 let rows = ordered.len().min(self.short_rows() - 1);
                 let mut children = vec![Self::summary_line(pending_count, small)];
                 children.extend(Self::column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE));

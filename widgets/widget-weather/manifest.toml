@@ -79,6 +79,7 @@ visible_when = { key = "display_style", equals = "standard" }
 
 [[actions]]
 id = "sync_weather"
+refresh = true
 label = "立即更新天氣"
 button_label = "立即更新"
 description = "從 Open-Meteo 取得這個城市目前的天氣與 5 天預報"

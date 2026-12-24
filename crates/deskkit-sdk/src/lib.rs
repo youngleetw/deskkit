@@ -9,6 +9,7 @@ pub mod config_memory;
 mod data_wait;
 #[cfg(not(feature = "wasm-component"))]
 pub mod notify_stub;
+pub mod refresh;
 pub mod time;
 #[cfg(feature = "wasm-component")]
 #[doc(hidden)]
@@ -29,8 +30,8 @@ pub use deskkit_common::{BatteryPrecision, UNKNOWN_PCT, known_pct};
 /// 字級下限、卡片內距與間距常數（單位 DIP）。
 pub use deskkit_common::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_COMPACT_DIP,
-    CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP,
-    FONT_SECONDARY_MIN_DIP, SPACING_UNIT_DIP,
+    CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, CARD_PADDING_SLIM_DIP, FONT_BODY_MIN_DIP,
+    FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, SPACING_UNIT_DIP,
 };
 pub use deskkit_common::{
     CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
@@ -38,6 +39,7 @@ pub use deskkit_common::{
     ThermalZone,
 };
 pub use deskkit_common::{ai_providers, launcher, tile_icon};
+pub use refresh::Refresh;
 
 /// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。
 ///

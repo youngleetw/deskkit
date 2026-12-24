@@ -4,7 +4,7 @@ name = "電力與裝置"
 version = "0.1.0"
 min_host_version = "0.10.0"
 wit_version = "0.6.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "本機電池與無線滑鼠、鍵盤、耳機的電量，可看總覽或專注一部裝置"
 author = "DeskKit Official"
@@ -18,7 +18,7 @@ telemetry = ["power.battery", "power.wireless_devices"]
 network_http = []
 filesystem = "none"
 clipboard_write = true
-host_actions = ["devices.copy_report"]
+host_actions = ["devices.copy_report", "devices.refresh"]
 
 [refresh]
 mode = "telemetry_push"
@@ -145,6 +145,13 @@ description = "藍牙或無線接收器"
 type = "bool"
 default = "false"
 tier = "advanced"
+
+[[actions]]
+id = "refresh"
+label = "立即更新電量"
+button_label = "立即更新"
+description = "重新讀取本機電池與已連線裝置的電量"
+refresh = true
 
 [[actions]]
 id = "copy_report"

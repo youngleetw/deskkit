@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use deskkit_common::{FlatNodeKind, FlatUiNode};
 
 use crate::ButtonVisualState;
+use crate::icons::{ButtonStyle, button_style};
 
 /// 系統是否要求減少動態（讀 [`deskkit_common::system_prefs`] 的單一快取，宿主在
 /// `WM_SETTINGCHANGE` 時更新）：開啟時卡片不做位移與縮放，只保留淡入與數值過渡；管理中心的轉圈與
@@ -115,6 +116,73 @@ impl ButtonSprings {
     }
 }
 
+/// 更新按鈕轉一圈的時間。
+const SPIN_TURN: Duration = Duration::from_millis(1_000);
+/// 更新按鈕最多轉多久：小工具沒有回報結果時也會停下來，不會一直重繪。
+const SPIN_LIMIT: Duration = Duration::from_secs(30);
+/// 完成後勾號停留的時間（含頭尾淡入淡出）。
+const CHECK_SHOWN: Duration = Duration::from_millis(1_600);
+/// 勾號淡入與淡出的時間。
+const CHECK_FADE: Duration = Duration::from_millis(180);
+
+/// 一顆更新按鈕（圖示後綴 `:busy` → `:done`）的動畫。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BusyPhase {
+    /// 轉動中（開始的時間）
+    Spinning(Instant),
+    /// 更新已結束：把這一圈轉完（開始的時間、停下的時間、是否接著顯示勾號）
+    Settling(Instant, Instant, bool),
+    /// 顯示勾號（開始的時間）
+    Check(Instant),
+    /// 轉太久而停下，等小工具更新狀態
+    GaveUp,
+}
+
+impl BusyPhase {
+    /// 依節點目前的樣式與時間推進；動畫結束時為 `None`。
+    fn step(self, style: ButtonStyle, now: Instant) -> Option<Self> {
+        let busy = style == ButtonStyle::Busy;
+        match self {
+            Self::Spinning(at) if busy => Some(if now.saturating_duration_since(at) < SPIN_LIMIT {
+                self
+            } else {
+                Self::GaveUp
+            }),
+            Self::GaveUp if busy => Some(Self::GaveUp),
+            _ if busy => Some(Self::Spinning(now)),
+            Self::Spinning(at) => {
+                let turns =
+                    now.saturating_duration_since(at).as_secs_f32() / SPIN_TURN.as_secs_f32();
+                let stop = at + SPIN_TURN.mul_f32(turns.ceil());
+                Self::Settling(at, stop, style == ButtonStyle::Done).step(style, now)
+            }
+            Self::Settling(_, stop, _) if now < stop => Some(self),
+            Self::Settling(_, _, true) => Some(Self::Check(now)),
+            Self::Check(at) if now.saturating_duration_since(at) < CHECK_SHOWN => Some(self),
+            Self::Settling(..) | Self::Check(_) | Self::GaveUp => None,
+        }
+    }
+
+    fn spin(self, now: Instant) -> Option<f32> {
+        match self {
+            Self::Spinning(at) | Self::Settling(at, ..) => Some(
+                (now.saturating_duration_since(at).as_secs_f32() / SPIN_TURN.as_secs_f32()).fract(),
+            ),
+            Self::Check(_) | Self::GaveUp => None,
+        }
+    }
+
+    fn check(self, now: Instant) -> f32 {
+        let Self::Check(at) = self else {
+            return 0.0;
+        };
+        let shown = now.saturating_duration_since(at);
+        let edge = shown.min(CHECK_SHOWN.saturating_sub(shown));
+        // 第一幀就看得到一點，不會先空一格
+        (edge.as_secs_f32() / CHECK_FADE.as_secs_f32()).clamp(0.12, 1.0)
+    }
+}
+
 /// 卡片進場起始縮放（由此彈簧放大至原尺寸，搭配淡入呈現「浮現」而非「閃現」）。
 const ENTRANCE_START_SCALE: f32 = 0.94;
 /// 拖移拿起時的整卡放大幅度（卡片浮起靠近使用者，放開後彈回原尺寸）。
@@ -127,6 +195,8 @@ pub struct WidgetAnimator {
     /// 大型數值文字（百分比、溫度、速率、股價、計時等，對應 `FP-165`）的滾動彈簧：數值變動時平滑滾動
     counters: HashMap<u32, NumericSpring>,
     buttons: HashMap<String, ButtonSprings>,
+    /// 更新中與剛完成的按鈕（以 `action_id` 為鍵；平時是空的）
+    busy: HashMap<String, BusyPhase>,
     entrance: SmoothScalar,
     entrance_start: Instant,
     lift: SmoothScalar,
@@ -206,6 +276,7 @@ impl WidgetAnimator {
             ratios: HashMap::with_capacity(8),
             counters: HashMap::new(),
             buttons: HashMap::with_capacity(4),
+            busy: HashMap::new(),
             entrance,
             entrance_start: now + delay,
             lift: SmoothScalar::new(0.0),
@@ -325,6 +396,7 @@ impl WidgetAnimator {
         self.ratios.clear();
         self.counters.clear();
         self.buttons.clear();
+        self.busy.clear();
         self.overrides.clear();
         self.count_overrides.clear();
         self.scratch.clear();
@@ -546,15 +618,78 @@ impl WidgetAnimator {
     /// 取得所有非靜止按鈕的互動視覺狀態（供渲染封包使用）。
     #[must_use]
     pub fn button_states(&self) -> Vec<ButtonVisualState> {
-        self.buttons
+        let mut states: Vec<ButtonVisualState> = self
+            .buttons
             .iter()
-            .filter(|(_, s)| s.hover.current > 0.001 || s.press.current > 0.001)
+            .filter(|(id, s)| {
+                s.hover.current > 0.001 || s.press.current > 0.001 || self.busy.contains_key(*id)
+            })
             .map(|(id, s)| ButtonVisualState {
                 action_id: id.clone(),
                 hover: s.hover.current,
                 press: s.press.current,
+                spin: None,
+                check: 0.0,
             })
-            .collect()
+            .collect();
+        for (id, phase) in &self.busy {
+            let (spin, check) = (phase.spin(self.last_tick), phase.check(self.last_tick));
+            if let Some(state) = states.iter_mut().find(|s| s.action_id == *id) {
+                (state.spin, state.check) = (spin, check);
+            } else {
+                states.push(ButtonVisualState {
+                    action_id: id.clone(),
+                    hover: 0.0,
+                    press: 0.0,
+                    spin,
+                    check,
+                });
+            }
+        }
+        states
+    }
+
+    /// 推進更新按鈕的轉動與勾號；回傳是否仍在進行。減少動態效果時不轉動（繪製時改為變淡），
+    /// 完成的勾號照常顯示。
+    fn advance_busy(&mut self, nodes: &[FlatUiNode], now: Instant) -> bool {
+        let mut seen = false;
+        for node in nodes {
+            let FlatNodeKind::Button {
+                action_id, icon, ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            let style = button_style(icon.as_deref()).1;
+            if style == ButtonStyle::Busy && !self.busy.contains_key(action_id) {
+                self.busy
+                    .insert(action_id.clone(), BusyPhase::Spinning(now));
+            }
+            let Some(phase) = self.busy.get(action_id) else {
+                continue;
+            };
+            seen = true;
+            let next = if reduce_motion() && matches!(phase, BusyPhase::Spinning(_)) {
+                match style {
+                    ButtonStyle::Busy => Some(BusyPhase::GaveUp),
+                    ButtonStyle::Done => Some(BusyPhase::Check(now)),
+                    _ => None,
+                }
+            } else if *phase == BusyPhase::GaveUp && style == ButtonStyle::Done {
+                Some(BusyPhase::Check(now))
+            } else {
+                phase.step(style, now)
+            };
+            match next {
+                Some(next) => self.busy.insert(action_id.clone(), next),
+                None => self.busy.remove(action_id),
+            };
+        }
+        if !seen {
+            // 按鈕不在畫面上（換了尺寸或內容）
+            self.busy.clear();
+        }
+        self.busy.values().any(|p| *p != BusyPhase::GaveUp)
     }
 
     fn wake(&mut self) {
@@ -633,6 +768,8 @@ impl WidgetAnimator {
         self.overrides.clear();
         self.count_overrides.clear();
         let others_animating = still_animating;
+        // 轉動與勾號用儀表的步進頻率就夠順，不必鎖定垂直同步
+        still_animating |= self.advance_busy(nodes, now);
         let mut gauge_count = 0usize;
         let mut counter_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
@@ -1707,5 +1844,54 @@ mod tests {
         assert!(peak_lift > 0.5, "the card visibly lifts: {peak_lift}");
         assert!(anim.lift() < 0.01, "and settles back");
         assert!(!animating, "then stops asking for frames");
+    }
+
+    fn refresh_node(style: &str) -> Vec<FlatUiNode> {
+        deskkit_common::UiNode::Button {
+            action_id: "refresh".to_string(),
+            label: String::new(),
+            icon: Some(format!("refresh:{style}")),
+        }
+        .to_flat_nodes()
+    }
+
+    #[test]
+    fn a_refresh_button_turns_finishes_the_turn_and_shows_a_check() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.advance(&refresh_node("quiet"), at(0));
+        assert!(!anim.is_animating() && anim.button_states().is_empty());
+        let _ = anim.advance(&refresh_node("busy"), at(10));
+        let _ = anim.advance(&refresh_node("busy"), at(260));
+        assert!(anim.is_animating() && !anim.wants_vsync());
+        let spin = anim.button_states()[0].spin.expect("spinning");
+        assert!((spin - 0.25).abs() < 0.01, "{spin}");
+        // 結果提早到：把這一圈轉完才換成勾號
+        let _ = anim.advance(&refresh_node("done"), at(500));
+        assert!(anim.button_states()[0].spin.is_some());
+        let _ = anim.advance(&refresh_node("done"), at(1_020));
+        let _ = anim.advance(&refresh_node("done"), at(1_500));
+        let state = anim.button_states();
+        assert!(state[0].spin.is_none() && state[0].check > 0.99);
+        // 勾號收起後停止重繪，就算小工具還寫著 done
+        let _ = anim.advance(&refresh_node("done"), at(3_000));
+        assert!(!anim.is_animating() && anim.button_states().is_empty());
+        let _ = anim.advance(&refresh_node("done"), at(3_100));
+        assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn a_refresh_that_never_ends_stops_turning() {
+        let start = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let busy = refresh_node("busy");
+        let _ = anim.advance(&busy, start);
+        let _ = anim.advance(&busy, start + SPIN_LIMIT + Duration::from_millis(1));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.button_states()[0].spin, None);
+        // 失敗：不顯示勾號
+        let _ = anim.advance(&refresh_node("quiet"), start + SPIN_LIMIT * 2);
+        assert!(anim.button_states().is_empty() && !anim.is_animating());
     }
 }

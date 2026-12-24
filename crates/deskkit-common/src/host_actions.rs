@@ -33,6 +33,8 @@ pub const PERM_POWER_LOCK: &str = "power.lock";
 pub const PERM_SYSTEM_TASK_MANAGER: &str = "system.task_manager";
 /// 權限名稱：把無線裝置電量報告複製到剪貼簿（另需 `clipboard_write = true`）。
 pub const PERM_DEVICES_COPY_REPORT: &str = "devices.copy_report";
+/// 立即重新讀取電池與已連接裝置的電量（`devices/refresh`）。
+pub const PERM_DEVICES_REFRESH: &str = "devices.refresh";
 /// 權限名稱：保存便條內容並開啟文字輸入框。
 pub const PERM_NOTES_STORAGE: &str = "notes.storage";
 /// 權限名稱：由宿主代為連線取得天氣。
@@ -111,6 +113,12 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
         description_zh: "把無線裝置（滑鼠、鍵盤、耳機等）的名稱與電量報告複製到剪貼簿",
         verbs: &["devices/copy-report"],
         requires_clipboard_write: true,
+    },
+    HostActionPermission {
+        name: PERM_DEVICES_REFRESH,
+        description_zh: "立即重新讀取電池與已連接裝置的電量",
+        verbs: &["devices/refresh"],
+        requires_clipboard_write: false,
     },
     HostActionPermission {
         name: PERM_NOTES_STORAGE,
@@ -636,6 +644,7 @@ preferred_interval_ms = 1000
             "ai/logout?all",
             "ai/accounts",
             "devices/copy-report",
+            "devices/refresh",
             "media/play-pause",
             "audio/set-default?{dev}",
             "notes/add",

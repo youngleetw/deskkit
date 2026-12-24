@@ -50,7 +50,8 @@ use sha2::{Digest, Sha256};
 use crate::calendar_sys;
 use crate::http;
 use crate::secret_store;
-use crate::{ActionContext, LiveUpdate, spawn_job, try_spawn_job};
+use crate::{ActionContext, LiveUpdate, report_refresh, spawn_job, try_spawn_job};
+use deskkit_common::refresh::Outcome;
 
 // 每個服務的連線各有一個檔案；放在這個模組之下，共用這裡的額度型別、本機回呼與編碼函式。
 #[path = "ai/mod.rs"]
@@ -1663,10 +1664,15 @@ pub(crate) fn handle(
     }
     // 先取得忙碌權、再蓋 60 秒節流戳記：否則工作因前一個工作仍在執行而被擱置時，
     // 節流視窗已被浪費，下一次真正能執行的抓取還得再等 60 秒
+    let fetching = matches!(job, Job::Fetch(_));
     let Some(guard) = BusyGuard::acquire() else {
+        if fetching {
+            report_refresh(tx, ctx.instance_key, Outcome::Busy);
+        }
         return Handled::Busy;
     };
-    if matches!(job, Job::Fetch(_)) && !fetch_allowed_now() {
+    if fetching && !fetch_allowed_now() {
+        report_refresh(tx, ctx.instance_key, Outcome::TooSoon);
         return Handled::Skipped;
     }
     // 上一次取消登入的要求不影響這次的工作（忙碌權在手上，沒有別的登入）
@@ -1677,11 +1683,16 @@ pub(crate) fn handle(
     spawn_job("ai-login", move || {
         let _guard = guard;
         // 只有真的開始向官方網站取得時才回報「同步中」；被忙碌或節流擋下的要求不會走到這裡
-        if matches!(job, Job::Fetch(_)) {
+        if fetching {
             publish(&tx, &widget_id, &data_dir, "syncing");
         }
         let host_status = run_job(&job, &data_dir);
         publish(&tx, &widget_id, &data_dir, host_status);
+        if fetching {
+            let done = host_status == "ok";
+            let outcome = if done { Outcome::Done } else { Outcome::Failed };
+            report_refresh(&tx, &widget_id, outcome);
+        }
     });
     Handled::Started
 }
@@ -2504,8 +2515,14 @@ mod tests {
             JOB_BUSY.load(Ordering::SeqCst),
             "沒佔用到的人不能釋放別人的"
         );
+        // 前一次抓取結束時的「更新完成」已經送達，這裡不看
+        while rx.try_recv().is_ok() {}
         assert_eq!(super::handle(path, &ctx, &tx, true), Handled::Busy);
         assert_eq!(super::handle("ai/fetch", &ctx, &tx, false), Handled::Busy);
+        // 按了「立即更新」的小工具知道這次沒有連線
+        let told = rx.try_recv().unwrap();
+        assert_eq!(told.key, deskkit_common::refresh::RESULT_KEY);
+        assert_eq!(Outcome::from_wire(&told.value), Some(Outcome::Busy));
         assert!(rx.try_recv().is_err());
         assert!(handle("ai/logout?openrouter", &ctx, &tx));
         let update = rx.recv_timeout(Duration::from_secs(10)).unwrap();

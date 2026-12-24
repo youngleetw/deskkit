@@ -3502,7 +3502,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         for (target, key) in [
             (PreviewFocusTarget::ShelfAdd(1), "g0:add:memory:4x2"),
             (PreviewFocusTarget::ShelfOpen(1), "g0:open:memory"),
-            (PreviewFocusTarget::ShelfSize(0), "shelf:size:2x2"),
+            (PreviewFocusTarget::ShelfSize(0), "shelf:size:1x2"),
         ] {
             assert_eq!(
                 resolve_preview_focus(&ui.a11y_items, target).as_deref(),

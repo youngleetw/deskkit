@@ -59,7 +59,11 @@ impl AccessibleButton {
 
 /// 常見圖示的通用名稱（小工具沒有提供 `accessible-label`、按鈕又只有圖示時的退路）。
 fn icon_fallback_name(icon: &str) -> Option<&'static str> {
+    // 後綴只決定外觀；更新按鈕的狀態要念出來
+    let (icon, style) = icon.rsplit_once(':').unwrap_or((icon, ""));
     Some(match icon {
+        "refresh" if style == "busy" => deskkit_common::refresh::LABEL_BUSY,
+        "refresh" if matches!(style, "quiet" | "done") => deskkit_common::refresh::LABEL,
         "refresh" | "sync" => "重新整理",
         "plus" | "add" => "新增",
         "check" => "已完成",
@@ -815,6 +819,15 @@ mod tests {
             accessible_button_name("sync_weather", "", Some("refresh"), &nodes),
             "重新整理"
         );
+        for (icon, name) in [
+            ("refresh:plain", "重新整理"),
+            ("refresh:quiet", "立即更新"),
+            ("refresh:busy", "更新中"),
+            ("refresh:done", "立即更新"),
+            ("play:primary", "播放"),
+        ] {
+            assert_eq!(accessible_button_name("x", "", Some(icon), &nodes), name);
+        }
         assert_eq!(
             accessible_button_name("odd", "", Some("sparkles"), &nodes),
             "odd"

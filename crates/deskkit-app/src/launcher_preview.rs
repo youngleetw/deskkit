@@ -146,6 +146,8 @@ fn state(action_id: &str, hover: f32, press: f32) -> ButtonVisualState {
         action_id: action_id.to_string(),
         hover,
         press,
+        spin: None,
+        check: 0.0,
     }
 }
 

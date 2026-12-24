@@ -50,6 +50,7 @@ pub struct WidgetPlacement {
     /// 實例鍵（例如 `"com.deskkit.time"`；早期版面為 `"widget_system_usage"`，由套件整併換成新的鍵）
     pub stem: String,
     /// 小工具尺寸
+    #[serde(flatten, with = "deskkit_common::size_wire::one")]
     pub size: WidgetSize,
     /// 所屬顯示器裝置名稱（例如 `\\.\DISPLAY1`；空字串代表主螢幕）
     #[serde(default)]
@@ -129,7 +130,7 @@ pub struct PersistedLayout {
     #[serde(default)]
     pub removed_bundled: Vec<String>,
     /// 各小工具獨立選用的卡片尺寸（依 `widget.id` 索引）
-    #[serde(default)]
+    #[serde(flatten, with = "deskkit_common::size_wire::by_key")]
     pub widget_sizes: HashMap<String, WidgetSize>,
     /// 各小工具細項偏好（保留供舊版設定檔向後相容）
     #[serde(default)]

@@ -400,6 +400,7 @@ description = "以預設瀏覽器開啟 poe.com 官方授權頁；授權後 Desk
 
 [[actions]]
 id = "fetch_now"
+refresh = true
 label = "立即更新用量"
 button_label = "立即更新"
 description = "立即向官方網站取得一次最新用量（一分鐘內最多一次）"

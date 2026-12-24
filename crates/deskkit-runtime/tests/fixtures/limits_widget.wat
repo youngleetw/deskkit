@@ -98,7 +98,7 @@
   (alias core export $i "realloc" (core func $realloc))
 
   ;; ---- interface types ----
-  (type $widget-size' (enum "small2x2" "medium4x2" "large4x4" "xlarge6x4"))
+  (type $widget-size' (enum "small2x2" "medium4x2" "large4x4" "xlarge6x4" "narrow1x2" "short2x1" "tall2x4"))
   (export $widget-size "widget-size" (type $widget-size'))
   (type $theme-mode' (enum "light" "dark" "tinted" "high-contrast"))
   (export $theme-mode "theme-mode" (type $theme-mode'))

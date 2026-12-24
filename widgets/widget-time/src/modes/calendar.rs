@@ -301,7 +301,10 @@ impl Calendar {
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let today = Today::at(env);
         match size {
-            WidgetSize::Small2x2 => self.render_small(&today),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(&today),
             WidgetSize::Medium4x2 => self.render_medium(&today),
             WidgetSize::Large4x4 => self.render_large(&today),
             WidgetSize::XLarge6x4 => self.render_xlarge(&today),

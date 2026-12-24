@@ -897,7 +897,10 @@ impl Widget for NowPlayingMode {
         }
         let width = ctx.width_dip - 2.0 * CARD_PADDING_DIP;
         match ctx.size {
-            WidgetSize::Small2x2 => self.render_small(width),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(width),
             WidgetSize::Medium4x2 => self.render_medium(width),
             WidgetSize::Large4x4 => self.render_large(width),
             WidgetSize::XLarge6x4 => self.render_xlarge(width),

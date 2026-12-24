@@ -391,14 +391,20 @@ impl Network {
     /// 依尺寸與風格產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
         let children = match size {
-            WidgetSize::Small2x2 => self.render_small(),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(),
             WidgetSize::Medium4x2 => self.render_medium(),
             WidgetSize::Large4x4 => self.render_large(),
             WidgetSize::XLarge6x4 => self.render_xlarge(),
         };
         UiNode::VStack {
             gap: match size {
-                WidgetSize::Small2x2 => 3.0,
+                WidgetSize::Small2x2
+                | WidgetSize::Narrow1x2
+                | WidgetSize::Short2x1
+                | WidgetSize::Tall2x4 => 3.0,
                 WidgetSize::Medium4x2 => 4.0,
                 WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => CARD_GAP_COMPACT_DIP,
             },

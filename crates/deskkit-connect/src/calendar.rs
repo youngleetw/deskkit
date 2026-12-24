@@ -498,6 +498,7 @@ impl Job {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if active.contains(&self.target) {
+                // 進行中的那一次結束時會回報結果
                 return;
             }
             active.push(self.target.clone());
@@ -569,6 +570,15 @@ impl Job {
         };
         self.send(EVENTS_KEY, build_events_wire(&events, status, now, local));
         self.send_account(account_failed[0], account_failed[1], None);
+        crate::report_refresh(
+            &self.tx,
+            &self.target,
+            if status == "err" {
+                deskkit_common::refresh::Outcome::Failed
+            } else {
+                deskkit_common::refresh::Outcome::Done
+            },
+        );
     }
 
     fn connect(&self, provider: Provider, track: ConnectTrack) {

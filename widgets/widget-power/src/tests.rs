@@ -9,12 +9,7 @@ use deskkit_sdk::{
 use super::PowerWidget;
 use crate::shared::{wrap_name, wrap_name_anywhere};
 
-const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
 const STYLES: [&str; 4] = [
     "mode = multi-device\nmulti_device_display_style = bars",
@@ -74,6 +69,14 @@ fn texts(widget: &PowerWidget, size: WidgetSize) -> Vec<String> {
 
 fn has(widget: &PowerWidget, size: WidgetSize, text: &str) -> bool {
     texts(widget, size).iter().any(|t| t == text)
+}
+
+/// 一句話可能排成兩行：接起來再比對，不計空白。
+fn says(widget: &PowerWidget, size: WidgetSize, text: &str) -> bool {
+    texts(widget, size)
+        .concat()
+        .replace(' ', "")
+        .contains(&text.replace(' ', ""))
 }
 
 fn rings(widget: &PowerWidget, size: WidgetSize) -> Vec<(f32, SemanticColor)> {
@@ -191,7 +194,8 @@ fn every_overview_shows_percentages_and_counts_the_rest() {
                 let note = texts(&widget, size)
                     .into_iter()
                     .find(|t| t.starts_with("另有"));
-                let expected = (hidden > 0).then(|| format!("另有 {hidden} 台"));
+                // 1×2 與 2×1 沒有標題列，放不下台數
+                let expected = (hidden > 0 && !size.is_slim()).then(|| format!("另有 {hidden} 台"));
                 assert_eq!(note, expected, "{style} {size:?} {count}");
             }
         }
@@ -229,9 +233,11 @@ fn a_low_host_battery_shows_state_and_remaining_time() {
             let widget = widget(&format!("{style}\ntarget_mode = host"), &data);
             for size in SIZES {
                 // 4×2 與 2×2 的多台圓環只有圖示與百分比，沒有文字欄
-                let icons_only = style == STYLES[1]
-                    && others > 0
-                    && matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
+                let icons_only = others > 0
+                    && STYLES[..2].contains(&style)
+                    && (size.is_slim()
+                        || style == STYLES[1]
+                            && matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2));
                 if !icons_only {
                     assert!(shows(&widget, size, "25 分鐘"), "{style} {size:?} {others}");
                 }
@@ -259,8 +265,8 @@ fn loading_differs_from_a_desktop_without_devices() {
         assert!(has(&loading, WidgetSize::Small2x2, "更新中…"));
         let desktop = widget(style, &batch(None, Vec::new()));
         for size in SIZES {
-            assert!(has(&desktop, size, "沒有可顯示的裝置"), "{style} {size:?}");
-            assert!(!has(&desktop, size, "更新中…"));
+            assert!(says(&desktop, size, "沒有可顯示的裝置"), "{style} {size:?}");
+            assert!(!says(&desktop, size, "更新中…"));
         }
     }
     // 桌機接上無線裝置後正常顯示
@@ -389,7 +395,15 @@ fn missing_targets_explain_themselves() {
     let data = batch(None, vec![device("A", 50, false)]);
     let shows = |config: &str, text: &str| {
         let widget = widget(&format!("mode = single-device\n{config}"), &data);
-        SIZES.into_iter().all(|size| has(&widget, size, text))
+        SIZES.into_iter().all(|size| {
+            // 1×2 一行只有四個字：不寫是哪一部
+            let text = if size == WidgetSize::Narrow1x2 && text.starts_with("找不到") {
+                "找不到這部裝置"
+            } else {
+                text
+            };
+            says(&widget, size, text)
+        })
     };
     assert!(shows("target_mode = host", "未偵測到電池"));
     assert!(shows("target_mode = slot_3", "找不到 第 3 台裝置"));
@@ -477,4 +491,57 @@ fn names_beside_the_ring_wrap_between_cjk_characters() {
         assert_eq!(lines.concat().replace(' ', ""), name.replace(' ', ""));
         assert!(!lines[0].ends_with('（') && !lines[1].starts_with('）'));
     }
+}
+
+/// 更新按鈕：每種內容都在，最小的兩種尺寸改用右鍵選單。
+#[test]
+fn every_card_with_a_title_row_can_refresh() {
+    let button = |widget: &PowerWidget, size| {
+        flat(widget, size)
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Button {
+                    action_id, icon, ..
+                } => Some((action_id, icon.unwrap_or_default())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let samples = [
+        batch(None, Vec::new()),
+        batch(Some(80), Vec::new()),
+        batch(
+            Some(80),
+            vec![device("A", 40, false), device("B", 60, true)],
+        ),
+    ];
+    for data in samples {
+        for style in STYLES {
+            let mut widget = widget(style, &data);
+            for size in SIZES {
+                let expected: &[(String, String)] = &[("refresh".into(), "refresh:quiet".into())];
+                let expected = if size.is_slim() { &[] } else { expected };
+                assert_eq!(button(&widget, size), expected, "{style} {size:?}");
+            }
+            // 按下後轉動；讀到之後的第一批電量就結束，舊的一批不算
+            let clock = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+            let at = |timestamp_ms| MaskedTelemetryBatch {
+                timestamp_ms,
+                ..data.clone()
+            };
+            assert!(widget.on_action("refresh"));
+            assert_eq!(button(&widget, WidgetSize::Large4x4)[0].1, "refresh:busy");
+            widget.on_telemetry(&at(clock - 1_000));
+            assert_eq!(button(&widget, WidgetSize::Large4x4)[0].1, "refresh:busy");
+            assert!(widget.on_telemetry(&at(clock + 1_000)));
+            assert_eq!(button(&widget, WidgetSize::Large4x4)[0].1, "refresh:done");
+        }
+    }
+    let manifest = WidgetManifest::from_toml_str(include_str!("../manifest.toml")).expect("toml");
+    assert_eq!(
+        manifest.refresh_action(&std::collections::BTreeMap::new()),
+        Some("refresh")
+    );
 }

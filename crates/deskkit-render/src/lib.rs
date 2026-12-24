@@ -218,6 +218,10 @@ pub struct ButtonVisualState {
     pub hover: f32,
     /// 按壓進度 (`0.0..=1.0`)
     pub press: f32,
+    /// `:busy` 圖示的轉動圈數（`0.0..1.0`）；沒有在轉時為 `None`
+    pub spin: Option<f32>,
+    /// 剛完成的勾號不透明度（`0.0..=1.0`）
+    pub check: f32,
 }
 
 impl RenderPacket<'_> {

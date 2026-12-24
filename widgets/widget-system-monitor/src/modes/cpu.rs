@@ -238,7 +238,10 @@ impl Cpu {
             self.style
         };
         match size {
-            WidgetSize::Small2x2 => self.render_small(style, pct),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(style, pct),
             WidgetSize::Medium4x2 => self.render_medium(style, pct),
             WidgetSize::Large4x4 => self.render_large(style, pct),
             WidgetSize::XLarge6x4 => self.render_wide(style, pct),

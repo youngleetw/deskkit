@@ -34,6 +34,23 @@ pub struct LiveUpdate {
     pub value: String,
 }
 
+/// 告訴小工具這次「立即更新」的結果（見 [`deskkit_common::refresh`]）。背景同步也會送出，小工具只在
+/// 使用者按了更新、正在等待時理會。
+pub fn report_refresh(
+    tx: &Sender<LiveUpdate>,
+    instance_key: &str,
+    outcome: deskkit_common::refresh::Outcome,
+) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let _ = tx.send(LiveUpdate {
+        widget_id: instance_key.to_string(),
+        key: deskkit_common::refresh::RESULT_KEY.to_string(),
+        value: outcome.to_wire(now_ms),
+    });
+}
+
 /// 單次宿主動作的呼叫情境。
 ///
 /// `widget_id` 與 `host_actions` 必須來自**送出動作的小工具**本身（其已安裝套件的 Manifest），

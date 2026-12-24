@@ -1669,6 +1669,28 @@ fn button_visual_state(button_states: &[ButtonVisualState], action_id: &str) -> 
         })
 }
 
+/// 更新按鈕目前的 `(轉動圈數, 勾號不透明度)`。
+fn button_busy_state(button_states: &[ButtonVisualState], action_id: &str) -> (Option<f32>, f32) {
+    button_states
+        .iter()
+        .find(|b| b.action_id == action_id)
+        .map_or((None, 0.0), |b| (b.spin, b.check.clamp(0.0, 1.0)))
+}
+
+/// 以 `(cx, cy)` 為中心轉 `turns` 圈，再套用 `base`。
+fn spin_transform(base: &Matrix3x2, turns: f32, (cx, cy): (f32, f32)) -> Matrix3x2 {
+    let (sin, cos) = (turns * std::f32::consts::TAU).sin_cos();
+    let around = Matrix3x2 {
+        M11: cos,
+        M12: sin,
+        M21: -sin,
+        M22: cos,
+        M31: cx - cx * cos + cy * sin,
+        M32: cy - cx * sin - cy * cos,
+    };
+    around * *base
+}
+
 /// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色／高霧白卡自動切換深對比雲色）。
 fn icon_surface_for(palette: &ThemePalette) -> IconSurface {
     IconSurface::behind(palette.text_primary, palette.high_contrast)
@@ -2219,7 +2241,11 @@ unsafe fn draw_primitive(
                 // 平時不畫底色（懸停／按下才淡淡浮現）；`:disabled` 變淡且不回應。
                 // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
                 let primary = style == ButtonStyle::Primary;
-                let plain = style == ButtonStyle::Plain;
+                let quiet = matches!(
+                    style,
+                    ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
+                );
+                let plain = style == ButtonStyle::Plain || quiet;
                 let checkbox = label.is_empty() && matches!(icon_base, Some("check" | "circle"));
                 let pill_radius = ((pill_rect.bottom - pill_rect.top)
                     .min(pill_rect.right - pill_rect.left))
@@ -2296,7 +2322,62 @@ unsafe fn draw_primitive(
                 let (inline_icon, clean_label) = split_inline_icon(label);
                 let chosen_icon = icon_base.or(inline_icon);
 
-                if let Some(icon_name) = chosen_icon {
+                if let Some(icon_name) = chosen_icon.filter(|_| quiet && clean_label.is_empty()) {
+                    // 更新按鈕：14 DIP 的淡色圖示，滑鼠移上去才變清楚；更新中轉動，完成時短暫換成勾號
+                    let (spin, check) = button_busy_state(button_states, action_id);
+                    let half = 7.0 * (1.0 - 0.04 * press);
+                    let center = (
+                        primitive.x + primitive.width * 0.5,
+                        primitive.y + primitive.height * 0.5,
+                    );
+                    let bounds = D2D_RECT_F {
+                        left: center.0 - half,
+                        top: center.1 - half,
+                        right: center.0 + half,
+                        bottom: center.1 + half,
+                    };
+                    let rest = mix_color(
+                        palette.text_tertiary,
+                        palette.text_primary,
+                        hover.max(press),
+                    );
+                    // 更新中但沒有轉動（減少動態效果）：變淡表示正在進行
+                    let still_busy = style == ButtonStyle::Busy && spin.is_none();
+                    let arrow = rest.a * if still_busy { 0.5 } else { 1.0 - check };
+                    if arrow > 0.01 {
+                        let mut base = Matrix3x2::default();
+                        ctx.GetTransform(&raw mut base);
+                        if let Some(turns) = spin {
+                            let turned = spin_transform(&base, turns, center);
+                            ctx.SetTransform(&raw const turned);
+                        }
+                        let drawn = draw_vector_icon_on(
+                            ctx,
+                            gpu,
+                            resources.round_stroke.as_ref(),
+                            icon_name,
+                            bounds,
+                            ColorRgba { a: arrow, ..rest },
+                            icon_surface,
+                        );
+                        ctx.SetTransform(&raw const base);
+                        drawn?;
+                    }
+                    if check > 0.01 {
+                        draw_vector_icon_on(
+                            ctx,
+                            gpu,
+                            resources.round_stroke.as_ref(),
+                            "checkmark",
+                            bounds,
+                            ColorRgba {
+                                a: palette.success.a * check,
+                                ..palette.success
+                            },
+                            icon_surface,
+                        )?;
+                    }
+                } else if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
                         _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         "check" => palette.success,

@@ -27,7 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::http::{self, HttpRequest};
-use crate::{ActionContext, LiveUpdate, local_time, spawn_job};
+use crate::{ActionContext, LiveUpdate, local_time, report_refresh, spawn_job};
+use deskkit_common::refresh::Outcome as RefreshOutcome;
 
 const ACTION_PREFIX: &str = "stocks/sync?";
 const LIVE_KEY: &str = "stocks_live_state";
@@ -760,6 +761,7 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     }
     let targets = parse_symbols(raw);
     if !admit(ctx.instance_key, &targets) {
+        report_refresh(tx, ctx.instance_key, RefreshOutcome::TooSoon);
         return true;
     }
     let widget_id = ctx.instance_key.to_string();
@@ -769,10 +771,24 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         let value = to_wire(unix_now_s(), local_time::utc_offset_minutes(), &rows);
         let value = remember(&widget_id, &value);
         let _ = tx.send(LiveUpdate {
-            widget_id,
+            widget_id: widget_id.clone(),
             key: LIVE_KEY.to_string(),
             value,
         });
+        // 全部連不上才算失敗：部分成功時表格已經有新的報價
+        let failed = !rows.is_empty()
+            && rows
+                .iter()
+                .all(|(_, outcome)| matches!(outcome, Outcome::Failed));
+        report_refresh(
+            &tx,
+            &widget_id,
+            if failed {
+                RefreshOutcome::Failed
+            } else {
+                RefreshOutcome::Done
+            },
+        );
     });
     true
 }

@@ -622,12 +622,10 @@ fn placed_instance(ui: &ManagerUiState, content: &ShelfContent) -> Option<usize>
     })
 }
 
-/// 尺寸選擇的文字大小。
-const SHELF_CONTROL_TEXT: f32 = 12.0;
-/// 尺寸選擇的四段名稱（與 [`gallery::SHELF_SIZES`] 同序）。
-const SIZE_LABELS: [&str; 4] = ["小型", "中型", "大型", "寬型"];
-/// 尺寸選擇一段的寬度。
-const SIZE_SEG_W: f32 = 48.0;
+/// 尺寸選擇一段的寬度：每段是照比例畫的卡片外形，名稱由螢幕閱讀器朗讀。
+const SIZE_SEG_W: f32 = 32.0;
+/// 尺寸選擇的外形中一格的邊長。
+const SIZE_CELL: f32 = 3.6;
 /// 搜尋欄與尺寸選擇的距離。
 const HEADER_CONTROL_GAP: f32 = 12.0;
 /// 打開一種內容時，前往設定頁的按鈕文字。
@@ -745,7 +743,7 @@ pub unsafe fn paint_tab_gallery(
             header_page.header(list_name, 0.0, ui)?;
             // 3. 搜尋欄與整頁共用的尺寸
             #[allow(clippy::cast_precision_loss)]
-            let sizes_w = SIZE_SEG_W * SIZE_LABELS.len() as f32;
+            let sizes_w = SIZE_SEG_W * gallery::SHELF_SIZES.len() as f32;
             let field = FocusRect::new(
                 row.left,
                 row.top,
@@ -1144,7 +1142,7 @@ unsafe fn paint_opened_bar(
     }
 }
 
-/// 整頁共用的尺寸：四段的切換鈕。
+/// 整頁共用的尺寸：以卡片外形表示的切換鈕，由小到大。
 unsafe fn paint_size_choice(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
@@ -1165,11 +1163,11 @@ unsafe fn paint_size_choice(
                 .FillRoundedRectangle(&raw const rr, &solid(page.ctx, page.colors.seg_track)?);
         }
         let mut left = track.left;
-        for (size, label) in gallery::SHELF_SIZES.into_iter().zip(SIZE_LABELS) {
+        for size in gallery::SHELF_SIZES {
             let seg = FocusRect::new(left, track.top, left + SIZE_SEG_W, track.bottom);
             let hit = HitId::ShelfSize(size);
             let hovered = ui.hovered.as_ref() == Some(&hit);
-            draw_view_segment(page, label, seg, ui.shelf.size == size, hovered)?;
+            draw_size_segment(page, size, seg, ui.shelf.size == size, hovered)?;
             ui.hits.push(HitZone {
                 id: hit,
                 rect: rect(seg),
@@ -1221,9 +1219,9 @@ unsafe fn paint_cells(
 const VIEW_TOGGLE_RADIUS: f32 = 6.0;
 
 /// 切換鈕的一段：選中時浮起的底塊，高對比時為實心強調色。
-unsafe fn draw_view_segment(
+unsafe fn draw_size_segment(
     page: &PageCtx<'_>,
-    label: &str,
+    size: WidgetSize,
     seg: FocusRect,
     selected: bool,
     hovered: bool,
@@ -1251,16 +1249,26 @@ unsafe fn draw_view_segment(
             (false, false) if !hovered => colors.text_secondary,
             _ => colors.text_primary,
         };
-        draw_ui_text(
-            page.ctx,
-            page.dwrite(),
-            label,
-            SHELF_CONTROL_TEXT,
-            if selected { 600 } else { 400 },
-            rect(seg),
-            color,
-            1,
-        )
+        let (cols, rows) = size.grid_span();
+        #[allow(clippy::cast_precision_loss)]
+        let (w, h) = (cols as f32 * SIZE_CELL, rows as f32 * SIZE_CELL);
+        let center = (
+            f32::midpoint(seg.left, seg.right),
+            f32::midpoint(seg.top, seg.bottom),
+        );
+        let shape = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: center.0 - w * 0.5,
+                top: center.1 - h * 0.5,
+                right: center.0 + w * 0.5,
+                bottom: center.1 + h * 0.5,
+            },
+            radiusX: 1.8,
+            radiusY: 1.8,
+        };
+        page.ctx
+            .FillRoundedRectangle(&raw const shape, &solid(page.ctx, color)?);
+        Ok(())
     }
 }
 

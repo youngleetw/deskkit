@@ -324,7 +324,11 @@ impl Widget for AiUsageWidget {
         }
         let page = view::Page::new(&data, !rest.is_empty(), ctx.size, self.page);
         match ctx.size {
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => view.medium(&page, &rest),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4
+            | WidgetSize::Medium4x2 => view.medium(&page, &rest),
             WidgetSize::Large4x4 => view.large(&page, &rest),
             WidgetSize::XLarge6x4 => view.xlarge(&page, &rest),
         }

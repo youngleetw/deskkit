@@ -113,6 +113,12 @@ pub mod tile_icon;
 /// Quiet Glass 共享設計系統常數、同心圓角幾何公式與硬體裝置名稱清洗工具。
 pub mod design;
 
+/// 「立即更新」的結果與說法（小工具與宿主共用）。
+pub mod refresh;
+
+/// 卡片尺寸在存檔中的寫法：新增的尺寸不讓舊版本讀不了整份檔案。
+pub mod size_wire;
+
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
 
@@ -153,7 +159,7 @@ pub use consent::{
 };
 pub use design::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_INNER_MIN_RADIUS_DIP,
-    CARD_PADDING_COMPACT_DIP, CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP,
+    CARD_PADDING_COMPACT_DIP, CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, CARD_PADDING_SLIM_DIP,
     DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA, FONT_BODY_MIN_DIP,
     FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, SPACING_UNIT_DIP, clean_hardware_name,
     concentric_radius, snap_to_4px,
@@ -233,9 +239,10 @@ pub enum CompatibilityError {
 /// macOS 風格單一基礎網格單元尺寸（DIP，唯一真相來源）。
 ///
 /// 對應標準尺寸：
+/// - `1x2` = `72 x 160 DIP`、`2x1` = `160 x 72 DIP`
 /// - `2x2` = `2 * 72 + 1 * 16 = 160 DIP`
 /// - `4x2` = `4 * 72 + 3 * 16 = 336 x 160 DIP`
-/// - `4x4` = `336 x 336 DIP`
+/// - `2x4` = `160 x 336 DIP`、`4x4` = `336 x 336 DIP`
 /// - `6x4` = `6 * 72 + 5 * 16 = 512 x 336 DIP`
 pub const GRID_CELL_DIP: f32 = 72.0;
 
@@ -398,9 +405,107 @@ pub enum WidgetSize {
     /// 6x4 寬幅卡片（選配）
     #[serde(rename = "xlarge_6x4", alias = "6x4")]
     XLarge6x4,
+    /// 1x2 直條卡片（72 × 160 DIP）
+    #[serde(rename = "narrow_1x2", alias = "1x2")]
+    Narrow1x2,
+    /// 2x1 橫條卡片（160 × 72 DIP）
+    #[serde(rename = "short_2x1", alias = "2x1")]
+    Short2x1,
+    /// 2x4 直向高型卡片（160 × 336 DIP）
+    #[serde(rename = "tall_2x4", alias = "2x4")]
+    Tall2x4,
 }
 
 impl WidgetSize {
+    /// 全部尺寸，由小到大（選單、圖片選擇與稽核共用的順序）。
+    pub const ALL: [Self; 7] = [
+        Self::Narrow1x2,
+        Self::Short2x1,
+        Self::Small2x2,
+        Self::Medium4x2,
+        Self::Tall2x4,
+        Self::Large4x4,
+        Self::XLarge6x4,
+    ];
+
+    /// 給使用者看的名稱（「中型 4×2」）；全介面只有這一種寫法。
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Narrow1x2 => "直條 1×2",
+            Self::Short2x1 => "橫條 2×1",
+            Self::Small2x2 => "小型 2×2",
+            Self::Medium4x2 => "中型 4×2",
+            Self::Tall2x4 => "高型 2×4",
+            Self::Large4x4 => "大型 4×4",
+            Self::XLarge6x4 => "寬型 6×4",
+        }
+    }
+
+    /// 尺寸的短寫（「4×2」，欄 × 列）。
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Narrow1x2 => "1×2",
+            Self::Short2x1 => "2×1",
+            Self::Small2x2 => "2×2",
+            Self::Medium4x2 => "4×2",
+            Self::Tall2x4 => "2×4",
+            Self::Large4x4 => "4×4",
+            Self::XLarge6x4 => "6×4",
+        }
+    }
+
+    /// 只有一格寬或一格高的尺寸（`1x2`、`2x1`）：內距、間距與內容量另有規定。
+    #[must_use]
+    pub const fn is_slim(self) -> bool {
+        matches!(self, Self::Narrow1x2 | Self::Short2x1)
+    }
+
+    /// 這個尺寸的標準卡片內距：`1x2`、`2x1` 為 [`CARD_PADDING_SLIM_DIP`]，其餘為 [`CARD_PADDING_DIP`]。
+    #[must_use]
+    pub const fn card_padding(self) -> f32 {
+        if self.is_slim() {
+            CARD_PADDING_SLIM_DIP
+        } else {
+            CARD_PADDING_DIP
+        }
+    }
+
+    /// 扣掉標準內距後內容可用的 `(寬, 高)`（DIP）。
+    #[must_use]
+    pub const fn content_dimensions(self) -> (f32, f32) {
+        let (w, h) = self.dip_dimensions();
+        let pad = self.card_padding();
+        (w - 2.0 * pad, h - 2.0 * pad)
+    }
+
+    /// 支援的尺寸中形狀最接近 `self` 的一個：寬與高各差幾倍的總和最小；一樣近時取較小的。
+    #[must_use]
+    pub fn nearest_in(self, sizes: &[Self]) -> Option<Self> {
+        let (w, h) = self.dip_dimensions();
+        let distance = |size: Self| {
+            let (sw, sh) = size.dip_dimensions();
+            (sw / w).ln().abs() + (sh / h).ln().abs()
+        };
+        Self::ALL
+            .into_iter()
+            .filter(|size| sizes.contains(size))
+            .fold(None, |best: Option<Self>, size| match best {
+                Some(b) if distance(b) <= distance(size) + 1e-4 => Some(b),
+                _ => Some(size),
+            })
+    }
+
+    /// 舊版 DeskKit（只認得 `2x2`、`4x2`、`4x4`、`6x4`）讀得懂的尺寸；見 [`size_wire`]。
+    #[must_use]
+    pub(crate) const fn known_to_old_versions(self) -> Self {
+        match self {
+            Self::Narrow1x2 | Self::Short2x1 | Self::Tall2x4 => Self::Small2x2,
+            known => known,
+        }
+    }
+
     /// 回傳該尺寸佔用的基礎網格格數 `(cols, rows)`。
     #[must_use]
     pub const fn grid_span(self) -> (u32, u32) {
@@ -409,6 +514,9 @@ impl WidgetSize {
             Self::Medium4x2 => (4, 2),
             Self::Large4x4 => (4, 4),
             Self::XLarge6x4 => (6, 4),
+            Self::Narrow1x2 => (1, 2),
+            Self::Short2x1 => (2, 1),
+            Self::Tall2x4 => (2, 4),
         }
     }
 
@@ -2745,6 +2853,10 @@ pub struct WidgetActionDecl {
     /// 為 `true` 時只在卡片上使用（例如「下一首」），管理中心不列出；卡片上的點擊不受影響
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub card_only: bool,
+    /// 這個動作是「立即更新」：重新取得外部資訊。卡片上以 SDK 的 `Refresh` 按鈕呈現，右鍵選單也會
+    /// 列出「立即更新」（條件與 `visible_when` 相同），宿主以 [`refresh::RESULT_KEY`] 送回結果
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
@@ -3065,6 +3177,24 @@ impl WidgetManifest {
             }
         }
         Ok(())
+    }
+
+    /// 目前設定下「立即更新」的動作 ID（`[[actions]]` 中 `refresh = true` 且 `visible_when` 成立的
+    /// 第一個）；沒有時為 `None`。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn refresh_action(&self, values: &BTreeMap<String, String>) -> Option<&str> {
+        self.actions
+            .iter()
+            .find(|action| {
+                action.refresh
+                    && widget_config::is_condition_met(
+                        &self.config,
+                        values,
+                        action.visible_when.as_ref(),
+                    )
+            })
+            .map(|action| action.id.as_str())
     }
 
     /// 小工具宣告的 WIT 介面版本（省略時為 [`LEGACY_WIT_VERSION`]）。
@@ -3412,6 +3542,35 @@ mod tests {
         assert_eq!(WidgetSize::Medium4x2.dip_dimensions(), (336.0, 160.0));
         assert_eq!(WidgetSize::Large4x4.dip_dimensions(), (336.0, 336.0));
         assert_eq!(WidgetSize::XLarge6x4.dip_dimensions(), (512.0, 336.0));
+        assert_eq!(WidgetSize::Narrow1x2.dip_dimensions(), (72.0, 160.0));
+        assert_eq!(WidgetSize::Short2x1.dip_dimensions(), (160.0, 72.0));
+        assert_eq!(WidgetSize::Tall2x4.dip_dimensions(), (160.0, 336.0));
+        assert_eq!(WidgetSize::Narrow1x2.content_dimensions(), (52.0, 140.0));
+        assert_eq!(WidgetSize::Tall2x4.content_dimensions(), (128.0, 304.0));
+        for size in WidgetSize::ALL {
+            let (cols, rows) = size.grid_span();
+            assert_eq!(size.short_label(), format!("{cols}×{rows}"));
+            assert!(size.display_name().ends_with(size.short_label()));
+        }
+    }
+
+    #[test]
+    fn nearest_size_compares_shapes() {
+        use WidgetSize::{Large4x4, Medium4x2, Narrow1x2, Short2x1, Small2x2, Tall2x4, XLarge6x4};
+        let old = [Large4x4, Small2x2, XLarge6x4, Medium4x2];
+        assert_eq!(Narrow1x2.nearest_in(&old), Some(Small2x2));
+        assert_eq!(Short2x1.nearest_in(&old), Some(Small2x2));
+        assert_eq!(Tall2x4.nearest_in(&old), Some(Small2x2));
+        // 直的找直的，橫的找橫的
+        assert_eq!(Tall2x4.nearest_in(&[Medium4x2, Large4x4]), Some(Large4x4));
+        assert_eq!(
+            Medium4x2.nearest_in(&[Tall2x4, Small2x2, XLarge6x4]),
+            Some(Small2x2)
+        );
+        for size in WidgetSize::ALL {
+            assert_eq!(size.nearest_in(&WidgetSize::ALL), Some(size));
+            assert_eq!(size.nearest_in(&[]), None);
+        }
     }
 
     #[test]

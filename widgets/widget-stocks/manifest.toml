@@ -68,6 +68,7 @@ picture = "quote_chart"
 
 [[actions]]
 id = "refresh"
+refresh = true
 label = "立即更新報價"
 button_label = "立即更新"
 description = "從證交所與 Yahoo Finance 重新取得報價（20 秒內最多一次）"

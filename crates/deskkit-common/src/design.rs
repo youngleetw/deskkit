@@ -16,6 +16,9 @@ pub const CARD_PADDING_COMPACT_DIP: f32 = 16.0;
 /// 舒展型卡片內邊距（DIP，適用於 `4x2` / `4x4` / `6x4` 寬鬆呼吸版面；標準內距範圍 16–18 的上限）。
 pub const CARD_PADDING_RELAXED_DIP: f32 = 18.0;
 
+/// 只有一格寬或一格高的卡片（`1x2`、`2x1`）的內邊距（DIP）：與 24 DIP 圓角同心時內圓角為 14 DIP。
+pub const CARD_PADDING_SLIM_DIP: f32 = 10.0;
+
 /// 正文字級下限（DIP）。
 pub const FONT_BODY_MIN_DIP: f32 = 13.0;
 

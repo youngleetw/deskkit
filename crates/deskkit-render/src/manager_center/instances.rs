@@ -275,12 +275,7 @@ pub fn spoken_name(entry: &ManagerWidgetEntry, tag: Option<&str>) -> String {
 
 /// 尺寸的短寫（「4×2」）。
 pub const fn size_short(size: WidgetSize) -> &'static str {
-    match size {
-        WidgetSize::Small2x2 => "2×2",
-        WidgetSize::Medium4x2 => "4×2",
-        WidgetSize::Large4x4 => "4×4",
-        WidgetSize::XLarge6x4 => "6×4",
-    }
+    size.short_label()
 }
 
 /// 側邊欄第 `w` 個小工具列尾的按鈕（列頂端為 `top`，由左到右）；繪製與螢幕閱讀器共用。

@@ -7,6 +7,12 @@ interface types {
         medium4x2,
         large4x4,
         xlarge6x4,
+        /// 直條（72 × 160 DIP）
+        narrow1x2,
+        /// 橫條（160 × 72 DIP）
+        short2x1,
+        /// 高型（160 × 336 DIP）
+        tall2x4,
     }
 
     enum theme-mode {

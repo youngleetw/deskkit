@@ -562,7 +562,10 @@ impl Widget for PomodoroMode {
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         let bar = self.style == PomodoroStyle::BarMinimal;
         match ctx.size {
-            WidgetSize::Small2x2 => self.render_small(),
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => self.render_small(),
             WidgetSize::Medium4x2 if bar => self.render_medium_bar(),
             WidgetSize::Medium4x2 => self.render_medium_ring(),
             WidgetSize::Large4x4 if bar => self.render_tall_bar(LARGE_BAR_TIME_SIZE),

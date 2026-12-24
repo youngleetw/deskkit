@@ -8,8 +8,8 @@ use deskkit_sdk::{
 };
 
 use crate::shared::{
-    Card, Device, Notice, PowerData, bolt, column, duration_text, header, label, number, row,
-    wrap_name, wrap_name_anywhere,
+    Card, Device, Notice, PowerData, SLIM_RING_DIP, bolt, column, duration_text, header, icon,
+    label, number, refresh_header, row, wrap_name, wrap_name_anywhere,
 };
 
 /// 要追蹤的裝置。
@@ -95,6 +95,7 @@ impl Settings {
         }
         let missing = |name: &str| Notice {
             headline: format!("找不到 {name}"),
+            short: &["找不到", "這部裝置"],
             details: &["確認裝置已開機並連線"],
         };
         if !self.keyword.is_empty() {
@@ -104,6 +105,7 @@ impl Settings {
             Target::AutoLowest => Notice::no_devices(),
             Target::Host => Notice {
                 headline: "未偵測到電池".to_string(),
+                short: &["未偵測到", "電池"],
                 details: &["這台電腦沒有內建電池"],
             },
             Target::Slot(index) => missing(&format!("第 {} 台裝置", index + 1)),
@@ -114,7 +116,7 @@ impl Settings {
 /// 單一裝置模式的卡面。
 pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
     settings.resolve(data).map_or_else(
-        || settings.notice(data).card(size),
+        || settings.notice(data).card(data, size),
         |dev| device_card(data, &dev, settings.style, size),
     )
 }
@@ -122,6 +124,9 @@ pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
 /// 一部裝置的卡面（多裝置總覽只有一台時也用這一張）。
 pub fn device_card(data: &PowerData, dev: &Device, style: Style, size: WidgetSize) -> Card {
     match (style, size) {
+        (style, WidgetSize::Narrow1x2) => narrow_card(data, dev, style),
+        (style, WidgetSize::Short2x1) => short_card(data, dev, style),
+        (style, WidgetSize::Tall2x4) => tall_card(data, dev, style),
         (Style::Ring, WidgetSize::Small2x2) => Card::new(6.0)
             .fixed(small_ring_title(data, dev))
             .rings(ring_row(data, dev), 104.0),
@@ -134,7 +139,7 @@ pub fn device_card(data: &PowerData, dev: &Device, style: Style, size: WidgetSiz
             #[allow(clippy::cast_precision_loss)]
             let ring = 195.0 - 32.0 * (facts.len().saturating_sub(2) as f32);
             Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(header(dev.name.clone(), None))
+                .fixed(refresh_header(data, dev.name.clone()))
                 .space(8.0)
                 .rings(
                     row(0.0, vec![big_ring(data, dev, (ring * 0.23).round())]),
@@ -160,7 +165,7 @@ pub fn device_card(data: &PowerData, dev: &Device, style: Style, size: WidgetSiz
             // 本機最多四項，列距收緊才放得下
             let fact_gap = if facts.len() > 3 { 6.0 } else { 12.0 };
             Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(header(dev.name.clone(), None))
+                .fixed(refresh_header(data, dev.name.clone()))
                 .space(12.0)
                 .fixed(hero_number(dev, 72.0))
                 .space(4.0)
@@ -172,18 +177,163 @@ pub fn device_card(data: &PowerData, dev: &Device, style: Style, size: WidgetSiz
     }
 }
 
-/// 2×2 標題：完整寬度 128 DIP，較長的裝置名稱排成兩行。
-fn small_title(dev: &Device, trailing: Option<UiNode>) -> UiNode {
-    let width = if trailing.is_some() { 107.0 } else { 128.0 };
+/// 1×2：上為圓環（或圖示），下為電量與一行說明；一眼只看一部裝置的電量。
+fn narrow_card(data: &PowerData, dev: &Device, style: Style) -> Card {
+    // 52 DIP 寬放不下裝置名稱：寫類型，圖示已經分得出是哪一種
+    let kind = if dev.host.is_some() {
+        "本機"
+    } else {
+        dev.kind
+    };
+    let caption = |text: String, color| {
+        label(
+            format!("[center]{text}"),
+            FONT_SECONDARY_MIN_DIP,
+            500,
+            color,
+        )
+    };
+    let mut lines = vec![caption(kind.to_string(), SemanticColor::Secondary)];
+    // 平常不寫「已連線」；電量偏低與充電中才有第二行，本機寫還能用多久
+    if let Some(mins) = dev
+        .host
+        .and_then(|host| host.remaining_mins)
+        .filter(|_| data.is_low(dev))
+    {
+        lines.push(caption(duration_text(mins), data.status_color(dev)));
+    } else if data.is_low(dev) || dev.charging {
+        lines.push(caption(data.state(dev).to_string(), data.status_color(dev)));
+    }
+    let value = row(
+        0.0,
+        vec![
+            UiNode::Spacer,
+            data.percent_node(dev, dev.percent_size(20.0, SLIM_RING_DIP)),
+            UiNode::Spacer,
+        ],
+    );
+    let card = Card::slim(2.0);
+    match style {
+        Style::Ring => card
+            .space(1.0)
+            .fixed(row(
+                0.0,
+                vec![
+                    data.ring(dev, format!("[{}]", dev.icon))
+                        .with_width(SLIM_RING_DIP),
+                ],
+            ))
+            .space(1.0)
+            .fixed(value)
+            .fixed(column(0.0, lines))
+            .space(1.0),
+        Style::Bar => card
+            .space(1.0)
+            .fixed(row(
+                0.0,
+                vec![UiNode::Spacer, icon(dev.icon, 32), UiNode::Spacer],
+            ))
+            .space(1.0)
+            .fixed(value)
+            .fixed(column(0.0, lines))
+            .space(1.0)
+            .fixed(data.bar(dev)),
+    }
+}
+
+/// 2×1：左為圓環，右為電量與名稱；大數字樣式改為名稱、電量與一條電量條。
+fn short_card(data: &PowerData, dev: &Device, style: Style) -> Card {
+    // 電量偏低的本機改寫還能用多久：圖示已經看得出是這台電腦
+    let (caption, color) = data.low_remaining(dev).map_or_else(
+        || (dev.name.clone(), SemanticColor::Secondary),
+        |text| (text, data.status_color(dev)),
+    );
+    let caption = label(caption, FONT_SECONDARY_MIN_DIP, 500, color);
+    let card = Card::slim(0.0).space(1.0);
+    match style {
+        Style::Ring => {
+            let mut value = vec![data.percent_node(dev, dev.percent_size(22.0, 78.0))];
+            if dev.charging {
+                value.push(bolt(FONT_BODY_MIN_DIP));
+            }
+            value.push(UiNode::Spacer);
+            card.fixed(row(
+                10.0,
+                vec![
+                    data.ring(dev, format!("[{}]", dev.icon))
+                        .with_width(SLIM_RING_DIP),
+                    column(0.0, vec![row(4.0, value), caption]).with_flex_share(1.0),
+                ],
+            ))
+            .space(1.0)
+        }
+        Style::Bar => {
+            let mut top = vec![icon(dev.icon, 20), caption.with_flex_share(1.0)];
+            if dev.charging {
+                top.push(bolt(FONT_SECONDARY_MIN_DIP));
+            }
+            top.push(data.percent_node(dev, dev.percent_size(17.0, 60.0)));
+            card.fixed(row(6.0, top))
+                .space(1.0)
+                .fixed(data.bar(dev))
+                .space(1.0)
+        }
+    }
+}
+
+/// 2×4：與 4×4 相同的內容排成窄欄。
+fn tall_card(data: &PowerData, dev: &Device, style: Style) -> Card {
+    let mut name = wrap_name_anywhere(&dev.name, FONT_BODY_MIN_DIP, 104.0).into_iter();
+    let mut title = vec![refresh_header(data, name.next().unwrap_or_default())];
+    title.extend(name.map(|line| header(line, None)));
+    let facts = facts(data, dev);
+    let card = Card::new(CARD_GAP_TIGHT_DIP).fixed(column(0.0, title));
+    match style {
+        Style::Ring => card
+            .space(10.0)
+            .rings(row(0.0, vec![big_ring(data, dev, 30.0)]), 128.0)
+            .space(12.0)
+            .fixed(fact_list(facts, 4.0)),
+        Style::Bar => card
+            .space(16.0)
+            .fixed(hero_number(dev, dev.percent_size(48.0, 128.0)))
+            .space(4.0)
+            .fixed(data.bar(dev))
+            .space(24.0)
+            .fixed(fact_list(facts, 6.0)),
+    }
+}
+
+/// 2×2 標題第一行扣掉更新按鈕後的寬度。
+const SMALL_TITLE_DIP: f32 = 103.0;
+
+/// 2×2 標題：較長的裝置名稱排成兩行，第一行最右邊是更新按鈕。
+fn small_title(data: &PowerData, dev: &Device, badge: Option<UiNode>) -> UiNode {
+    let width = if badge.is_some() {
+        84.0
+    } else {
+        SMALL_TITLE_DIP
+    };
     let mut lines = wrap_name(&dev.name, FONT_BODY_MIN_DIP, width).into_iter();
-    let mut rows = vec![header(lines.next().unwrap_or_default(), trailing)];
+    let mut first = vec![
+        label(
+            lines.next().unwrap_or_default(),
+            FONT_BODY_MIN_DIP,
+            600,
+            SemanticColor::Secondary,
+        )
+        .with_flex_share(1.0),
+    ];
+    first.extend(badge);
+    first.push(data.refresh.button());
+    let mut rows = vec![row(6.0, first)];
     rows.extend(lines.map(|line| header(line, None)));
     column(0.0, rows)
 }
 
 /// 2×2 圓環的標題：充電中帶閃電圖示，本機電量偏低時第二行寫剩餘時間。
 fn small_ring_title(data: &PowerData, dev: &Device) -> UiNode {
-    let title = small_title(dev, dev.charging.then(|| bolt(FONT_BODY_MIN_DIP)));
+    let title = small_title(data, dev, dev.charging.then(|| bolt(FONT_BODY_MIN_DIP)));
     match data.low_remaining(dev) {
         Some(text) => column(
             0.0,
@@ -202,7 +352,20 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
     if wide {
         let status = data.status_node(dev, FONT_BODY_MIN_DIP);
         return card
-            .fixed(header(dev.name.clone(), Some(status)))
+            .fixed(row(
+                6.0,
+                vec![
+                    label(
+                        dev.name.clone(),
+                        FONT_BODY_MIN_DIP,
+                        600,
+                        SemanticColor::Secondary,
+                    )
+                    .with_flex_share(1.0),
+                    status,
+                    data.refresh.button(),
+                ],
+            ))
             .space(1.0)
             .fixed(hero_number(dev, 48.0))
             .space(1.0)
@@ -214,7 +377,7 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
     } else {
         vec![data.state(dev).to_string()]
     };
-    let wrapped = wrap_name(&dev.name, FONT_BODY_MIN_DIP, 128.0).len() > 1;
+    let wrapped = wrap_name(&dev.name, FONT_BODY_MIN_DIP, SMALL_TITLE_DIP).len() > 1;
     let number_size = if wrapped || status.len() > 1 {
         30.0
     } else {
@@ -224,7 +387,7 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
         .into_iter()
         .map(|line| label(line, FONT_BODY_MIN_DIP, 500, data.status_color(dev)))
         .collect();
-    card.fixed(small_title(dev, None))
+    card.fixed(small_title(data, dev, None))
         .space(1.0)
         .fixed(hero_number(dev, dev.percent_size(number_size, 128.0)))
         .space(1.0)
@@ -262,10 +425,18 @@ fn beside_ring(
 ) -> UiNode {
     // 右欄寬：4×2 為 304 − 128 − 18，6×4 為 480 − 232 − 28
     let info_width = if ring_dip > 200.0 { 220.0 } else { 158.0 };
-    let name = wrap_name_anywhere(&dev.name, name_size, info_width)
+    // 更新按鈕接在名稱第一行的右邊
+    let mut lines = wrap_name_anywhere(&dev.name, name_size, info_width - 22.0)
         .into_iter()
-        .map(|line| label(line, name_size, 600, SemanticColor::Primary))
-        .collect();
+        .map(|line| label(line, name_size, 600, SemanticColor::Primary));
+    let mut name = vec![row(
+        6.0,
+        vec![
+            lines.next().unwrap_or(UiNode::Spacer).with_flex_share(1.0),
+            data.refresh.button(),
+        ],
+    )];
+    name.extend(lines);
     let mut info = vec![column(0.0, name)];
     info.extend(details);
     let gap = if ring_dip > 200.0 { 16.0 } else { 4.0 };

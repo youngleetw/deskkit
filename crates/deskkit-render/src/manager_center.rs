@@ -11632,7 +11632,7 @@ unsafe fn paint_tab_widget_detail(
         let state = instances::instance_state(ui, &entry);
         let caption = instances::state_caption(state, &entry);
         let sizes = &manifest.widget.sizes;
-        // 至多四種尺寸，最窄的視窗也放得下一列
+        // 放不下一列時換成兩列（最多七種尺寸）
         let (size_grid, _) = tiles::TileGrid::place(
             sizes.len(),
             true,

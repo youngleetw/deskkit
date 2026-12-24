@@ -349,6 +349,7 @@ visible_when = { key = "mode", equals = "clock" }
 
 [[actions]]
 id = "sync_calendar"
+refresh = true
 label = "立即同步行程"
 button_label = "立即同步"
 description = "重新取得訂閱行事曆與已連結帳號的近期行程"

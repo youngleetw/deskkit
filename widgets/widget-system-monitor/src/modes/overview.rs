@@ -360,8 +360,20 @@ impl Overview {
 
     fn render_all(&self, size: WidgetSize, metrics: &[Metric]) -> UiNode {
         match (size, self.style) {
-            (WidgetSize::Small2x2, ChartStyle::Trend) => self.small_trend(metrics),
-            (WidgetSize::Small2x2, _) => {
+            (
+                WidgetSize::Small2x2
+                | WidgetSize::Narrow1x2
+                | WidgetSize::Short2x1
+                | WidgetSize::Tall2x4,
+                ChartStyle::Trend,
+            ) => self.small_trend(metrics),
+            (
+                WidgetSize::Small2x2
+                | WidgetSize::Narrow1x2
+                | WidgetSize::Short2x1
+                | WidgetSize::Tall2x4,
+                _,
+            ) => {
                 let text_size = if metrics.len() > 2 { TITLE_SIZE } else { 15.0 };
                 let rows = metrics
                     .iter()
@@ -631,7 +643,10 @@ impl Overview {
             }
         };
         match size {
-            WidgetSize::Small2x2 => {
+            WidgetSize::Small2x2
+            | WidgetSize::Narrow1x2
+            | WidgetSize::Short2x1
+            | WidgetSize::Tall2x4 => {
                 let mut children = vec![title(m.name)];
                 match self.style {
                     ChartStyle::Rings => {

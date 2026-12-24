@@ -198,7 +198,13 @@ impl Progress {
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
         match (size, self.style) {
-            (WidgetSize::Small2x2, _) => self.render_small(&now),
+            (
+                WidgetSize::Small2x2
+                | WidgetSize::Narrow1x2
+                | WidgetSize::Short2x1
+                | WidgetSize::Tall2x4,
+                _,
+            ) => self.render_small(&now),
             (WidgetSize::Medium4x2, Style::Bars) => self.render_medium_bars(&now),
             (WidgetSize::Medium4x2, Style::Rings) => card_row(12.0, self.rings(&now, &ALL_SCOPES)),
             (WidgetSize::Large4x4, Style::Bars) => self.render_large_bars(&now),

@@ -466,12 +466,7 @@ mod tests {
     #[test]
     fn pixel_sizes_at_100pct_dpi_match_common_dip_truth() {
         let grid = GridConfig::for_dpi_scale(1.0);
-        for size in [
-            WidgetSize::Small2x2,
-            WidgetSize::Medium4x2,
-            WidgetSize::Large4x4,
-            WidgetSize::XLarge6x4,
-        ] {
+        for size in WidgetSize::ALL {
             let (dip_w, dip_h) = size.dip_dimensions();
             let (px_w, px_h) = grid.widget_pixel_size(size);
             #[allow(clippy::cast_possible_truncation)]
@@ -531,12 +526,7 @@ mod tests {
     ];
     /// Windows 顯示設定提供的縮放比，另加兩個自訂縮放值。
     const SCALES: [f32; 11] = [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.3, 3.5];
-    const ALL_SIZES: [WidgetSize; 4] = [
-        WidgetSize::Small2x2,
-        WidgetSize::Medium4x2,
-        WidgetSize::Large4x4,
-        WidgetSize::XLarge6x4,
-    ];
+    const ALL_SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
     /// 模擬工作區：螢幕扣掉底部 48 DIP 的工作列。
     #[allow(clippy::cast_possible_truncation)]

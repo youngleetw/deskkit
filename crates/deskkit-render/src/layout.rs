@@ -12,6 +12,7 @@ use deskkit_common::{
 use taffy::prelude::*;
 
 use crate::RenderError;
+use crate::icons::ButtonStyle;
 
 /// 橫列中會加省略號的文字相對於其他文字的收縮權重（遠大於 1：缺少的寬度幾乎全由它吸收）。
 const TEXT_ELLIPSIS_SHRINK: f32 = 1000.0;
@@ -834,18 +835,7 @@ impl LayoutEngine {
                 value_font_size,
                 stroke_width,
             } => {
-                let style = Style {
-                    flex_grow: 1.0,
-                    size: Size {
-                        width: auto(),
-                        height: percent(1.0_f32),
-                    },
-                    min_size: Size {
-                        width: length(64.0_f32),
-                        height: length(64.0_f32),
-                    },
-                    ..Style::DEFAULT
-                };
+                let style = gauge_style(&node.style);
                 self.tree
                     .new_leaf_with_context(
                         sized(style),
@@ -872,18 +862,7 @@ impl LayoutEngine {
                 value_font_size,
                 stroke_width,
             } => {
-                let style = Style {
-                    flex_grow: 1.0,
-                    size: Size {
-                        width: auto(),
-                        height: percent(1.0_f32),
-                    },
-                    min_size: Size {
-                        width: length(64.0_f32),
-                        height: length(64.0_f32),
-                    },
-                    ..Style::DEFAULT
-                };
+                let style = gauge_style(&node.style);
                 self.tree
                     .new_leaf_with_context(
                         sized(style),
@@ -1107,6 +1086,11 @@ impl LayoutEngine {
                     label.is_empty() && crate::icons::button_style(icon.as_deref()).0.is_some();
                 // 勾選圈（待辦清單）：不畫膠囊，寬度僅容納 22 DIP 圓圈
                 let checkbox = icon_only && matches!(icon.as_deref(), Some("check" | "circle"));
+                let quiet = icon_only
+                    && matches!(
+                        crate::icons::button_style(icon.as_deref()).1,
+                        ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
+                    );
                 let tile = icon.as_deref().and_then(TileIcon::parse);
                 let hint_h = size_hint
                     .filter(|h| h.is_finite())
@@ -1124,6 +1108,16 @@ impl LayoutEngine {
                         36.0_f32
                     };
                     Style {
+                        margin: if quiet {
+                            Rect {
+                                left: length(0.0_f32),
+                                right: length(-QUIET_BUTTON_BLEED.0),
+                                top: length(-QUIET_BUTTON_BLEED.1),
+                                bottom: length(-QUIET_BUTTON_BLEED.1),
+                            }
+                        } else {
+                            Rect::zero()
+                        },
                         size: if checkbox {
                             Size {
                                 width: length(24.0_f32),
@@ -1131,14 +1125,18 @@ impl LayoutEngine {
                             }
                         } else if let Some(h) = hint_h {
                             Size {
-                                width: auto(),
+                                width: if quiet { length(h) } else { auto() },
                                 height: length(h),
                             }
                         } else {
                             Size::auto()
                         },
                         // 純圖示鈕於窄卡片可等比收窄（最小 30 DIP），文字鈕維持內容寬度
-                        flex_shrink: if icon_only && in_row { 1.0 } else { 0.0 },
+                        flex_shrink: if icon_only && in_row && !quiet {
+                            1.0
+                        } else {
+                            0.0
+                        },
                         min_size: Size {
                             width: length(min_w),
                             height: length(min_h),
@@ -1344,6 +1342,33 @@ fn tile_button_style(tile: &TileIcon, in_row: bool) -> Style {
     }
 }
 
+/// 圓環與弧形儀表：填滿分到的高度，至少 64 DIP。指定的寬度小於 [`SMALL_GAUGE_DIP`] 時是固定大小的
+/// 正方形，才放得進 `1x2`、`2x1` 與清單列。
+fn gauge_style(props: &StyleProps) -> Style {
+    let small = props
+        .with_sanitized_widths()
+        .width_dip
+        .filter(|w| *w < SMALL_GAUGE_DIP);
+    let min = small.unwrap_or(64.0);
+    Style {
+        flex_grow: if small.is_some() { 0.0 } else { 1.0 },
+        size: Size {
+            width: auto(),
+            height: small.map_or_else(|| percent(1.0_f32), length),
+        },
+        min_size: Size {
+            width: length(min),
+            height: length(min),
+        },
+        ..Style::DEFAULT
+    }
+}
+
+/// 小於這個寬度的儀表是固定大小的正方形（DIP）。
+const SMALL_GAUGE_DIP: f32 = 56.0;
+/// 更新按鈕的點擊範圍比圖形大一圈（DIP）：不佔版面，圖形右緣才會對齊內距、標題列也不會變高。
+const QUIET_BUTTON_BLEED: (f32, f32) = (5.0, 4.0);
+
 /// 套用節點的寬度屬性（`width_dip`／`min_width_dip`／`max_width_dip`／`flex_basis_zero`）。
 ///
 /// 全部未指定時樣式不變，唯一例外是「含走勢圖的多欄橫列」中會伸展的欄：基準寬度固定為 0，
@@ -1471,7 +1496,7 @@ impl DrawPrimitive {
             &self.kind,
             PrimitiveKind::Button { icon, .. }
                 if crate::icons::button_style(icon.as_deref()).1
-                    == crate::icons::ButtonStyle::Disabled
+                    == ButtonStyle::Disabled
         )
     }
 }
@@ -2645,5 +2670,83 @@ mod tests {
         let (free, narrow, wide) = (chart_x(None), chart_x(Some(80.0)), chart_x(Some(140.0)));
         assert!((narrow - 108.0).abs() < 0.01 && (wide - 168.0).abs() < 0.01);
         assert!((free - 174.0).abs() < 0.01, "free={free}");
+    }
+
+    #[test]
+    fn a_refresh_button_keeps_the_header_height_and_aligns_its_glyph() {
+        let header = |button: bool| {
+            let mut children = vec![
+                UiNode::Text {
+                    content: "電池".to_string(),
+                    size: 13.0,
+                    weight: 600,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                }
+                .with_flex_share(1.0),
+            ];
+            if button {
+                children.push(
+                    UiNode::Button {
+                        action_id: "refresh".to_string(),
+                        label: String::new(),
+                        icon: Some("refresh:quiet".to_string()),
+                    }
+                    .with_size_hint(24.0),
+                );
+            }
+            let tree = UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![
+                    UiNode::HStack {
+                        gap: 6.0,
+                        padding: 0.0,
+                        children,
+                    },
+                    UiNode::divider(),
+                ],
+            };
+            compute_layout_flat(&tree.to_flat_nodes(), 160.0, 160.0, &ApproxTextMeasurer)
+                .expect("layout")
+        };
+        let (plain, with) = (header(false), header(true));
+        let below = |frame: &[DrawPrimitive]| frame.last().map(|p| p.y).unwrap_or_default();
+        assert!((below(&plain) - below(&with)).abs() < 0.01);
+        let button = &with[1];
+        assert!((button.width - 24.0).abs() < 0.01 && (button.height - 24.0).abs() < 0.01);
+        // 14 DIP 的圖形置中：右緣正好在內距上
+        assert!((button.x + button.width - 5.0 - 144.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn narrow_rings_are_fixed_squares() {
+        let ring = |width: f32| {
+            let tree = UiNode::VStack {
+                gap: 0.0,
+                padding: 10.0,
+                children: vec![UiNode::HStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::RingGauge {
+                            label: String::new(),
+                            ratio: 0.5,
+                            value_text: String::new(),
+                            color: SemanticColor::Success,
+                        }
+                        .with_width(width),
+                    ],
+                }],
+            };
+            let frame =
+                compute_layout_flat(&tree.to_flat_nodes(), 160.0, 72.0, &ApproxTextMeasurer)
+                    .expect("layout");
+            (frame[0].width, frame[0].height, frame[0].y)
+        };
+        assert_eq!(ring(52.0), (52.0, 52.0, 10.0));
+        // 較大的圓環維持原本的最小高度
+        assert!(ring(60.0).1 >= 63.9);
     }
 }
