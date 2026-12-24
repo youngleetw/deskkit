@@ -532,14 +532,15 @@ impl Player {
         }
         self.known = self.total();
         let Some(last) = shots.iter().map(|s| s.pos).max() else {
-            // 一張都讀不出來
-            if self.total() == 0 {
+            // 一張都讀不出來（包括全部打不開，例如離線時只在雲端的檔案）
+            if self.total() == 0 || !self.has_photos() {
                 self.trouble = Some(Trouble::Unreadable);
                 self.frames.clear();
             }
             self.restart_interval(now);
             return;
         };
+        self.trouble = None;
         let first = !self.has_photos();
         let (kind, length, forward) = self.motion_for(pending, prefs);
         self.frames.resize(self.cells.len(), None);

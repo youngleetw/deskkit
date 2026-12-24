@@ -326,6 +326,20 @@ fn broken_files_are_skipped_and_counted() {
     assert_eq!(stage.state()[0], "unreadable");
     assert_eq!(stage.player.next_due(stage.now), None);
 
+    // 掃描之後全部打不開：說明無法顯示，不會一直停在讀取中
+    let gone = Folder::photos("gone", 2);
+    let mut stage = Stage::new(&gone.0, &[], None);
+    let scan = stage.player.next_job("card", stage.now).expect("scan");
+    let Reply::Work { ticket, done, .. } = perform(scan, None) else {
+        unreachable!("只有掃描與解碼");
+    };
+    stage.player.finish(ticket, done, stage.prefs, stage.now);
+    for i in 0..2 {
+        fs::remove_file(gone.0.join(format!("p{i}.bmp"))).expect("remove");
+    }
+    stage.run();
+    assert_eq!(stage.state()[0], "unreadable");
+
     let empty = Folder::new("empty");
     empty.write("note.txt", b"x");
     let mut stage = Stage::new(&empty.0, &[], None);
@@ -423,6 +437,7 @@ fn previews_use_sample_pictures_only_when_photos_are_drawn() {
 /// 量測（真實的解碼與離屏繪製）：`DESKKIT_ALBUM_BENCH` 指向有 `photos`、`many`、`hard` 的資料夾。
 #[test]
 #[ignore = "量測用：需要另外產生的照片"]
+#[allow(clippy::too_many_lines)]
 fn measure() {
     use deskkit_desktop::PerfProcessSample;
     use deskkit_render::{OffscreenRenderer, SharedGpuDevice};
@@ -528,7 +543,7 @@ fn measure() {
             .expect("draw");
     };
     // 對照組：只離屏繪製（沒有照片）、只解碼（不繪製）
-    let mut control = |name: &str, step: &mut dyn FnMut()| {
+    let control = |name: &str, step: &mut dyn FnMut()| {
         for round in 0..=4 {
             for _ in 0..500 {
                 step();
