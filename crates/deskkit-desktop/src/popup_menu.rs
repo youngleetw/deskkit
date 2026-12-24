@@ -8,7 +8,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -27,6 +27,8 @@ const MENU_OWNER_CLASS: PCWSTR = w!("DeskKitMenuOwnerWindowClass");
 static MENU_OWNER: AtomicIsize = AtomicIsize::new(0);
 /// 選單一次一個：新的等舊的完全關閉（含把焦點還回去）才顯示。
 static MENU_GATE: Mutex<()> = Mutex::new(());
+/// 最新一次要求的編號：排隊等候期間又有新的要求時，舊的選單不再顯示。
+static MENU_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 /// 選單的位置與關閉後的焦點。
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +48,7 @@ pub(crate) fn show(
     build: impl FnOnce() -> Option<HMENU> + Send + 'static,
     done: impl FnOnce(usize) + Send + 'static,
 ) -> bool {
+    let request = MENU_REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
     cancel_open_menu();
     let MenuPlacement {
         align,
@@ -59,7 +62,11 @@ pub(crate) fn show(
         .spawn(move || {
             let chosen = {
                 let _one_at_a_time = MENU_GATE.lock().unwrap_or_else(PoisonError::into_inner);
-                track(align, at, focus_after, build)
+                if MENU_REQUEST.load(Ordering::Acquire) == request {
+                    track(align, at, focus_after, build)
+                } else {
+                    0
+                }
             };
             done(chosen);
         })
