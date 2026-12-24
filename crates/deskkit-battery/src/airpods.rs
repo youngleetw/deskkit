@@ -60,6 +60,23 @@ pub fn model_name(model: u16) -> Option<&'static str> {
         .map(|(_, name, _)| *name)
 }
 
+/// 由藍牙裝置節點的識別字串取出 Apple 產品的型號與裝置位址；不是 Apple 產品時為 `None`。
+///
+/// 位址只用來在記憶體內對照系統的「目前連接」清單。
+#[must_use]
+pub fn paired_product(instance_id: &str) -> Option<(u16, u64)> {
+    let id = instance_id.to_ascii_uppercase();
+    let rest = id.strip_prefix("BTHENUM\\")?;
+    let (vendor, rest) = rest.split_once("VID&")?.1.split_once("_PID&")?;
+    if !vendor.ends_with("004C") {
+        return None;
+    }
+    let model = u16::from_str_radix(rest.get(..4)?, 16).ok()?;
+    let last = rest.rsplit('&').next()?;
+    let address = u64::from_str_radix(last.split('_').next()?.get(..12)?, 16).ok()?;
+    (address != 0).then_some((model, address))
+}
+
 /// 收到的一則廣播（已去掉廠商識別碼）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heard {
@@ -322,6 +339,16 @@ mod tests {
         let high = heard(1, -50, 0, message(MAX, 0, 0x90, 0x20));
         let got = decide(MAX, &[MAX], &[high], 0).expect("讀數");
         assert_eq!((got.percent, got.charging), (Some(90), Some(true)));
+    }
+
+    #[test]
+    fn device_paths_name_the_paired_product() {
+        let path = r"BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004C_PID&2014\7&1A2B&0&A1B2C3D4E5F6_C00000000";
+        assert_eq!(paired_product(path), Some((PRO_2, 0xA1B2_C3D4_E5F6)));
+        assert_eq!(paired_product(&path.replace("004C", "0075")), None);
+        assert_eq!(paired_product(&path.replace("A1B2C3D4E5F6", "0")), None);
+        assert_eq!(paired_product(r"BTHENUM\DEV_A1B2C3D4E5F6\7&1"), None);
+        assert_eq!(paired_product(""), None);
     }
 
     #[test]

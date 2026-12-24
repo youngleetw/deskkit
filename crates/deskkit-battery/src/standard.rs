@@ -7,7 +7,8 @@ use crate::reading::{Reading, share};
 const DEVICE_CONTROLS: u16 = 0x06;
 const DIGITIZER: u16 = 0x0D;
 const POWER_DEVICE: u16 = 0x84;
-const BATTERY_SYSTEM: u16 = 0x85;
+/// Battery System usage page。
+pub const BATTERY_PAGE: u16 = 0x85;
 
 const RELATIVE_CHARGE: u16 = 0x64;
 const ABSOLUTE_CHARGE: u16 = 0x65;
@@ -62,7 +63,7 @@ pub const fn is_level(page: u16, usage: u16) -> bool {
         (DEVICE_CONTROLS, 0x20)
             | (DIGITIZER, 0x3B)
             | (
-                BATTERY_SYSTEM,
+                BATTERY_PAGE,
                 RELATIVE_CHARGE | ABSOLUTE_CHARGE | REMAINING_CAPACITY | FULL_CAPACITY
             )
     )
@@ -71,7 +72,7 @@ pub const fn is_level(page: u16, usage: u16) -> bool {
 /// 是否為說明充電狀態的單一位元欄位。
 #[must_use]
 pub const fn is_power_flag(page: u16, usage: u16) -> bool {
-    page == BATTERY_SYSTEM && matches!(usage, CHARGING | FULLY_CHARGED | AC_PRESENT)
+    page == BATTERY_PAGE && matches!(usage, CHARGING | FULLY_CHARGED | AC_PRESENT)
 }
 
 /// 不斷電系統或電源供應器，不是週邊裝置。
@@ -112,8 +113,8 @@ pub fn interpret(snapshot: &Snapshot) -> Option<Reading> {
             .find(|(field, _)| field.page == page && field.usage == usage)
     };
     let capacity = || {
-        let (field, raw) = find(BATTERY_SYSTEM, REMAINING_CAPACITY)?;
-        match find(BATTERY_SYSTEM, FULL_CAPACITY) {
+        let (field, raw) = find(BATTERY_PAGE, REMAINING_CAPACITY)?;
+        match find(BATTERY_PAGE, FULL_CAPACITY) {
             Some((_, full)) if *full > 0 => Some(share(*raw, *full)),
             // 沒有滿電容量時，只有宣告為百分比的才看得懂
             _ if field.max <= 100 || (field.max == 255 && *raw <= 100) => scale(field, *raw),
@@ -121,8 +122,8 @@ pub fn interpret(snapshot: &Snapshot) -> Option<Reading> {
         }
     };
     let simple = |page, usage| find(page, usage).and_then(|(field, raw)| scale(field, *raw));
-    let percent = simple(BATTERY_SYSTEM, RELATIVE_CHARGE)
-        .or_else(|| simple(BATTERY_SYSTEM, ABSOLUTE_CHARGE))
+    let percent = simple(BATTERY_PAGE, RELATIVE_CHARGE)
+        .or_else(|| simple(BATTERY_PAGE, ABSOLUTE_CHARGE))
         .or_else(capacity)
         .or_else(|| simple(DEVICE_CONTROLS, 0x20))
         .or_else(|| simple(DIGITIZER, 0x3B))?;

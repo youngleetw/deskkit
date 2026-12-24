@@ -2610,6 +2610,8 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
+        // 「嘗試讀取未實測的裝置」還沒有設定項目，一律關閉
+        ..TelemetryWorkerConfig::default()
     })
 }
 
@@ -7223,7 +7225,7 @@ fn execute_host_actions(
                         // 下一批遙測就是結果，由小工具自己判斷完成
                         "devices/refresh" => needs_telemetry_refresh = true,
                         "devices/copy-report" => {
-                            let devs = deskkit_telemetry::collect_wireless_batteries();
+                            let devs = deskkit_telemetry::last_wireless_batteries();
                             let report = if devs.is_empty() {
                                 "DeskKit Wireless Device Report: 未偵測到回報電量的無線裝置"
                                     .to_string()

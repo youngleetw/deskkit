@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use deskkit_common::{
     AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot, GpuSnapshot,
     MaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot, PerformanceBatch, SystemSnapshot,
-    WirelessDeviceBattery,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
@@ -60,6 +59,7 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::GetActiveProcessorCount;
 use windows::core::{Interface, PCWSTR, w};
 
+use crate::WirelessCollector;
 use crate::hub::TelemetryProvider;
 use crate::perf_collectors::PerformanceCollectors;
 
@@ -712,7 +712,9 @@ pub struct WindowsTelemetryProvider {
     logical_cores: u16,
     net_baseline: NetworkBaseline,
     battery_health_cache: Option<(Instant, BatteryHealthData)>,
-    wireless_battery_cache: Option<(Instant, Vec<WirelessDeviceBattery>)>,
+    wireless: WirelessCollector,
+    /// 已經寫入批次的無線電量結果編號
+    wireless_seen: u64,
     audio_enumerator: Option<IMMDeviceEnumerator>,
     audio_endpoint: Option<IAudioEndpointVolume>,
     /// 快取 `audio_endpoint` 時的 [`crate::audio_mixer::default_output_generation`]
@@ -731,6 +733,12 @@ impl WindowsTelemetryProvider {
     /// 初始化 Windows 系統遙測採集器。
     #[must_use]
     pub fn new() -> Self {
+        Self::with_wireless(WirelessCollector::default())
+    }
+
+    /// 使用既有的無線電量採集器（重建其他採集器時不中斷它）。
+    #[must_use]
+    pub fn with_wireless(wireless: WirelessCollector) -> Self {
         // SAFETY: `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)` 為純查詢 Win32 API；Core Audio COM 枚舉器於背景執行緒一次建立並複用。
         let (logical_cores, audio_enumerator) = unsafe {
             let count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -745,17 +753,13 @@ impl WindowsTelemetryProvider {
             logical_cores,
             net_baseline: NetworkBaseline::default(),
             battery_health_cache: None,
-            wireless_battery_cache: None,
+            wireless,
+            wireless_seen: 0,
             audio_enumerator,
             audio_endpoint: None,
             audio_generation: 0,
             performance: PerformanceCollectors::new(logical_cores),
         }
-    }
-
-    /// 清除無線週邊電量 60 秒快取（供系統休眠喚醒或裝置插拔事件觸發即時重掃）。
-    pub fn refresh_wireless_now(&mut self) {
-        self.wireless_battery_cache = None;
     }
 }
 
@@ -1040,20 +1044,17 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 
     fn sample_wireless_devices(&mut self, batch: &mut MaskedTelemetryBatch) {
-        let fresh = self
-            .wireless_battery_cache
-            .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60));
-        let devices = if fresh {
-            self.wireless_battery_cache
-                .as_ref()
-                .map_or_else(Vec::new, |(_, cached)| cached.clone())
-        } else {
-            let queried = crate::wireless_battery::collect_wireless_batteries();
-            self.wireless_battery_cache = Some((Instant::now(), queried.clone()));
-            queried
+        self.wireless.request();
+        self.poll_wireless_devices(batch);
+    }
+
+    fn poll_wireless_devices(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {
+        let Some((round, devices)) = self.wireless.newer_than(self.wireless_seen) else {
+            return false;
         };
+        self.wireless_seen = round;
         batch.wireless_devices = Some(devices);
+        true
     }
 
     fn sample_gpu(&mut self, batch: &mut MaskedTelemetryBatch) {
