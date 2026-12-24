@@ -573,6 +573,30 @@ fn overview_uses_one_naming_style() {
     }
 }
 
+/// 直條與橫條的小圓環都寫百分號；橫條滿的時候放不下，只有這時省略。
+#[test]
+fn small_rings_all_carry_the_percent_sign() {
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        let values = |pct: f32| -> Vec<String> {
+            let nodes = flat(&fed("mode=overview\nchart_style=rings", pct), size);
+            nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::RingGauge { value_text, .. } => Some(value_text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let shown = values(40.0);
+        assert!(
+            shown.len() >= 2 && shown.iter().all(|v| v.ends_with('%')),
+            "{shown:?}"
+        );
+        let full = values(100.0);
+        assert_eq!(full[0] == "100", size == WidgetSize::Short2x1, "{full:?}");
+    }
+}
+
 /// 剛啟動時處理器榜單為空：保留前一份，不閃成空白。
 #[test]
 fn an_empty_cpu_ranking_keeps_the_previous_one() {

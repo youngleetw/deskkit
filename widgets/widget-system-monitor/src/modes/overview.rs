@@ -569,8 +569,13 @@ impl Overview {
                 let rings = metrics
                     .iter()
                     .map(|m| {
-                        // 圓環內徑放不下「100%」：只寫數字，圓環本身就是百分比
-                        let value = format!("{:.0}", m.pct);
+                        // 內徑放得下「99%」；滿的時候才省略單位
+                        let value = percent(m.pct);
+                        let value = if value == "100%" {
+                            "100".to_string()
+                        } else {
+                            value
+                        };
                         let name = centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary);
                         fixed_column(36.0, 1.0, vec![self.valued_ring(m, value, 36.0), name])
                     })

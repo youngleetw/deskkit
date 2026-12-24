@@ -3323,7 +3323,9 @@ unsafe fn draw_radial_gauge(
         .map_or_else(|| (avail * 0.092).clamp(5.0, 12.0), |w| w.clamp(3.0, 18.0));
     let radius = ((avail - stroke_w) * 0.5 - 1.0).max(14.0);
     // 圓環內可容納文字的寬度與基準字級（支援小工具指定，預設約直徑 22%，FP-162）
-    let inner_width = (2.0 * (radius - stroke_w * 0.5) - 10.0).max(16.0);
+    // 40 DIP 以下的小圓環留白少一些，才放得下「40%」
+    let inner_margin = if avail <= 40.0 { 6.0 } else { 10.0 };
+    let inner_width = (2.0 * (radius - stroke_w * 0.5) - inner_margin).max(16.0);
     let value_font = value_font_size.filter(|s| s.is_finite()).map_or_else(
         || (avail * 0.22).clamp(13.0, 42.0),
         |s| s.clamp(deskkit_common::design::FONT_CAPTION_MIN_DIP, 56.0),
