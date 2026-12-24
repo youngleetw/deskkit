@@ -149,6 +149,12 @@ impl History {
         self.visible.set(visible_slots(size));
     }
 
+    /// 大尺寸裡的窄圖不必擠進 45 點：改畫最近 `slots` 格。同一個版面每次都給相同的值，
+    /// 點數才固定；要在讀取峰值、涵蓋時間與 [`Self::points`] 之前呼叫。
+    pub fn show_last(&self, slots: usize) {
+        self.visible.set(slots.clamp(2, MAX_SLOTS));
+    }
+
     /// 是否還沒有任何讀數。
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
@@ -177,8 +183,24 @@ impl History {
     }
 
     /// 畫面上這段期間的最高讀數（%），含同一格內被後續讀數蓋過的高點。
+    ///
+    /// 呼叫即表示這個版面寫出由走勢算出的數字，走勢改變時要重繪。
     pub fn peak(&self) -> f32 {
+        self.drawn.set(true);
         self.shown().map(|s| s.max).fold(0.0, f32::max)
+    }
+
+    /// 畫面上這段期間的平均（%，整數）；與 [`Self::peak`] 一樣視為畫出走勢。
+    pub fn average(&self) -> f32 {
+        self.drawn.set(true);
+        let (sum, count) = self.shown().fold((0.0_f32, 0.0_f32), |(sum, count), s| {
+            (sum + s.last, count + 1.0)
+        });
+        if count > 0.0 {
+            (sum / count).round()
+        } else {
+            0.0
+        }
     }
 
     /// 標籤上的涵蓋秒數；兩分鐘以上只算到整分鐘。
@@ -367,6 +389,21 @@ mod tests {
         assert!(!history.record(START + 146_000, 12.0));
         history.begin_frame(WidgetSize::Large4x4);
         assert!(!history.record(START + 147_000, 50.0), "版面沒有畫走勢");
+    }
+
+    /// 平均只計看得到的讀數，補的點不算；只寫出平均或峰值的版面同樣要隨走勢重繪。
+    #[test]
+    fn averages_ignore_padding_and_keep_the_card_live() {
+        let mut history = History::seconds();
+        for (second, pct) in (0..4_u64).zip([90.0, 20.0, 30.0, 40.0]) {
+            history.record(START + second * 1_000, pct);
+        }
+        history.begin_frame(WidgetSize::Large4x4);
+        assert!((history.average() - 45.0).abs() < f32::EPSILON);
+        assert!(history.record(START + 3_250, 60.0), "平均會跟著變");
+        history.show_last(2);
+        assert!((history.average() - 45.0).abs() < f32::EPSILON);
+        assert_eq!(history.points().len(), 2);
     }
 
     #[test]

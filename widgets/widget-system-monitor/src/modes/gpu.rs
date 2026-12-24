@@ -8,13 +8,15 @@ use deskkit_sdk::{
     UiNode, WidgetSize, known_pct,
 };
 
-use crate::history::{History, Presence};
+use crate::history::{History, Presence, visible_slots};
 use crate::shared::{
-    Blank, LABEL_SIZE, Levels, card, celsius, chart, display_bytes, empty_card, fixed_column,
-    flex_column, format_bytes, format_pair, header, hero, meter, note, percent, ratio_of,
-    read_bool, read_threshold, ring, short_adapter_name, split_card, stack, stat_row, text, title,
-    trend_block, whole_pct,
+    Blank, Fact, LABEL_SIZE, LARGE_HERO, Levels, card, celsius, chart, display_bytes, empty_card,
+    fact_rows, fixed_column, flex_column, format_bytes, format_pair, hero, line_meter, meter, note,
+    percent, plain_trend, ratio_of, read_bool, read_threshold, ring, ring_summary, row, section,
+    section_card, section_column, short_adapter_name, side_column, split_card, stack, stat_row,
+    summary, text, title, trend_block, whole_pct,
 };
+use crate::slim::{Look, Slim};
 
 const HEADING: &str = "顯示卡";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub struct Gpu {
     show_temperature: bool,
     detail: Option<GpuDetailSnapshot>,
     history: History,
+    /// 視訊記憶體的佔用（專用記憶體；內建顯示卡為共用記憶體）
+    memory_history: History,
     presence: Presence,
     /// 這一批資料是否附有顯示卡細項
     arrived: bool,
@@ -46,6 +50,7 @@ impl Default for Gpu {
             show_temperature: true,
             detail: None,
             history: History::seconds(),
+            memory_history: History::seconds(),
             presence: Presence::default(),
             arrived: false,
             missing: false,
@@ -75,24 +80,43 @@ fn engine_name(kind: &str) -> String {
     known.to_string()
 }
 
+/// 最忙的幾個引擎，一個一行；總覽只看顯示卡時也使用。
+#[must_use]
+pub fn engine_lines(engines: &[GpuEngineUsage], limit: usize, levels: Levels) -> Vec<UiNode> {
+    engines
+        .iter()
+        .take(limit)
+        .map(|e| {
+            line_meter(
+                note(engine_name(&e.kind)),
+                percent(e.utilization_pct),
+                e.utilization_pct / 100.0,
+                levels.color(e.utilization_pct),
+                (62.0, 34.0),
+            )
+        })
+        .collect()
+}
+
+/// 最忙的幾個引擎，只有名稱與數值；窄欄使用。
+#[must_use]
+pub fn engine_rows(engines: &[GpuEngineUsage], limit: usize) -> Vec<UiNode> {
+    engines
+        .iter()
+        .take(limit)
+        .map(|e| {
+            stat_row(
+                &engine_name(&e.kind),
+                percent(e.utilization_pct),
+                LABEL_SIZE,
+            )
+        })
+        .collect()
+}
+
 /// 整體負載：最忙碌引擎的使用率（與工作管理員總覽一致）；讀不到任何引擎時為 `None`。
 fn overall_pct(d: &GpuDetailSnapshot) -> Option<f32> {
     d.engines.first().and_then(|e| known_pct(e.utilization_pct))
-}
-
-/// 焦點數字以外值得列出的引擎（至多兩類）：依序為 3D、視訊解碼，再依使用率補足。
-fn other_engines(d: &GpuDetailSnapshot) -> Vec<&GpuEngineUsage> {
-    let rest = d.engines.get(1..).unwrap_or_default();
-    let preferred = ["3d", "videodecode"]
-        .into_iter()
-        .filter_map(|kind| rest.iter().find(|e| e.kind.eq_ignore_ascii_case(kind)));
-    let mut picked: Vec<&GpuEngineUsage> = Vec::with_capacity(2);
-    for engine in preferred.chain(rest.iter()) {
-        if picked.len() < 2 && !picked.iter().any(|p| p.kind == engine.kind) {
-            picked.push(engine);
-        }
-    }
-    picked
 }
 
 impl Gpu {
@@ -136,6 +160,7 @@ impl Gpu {
         self.missing = missing;
         if missing && self.detail.take().is_some() {
             self.history.clear();
+            self.memory_history.clear();
         }
         changed
     }
@@ -157,7 +182,12 @@ impl Gpu {
             .temperature_c
             .filter(|c| self.show_temperature && c.is_finite())
             .map(f32::round);
-        let scrolled = overall_pct(&next).is_some_and(|pct| self.history.record(self.now_ms, pct));
+        let mut scrolled =
+            overall_pct(&next).is_some_and(|pct| self.history.record(self.now_ms, pct));
+        if let Some((_, used, total)) = Self::memory_pools(&next).first() {
+            let pct = whole_pct(ratio_of(*used, *total) * 100.0);
+            scrolled |= self.memory_history.record(self.now_ms, pct);
+        }
         let changed = self.detail.as_ref() != Some(&next);
         self.detail = Some(next);
         changed || scrolled
@@ -227,13 +257,6 @@ impl Gpu {
             .map(|(_, used, total)| format!("記憶體 {}", format_pair(*used, *total)))
     }
 
-    fn engine_rows(d: &GpuDetailSnapshot, size: f32) -> Vec<UiNode> {
-        other_engines(d)
-            .into_iter()
-            .map(|e| stat_row(&engine_name(&e.kind), percent(e.utilization_pct), size))
-            .collect()
-    }
-
     fn trend(&self, color: SemanticColor) -> UiNode {
         trend_block("", &self.history, color, 3)
     }
@@ -242,6 +265,7 @@ impl Gpu {
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         self.history.begin_frame(size);
+        self.memory_history.begin_frame(size);
         let Some(d) = &self.detail else {
             let message = if self.missing {
                 "未偵測到顯示卡"
@@ -257,29 +281,12 @@ impl Gpu {
         };
         let load = overall_pct(d);
         let pct = load.unwrap_or(0.0);
-        let load_text = load.map_or_else(|| "--".to_string(), percent);
         let color = self.levels().color(pct);
-        let name = short_adapter_name(&d.adapter_name);
-        let focus = |number_size: f32, ring_size: Option<f32>| match self.style {
-            Style::Trend => hero(
-                load_text.clone(),
-                number_size,
-                self.levels().text_color(pct),
-            ),
-            Style::Ring => {
-                let ring = ring("", pct, load_text.clone(), color);
-                match ring_size {
-                    Some(size) => ring.with_value_font_size(size),
-                    None => ring,
-                }
-            }
-        };
         match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => {
-                let mut children = vec![title(name), focus(34.0, None)];
+            WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => self.render_slim(size, d),
+            WidgetSize::Small2x2 => {
+                let name = short_adapter_name(&d.adapter_name);
+                let mut children = vec![title(name), self.focus(d, 34.0)];
                 let memory = Self::memory_note(d).or_else(|| self.status(d));
                 if self.style == Style::Ring {
                     children.extend(memory.map(|t| {
@@ -291,54 +298,328 @@ impl Gpu {
                 }
                 card(3.0, children)
             }
-            WidgetSize::Medium4x2 => self.render_medium(d, name, color, focus(40.0, None)),
-            WidgetSize::Large4x4 => {
-                let mut children = vec![header(name, self.status(d)), focus(46.0, Some(34.0))];
-                if self.style == Style::Trend {
-                    children.push(self.trend(color));
-                }
-                let mut details = Self::engine_rows(d, LABEL_SIZE);
-                details.extend(self.meters(d, 2));
-                if !details.is_empty() {
-                    children.push(UiNode::divider());
-                    children.push(stack(7.0, details));
-                }
-                card(8.0, children)
+            WidgetSize::Medium4x2 => {
+                let name = short_adapter_name(&d.adapter_name);
+                self.render_medium(d, name, color, self.focus(d, 40.0))
             }
-            WidgetSize::XLarge6x4 => {
-                let mut left = vec![title(name), focus(54.0, Some(36.0))];
-                left.extend(self.status(d).map(|t| {
+            WidgetSize::Tall2x4 => self.render_tall(d, color),
+            WidgetSize::Large4x4 => self.render_large(d, color),
+            WidgetSize::XLarge6x4 => match self.style {
+                Style::Trend => self.wide_trend(d, color),
+                Style::Ring => self.wide_ring(d, color),
+            },
+        }
+    }
+
+    /// 整體負載：走勢風格為大數字，圓環風格為圓環。
+    fn focus(&self, d: &GpuDetailSnapshot, number_size: f32) -> UiNode {
+        let load = overall_pct(d);
+        let pct = load.unwrap_or(0.0);
+        let value = load.map_or_else(|| "--".to_string(), percent);
+        match self.style {
+            Style::Trend => hero(value, number_size, self.levels().text_color(pct)),
+            Style::Ring => ring("", pct, value, self.levels().color(pct)),
+        }
+    }
+
+    fn render_slim(&self, size: WidgetSize, d: &GpuDetailSnapshot) -> UiNode {
+        let used = Self::memory_pools(d)
+            .first()
+            .map(|(_, used, _)| format_bytes(*used));
+        Slim {
+            name: HEADING,
+            pct: overall_pct(d),
+            levels: self.levels(),
+            details: self.temperature(d).into_iter().chain(used).collect(),
+            history: &self.history,
+        }
+        .render(
+            size,
+            match self.style {
+                Style::Trend => Look::Trend,
+                Style::Ring => Look::Ring,
+            },
+        )
+    }
+
+    /// 細節，重要的在前；沒有資料的項目不出現。
+    fn facts(&self, d: &GpuDetailSnapshot) -> Vec<Fact> {
+        let mut facts: Vec<Fact> = Vec::with_capacity(6);
+        facts.extend(self.temperature(d).map(|t| ("溫度", t)));
+        facts.extend(d.engines.first().map(|e| ("最忙", engine_name(&e.kind))));
+        if !self.history.is_empty() {
+            facts.push(("平均", percent(self.history.average())));
+            facts.push(("峰值", percent(self.history.peak())));
+        }
+        facts
+    }
+
+    /// 視訊記憶體的細節：已用、可用與總量。
+    fn pool_facts(used: u64, total: u64) -> Vec<Fact> {
+        vec![
+            ("已使用", format_bytes(used)),
+            ("可用", format_bytes(total.saturating_sub(used))),
+            ("總量", format_bytes(total)),
+        ]
+    }
+
+    /// 各類引擎一類一行，依使用率由高至低。
+    fn engine_lines(&self, d: &GpuDetailSnapshot, limit: usize) -> Vec<UiNode> {
+        engine_lines(&d.engines, limit, self.levels())
+    }
+
+    /// 專用與共用記憶體，一種一行。
+    fn pool_lines(&self, d: &GpuDetailSnapshot) -> Vec<UiNode> {
+        Self::memory_pools(d)
+            .into_iter()
+            .map(|(label, used, total)| {
+                let ratio = ratio_of(used, total);
+                line_meter(
+                    note(label),
+                    format_pair(used, total),
+                    ratio,
+                    self.levels().color(ratio * 100.0),
+                    (62.0, 88.0),
+                )
+            })
+            .collect()
+    }
+
+    /// 有內容才成為一個區塊。
+    fn block(heading: Option<&str>, mut lines: Vec<UiNode>) -> Option<UiNode> {
+        if lines.is_empty() {
+            return None;
+        }
+        if let Some(heading) = heading {
+            lines.insert(0, section(heading));
+        }
+        Some(stack(2.0, lines))
+    }
+
+    fn memory_color(&self, d: &GpuDetailSnapshot) -> SemanticColor {
+        Self::memory_pools(d)
+            .first()
+            .map_or(SemanticColor::Accent, |(_, used, total)| {
+                self.levels().color(ratio_of(*used, *total) * 100.0)
+            })
+    }
+
+    /// 2×4：負載、引擎與記憶體由上而下。
+    fn render_tall(&self, d: &GpuDetailSnapshot, color: SemanticColor) -> UiNode {
+        let name = title(short_adapter_name(&d.adapter_name));
+        let mut facts = self.facts(d);
+        let mut blocks = Vec::with_capacity(4);
+        if self.style == Style::Trend {
+            blocks.push(stack(
+                2.0,
+                vec![
+                    name,
+                    self.focus(d, LARGE_HERO),
+                    plain_trend("", &self.history, color),
+                ],
+            ));
+            facts.truncate(1);
+        } else {
+            blocks.push(stack(6.0, vec![name, self.focus(d, 0.0)]));
+        }
+        // 圓環風格列出溫度、平均與峰值；走勢風格把高度留給曲線
+        facts.retain(|(label, _)| *label != "最忙");
+        let mut rows = fact_rows(facts);
+        rows.extend(engine_rows(&d.engines, 3));
+        blocks.extend(Self::block(None, rows));
+        let pools = Self::memory_pools(d)
+            .into_iter()
+            .map(|(label, used, total)| {
+                let ratio = ratio_of(used, total);
+                meter(
+                    label,
+                    format_bytes(used),
+                    ratio,
+                    self.levels().color(ratio * 100.0),
+                    LABEL_SIZE,
+                )
+            })
+            .collect();
+        blocks.extend(Self::block(None, pools));
+        section_card(blocks)
+    }
+
+    fn render_large(&self, d: &GpuDetailSnapshot, color: SemanticColor) -> UiNode {
+        let name = title(short_adapter_name(&d.adapter_name));
+        let mut facts = self.facts(d);
+        let mut blocks = Vec::with_capacity(4);
+        if self.style == Style::Trend {
+            facts.truncate(3);
+            blocks.push(summary(name, self.focus(d, LARGE_HERO), facts));
+            blocks.push(self.trend(color));
+        } else {
+            // 最忙的引擎就是引擎清單的第一行
+            facts.retain(|(label, _)| !matches!(*label, "最忙" | "平均"));
+            facts.extend(
+                Self::memory_pools(d)
+                    .into_iter()
+                    .map(|(label, used, _)| (label, format_bytes(used))),
+            );
+            blocks.push(stack(8.0, vec![name, self.two_rings(d, facts)]));
+            blocks.push(self.two_trends(d, color));
+        }
+        if self.style == Style::Trend {
+            blocks.extend(Self::block(Some("引擎"), self.engine_lines(d, 3)));
+            blocks.extend(Self::block(None, self.pool_lines(d)));
+        } else {
+            blocks.extend(Self::block(Some("引擎"), self.engine_lines(d, 4)));
+        }
+        section_card(blocks)
+    }
+
+    /// 負載與視訊記憶體各一個圓環，細節在右。
+    fn two_rings(&self, d: &GpuDetailSnapshot, facts: Vec<Fact>) -> UiNode {
+        let Some((_, used, total)) = Self::memory_pools(d).first().copied() else {
+            return ring_summary(self.focus(d, 0.0), facts);
+        };
+        let pct = whole_pct(ratio_of(used, total) * 100.0);
+        let captioned = |ring: UiNode, label: &str| {
+            fixed_column(
+                76.0,
+                2.0,
+                vec![
+                    ring,
                     text(
-                        if self.style == Style::Ring {
-                            format!("[center]{t}")
-                        } else {
-                            t
-                        },
-                        13.0,
+                        format!("[center]{label}"),
+                        LABEL_SIZE,
                         400,
                         SemanticColor::Secondary,
-                    )
-                }));
-                if self.style == Style::Trend {
-                    left.push(UiNode::Spacer);
-                }
-                left.extend(self.meters(d, 2));
-                let mut right = vec![self.trend(color)];
-                let engines = Self::engine_rows(d, 13.0);
-                if !engines.is_empty() {
-                    right.push(UiNode::divider());
-                    right.push(stack(9.0, engines));
-                }
-                split_card(
-                    18.0,
-                    vec![
-                        fixed_column(186.0, 8.0, left),
-                        UiNode::v_divider(),
-                        flex_column(12.0, right),
-                    ],
-                )
-            }
+                    ),
+                ],
+            )
+        };
+        let memory = ring("", pct, percent(pct), self.levels().color(pct));
+        row(
+            16.0,
+            vec![
+                captioned(self.focus(d, 0.0), "負載"),
+                captioned(memory, "記憶體"),
+                flex_column(4.0, fact_rows(facts)),
+            ],
+        )
+    }
+
+    /// 負載與視訊記憶體的走勢並排；沒有記憶體資料時只有負載。
+    fn two_trends(&self, d: &GpuDetailSnapshot, color: SemanticColor) -> UiNode {
+        if Self::memory_pools(d).is_empty() {
+            return self.trend(color);
         }
+        let slots = visible_slots(WidgetSize::Small2x2);
+        self.history.show_last(slots);
+        self.memory_history.show_last(slots);
+        row(
+            16.0,
+            vec![
+                flex_column(0.0, vec![plain_trend("負載 · ", &self.history, color)]),
+                flex_column(
+                    0.0,
+                    vec![plain_trend(
+                        "記憶體 · ",
+                        &self.memory_history,
+                        self.memory_color(d),
+                    )],
+                ),
+            ],
+        )
+    }
+
+    /// 6×4 走勢：左欄為負載、細節與記憶體，右欄為負載與記憶體的走勢及各引擎。
+    fn wide_trend(&self, d: &GpuDetailSnapshot, color: SemanticColor) -> UiNode {
+        let left = side_column(
+            stack(
+                0.0,
+                vec![
+                    title(short_adapter_name(&d.adapter_name)),
+                    self.focus(d, LARGE_HERO),
+                ],
+            ),
+            self.facts(d),
+            Self::block(None, self.meters(d, 2)),
+        );
+        let mut right = vec![trend_block("負載 · ", &self.history, color, 3)];
+        if !Self::memory_pools(d).is_empty() {
+            right.push(trend_block(
+                "記憶體 · ",
+                &self.memory_history,
+                self.memory_color(d),
+                2,
+            ));
+        }
+        right.extend(Self::block(Some("引擎"), self.engine_lines(d, 4)));
+        split_card(
+            16.0,
+            vec![
+                left.with_width(170.0),
+                UiNode::v_divider(),
+                section_column(right).with_flex_share(1.0),
+            ],
+        )
+    }
+
+    /// 6×4 圓環：左半是負載與引擎，右半是視訊記憶體，兩邊排法相同。
+    fn wide_ring(&self, d: &GpuDetailSnapshot, color: SemanticColor) -> UiNode {
+        let Some((label, used, total)) = Self::memory_pools(d).first().copied() else {
+            // 不知道記憶體容量時沒有右半邊可排
+            return self.wide_trend(d, color);
+        };
+        let slots = visible_slots(WidgetSize::Medium4x2);
+        self.history.show_last(slots);
+        self.memory_history.show_last(slots);
+        let mut left = vec![
+            stack(
+                8.0,
+                vec![
+                    title(short_adapter_name(&d.adapter_name)),
+                    ring_summary(self.focus(d, 0.0), self.facts(d)),
+                ],
+            ),
+            trend_block("負載 · ", &self.history, color, 2),
+        ];
+        left.extend(Self::block(None, self.engine_lines(d, 4)));
+        let left = section_column(left);
+        let pct = whole_pct(ratio_of(used, total) * 100.0);
+        let memory_ring = ring("", pct, percent(pct), self.levels().color(pct));
+        let mut right = vec![
+            stack(
+                8.0,
+                vec![
+                    title(label),
+                    ring_summary(memory_ring, Self::pool_facts(used, total)),
+                ],
+            ),
+            trend_block("記憶體 · ", &self.memory_history, self.memory_color(d), 2),
+        ];
+        let others: Vec<UiNode> = Self::memory_pools(d)
+            .into_iter()
+            .skip(1)
+            .flat_map(|(label, used, total)| {
+                let ratio = ratio_of(used, total);
+                [
+                    meter(
+                        label,
+                        format_pair(used, total),
+                        ratio,
+                        self.levels().color(ratio * 100.0),
+                        LABEL_SIZE,
+                    ),
+                    stat_row("可用", format_bytes(total.saturating_sub(used)), LABEL_SIZE),
+                ]
+            })
+            .collect();
+        right.extend(Self::block(None, others));
+        split_card(
+            16.0,
+            vec![
+                left.with_flex_share(1.0),
+                UiNode::v_divider(),
+                section_column(right).with_flex_share(1.0),
+            ],
+        )
     }
 
     fn render_medium(
@@ -391,13 +672,6 @@ impl Gpu {
 mod tests {
     use super::*;
 
-    fn engine(kind: &str, pct: f32) -> GpuEngineUsage {
-        GpuEngineUsage {
-            kind: kind.to_string(),
-            utilization_pct: pct,
-        }
-    }
-
     /// 驅動沒有回報任何引擎：負載是「--」，走勢也不記成 0。
     #[test]
     fn unknown_load_is_a_dash_and_leaves_the_trend_empty() {
@@ -426,23 +700,5 @@ mod tests {
         assert_eq!(engine_name("VideoDecode"), "視訊解碼");
         assert_eq!(engine_name("Compute_1"), "運算");
         assert_eq!(engine_name("Mystery"), "Mystery");
-    }
-
-    #[test]
-    fn other_engines_prefer_familiar_kinds_and_skip_the_busiest() {
-        let detail = GpuDetailSnapshot {
-            engines: vec![
-                engine("Compute_0", 90.0),
-                engine("Copy", 30.0),
-                engine("3D", 5.0),
-                engine("VideoDecode", 1.0),
-            ],
-            ..GpuDetailSnapshot::default()
-        };
-        let kinds: Vec<&str> = other_engines(&detail)
-            .iter()
-            .map(|e| e.kind.as_str())
-            .collect();
-        assert_eq!(kinds, ["3D", "VideoDecode"]);
     }
 }

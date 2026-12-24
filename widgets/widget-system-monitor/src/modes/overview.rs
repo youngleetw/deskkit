@@ -4,26 +4,37 @@
 
 use std::cell::Cell;
 
-use deskkit_sdk::{MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize};
-
-use crate::history::{History, Presence};
-use crate::shared::{
-    Blank, Levels, TITLE_SIZE, bar, caption, card, chart, clock, display_bytes, display_mhz,
-    empty_card, fixed_column, flex_column, format_pair, header, hero, meter, note, number, percent,
-    read_bool, read_threshold, ring, row, short_adapter_name, split_card, spread, stack, text,
-    title, trend_block, whole_pct,
+use deskkit_sdk::{
+    FONT_CAPTION_MIN_DIP, GpuEngineUsage, MaskedTelemetryBatch, PerformanceBatch, SemanticColor,
+    UiNode, WidgetSize,
 };
 
+use crate::history::{History, Presence, visible_slots};
+use crate::modes::gpu::{engine_lines, engine_rows};
+use crate::ranking::{Ranking, Shape, SortBy};
+use crate::shared::{
+    Blank, Fact, LABEL_SIZE, LARGE_HERO, Levels, SLIM_RING, TITLE_SIZE, bar, brief_model, card,
+    centered, chart, clock, display_bytes, display_mhz, empty_card, fact_rows, fixed_column,
+    flex_column, format_bytes, format_pair, header, hero, line_meter, meter, narrow_trend, note,
+    number, percent, plain_trend, ratio_of, read_bool, read_threshold, ring, ring_summary, row,
+    section, section_card, section_column, short_adapter_name, side_column, slim_card, split_card,
+    spread, stack, summary, text, title, trend_block, whole_pct,
+};
+use crate::slim::{Look, Slim};
+
+const HEADING: &str = "系統";
+const TOP_CPU: &str = "最耗 CPU";
+const TOP_RAM: &str = "最耗 RAM";
+/// 最多列出幾個顯示卡引擎。
+const MAX_ENGINES: usize = 4;
 /// 偏高負載起點（%）。
 const WARNING_PCT: f32 = 80.0;
 /// 4×2 曲線版面左側數值欄寬 (DIP)。
 const STATS_WIDTH: f32 = 92.0;
-/// 4×4 每列名稱與明細欄寬 (DIP)：容得下「5.25 GHz · 128 核心」。
+/// 4×2 單一指標左欄寬 (DIP)：容得下「5.25 GHz · 128 核心」。
 const INFO_WIDTH: f32 = 124.0;
-/// 6×4 每列名稱與明細欄寬 (DIP)。
-const WIDE_INFO_WIDTH: f32 = 140.0;
-/// 6×4 每列大數字欄寬 (DIP)：容得下 30 DIP 的「100%」。
-const VALUE_WIDTH: f32 = 84.0;
+/// 4×4 走勢每列左欄寬 (DIP)：容得下「127 / 128 GB」與「19.2 / 32.0 GB」。
+const ROW_INFO_WIDTH: f32 = 96.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shown {
@@ -31,6 +42,16 @@ enum Shown {
     Cpu,
     Gpu,
     Ram,
+}
+
+impl Metric<'_> {
+    fn long_detail(&self) -> String {
+        if self.long_detail.is_empty() {
+            self.detail.clone()
+        } else {
+            self.long_detail.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +65,14 @@ enum ChartStyle {
 struct Metric<'a> {
     /// 名稱：整個模式一律用 CPU／GPU／RAM
     name: &'static str,
-    /// 時脈、容量等明細
+    /// 時脈、容量等明細，不超過 96 DIP
     detail: String,
+    /// 寬的位置用的明細；空字串表示與 `detail` 相同
+    long_detail: String,
+    /// 同樣的明細拆成短句，每句不超過 68 DIP
+    short: Vec<String>,
+    /// 大尺寸列出的細節
+    facts: Vec<Fact>,
     pct: f32,
     history: &'a History,
 }
@@ -81,6 +108,12 @@ pub struct Overview {
     cpu_history: History,
     gpu_history: History,
     ram_history: History,
+    ranking: Ranking,
+    /// 視訊記憶體佔用的走勢
+    vram_history: History,
+    /// 顯示卡各引擎的使用率，忙碌的在前（只看顯示卡時列出）
+    engines: Vec<GpuEngineUsage>,
+    engines_drawn: Cell<bool>,
 }
 
 impl Default for Overview {
@@ -99,6 +132,10 @@ impl Default for Overview {
             cpu_history: History::seconds(),
             gpu_history: History::seconds(),
             ram_history: History::seconds(),
+            ranking: Ranking::default(),
+            vram_history: History::seconds(),
+            engines: Vec::new(),
+            engines_drawn: Cell::new(true),
         }
     }
 }
@@ -159,6 +196,25 @@ impl Overview {
         self.ram = None;
         self.gpu_presence = Presence::default();
         self.gpu_missing = false;
+        self.ranking.clear();
+        self.engines.clear();
+    }
+
+    /// 收下同一批的進階效能資料（程式排行）；回傳看得見的內容是否改變。
+    pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
+        let mut dirty = self.ranking.performance(batch);
+        if let Some(detail) = &batch.gpu_detail {
+            let mut next = detail.engines.clone();
+            next.truncate(MAX_ENGINES);
+            for engine in &mut next {
+                engine.utilization_pct = whole_pct(engine.utilization_pct);
+            }
+            if self.engines != next {
+                self.engines = next;
+                dirty |= self.engines_drawn.get();
+            }
+        }
+        dirty
     }
 
     /// 是否已有可顯示的讀數。
@@ -212,6 +268,11 @@ impl Overview {
                 adapter: gpu.adapter_name.clone(),
                 ..Reading::default()
             };
+            if next.total > 0 {
+                // 與負載同時記錄：捲動與改變都已由負載與用量判斷
+                let pct = whole_pct(ratio_of(next.used, next.total) * 100.0);
+                self.vram_history.record(now, pct);
+            }
             let on = shows(Shown::Gpu);
             update(&mut self.gpu, &mut self.gpu_history, next, on);
         }
@@ -233,6 +294,8 @@ impl Overview {
         }
         if missing && self.gpu.take().is_some() {
             self.gpu_history.clear();
+            self.vram_history.clear();
+            self.engines.clear();
         }
         dirty
     }
@@ -246,16 +309,27 @@ impl Overview {
 
     fn cpu_metric(&self) -> Option<Metric<'_>> {
         let cpu = self.cpu.as_ref()?;
-        let mut parts = Vec::with_capacity(2);
-        if self.show_freq {
-            parts.extend(clock(cpu.mhz));
-        }
+        let speed = clock(cpu.mhz).filter(|_| self.show_freq);
+        let count = (cpu.cores > 0).then(|| format!("{} 個邏輯處理器", cpu.cores));
+        let mut facts: Vec<Fact> = Vec::with_capacity(2);
+        facts.extend(speed.clone().map(|v| ("時脈", v)));
         if cpu.cores > 0 {
-            parts.push(format!("{} 核心", cpu.cores));
+            facts.push(("邏輯處理器", cpu.cores.to_string()));
         }
         Some(Metric {
             name: "CPU",
-            detail: parts.join(" · "),
+            // 窄的位置放不下處理器數量；不顯示時脈時改寫峰值，不留空行
+            detail: speed
+                .clone()
+                .unwrap_or_else(|| format!("峰值 {}", percent(self.cpu_history.peak()))),
+            long_detail: speed
+                .iter()
+                .cloned()
+                .chain(count)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            short: speed.into_iter().collect(),
+            facts,
             pct: cpu.pct,
             history: &self.cpu_history,
         })
@@ -263,13 +337,28 @@ impl Overview {
 
     fn gpu_metric(&self) -> Option<Metric<'_>> {
         let gpu = self.gpu.as_ref()?;
+        let model = short_adapter_name(&gpu.adapter);
+        let known_model = (model != "顯示卡").then_some(model);
+        let (detail, short, mut facts) = if gpu.total > 0 {
+            (
+                format_pair(gpu.used, gpu.total),
+                vec![
+                    format_bytes(gpu.used),
+                    format!("共 {}", format_bytes(gpu.total)),
+                ],
+                vec![("VRAM", format_pair(gpu.used, gpu.total))],
+            )
+        } else {
+            let name = known_model.clone().unwrap_or_default();
+            (name.clone(), vec![name], Vec::new())
+        };
+        facts.extend(known_model.map(|name| ("型號", brief_model(&name))));
         Some(Metric {
             name: "GPU",
-            detail: if gpu.total > 0 {
-                format_pair(gpu.used, gpu.total)
-            } else {
-                short_adapter_name(&gpu.adapter)
-            },
+            detail,
+            long_detail: String::new(),
+            short: short.into_iter().filter(|t| !t.is_empty()).collect(),
+            facts,
             pct: gpu.pct,
             history: &self.gpu_history,
         })
@@ -277,12 +366,31 @@ impl Overview {
 
     fn ram_metric(&self) -> Option<Metric<'_>> {
         let ram = self.ram.as_ref()?;
+        let known = ram.total > 0;
+        let free = ram.total.saturating_sub(ram.used);
         Some(Metric {
             name: "RAM",
-            detail: if ram.total > 0 {
+            detail: if known {
                 format_pair(ram.used, ram.total)
             } else {
                 String::new()
+            },
+            long_detail: String::new(),
+            short: if known {
+                vec![
+                    format_bytes(ram.used),
+                    format!("共 {}", format_bytes(ram.total)),
+                ]
+            } else {
+                Vec::new()
+            },
+            facts: if known {
+                vec![
+                    ("用量", format_pair(ram.used, ram.total)),
+                    ("可用", format_bytes(free)),
+                ]
+            } else {
+                Vec::new()
             },
             pct: ram.pct,
             history: &self.ram_history,
@@ -292,14 +400,22 @@ impl Overview {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
-        for history in [&self.cpu_history, &self.gpu_history, &self.ram_history] {
+        for history in [
+            &self.cpu_history,
+            &self.gpu_history,
+            &self.vram_history,
+            &self.ram_history,
+        ] {
             history.begin_frame(size);
         }
-        self.details_drawn.set(
-            self.shown != Shown::All
-                || matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4)
-                || (size == WidgetSize::Medium4x2 && self.style == ChartStyle::Bars),
-        );
+        self.ranking.begin_frame();
+        self.engines_drawn.set(false);
+        self.details_drawn.set(match size {
+            _ if self.shown != Shown::All => true,
+            WidgetSize::Narrow1x2 | WidgetSize::Short2x1 | WidgetSize::Small2x2 => false,
+            WidgetSize::Medium4x2 => self.style == ChartStyle::Bars,
+            WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => true,
+        });
         let (heading, metric) = match self.shown {
             Shown::All => {
                 let metrics: Vec<Metric> =
@@ -334,7 +450,7 @@ impl Overview {
             ChartStyle::Bars => Blank::Tracks(names),
             ChartStyle::Trend => Blank::Chart(names),
         };
-        empty_card(size, "系統", waiting, blank)
+        empty_card(size, HEADING, waiting, blank)
     }
 
     /// 只看一項、而那一項沒有資料時的骨架。
@@ -360,20 +476,11 @@ impl Overview {
 
     fn render_all(&self, size: WidgetSize, metrics: &[Metric]) -> UiNode {
         match (size, self.style) {
-            (
-                WidgetSize::Small2x2
-                | WidgetSize::Narrow1x2
-                | WidgetSize::Short2x1
-                | WidgetSize::Tall2x4,
-                ChartStyle::Trend,
-            ) => self.small_trend(metrics),
-            (
-                WidgetSize::Small2x2
-                | WidgetSize::Narrow1x2
-                | WidgetSize::Short2x1
-                | WidgetSize::Tall2x4,
-                _,
-            ) => {
+            (WidgetSize::Narrow1x2, _) => self.narrow_all(metrics),
+            (WidgetSize::Short2x1, _) => self.short_all(metrics),
+            (WidgetSize::Small2x2, ChartStyle::Trend) => self.small_trend(metrics),
+            (WidgetSize::Small2x2, ChartStyle::Rings) => self.small_rings(metrics),
+            (WidgetSize::Small2x2, ChartStyle::Bars) => {
                 let text_size = if metrics.len() > 2 { TITLE_SIZE } else { 15.0 };
                 let rows = metrics
                     .iter()
@@ -397,23 +504,239 @@ impl Overview {
                 card(0.0, Self::balanced(rows, metrics.len()))
             }
             (WidgetSize::Medium4x2, ChartStyle::Trend) => self.medium_trend(metrics),
+            (WidgetSize::Tall2x4, _) => self.tall_all(metrics),
             (WidgetSize::Large4x4, ChartStyle::Rings) => self.large_rings(metrics),
-            (WidgetSize::Large4x4, ChartStyle::Bars) => {
-                Self::metric_rows(metrics, |m| self.large_bar_row(m))
+            (WidgetSize::Large4x4, ChartStyle::Bars) => self.large_bars(metrics),
+            (WidgetSize::Large4x4, ChartStyle::Trend) => self.large_trends(metrics),
+            (WidgetSize::XLarge6x4, ChartStyle::Rings) => self.wide_rings(metrics),
+            (WidgetSize::XLarge6x4, ChartStyle::Bars) => self.wide_bars(metrics),
+            (WidgetSize::XLarge6x4, ChartStyle::Trend) => self.wide_trends(metrics),
+        }
+    }
+
+    /// 只有名稱的小圓環：數值寫在旁邊或下方。
+    fn named_ring(&self, m: &Metric, diameter: f32) -> UiNode {
+        ring("", m.pct, m.name.to_string(), self.levels().color(m.pct))
+            .with_value_font_size(FONT_CAPTION_MIN_DIP)
+            // 線細一些，三個字母才不會碰到圓環
+            .with_stroke_width(if diameter < 40.0 { 3.0 } else { 4.0 })
+            .with_width(diameter)
+    }
+
+    /// 直條放兩項：第一項與記憶體（清單的最後一項）。
+    fn narrow_all(&self, metrics: &[Metric]) -> UiNode {
+        let block = |m: &Metric| {
+            let value = centered(percent(m.pct), 17.0, 600, self.levels().text_color(m.pct));
+            let name = centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary);
+            match self.style {
+                ChartStyle::Rings => vec![
+                    row(
+                        0.0,
+                        vec![UiNode::Spacer, self.named_ring(m, 42.0), UiNode::Spacer],
+                    ),
+                    value,
+                ],
+                ChartStyle::Bars => vec![name, value, self.metric_bar(m)],
+                ChartStyle::Trend => vec![name, value],
             }
-            (WidgetSize::Large4x4, ChartStyle::Trend) => Self::metric_rows(metrics, |m| {
+        };
+        let Some((first, rest)) = metrics.split_first() else {
+            return self.empty_all(WidgetSize::Narrow1x2, deskkit_sdk::NO_DATA_TEXT);
+        };
+        let last = rest.last().map(block);
+        if self.style == ChartStyle::Trend {
+            return narrow_trend(
+                block(first),
+                chart(first.history, self.levels().color(first.pct), 0),
+                last.unwrap_or_default(),
+            );
+        }
+        let mut children = vec![stack(1.0, block(first))];
+        if let Some(last) = last {
+            children.push(UiNode::Spacer);
+            children.push(stack(1.0, last));
+        }
+        slim_card(2.0, children)
+    }
+
+    /// 橫條：三個小圓環、三列橫條，或處理器的走勢。
+    fn short_all(&self, metrics: &[Metric]) -> UiNode {
+        match self.style {
+            ChartStyle::Rings => {
+                let rings = metrics
+                    .iter()
+                    .map(|m| {
+                        let value = centered(
+                            percent(m.pct),
+                            LABEL_SIZE,
+                            600,
+                            self.levels().text_color(m.pct),
+                        );
+                        fixed_column(36.0, 1.0, vec![self.named_ring(m, 36.0), value])
+                    })
+                    .collect();
+                let mut children = spread(rings);
+                if metrics.len() < 3 {
+                    // 兩個圓環靠中間，不貼在兩端
+                    children.insert(0, UiNode::Spacer);
+                    children.push(UiNode::Spacer);
+                }
+                slim_card(0.0, vec![row(8.0, children)])
+            }
+            ChartStyle::Bars => slim_card(1.0, self.meter_lines(metrics)),
+            ChartStyle::Trend => match metrics.first() {
+                Some(m) => self.slim(WidgetSize::Short2x1, m),
+                None => self.empty_all(WidgetSize::Short2x1, deskkit_sdk::NO_DATA_TEXT),
+            },
+        }
+    }
+
+    fn slim(&self, size: WidgetSize, m: &Metric) -> UiNode {
+        Slim {
+            name: m.name,
+            pct: Some(m.pct),
+            levels: self.levels(),
+            details: m.short.iter().take(1).cloned().collect(),
+            history: m.history,
+        }
+        .render(
+            size,
+            match self.style {
+                ChartStyle::Rings => Look::Ring,
+                ChartStyle::Bars => Look::Bar,
+                ChartStyle::Trend => Look::Trend,
+            },
+        )
+    }
+
+    /// 每項一行的名稱、橫條與數值。
+    fn meter_lines(&self, metrics: &[Metric]) -> Vec<UiNode> {
+        metrics
+            .iter()
+            .map(|m| {
+                line_meter(
+                    text(m.name, LABEL_SIZE, 600, SemanticColor::Secondary),
+                    percent(m.pct),
+                    m.pct / 100.0,
+                    self.levels().color(m.pct),
+                    (30.0, 32.0),
+                )
+            })
+            .collect()
+    }
+
+    /// 2×2 圓環：每項一列，小圓環裡寫名稱、右側為數值。
+    fn small_rings(&self, metrics: &[Metric]) -> UiNode {
+        let diameter = if metrics.len() > 2 { 38.0 } else { 50.0 };
+        let rows = metrics
+            .iter()
+            .map(|m| {
                 row(
-                    16.0,
+                    0.0,
                     vec![
-                        Self::centered(INFO_WIDTH, self.info_with_value(m)),
-                        Self::chart_column(m),
+                        self.named_ring(m, diameter),
+                        UiNode::Spacer,
+                        number(percent(m.pct), 22.0, 600, self.levels().text_color(m.pct)),
                     ],
                 )
-            }),
-            (WidgetSize::XLarge6x4, style) => {
-                Self::metric_rows(metrics, |m| self.wide_row(m, style, metrics.len()))
-            }
+            })
+            .collect();
+        card(0.0, Self::balanced(rows, metrics.len()))
+    }
+
+    /// 2×4：每項一塊，圓環與橫條風格下方再列出最耗處理器的程式。
+    fn tall_all(&self, metrics: &[Metric]) -> UiNode {
+        let value =
+            |m: &Metric, size| number(percent(m.pct), size, 600, self.levels().text_color(m.pct));
+        let named =
+            |m: &Metric, size| row(6.0, vec![title(m.name), UiNode::Spacer, value(m, size)]);
+        let blocks: Vec<UiNode> = metrics
+            .iter()
+            .map(|m| match self.style {
+                ChartStyle::Rings => {
+                    let mut words = vec![title(m.name)];
+                    words.extend(m.short.iter().map(note));
+                    if m.short.len() < 2 {
+                        words.push(note(format!("峰值 {}", percent(m.history.peak()))));
+                    }
+                    row(
+                        10.0,
+                        vec![
+                            fixed_column(
+                                SLIM_RING,
+                                0.0,
+                                vec![
+                                    self.metric_ring("", m)
+                                        .with_value_font_size(14.0)
+                                        .with_width(SLIM_RING),
+                                ],
+                            ),
+                            flex_column(0.0, words),
+                        ],
+                    )
+                }
+                ChartStyle::Bars => {
+                    let mut lines = vec![named(m, 15.0), self.metric_bar(m)];
+                    if !m.detail.is_empty() {
+                        lines.push(note(m.detail.clone()));
+                    }
+                    stack(0.0, lines)
+                }
+                ChartStyle::Trend => {
+                    let mut lines = vec![
+                        named(m, 17.0),
+                        chart(m.history, self.levels().color(m.pct), 2),
+                    ];
+                    if !m.detail.is_empty() {
+                        lines.push(note(m.detail.clone()));
+                    }
+                    stack(2.0, lines)
+                }
+            })
+            .collect();
+        if self.style == ChartStyle::Trend {
+            return section_card(blocks);
         }
+        let mut parts = vec![stack(if metrics.len() > 2 { 8.0 } else { 14.0 }, blocks)];
+        let places = if metrics.len() > 2 { 4 } else { 6 };
+        parts.extend(self.top(SortBy::Cpu, places, Shape::Names));
+        section_card(parts)
+    }
+
+    fn top(&self, sort: SortBy, count: usize, shape: Shape) -> Option<UiNode> {
+        let heading = match sort {
+            SortBy::Cpu => TOP_CPU,
+            SortBy::Memory => TOP_RAM,
+        };
+        self.ranking.block(sort, heading, count, shape)
+    }
+
+    /// 最耗處理器與最耗記憶體並排；還沒有排行時不出現。
+    fn both_tops(&self, count: usize, shape: Shape, gap: f32) -> Option<UiNode> {
+        let lists: Vec<UiNode> = [SortBy::Cpu, SortBy::Memory]
+            .into_iter()
+            .filter_map(|sort| self.top(sort, count, shape))
+            .map(|block| block.with_flex_share(1.0))
+            .collect();
+        (!lists.is_empty()).then(|| row(gap, lists))
+    }
+
+    /// 大卡片的標題列：處理序與執行緒總數靠右。
+    fn heading_row(&self) -> UiNode {
+        header(
+            HEADING,
+            self.ranking
+                .counts()
+                .map(|(processes, threads)| format!("{processes} 個處理序 · {threads} 個執行緒")),
+        )
+    }
+
+    /// 平均與峰值。
+    fn trend_facts(m: &Metric) -> [Fact; 2] {
+        [
+            ("平均", percent(m.history.average())),
+            ("峰值", percent(m.history.peak())),
+        ]
     }
 
     /// 項目少於三個時上下也留彈性間隔，內容不會被推到卡片兩端。
@@ -465,7 +788,7 @@ impl Overview {
                     8.0,
                     vec![
                         number(m.name, TITLE_SIZE, 600, SemanticColor::Primary),
-                        note(m.detail.clone()),
+                        note(m.long_detail()),
                         UiNode::Spacer,
                         number(
                             percent(m.pct),
@@ -515,116 +838,232 @@ impl Overview {
         )
     }
 
-    /// 4×4 圓環：圓環列、處理器走勢、各指標明細。
+    /// 4×4 圓環：圓環列附容量與時脈、兩張走勢、兩份排行。
     fn large_rings(&self, metrics: &[Metric]) -> UiNode {
-        let mut children =
-            vec![stack(0.0, vec![row(16.0, self.ring_columns(metrics))]).with_flex_share(3.0)];
-        if let Some(first) = metrics.first() {
-            children.push(UiNode::divider());
-            children.push(Self::labelled_trend(first, 3));
-        }
-        let details: Vec<UiNode> = metrics
+        let rings = metrics
             .iter()
-            .filter(|m| !m.detail.is_empty())
-            .map(|m| crate::shared::stat_row(m.name, m.detail.clone(), 12.5))
+            .map(|m| {
+                let mut column = vec![
+                    row(
+                        0.0,
+                        vec![
+                            UiNode::Spacer,
+                            fixed_column(66.0, 0.0, vec![self.metric_ring("", m)]),
+                            UiNode::Spacer,
+                        ],
+                    ),
+                    centered(m.name, TITLE_SIZE, 600, SemanticColor::Primary),
+                ];
+                let detail = Some(&m.detail);
+                column.extend(
+                    detail
+                        .filter(|d| !d.is_empty())
+                        .map(|d| centered(d, FONT_CAPTION_MIN_DIP, 400, SemanticColor::Secondary)),
+                );
+                flex_column(1.0, column)
+            })
             .collect();
-        if !details.is_empty() {
-            children.push(UiNode::divider());
-            children.push(stack(7.0, details));
-        }
-        card(10.0, children)
-    }
-
-    /// 每個指標一列，列與列之間以細分隔線區隔。
-    fn metric_rows(metrics: &[Metric], build: impl Fn(&Metric) -> UiNode) -> UiNode {
-        let mut children = Vec::with_capacity(metrics.len() * 2);
-        for (idx, m) in metrics.iter().enumerate() {
-            if idx > 0 {
-                children.push(UiNode::divider());
-            }
-            children.push(build(m));
-        }
-        card(10.0, children)
-    }
-
-    fn centered(width: f32, mut children: Vec<UiNode>) -> UiNode {
-        children.insert(0, UiNode::Spacer);
-        children.push(UiNode::Spacer);
-        fixed_column(width, 2.0, children)
-    }
-
-    fn info(m: &Metric) -> Vec<UiNode> {
-        let mut out = vec![text(m.name, 15.0, 600, SemanticColor::Primary)];
-        if !m.detail.is_empty() {
-            out.push(note(m.detail.clone()));
-        }
-        out
-    }
-
-    fn info_with_value(&self, m: &Metric) -> Vec<UiNode> {
-        let mut out = vec![title(m.name), self.metric_hero(m, 28.0)];
-        if !m.detail.is_empty() {
-            out.push(note(m.detail.clone()));
-        }
-        out
-    }
-
-    fn chart_column(m: &Metric) -> UiNode {
-        flex_column(0.0, vec![chart(m.history, SemanticColor::Accent, 2)])
-    }
-
-    /// 4×4 條狀的一列：名稱與明細在左、大數字在右，其下為全寬橫條。
-    fn large_bar_row(&self, m: &Metric) -> UiNode {
-        stack(
-            4.0,
-            vec![
-                UiNode::Spacer,
-                row(
-                    12.0,
-                    vec![flex_column(2.0, Self::info(m)), self.metric_hero(m, 30.0)],
-                ),
-                self.metric_bar(m),
-                UiNode::Spacer,
-            ],
-        )
-    }
-
-    /// 6×4 的一列：圖形、名稱與明細、走勢（或橫條）三欄，各欄寬度固定。
-    fn wide_row(&self, m: &Metric, style: ChartStyle, count: usize) -> UiNode {
-        let mut info = Self::info(m);
-        let columns = match style {
-            ChartStyle::Rings => {
-                info.push(caption(format!("峰值 {}", percent(m.history.peak()))));
-                let ring_width = if count > 2 { 88.0 } else { 116.0 };
-                vec![
-                    fixed_column(ring_width, 0.0, vec![self.metric_ring("", m)]),
-                    Self::centered(WIDE_INFO_WIDTH, info),
-                    Self::chart_column(m),
-                ]
-            }
-            ChartStyle::Bars => vec![
-                Self::centered(WIDE_INFO_WIDTH, info),
+        let slots = visible_slots(WidgetSize::Small2x2);
+        let trends = metrics
+            .iter()
+            .take(2)
+            .map(|m| {
+                m.history.show_last(slots);
+                let color = self.levels().color(m.pct);
                 flex_column(
                     0.0,
-                    vec![UiNode::Spacer, self.metric_bar(m), UiNode::Spacer],
-                ),
-                self.value_column(m),
-            ],
-            ChartStyle::Trend => vec![
-                Self::centered(WIDE_INFO_WIDTH, info),
-                self.value_column(m),
-                Self::chart_column(m),
-            ],
-        };
-        row(18.0, columns)
+                    vec![plain_trend(&format!("{} · ", m.name), m.history, color)],
+                )
+            })
+            .collect();
+        let mut blocks = vec![
+            stack(8.0, vec![self.heading_row(), row(8.0, rings)]),
+            row(16.0, trends),
+        ];
+        blocks.extend(self.both_tops(3, Shape::Names, 16.0));
+        section_card(blocks)
     }
 
-    /// 靠右對齊的大數字欄。
-    fn value_column(&self, m: &Metric) -> UiNode {
-        Self::centered(
-            VALUE_WIDTH,
-            vec![row(0.0, vec![UiNode::Spacer, self.metric_hero(m, 30.0)])],
+    /// 一項指標：名稱與數值、全寬橫條，其下為明細與峰值。
+    fn bar_block(&self, m: &Metric) -> UiNode {
+        stack(
+            0.0,
+            vec![
+                row(
+                    8.0,
+                    vec![
+                        text(m.name, TITLE_SIZE, 600, SemanticColor::Primary),
+                        UiNode::Spacer,
+                        number(percent(m.pct), 15.0, 600, self.levels().text_color(m.pct)),
+                    ],
+                ),
+                self.metric_bar(m),
+                row(
+                    8.0,
+                    vec![
+                        note(m.long_detail()),
+                        UiNode::Spacer,
+                        note(format!("峰值 {}", percent(m.history.peak()))),
+                    ],
+                ),
+            ],
         )
+    }
+
+    /// 4×4 橫條：三項用量，下方是同時列出 CPU 與 RAM 的程式表。
+    fn large_bars(&self, metrics: &[Metric]) -> UiNode {
+        let blocks = metrics.iter().map(|m| self.bar_block(m)).collect();
+        let mut parts = vec![stack(8.0, vec![self.heading_row(), stack(6.0, blocks)])];
+        let places = if metrics.len() > 2 { 4 } else { 7 };
+        parts.extend(
+            self.top(SortBy::Cpu, places, Shape::Table(["CPU", "RAM"]))
+                .or_else(|| self.top(SortBy::Memory, places, Shape::Counted)),
+        );
+        section_card(parts)
+    }
+
+    /// 4×4 走勢：每項一張走勢圖，最下方為兩份排行的前幾名。
+    fn large_trends(&self, metrics: &[Metric]) -> UiNode {
+        let slots = visible_slots(WidgetSize::Medium4x2);
+        let mut blocks: Vec<UiNode> = metrics
+            .iter()
+            .map(|m| {
+                m.history.show_last(slots);
+                row(
+                    14.0,
+                    vec![
+                        fixed_column(ROW_INFO_WIDTH, 0.0, self.info_with_value(m, 24.0)),
+                        flex_column(0.0, vec![chart(m.history, self.levels().color(m.pct), 2)]),
+                    ],
+                )
+            })
+            .collect();
+        blocks.extend(self.both_tops(2, Shape::Names, 16.0));
+        section_card(blocks)
+    }
+
+    fn info_with_value(&self, m: &Metric, size: f32) -> Vec<UiNode> {
+        let mut out = vec![title(m.name), self.metric_hero(m, size)];
+        if !m.detail.is_empty() {
+            out.push(note(m.detail.clone()));
+        }
+        out
+    }
+
+    /// 6×4 圓環：每項一整欄，由上而下為圓環、細節、走勢與最耗的程式。
+    fn wide_rings(&self, metrics: &[Metric]) -> UiNode {
+        let slots = visible_slots(WidgetSize::Small2x2);
+        let mut columns = Vec::with_capacity(5);
+        for m in metrics {
+            m.history.show_last(slots);
+            let mut facts = m.facts.clone();
+            facts.push(("峰值", percent(m.history.peak())));
+            let color = self.levels().color(m.pct);
+            let mut blocks = vec![
+                stack(
+                    4.0,
+                    vec![
+                        text(m.name, TITLE_SIZE, 600, SemanticColor::Primary),
+                        row(
+                            0.0,
+                            vec![
+                                UiNode::Spacer,
+                                fixed_column(76.0, 0.0, vec![self.metric_ring("", m)]),
+                                UiNode::Spacer,
+                            ],
+                        ),
+                    ],
+                ),
+                stack(1.0, fact_rows(facts)),
+                plain_trend("", m.history, color),
+            ];
+            match m.name {
+                "CPU" => blocks.extend(self.top(SortBy::Cpu, 2, Shape::Names)),
+                "RAM" => blocks.extend(self.top(SortBy::Memory, 2, Shape::Names)),
+                _ => blocks.extend(self.ranking.counts().map(|(processes, threads)| {
+                    let mut lines = vec![section(HEADING)];
+                    lines.extend(fact_rows(vec![("處理序", processes), ("執行緒", threads)]));
+                    stack(2.0, lines)
+                })),
+            }
+            if !columns.is_empty() {
+                columns.push(UiNode::v_divider());
+            }
+            columns.push(section_column(blocks).with_flex_share(1.0));
+        }
+        split_card(14.0, columns)
+    }
+
+    /// 6×4 橫條：左欄為三項用量與各自的細節，右欄為兩份排行。
+    fn wide_bars(&self, metrics: &[Metric]) -> UiNode {
+        let blocks = metrics
+            .iter()
+            .map(|m| {
+                let mut lines = vec![
+                    row(
+                        8.0,
+                        vec![
+                            text(m.name, TITLE_SIZE, 600, SemanticColor::Primary),
+                            UiNode::Spacer,
+                            number(percent(m.pct), 17.0, 600, self.levels().text_color(m.pct)),
+                        ],
+                    ),
+                    self.metric_bar(m),
+                ];
+                // 左為這一項的細節，右為走勢的平均與峰值，一行兩項
+                let mut own = m
+                    .facts
+                    .iter()
+                    .map(|(label, value)| format!("{label} {value}"));
+                lines.extend(Self::trend_facts(m).into_iter().map(|(label, value)| {
+                    row(
+                        8.0,
+                        vec![
+                            note(own.next().unwrap_or_else(|| " ".to_string())),
+                            UiNode::Spacer,
+                            note(format!("{label} {value}")),
+                        ],
+                    )
+                }));
+                stack(0.0, lines)
+            })
+            .collect();
+        let mut columns = vec![section_column(blocks).with_flex_share(1.0)];
+        let lists: Vec<UiNode> = [SortBy::Cpu, SortBy::Memory]
+            .into_iter()
+            .filter_map(|sort| self.top(sort, 6, Shape::Bars(84.0)))
+            .collect();
+        if !lists.is_empty() {
+            columns.push(UiNode::v_divider());
+            columns.push(section_column(lists).with_flex_share(1.0));
+        }
+        split_card(16.0, columns)
+    }
+
+    /// 6×4 走勢：每項一列，名稱與數值、走勢、細節三欄；最下方為兩份排行。
+    fn wide_trends(&self, metrics: &[Metric]) -> UiNode {
+        let mut blocks: Vec<UiNode> = metrics
+            .iter()
+            .map(|m| {
+                let mut facts: Vec<Fact> = m
+                    .facts
+                    .iter()
+                    .filter(|(label, _)| matches!(*label, "邏輯處理器" | "型號" | "可用"))
+                    .cloned()
+                    .collect();
+                facts.extend(Self::trend_facts(m));
+                row(
+                    16.0,
+                    vec![
+                        fixed_column(ROW_INFO_WIDTH, 0.0, self.info_with_value(m, 24.0)),
+                        flex_column(0.0, vec![chart(m.history, self.levels().color(m.pct), 2)]),
+                        fixed_column(136.0, 2.0, fact_rows(facts)),
+                    ],
+                )
+            })
+            .collect();
+        blocks.extend(self.both_tops(2, Shape::Counted, 24.0));
+        section_card(blocks)
     }
 
     fn centered_detail(m: &Metric) -> Option<UiNode> {
@@ -643,10 +1082,9 @@ impl Overview {
             }
         };
         match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => {
+            WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => self.slim(size, m),
+            WidgetSize::Tall2x4 => self.tall_single(m),
+            WidgetSize::Small2x2 => {
                 let mut children = vec![title(m.name)];
                 match self.style {
                     ChartStyle::Rings => {
@@ -687,34 +1125,140 @@ impl Overview {
                     vec![fixed_column(INFO_WIDTH, 3.0, left), flex_column(6.0, right)],
                 )
             }
-            WidgetSize::Large4x4 => {
-                let mut children = vec![header(m.name, Some(m.detail.clone()))];
-                if self.style == ChartStyle::Rings {
-                    children.push(stack(0.0, focus(0.0)).with_flex_share(2.0));
-                } else {
-                    children.extend(focus(46.0));
-                }
-                children.push(trend(3));
-                card(10.0, children)
-            }
-            WidgetSize::XLarge6x4 => {
-                let mut left = vec![title(m.name)];
-                left.extend(focus(52.0));
-                if self.style == ChartStyle::Rings {
-                    left.extend(Self::centered_detail(m));
-                } else {
-                    left.extend(detail());
-                    left.push(UiNode::Spacer);
-                }
-                split_card(
-                    18.0,
-                    vec![
-                        fixed_column(176.0, 6.0, left),
-                        UiNode::v_divider(),
-                        flex_column(0.0, vec![trend(3)]),
-                    ],
-                )
+            WidgetSize::Large4x4 => self.large_single(m),
+            WidgetSize::XLarge6x4 => self.wide_single(m),
+        }
+    }
+
+    /// 只看一項時的焦點：圓環，或大數字（橫條風格再加一條橫條）。
+    fn single_focus(&self, m: &Metric) -> UiNode {
+        match self.style {
+            ChartStyle::Rings => self.metric_ring("", m),
+            ChartStyle::Bars => stack(
+                0.0,
+                vec![self.metric_hero(m, LARGE_HERO), self.metric_bar(m)],
+            ),
+            ChartStyle::Trend => self.metric_hero(m, LARGE_HERO),
+        }
+    }
+
+    fn single_facts(m: &Metric) -> Vec<Fact> {
+        let mut facts = m.facts.clone();
+        facts.extend(Self::trend_facts(m));
+        facts
+    }
+
+    /// 只看一項的版面裡與這一項最相關的清單：處理器與記憶體是程式排行。
+    fn related(&self, m: &Metric, count: usize, shape: Shape) -> Option<UiNode> {
+        match m.name {
+            "CPU" => self.top(SortBy::Cpu, count, shape),
+            "RAM" => self.top(SortBy::Memory, count, shape),
+            // 顯示卡沒有自己的程式排行：改列引擎
+            _ => self.engine_block(count.min(MAX_ENGINES)),
+        }
+    }
+
+    /// 顯示卡最忙的幾個引擎；沒有這項資料時不出現。
+    fn engine_block(&self, count: usize) -> Option<UiNode> {
+        self.engines_drawn.set(true);
+        let mut lines = engine_lines(&self.engines, count, self.levels());
+        if lines.is_empty() {
+            return None;
+        }
+        lines.insert(0, section("引擎"));
+        Some(stack(2.0, lines))
+    }
+
+    /// 視訊記憶體的走勢；只有顯示卡，而且知道總容量時才有。
+    fn vram_trend(&self, m: &Metric) -> Option<(&History, SemanticColor)> {
+        let gpu = self.gpu.as_ref().filter(|_| m.name == "GPU")?;
+        let pct = whole_pct(ratio_of(gpu.used, gpu.total) * 100.0);
+        (gpu.total > 0).then(|| (&self.vram_history, self.levels().color(pct)))
+    }
+
+    fn tall_single(&self, m: &Metric) -> UiNode {
+        let mut blocks = vec![
+            stack(4.0, vec![title(m.name), self.single_focus(m)]),
+            plain_trend("", m.history, self.levels().color(m.pct)),
+        ];
+        // 「用量 127 / 128 GB」比窄欄寬：改寫已用量
+        let mut facts = Self::single_facts(m);
+        facts.retain(|(label, _)| *label != "平均");
+        for fact in &mut facts {
+            if let ("用量" | "VRAM", Some(used)) = (fact.0, m.short.first()) {
+                fact.1.clone_from(used);
             }
         }
+        blocks.push(stack(2.0, fact_rows(facts)));
+        if m.name == "GPU" {
+            // 窄欄的橫條太短，看不出比例：引擎只寫數值
+            self.engines_drawn.set(true);
+            let engines = engine_rows(&self.engines, 3);
+            if !engines.is_empty() {
+                blocks.push(stack(2.0, engines));
+            }
+        } else {
+            blocks.extend(self.related(m, 2, Shape::Names));
+        }
+        section_card(blocks)
+    }
+
+    fn large_single(&self, m: &Metric) -> UiNode {
+        let facts = Self::single_facts(m);
+        let top = if self.style == ChartStyle::Rings {
+            stack(
+                8.0,
+                vec![title(m.name), ring_summary(self.single_focus(m), facts)],
+            )
+        } else {
+            summary(title(m.name), self.single_focus(m), facts)
+        };
+        let color = self.levels().color(m.pct);
+        let trend = if let Some((vram, vram_color)) = self.vram_trend(m) {
+            let slots = visible_slots(WidgetSize::Small2x2);
+            m.history.show_last(slots);
+            vram.show_last(slots);
+            row(
+                16.0,
+                vec![
+                    flex_column(0.0, vec![plain_trend("負載 · ", m.history, color)]),
+                    flex_column(0.0, vec![plain_trend("VRAM · ", vram, vram_color)]),
+                ],
+            )
+        } else {
+            trend_block("", m.history, color, 3)
+        };
+        let mut blocks = vec![top, trend];
+        blocks.extend(self.related(m, 4, Shape::Counted));
+        section_card(blocks)
+    }
+
+    fn wide_single(&self, m: &Metric) -> UiNode {
+        let mut facts = Self::single_facts(m);
+        if let Some((processes, threads)) = self.ranking.counts() {
+            facts.extend([("處理序", processes), ("執行緒", threads)]);
+        }
+        let left = side_column(
+            stack(4.0, vec![title(m.name), self.single_focus(m)]),
+            facts,
+            None,
+        );
+        let color = self.levels().color(m.pct);
+        let mut right = Vec::with_capacity(3);
+        if let Some((vram, vram_color)) = self.vram_trend(m) {
+            right.push(trend_block("負載 · ", m.history, color, 2));
+            right.push(trend_block("VRAM · ", vram, vram_color, 2));
+        } else {
+            right.push(trend_block("", m.history, color, 3));
+        }
+        right.extend(self.related(m, 8, Shape::Counted));
+        split_card(
+            16.0,
+            vec![
+                left.with_width(160.0),
+                UiNode::v_divider(),
+                section_column(right).with_flex_share(1.0),
+            ],
+        )
     }
 }

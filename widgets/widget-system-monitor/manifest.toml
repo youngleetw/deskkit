@@ -4,7 +4,7 @@ name = "系統監測"
 version = "0.1.0"
 min_host_version = "0.10.0"
 wit_version = "0.6.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "處理器、記憶體、顯示卡與最耗資源的應用程式"
 author = "DeskKit Official"
@@ -20,9 +20,9 @@ filesystem = "none"
 host_actions = ["system.task_manager"]
 
 [permissions.telemetry_by_mode]
-overview = ["cpu.utility", "memory.summary", "gpu.engine"]
-cpu = ["cpu.utility", "cpu.cores", "sensors.thermal"]
-memory = ["memory.summary", "memory.detail"]
+overview = ["cpu.utility", "memory.summary", "gpu.engine", "gpu.detail", "process.top"]
+cpu = ["cpu.utility", "cpu.cores", "sensors.thermal", "process.top"]
+memory = ["memory.summary", "memory.detail", "process.top"]
 gpu = ["gpu.detail"]
 processes = ["process.top", "memory.detail"]
 
@@ -152,7 +152,7 @@ picture = "ring_details"
 
 [[config.options]]
 value = "cores"
-label = "各核心"
+label = "各邏輯處理器"
 picture = "bar_grid"
 
 [[config]]

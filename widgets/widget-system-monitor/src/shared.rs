@@ -4,8 +4,8 @@
 //! 或 [`flex_column`] 建立：欄寬不看內容長度，數值從 9% 變成 100% 時走勢圖不會移動。
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor,
-    UiNode, WidgetSize,
+    CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode,
+    JustifyMode, SemanticColor, UiNode, WidgetSize,
 };
 
 use crate::history::History;
@@ -174,6 +174,23 @@ pub fn short_adapter_name(raw: &str) -> String {
     }
 }
 
+/// 細節列的顯示卡型號：在空白處截短到放得下的長度（`RTX 4070 Laptop`）。
+#[must_use]
+pub fn brief_model(name: &str) -> String {
+    const MAX_CHARS: usize = 16;
+    let mut out = String::new();
+    for word in name.split_whitespace() {
+        if !out.is_empty() {
+            if out.chars().count() + 1 + word.chars().count() > MAX_CHARS {
+                break;
+            }
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out.chars().take(MAX_CHARS).collect()
+}
+
 /// 比例四捨五入到整數百分比：圖形與旁邊的數字一致，看不見的細微變動也不會觸發重繪。
 fn whole_percent(ratio: f32) -> f32 {
     if ratio.is_finite() {
@@ -275,6 +292,131 @@ pub fn card(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
+/// `1×2`／`2×1` 的整張卡片：內距較小，內容上下置中。
+#[must_use]
+pub fn slim_card(gap: f32, children: Vec<UiNode>) -> UiNode {
+    let mut centered = Vec::with_capacity(children.len() + 2);
+    centered.push(UiNode::Spacer);
+    centered.extend(children);
+    centered.push(UiNode::Spacer);
+    UiNode::VStack {
+        gap,
+        padding: CARD_PADDING_SLIM_DIP,
+        children: centered,
+    }
+}
+
+/// 區塊之間以細分隔線隔開的直欄內容（搭配 [`SECTION_GAP`] 使用）。
+///
+/// 有走勢圖時多餘的高度都給走勢圖；沒有時平均分在分隔線兩側，卡片底部不留一塊空白。
+#[must_use]
+pub fn sections(blocks: Vec<UiNode>) -> Vec<UiNode> {
+    let has_chart = blocks.iter().any(contains_chart);
+    let mut out = Vec::with_capacity(blocks.len() * 4);
+    for (idx, block) in blocks.into_iter().enumerate() {
+        if idx > 0 {
+            if !has_chart {
+                out.push(UiNode::Spacer);
+            }
+            out.push(UiNode::divider());
+            if !has_chart {
+                out.push(UiNode::Spacer);
+            }
+        }
+        out.push(block);
+    }
+    out
+}
+
+/// [`sections`] 的直欄間距 (DIP)。
+pub const SECTION_GAP: f32 = 7.0;
+
+/// 由分區組成的整張卡片。
+#[must_use]
+pub fn section_card(blocks: Vec<UiNode>) -> UiNode {
+    let gap = if blocks.iter().any(contains_chart) {
+        SECTION_GAP
+    } else {
+        SECTION_GAP / 2.0
+    };
+    card(gap, sections(blocks))
+}
+
+/// 由分區組成的一欄。
+#[must_use]
+pub fn section_column(blocks: Vec<UiNode>) -> UiNode {
+    let gap = if blocks.iter().any(contains_chart) {
+        SECTION_GAP
+    } else {
+        SECTION_GAP / 2.0
+    };
+    stack(gap, sections(blocks))
+}
+
+/// 細節依性質分組：目前的讀數、一段時間的統計、系統本身的數量與容量。
+fn fact_groups(facts: Vec<Fact>) -> Vec<Vec<Fact>> {
+    let (over_time, rest): (Vec<Fact>, Vec<Fact>) = facts
+        .into_iter()
+        .partition(|(label, _)| matches!(*label, "平均" | "峰值"));
+    let (system, now): (Vec<Fact>, Vec<Fact>) = rest.into_iter().partition(|(label, _)| {
+        matches!(
+            *label,
+            "邏輯處理器" | "處理序" | "執行緒" | "系統核心" | "分頁檔" | "總量" | "型號"
+        )
+    });
+    [now, over_time, system]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect()
+}
+
+/// `6×4` 的左欄：焦點在上，其下是以細線分組的細節，列距與右側的清單相同。
+#[must_use]
+pub fn side_column(focus: UiNode, facts: Vec<Fact>, below: Option<UiNode>) -> UiNode {
+    let mut blocks = vec![focus];
+    blocks.extend(
+        fact_groups(facts)
+            .into_iter()
+            .map(|group| stack(LIST_GAP, fact_rows(group))),
+    );
+    blocks.extend(below);
+    section_column(blocks)
+}
+
+/// 清單與細節的列距 (DIP)。
+pub const LIST_GAP: f32 = 2.0;
+
+/// `1×2` 的走勢卡片：走勢圖比內容區寬，所以左右內距縮小，文字維持原本的內距。
+#[must_use]
+pub fn narrow_trend(above: Vec<UiNode>, graph: UiNode, below: Vec<UiNode>) -> UiNode {
+    const EDGE: f32 = 4.0;
+    let inset = |children| UiNode::VStack {
+        gap: 1.0,
+        padding: CARD_PADDING_SLIM_DIP - EDGE,
+        children,
+    };
+    let mut children = vec![inset(above), graph];
+    if !below.is_empty() {
+        children.push(inset(below));
+    }
+    UiNode::VStack {
+        gap: 0.0,
+        padding: EDGE,
+        children,
+    }
+}
+
+fn contains_chart(node: &UiNode) -> bool {
+    match node {
+        UiNode::Sparkline { .. } | UiNode::SparklineStyled { .. } => true,
+        UiNode::Sized { node, .. } => contains_chart(node),
+        UiNode::VStack { children, .. } | UiNode::HStack { children, .. } => {
+            children.iter().any(contains_chart)
+        }
+        _ => false,
+    }
+}
+
 /// 整張卡片：左右分欄。
 #[must_use]
 pub fn split_card(gap: f32, children: Vec<UiNode>) -> UiNode {
@@ -316,6 +458,20 @@ fn blank_ring(label: &str) -> UiNode {
     ring(label, 0.0, String::new(), SemanticColor::Tertiary)
 }
 
+/// 單一的空圓環：大尺寸時與有資料的圓環一樣大並置中，不撐滿整張卡片。
+fn blank_focus_ring(size: WidgetSize) -> UiNode {
+    let ring = blank_ring("");
+    if !matches!(
+        size,
+        WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+    ) {
+        return ring;
+    }
+    let ring = fixed_column(RING_DIP, 0.0, vec![ring]);
+    let middle = row(0.0, vec![UiNode::Spacer, ring, UiNode::Spacer]);
+    stack(0.0, vec![UiNode::Spacer, middle, UiNode::Spacer])
+}
+
 /// 每個項目一個空的圓環，等寬並排。
 fn blank_rings(names: &[&str]) -> UiNode {
     row(
@@ -348,6 +504,42 @@ fn blank_labels(names: &[&str]) -> Vec<UiNode> {
         .collect()
 }
 
+/// 直條與橫條沒有資料時的卡片：圓環風格保留一個空的圓環，其餘只有名稱與說明。
+fn slim_empty(size: WidgetSize, heading: &str, message: &str, blank: Blank<'_>) -> UiNode {
+    let ringed = matches!(blank, Blank::Ring(_) | Blank::Rings(_));
+    if size == WidgetSize::Short2x1 {
+        let words = stack(
+            2.0,
+            vec![
+                title(heading),
+                text(message, LABEL_SIZE, 500, SemanticColor::Secondary),
+            ],
+        );
+        return if ringed {
+            let ring = blank_ring("").with_width(SLIM_RING);
+            slim_card(0.0, vec![row(6.0, vec![ring, words])])
+        } else {
+            slim_card(0.0, vec![words])
+        };
+    }
+    // 一行最多四個字：較長的說明分成兩行
+    let chars: Vec<char> = message.chars().collect();
+    let mut children = Vec::with_capacity(4);
+    if ringed {
+        children.push(row(0.0, vec![blank_ring("").with_width(SLIM_RING)]));
+    }
+    children.push(centered(heading, LABEL_SIZE, 600, SemanticColor::Secondary));
+    children.extend(chars.chunks(4).map(|line| {
+        centered(
+            line.iter().collect::<String>(),
+            LABEL_SIZE,
+            400,
+            SemanticColor::Secondary,
+        )
+    }));
+    slim_card(4.0, children)
+}
+
 /// 沒有可顯示的資料時的卡片：與有資料時相同的骨架（標題、空的圖形、項目名稱）加一行說明，沒有任何數值。
 #[must_use]
 pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'_>) -> UiNode {
@@ -361,7 +553,7 @@ pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'
     };
     let track = |name: &&str| blank_track(name);
     let (names, graphic) = match blank {
-        Blank::Ring(names) => (names, blank_ring("")),
+        Blank::Ring(names) => (names, blank_focus_ring(size)),
         Blank::Rings(names) => (&[][..], blank_rings(names)),
         Blank::Chart(names) => (names, blank_grid()),
         Blank::Tracks(names) => (
@@ -370,15 +562,26 @@ pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'
         ),
     };
     match (size, blank) {
-        (WidgetSize::Narrow1x2 | WidgetSize::Short2x1 | WidgetSize::Tall2x4, _) => {
-            empty_card(WidgetSize::Small2x2, heading, message, blank)
+        (WidgetSize::Narrow1x2 | WidgetSize::Short2x1, _) => {
+            slim_empty(size, heading, message, blank)
         }
         (WidgetSize::Small2x2, Blank::Ring(_)) => card(
             4.0,
             vec![title(heading), graphic, says("[center]", TITLE_SIZE)],
         ),
-        (WidgetSize::Small2x2, Blank::Rings(names)) => {
+        (WidgetSize::Small2x2 | WidgetSize::Tall2x4, Blank::Rings(names)) => {
             empty_card(size, heading, message, Blank::Tracks(names))
+        }
+        (WidgetSize::Tall2x4, Blank::Tracks(_)) => {
+            card(10.0, vec![title(heading), says("", MESSAGE_SIZE), graphic])
+        }
+        (WidgetSize::Tall2x4, _) => {
+            let mut children = vec![title(heading), says("", MESSAGE_SIZE), graphic];
+            if !names.is_empty() {
+                children.push(UiNode::divider());
+                children.push(stack(6.0, blank_labels(names)));
+            }
+            card(8.0, children)
         }
         (WidgetSize::Small2x2, Blank::Tracks(names)) => {
             let mut children = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
@@ -468,6 +671,135 @@ pub fn stat_row(label: &str, value: impl Into<String>, size: f32) -> UiNode {
     )
 }
 
+/// 水平置中的文字。
+#[must_use]
+pub fn centered(
+    content: impl std::fmt::Display,
+    size: f32,
+    weight: u16,
+    color: SemanticColor,
+) -> UiNode {
+    text(format!("[center]{content}"), size, weight, color)
+}
+
+/// 大卡片裡一個區塊的標題。
+#[must_use]
+pub fn section(label: &str) -> UiNode {
+    text(label, LABEL_SIZE, 600, SemanticColor::Secondary)
+}
+
+/// 固定寬度、靠右對齊的數值：上下各列的數字右緣對齊，旁邊的橫條不隨數字長短改變。
+#[must_use]
+pub fn right_number(value: UiNode, width: f32) -> UiNode {
+    row(0.0, vec![UiNode::Spacer, value]).with_width(width)
+}
+
+/// 一項細節：名稱與數值。
+pub type Fact = (&'static str, String);
+
+/// 細節一行一項，名稱在左、數值在右。
+#[must_use]
+pub fn fact_rows(facts: Vec<Fact>) -> Vec<UiNode> {
+    facts
+        .into_iter()
+        .map(|(label, value)| stat_row(label, value, LABEL_SIZE))
+        .collect()
+}
+
+/// 細節格：名稱在上、數值在下，每列 `columns` 格等寬。
+#[must_use]
+pub fn fact_tiles(facts: Vec<Fact>, columns: usize) -> UiNode {
+    let cells = facts
+        .into_iter()
+        .map(|(label, value)| {
+            stack(
+                0.0,
+                vec![
+                    text(label, FONT_CAPTION_MIN_DIP, 400, SemanticColor::Secondary),
+                    text(value, TITLE_SIZE, 600, SemanticColor::Primary),
+                ],
+            )
+        })
+        .collect();
+    stack(6.0, equal_rows(cells, columns, 8.0))
+}
+
+/// 等寬儲存格排成數列；最後一列不足的位置留白，各列欄寬一致。
+#[must_use]
+pub fn equal_rows(cells: Vec<UiNode>, columns: usize, gap: f32) -> Vec<UiNode> {
+    let columns = columns.max(1);
+    let mut cells = cells.into_iter().peekable();
+    let mut rows = Vec::new();
+    while cells.peek().is_some() {
+        let mut line: Vec<UiNode> = cells
+            .by_ref()
+            .take(columns)
+            .map(|cell| cell.with_flex_share(1.0))
+            .collect();
+        while line.len() < columns {
+            line.push(caption(" ").with_flex_share(1.0));
+        }
+        rows.push(row(gap, line));
+    }
+    rows
+}
+
+/// 一行的「名稱、橫條、數值」；`widths` 為名稱與數值的欄寬。
+#[must_use]
+pub fn line_meter(
+    label: UiNode,
+    value: impl Into<String>,
+    ratio: f32,
+    color: SemanticColor,
+    widths: (f32, f32),
+) -> UiNode {
+    row(
+        8.0,
+        vec![
+            label.with_width(widths.0),
+            bar(ratio, color).with_flex_share(1.0),
+            right_number(
+                number(value, LABEL_SIZE, 500, SemanticColor::Primary),
+                widths.1,
+            ),
+        ],
+    )
+}
+
+/// 大卡片左上角的摘要：標題與大數字在左，幾項細節在右。
+#[must_use]
+pub fn summary(heading: UiNode, value: UiNode, facts: Vec<Fact>) -> UiNode {
+    row(
+        16.0,
+        vec![
+            fixed_column(SUMMARY_WIDTH, 0.0, vec![heading, value]),
+            flex_column(3.0, fact_rows(facts)),
+        ],
+    )
+}
+
+/// [`summary`] 左欄的寬度：容得下 36 DIP 的「100%」與顯示卡型號。
+const SUMMARY_WIDTH: f32 = 116.0;
+
+/// 圓環在左、細節在右。
+#[must_use]
+pub fn ring_summary(ring: UiNode, facts: Vec<Fact>) -> UiNode {
+    row(
+        18.0,
+        vec![
+            fixed_column(RING_DIP, 0.0, vec![ring]),
+            flex_column(3.0, fact_rows(facts)),
+        ],
+    )
+}
+
+/// 大卡片裡圓環的直徑 (DIP)。
+pub const RING_DIP: f32 = 88.0;
+/// `1×2`、`2×1` 的圓環直徑 (DIP)。
+pub const SLIM_RING: f32 = 52.0;
+/// 大卡片裡焦點數字的字級 (DIP)：不隨卡片放大。
+pub const LARGE_HERO: f32 = 36.0;
+
 /// 只有圖形的橫條。
 #[must_use]
 pub fn bar(ratio: f32, color: SemanticColor) -> UiNode {
@@ -541,6 +873,17 @@ pub fn trend_block(
     )
 }
 
+/// 窄欄的走勢區塊：說明列只寫名稱與涵蓋的時間。
+#[must_use]
+pub fn plain_trend(prefix: &str, history: &History, color: SemanticColor) -> UiNode {
+    let span = if history.is_empty() {
+        " ".to_string()
+    } else {
+        format!("{prefix}{}", history.span())
+    };
+    stack(4.0, vec![caption(span), chart(history, color, 2)])
+}
+
 /// 列與列之間插入彈性間隔，均分剩餘高度。
 #[must_use]
 pub fn spread(rows: Vec<UiNode>) -> Vec<UiNode> {
@@ -557,6 +900,7 @@ pub fn spread(rows: Vec<UiNode>) -> Vec<UiNode> {
 /// 直欄中只含文字與橫條的區塊維持自然高度，剩餘高度全部留給圓環、走勢圖與彈性間隔。
 ///
 /// 樹狀節點的容器預設都會伸展，不處理的話標題列與數據列會各自撐高，擠壓走勢圖。
+/// 固定寬度的欄位裡的圓環大小由欄寬決定，不讓所在的橫列跟著撐高。
 /// 橫列一律由左排起、需要靠右時以彈性間隔推開；橫列中的橫列（數字加單位）只佔內容寬度。
 pub fn settle_rows(nodes: &mut [FlatUiNode]) {
     let is_column =
@@ -564,17 +908,22 @@ pub fn settle_rows(nodes: &mut [FlatUiNode]) {
     let parent_of =
         |nodes: &[FlatUiNode], idx: usize| nodes[idx].parent.and_then(|p| usize::try_from(p).ok());
     let mut stretches = vec![false; nodes.len()];
+    // 走勢圖與彈性間隔需要高度；圓環在固定寬度的欄裡只到欄寬為止
+    let mut fills = vec![false; nodes.len()];
     // 子節點一定排在父節點之後：由後往前走一趟即可把伸展需求傳到最外層
     for idx in (0..nodes.len()).rev() {
         let parent = parent_of(nodes, idx).filter(|p| *p < idx);
-        stretches[idx] |= match nodes[idx].kind {
-            FlatNodeKind::RingGauge { .. } | FlatNodeKind::Sparkline { .. } => true,
+        fills[idx] |= match nodes[idx].kind {
+            FlatNodeKind::Sparkline { .. } => true,
             FlatNodeKind::Spacer => parent.is_some_and(|p| is_column(nodes, p)),
             _ => false,
         };
-        if let (Some(p), true) = (parent, stretches[idx]) {
-            stretches[p] = true;
-        }
+        stretches[idx] |= fills[idx] || matches!(nodes[idx].kind, FlatNodeKind::RingGauge { .. });
+        let Some(parent) = parent else {
+            continue;
+        };
+        fills[parent] |= fills[idx];
+        stretches[parent] |= fills[idx] || (stretches[idx] && nodes[idx].style.width_dip.is_none());
     }
     for (idx, stretch) in stretches.iter().enumerate() {
         let is_row = matches!(nodes[idx].kind, FlatNodeKind::HStack);

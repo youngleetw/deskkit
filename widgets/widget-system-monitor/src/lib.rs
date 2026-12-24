@@ -13,7 +13,9 @@ use deskkit_sdk::{
 
 mod history;
 mod modes;
+mod ranking;
 mod shared;
+mod slim;
 
 use modes::{cpu::Cpu, gpu::Gpu, memory::Memory, overview::Overview, processes::Processes};
 
@@ -135,7 +137,7 @@ impl Widget for SystemMonitorWidget {
     /// 與同一批的 [`Self::on_telemetry`] 各自比較自己收下的數值，任一回傳 `true` 宿主就重繪。
     fn on_performance(&mut self, batch: &PerformanceBatch) -> bool {
         match self.mode {
-            Mode::Overview => false,
+            Mode::Overview => self.overview.performance(batch),
             Mode::Cpu => self.cpu.performance(batch),
             Mode::Memory => self.memory.performance(batch),
             Mode::Gpu => self.gpu.performance(batch),

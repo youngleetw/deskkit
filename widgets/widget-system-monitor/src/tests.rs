@@ -10,12 +10,9 @@ use deskkit_sdk::{
 use super::SystemMonitorWidget;
 
 const GB: u64 = 1024 * 1024 * 1024;
-const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
+/// 沙盒一次最多接受的節點數。
+const NODE_LIMIT: usize = 512;
 
 /// 每個模式的每一種外觀設定。
 fn looks() -> Vec<String> {
@@ -249,7 +246,9 @@ fn returning_to_a_mode_never_shows_old_values() {
             );
             for node in &nodes {
                 if let FlatNodeKind::Sparkline { primary, .. } = &node.kind {
-                    assert!(only_reading(primary, 0.2), "{look} {size:?} {primary:?}");
+                    // 顯示記憶體的走勢另有自己的讀數：3 / 12 GB 與 1 / 8 GB
+                    let expected = [0.2, 0.25, 0.13].iter().any(|v| only_reading(primary, *v));
+                    assert!(expected, "{look} {size:?} {primary:?}");
                 }
             }
         }
@@ -314,7 +313,7 @@ fn overview_without_a_gpu_shows_two_metrics_and_no_gap() {
                 !shown.iter().any(|t| t.contains("GPU") || t.contains("--")),
                 "{style} {size:?}: {shown:?}"
             );
-            if style == "rings" && size != WidgetSize::Small2x2 {
+            if style == "rings" {
                 assert_eq!(count(&nodes, is_ring), 2);
             }
         }
@@ -414,36 +413,69 @@ fn cpu_total_is_the_average_of_the_listed_cores() {
     assert!(points.is_some_and(|p| only_reading(&p, 0.2)));
 }
 
-/// 核心數由 1 到 128 都放得下：含編號的清單最多 6 列，超過就改為最多 10 列的橫條。
+fn with_cores(style: &str, cores: usize) -> SystemMonitorWidget {
+    let mut widget = SystemMonitorWidget::default();
+    assert!(
+        widget
+            .on_init(&format!("mode = cpu\ncpu_display_style = {style}"))
+            .is_ok()
+    );
+    let mut perf = performance(40.0);
+    if let Some(snapshot) = &mut perf.cpu_cores {
+        snapshot.cores.resize(
+            cores,
+            CpuCoreSample {
+                utility_pct: 40.0,
+                frequency_mhz: 3800,
+            },
+        );
+    }
+    if let Some(processes) = &mut perf.processes {
+        let many = vec![process("a-rather-long-process-name.exe", 40.0, 127 * GB); 20];
+        processes.top_cpu.clone_from(&many);
+        processes.top_memory = many;
+    }
+    widget.on_telemetry(&telemetry(40.0, 0));
+    widget.on_performance(&perf);
+    widget
+}
+
+/// 核心數由 1 到 128：每一種樣式與尺寸都在沙盒的節點上限內，逐核心樣式的橫條數不失控。
 #[test]
 fn any_core_count_fits_the_card() {
     for cores in [1_usize, 4, 8, 12, 16, 20, 32, 64, 128] {
-        let mut widget = SystemMonitorWidget::default();
-        assert!(
-            widget
-                .on_init("mode = cpu\ncpu_display_style = cores")
-                .is_ok()
-        );
-        let mut perf = performance(40.0);
-        if let Some(snapshot) = &mut perf.cpu_cores {
-            snapshot.cores.resize(
-                cores,
-                CpuCoreSample {
-                    utility_pct: 40.0,
-                    frequency_mhz: 3800,
-                },
-            );
+        for style in ["trend", "ring", "cores"] {
+            let widget = with_cores(style, cores);
+            for size in SIZES {
+                let nodes = flat(&widget, size).len();
+                assert!(nodes < NODE_LIMIT, "{style} {cores} {size:?}: {nodes}");
+            }
         }
-        widget.on_telemetry(&telemetry(40.0, 0));
-        widget.on_performance(&perf);
-        for (size, limit) in [(WidgetSize::Large4x4, 18), (WidgetSize::XLarge6x4, 24)] {
+        let widget = with_cores("cores", cores);
+        for (size, limit) in [(WidgetSize::Large4x4, 16), (WidgetSize::XLarge6x4, 24)] {
             let nodes = flat(&widget, size);
             let bars = count(&nodes, |k| matches!(k, FlatNodeKind::ProgressBar { .. }));
             if cores <= limit {
                 assert_eq!(bars, cores, "{size:?}");
             } else {
-                assert!((20..=80).contains(&bars), "{cores} 核心 {size:?}: {bars}");
+                assert!((16..=80).contains(&bars), "{cores} 核心 {size:?}: {bars}");
             }
+        }
+    }
+}
+
+/// 任何外觀都沒有重新整理按鈕，節點數也遠低於沙盒上限。
+#[test]
+fn cards_have_no_buttons_and_stay_small() {
+    for look in looks() {
+        let widget = fed(&look, 100.0);
+        for size in SIZES {
+            let nodes = flat(&widget, size);
+            assert_eq!(
+                count(&nodes, |k| matches!(k, FlatNodeKind::Button { .. })),
+                0
+            );
+            assert!(nodes.len() < NODE_LIMIT / 2, "{look} {size:?}");
         }
     }
 }
@@ -521,13 +553,24 @@ fn trends_are_drawn_from_the_first_batch_with_true_spans() {
 #[test]
 fn overview_uses_one_naming_style() {
     for look in looks().iter().filter(|l| l.contains("overview")) {
-        let widget = fed(look, 40.0);
+        let mut widget = fed(look, 40.0);
+        // 測試用的程式名稱本身含有「記憶體」：換成不影響判斷的名稱
+        let mut perf = performance(40.0);
+        if let Some(processes) = &mut perf.processes {
+            processes.top_cpu.truncate(1);
+            processes.top_memory.truncate(1);
+        }
+        widget.on_performance(&perf);
         for size in SIZES {
             let shown = texts(&flat(&widget, size));
             assert!(
-                !shown
-                    .iter()
-                    .any(|t| ["處理器", "顯示卡", "記憶體"].iter().any(|n| t.contains(n))),
+                !shown.iter().map(|t| t.replace("邏輯處理器", "")).any(|t| [
+                    "處理器",
+                    "顯示卡",
+                    "記憶體"
+                ]
+                .iter()
+                .any(|n| t.contains(n))),
                 "{look} {size:?}: {shown:?}"
             );
         }
@@ -545,6 +588,57 @@ fn an_empty_cpu_ranking_keeps_the_previous_one() {
     }
     widget.on_performance(&perf);
     assert_eq!(flat(&widget, WidgetSize::Large4x4), before);
+}
+
+/// 還不知道各程式的處理器用量時，處理器與總覽的卡片不列出一整欄「--」；知道之後會重繪並出現。
+#[test]
+fn unknown_process_loads_are_left_out_until_known() {
+    for look in ["mode = cpu", "mode = overview", "mode = memory"] {
+        let mut widget = SystemMonitorWidget::default();
+        assert!(widget.on_init(look).is_ok());
+        let mut unknown = performance(40.0);
+        if let Some(processes) = &mut unknown.processes {
+            for entry in processes
+                .top_cpu
+                .iter_mut()
+                .chain(&mut processes.top_memory)
+            {
+                entry.cpu_pct = deskkit_sdk::UNKNOWN_PCT;
+            }
+        }
+        widget.on_telemetry(&telemetry(40.0, 0));
+        widget.on_performance(&unknown);
+        for size in SIZES {
+            let shown = texts(&flat(&widget, size));
+            assert!(
+                !shown.iter().any(|t| t.contains("--") || t == "最耗處理器"),
+                "{look} {size:?}: {shown:?}"
+            );
+        }
+        assert!(widget.on_performance(&performance(40.0)), "{look}");
+    }
+}
+
+/// 同一張卡片的負載與視訊記憶體走勢涵蓋相同的時間，不受先前畫過的尺寸影響。
+#[test]
+fn paired_trends_cover_the_same_time() {
+    for look in ["mode = overview\ndisplay_mode = gpu", "mode = gpu"] {
+        let widget = fed(look, 40.0);
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let _ = flat(&widget, WidgetSize::Large4x4);
+            let lengths: Vec<usize> = flat(&widget, size)
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::Sparkline { primary, .. } => Some(primary.len()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                lengths.windows(2).all(|w| w[0] == w[1]),
+                "{look} {lengths:?}"
+            );
+        }
+    }
 }
 
 /// 走勢圖寬度不變性：從走勢圖往上每一個橫列，同列的欄位都不得依內容決定寬度，
