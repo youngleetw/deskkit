@@ -8756,10 +8756,10 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             input.system_high_contrast = true;
             input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
         }
-        // 放滿的清單：啟動器 16 項、股市 12 個代號
+        // 放滿的清單：啟動器 32 項、股市 12 個代號
         let full = name.contains("_full_");
         if full && pinned {
-            for n in 1..=16 {
+            for n in 1..=32 {
                 input.widgets[idx].config_values.insert(
                     format!("item_{n}"),
                     format!("專案 {n} | https://example.com/projects/{n}"),
