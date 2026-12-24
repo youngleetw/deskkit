@@ -9,7 +9,10 @@
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+mod almanac;
+mod astro;
 mod events;
+mod holidays;
 mod lunar;
 mod modes;
 mod shared;
@@ -78,6 +81,13 @@ impl Active {
     const fn next_wakeup(&self, now_ms: u64) -> Option<u64> {
         match self {
             Self::Clock(clock) if clock.ticks_every_second() => None,
+            Self::Calendar(calendar) => {
+                let minute = shared::next_minute(now_ms);
+                Some(match calendar.next_refresh_change() {
+                    Some(at) if at < minute => at,
+                    _ => minute,
+                })
+            }
             _ => Some(shared::next_minute(now_ms)),
         }
     }
@@ -155,6 +165,10 @@ impl TimeWidget {
                 if calendar.configure(config) {
                     calendar.mark_synced(self.last_timestamp_ms);
                     request_calendar_sync();
+                }
+                // 更新的結果說明只停留幾秒：到時醒來收起
+                if let Some(at) = calendar.next_refresh_change() {
+                    let _ = host_request_wakeup(at);
                 }
                 if let Some(tz) = calendar.wire_tz().filter(|_| !self.host_tz_known) {
                     self.local_offset_minutes = tz;
@@ -234,6 +248,13 @@ impl Widget for TimeWidget {
                     return false;
                 };
                 if action_id == "sync_calendar" {
+                    let send = calendar.request_refresh();
+                    if let Some(at) = calendar.next_refresh_change() {
+                        let _ = host_request_wakeup(at);
+                    }
+                    if !send {
+                        return true;
+                    }
                     calendar.mark_synced(self.last_timestamp_ms);
                 }
                 let _ = host_open_uri(&format!("deskkit-action://{verb}"));

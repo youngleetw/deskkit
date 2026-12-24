@@ -7,12 +7,7 @@ use super::*;
 use crate::shared::visible_texts;
 
 const MODES: [&str; 4] = ["calendar", "clock", "countdown", "progress"];
-const ALL_SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const ALL_SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 /// 2026-12-09（週三，冬月初一）09:00 台北時間。
 const TS: u64 = 1_796_778_000_000;
 const EVENTS: &str = "calendar_events_state = v1;tz=480;at=1796778000;st=ok;\
@@ -105,6 +100,7 @@ fn each_mode_shows_only_its_own_settings() {
             "title",
             "target_date",
             "repeat_yearly",
+            "more_dates",
             "countdown_display_style"
         ]
     );
@@ -213,7 +209,12 @@ fn switching_modes_drops_the_previous_state() {
     for size in ALL_SIZES {
         let all = texts(&w, size);
         assert!(!has(&all, "設計評審"), "{all:?}");
-        assert!(has(&all, "台北"), "{all:?}");
+        // 1×2 與 2×1 只放得下兩個其他時區
+        assert!(
+            all.join("|")
+                .contains(if size.is_slim() { "東京" } else { "台北" }),
+            "{all:?}"
+        );
     }
     // 切回行事曆：沒有附上的風格與行程都回到預設
     push(&mut w, "mode = calendar");
@@ -373,10 +374,14 @@ fn unlinked_calendar_keeps_the_real_month_and_asks_to_sign_in_once() {
         for size in ALL_SIZES {
             let all = texts(&w, size);
             let label = format!("{style} {size:?}: {all:?}");
-            // 整月月曆與 2×2／4×2 農曆卡沒有行程區
-            let has_events = style == "apple_split"
-                || (style == "lunar_focus" && size.dip_dimensions().1 > 200.0);
-            let asked = all.iter().filter(|t| *t == shown).count();
+            // 較矮的整月月曆與農曆卡沒有行程區
+            let has_events = style == "apple_split" || size.dip_dimensions().1 > 200.0;
+            let asked = if size == WidgetSize::Narrow1x2 {
+                // 直條分成兩行
+                all.join("").matches(shown).count()
+            } else {
+                all.iter().filter(|t| *t == shown).count()
+            };
             assert_eq!(asked, usize::from(has_events), "{label}");
             assert!(!has(&all, other), "{label}");
             assert!(all.join("|").contains('9'), "{label}");
@@ -427,12 +432,24 @@ fn large_sizes_list_upcoming_events_and_mark_days() {
     let w = with_events("");
     let large = texts(&w, WidgetSize::Large4x4);
     assert!(has(&large, "設計評審") && has(&large, "繳信用卡費"));
-    assert!(!has(&large, "牙醫回診"));
-    for day in ["[dot] 10", "[dot] 22", "[today] 9", "[center] 11"] {
-        assert!(has(&large, day), "{day}");
+    assert!(has(&large, "牙醫回診"));
+    // 小月曆以強調色標出有行程的日子
+    for (day, color) in [
+        ("[center] 10", SemanticColor::Accent),
+        ("[center] 22", SemanticColor::Accent),
+        ("[today] 9", SemanticColor::Danger),
+        ("[center] 11", SemanticColor::Primary),
+    ] {
+        assert!(
+            flat(&w, WidgetSize::Large4x4).iter().any(|n| matches!(
+                &n.kind,
+                FlatNodeKind::Text { content, color: shown, .. } if content == day && *shown == color
+            )),
+            "{day}"
+        );
     }
     let xl = texts(&w, WidgetSize::XLarge6x4);
-    for title in ["設計評審", "繳信用卡費", "牙醫回診", "冬至", "一月"] {
+    for title in ["設計評審", "繳信用卡費", "牙醫回診", "冬至", "[today] 9"] {
         assert!(has(&xl, title), "{title}");
     }
     let mut off = with_events("");
@@ -478,7 +495,8 @@ fn month_grids_hold_only_their_own_days() {
     ] {
         for style in ["apple_split", "month_grid", "lunar_focus"] {
             let w = widget(&format!("{config}\ncalendar_display_style = {style}"));
-            for size in ALL_SIZES {
+            // 1×2 與 2×1 只有這一週
+            for size in ALL_SIZES.into_iter().filter(|size| !size.is_slim()) {
                 let nodes = flat(&w, size);
                 let grids: Vec<u32> = nodes
                     .iter()
@@ -489,6 +507,11 @@ fn month_grids_hold_only_their_own_days() {
                     let cells: Vec<(&str, SemanticColor)> = nodes
                         .iter()
                         .filter(|n| n.parent == Some(*grid))
+                        // 有農曆的格子是兩行一組：取上面的日期
+                        .filter_map(|n| match n.kind {
+                            FlatNodeKind::VStack => nodes.iter().find(|c| c.parent == Some(n.id)),
+                            _ => Some(n),
+                        })
                         .filter_map(|n| match &n.kind {
                             FlatNodeKind::Text { content, color, .. } => {
                                 Some((content.as_str(), *color))
@@ -497,8 +520,14 @@ fn month_grids_hold_only_their_own_days() {
                         })
                         .collect();
                     assert_eq!(cells.len() % 7, 0);
-                    if grids.len() == 2 {
-                        assert_eq!(cells.len(), 49);
+                    // 接下來七天的橫條不是月曆
+                    if cells.len() == 7 {
+                        continue;
+                    }
+                    if style == "month_grid" && size == WidgetSize::XLarge6x4 {
+                        // 並排的兩個月列數相同：都取較多的那個月
+                        let weeks = if config.ends_with("true") { 5 } else { 6 };
+                        assert_eq!(cells.len(), 7 * (weeks + 1));
                     }
                     let mut expected_day = 1;
                     for (index, (content, color)) in cells.iter().enumerate().skip(7) {
@@ -554,8 +583,15 @@ fn status_message_is_transient_and_events_expire() {
         &mut w,
         "calendar_account_state = v1;g=pending;m=none;at=1796778000;msg=請在瀏覽器完成 Google 授權",
     );
-    for size in &ALL_SIZES[1..] {
-        let all = texts(&w, *size).join("");
+    // 直條與 2×2 放不下說明：不顯示行程，也不顯示半句話
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Small2x2] {
+        assert!(!texts(&w, size).join("").contains("設計評審"), "{size:?}");
+    }
+    for size in ALL_SIZES
+        .into_iter()
+        .filter(|size| !matches!(size, WidgetSize::Narrow1x2 | WidgetSize::Small2x2))
+    {
+        let all = texts(&w, size).join("");
         assert!(all.contains("請在瀏覽器完成"), "{size:?}: {all}");
         assert!(!all.contains("設計評審"), "{size:?}: {all}");
     }
@@ -589,7 +625,26 @@ fn long_titles_are_cut_to_the_layout_budget() {
         &mut w,
         &format!("calendar_events_state = v1;tz=480;st=ok;ev=20261209|1400|1530|g|{long}|{long}"),
     );
-    for size in ALL_SIZES {
+    // 新的窄版由版面引擎依實際寬度省略
+    let measured = [
+        WidgetSize::Narrow1x2,
+        WidgetSize::Short2x1,
+        WidgetSize::Tall2x4,
+    ];
+    for size in measured {
+        let nodes = flat(&w, size);
+        assert!(
+            nodes.iter().any(|n| matches!(
+                &n.kind,
+                FlatNodeKind::Text { content, ellipsis: true, .. } if content.contains("非常")
+            )),
+            "{size:?}"
+        );
+    }
+    for size in ALL_SIZES
+        .into_iter()
+        .filter(|size| !measured.contains(size))
+    {
         let all = texts(&w, size);
         let title = all.iter().find(|t| t.starts_with("非常"));
         assert!(title.is_some_and(|t| t.ends_with('…')), "{size:?}");
@@ -615,4 +670,115 @@ fn compact_month_drops_its_title_only_for_six_week_months() {
         assert!(has(&shown, "[center] 31"), "{size:?}: {shown:?}");
     }
     assert!(has(&texts(&w, WidgetSize::Large4x4), "一月"));
+}
+
+// ---- 立即更新 ----
+
+fn refresh_icon(w: &TimeWidget, size: WidgetSize) -> Option<String> {
+    let icons: Vec<String> = flat(w, size)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Button {
+                action_id, icon, ..
+            } if action_id == "sync_calendar" => icon,
+            _ => None,
+        })
+        .collect();
+    assert!(icons.len() <= 1, "{size:?}: 一張卡片只有一顆");
+    icons.into_iter().next()
+}
+
+/// 只有連結了線上行事曆的行事曆模式有更新按鈕，1×2 與 2×1 除外。
+#[test]
+fn only_a_linked_calendar_can_refresh() {
+    for style in ["apple_split", "month_grid", "lunar_focus"] {
+        let config = format!("calendar_display_style = {style}");
+        let linked = with_events(&config);
+        let unlinked = widget(&config);
+        let hidden = widget(&format!("{SOURCE}\n{config}\nshow_events = false"));
+        for size in ALL_SIZES {
+            assert_eq!(
+                refresh_icon(&linked, size).is_some(),
+                !size.is_slim(),
+                "{style} {size:?}"
+            );
+            assert_eq!(refresh_icon(&unlinked, size), None, "{style} {size:?}");
+            assert_eq!(refresh_icon(&hidden, size), None, "{style} {size:?}");
+        }
+    }
+    for mode in ["clock", "countdown", "progress"] {
+        let w = widget(&format!("mode = {mode}\n{SOURCE}"));
+        for size in ALL_SIZES {
+            assert_eq!(refresh_icon(&w, size), None, "{mode} {size:?}");
+        }
+    }
+    let manifest = manifest();
+    let action = |mode: &str| {
+        let values = std::collections::BTreeMap::from([("mode".to_string(), mode.to_string())]);
+        manifest.refresh_action(&values).map(ToString::to_string)
+    };
+    assert_eq!(action("calendar").as_deref(), Some("sync_calendar"));
+    assert_eq!(action("clock"), None);
+}
+
+#[test]
+fn refreshing_turns_the_button_and_ends_with_the_host_result() {
+    use deskkit_sdk::refresh::{Outcome, RESULT_KEY};
+    for style in ["apple_split", "month_grid", "lunar_focus"] {
+        let mut w = with_events(&format!("calendar_display_style = {style}"));
+        assert!(w.on_action("sync_calendar"));
+        for size in ALL_SIZES.into_iter().filter(|size| !size.is_slim()) {
+            assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:busy"));
+        }
+        assert!(has(&texts(&w, WidgetSize::Tall2x4), "更新中…"), "{style}");
+        // 預約的喚醒不晚於宿主沒有回應時的期限
+        assert!(w.active.next_wakeup(TS).is_some());
+        let done = Outcome::Done.to_wire(1);
+        push(&mut w, &format!("{RESULT_KEY} = {done}"));
+        assert_eq!(
+            refresh_icon(&w, WidgetSize::Medium4x2).as_deref(),
+            Some("refresh:done"),
+            "{style}"
+        );
+        // 十秒內再按：說明剛更新過，仍回應動作
+        assert!(w.on_action("sync_calendar"));
+        assert!(has(&texts(&w, WidgetSize::Tall2x4), "剛更新過"), "{style}");
+    }
+}
+
+/// 剛加入來源時說「更新中」；宿主一直沒有回應就不再等。
+#[test]
+fn first_sync_says_updating_then_gives_up() {
+    let mut w = widget(SOURCE);
+    let _ = w.on_wakeup(TS);
+    for size in [
+        WidgetSize::Narrow1x2,
+        WidgetSize::Short2x1,
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+    ] {
+        assert!(has(&texts(&w, size), "更新中…"), "{size:?}");
+    }
+    assert!(w.on_wakeup(TS + 60_000));
+    assert!(has(&texts(&w, WidgetSize::Narrow1x2), "無法更新"));
+    assert!(has(&texts(&w, WidgetSize::Large4x4), "無法更新行程"));
+}
+
+/// 這一週：每週起始日依設定，今天有紅圈，跨月時日期接續。
+#[test]
+fn slim_month_style_is_the_current_week() {
+    for (config, first, last) in [("false", "6", "12"), ("true", "7", "13")] {
+        let w = widget(&format!(
+            "calendar_display_style = month_grid\nstart_monday = {config}"
+        ));
+        for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+            let all = texts(&w, size);
+            assert_eq!(all.len(), 14, "{size:?}");
+            assert!(has(&all, "[today] 9"), "{all:?}");
+            assert!(has(&all, &format!("[center] {first}")), "{all:?}");
+            assert!(has(&all, &format!("[center] {last}")), "{all:?}");
+        }
+    }
 }
