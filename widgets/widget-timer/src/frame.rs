@@ -188,17 +188,14 @@ impl Face {
             _ => (HERO_DIP, 76.0),
         };
         c.put(Rect::new(0.0, 0.0, width, 21.0), heading_title(self.title));
-        // 6×4 的按鍵在左下角：時間也靠左對齊
         c.put(
             Rect::new(0.0, 64.0, width, 132.0),
-            self.big_time(font, long_font, !wide),
+            self.big_time(font, long_font, true),
         );
-        let status = if wide {
-            note(self.status.clone())
-        } else {
-            centered_note(self.status.clone())
-        };
-        c.put(Rect::new(0.0, 204.0, width, 17.0), status);
+        c.put(
+            Rect::new(0.0, 204.0, width, 17.0),
+            centered_note(self.status.clone()),
+        );
         self.place_keys(&mut c, &keys(size));
         c.into_root(width, height, padding)
     }
