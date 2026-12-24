@@ -17,6 +17,16 @@ pub const NOTES_KV_KEY: &str = "notes_v1";
 /// 已連結雲端帳號時，兩次背景同步的最短間隔。
 const SYNC_INTERVAL_MS: u64 = 60_000;
 
+/// 本機待辦的項目上限；到達上限時拒絕新增，不動既有的項目。
+const MAX_LOCAL_ITEMS: usize = 100;
+/// 整份本機清單的長度上限（位元組）：宿主拒收超過 16 KiB 的儲存動作（含動作名稱），
+/// 沒存進設定的變更會在下次啟動時被舊內容蓋掉。
+const MAX_LIST_BYTES: usize = 16_000;
+/// 「清單已滿」說明在卡片上停留的時間（毫秒）。
+const FULL_NOTICE_MS: u64 = 120_000;
+/// 拒絕新增時的說明。
+const FULL_NOTICE: &str = "清單已滿，這一項沒有加入";
+
 /// 標題列「+」鈕（卡面唯一的新增入口）的動作識別碼。
 const ADD_ACTION: &str = "prompt_add";
 /// 小尺寸（高兩格）單欄最多列數。
@@ -239,6 +249,8 @@ pub struct TodoMode {
     cloud: CloudSync,
     /// 最近一次喚醒的時間戳（毫秒，宿主時鐘）；帳號訊息 TTL 以此為準。
     last_timestamp_ms: u64,
+    /// 因清單已滿而拒絕新增的時間
+    refused_at_ms: Option<u64>,
     /// 最近一次要求雲端同步的時間（毫秒）；尚未要求過時為 `None`。
     last_sync_ms: Option<u64>,
 }
@@ -252,6 +264,7 @@ impl Default for TodoMode {
             accounts: AccountLinks::default(),
             cloud: CloudSync::default(),
             last_timestamp_ms: 0,
+            refused_at_ms: None,
             last_sync_ms: None,
         }
     }
@@ -273,13 +286,14 @@ impl TodoMode {
             .join("\n")
     }
 
-    /// 將筆記內容行解析為本機項目（最多 12 筆；`[x]` / `[X]` 前綴為已完成）。
+    /// 將筆記內容行解析為本機項目（`[x]` / `[X]` 前綴為已完成）。
+    ///
+    /// 全部保留：下一次儲存會寫回整份清單，在這裡截斷就等於刪除使用者的待辦。
     fn parse_note_lines(lines: &[&str]) -> Vec<TodoItem> {
         lines
             .iter()
             .copied()
             .filter(|l| !l.is_empty())
-            .take(12)
             .map(|line| {
                 if let Some(rest) = line
                     .strip_prefix("[x] ")
@@ -708,6 +722,9 @@ impl TodoMode {
 
     /// 需要使用者知道的雲端訊息：同步結果、帳號狀態或同步失敗。
     fn cloud_message(&self) -> Option<&str> {
+        if self.refused_at_ms.is_some() {
+            return Some(FULL_NOTICE);
+        }
         self.cloud
             .message
             .as_deref()
@@ -792,6 +809,13 @@ impl TodoMode {
         row(16.0, children).with_flex_share(1.0)
     }
 
+    /// 是否還能新增一項；上限只計本機項目，雲端待辦不佔名額。
+    fn has_room_for(&self, text: &str) -> bool {
+        let local = self.items.iter().filter(|it| it.cloud.is_none()).count();
+        let bytes = self.serialize_items().len() + "\n[ ] ".len() + text.len();
+        local < MAX_LOCAL_ITEMS && bytes <= MAX_LIST_BYTES
+    }
+
     /// 目前項目總數。
     #[must_use]
     pub fn len(&self) -> usize {
@@ -831,13 +855,16 @@ impl Widget for TodoMode {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
-        let had_message = self.fresh_account_message().is_some();
+        let had_message = self.fresh_account_message().is_some() || self.refused_at_ms.is_some();
         self.last_timestamp_ms = timestamp_ms;
         if self.sync_due(timestamp_ms) {
             let _ = host_open_uri("deskkit-action://todo/sync");
         }
-        // 帳號訊息到期時重繪一次，換回一般的同步狀態
-        had_message != self.fresh_account_message().is_some()
+        self.refused_at_ms = self
+            .refused_at_ms
+            .filter(|at| timestamp_ms.saturating_sub(*at) < FULL_NOTICE_MS);
+        // 訊息到期時重繪一次，換回一般的同步狀態
+        had_message != (self.fresh_account_message().is_some() || self.refused_at_ms.is_some())
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -867,12 +894,12 @@ impl Widget for TodoMode {
             // 待辦以一行一項保存，貼上的多行文字合成一行
             let text = payload.map(|raw| raw.lines().map(str::trim).collect::<Vec<_>>().join(" "));
             if let Some(text) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                // 上限只針對本機項目：避免新的本機項目把雲端待辦擠出清單。
-                if self.items.iter().filter(|it| it.cloud.is_none()).count() >= 12 {
-                    if let Some(pos) = self.items.iter().rposition(|it| it.cloud.is_none()) {
-                        self.items.remove(pos);
-                    }
+                // 滿了就拒絕新的一項並在卡片上說明，絕不擠掉既有的項目
+                if !self.has_room_for(text) {
+                    self.refused_at_ms = Some(self.last_timestamp_ms);
+                    return true;
                 }
+                self.refused_at_ms = None;
                 self.items.insert(
                     0,
                     TodoItem {
@@ -898,6 +925,7 @@ impl Widget for TodoMode {
             let before = self.items.len();
             self.items.retain(|it| !it.done);
             if self.items.len() != before {
+                self.refused_at_ms = None;
                 self.persist();
                 return true;
             }

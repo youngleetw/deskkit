@@ -490,3 +490,82 @@ fn small_sizes_only_give_up_a_row_for_messages() {
     );
     assert_eq!(toggles(&w, WidgetSize::Small2x2), 1);
 }
+
+/// 本機待辦超過上限時不刪除任何一項：載入全部保留、存回同樣的內容，新增的則拒絕並說明。
+#[test]
+fn a_full_list_refuses_new_items_and_never_drops_old_ones() {
+    let lines = |count: usize| -> String {
+        (1..=count)
+            .map(|i| format!("[ ] 項目 {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // 第 13 項與其後的項目照常加入（舊版會擠掉最後一項）
+    let mut w = TodoMode::default();
+    assert!(w.on_config_changed(&lines(12)).is_ok());
+    assert!(w.on_action_with_payload("add_item", Some("第十三項")));
+    assert_eq!(w.len(), 13);
+    assert!(w.serialize_items().ends_with("[ ] 項目 12"));
+
+    for count in [MAX_LOCAL_ITEMS, MAX_LOCAL_ITEMS + 50] {
+        // 從設定與從 KV 載入都保留全部
+        let mut w = TodoMode::default();
+        w.restore_items(&lines(count));
+        assert_eq!(w.serialize_items(), lines(count));
+        let config = format!("{}\ntodo_state=v1;st=ok;t=g~abc~0~買蛋", lines(count));
+        assert!(w.on_config_changed(&config).is_ok());
+        assert_eq!(w.serialize_items(), lines(count));
+        assert_eq!(w.len(), count + 1);
+        // 新增的兩個入口都拒絕，畫面要重繪並說明；雲端項目也還在
+        for action in ["add_item", "add_note"] {
+            assert!(w.on_action_with_payload(action, Some("新的一項")));
+            assert_eq!(w.serialize_items(), lines(count));
+            assert_eq!(w.len(), count + 1);
+        }
+        for size in [WidgetSize::Small2x2, WidgetSize::Large4x4] {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let all = texts(&w.on_render_flat(&ctx));
+            assert!(all.iter().any(|(t, _)| t == FULL_NOTICE), "{size:?}");
+        }
+        // 勾選與存檔仍是完整的清單
+        assert!(w.on_action("toggle:0"));
+        assert_eq!(w.serialize_items().lines().count(), count);
+    }
+}
+
+/// 雲端待辦不佔本機名額；清出空間後可以再新增，說明隨之消失。
+#[test]
+fn room_counts_local_items_only_and_returns_after_clearing() {
+    let mut w = TodoMode::default();
+    let cloud: Vec<String> = (0..60).map(|i| format!("t=g~h{i}~0~雲端 {i}")).collect();
+    let local = vec!["[ ] 本機"; MAX_LOCAL_ITEMS - 1].join("\n");
+    let config = format!("{local}\ntodo_state=v1;st=ok;{}", cloud.join(";"));
+    assert!(w.on_config_changed(&config).is_ok());
+    assert!(w.on_action_with_payload("add_item", Some("最後一項")));
+    assert_eq!(w.cloud_message(), None);
+    assert!(w.on_action_with_payload("add_item", Some("放不下")));
+    assert_eq!(w.cloud_message(), Some(FULL_NOTICE));
+    assert_eq!(w.len(), MAX_LOCAL_ITEMS + 60);
+    assert!(w.on_action("toggle:0"));
+    assert!(w.on_action("clear_done"));
+    assert_eq!(w.cloud_message(), None);
+    assert!(w.on_action_with_payload("add_item", Some("放得下")));
+    assert_eq!(w.len(), MAX_LOCAL_ITEMS + 60);
+    // 說明過一段時間自動消失並重繪一次
+    assert!(w.on_action_with_payload("add_item", Some("放不下")));
+    assert!(!w.on_wakeup(FULL_NOTICE_MS - 1));
+    assert!(w.on_wakeup(FULL_NOTICE_MS));
+    assert_eq!(w.cloud_message(), None);
+}
+
+/// 整份清單的長度不超過宿主接受的儲存動作（16 KiB）：沒存進設定的項目下次啟動會消失。
+#[test]
+fn long_items_are_refused_before_the_host_rejects_the_save() {
+    let mut w = TodoMode::default();
+    let long = "字".repeat(1_000);
+    while w.on_action_with_payload("add_item", Some(&long)) && w.cloud_message().is_none() {}
+    assert_eq!(w.cloud_message(), Some(FULL_NOTICE));
+    let saved = w.serialize_items();
+    assert_eq!(saved.lines().count(), 5);
+    assert!("deskkit-action://notes/save\n".len() + saved.len() <= 16 * 1024);
+}
