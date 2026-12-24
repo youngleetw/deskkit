@@ -24,6 +24,7 @@
 pub mod airpods;
 mod astro;
 mod asus;
+pub mod buds;
 mod centurion;
 mod controllers;
 mod corsair;

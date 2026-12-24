@@ -161,6 +161,8 @@ pub enum Source {
     Vendor,
     /// Apple 與 Beats 的藍牙廣播
     AppleBroadcast,
+    /// 藍牙耳機的分耳電量（Fast Pair 或廠商的服務）
+    Earbuds,
 }
 
 /// 某個來源看到的一部裝置。

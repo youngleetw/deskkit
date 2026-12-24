@@ -8,8 +8,13 @@
 
 #![allow(unsafe_code)]
 
+mod adverts;
+mod bluetooth;
+mod gatt;
 mod hid;
 mod names;
+mod radio;
+mod rfcomm;
 mod system;
 
 use std::collections::HashSet;
@@ -18,18 +23,23 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use deskkit_battery::buds::{Buds, Headphones};
 use deskkit_battery::{Engine, Policy, Reading, Sighting, Source, airpods, merge};
 use deskkit_common::{BatteryEvidence, WirelessDeviceBattery, WirelessDeviceKind};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::WaitForSingleObject;
 
-use self::system::{Apartment, BluetoothDevices};
+use self::adverts::Air;
+use self::bluetooth::BluetoothDevices;
+use self::system::Apartment;
 use crate::worker::SharedEventGuard;
 
 /// 兩輪之間至少間隔這麼久（裝置插拔會連續觸發要求）。
 const MIN_GAP: Duration = Duration::from_secs(5);
-/// 收聽 Apple 廣播的時間；裝置約每 1–2 秒送出一次。
+/// 收聽廣播的時間；Apple 耳機約每 1–2 秒送出一次。
 const LISTEN_MS: u32 = 4_000;
+/// 只為 Fast Pair 掃描時的最短間隔：廣播很少帶有電量，不值得每輪都掃描。
+const FAST_PAIR_GAP: Duration = Duration::from_secs(110);
 
 /// 關閉時釋放的核心控制代碼。
 struct OwnedHandle(HANDLE);
@@ -210,6 +220,8 @@ fn work(shared: &Shared, bell: &Receiver<()>) {
         clock: Instant::now(),
         hids: hid::HidList::default(),
         engine: Engine::new(),
+        buds: Buds::new(),
+        fast_pair_at: None,
     };
     while bell.recv().is_ok() {
         if shared.cancel.is_set() {
@@ -240,11 +252,14 @@ struct Round {
     clock: Instant,
     hids: hid::HidList,
     engine: Engine,
+    buds: Buds,
+    /// 上次收聽 Fast Pair 廣播的時間
+    fast_pair_at: Option<Instant>,
 }
 
 impl Round {
     fn run(&mut self, policy: Policy, cancel: &Arc<Cancel>) -> Vec<WirelessDeviceBattery> {
-        let bluetooth = system::bluetooth_devices();
+        let bluetooth = bluetooth::bluetooth_devices();
         let mut seen = bluetooth_sightings(&bluetooth);
         seen.extend(system::xinput_batteries().into_iter().map(xinput_sighting));
 
@@ -266,22 +281,47 @@ impl Round {
             }
         }
         seen.extend(asked);
-        // 沒有連接 Apple 耳機時完全不掃描
-        if !bluetooth.apple.is_empty() && !cancel.is_set() {
-            seen.extend(self.apple_sightings(&bluetooth, cancel));
+        if !cancel.is_set() {
+            let air = self.listen(&bluetooth, cancel);
+            seen.extend(self.apple_sightings(&bluetooth, &air));
+            let mut radio = radio::WindowsRadio {
+                cancel,
+                clock: self.clock,
+            };
+            let connected = &bluetooth.connected;
+            seen.extend(
+                self.buds
+                    .round(connected, &air.fast_pair, policy, &mut radio),
+            );
+            for change in self.buds.take_changes() {
+                tracing::info!("藍牙耳機電量：{change}");
+            }
         }
         merge::combine(seen, unix_ms())
     }
 
-    fn apple_sightings(&self, bluetooth: &BluetoothDevices, cancel: &Cancel) -> Vec<Sighting> {
+    /// 被動收聽廣播；沒有連接會送出電量的耳機時完全不掃描。
+    fn listen(&mut self, bluetooth: &BluetoothDevices, cancel: &Cancel) -> Air {
+        let apple = !bluetooth.apple.is_empty();
+        let fast_pair = bluetooth.connected.iter().any(Headphones::has_fast_pair)
+            && (apple
+                || self
+                    .fast_pair_at
+                    .is_none_or(|at| at.elapsed() >= FAST_PAIR_GAP));
+        if fast_pair {
+            self.fast_pair_at = Some(Instant::now());
+        }
+        adverts::listen(self.clock, LISTEN_MS, apple, fast_pair, cancel)
+    }
+
+    fn apple_sightings(&self, bluetooth: &BluetoothDevices, air: &Air) -> Vec<Sighting> {
         let connected: Vec<u16> = bluetooth.apple.iter().map(|p| p.model).collect();
-        let heard = system::listen_for_apple(self.clock, LISTEN_MS, cancel);
         let now = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         bluetooth
             .apple
             .iter()
             .filter_map(|product| {
-                let mut reading = airpods::decide(product.model, &connected, &heard, now)?;
+                let mut reading = airpods::decide(product.model, &connected, &air.apple, now)?;
                 Some(Sighting {
                     place: product.place,
                     name: reading.name.take()?,
