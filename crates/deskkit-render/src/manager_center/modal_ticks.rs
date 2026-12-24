@@ -29,6 +29,8 @@ const TICK_TIMER_ID: usize = 9002;
 const BUSY_PACE_MS: u32 = 8;
 /// 沒有動畫時的間隔：遙測等執行緒訊息在巢狀迴圈裡會被丟棄，仍要定期查看。
 const IDLE_PACE_MS: u32 = 100;
+/// 對話框開著而桌面暫停中（隱藏、鎖定、睡眠）時的間隔：只為了接到恢復的指令。
+const PAUSED_PACE_MS: u32 = 1_000;
 
 /// 正在執行的巢狀迴圈。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,17 +120,21 @@ impl<'a, 'b> ManagerWindowSlot<'a, 'b> {
             return;
         };
         let started = Instant::now();
-        let frame = {
+        let (frame, gap) = {
             // 借用中（例如桌面事件裡又開了輸入框）：這一格略過，計時器會再來
             let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
                 return;
             };
             match kind {
-                ModalLoop::Dialog => super::FrameOutcome {
-                    wait_ms: runtime.dialog_frame(),
-                    ..super::FrameOutcome::default()
-                },
-                ModalLoop::Window => runtime.pump_frame(hwnd),
+                ModalLoop::Dialog => (
+                    super::FrameOutcome::default(),
+                    runtime.dialog_frame(started),
+                ),
+                ModalLoop::Window => {
+                    let frame = runtime.pump_frame(hwnd);
+                    let gap = next_gap(frame.wait_ms, started.elapsed());
+                    (frame, gap)
+                }
             }
         };
         if frame.release_capture {
@@ -146,7 +152,6 @@ impl<'a, 'b> ManagerWindowSlot<'a, 'b> {
         }
         // 影格裡結束了巢狀迴圈：不要把計時器又開起來
         if self.ticks.active.get().is_some() {
-            let gap = next_gap(frame.wait_ms, started.elapsed());
             self.ticks.due.set(Some(Instant::now() + gap));
             arm(hwnd, u32::try_from(gap.as_millis()).unwrap_or(IDLE_PACE_MS));
         }
@@ -164,18 +169,20 @@ impl<'a, 'b> ManagerWindowSlot<'a, 'b> {
             let _ = SetForegroundWindow(hwnd);
         }
         let mut runtime = self.runtime.borrow_mut();
-        let _ = runtime.poll_desktop_request();
+        let _ = runtime.follow_desktop(hwnd);
         Some(runtime)
     }
 }
 
 impl WindowRuntime<'_, '_> {
-    /// 對話框期間的一格：只推進桌面。回傳下一格之前可以等多久（毫秒）。
-    fn dialog_frame(&mut self) -> u32 {
+    /// 對話框期間的一格：只推進桌面。回傳下一格之前要等多久。
+    fn dialog_frame(&mut self, started: Instant) -> Duration {
         if (self.on_event)(ManagerHostEvent::DesktopTick) {
-            BUSY_PACE_MS
+            next_gap(BUSY_PACE_MS, started.elapsed())
+        } else if self.desktop_paused() {
+            Duration::from_millis(u64::from(PAUSED_PACE_MS))
         } else {
-            self.idle_wait_ms()
+            next_gap(self.idle_wait_ms(), started.elapsed())
         }
     }
 }

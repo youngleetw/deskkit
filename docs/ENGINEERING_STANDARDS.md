@@ -43,6 +43,8 @@ flowchart LR
    - 右鍵選單與系統匣選單（`TrackPopupMenuEx`）在自己的短期執行緒上顯示（`deskkit-desktop/src/popup_menu.rs`），結果送回 UI 執行緒；不得在 UI 執行緒直接呼叫。
    - 管理中心的移動、縮放、標題列系統選單與檔案選擇視窗由系統自己跑迴圈：只在這段期間以計時器推進桌面影格（`manager_center/modal_ticks.rs`），結束時立即移除計時器，平常不多醒來。
    - 桌面小工具的右鍵選單由主迴圈與 `DesktopTick` 共用 `widget_menu_host.rs`；桌面上的變更以 `ManagerHostEvent::PollDesktopRequest` 交給開著的管理中心，不得被它的下一次變更蓋回去。
+   - 卡片與系統匣開啟的文字輸入框在自己的執行緒上顯示（`text_dialog.rs`、`card_dialogs.rs`），UI 執行緒不得等待輸入；套用前要確認對象還在桌面上。
+   - 改變桌面的系統匣指令只在 `tray_commands.rs` 處理，主迴圈與 `DesktopTick` 共用。只有結束與登出留在佇列（先關閉管理中心再寫入資料），安裝要求與「檢查更新」由管理中心自己查詢。
 
 ---
 

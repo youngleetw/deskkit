@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
     WM_CLOSE, WM_COMMAND, WM_DRAWITEM, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOPMOST, WS_POPUPWINDOW,
-    WS_TABSTOP, WS_VISIBLE,
+    WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUPWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -748,31 +748,57 @@ fn dark_mode_api() -> Option<DarkModeApi> {
     })
 }
 
-/// 深色輸入框開著期間讓行程允許深色控制項；結束（輸入框銷毀後）時還原成先前的設定。
+/// 深色輸入框開著期間讓行程允許深色控制項；最後一個輸入框銷毀後還原成先前的設定。
+/// 輸入框可能同時在不同執行緒上開著（卡片與管理中心各一個），所以計數，不能各自還原。
 struct DarkAppModeScope {
     api: DarkModeApi,
-    previous: i32,
+}
+
+/// 開著的深色輸入框數，以及第一個開啟前的 `PreferredAppMode`。
+static DARK_APP_MODE: std::sync::Mutex<(u32, i32)> = std::sync::Mutex::new((0, APP_MODE_DEFAULT));
+
+/// 開始使用：第一個時才需要改設定。
+const fn dark_scope_enter(state: &mut (u32, i32)) -> bool {
+    state.0 += 1;
+    state.0 == 1
+}
+
+/// 結束使用：最後一個時回傳要還原的設定。
+fn dark_scope_leave(state: &mut (u32, i32)) -> Option<i32> {
+    state.0 = state.0.saturating_sub(1);
+    (state.0 == 0).then(|| {
+        if (APP_MODE_DEFAULT..=APP_MODE_MAX).contains(&state.1) {
+            state.1
+        } else {
+            APP_MODE_DEFAULT
+        }
+    })
 }
 
 impl DarkAppModeScope {
     fn enter() -> Option<Self> {
         let api = dark_mode_api()?;
-        // SAFETY: 入口於已驗證的組建範圍內解析；參數為 `PreferredAppMode` 的合法值。
-        let previous = unsafe { (api.set_mode)(APP_MODE_ALLOW_DARK) };
-        Some(Self { api, previous })
+        let mut state = DARK_APP_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dark_scope_enter(&mut state) {
+            // SAFETY: 入口於已驗證的組建範圍內解析；參數為 `PreferredAppMode` 的合法值。
+            state.1 = unsafe { (api.set_mode)(APP_MODE_ALLOW_DARK) };
+        }
+        Some(Self { api })
     }
 }
 
 impl Drop for DarkAppModeScope {
     fn drop(&mut self) {
-        let restore = if (APP_MODE_DEFAULT..=APP_MODE_MAX).contains(&self.previous) {
-            self.previous
-        } else {
-            APP_MODE_DEFAULT
-        };
-        // SAFETY: 同 `enter`；還原成合法的 `PreferredAppMode` 值。
-        unsafe {
-            let _ = (self.api.set_mode)(restore);
+        let mut state = DARK_APP_MODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(restore) = dark_scope_leave(&mut state) {
+            // SAFETY: 同 `enter`；還原成合法的 `PreferredAppMode` 值。
+            unsafe {
+                let _ = (self.api.set_mode)(restore);
+            }
         }
     }
 }
@@ -806,43 +832,64 @@ struct LaunchDialogState {
     alert: bool,
 }
 
-/// 啟動器「加入啟動器」輸入框：貼上網址或路徑，或以「選擇檔案…」「選擇資料夾…」挑選（選到的完整路徑
-/// 填入輸入框，使用者仍可加上「名稱 | 」再送出）。按「加入」後以 `validator` 在背景執行緒驗證
-/// （含檔案系統與捷徑檢查，不卡住介面）；不通過時輸入框留著、保留輸入的文字，並在下方說明原因。
-/// 通過時回傳 `validator` 給的文字；取消時回傳 `None`。送出或取消後立即銷毀。
-#[must_use]
-pub fn show_launch_target_dialog(dark_mode: bool, validator: LaunchValidator) -> Option<String> {
-    text_input_dialog_impl(
-        0,
-        deskkit_common::ui_copy::LAUNCHER_ADD_TITLE,
-        "",
-        deskkit_common::ui_copy::LAUNCHER_ADD_CONFIRM,
-        deskkit_common::ui_copy::LAUNCHER_ADD_CANCEL,
-        deskkit_common::ui_copy::LAUNCHER_ADD_PLACEHOLDER,
-        dark_mode,
-        Some(validator),
-    )
+/// 輸入框的文字；`placeholder` 為輸入框空白時的提示（空字串＝不提示）。
+pub(crate) struct DialogText<'a> {
+    pub title: &'a str,
+    pub initial: &'a str,
+    pub confirm: &'a str,
+    pub cancel: &'a str,
+    pub placeholder: &'a str,
 }
 
-/// 彈出非常駐待辦輸入框（便條卡面「+」鈕）：`owner_hwnd` 為觸發小工具的視窗（0 = 螢幕置中）、
-/// `dark_mode` 由呼叫端依系統主題決定；用詞取 `deskkit_common::ui_copy` 常數。完整支援中文 IME、
-/// 選取與 Enter/Esc，送出或取消後立即銷毀釋放全部資源。
-#[must_use]
-pub fn show_note_input_dialog(owner_hwnd: isize, dark_mode: bool) -> Option<String> {
-    text_input_dialog_impl(
-        owner_hwnd,
-        deskkit_common::ui_copy::NOTE_ADD_TITLE,
-        "",
-        deskkit_common::ui_copy::NOTE_ADD_CONFIRM,
-        deskkit_common::ui_copy::NOTE_ADD_CANCEL,
-        deskkit_common::ui_copy::NOTE_ADD_PLACEHOLDER,
-        dark_mode,
-        None,
-    )
+impl DialogText<'static> {
+    /// 新增待辦（便條卡面「+」）。
+    pub(crate) const NOTE: Self = Self {
+        title: deskkit_common::ui_copy::NOTE_ADD_TITLE,
+        initial: "",
+        confirm: deskkit_common::ui_copy::NOTE_ADD_CONFIRM,
+        cancel: deskkit_common::ui_copy::NOTE_ADD_CANCEL,
+        placeholder: deskkit_common::ui_copy::NOTE_ADD_PLACEHOLDER,
+    };
+
+    /// 加入啟動器：貼上網址或路徑，或以「選擇檔案…」「選擇資料夾…」挑選（選到的完整路徑填入輸入框，
+    /// 使用者仍可加上「名稱 | 」再送出）。按「加入」後以 [`LaunchValidator`] 在背景執行緒驗證
+    /// （含檔案系統與捷徑檢查，不卡住介面）；不通過時輸入框留著、保留輸入的文字，並在下方說明原因。
+    pub(crate) const LAUNCHER: Self = Self {
+        title: deskkit_common::ui_copy::LAUNCHER_ADD_TITLE,
+        initial: "",
+        confirm: deskkit_common::ui_copy::LAUNCHER_ADD_CONFIRM,
+        cancel: deskkit_common::ui_copy::LAUNCHER_ADD_CANCEL,
+        placeholder: deskkit_common::ui_copy::LAUNCHER_ADD_PLACEHOLDER,
+    };
 }
 
-/// 彈出 DPI 感知的非常駐文字輸入視窗（支援預填文字、自訂送出按鈕文案、擁有者視窗置中、
-/// 自繪標題列與深色模式），適用於建立自訂類別或重新命名既有類別；送出或取消後立即銷毀釋放全部資源。
+impl<'a> DialogText<'a> {
+    pub(crate) const fn plain(title: &'a str, initial: &'a str, confirm: &'a str) -> Self {
+        Self {
+            title,
+            initial,
+            confirm,
+            cancel: deskkit_common::ui_copy::LABEL_CANCEL,
+            placeholder: "",
+        }
+    }
+}
+
+/// 輸入框由誰顯示。
+#[derive(Clone, Copy)]
+pub(crate) enum DialogPlace<'a> {
+    /// 在 UI 執行緒上，以這個視窗為擁有者並在期間停用它（0 = 沒有擁有者）
+    Owned(isize),
+    /// 在專用執行緒上（[`crate::text_dialog`]）：只置中在這個視窗上，不影響它
+    OwnThread {
+        center_on: isize,
+        link: &'a crate::text_dialog::DialogLink,
+    },
+}
+
+/// 管理中心的文字輸入框（DPI 感知、預填文字、自訂送出按鈕、深色模式）：以 `owner_hwnd` 為擁有者，
+/// 送出或取消後立即銷毀。會等到使用者完成才返回，期間由管理中心以計時器推進桌面；桌面卡片與系統匣
+/// 一律改用 [`crate::text_dialog::open_text_dialog`]。
 #[must_use]
 pub fn show_text_input_dialog(
     owner_hwnd: isize,
@@ -852,32 +899,30 @@ pub fn show_text_input_dialog(
     dark_mode: bool,
 ) -> Option<String> {
     text_input_dialog_impl(
-        owner_hwnd,
-        title,
-        initial_text,
-        confirm_label,
-        deskkit_common::ui_copy::LABEL_CANCEL,
-        "",
+        DialogPlace::Owned(owner_hwnd),
+        &DialogText::plain(title, initial_text, confirm_label),
         dark_mode,
         None,
     )
 }
 
-/// 文字輸入框本體；`cancel_label` 為取消按鈕文案、`placeholder` 為輸入框空白時的提示文字（空字串＝不提示）；
-/// `launch` 有值時為啟動器輸入框（選擇檔案／資料夾按鈕、背景驗證與輸入框下方的原因文字）。
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn text_input_dialog_impl(
-    owner_hwnd: isize,
-    title: &str,
-    initial_text: &str,
-    confirm_label: &str,
-    cancel_label: &str,
-    placeholder: &str,
+/// 文字輸入框本體；`launch` 有值時為啟動器輸入框（選擇檔案／資料夾按鈕、背景驗證與輸入框下方的原因文字）。
+#[allow(clippy::too_many_lines)]
+pub(crate) fn text_input_dialog_impl(
+    place: DialogPlace<'_>,
+    text: &DialogText<'_>,
     dark_mode: bool,
     launch: Option<LaunchValidator>,
 ) -> Option<String> {
     use deskkit_common::ui_copy;
     const EM_SETSEL: u32 = 0x00B1;
+    let DialogText {
+        title,
+        initial: initial_text,
+        confirm: confirm_label,
+        cancel: cancel_label,
+        placeholder,
+    } = *text;
     // SAFETY: 建立獨立模態輸入對話框並在迴圈結束前 `DestroyWindow`、釋放自訂字型與 `Box<NoteDialogState>`。
     unsafe {
         let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
@@ -909,15 +954,20 @@ fn text_input_dialog_impl(
         });
         let state_ptr = Box::into_raw(state);
 
-        let owner = if owner_hwnd != 0 {
-            Some(HWND(owner_hwnd as *mut c_void))
-        } else {
-            None
+        let as_window = |hwnd: isize| (hwnd != 0).then_some(HWND(hwnd as *mut c_void));
+        let (owner, anchor, link) = match place {
+            DialogPlace::Owned(hwnd) => (as_window(hwnd), as_window(hwnd), None),
+            DialogPlace::OwnThread { center_on, link } => (None, as_window(center_on), Some(link)),
         };
         let title_w = HSTRING::from(title);
 
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST,
+            // 沒有擁有者時會多一個工作列按鈕：專用執行緒上的輸入框一律在最上層，不需要
+            if link.is_some() {
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+            } else {
+                WS_EX_TOPMOST
+            },
             NOTE_DIALOG_CLASS,
             PCWSTR(title_w.as_ptr()),
             WS_POPUPWINDOW,
@@ -968,7 +1018,7 @@ fn text_input_dialog_impl(
         } else {
             (194, 98, 300, 88)
         };
-        let (x, y) = if let Some(owner_h) = owner {
+        let (x, y) = if let Some(owner_h) = anchor {
             let mut rc = RECT::default();
             if GetWindowRect(owner_h, &raw mut rc).is_ok() {
                 (
@@ -1210,6 +1260,9 @@ fn text_input_dialog_impl(
             let _ = SetFocus(Some((*state_ptr).edit_hwnd));
         }
 
+        if let Some(link) = link {
+            link.opened(hwnd);
+        }
         let mut msg = MSG::default();
         let mut last_focus = GetFocus();
         while !(*state_ptr).done && GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
@@ -1247,6 +1300,9 @@ fn text_input_dialog_impl(
             }
         }
 
+        if let Some(link) = link {
+            link.closing();
+        }
         let result = (*state_ptr).submitted.take();
         if is_launch {
             let _ = KillTimer(Some(hwnd), ID_TIMER_VALIDATE);
@@ -1348,7 +1404,7 @@ unsafe extern "system" fn note_dialog_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: 所有指標均先檢查非空並與 `show_note_input_dialog` 生命週期一致。
+    // SAFETY: 所有指標均先檢查非空並與 `text_input_dialog_impl` 生命週期一致。
     unsafe {
         if msg == WM_NCCREATE {
             let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
@@ -2088,6 +2144,23 @@ preferred_interval_ms = 60000
         assert!(summary.contains("把文字複製到剪貼簿"));
     }
 
+    #[test]
+    fn overlapping_dark_dialogs_restore_the_original_mode_once() {
+        let mut state = (0, APP_MODE_DEFAULT);
+        assert!(dark_scope_enter(&mut state));
+        state.1 = 3;
+        assert!(
+            !dark_scope_enter(&mut state),
+            "第二個不重設，也不記成新的原值"
+        );
+        assert_eq!(dark_scope_leave(&mut state), None);
+        assert_eq!(dark_scope_leave(&mut state), Some(3));
+        // 系統回傳不認得的值
+        assert!(dark_scope_enter(&mut state));
+        state.1 = 99;
+        assert_eq!(dark_scope_leave(&mut state), Some(APP_MODE_DEFAULT));
+    }
+
     /// 手動預覽：在螢幕上顯示啟動器輸入框約 4 秒（填入一個會被拒絕的路徑並按「加入」，顯示錯誤
     /// 原因），供截圖檢查配色。設定 `DESKKIT_PREVIEW_LIGHT=1` 時為淺色。
     /// `cargo test -p deskkit-desktop launch_dialog_preview -- --ignored`
@@ -2114,7 +2187,15 @@ preferred_interval_ms = 60000
         });
         let validator: LaunchValidator =
             std::sync::Arc::new(|_| Err(deskkit_common::ui_copy::LAUNCHER_ERR_SCRIPT.to_string()));
-        assert!(show_launch_target_dialog(dark, validator).is_none());
+        assert!(
+            text_input_dialog_impl(
+                DialogPlace::Owned(0),
+                &DialogText::LAUNCHER,
+                dark,
+                Some(validator)
+            )
+            .is_none()
+        );
         assert!(driver.join().is_ok());
     }
 
@@ -2137,7 +2218,9 @@ preferred_interval_ms = 60000
                 let _ = PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         });
-        assert!(show_note_input_dialog(0, dark).is_none());
+        assert!(
+            text_input_dialog_impl(DialogPlace::Owned(0), &DialogText::NOTE, dark, None).is_none()
+        );
         assert!(driver.join().is_ok());
     }
 }

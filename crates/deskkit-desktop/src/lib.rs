@@ -25,6 +25,7 @@ pub mod runtime_loop;
 pub mod scene_store;
 pub mod single_instance;
 pub mod system_toast;
+pub mod text_dialog;
 pub mod toast_window;
 pub mod tray;
 pub mod uia;
@@ -40,8 +41,7 @@ pub use actions::{
     open_safe_external_uri, open_task_manager, open_windows_notification_settings,
     open_windows_startup_settings, pick_folder_dialog_owned, pick_font_file_dialog,
     pick_launch_target_dialog, pick_package_file_dialog, pick_package_folder_dialog_owned,
-    show_error_dialog, show_launch_target_dialog, show_note_input_dialog, show_text_input_dialog,
-    write_clipboard_text,
+    show_error_dialog, show_text_input_dialog, write_clipboard_text,
 };
 pub use autostart::{
     AutostartState, RegistryValueLocation, StartupApproval, is_system_light_theme, query_autostart,

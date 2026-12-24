@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use deskkit_common::WidgetSize;
+use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
 use deskkit_desktop::{
     DropPreviewWindow, OpenWidgetMenu, PersistedLayout, WidgetMenuCommand, WidgetMenuEntry,
     WidgetMenuPoll, WidgetMenuSpec, build_widget_menu_entries, open_widget_context_menu,
@@ -368,23 +368,55 @@ pub(super) fn poll_settings_requests(
     page
 }
 
-/// 桌面上與管理中心清單有關的部分。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// 目前的桌面。
+#[derive(Clone, Copy)]
+pub(super) struct DeskNow<'a> {
+    pub persisted: &'a PersistedLayout,
+    pub locked: bool,
+    pub hidden_all: bool,
+}
+
+/// 桌面上會隨管理中心的變更一起送出的部分：清單、尺寸與全域外觀。
+#[derive(Debug, Clone, Default, PartialEq)]
 struct DeskView {
     enabled: Vec<String>,
     sizes: HashMap<String, WidgetSize>,
+    /// 鎖定、全部隱藏、外觀跟隨系統、Sonoma 淡化、強調色跟隨系統
+    switches: [bool; 5],
+    theme: Option<ThemeMode>,
+    tone: WidgetToneConfig,
+    font: String,
 }
 
 impl DeskView {
-    fn of(persisted: &PersistedLayout) -> Self {
+    const fn switches(now: DeskNow<'_>) -> [bool; 5] {
+        [
+            now.locked,
+            now.hidden_all,
+            now.persisted.theme_follows_system,
+            now.persisted.sonoma_fade,
+            now.persisted.accent_follows_system,
+        ]
+    }
+
+    fn of(now: DeskNow<'_>) -> Self {
         Self {
-            enabled: persisted.enabled_widgets.clone(),
-            sizes: persisted.widget_sizes.clone(),
+            enabled: now.persisted.enabled_widgets.clone(),
+            sizes: now.persisted.widget_sizes.clone(),
+            switches: Self::switches(now),
+            theme: Some(now.persisted.theme),
+            tone: now.persisted.widget_tone,
+            font: now.persisted.widget_font.clone(),
         }
     }
 
-    fn matches(&self, persisted: &PersistedLayout) -> bool {
-        self.enabled == persisted.enabled_widgets && self.sizes == persisted.widget_sizes
+    fn matches(&self, now: DeskNow<'_>) -> bool {
+        self.enabled == now.persisted.enabled_widgets
+            && self.sizes == now.persisted.widget_sizes
+            && self.switches == Self::switches(now)
+            && self.theme == Some(now.persisted.theme)
+            && self.tone == now.persisted.widget_tone
+            && self.font == now.persisted.widget_font
     }
 }
 
@@ -401,18 +433,23 @@ pub(super) struct ManagerLink {
 
 impl ManagerLink {
     /// 管理中心剛開啟，拿到的就是目前的桌面。
-    pub(super) fn new(persisted: &PersistedLayout) -> Self {
+    pub(super) fn new(now: DeskNow<'_>) -> Self {
         Self {
-            seen: DeskView::of(persisted),
+            seen: DeskView::of(now),
             ..Self::default()
         }
     }
 
     /// 管理中心剛拿到最新的清單，或剛送出自己的變更。
-    pub(super) fn synced(&mut self, persisted: &PersistedLayout) {
-        if !self.seen.matches(persisted) {
-            self.seen = DeskView::of(persisted);
+    pub(super) fn synced(&mut self, now: DeskNow<'_>) {
+        if !self.seen.matches(now) {
+            self.seen = DeskView::of(now);
         }
+    }
+
+    /// 清單上的其他內容（例如小工具自己的設定）在桌面上改變了。
+    pub(super) const fn refresh(&mut self) {
+        self.pending.refresh = true;
     }
 
     /// 右鍵選單的動作需要管理中心做的事。
@@ -444,13 +481,9 @@ impl ManagerLink {
     }
 
     /// 交給管理中心。不能切換頁面時保留設定頁的要求。
-    pub(super) fn take(
-        &mut self,
-        persisted: &PersistedLayout,
-        can_switch: bool,
-    ) -> ManagerDesktopRequest {
+    pub(super) fn take(&mut self, now: DeskNow<'_>, can_switch: bool) -> ManagerDesktopRequest {
         let mut request = std::mem::take(&mut self.pending);
-        request.refresh = !self.seen.matches(persisted);
+        request.refresh |= !self.seen.matches(now);
         if !can_switch {
             self.pending.focus = request.focus.take();
         }
@@ -469,6 +502,14 @@ mod tests {
         PersistedLayout {
             enabled_widgets: enabled.iter().map(|k| (*k).to_string()).collect(),
             ..PersistedLayout::default()
+        }
+    }
+
+    const fn now(persisted: &PersistedLayout) -> DeskNow<'_> {
+        DeskNow {
+            persisted,
+            locked: false,
+            hidden_all: false,
         }
     }
 
@@ -543,45 +584,90 @@ mod tests {
     #[test]
     fn desktop_changes_reach_the_manager_exactly_once() {
         let mut desk = desk(&[CLOCK, SECOND]);
-        let mut link = ManagerLink::new(&desk);
-        assert_eq!(link.take(&desk, true), ManagerDesktopRequest::default());
+        let mut link = ManagerLink::new(now(&desk));
+        assert_eq!(
+            link.take(now(&desk), true),
+            ManagerDesktopRequest::default()
+        );
 
         // 從桌面移除：重新索取清單並提供復原；管理中心拿到新清單後不再重複
         desk.enabled_widgets.pop();
         link.removed(SECOND);
-        let request = link.take(&desk, true);
+        let request = link.take(now(&desk), true);
         assert!(request.refresh);
         assert_eq!(request.removed.as_deref(), Some(SECOND));
-        link.synced(&desk);
-        assert_eq!(link.take(&desk, true), ManagerDesktopRequest::default());
+        link.synced(now(&desk));
+        assert_eq!(
+            link.take(now(&desk), true),
+            ManagerDesktopRequest::default()
+        );
 
         // 改尺寸
         desk.widget_sizes
             .insert(CLOCK.to_string(), WidgetSize::Large4x4);
-        assert!(link.take(&desk, true).refresh);
-        link.synced(&desk);
-        assert!(!link.take(&desk, true).refresh);
+        assert!(link.take(now(&desk), true).refresh);
+        link.synced(now(&desk));
+        assert!(!link.take(now(&desk), true).refresh);
+    }
+
+    #[test]
+    fn tray_changes_reach_an_open_manager_before_it_sends_its_own_state() {
+        let mut layout = desk(&[CLOCK]);
+        let mut link = ManagerLink::new(now(&layout));
+        // 系統匣「全部隱藏」與「鎖定位置」
+        for (locked, hidden_all) in [(false, true), (true, true), (true, false)] {
+            let state = DeskNow {
+                persisted: &layout,
+                locked,
+                hidden_all,
+            };
+            assert!(link.take(state, true).refresh, "{locked} {hidden_all}");
+            link.synced(state);
+            assert!(!link.take(state, true).refresh);
+        }
+        // 系統匣的主題、情境帶來的外觀
+        let edits: [fn(&mut PersistedLayout); 6] = [
+            |l| l.theme = ThemeMode::Tinted,
+            |l| l.theme_follows_system = !l.theme_follows_system,
+            |l| l.sonoma_fade = !l.sonoma_fade,
+            |l| l.accent_follows_system = !l.accent_follows_system,
+            |l| l.widget_font = "Noto Sans TC".to_string(),
+            |l| l.widget_tone.hue_deg += 1,
+        ];
+        link.synced(now(&layout));
+        for (i, edit) in edits.iter().enumerate() {
+            edit(&mut layout);
+            assert!(link.take(now(&layout), true).refresh, "{i}");
+            link.synced(now(&layout));
+        }
+        // 啟動器加了項目：清單本身沒變，仍要重新索取一次
+        link.refresh();
+        assert!(link.take(now(&layout), true).refresh);
+        assert!(!link.take(now(&layout), true).refresh);
     }
 
     #[test]
     fn the_settings_page_waits_for_an_open_sheet_but_the_window_comes_forward() {
         let desk = desk(&[CLOCK]);
-        let mut link = ManagerLink::new(&desk);
+        let mut link = ManagerLink::new(now(&desk));
         link.request(ManagerRequest::Settings(CLOCK.to_string()));
-        let blocked = link.take(&desk, false);
+        let blocked = link.take(now(&desk), false);
         assert_eq!((blocked.raise, blocked.focus), (true, None));
-        let later = link.take(&desk, true);
+        let later = link.take(now(&desk), true);
         assert_eq!((later.raise, later.focus.as_deref()), (false, Some(CLOCK)));
 
         // 帳號頁的要求留到設定頁取走為止：每一輪都看得到，但只切換一次
         link.settings_page(Some(CLOCK.to_string()));
-        assert!(link.take(&desk, true).raise);
+        assert!(link.take(now(&desk), true).raise);
         link.settings_page(Some(CLOCK.to_string()));
-        assert_eq!(link.take(&desk, true), ManagerDesktopRequest::default());
+        assert_eq!(
+            link.take(now(&desk), true),
+            ManagerDesktopRequest::default()
+        );
         // 處理完之後再要求一次就再切換
         link.settings_page(None);
         link.settings_page(Some(CLOCK.to_string()));
-        assert!(link.take(&desk, true).raise);
+        assert!(link.take(now(&desk), true).raise);
     }
 
     #[test]

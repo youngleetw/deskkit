@@ -1452,6 +1452,10 @@ pub fn remove_legacy_disk_cache(dir: PathBuf) {
         });
 }
 
+#[cfg(all(test, feature = "jit"))]
+#[path = "preview_isolation_tests.rs"]
+mod isolation_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
