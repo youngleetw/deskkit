@@ -117,7 +117,7 @@
   - 雷柏 VT9 Pro 接收器（24AE:185A）**只聽不問**：公開專案記載反覆以控制管道讀取輸入報告會讓同系列滑鼠卡死，所以對 185A、1200、4400、1231、4431、1601 不送任何查詢，也不讀 feature 或標準電量欄位，開關打開也一樣（`ListenOnly` 與測試 `nothing_can_be_sent_to_the_listening_series`）。只以唯讀方式開啟 `FF00:0002`、輸入長度剛好 7 的集合，首次最多聽 5 秒，收不到就維持沒有讀數；記錄檔在狀態改變時各寫一行（讀到／沒有收到報告／收到但不能採用），不含報告內容。實機尚未驗證。
   - 第二輪新增（全部尚未實機驗證）：ZOWIE、WLMouse、Glorious、Pulsar 的 Sonix 接收器、達爾優、CHERRY、ATK／VXE／VGN、ATK N9 耳機（虛擬序列埠，獨占開啟，被占用就略過）、Darmoshark、WAIZOWL。Glorious 第二代無線（093A）只聽不問、預設開啟；其餘查詢都在上面的開關之後。ZOWIE 只送兩個固定的讀取請求；Pulsar 5402 等接收器絕不送 Compx 請求，前一個請求沒有答案之前不送第二個。
   - 第三輪新增（全部尚未實機驗證，查詢都在上面的開關之後）：見 `deskkit_battery::registry` 引用的 `headsets_more`、`hyperx_more`、`razer_more`、`controllers_more`，以及 `odm` 的 `shared_mice`、`single_more`、`keyboards_more`、`keychron_mice`、`nearlink`。Bloody 滑鼠只聽不問；Keychron 接收器先確認連著認得的滑鼠才問電量；QCY H3 Pro 向 Windows 的電池裝置讀取，只開啟路徑含該產品 ID 的電池。
-  - 手機電量（`layout.json` 的 `phone_link_battery`，預設關閉，與上面的開關無關）：只讀「手機連結」的 `StartMenuCompanion.json`，只取名稱、電量與充電，其餘立刻丟棄，不記錄也不儲存；「複製裝置報告」以「手機」代替名稱。只認得英文與日文的完整字串，其他語言什麼都不顯示。只以自行編寫的檔案測試過。
+  - 手機電量（`layout.json` 的 `phone_link_battery`，預設關閉，與上面的開關無關）：只讀「手機連結」的 `StartMenuCompanion.json`，只取名稱、電量與充電，其餘立刻丟棄，不記錄也不儲存；「複製裝置報告」以「手機」代替名稱。英文與日文比對完整字串；中文（繁、簡）要整句都由已知的電量與連線用詞組成才採用，還沒看過真正的字樣；其他語言什麼都不顯示。只以自行編寫的檔案測試過。
   - 能送出的報告以允許清單限制：`crates/deskkit-battery/src/allowed_frames.txt` 逐協定列出，測試以多種回覆推動每一部列出的裝置並逐一核對；另有測試確認整份對照表沒有一個集合會同時被當成兩種產品來問。
   - 沒有回應的處理：睡眠、關機或沒有回應的裝置不會停用，間隔由 1 分鐘逐步拉長到 30 分鐘；答非所問，或顯示醒著卻沒有電量，連續 3 次才停用到重新插拔。
   - 系統來源：藍牙電量屬性、XInput（四段）、標準 HID 電量欄位（usage page 06、0D、85）。
