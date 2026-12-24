@@ -69,14 +69,110 @@ fn parse(card: &Value) -> Option<(String, Reading)> {
     Some((name, Reading::percent(percent).charging(charging)))
 }
 
-/// 只認得英文與日文的「已連線」；其他語言（包含中文）沒有實際的字串可以比對。
+/// 「名稱 - 已連線到您的電腦」：後段是已知的連線字樣才採用，去掉後段就是名稱。
 fn connected_name(speak: &str) -> Option<String> {
-    [" - Connected to your PC", " - PC に接続しました"]
-        .iter()
-        .find_map(|end| speak.strip_suffix(end))
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
+    let (name, state) = speak.rsplit_once(" - ")?;
+    let connected = matches!(state, "Connected to your PC" | "PC に接続しました")
+        || words(state, CONNECTED).is_some_and(|found| {
+            found.iter().any(|w| w.contains(['連', '连']))
+                && found
+                    .iter()
+                    .any(|w| w.ends_with(['腦', '脑']) || *w == "PC")
+        });
+    let name = name.trim();
+    (connected && !name.is_empty()).then(|| name.to_string())
+}
+
+/// 中文的連線字樣可以用到的詞。沒有「未」「無法」「中斷」，所以沒有連線的說法一定不符。
+const CONNECTED: &[&str] = &[
+    "已連線",
+    "已連接",
+    "已連結",
+    "已连接",
+    "已链接",
+    "已連",
+    "已连",
+    "個人電腦",
+    "个人电脑",
+    "電腦",
+    "电脑",
+    "PC",
+    "您的",
+    "你的",
+    "這台",
+    "这台",
+    "此",
+    "至",
+    "到",
+    "與",
+    "与",
+];
+
+/// 中文的電量字樣可以用到的詞；較長的在前。
+const BATTERY: &[&str] = &[
+    "尚未充電",
+    "尚未充电",
+    "沒有充電",
+    "没有充电",
+    "未在充電",
+    "未在充电",
+    "未充電",
+    "未充电",
+    "正在充電",
+    "正在充电",
+    "充電中",
+    "充电中",
+    "充電",
+    "充电",
+    "省電模式",
+    "省电模式",
+    "節電模式",
+    "节电模式",
+    "省電",
+    "省电",
+    "節電",
+    "节电",
+    "電池",
+    "电池",
+    "電量",
+    "电量",
+    "剩餘",
+    "剩余",
+    "還剩",
+    "还剩",
+    "剩下",
+    "尚餘",
+    "尚余",
+    "還有",
+    "还有",
+    "目前",
+    "手機",
+    "手机",
+    "為",
+    "为",
+    "的",
+];
+
+/// 把整段文字拆成 `known` 裡的詞；有任何一個字不屬於這些詞就回傳 `None`。
+/// 不必知道「手機連結」確切的句子，也不會把訊息內文當成電量。
+fn words<'a>(text: &str, known: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut rest = text;
+    let mut found = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '，' | '、' | ':' | '：' | '。' | '(' | ')' | '（' | '）'
+                )
+        });
+        if rest.is_empty() {
+            return Some(found);
+        }
+        let word = known.iter().find(|word| rest.starts_with(**word))?;
+        rest = &rest[word.len()..];
+        found.push(*word);
+    }
 }
 
 type Level = (u8, Option<bool>);
@@ -88,7 +184,7 @@ fn collect(node: &Value, found: &mut Option<Level>, depth: u8) -> Option<()> {
     }
     if let Some(level) = node.get("tooltip").and_then(Value::as_str).and_then(level) {
         let label = node.get("text").and_then(Value::as_str);
-        let agrees = label.is_none_or(|text| text == format!("{}%", level.0));
+        let agrees = label.is_none_or(|text| percentage(text) == Some((level.0, "#".to_string())));
         if !agrees || found.is_some_and(|other| other != level) {
             return None;
         }
@@ -107,21 +203,59 @@ fn collect(node: &Value, found: &mut Option<Level>, depth: u8) -> Option<()> {
     Some(())
 }
 
-/// 整個字串都要相符；不以「有百分號的數字」猜測。
+/// 整個字串都要是電量的說法；不以「有百分號的數字」猜測。
 fn level(text: &str) -> Option<Level> {
-    let (digits, charging) = if let Some(rest) = text.strip_prefix("Battery ") {
-        match rest.strip_suffix("% remaining, charging") {
-            Some(digits) => (digits, Some(true)),
-            None => (rest.strip_suffix("% remaining")?, Some(false)),
-        }
-    } else {
-        // 日文的充電字樣沒有紀錄
-        let rest = text.strip_prefix("バッテリー 残量 ")?;
-        (rest.strip_suffix('%')?, None)
+    let (percent, around) = percentage(text)?;
+    let charging = match around.as_str() {
+        "Battery # remaining" => Some(false),
+        "Battery # remaining, charging" => Some(true),
+        // 日文的充電字樣沒有紀錄；省電中沒有說明是否充電
+        "Battery # remaining, power saving" | "バッテリー 残量 #" => None,
+        other => chinese_charging(&other.replacen('#', " ", 1))?,
     };
-    let plain = (1..=3).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
-    let percent = digits.parse::<u8>().ok().filter(|p| plain && *p <= 100)?;
     Some((percent, charging))
+}
+
+/// 中文電量字樣的充電狀態；沒有提到充電時為未知。不是電量的說法時外層為 `None`。
+fn chinese_charging(text: &str) -> Option<Option<bool>> {
+    let found = words(text, BATTERY)?;
+    if !found
+        .iter()
+        .any(|w| matches!(*w, "電池" | "电池" | "電量" | "电量"))
+    {
+        return None;
+    }
+    let state = found.iter().find(|w| w.contains(['充']));
+    Some(state.map(|w| !w.contains(['未', '沒', '没'])))
+}
+
+/// 取出唯一的百分比，並把它換成 `#`。格式跟著 Windows 的地區設定：`63%`、`63 %`、`%63`。
+fn percentage(text: &str) -> Option<(u8, String)> {
+    const SIGNS: [char; 2] = ['%', '％'];
+    let gap = |c: char| matches!(c, ' ' | '\u{a0}' | '\u{202f}');
+    if text.matches(SIGNS).count() != 1 || text.contains('#') {
+        return None;
+    }
+    let (before, after) = text.split_once(SIGNS)?;
+    let number = before.trim_end_matches(gap);
+    let start = number.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (head, digits, tail) = if start < number.len() {
+        (&number[..start], &number[start..], after)
+    } else {
+        let number = after.trim_start_matches(gap);
+        let end = number.len()
+            - number
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .len();
+        (before, &number[..end], &number[end..])
+    };
+    // 小數、範圍或另一個數字都不採用
+    let digit = |c: char| c.is_ascii_digit();
+    if !(1..=3).contains(&digits.len()) || head.contains(digit) || tail.contains(digit) {
+        return None;
+    }
+    let percent = digits.parse::<u8>().ok().filter(|p| *p <= 100)?;
+    Some((percent, format!("{head}#{tail}")))
 }
 
 #[cfg(test)]
@@ -151,7 +285,7 @@ mod tests {
 
     /// 規格範例 1–4（自行編寫，不是擷取的內容）。
     #[test]
-    fn reads_only_the_two_known_languages() {
+    fn reads_english_and_japanese() {
         let phone = |name: &str, p, c| Some((name.to_string(), Some(p), c));
         let plain = r#"{"type":"AdaptiveCard","speak":"Test Phone - Connected to your PC","body":[{"type":"Image","tooltip":"Battery 63% remaining"}]}"#;
         assert_eq!(parsed(plain), phone("Test Phone", 63, Some(false)));
@@ -165,10 +299,59 @@ mod tests {
         assert!(parsed(&same).is_some());
     }
 
+    /// 中文的確切句子還沒有在真正的「手機連結」上看過：各種合理的說法都要讀得到。
+    #[test]
+    fn reads_chinese_wording() {
+        let phone = |p, c| Some(("測試手機".to_string(), Some(p), c));
+        for speak in [
+            "測試手機 - 已連線到您的電腦",
+            "測試手機 - 已連線至您的電腦",
+            "測試手機 - 已連接到你的 PC",
+            "测试手机 - 已连接到你的电脑",
+        ] {
+            let read = parsed(&card(speak, &["電池剩餘 63%"])).map(|r| (r.1, r.2));
+            assert_eq!(read, Some((Some(63), None)), "{speak}");
+        }
+        let zh = "測試手機 - 已連線到您的電腦";
+        for (tooltip, percent, charging) in [
+            ("電池電量剩餘 63%", 63, None),
+            ("剩餘 63% 電量", 63, None),
+            ("電池電量：８%", 0, None),
+            ("電池剩餘 91%，充電中", 91, Some(true)),
+            ("電池剩餘 91%，正在充電", 91, Some(true)),
+            ("电池剩余 91%，正在充电", 91, Some(true)),
+            ("電池剩餘 20%，未充電", 20, Some(false)),
+            ("電池剩餘 20%，省電模式", 20, None),
+        ] {
+            let expected = (percent > 0).then(|| phone(percent, charging)).flatten();
+            assert_eq!(parsed(&card(zh, &[tooltip])), expected, "{tooltip}");
+        }
+    }
+
+    /// 百分比的寫法跟著 Windows 的地區設定。
+    #[test]
+    fn percent_formats_and_power_saving() {
+        for text in [
+            "Battery 71 % remaining",
+            "Battery 71\u{a0}% remaining",
+            "Battery %71 remaining",
+        ] {
+            assert_eq!(level(text), Some((71, Some(false))), "{text}");
+        }
+        assert_eq!(
+            level("Battery 31% remaining, power saving"),
+            Some((31, None))
+        );
+        assert_eq!(level("Battery 100% remaining"), Some((100, Some(false))));
+    }
+
     #[test]
     fn anything_else_shows_nothing() {
         for speak in [
-            "測試手機 - 已連線到您的電腦",
+            "測試手機 - 未連線到您的電腦",
+            "測試手機 - 已中斷連線",
+            "測試手機 - 您的電腦",
+            "測試手機 - 媽媽已連線到您的電腦",
             "Test Phone - Not connected",
             " - Connected to your PC",
             "Test Phone",
@@ -176,7 +359,11 @@ mod tests {
             assert_eq!(parsed(&card(speak, &["Battery 63% remaining"])), None);
         }
         for tooltip in [
-            "電池電量剩餘 63%",
+            "媽媽：電池剩餘 63%",
+            "電池特價 63%",
+            "剩餘 63%",
+            "電池剩餘 63% 64%",
+            "電池剩餘 3.63%",
             "Battery 101% remaining",
             "Battery +63% remaining",
             "Battery 0063% remaining",
