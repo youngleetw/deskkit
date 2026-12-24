@@ -18,6 +18,7 @@ mod backdrop_sync;
 mod background;
 mod callback_timing;
 mod card_dialogs;
+mod card_menu;
 mod crash_recovery;
 mod desktop_toast;
 mod diagnostics;
@@ -1616,7 +1617,9 @@ fn apply_widget_menu_layout_change(
         | WidgetMenuCommand::ShowInStack(_)
         | WidgetMenuCommand::DissolveStack
         | WidgetMenuCommand::StackWith(_)
-        | WidgetMenuCommand::UndoStackOp => {}
+        | WidgetMenuCommand::UndoStackOp
+        | WidgetMenuCommand::Action(_)
+        | WidgetMenuCommand::SetOption(..) => {}
     }
 }
 
@@ -3814,6 +3817,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     if let Some(request) = menu_effect.manager {
                                         manager_link.request(request);
+                                    }
+                                    if menu_effect.config_changed {
+                                        manager_link.refresh();
                                     }
                                     if let Some(removed) = menu_effect.removed {
                                         manager_link.removed(removed.key());
@@ -7178,7 +7184,9 @@ fn execute_host_actions(
                             continue;
                         }
                     }
-                    if launcher_host::handle(widget, action_path, configs_dir) {
+                    if launcher_host::handle(widget, action_path, configs_dir)
+                        || card_dialogs::handle_prompt(widget, action_path)
+                    {
                         continue;
                     }
                     if handle_audio_host_action(widget, action_path) {
