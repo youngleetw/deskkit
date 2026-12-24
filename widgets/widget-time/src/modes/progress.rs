@@ -2,10 +2,18 @@
 //!
 //! 只在畫面上的整數百分比或剩餘時間改變時才重繪。
 
-use deskkit_sdk::time::{LocalDateTime, config_pairs, days_in_month, is_leap_year};
-use deskkit_sdk::{CARD_GAP_COMPACT_DIP, ConfigMemory, SemanticColor, UiNode, WidgetSize};
+mod large;
 
-use crate::shared::{Env, caption, card, card_row, hstack, is_on, text, title, vstack};
+use deskkit_sdk::time::{LocalDateTime, config_pairs, days_in_month, is_leap_year};
+use deskkit_sdk::{
+    CARD_GAP_COMPACT_DIP, CARD_PADDING_SLIM_DIP, ConfigMemory, FONT_BODY_MIN_DIP,
+    FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
+};
+
+use crate::shared::{
+    Env, caption, card, card_row, centered_caption, centered_row, hstack, is_on, middle_column,
+    slim_card, text, title, vstack,
+};
 
 const DAY_SECS: u64 = 86_400;
 
@@ -18,10 +26,21 @@ enum Scope {
     Day,
     Week,
     Month,
+    /// 只出現在 4×4 與 6×4
+    Quarter,
     Year,
 }
 
 const ALL_SCOPES: [Scope; 4] = [Scope::Day, Scope::Week, Scope::Month, Scope::Year];
+
+/// 大尺寸列出的範圍。
+const LARGE_SCOPES: [Scope; 5] = [
+    Scope::Day,
+    Scope::Week,
+    Scope::Month,
+    Scope::Quarter,
+    Scope::Year,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -69,6 +88,7 @@ impl Scope {
             Self::Day => "今天",
             Self::Week => "本週",
             Self::Month => "本月",
+            Self::Quarter => "本季",
             Self::Year => "今年",
         }
     }
@@ -88,6 +108,18 @@ impl Scope {
                 u64::from(now.day.saturating_sub(1)),
                 u64::from(days_in_month(now.year, now.month)),
             ),
+            Self::Quarter => {
+                let first = (now.month.saturating_sub(1)) / 3 * 3 + 1;
+                let days = |months: std::ops::Range<u32>| -> u64 {
+                    months
+                        .map(|month| u64::from(days_in_month(now.year, month)))
+                        .sum()
+                };
+                (
+                    days(first..now.month) + u64::from(now.day.saturating_sub(1)),
+                    days(first..first + 3),
+                )
+            }
             Self::Year => (
                 u64::from(now.day_of_year().saturating_sub(1)),
                 if is_leap_year(now.year) { 366 } else { 365 },
@@ -121,7 +153,7 @@ impl Scope {
 }
 
 /// 畫面上會變動的數字：每個範圍的百分比與剩餘時間。
-type Signature = [(u64, (u64, &'static str)); 4];
+type Signature = [(u64, (u64, &'static str)); 5];
 
 /// 時間進度模式的狀態。
 #[derive(Debug)]
@@ -182,7 +214,7 @@ impl Progress {
 
     pub(crate) fn wakeup(&mut self, env: Env) -> bool {
         let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
-        let signature = Some(ALL_SCOPES.map(|scope| {
+        let signature = Some(LARGE_SCOPES.map(|scope| {
             let progress = self.of(scope, &now);
             (progress.percent(), scope.remaining(progress))
         }));
@@ -198,26 +230,17 @@ impl Progress {
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
         match (size, self.style) {
-            (
-                WidgetSize::Small2x2
-                | WidgetSize::Narrow1x2
-                | WidgetSize::Short2x1
-                | WidgetSize::Tall2x4,
-                _,
-            ) => self.render_small(&now),
+            (WidgetSize::Small2x2, _) => self.render_small(&now),
+            (WidgetSize::Narrow1x2, _) => self.render_narrow(&now),
+            (WidgetSize::Short2x1, _) => self.render_short(&now),
+            (WidgetSize::Tall2x4, Style::Bars) => self.render_tall_bars(&now),
+            (WidgetSize::Tall2x4, Style::Rings) => self.render_tall_rings(&now),
             (WidgetSize::Medium4x2, Style::Bars) => self.render_medium_bars(&now),
             (WidgetSize::Medium4x2, Style::Rings) => card_row(12.0, self.rings(&now, &ALL_SCOPES)),
-            (WidgetSize::Large4x4, Style::Bars) => self.render_large_bars(&now),
-            (WidgetSize::Large4x4, Style::Rings) => card(
-                CARD_GAP_COMPACT_DIP,
-                vec![
-                    header(&now),
-                    hstack(12.0, self.rings(&now, &ALL_SCOPES[..2])),
-                    hstack(12.0, self.rings(&now, &ALL_SCOPES[2..])),
-                ],
-            ),
-            (WidgetSize::XLarge6x4, Style::Bars) => self.render_xlarge_bars(&now),
-            (WidgetSize::XLarge6x4, Style::Rings) => self.render_xlarge_rings(&now),
+            (WidgetSize::Large4x4, Style::Bars) => self.bars_large(&now),
+            (WidgetSize::Large4x4, Style::Rings) => self.rings_large(&now),
+            (WidgetSize::XLarge6x4, Style::Bars) => self.bars_wide(&now),
+            (WidgetSize::XLarge6x4, Style::Rings) => self.rings_wide(&now),
         }
     }
 
@@ -268,6 +291,137 @@ impl Progress {
 
     fn others(&self) -> impl Iterator<Item = Scope> + '_ {
         ALL_SCOPES.into_iter().filter(|&scope| scope != self.focus)
+    }
+
+    /// 直條：主要範圍與另一個範圍上下兩塊。
+    fn render_narrow(&self, now: &LocalDateTime) -> UiNode {
+        let second = if self.focus == Scope::Day {
+            Scope::Year
+        } else {
+            Scope::Day
+        };
+        let block = |scope: Scope| {
+            let progress = self.of(scope, now);
+            vstack(
+                0.0,
+                match self.style {
+                    Style::Rings => {
+                        vec![
+                            centered_row(0.0, vec![Self::slim_ring(progress).with_width(48.0)]),
+                            centered_caption(scope.label()),
+                        ]
+                    }
+                    Style::Bars => vec![
+                        caption(scope.label()),
+                        Self::number(progress, 20.0),
+                        Self::focus_bar(progress),
+                    ],
+                },
+            )
+        };
+        slim_card(0.0, vec![block(self.focus), UiNode::Spacer, block(second)])
+    }
+
+    /// 橫條：主要範圍的名稱、百分比與進度。
+    fn render_short(&self, now: &LocalDateTime) -> UiNode {
+        let progress = self.of(self.focus, now);
+        let label = text(
+            self.focus.label(),
+            FONT_BODY_MIN_DIP,
+            600,
+            SemanticColor::Primary,
+        );
+        match self.style {
+            Style::Rings => UiNode::HStack {
+                gap: 12.0,
+                padding: CARD_PADDING_SLIM_DIP,
+                children: vec![
+                    Self::slim_ring(progress),
+                    middle_column(
+                        0.0,
+                        vec![label, caption(self.focus.remaining_text(progress))],
+                    )
+                    .with_flex_share(1.0),
+                ],
+            },
+            Style::Bars => slim_card(
+                2.0,
+                vec![
+                    hstack(
+                        6.0,
+                        vec![label, UiNode::Spacer, Self::number(progress, 22.0)],
+                    ),
+                    Self::focus_bar(progress),
+                ],
+            ),
+        }
+    }
+
+    /// 52 DIP 的小圓環，百分比在中央。
+    fn slim_ring(progress: ScopeProgress) -> UiNode {
+        Self::ring("", progress)
+            .with_value_font_size(14.0)
+            .with_width(52.0)
+    }
+
+    /// 高型長條：主要範圍在上，其餘三個範圍各一條。
+    fn render_tall_bars(&self, now: &LocalDateTime) -> UiNode {
+        let progress = self.of(self.focus, now);
+        let mut children = vec![vstack(
+            0.0,
+            vec![
+                title(self.focus.label()),
+                Self::number(progress, 48.0),
+                caption(self.focus.remaining_text(progress)),
+                Self::focus_bar(progress),
+            ],
+        )];
+        for scope in self.others() {
+            let progress = self.of(scope, now);
+            children.push(UiNode::Spacer);
+            children.push(vstack(
+                2.0,
+                vec![
+                    Self::secondary_bar(scope, progress),
+                    caption(scope.remaining_text(progress)),
+                ],
+            ));
+        }
+        card(0.0, children)
+    }
+
+    /// 高型圓環：四個範圍各一列，左為圓環，右為名稱與剩餘時間。
+    fn render_tall_rings(&self, now: &LocalDateTime) -> UiNode {
+        let mut children = vec![title("時間進度")];
+        for scope in ALL_SCOPES {
+            let progress = self.of(scope, now);
+            let (amount, unit) = scope.remaining(progress);
+            children.push(hstack(
+                10.0,
+                vec![
+                    Self::slim_ring(progress),
+                    vstack(
+                        0.0,
+                        vec![
+                            text(
+                                scope.label(),
+                                FONT_BODY_MIN_DIP,
+                                600,
+                                SemanticColor::Primary,
+                            ),
+                            // 「還剩 13 小時」放不進右欄
+                            text(
+                                format!("剩 {amount} {unit}"),
+                                FONT_SECONDARY_MIN_DIP,
+                                500,
+                                SemanticColor::Secondary,
+                            ),
+                        ],
+                    ),
+                ],
+            ));
+        }
+        card(CARD_GAP_COMPACT_DIP, children)
     }
 
     fn render_small(&self, now: &LocalDateTime) -> UiNode {
@@ -325,110 +479,7 @@ impl Progress {
             ],
         )
     }
-
-    fn render_large_bars(&self, now: &LocalDateTime) -> UiNode {
-        let progress = self.of(self.focus, now);
-        let mut children = vec![
-            header(now),
-            Self::number(progress, 56.0),
-            caption(format!(
-                "{}已過 · {}",
-                self.focus.label(),
-                self.focus.remaining_text(progress)
-            )),
-            Self::focus_bar(progress),
-        ];
-        for scope in self.others() {
-            children.push(UiNode::Spacer);
-            children.push(Self::secondary_bar(scope, self.of(scope, now)));
-        }
-        card(CARD_GAP_COMPACT_DIP, children)
-    }
-
-    /// 6×4 長條：左為主要範圍的大字，右為其餘三個範圍與各自的剩餘時間。
-    fn render_xlarge_bars(&self, now: &LocalDateTime) -> UiNode {
-        let progress = self.of(self.focus, now);
-        let left = vstack(
-            4.0,
-            vec![
-                title(self.focus.label()),
-                UiNode::Spacer,
-                Self::number(progress, 88.0),
-                text(
-                    self.focus.remaining_text(progress),
-                    15.0,
-                    500,
-                    SemanticColor::Secondary,
-                ),
-                UiNode::Spacer,
-                Self::focus_bar(progress),
-            ],
-        );
-        let mut right = vec![caption(date_text(now))];
-        for scope in self.others() {
-            let progress = self.of(scope, now);
-            right.push(UiNode::Spacer);
-            right.push(Self::secondary_bar(scope, progress));
-            right.push(caption(scope.remaining_text(progress)));
-        }
-        card_row(
-            32.0,
-            vec![
-                left.with_flex_share(1.0),
-                vstack(4.0, right).with_flex_share(1.0),
-            ],
-        )
-    }
-
-    /// 6×4 圓環：主要範圍一個大環，其餘三個在右側各配剩餘時間。
-    fn render_xlarge_rings(&self, now: &LocalDateTime) -> UiNode {
-        let focus = self.of(self.focus, now);
-        let mut right = Vec::with_capacity(3);
-        for scope in self.others() {
-            let progress = self.of(scope, now);
-            right.push(hstack(
-                16.0,
-                vec![
-                    Self::ring("", progress).with_width(80.0),
-                    vstack(
-                        2.0,
-                        vec![
-                            text(scope.label(), 15.0, 600, SemanticColor::Primary),
-                            caption(scope.remaining_text(progress)),
-                        ],
-                    ),
-                ],
-            ));
-        }
-        card_row(
-            28.0,
-            vec![
-                vstack(
-                    8.0,
-                    vec![
-                        header(now),
-                        Self::ring("", focus).with_value_font_size(52.0),
-                        text(
-                            format!(
-                                "[center]{} · {}",
-                                self.focus.label(),
-                                self.focus.remaining_text(focus)
-                            ),
-                            FOCUS_CAPTION_DIP,
-                            500,
-                            SemanticColor::Secondary,
-                        ),
-                    ],
-                )
-                .with_flex_share(3.0),
-                vstack(12.0, right).with_flex_share(2.0),
-            ],
-        )
-    }
 }
-
-/// 6×4 大圓環下方說明的字級 (DIP)。
-const FOCUS_CAPTION_DIP: f32 = 14.0;
 
 fn date_text(now: &LocalDateTime) -> String {
     format!("{} 月 {} 日", now.month, now.day)
@@ -523,7 +574,14 @@ mod tests {
             assert_eq!(small[0], "本月");
             assert_eq!(small[1], "31%");
             assert!(small[2].ends_with("還剩 22 天"));
+            let narrow = visible_texts(&w.render(WidgetSize::Narrow1x2, env(NOW_MS))).join("|");
+            let short = visible_texts(&w.render(WidgetSize::Short2x1, env(NOW_MS))).join("|");
+            for expected in ["本月", "31%"] {
+                assert!(narrow.contains(expected) && short.contains(expected));
+            }
+            assert!(narrow.contains("75%"), "另一塊是今天：{narrow}");
             for size in [
+                WidgetSize::Tall2x4,
                 WidgetSize::Medium4x2,
                 WidgetSize::Large4x4,
                 WidgetSize::XLarge6x4,

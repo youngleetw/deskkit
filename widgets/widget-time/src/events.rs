@@ -73,6 +73,19 @@ impl EventRow {
         }
     }
 
+    /// 1×2 直條用的一個詞：今天為「17:00」或「全天」，明天為「明天」，之後為「12/21」。
+    pub(crate) fn tiny_label(&self, today: i64) -> String {
+        match (self.day - today, self.start) {
+            (0, Some(start)) => format!("{}:{:02}", start / 60, start % 60),
+            (0, None) => "全天".to_string(),
+            (1, _) => "明天".to_string(),
+            _ => {
+                let (_, month, dom) = civil_from_days(self.day);
+                format!("{month}/{dom}")
+            }
+        }
+    }
+
     /// 時間說明文字（今天只顯示時間；明天與之後加上日期前綴）。
     pub(crate) fn time_label(&self, today: i64) -> String {
         let clock = |m: u16| format!("{}:{:02}", m / 60, m % 60);

@@ -3,20 +3,31 @@
 //! 未連結任何來源時日期與月曆照常顯示，只有行程區說明「請登入帳號」
 //! （宿主表示這個版本不能登入時為「未連結行事曆」），也不請宿主同步。
 
-use deskkit_sdk::time::{LocalDateTime, config_pairs, days_from_civil, days_in_month};
+mod large;
+
+use deskkit_sdk::time::{
+    LocalDateTime, civil_from_days, config_pairs, days_from_civil, days_in_month,
+};
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, ConfigMemory, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP,
-    FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
+    FONT_SECONDARY_MIN_DIP, Refresh, SemanticColor, UiNode, WidgetSize, refresh,
 };
 
+use crate::almanac::moment_tiny;
 use crate::events::{AccountState, EventRow, EventsState, SyncStatus, fit, wrap};
 use crate::lunar::{format_lunar_date, format_lunar_short, lunar_from_epoch_day};
 use crate::shared::{
-    Env, caption, card, card_row, flexible_text, hstack, is_on, text, title, vstack, weekday_text,
+    Env, caption, card, card_row, centered, centered_caption, centered_row, flexible_text, hstack,
+    is_on, middle_column, slim_card, slim_fill, text, title, vstack, weekday_text,
 };
 
 /// 定期重新同步行程的間隔（毫秒）。
 const RESYNC_INTERVAL_MS: u64 = 15 * 60 * 1_000;
+
+/// 兩次「立即更新」的最短間隔（與宿主的同步節流一致）。
+const REFRESH_GAP_MS: u64 = 10_000;
+/// 剛加入來源時，等多久還沒有任何結果就不再說「更新中」。
+const FIRST_SYNC_WAIT_MS: u64 = 30_000;
 
 /// 行程來源設定；任一有值，或宿主回報有已連結的帳號，即視為有來源。
 const SOURCE_KEYS: [&str; 4] = [
@@ -49,12 +60,10 @@ const SIGN_IN_LABEL: &str = "請登入帳號";
 /// 同上：宿主沒有提供登入（只能加入訂閱網址）。
 const NOT_LINKED_LABEL: &str = "未連結行事曆";
 
-/// 4×2 與 4×4 左側日期欄寬度 (DIP)。
+/// 4×2 左側日期欄寬度 (DIP)。
 const DATE_COLUMN_DIP: f32 = 84.0;
-/// 6×4 左側焦點欄寬度 (DIP)。
-const FOCUS_COLUMN_DIP: f32 = 164.0;
-/// 6×4 雙月曆固定的週列數：兩個月的列高與底緣一致。
-const XLARGE_MONTH_WEEKS: usize = 6;
+/// 2×1 左側日期欄寬度 (DIP)。
+const SLIM_DATE_COLUMN_DIP: f32 = 38.0;
 /// 行程色條字級 (DIP)：色條高約為字級 1.25 倍，跨滿兩行。
 const EVENT_BAR_DIP: f32 = 24.0;
 /// 未連結提示前的空色條字級 (DIP)：一行高。
@@ -82,20 +91,10 @@ const PANEL_MEDIUM: PanelSpec = PanelSpec {
     title_units: 1_420,
     detail_units: 1_560,
 };
-const PANEL_LARGE: PanelSpec = PanelSpec {
-    max_rows: 2,
-    ..PANEL_MEDIUM
-};
-const PANEL_WIDE: PanelSpec = PanelSpec {
-    max_rows: 4,
-    title_units: 2_100,
-    detail_units: 2_300,
-};
-const PANEL_XLARGE: PanelSpec = PanelSpec {
-    max_rows: 4,
-    title_units: 1_140,
-    detail_units: 1_240,
-};
+/// 2×4 訊息的寬度預算（每行）。
+const TALL_MESSAGE_UNITS: u32 = 1_020;
+/// 2×1 訊息的寬度預算（每行）。
+const SHORT_MESSAGE_UNITS: u32 = 720;
 /// 2×2 行程標題的寬度預算。
 const SMALL_TITLE_UNITS: u32 = 880;
 
@@ -143,8 +142,39 @@ pub(crate) struct Calendar {
     sign_in_available: bool,
     last_sync_ms: u64,
     last_epoch_day: Option<i64>,
+    /// 卡片上的「立即更新」
+    refresh: Refresh,
     /// 上次喚醒時行程區的可見狀態
-    visible_signature: (usize, bool),
+    visible_signature: (usize, bool, Option<Status>),
+}
+
+/// 已連結來源、沒有行程可列時的狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Loading,
+    Failed,
+    Reconnect,
+    Empty,
+}
+
+impl Status {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Loading => "更新中…",
+            Self::Failed => "無法更新行程",
+            Self::Reconnect => "帳號需要重新連結",
+            Self::Empty => "沒有行程",
+        }
+    }
+
+    /// 窄卡用的四字說法。
+    const fn short(self) -> &'static str {
+        match self {
+            Self::Failed => "無法更新",
+            Self::Reconnect => "重新連結",
+            other => other.text(),
+        }
+    }
 }
 
 impl Default for Calendar {
@@ -163,7 +193,8 @@ impl Default for Calendar {
             sign_in_available: false,
             last_sync_ms: 0,
             last_epoch_day: None,
-            visible_signature: (0, false),
+            refresh: Refresh::new("sync_calendar", REFRESH_GAP_MS),
+            visible_signature: (0, false, None),
         }
     }
 }
@@ -208,6 +239,7 @@ impl Calendar {
                         _ => Style::AppleSplit,
                     };
                 }
+                refresh::RESULT_KEY => self.refresh.apply_result(Some(value)),
                 "calendar_sign_in_state" => self.sign_in_available = value == "available",
                 key if SOURCE_KEYS.contains(&key) => {
                     source_seen = true;
@@ -263,6 +295,16 @@ impl Calendar {
         self.last_sync_ms = now_ms;
     }
 
+    /// 使用者要求立即更新；回傳是否該請宿主同步。
+    pub(crate) fn request_refresh(&mut self) -> bool {
+        self.refresh.request()
+    }
+
+    /// 更新按鈕的狀態下一次該變的時間。
+    pub(crate) const fn next_refresh_change(&self) -> Option<u64> {
+        self.refresh.next_wakeup()
+    }
+
     /// 是否到了定期重新同步的時間（隱藏行程或沒有來源時永遠不需要）。
     pub(crate) const fn sync_due(&mut self, now_ms: u64) -> bool {
         if !self.show_events || !self.has_source {
@@ -282,8 +324,11 @@ impl Calendar {
         let signature = (
             self.upcoming(&today).len(),
             self.account.fresh_message(today.unix_secs).is_some(),
+            self.status(&today),
         );
-        let changed = self.last_epoch_day != Some(today.date.epoch_day)
+        let refreshed = self.refresh.observe(env.now_ms);
+        let changed = refreshed
+            || self.last_epoch_day != Some(today.date.epoch_day)
             || (self.show_events && signature != self.visible_signature);
         self.last_epoch_day = Some(today.date.epoch_day);
         self.visible_signature = signature;
@@ -301,10 +346,10 @@ impl Calendar {
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let today = Today::at(env);
         match size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => self.render_small(&today),
+            WidgetSize::Narrow1x2 => self.render_narrow(&today),
+            WidgetSize::Short2x1 => self.render_short(&today),
+            WidgetSize::Small2x2 => self.render_small(&today),
+            WidgetSize::Tall2x4 => self.render_tall(&today),
             WidgetSize::Medium4x2 => self.render_medium(&today),
             WidgetSize::Large4x4 => self.render_large(&today),
             WidgetSize::XLarge6x4 => self.render_xlarge(&today),
@@ -342,42 +387,90 @@ impl Calendar {
         )
     }
 
-    /// 尚未連結任何來源、也沒有行程可列時的說明：灰色的空色條與提示文字。
+    /// 尚未連結任何來源、也沒有行程可列時的說明文字。
+    fn sign_in_label(&self, today: &Today) -> Option<&'static str> {
+        (self.show_events && !self.has_source && self.upcoming(today).is_empty()).then_some(
+            if self.sign_in_available {
+                SIGN_IN_LABEL
+            } else {
+                NOT_LINKED_LABEL
+            },
+        )
+    }
+
+    /// 同上，前面加一條灰色的空色條。
     fn sign_in_hint(&self, today: &Today) -> Option<UiNode> {
-        (self.show_events && !self.has_source && self.upcoming(today).is_empty()).then(|| {
+        self.sign_in_label(today).map(|label| {
             hstack(
                 6.0,
                 vec![
                     text("[bar]", SIGN_IN_BAR_DIP, 400, SemanticColor::Tertiary),
-                    flexible_text(
-                        if self.sign_in_available {
-                            SIGN_IN_LABEL
-                        } else {
-                            NOT_LINKED_LABEL
-                        },
-                        FONT_SECONDARY_MIN_DIP,
-                        500,
-                        SemanticColor::Secondary,
-                    ),
+                    flexible_text(label, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary),
                     UiNode::Spacer,
                 ],
             )
         })
     }
 
-    /// 已連結來源、沒有行程可列時的簡短狀態。
-    fn quiet_status(&self) -> Option<&'static str> {
-        if !self.show_events || !self.has_source {
+    /// 已連結來源、沒有行程可列時的狀態；有行程可列時為 `None`。
+    fn status(&self, today: &Today) -> Option<Status> {
+        if !self.show_events || !self.has_source || !self.upcoming(today).is_empty() {
             None
         } else if self.events.status == SyncStatus::Failed {
-            Some("無法更新行程")
+            Some(Status::Failed)
         } else if self.account.needs_reconnect() {
-            Some("帳號需要重新連結")
+            Some(Status::Reconnect)
         } else if self.events.status == SyncStatus::Unknown {
-            None
+            let waited = today.now_ms.saturating_sub(self.last_sync_ms);
+            Some(if self.last_sync_ms == 0 || waited < FIRST_SYNC_WAIT_MS {
+                Status::Loading
+            } else {
+                Status::Failed
+            })
         } else {
-            Some("沒有行程")
+            Some(Status::Empty)
         }
+    }
+
+    /// 窄欄裡的狀態或登入說明（一行）。
+    fn short_status(&self, today: &Today) -> Option<&'static str> {
+        self.sign_in_label(today)
+            .or_else(|| self.status(today).map(Status::short))
+    }
+
+    // ---- 立即更新 ----
+
+    /// 只有連結了線上行事曆、而且顯示行程時才有東西可以更新。
+    const fn refreshable(&self) -> bool {
+        self.show_events && self.has_source
+    }
+
+    /// 更新的進行中與結果說明；暫時取代安靜的次要文字。
+    fn note(&self) -> Option<&'static str> {
+        self.refresh.note().filter(|_| self.refreshable())
+    }
+
+    /// 標題列：左為標題，右為次要文字與更新按鈕。
+    fn header(&self, title: UiNode, quiet: Option<String>) -> UiNode {
+        let mut row = vec![title, UiNode::Spacer];
+        row.extend(quiet.map(caption));
+        if self.refreshable() {
+            row.push(self.refresh.button());
+        }
+        if row.len() == 2 {
+            return row.swap_remove(0);
+        }
+        hstack(6.0, row)
+    }
+
+    /// 日期上方的星期列。
+    fn weekday_header(&self, today: &Today) -> UiNode {
+        self.header(weekday_node(today), None)
+    }
+
+    /// 平時的次要文字；更新時改為更新的說明。
+    fn quiet_caption(&self, text: String) -> UiNode {
+        caption(self.note().map_or(text, str::to_string))
     }
 
     // ---- 日期積木 ----
@@ -413,13 +506,9 @@ impl Calendar {
             || weekday.to_string(),
             |lunar| format!("{weekday} · {lunar}"),
         );
-        hstack(
-            CARD_GAP_COMPACT_DIP,
-            vec![
-                title(month_name(today.date.month)),
-                UiNode::Spacer,
-                caption(right),
-            ],
+        self.header(
+            title(month_name(today.date.month)),
+            Some(self.note().map_or(right, str::to_string)),
         )
     }
 
@@ -549,26 +638,37 @@ impl Calendar {
 
     fn render_small(&self, today: &Today) -> UiNode {
         match self.style {
-            Style::MonthGrid => self.compact_month(today, title(month_name(today.date.month))),
+            Style::MonthGrid => self.compact_month(
+                today,
+                self.header(
+                    title(month_name(today.date.month)),
+                    self.note().map(str::to_string),
+                ),
+            ),
             Style::LunarFocus => {
-                let mut children = vec![weekday_node(today), day_node(today, 48.0), UiNode::Spacer];
+                let mut children = vec![
+                    self.weekday_header(today),
+                    day_node(today, 48.0),
+                    UiNode::Spacer,
+                ];
                 if let Some(lunar) = self.lunar_short(today) {
                     children.push(Self::moon_line(&lunar, 15.0));
                 }
-                children.push(caption(year_month(today)));
+                children.push(self.quiet_caption(year_month(today)));
                 card(0.0, children)
             }
             Style::AppleSplit => {
                 let next = self
                     .small_next_event(today)
-                    .or_else(|| self.sign_in_hint(today));
+                    .or_else(|| self.sign_in_hint(today))
+                    .or_else(|| self.status(today).map(|status| caption(status.short())));
                 let mut children = vec![
-                    weekday_node(today),
+                    self.weekday_header(today),
                     day_node(today, if next.is_some() { 40.0 } else { 48.0 }),
                 ];
                 children.extend(next);
                 children.push(UiNode::Spacer);
-                children.push(caption(self.month_and_lunar(today)));
+                children.push(self.quiet_caption(self.month_and_lunar(today)));
                 card(0.0, children)
             }
         }
@@ -576,10 +676,7 @@ impl Calendar {
 
     /// 2×2 的下一筆行程：色條 + 標題 + 開始時間。
     fn small_next_event(&self, today: &Today) -> Option<UiNode> {
-        if !self.show_events || self.account.fresh_message(today.unix_secs).is_some() {
-            return None;
-        }
-        let row = *self.upcoming(today).first()?;
+        let row = self.next_event(today)?;
         let when = row.start_label(today.date.epoch_day);
         Some(event_node(row, fit(&row.title, SMALL_TITLE_UNITS), when))
     }
@@ -598,21 +695,15 @@ impl Calendar {
                 card(
                     0.0,
                     vec![
-                        weekday_node(today),
+                        self.weekday_header(today),
                         hstack(12.0, hero),
                         UiNode::Spacer,
-                        caption(self.lunar_full(today).map_or_else(
-                            || year_month(today),
-                            |full| {
-                                let year = full.split(' ').next().unwrap_or_default();
-                                format!("{} · {year}", year_month(today))
-                            },
-                        )),
+                        self.quiet_caption(self.year_month_and_ganzhi(today)),
                     ],
                 )
             }
             Style::AppleSplit => {
-                let mut left = vec![weekday_node(today), day_node(today, 44.0)];
+                let mut left = vec![self.weekday_header(today), day_node(today, 44.0)];
                 // 這一欄很窄：較長的提示不畫色條才放得下
                 left.extend(self.sign_in_hint(today).map(|hint| {
                     if self.sign_in_available {
@@ -621,9 +712,15 @@ impl Calendar {
                         caption(NOT_LINKED_LABEL)
                     }
                 }));
+                left.extend(self.status(today).map(|status| caption(status.short())));
                 left.push(UiNode::Spacer);
                 left.push(caption(month_name(today.date.month)));
-                left.extend(self.lunar_short(today).map(caption));
+                left.extend(
+                    self.note()
+                        .map(str::to_string)
+                        .or_else(|| self.lunar_short(today))
+                        .map(caption),
+                );
                 // 右欄優先放今明兩天的行程；沒有時放整個月的月曆
                 let near = self.account.fresh_message(today.unix_secs).is_some()
                     || self
@@ -645,129 +742,336 @@ impl Calendar {
         }
     }
 
-    // ---- 4×4 ----
-
-    /// 沒有行程時日期旁的資訊：年月、干支農曆與行程的狀態（未連結來源時為提示文字）。
-    fn date_details(&self, today: &Today) -> Vec<UiNode> {
-        let mut nodes = vec![text(year_month(today), 15.0, 600, SemanticColor::Primary)];
-        nodes.extend(self.lunar_full(today).map(caption));
-        nodes.push(self.sign_in_hint(today).unwrap_or_else(|| {
-            caption(
-                self.quiet_status()
-                    .map_or_else(|| day_of_year(today), str::to_string),
-            )
-        }));
-        nodes
+    /// `2026 年 12 月 · 丙午馬年`（關閉農曆時只有年月）。
+    fn year_month_and_ganzhi(&self, today: &Today) -> String {
+        self.ganzhi_year(today).map_or_else(
+            || year_month(today),
+            |year| format!("{} · {year}", year_month(today)),
+        )
     }
 
-    fn render_large(&self, today: &Today) -> UiNode {
-        let big_grid = GridSpec::new(16.0, FONT_BODY_MIN_DIP, 2.0);
-        if self.style == Style::MonthGrid {
-            return card(
-                CARD_GAP_COMPACT_DIP,
-                vec![self.month_header(today), self.this_month(today, big_grid)],
-            );
-        }
-        if self.style == Style::LunarFocus {
-            if let Some(rows) = self.agenda(today, PANEL_WIDE) {
-                let mut right = vec![text(year_month(today), 15.0, 600, SemanticColor::Primary)];
-                right.extend(self.lunar_full(today).map(caption));
-                return card(
-                    12.0,
-                    vec![
-                        focus_row(today, right),
-                        UiNode::divider(),
-                        vstack(12.0, rows),
-                    ],
-                );
-            }
-        }
-        let grid = GridSpec::new(14.0, FONT_SECONDARY_MIN_DIP, 1.0);
-        match self.agenda(today, PANEL_LARGE) {
-            Some(rows) => card(
-                CARD_GAP_COMPACT_DIP,
-                vec![
-                    focus_row(today, rows),
-                    hstack(
-                        CARD_GAP_COMPACT_DIP,
-                        vec![
-                            title(month_name(today.date.month)),
-                            UiNode::Spacer,
-                            caption(self.lunar_short(today).unwrap_or_default()),
-                        ],
-                    ),
-                    self.this_month(today, grid),
-                ],
-            ),
-            None => card(
-                12.0,
-                vec![
-                    focus_row(today, self.date_details(today)),
-                    self.this_month(today, grid),
-                ],
-            ),
-        }
+    /// `丙午馬年`。
+    fn ganzhi_year(&self, today: &Today) -> Option<String> {
+        self.lunar_full(today)?
+            .split(' ')
+            .next()
+            .map(str::to_string)
     }
 
-    // ---- 6×4 ----
+    // ---- 1×2 與 2×1 ----
 
-    fn render_xlarge(&self, today: &Today) -> UiNode {
-        let (year, month) = (today.date.year, today.date.month);
-        let (next_year, next_month) = if month == 12 {
-            (year + 1, 1)
+    /// 今天前後的這一週：`(星期, 日期, 是否今天, 顏色)`，由每週起始日開始。
+    fn this_week(&self, today: &Today) -> Vec<(&'static str, UiNode)> {
+        let headers = if self.start_monday {
+            ["一", "二", "三", "四", "五", "六", "日"]
         } else {
-            (year, month + 1)
+            ["日", "一", "二", "三", "四", "五", "六"]
         };
-        let two_months = |size: f32| {
-            let spec = GridSpec {
-                min_weeks: XLARGE_MONTH_WEEKS,
-                ..GridSpec::new(size, FONT_SECONDARY_MIN_DIP, 2.0)
-            };
-            let column = |name: UiNode, grid: UiNode| {
-                vstack(CARD_GAP_COMPACT_DIP, vec![name, grid]).with_flex_share(1.0)
-            };
-            [
-                column(title(month_name(month)), self.this_month(today, spec)),
-                column(
-                    flexible_text(
-                        month_name(next_month),
+        let monday_based = deskkit_sdk::time::weekday_from_days(today.date.epoch_day);
+        let column = if self.start_monday {
+            monday_based
+        } else {
+            (monday_based + 1) % 7
+        };
+        let first = today.date.epoch_day - i64::from(column);
+        headers
+            .into_iter()
+            .zip(first..)
+            .enumerate()
+            .map(|(column, (header, epoch_day))| {
+                let (_, _, day) = civil_from_days(epoch_day);
+                let cell = if epoch_day == today.date.epoch_day {
+                    text(
+                        format!("[today] {day}"),
                         FONT_BODY_MIN_DIP,
                         600,
-                        SemanticColor::Tertiary,
-                    ),
-                    self.month_grid(next_year, next_month, 0, spec),
-                ),
-            ]
-        };
-        if self.style == Style::MonthGrid {
-            return card_row(28.0, two_months(15.0).into());
-        }
+                        SemanticColor::Danger,
+                    )
+                } else {
+                    let color = if self.show_events && self.events.has_mark(epoch_day) {
+                        SemanticColor::Accent
+                    } else if self.is_weekend_column(column) {
+                        SemanticColor::Secondary
+                    } else {
+                        SemanticColor::Primary
+                    };
+                    text(format!("[center] {day}"), FONT_BODY_MIN_DIP, 500, color)
+                };
+                (header, cell)
+            })
+            .collect()
+    }
 
-        let mut focus = vec![weekday_node(today), day_node(today, 56.0)];
-        if let Some(rows) = self.agenda(today, PANEL_XLARGE) {
-            focus.push(vstack(12.0, rows));
-            focus.push(UiNode::Spacer);
-            focus.push(caption(self.month_and_lunar(today)));
-        } else {
-            focus.push(UiNode::Spacer);
-            focus.push(vstack(4.0, self.date_details(today)));
-        }
-        let mut columns = vec![vstack(0.0, focus).with_width(FOCUS_COLUMN_DIP)];
-        if self.style == Style::LunarFocus {
-            columns.push(
-                vstack(
-                    CARD_GAP_COMPACT_DIP,
-                    vec![
-                        self.month_header(today),
-                        self.this_month(today, GridSpec::new(16.0, FONT_BODY_MIN_DIP, 2.0)),
-                    ],
-                )
-                .with_flex_share(1.0),
+    fn week_letter(letter: &str) -> UiNode {
+        text(
+            format!("[center] {letter}"),
+            FONT_SECONDARY_MIN_DIP,
+            600,
+            SemanticColor::Secondary,
+        )
+    }
+
+    /// 直條：星期、日期，下方是下一筆行程、狀態或農曆。
+    fn render_narrow(&self, today: &Today) -> UiNode {
+        if self.style == Style::MonthGrid {
+            // 一個月放不進 52 DIP：改為這一週，一天一列
+            let children = self
+                .this_week(today)
+                .into_iter()
+                .flat_map(|(letter, day)| [Self::week_letter(letter), day])
+                .collect();
+            return slim_fill(
+                0.0,
+                vec![UiNode::Grid {
+                    columns: 2,
+                    gap: 0.0,
+                    padding: 0.0,
+                    children,
+                }],
             );
-        } else {
-            columns.extend(two_months(FONT_BODY_MIN_DIP));
         }
-        card_row(18.0, columns)
+        let mut children = vec![
+            centered(
+                weekday_text(today.date.epoch_day),
+                FONT_BODY_MIN_DIP,
+                600,
+                SemanticColor::Danger,
+            ),
+            centered(
+                &today.date.day.to_string(),
+                36.0,
+                400,
+                SemanticColor::Primary,
+            ),
+        ];
+        let month = centered_caption(month_name(today.date.month));
+        if self.style == Style::LunarFocus {
+            children.push(UiNode::Spacer);
+            let Some(lunar) = self.lunar_short(today) else {
+                children.push(month);
+                children.push(centered_caption(&today.date.year.to_string()));
+                return slim_card(0.0, children);
+            };
+            children.push(centered_row(
+                0.0,
+                vec![text("[moon]", 16.0, 500, SemanticColor::Primary)],
+            ));
+            children.extend(
+                split_after_month(&lunar)
+                    .into_iter()
+                    .map(|part| centered(part, 15.0, 600, SemanticColor::Primary)),
+            );
+            return slim_card(0.0, children);
+        }
+        children.push(month);
+        if let Some(row) = self.next_event(today) {
+            children.push(UiNode::Spacer);
+            children.push(centered(
+                &row.title,
+                FONT_SECONDARY_MIN_DIP,
+                600,
+                SemanticColor::Primary,
+            ));
+            children.push(centered(
+                &row.tiny_label(today.date.epoch_day),
+                FONT_SECONDARY_MIN_DIP,
+                600,
+                row.color(),
+            ));
+            return slim_card(0.0, children);
+        }
+        let lunar = self.lunar_short(today);
+        if let Some(label) = self.sign_in_label(today) {
+            // 五、六個字分成兩行：「請登入」「帳號」、「未連結」「行事曆」
+            children.push(UiNode::Spacer);
+            children.extend(split_at_char(label, 3).into_iter().map(centered_caption));
+        } else {
+            children.extend(lunar.as_deref().map(centered_caption));
+            if let Some(status) = self.status(today) {
+                children.push(UiNode::Spacer);
+                children.push(centered_caption(status.short()));
+            }
+        }
+        slim_card(0.0, children)
+    }
+
+    /// 橫條：左為星期與日期，右為下一筆行程、狀態或農曆。
+    fn render_short(&self, today: &Today) -> UiNode {
+        if self.style == Style::MonthGrid {
+            let (letters, days): (Vec<_>, Vec<_>) = self
+                .this_week(today)
+                .into_iter()
+                .map(|(letter, day)| (Self::week_letter(letter), day))
+                .unzip();
+            return slim_fill(
+                0.0,
+                vec![UiNode::Grid {
+                    columns: 7,
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: letters.into_iter().chain(days).collect(),
+                }],
+            );
+        }
+        let date = |size: f32| {
+            vstack(
+                0.0,
+                vec![
+                    text(
+                        weekday_text(today.date.epoch_day),
+                        FONT_SECONDARY_MIN_DIP,
+                        600,
+                        SemanticColor::Danger,
+                    ),
+                    day_node(today, size),
+                ],
+            )
+            .with_width(SLIM_DATE_COLUMN_DIP)
+        };
+        let month = month_name(today.date.month);
+        let right = if self.style == Style::LunarFocus {
+            self.lunar_short(today).map_or_else(
+                || vec![text(month, 15.0, 600, SemanticColor::Primary)],
+                |lunar| {
+                    let mut lines = vec![Self::moon_line(&lunar, 15.0)];
+                    lines.extend(self.ganzhi_year(today).map(caption));
+                    lines
+                },
+            )
+        } else if let Some(message) = self
+            .account
+            .fresh_message(today.unix_secs)
+            .filter(|_| self.show_events)
+        {
+            wrap(message, SHORT_MESSAGE_UNITS, 3)
+                .into_iter()
+                .map(caption)
+                .collect()
+        } else if let Some(row) = self.next_event(today) {
+            vec![narrow_event(row, row.start_label(today.date.epoch_day))]
+        } else {
+            let mut lines = vec![text(month, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary)];
+            lines.extend(self.lunar_short(today).map(caption));
+            lines.extend(self.short_status(today).map(caption));
+            lines
+        };
+        UiNode::HStack {
+            gap: 10.0,
+            padding: deskkit_sdk::CARD_PADDING_SLIM_DIP,
+            children: vec![date(27.0), middle_column(0.0, right).with_flex_share(1.0)],
+        }
+    }
+
+    /// 最近的一筆行程；正在顯示帳號訊息或隱藏行程時為 `None`。
+    fn next_event(&self, today: &Today) -> Option<&EventRow> {
+        if !self.show_events || self.account.fresh_message(today.unix_secs).is_some() {
+            return None;
+        }
+        self.upcoming(today).first().copied()
+    }
+
+    // ---- 2×4 ----
+
+    /// 高型：標題列、日期或月曆，下方是行程清單。
+    fn render_tall(&self, today: &Today) -> UiNode {
+        let rows = |max: usize| -> Vec<UiNode> {
+            if !self.show_events {
+                return Vec::new();
+            }
+            if let Some(message) = self.account.fresh_message(today.unix_secs) {
+                return wrap(message, TALL_MESSAGE_UNITS, 3)
+                    .into_iter()
+                    .map(caption)
+                    .collect();
+            }
+            self.upcoming(today)
+                .into_iter()
+                .take(max)
+                .map(|row| narrow_event(row, row.time_label(today.date.epoch_day)))
+                .collect()
+        };
+        match self.style {
+            Style::MonthGrid => {
+                let mut children = vec![
+                    self.header(
+                        title(month_name(today.date.month)),
+                        self.note().map(str::to_string),
+                    ),
+                    self.compact_grid(today),
+                    UiNode::divider(),
+                ];
+                let events = rows(3);
+                if events.is_empty() {
+                    let weekday = weekday_text(today.date.epoch_day);
+                    children.push(text(
+                        self.lunar_short(today).map_or_else(
+                            || weekday.to_string(),
+                            |lunar| format!("{weekday} · {lunar}"),
+                        ),
+                        FONT_BODY_MIN_DIP,
+                        600,
+                        SemanticColor::Primary,
+                    ));
+                    children.push(caption(
+                        self.short_status(today)
+                            .map_or_else(|| day_of_year(today), str::to_string),
+                    ));
+                }
+                children.extend(events);
+                card(CARD_GAP_COMPACT_DIP, children)
+            }
+            Style::LunarFocus => {
+                let mut top = vec![self.weekday_header(today), day_node(today, 54.0)];
+                top.extend(
+                    self.lunar_short(today)
+                        .map(|lunar| Self::moon_line(&lunar, 20.0)),
+                );
+                top.push(self.quiet_caption(year_month(today)));
+                top.extend(self.ganzhi_year(today).map(caption));
+                let mut children = vec![vstack(0.0, top), UiNode::Spacer, UiNode::divider()];
+                let events = rows(3);
+                if events.is_empty() {
+                    let day = today.date.epoch_day;
+                    children.extend(self.short_status(today).map(caption));
+                    children.extend(
+                        self.occasions(today, 4)
+                            .iter()
+                            .map(|moment| moment_tiny(moment, day)),
+                    );
+                }
+                children.extend(events);
+                card(CARD_GAP_COMPACT_DIP, children)
+            }
+            Style::AppleSplit => {
+                let events = rows(4);
+                let many = events.len() > 2;
+                let mut children = vec![
+                    vstack(
+                        0.0,
+                        vec![
+                            self.weekday_header(today),
+                            day_node(today, if many { 56.0 } else { 40.0 }),
+                            self.quiet_caption(self.month_and_lunar(today)),
+                        ],
+                    ),
+                    UiNode::divider(),
+                ];
+                if events.is_empty() {
+                    children.extend(
+                        self.sign_in_hint(today)
+                            .or_else(|| self.status(today).map(|s| caption(s.short()))),
+                    );
+                }
+                children.extend(events);
+                // 行程少時下方放得下整個月；多時留給行程
+                children.push(if many {
+                    UiNode::Spacer
+                } else {
+                    self.compact_grid(today)
+                });
+                card(CARD_GAP_COMPACT_DIP, children)
+            }
+        }
     }
 }
 
@@ -777,6 +1081,7 @@ struct Today {
     date: LocalDateTime,
     minute: u16,
     unix_secs: i64,
+    now_ms: u64,
 }
 
 impl Today {
@@ -786,6 +1091,7 @@ impl Today {
             date,
             minute: u16::try_from(date.hour * 60 + date.minute).unwrap_or(0),
             unix_secs: i64::try_from(env.now_ms / 1_000).unwrap_or(0),
+            now_ms: env.now_ms,
         }
     }
 }
@@ -823,14 +1129,46 @@ fn day_node(today: &Today, size: f32) -> UiNode {
     )
 }
 
-/// 4×4 上半：左為今日焦點，右為行程或日期資訊。
-fn focus_row(today: &Today, right: Vec<UiNode>) -> UiNode {
+/// 農曆日在「月」字後分成兩行：「冬月」「十六」。
+fn split_after_month(lunar: &str) -> Vec<&str> {
+    match lunar.find('月') {
+        Some(at) => {
+            let (month, day) = lunar.split_at(at + '月'.len_utf8());
+            vec![month, day]
+        }
+        None => vec![lunar],
+    }
+}
+
+/// 在第 `count` 個字後分成兩行。
+fn split_at_char(text: &str, count: usize) -> Vec<&str> {
+    let at = text
+        .char_indices()
+        .nth(count)
+        .map_or(text.len(), |(at, _)| at);
+    let (head, tail) = text.split_at(at);
+    vec![head, tail]
+}
+
+/// 窄欄的行程列：標題與時間填滿色條右側，放不下時由版面引擎省略。
+fn narrow_event(row: &EventRow, detail: String) -> UiNode {
     hstack(
-        14.0,
+        8.0,
         vec![
-            vstack(0.0, vec![weekday_node(today), day_node(today, 44.0)])
-                .with_width(DATE_COLUMN_DIP),
-            vstack(CARD_GAP_COMPACT_DIP, right).with_flex_share(1.0),
+            text("[bar]", EVENT_BAR_DIP, 400, row.color()),
+            vstack(
+                0.0,
+                vec![
+                    flexible_text(&*row.title, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary),
+                    flexible_text(
+                        detail,
+                        FONT_SECONDARY_MIN_DIP,
+                        500,
+                        SemanticColor::Secondary,
+                    ),
+                ],
+            )
+            .with_flex_share(1.0),
         ],
     )
 }

@@ -48,8 +48,8 @@ pub(crate) struct LunarDate {
     pub(crate) is_leap: bool,
 }
 
-fn lunar_month_days(info: u32, month_1based: u8) -> i64 {
-    let shift = 16_u32.saturating_sub(u32::from(month_1based));
+const fn lunar_month_days(info: u32, month_1based: u8) -> i64 {
+    let shift = 16_u32.saturating_sub(month_1based as u32);
     if (info & (1_u32 << shift)) != 0 {
         30
     } else {
@@ -71,7 +71,7 @@ const fn lunar_leap_days(info: u32) -> i64 {
     }
 }
 
-fn lunar_year_days(info: u32) -> i64 {
+const fn lunar_year_days(info: u32) -> i64 {
     let mut sum = 0_i64;
     let mut m = 1_u8;
     while m <= 12 {
@@ -81,26 +81,27 @@ fn lunar_year_days(info: u32) -> i64 {
     sum + lunar_leap_days(info)
 }
 
+/// 各年正月初一距表首的天數；編譯期算好，換算一次不必從 2000 年累加。
+const LUNAR_YEAR_OFFSETS: [i64; LUNAR_INFO_2000_2100.len() + 1] = {
+    let mut offsets = [0; LUNAR_INFO_2000_2100.len() + 1];
+    let mut index = 0;
+    while index < LUNAR_INFO_2000_2100.len() {
+        offsets[index + 1] = offsets[index] + lunar_year_days(LUNAR_INFO_2000_2100[index]);
+        index += 1;
+    }
+    offsets
+};
+
 /// 由 UNIX Epoch 天數推算農曆日期（支援公曆 2000-02-05 至 2101-01-28）。
 pub(crate) fn lunar_from_epoch_day(epoch_day: i64) -> Option<LunarDate> {
-    let mut offset = epoch_day - LUNAR_BASE_EPOCH_DAY;
-    if offset < 0 {
+    let elapsed = epoch_day - LUNAR_BASE_EPOCH_DAY;
+    if !(0..LUNAR_YEAR_OFFSETS[LUNAR_INFO_2000_2100.len()]).contains(&elapsed) {
         return None;
     }
-
-    let mut year_idx = 0_usize;
-    while year_idx < LUNAR_INFO_2000_2100.len() {
-        let days = lunar_year_days(LUNAR_INFO_2000_2100[year_idx]);
-        if offset < days {
-            break;
-        }
-        offset -= days;
-        year_idx += 1;
-    }
-
-    if year_idx >= LUNAR_INFO_2000_2100.len() {
-        return None;
-    }
+    let year_idx = LUNAR_YEAR_OFFSETS
+        .partition_point(|start| *start <= elapsed)
+        .checked_sub(1)?;
+    let mut offset = elapsed - LUNAR_YEAR_OFFSETS[year_idx];
 
     let info = LUNAR_INFO_2000_2100[year_idx];
     let leap = lunar_leap_month(info);
@@ -135,6 +136,24 @@ pub(crate) fn lunar_from_epoch_day(epoch_day: i64) -> Option<LunarDate> {
     })
 }
 
+/// 農曆（非閏月）某日對應的 UNIX Epoch 天數；超出資料表或該月沒有那一天時為 `None`。
+pub(crate) fn epoch_day_of_lunar(year: i64, month: u8, day: u8) -> Option<i64> {
+    let index = usize::try_from(year - LUNAR_YEAR_START).ok()?;
+    let info = *LUNAR_INFO_2000_2100.get(index)?;
+    if !(1..=12).contains(&month) || i64::from(day) > lunar_month_days(info, month) {
+        return None;
+    }
+    let years = LUNAR_YEAR_OFFSETS[index];
+    let months: i64 = (1..month).map(|m| lunar_month_days(info, m)).sum();
+    let leap = lunar_leap_month(info);
+    let leap_days = if leap != 0 && leap < month {
+        lunar_leap_days(info)
+    } else {
+        0
+    };
+    Some(LUNAR_BASE_EPOCH_DAY + years + months + leap_days + i64::from(day) - 1)
+}
+
 /// 格式化精簡農曆月日（例如：`冬月初一`、`閏六月初一`，桌面卡片極簡呈現）。
 pub(crate) fn format_lunar_short(lunar: LunarDate) -> String {
     let month_name = LUNAR_MONTH_NAMES[usize::from(lunar.month.saturating_sub(1)).min(11)];
@@ -167,6 +186,45 @@ fn format_lunar_day(day: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 反推的日期轉回農曆後相同（含閏月前後）。
+    #[test]
+    fn lunar_dates_convert_back_and_forth() {
+        for year in [2000, 2025, 2026, 2033, 2100] {
+            for month in 1..=12 {
+                let day = epoch_day_of_lunar(year, month, 15).expect("in range");
+                let back = lunar_from_epoch_day(day).expect("in range");
+                assert_eq!(
+                    (back.year, back.month, back.day, back.is_leap),
+                    (year, month, 15, false)
+                );
+            }
+        }
+        assert_eq!(epoch_day_of_lunar(2101, 1, 1), None);
+    }
+
+    /// 2026 與 2027 年已知的節日：春節、端午、中秋、除夕。
+    #[test]
+    fn known_lunar_days_of_2026_and_2027() {
+        use deskkit_sdk::time::days_from_civil;
+        for (year, lunar_month, lunar_day, month, day) in [
+            (2026, 1, 1, 2, 17),
+            (2026, 5, 5, 6, 19),
+            (2026, 8, 15, 9, 25),
+            (2026, 11, 1, 12, 9),
+            (2027, 1, 1, 2, 6),
+            (2027, 5, 5, 6, 9),
+            (2027, 8, 15, 9, 15),
+        ] {
+            assert_eq!(
+                epoch_day_of_lunar(year, lunar_month, lunar_day),
+                Some(days_from_civil(year, month, day))
+            );
+        }
+        // 表的最後一天之後不猜日期
+        assert!(lunar_from_epoch_day(days_from_civil(2101, 1, 28)).is_some());
+        assert_eq!(lunar_from_epoch_day(days_from_civil(2101, 1, 29)), None);
+    }
 
     #[test]
     fn computes_accurate_lunar_dates_and_sexagenary_years() {
