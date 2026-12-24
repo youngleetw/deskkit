@@ -56,11 +56,13 @@ pub enum WakeReason {
     RunDeadline,
     /// 換桌布後再確認一次（圖片可能還沒寫完）
     Wallpaper,
+    /// 相簿的下一次換片
+    Album,
 }
 
 impl WakeReason {
     /// 全部原因（報告輸出的固定順序）。
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::WidgetWakeup,
         Self::DeferredAction,
         Self::Stack,
@@ -81,6 +83,7 @@ impl WakeReason {
         Self::PerfReport,
         Self::RunDeadline,
         Self::Wallpaper,
+        Self::Album,
     ];
 
     /// 報告中的鍵名。
@@ -107,6 +110,7 @@ impl WakeReason {
             Self::PerfReport => "perf_report",
             Self::RunDeadline => "run_deadline",
             Self::Wallpaper => "wallpaper",
+            Self::Album => "album",
         }
     }
 
@@ -278,14 +282,14 @@ pub const fn needs_vsync(desktop_paused: bool, dragging: bool, animating: bool) 
 
 /// 桌面小工具自身的到期時間：主迴圈與管理中心開啟期間的背景影格共用。
 ///
-/// 小工具預約的喚醒、Smart Stack 的計時、堆疊提示、小工具 KV 與延後的檔案寫入。
+/// 小工具預約的喚醒、Smart Stack 的計時、堆疊提示、小工具 KV、延後的檔案寫入與相簿換片。
 pub fn desktop_inputs(
     now: Instant,
     paused: bool,
     telemetry_paced: bool,
     widgets: &mut [crate::ActiveWidget],
     toast_wait_ms: Option<u32>,
-) -> [WakeInput; 6] {
+) -> [WakeInput; 7] {
     let widget_ms = merged_widget_wait(
         crate::policy::idle_wait_ms(
             crate::current_unix_ms(),
@@ -318,6 +322,7 @@ pub fn desktop_inputs(
         ),
         WakeInput::always(crate::persist::next_due(), WakeReason::Persist),
         WakeInput::active(gauge_due, WakeReason::GaugeStep),
+        WakeInput::active(crate::album_host::next_due(widgets, now), WakeReason::Album),
     ]
 }
 

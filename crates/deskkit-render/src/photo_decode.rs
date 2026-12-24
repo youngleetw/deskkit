@@ -366,7 +366,11 @@ mod tests {
         let x = if right { w * 3 / 4 } else { w / 4 };
         let y = if bottom { h * 3 / 4 } else { h / 4 };
         let at = ((y * w + x) * 4) as usize;
-        match image.bgra[at..at + 3].iter().map(|v| *v > 128).collect::<Vec<_>>()[..] {
+        match image.bgra[at..at + 3]
+            .iter()
+            .map(|v| *v > 128)
+            .collect::<Vec<_>>()[..]
+        {
             [false, false, true] => 'R',
             [false, true, false] => 'G',
             [true, false, false] => 'B',
@@ -413,7 +417,10 @@ mod tests {
         let file = Temp::new("crop.jpg", QUADRANTS);
         let half = decoder.decode(&file.0, (16, 16)).expect("decode").image;
         assert_eq!(half.size(), (16, 16));
-        let large = decoder.decode(&file.0, (4_000, 4_000)).expect("decode").image;
+        let large = decoder
+            .decode(&file.0, (4_000, 4_000))
+            .expect("decode")
+            .image;
         assert_eq!(large.size(), (32, 32));
         assert!(large.bgra.chunks_exact(4).all(|px| px[3] == 255));
         // 副檔名與內容不符時看內容

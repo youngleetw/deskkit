@@ -12,9 +12,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1BitmapBrush1, ID2D1DeviceContext,
-    ID2D1PathGeometry1,
+    D2D1_BITMAP_PROPERTIES1, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_ROUNDED_RECT, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1PathGeometry1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -311,10 +310,7 @@ unsafe fn draw_photo(
     let (sx, sy, sw, sh) = cover(width, height, (w, h));
     let scale = pose.scale * (w / sw.max(1.0)).max(h / sh.max(1.0));
     let shift = pose.shift * w;
-    let (cx, cy) = (
-        w.mul_add(0.5, cell.left) + shift,
-        h.mul_add(0.5, cell.top),
-    );
+    let (cx, cy) = (w.mul_add(0.5, cell.left) + shift, h.mul_add(0.5, cell.top));
     let transform = Matrix3x2 {
         M11: scale,
         M12: 0.0,
@@ -536,5 +532,165 @@ mod tests {
         assert_eq!(darkened([0.5; 3]), [0.18; 3]);
         // 白字在壓暗後的中等亮度照片上仍有足夠對比
         assert!(luma(shade) < 0.25);
+    }
+
+    /// 本行程（含繪圖驅動程式的執行緒）到目前為止使用的 CPU 時間（毫秒）。
+    fn cpu_ms() -> f64 {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: 目前行程的偽代碼不需關閉；四個輸出都是有效的可寫結構。
+        unsafe {
+            GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user).expect("times");
+        }
+        let ms = |t: &FILETIME| {
+            f64::from(t.dwHighDateTime).mul_add(4_294_967_296.0, f64::from(t.dwLowDateTime)) / 1e4
+        };
+        ms(kernel) + ms(user)
+    }
+
+    /// 量測：6×4 拼貼在 200% 縮放、每秒 60 幀轉場時的 CPU（重複使用同一個繪圖目標，與桌面表面相同，
+    /// 不含回讀與 DWM 合成）。`cargo test -p deskkit-render transition_cpu -- --ignored --nocapture`
+    #[test]
+    #[ignore = "量測用：需要實際的顯示卡，時間依機器而定"]
+    fn transition_cpu() {
+        use std::time::{Duration, Instant};
+
+        use deskkit_common::{UiNode, WidgetToneConfig};
+        use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_TARGET, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+        };
+
+        use crate::photo::{PhotoCell, PhotoMotion, PhotoTransition};
+
+        const FRAMES: u16 = 600;
+        let gpu = SharedGpuDevice::new().expect("gpu");
+        let mut resources = PaintResourceCache::new(&gpu);
+        let picture = |w: u32, h: u32, shade: u8| {
+            let bytes = vec![shade; usize::try_from(w * h * 4).expect("size")];
+            Arc::new(PhotoImage::new(w, h, bytes).expect("photo"))
+        };
+        let cells = [(0, 0, 336, 336), (338, 0, 174, 167), (338, 169, 174, 167)];
+        let nodes = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: cells
+                .iter()
+                .enumerate()
+                .map(|(i, (x, y, w, h))| UiNode::Image {
+                    asset_id: format!("photo:{i}:{x},{y},{w},{h}"),
+                    corner_radius: 0.0,
+                })
+                .collect(),
+        }
+        .to_flat_nodes();
+        let photos: Vec<_> = cells
+            .iter()
+            .map(|(_, _, w, h)| (picture(w * 2, h * 2, 90), picture(w * 2, h * 2, 170)))
+            .collect();
+        let primitives =
+            crate::compute_layout_flat(&nodes, 512.0, 336.0, &crate::ApproxTextMeasurer)
+                .expect("layout");
+        // SAFETY: 測試執行緒獨占的裝置內容與目標；`BeginDraw`／`EndDraw` 成對。
+        unsafe {
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .expect("context");
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 192.0,
+                dpiY: 192.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let size = D2D_SIZE_U {
+                width: 1100,
+                height: 760,
+            };
+            let target = ctx
+                .CreateBitmap(size, None, 0, &raw const props)
+                .expect("target");
+            ctx.SetTarget(&target);
+            ctx.SetDpi(192.0, 192.0);
+            for kind in [
+                PhotoTransition::None,
+                PhotoTransition::Fade,
+                PhotoTransition::Slide,
+                PhotoTransition::Zoom,
+            ] {
+                let (mut started, mut before) = (Instant::now(), 0.0);
+                for frame in 0..FRAMES + 30 {
+                    if frame == 30 {
+                        (started, before) = (Instant::now(), cpu_ms());
+                    }
+                    let time = f32::from(frame % 36) / 36.0;
+                    let set = PhotoSet {
+                        cells: photos
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (old, new))| PhotoCell {
+                                current: Some(Arc::clone(new)),
+                                motion: (i == 0).then(|| PhotoMotion {
+                                    previous: Arc::clone(old),
+                                    kind,
+                                    time,
+                                    forward: true,
+                                }),
+                            })
+                            .collect(),
+                    };
+                    let packet = RenderPacket {
+                        width_dip: 512.0,
+                        height_dip: 336.0,
+                        dpi_scale: 2.0,
+                        theme: deskkit_common::ThemeMode::Dark,
+                        screen_origin_px: (0, 0),
+                        nodes: nodes.clone().into(),
+                        opacity: 1.0,
+                        sonoma_fade: 0.0,
+                        stack: crate::StackVisual::default(),
+                        scale: 1.0,
+                        outset_dip: 16.0,
+                        lift: 0.0,
+                        button_states: Vec::new(),
+                        high_contrast: None,
+                        tone: WidgetToneConfig::default(),
+                        font_family: None,
+                        tile_images: None,
+                        photos: Some(Arc::new(set)),
+                        card_hover: 0.0,
+                    };
+                    ctx.BeginDraw();
+                    crate::painter::draw_packet_into_context(
+                        &ctx,
+                        &gpu,
+                        &mut resources,
+                        &packet,
+                        &primitives,
+                        None,
+                    )
+                    .expect("draw");
+                    ctx.EndDraw(None, None).expect("end");
+                    if frame >= 30 {
+                        let due = started + Duration::from_micros(16_667) * u32::from(frame - 29);
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
+                }
+                let used = cpu_ms() - before;
+                let wall = started.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "{kind:?}: {:.3} ms/幀，{:.2}% 一個核心（{:.1} fps）",
+                    used / f64::from(FRAMES),
+                    used / wall * 100.0,
+                    f64::from(FRAMES) * 1000.0 / wall
+                );
+            }
+        }
     }
 }

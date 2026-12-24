@@ -20,10 +20,10 @@ mod ink_blocks;
 pub mod layout;
 pub mod manager_center;
 mod option_art;
+pub mod painter;
 pub mod photo;
 pub mod photo_decode;
 pub mod photo_exif;
-pub mod painter;
 pub mod stack_dots;
 pub mod theme;
 pub mod toast;
@@ -39,6 +39,7 @@ use thiserror::Error;
 
 pub use animator::{GAUGE_STEP, WidgetAnimator};
 pub use device::SharedGpuDevice;
+pub use icons::is_hover_only;
 pub use layout::{
     ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, LayoutIssueKind, PrimitiveKind,
     TextMeasurer, compute_layout_flat,

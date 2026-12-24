@@ -42,7 +42,7 @@ const LAUNCHER_ITEMS: [&str; 6] = [
     "Figma | https://www.figma.com",
 ];
 /// 示意內容不採用使用者這些設定：帳號、私人網址，以及會讓示意裝置被濾掉的條件。
-const DROPPED_KEYS: [&str; 7] = [
+const DROPPED_KEYS: [&str; 8] = [
     "ics_url",
     "google_client_id",
     "google_client_secret",
@@ -50,6 +50,7 @@ const DROPPED_KEYS: [&str; 7] = [
     "apple_id",
     "apple_app_password",
     "device_keyword",
+    "folder",
 ];
 
 /// 宿主目前的資料。
@@ -86,6 +87,8 @@ pub fn needs_sample(
         ("com.deskkit.time", "calendar") => {
             on("show_events") && !wire("calendar_events_state").contains(";ev=")
         }
+        // 使用者的照片只出現在桌面的卡片上：預覽一律是示意圖片
+        ("com.deskkit.album", _) => true,
         // 待辦內容不帶進預覽（`preview_settings`），所以預覽永遠沒有真實項目
         ("com.deskkit.focus", "todo") => true,
         ("com.deskkit.media", "now-playing") => {
@@ -374,7 +377,7 @@ mod tests {
         // 小工具、模式、看哪個鍵；各個值要不要換成示意內容
         type Case<'a> = ((&'a str, &'a str, &'a str), &'a [(&'a str, bool)]);
         let none = MaskedTelemetryBatch::default();
-        let cases: [Case<'_>; 9] = [
+        let cases: [Case<'_>; 10] = [
             (
                 ("weather", "", "weather_live_state"),
                 &[
@@ -416,6 +419,7 @@ mod tests {
             (("time", "clock", ""), &[("", false)]),
             (("focus", "todo", ""), &[("", true)]),
             (("timer", "pomodoro", ""), &[("", false)]),
+            (("album", "", "folder"), &[("", true), ("D:\\照片", true)]),
             (
                 ("launcher", "", "item_1"),
                 &[(" ", true), ("GitHub | https://github.com", false)],

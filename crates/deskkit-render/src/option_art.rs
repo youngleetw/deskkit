@@ -36,7 +36,13 @@ fn photo_frame(s: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32) {
     s.push(Shape::Block(x, y, w, h, Ink::Track));
     let sun = (h * 0.11).max(2.5);
     s.push(Shape::Dot(x + w * 0.74, y + h * 0.28, sun, Ink::Accent));
-    let ridge = [(0.10, 0.82), (0.36, 0.42), (0.55, 0.68), (0.68, 0.54), (0.90, 0.82)];
+    let ridge = [
+        (0.10, 0.82),
+        (0.36, 0.42),
+        (0.55, 0.68),
+        (0.68, 0.54),
+        (0.90, 0.82),
+    ];
     let points = ridge.map(|(u, v)| (x + w * u, y + h * v)).to_vec();
     s.push(Shape::Line(points, 2.4, Ink::Strong));
 }

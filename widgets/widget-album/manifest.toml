@@ -17,8 +17,184 @@ variant = "album"
 telemetry = []
 network_http = []
 filesystem = "none"
+host_actions = ["album.control"]
 
+# 換片時間由宿主管理，小工具不需要定時喚醒
 [refresh]
-mode = "on_wakeup"
-preferred_interval_ms = 1000
-local_time = true
+mode = "telemetry_push"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "folder"
+label = "資料夾"
+type = "text"
+default = ""
+presentation = "folder"
+host_only = true
+description = "照片只在這台電腦上讀取，不會上傳、複製或修改。"
+
+[[config]]
+key = "layout"
+label = "版面"
+type = "choice"
+default = "collage"
+presentation = "tiles"
+menu = true
+description = "兩格寬以內只放一張"
+
+[[config.options]]
+value = "collage"
+label = "拼貼"
+picture = "album_collage"
+
+[[config.options]]
+value = "single"
+label = "單張"
+picture = "album_single"
+
+[[config]]
+key = "transition"
+label = "換片效果"
+type = "choice"
+default = "fade"
+presentation = "tiles"
+
+[[config.options]]
+value = "fade"
+label = "淡入淡出"
+picture = "album_fade"
+
+[[config.options]]
+value = "slide"
+label = "滑動"
+picture = "album_slide"
+
+[[config.options]]
+value = "zoom"
+label = "推近"
+picture = "album_zoom"
+
+[[config.options]]
+value = "none"
+label = "無"
+picture = "album_none"
+
+[[config]]
+key = "interval"
+label = "多久換一張"
+type = "choice"
+default = "5m"
+presentation = "dropdown"
+
+[[config.options]]
+value = "10s"
+label = "10 秒"
+
+[[config.options]]
+value = "30s"
+label = "30 秒"
+
+[[config.options]]
+value = "1m"
+label = "1 分鐘"
+
+[[config.options]]
+value = "5m"
+label = "5 分鐘"
+
+[[config.options]]
+value = "15m"
+label = "15 分鐘"
+
+[[config.options]]
+value = "1h"
+label = "1 小時"
+
+[[config.options]]
+value = "1d"
+label = "每天"
+
+[[config.options]]
+value = "manual"
+label = "手動"
+
+[[config]]
+key = "order"
+label = "順序"
+type = "choice"
+default = "random"
+presentation = "segmented"
+
+[[config.options]]
+value = "random"
+label = "隨機"
+
+[[config.options]]
+value = "name"
+label = "依檔名"
+
+[[config.options]]
+value = "date"
+label = "依日期"
+
+[[config]]
+key = "subfolders"
+label = "包含子資料夾"
+type = "bool"
+default = "false"
+presentation = "toggle"
+
+[[config]]
+key = "show_date"
+label = "顯示日期"
+type = "bool"
+default = "false"
+presentation = "toggle"
+
+# 宿主自己記的播放位置與掃描結果
+[[config]]
+key = "album_cursor"
+label = "播放位置"
+type = "text"
+default = ""
+tier = "internal"
+host_only = true
+
+[[config]]
+key = "album_scan"
+label = "掃描結果"
+type = "text"
+default = ""
+tier = "internal"
+host_only = true
+
+[[actions]]
+id = "next"
+label = "下一張"
+description = "換成下一張照片"
+menu = true
+
+[[actions]]
+id = "prev"
+label = "上一張"
+description = "回到上一張照片"
+menu = true
+
+[[actions]]
+id = "toggle"
+label = "暫停／繼續"
+description = "停在目前的照片，或繼續自動換片"
+menu = true
+
+[[actions]]
+id = "pick"
+label = "選擇資料夾…"
+button_label = "選擇"
+description = "選擇要輪流顯示的照片資料夾"
+menu = true
+
+[[actions]]
+id = "rescan"
+label = "重新整理"
+description = "重新讀取資料夾裡的照片"
+menu = true

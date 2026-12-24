@@ -12,8 +12,8 @@ use deskkit_common::{ConfigPresentation, WidgetConfigField};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use super::{
-    ButtonKind, CAPTION_LINE_H, CARD_PAD, FieldRow, HitId, HitZone, WindowRuntime, ManagerUiState,
-    PageCtx, TEXT_VALUE_MAX_W, button_width, draw_ui_text, measure_ui_text,
+    ButtonKind, CAPTION_LINE_H, CARD_PAD, FieldRow, HitId, HitZone, ManagerUiState, PageCtx,
+    TEXT_VALUE_MAX_W, WindowRuntime, button_width, draw_ui_text, measure_ui_text,
 };
 use crate::RenderError;
 

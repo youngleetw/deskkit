@@ -24,7 +24,9 @@ pub struct ExifInfo {
 /// 解析 JPEG 檔頭；不是 JPEG 或沒有 EXIF 時欄位都是空的。
 #[must_use]
 pub fn read_exif(head: &[u8]) -> ExifInfo {
-    exif_segment(head).map_or_else(ExifInfo::default, |tiff| Tiff::read(tiff).unwrap_or_default())
+    exif_segment(head).map_or_else(ExifInfo::default, |tiff| {
+        Tiff::read(tiff).unwrap_or_default()
+    })
 }
 
 /// APP1 EXIF 段的 TIFF 內容。
@@ -142,8 +144,20 @@ fn valid_date(year: u16, month: u16, day: u16) -> Option<PhotoDate> {
 /// 測試用：在 JPEG 開頭插入 EXIF 段。
 #[cfg(test)]
 pub(crate) fn with_exif(jpeg: &[u8], orientation: u16, date: &str, big: bool) -> Vec<u8> {
-    let u16b = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
-    let u32b = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+    let u16b = |v: u16| {
+        if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
+    let u32b = |v: u32| {
+        if big {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
     let mut tiff = Vec::new();
     tiff.extend_from_slice(if big { b"MM" } else { b"II" });
     tiff.extend_from_slice(&u16b(42));

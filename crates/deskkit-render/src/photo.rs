@@ -45,7 +45,11 @@ impl PhotoAsset {
     #[must_use]
     pub fn parse(asset_id: &str) -> Option<Self> {
         let mut parts = asset_id.strip_prefix("photo:")?.split(':');
-        let slot = parts.next()?.parse().ok().filter(|s| *s < MAX_PHOTO_CELLS)?;
+        let slot = parts
+            .next()?
+            .parse()
+            .ok()
+            .filter(|s| *s < MAX_PHOTO_CELLS)?;
         let area = match parts.next()? {
             "fill" => PhotoArea::Fill,
             rect => {
@@ -103,10 +107,7 @@ impl PhotoImage {
         let expected = (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)?;
-        if width == 0
-            || height == 0
-            || width.max(height) > MAX_PHOTO_SIDE
-            || bgra.len() != expected
+        if width == 0 || height == 0 || width.max(height) > MAX_PHOTO_SIDE || bgra.len() != expected
         {
             return None;
         }
@@ -133,7 +134,8 @@ impl PhotoImage {
     }
 
     /// 平均顏色 `(紅, 綠, 藍)`，`0..=1`。
-    pub(crate) const fn average(&self) -> [f32; 3] {
+    #[must_use]
+    pub const fn average(&self) -> [f32; 3] {
         self.average
     }
 
@@ -172,10 +174,7 @@ fn measure(w: usize, h: usize, bgra: &[u8]) -> ([[f32; LUMA_GRID]; LUMA_GRID], [
     let mut total = [0.0_f32; 3];
     let mut count = 0.0_f32;
     // 每格抽樣 6×6 左右就夠決定字色
-    let (step_x, step_y) = (
-        (w / (LUMA_GRID * 6)).max(1),
-        (h / (LUMA_GRID * 6)).max(1),
-    );
+    let (step_x, step_y) = ((w / (LUMA_GRID * 6)).max(1), (h / (LUMA_GRID * 6)).max(1));
     for y in (0..h).step_by(step_y) {
         for x in (0..w).step_by(step_x) {
             let Some([b, g, r, _]) = bgra.get((y * w + x) * 4..(y * w + x) * 4 + 4) else {
@@ -211,7 +210,10 @@ pub fn cover(width: u32, height: u32, cell: (f32, f32)) -> (f32, f32, f32, f32) 
     #[allow(clippy::cast_precision_loss)]
     let (w, h) = (width.max(1) as f32, height.max(1) as f32);
     let scale = (cell.0.max(1.0) / w).max(cell.1.max(1.0) / h);
-    let (vw, vh) = ((cell.0.max(1.0) / scale).min(w), (cell.1.max(1.0) / scale).min(h));
+    let (vw, vh) = (
+        (cell.0.max(1.0) / scale).min(w),
+        (cell.1.max(1.0) / scale).min(h),
+    );
     let top = h.mul_add(FOCUS_Y, -(vh * 0.5)).clamp(0.0, h - vh);
     ((w - vw) * 0.5, top, vw, vh)
 }
@@ -467,10 +469,28 @@ fn ridge(points: &[(f32, f32)], x: f32) -> f32 {
 }
 
 fn mountains(x: f32, y: f32) -> [f32; 3] {
-    if y > ridge(&[(0.0, 0.80), (0.3, 0.62), (0.5, 0.72), (0.68, 0.60), (1.0, 0.86)], x) {
+    if y > ridge(
+        &[
+            (0.0, 0.80),
+            (0.3, 0.62),
+            (0.5, 0.72),
+            (0.68, 0.60),
+            (1.0, 0.86),
+        ],
+        x,
+    ) {
         return rgb(0x403A50);
     }
-    if y > ridge(&[(0.0, 0.66), (0.22, 0.42), (0.40, 0.60), (0.60, 0.46), (1.0, 0.76)], x) {
+    if y > ridge(
+        &[
+            (0.0, 0.66),
+            (0.22, 0.42),
+            (0.40, 0.60),
+            (0.60, 0.46),
+            (1.0, 0.76),
+        ],
+        x,
+    ) {
         return rgb(0x7E5E70);
     }
     if (x - 0.72).hypot(y - 0.27) < 0.09 {
@@ -568,10 +588,22 @@ mod tests {
 
     #[test]
     fn transitions_follow_their_curves() {
-        assert_eq!(PhotoTransition::from_config("fade").duration().as_millis(), 600);
-        assert_eq!(PhotoTransition::from_config("slide").duration().as_millis(), 450);
-        assert_eq!(PhotoTransition::from_config("zoom").duration().as_millis(), 900);
-        assert_eq!(PhotoTransition::from_config("none").duration().as_millis(), 0);
+        assert_eq!(
+            PhotoTransition::from_config("fade").duration().as_millis(),
+            600
+        );
+        assert_eq!(
+            PhotoTransition::from_config("slide").duration().as_millis(),
+            450
+        );
+        assert_eq!(
+            PhotoTransition::from_config("zoom").duration().as_millis(),
+            900
+        );
+        assert_eq!(
+            PhotoTransition::from_config("none").duration().as_millis(),
+            0
+        );
         assert_eq!(PhotoTransition::from_config("?"), PhotoTransition::Fade);
         let cell = |kind, time, forward| PhotoCell {
             current: Some(flat(255)),
@@ -592,8 +624,15 @@ mod tests {
         assert!(near(back.layers()[1].1.shift, -0.125));
         let zoom = cell(PhotoTransition::Zoom, 0.0, true);
         assert_eq!(zoom.layers().len(), 1, "全透明的不畫");
-        assert!(near(cell(PhotoTransition::Zoom, 0.5, true).layers()[1].1.scale, 1.0075));
-        for kind in [PhotoTransition::Fade, PhotoTransition::Slide, PhotoTransition::Zoom] {
+        assert!(near(
+            cell(PhotoTransition::Zoom, 0.5, true).layers()[1].1.scale,
+            1.0075
+        ));
+        for kind in [
+            PhotoTransition::Fade,
+            PhotoTransition::Slide,
+            PhotoTransition::Zoom,
+        ] {
             let done = cell(kind, 1.0, true);
             assert_eq!(done.layers().len(), 1);
             assert_eq!(done.layers()[0].1, PhotoPose::REST);

@@ -747,6 +747,8 @@ pub(super) fn render_pomodoro_finished_preview(
             tone: WidgetToneConfig::default(),
             font_family: None,
             tile_images: None,
+            photos: None,
+            card_hover: 0.0,
         };
         let backdrop = palette.map_or(wallpaper, |_| None);
         let frame = offscreen.render_to_frame(gpu, &packet, backdrop)?;
