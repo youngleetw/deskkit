@@ -159,16 +159,11 @@ fn todo_host_actions_forward_to_host() {
 
 #[test]
 fn empty_list_says_so_at_every_size() {
-    // 從沒存過的新清單是空的：標題、「+」與一行「沒有待辦事項」
+    // 從沒存過的新清單是空的：標題、「+」與一行「沒有待辦事項」（1×2 與 2×1 沒有標題，寫短句）
     let mut empty = TodoMode::default();
     assert!(empty.on_init("mode=todo").is_ok());
     assert!(empty.is_empty());
-    for size in [
-        WidgetSize::Small2x2,
-        WidgetSize::Medium4x2,
-        WidgetSize::Large4x4,
-        WidgetSize::XLarge6x4,
-    ] {
+    for size in SIZES {
         let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
         let flat = empty.on_render(&ctx).to_flat_nodes();
         assert!(flat.iter().any(
@@ -181,8 +176,13 @@ fn empty_list_says_so_at_every_size() {
             "{size:?}"
         );
         let all = texts(&flat);
-        assert_eq!(all[0].0, TITLE);
-        let said = all.iter().filter(|(t, _)| t == "沒有待辦事項").count();
+        let line = if size.is_slim() {
+            "沒有待辦"
+        } else {
+            assert_eq!(all[0].0, TITLE);
+            "沒有待辦事項"
+        };
+        let said = all.iter().filter(|(t, _)| t == line).count();
         assert_eq!(said, 1, "{size:?}");
         // 沒有項目就沒有數字，也不畫代表完成的綠色勾勾
         assert!(
@@ -194,7 +194,7 @@ fn empty_list_says_so_at_every_size() {
     }
 }
 
-/// 清單有項目時（不論是否全部完成）各尺寸都照列，不以完成插圖取代清單。
+/// 清單有項目時（不論是否全部完成）有標題列的尺寸都照列，不以完成插圖取代清單。
 #[test]
 fn finished_items_stay_listed_and_can_be_unchecked() {
     let mut w = TodoMode::default();
@@ -204,8 +204,12 @@ fn finished_items_stay_listed_and_can_be_unchecked() {
         ("[x] 寄信\n[ ] 買牛奶", 2),
     ] {
         assert!(w.on_init(lines).is_ok());
-        for size in SIZES {
+        for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
             assert_eq!(toggles(&w, size), count, "{lines:?} {size:?}");
+            // 6×4 的左欄專放未完成的項目：全部完成時寫「全部完成」，已完成的仍在右欄
+            if size == WidgetSize::XLarge6x4 && w.open_count() == 0 {
+                continue;
+            }
             let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
             assert!(
                 !flat
@@ -252,7 +256,7 @@ fn empty_state_illustration_only_when_nothing_is_listed() {
     assert!(w.on_action("cycle_style"));
     assert!(w.on_action("cycle_style"));
     assert_eq!(w.style, NotesStyle::FocusTop);
-    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+    for size in SIZES {
         let flat = w
             .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
             .to_flat_nodes();
@@ -281,7 +285,9 @@ fn empty_state_illustration_only_when_nothing_is_listed() {
 fn texts(flat: &[FlatUiNode]) -> Vec<(String, SemanticColor)> {
     flat.iter()
         .filter_map(|n| match &n.kind {
-            FlatNodeKind::Text { content, color, .. } => Some((content.clone(), *color)),
+            FlatNodeKind::Text { content, color, .. } => {
+                Some((content.replace("[center]", ""), *color))
+            }
             _ => None,
         })
         .collect()
@@ -296,12 +302,7 @@ fn actions(flat: &[FlatUiNode]) -> Vec<String> {
         .collect()
 }
 
-const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
 fn with_items(count: usize) -> TodoMode {
     let mut w = TodoMode::default();
@@ -337,21 +338,137 @@ fn legacy_kv_content_round_trips_and_an_emptied_list_stays_empty() {
     assert!(w.is_empty());
 }
 
+/// 小標題右側「還有 N 項」的總和（一張卡片可能有兩區）。
+fn hidden_count(all: &[(String, SemanticColor)]) -> usize {
+    all.iter()
+        .filter_map(|(t, _)| {
+            t.strip_prefix("還有 ")?
+                .strip_suffix(" 項")?
+                .parse::<usize>()
+                .ok()
+        })
+        .sum()
+}
+
+const STYLES: [NotesStyle; 3] = [
+    NotesStyle::Checklist,
+    NotesStyle::CompactGrid,
+    NotesStyle::FocusTop,
+];
+
+/// 沒列出來的項目一定計入「還有 N 項」，不論有沒有紀錄、是哪種樣式。
 #[test]
 fn every_item_is_listed_or_counted() {
-    for (size, cap) in SIZES.into_iter().zip([3, 3, 7, 7]) {
-        for count in 1..=12 {
-            let w = with_items(count);
-            let shown = toggles(&w, size);
-            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
-            let hidden: usize = texts(&w.on_render_flat(&ctx))
-                .iter()
-                .find_map(|(t, _)| t.strip_prefix("還有 ")?.strip_suffix(" 項")?.parse().ok())
-                .unwrap_or(0);
-            assert_eq!(shown + hidden, count, "{size:?}");
-            assert_eq!(hidden == 0, count <= cap, "{size:?} {count}");
+    for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        for style in STYLES {
+            for history in [false, true] {
+                for pending in 0..=26 {
+                    for done in [0, 1, 4, 12] {
+                        let mut w = styled(style, pending, done);
+                        if history {
+                            seed_week(&mut w);
+                        }
+                        let shown = toggles(&w, size);
+                        let all = texts(&w.on_render_flat(&ctx));
+                        let at = format!("{size:?} {style:?} {pending}+{done} {history}");
+                        let short = matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
+                        if style == NotesStyle::FocusTop {
+                            // 「焦點」以待完成的數字代替說明，也不列已完成的項目
+                            assert!(shown <= pending, "{at}");
+                            if !short && pending > 0 {
+                                assert_eq!(shown + hidden_count(&all), pending, "{at}");
+                            }
+                        } else {
+                            assert_eq!(shown + hidden_count(&all), pending + done, "{at}");
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// 大尺寸列出的項目明顯多於高兩格的卡片。
+#[test]
+fn large_sizes_list_many_more_items() {
+    for (style, large, xlarge) in [
+        (NotesStyle::Checklist, 8, 12),
+        (NotesStyle::CompactGrid, 14, 14),
+    ] {
+        let w = styled(style, 20, 6);
+        assert!(toggles(&w, WidgetSize::Large4x4) >= large, "{style:?}");
+        assert!(toggles(&w, WidgetSize::XLarge6x4) >= xlarge, "{style:?}");
+    }
+}
+
+/// 2026-12-24 (四) 09:00 UTC。
+const NOW_MS: u64 = 1_798_102_800_000;
+
+fn seed_week(w: &mut TodoMode) {
+    w.clock.tick(NOW_MS);
+    if let Some(today) = w.clock.today() {
+        for (ago, count) in [(0, 2), (1, 1), (3, 4)] {
+            for _ in 0..count {
+                w.log.add(today - ago, 0);
+            }
+        }
+    }
+}
+
+/// 最近 7 天只在有紀錄時出現，數字來自實際的勾選。
+#[test]
+fn week_section_appears_only_with_real_records() {
+    let has_week = |w: &TodoMode, size| {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        (texts(&w.on_render_flat(&ctx)).iter()).any(|(t, _)| t.contains("7 天"))
+    };
+    for style in STYLES {
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let mut w = styled(style, 2, 1);
+            w.clock.tick(NOW_MS);
+            assert!(!has_week(&w, size), "{size:?} {style:?}");
+            assert!(w.on_action("toggle:0"));
+            assert!(has_week(&w, size), "{size:?} {style:?}");
+            // 取消勾選：紀錄一起收回
+            assert!(w.on_action("toggle:0"));
+            assert!(!has_week(&w, size), "{size:?} {style:?}");
+        }
+    }
+    // 前幾天完成的項目改回未完成：不扣今天的數字
+    let mut w = styled(NotesStyle::Checklist, 1, 1);
+    w.clock.tick(NOW_MS);
+    assert!(w.on_action("toggle:0"));
+    assert!(w.on_action("toggle:1"));
+    assert!(has_week(&w, WidgetSize::Large4x4));
+    // 還不知道現在時間：不猜日期
+    let mut w = with_items(1);
+    assert!(w.on_action("toggle:0"));
+    w.clock.tick(NOW_MS);
+    assert!(!has_week(&w, WidgetSize::Large4x4));
+}
+
+/// 在手機上完成的雲端項目也算今天完成；第一次同步與卡片上已勾選的不重複計算。
+#[test]
+fn cloud_completions_are_counted_once() {
+    let mut w = TodoMode::default();
+    let state = |a: u8, b: u8| format!("todo_state=v1;st=ok;at=1;t=g~a~{a}~甲;t=g~b~{b}~乙");
+    assert!(w.on_init("todo_account_state=v1;g=connected").is_ok());
+    w.clock.tick(NOW_MS);
+    let today = w.clock.today().unwrap_or_default();
+    // 第一次看到就已完成：不知道是哪天完成的，不計
+    assert!(w.on_config_changed(&state(1, 0)).is_ok());
+    assert_eq!(w.log.on(today).count, 0);
+    assert!(w.on_config_changed(&state(1, 1)).is_ok());
+    assert_eq!(w.log.on(today).count, 1);
+    assert!(w.on_config_changed(&state(1, 0)).is_ok());
+    assert_eq!(w.log.on(today).count, 0);
+    // 卡片上勾選，隨後同步回相同的結果
+    let index = w.items.iter().position(|it| it.text == "乙");
+    assert!(index.is_some_and(|i| w.on_action(&format!("toggle:{i}"))));
+    assert_eq!(w.log.on(today).count, 1);
+    assert!(w.on_config_changed(&state(1, 1)).is_ok());
+    assert_eq!(w.log.on(today).count, 1);
 }
 
 fn styled(style: NotesStyle, pending: usize, done: usize) -> TodoMode {
@@ -363,19 +480,21 @@ fn styled(style: NotesStyle, pending: usize, done: usize) -> TodoMode {
     w
 }
 
-/// 勾選鈕分成幾欄並排（同一列裡有幾個子節點各自含有勾選鈕）。
-fn list_columns(node: &UiNode) -> usize {
+/// 勾選鈕分成幾欄並排（同一列裡有幾個子節點各自含有勾選鈕）；只計索引小於 `limit` 的項目。
+fn list_columns(node: &UiNode, limit: usize) -> usize {
     let children = match node {
         UiNode::VStack { children, .. }
         | UiNode::HStack { children, .. }
         | UiNode::Grid { children, .. } => children,
-        UiNode::Button { action_id, .. } => {
-            return usize::from(action_id.starts_with("toggle:"));
+        UiNode::Button { action_id, .. } | UiNode::ButtonStyled { action_id, .. } => {
+            let index = action_id.strip_prefix("toggle:");
+            let index = index.and_then(|index| index.parse::<usize>().ok());
+            return usize::from(index.is_some_and(|index| index < limit));
         }
-        UiNode::Sized { node, .. } => return list_columns(node),
+        UiNode::Sized { node, .. } => return list_columns(node, limit),
         _ => return 0,
     };
-    let counts = children.iter().map(list_columns);
+    let counts = children.iter().map(|child| list_columns(child, limit));
     if matches!(node, UiNode::HStack { .. }) {
         counts.sum()
     } else {
@@ -386,7 +505,7 @@ fn list_columns(node: &UiNode) -> usize {
 /// 設定頁提供的三種樣式在每個尺寸都看得出差別，項目多寡都一樣。
 #[test]
 fn styles_differ_at_every_size_where_they_are_offered() {
-    for size in SIZES {
+    for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
         let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
         for (pending, done) in [(2, 0), (2, 1), (3, 0), (4, 2), (9, 3), (12, 0)] {
             let [list, grid, focus] = [
@@ -396,14 +515,24 @@ fn styles_differ_at_every_size_where_they_are_offered() {
             ]
             .map(|style| styled(style, pending, done).on_render(&ctx));
             let at = format!("{size:?} {pending}+{done}");
-            assert_eq!(list_columns(&list), 1, "{at}");
-            assert_eq!(list_columns(&focus), 1, "{at}");
-            // 2×2 放不下兩欄：設定頁的說明寫明以一欄顯示
-            let two = usize::from(size != WidgetSize::Small2x2) + 1;
-            assert_eq!(list_columns(&grid), two, "{at}");
+            // 清單的未完成項目永遠排成一欄（6×4 項目多時，已完成的另放在右側）
+            assert_eq!(list_columns(&list, pending), 1, "{at}");
+            assert_eq!(list_columns(&focus, usize::MAX), 1, "{at}");
+            // 兩格寬放不下兩欄：設定頁的說明寫明以一欄顯示
+            let narrow = matches!(size, WidgetSize::Small2x2 | WidgetSize::Tall2x4);
+            let two = if narrow { 1 } else { 2 };
+            assert_eq!(list_columns(&grid, usize::MAX), two, "{at}");
+            if pending > 5 {
+                assert_eq!(list_columns(&grid, pending), two, "{at}");
+            }
             // 只有「焦點」把待完成的數量放在卡面上，而且不列已完成的項目
             let has_count = |node: &UiNode| {
-                (texts(&node.to_flat_nodes()).iter()).any(|(t, _)| *t == pending.to_string())
+                let flat = node.to_flat_nodes();
+                texts(&flat).iter().any(|(t, _)| *t == pending.to_string())
+                    || flat.iter().any(|n| {
+                        matches!(&n.kind, FlatNodeKind::RingGauge { value_text, .. }
+                            if *value_text == pending.to_string())
+                    })
             };
             assert!(
                 has_count(&focus) && !has_count(&list) && !has_count(&grid),
@@ -429,25 +558,6 @@ fn two_columns_are_balanced_and_count_the_rest() {
     }
 }
 
-/// 列距固定：項目少時不被拉散，項目多時整份清單仍放得進可用高度。
-#[test]
-fn row_spacing_is_capped_and_always_fits() {
-    assert!((row_gap(3, TALL_LIST_HEIGHT) - MAX_ROW_GAP).abs() < f32::EPSILON);
-    // 雲端狀態佔用高度時，清單同時少一列（見 `tall_rows`）
-    for (rows, height) in [
-        (5_u8, TALL_LIST_HEIGHT - PROGRESS_HEIGHT),
-        (7, TALL_LIST_HEIGHT),
-        (6, TALL_LIST_HEIGHT - CLOUD_HEIGHT),
-        (4, TALL_LIST_HEIGHT - CLOUD_HEIGHT - PROGRESS_HEIGHT),
-    ] {
-        let breaks = f32::from(rows) - 1.0;
-        let gap = row_gap(usize::from(rows), height);
-        let used = f32::from(rows) * ROW_HEIGHT + breaks * (1.0 + 2.0 * gap);
-        assert!(used <= height + 0.1, "{rows} {height} {used}");
-    }
-    assert!(row_gap(1, 100.0).abs() < f32::EPSILON);
-}
-
 #[test]
 fn cloud_sync_is_requested_at_most_once_a_minute() {
     let mut w = TodoMode::default();
@@ -467,11 +577,23 @@ fn long_items_are_not_cut_by_the_widget() {
     assert!(w.on_config_changed(&format!("[ ] {long}")).is_ok());
     for size in SIZES {
         let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
-        assert!(flat.iter().any(|n| matches!(
-            &n.kind,
-            FlatNodeKind::Text { content, size, ellipsis: true, .. }
-                if content == long && *size >= 13.0
-        )));
+        let lines: Vec<String> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text {
+                    content,
+                    size,
+                    ellipsis: true,
+                    ..
+                } if *size >= 13.0 => Some(content.replace("[center]", "")),
+                _ => None,
+            })
+            .collect();
+        // 窄卡片排成兩行，合起來仍是完整的文字
+        assert!(
+            lines.iter().any(|t| t == long) || lines.windows(2).any(|w| w.concat() == long),
+            "{size:?} {lines:?}"
+        );
     }
 }
 
@@ -489,6 +611,108 @@ fn small_sizes_only_give_up_a_row_for_messages() {
             .is_ok()
     );
     assert_eq!(toggles(&w, WidgetSize::Small2x2), 1);
+}
+
+/// 1×2 與 2×1：待完成的數量加上一個可勾選的下一項，勾掉後換下一個，全部完成時可以新增。
+#[test]
+fn slim_sizes_tick_the_next_item_until_everything_is_done() {
+    let slim = SIZES.into_iter().filter(|size| size.is_slim());
+    for size in slim {
+        for style in [
+            NotesStyle::Checklist,
+            NotesStyle::CompactGrid,
+            NotesStyle::FocusTop,
+        ] {
+            let mut w = styled(style, 2, 1);
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            for (next, left) in [("項目 1", "2"), ("項目 2", "1")] {
+                let flat = w.on_render_flat(&ctx);
+                let mut shown: Vec<String> = texts(&flat).into_iter().map(|(t, _)| t).collect();
+                shown.extend(flat.iter().filter_map(|n| match &n.kind {
+                    FlatNodeKind::RingGauge { value_text, .. } => Some(value_text.clone()),
+                    _ => None,
+                }));
+                assert!(shown.iter().any(|t| t == next), "{size:?} {shown:?}");
+                assert!(shown.iter().any(|t| t == left), "{size:?} {shown:?}");
+                let keys = actions(&flat);
+                assert_eq!(keys.len(), 1, "{size:?} {keys:?}");
+                assert!(w.on_action(&keys[0]));
+            }
+            let flat = w.on_render_flat(&ctx);
+            assert!(texts(&flat).iter().any(|(t, _)| t == "全部完成"));
+            assert_eq!(actions(&flat), [ADD_ACTION]);
+        }
+    }
+}
+
+/// 雲端異常在 1×2 與 2×1 也看得到，不論清單有沒有項目。
+#[test]
+fn slim_sizes_show_cloud_trouble() {
+    for size in SIZES.into_iter().filter(|size| size.is_slim()) {
+        for style in [NotesStyle::Checklist, NotesStyle::FocusTop] {
+            for (pending, done) in [(2, 0), (0, 2), (0, 0)] {
+                for (wire, said) in [
+                    ("todo_state=v1;st=err;msg=無法連線", "同步失敗"),
+                    ("todo_account_state=v1;g=error", "連結失敗"),
+                ] {
+                    let mut w = styled(style, pending, done);
+                    assert!(w.on_config_changed(wire).is_ok());
+                    let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+                    let all = texts(&w.on_render_flat(&ctx));
+                    assert!(
+                        all.contains(&(said.to_string(), SemanticColor::Warning)),
+                        "{size:?} {pending}+{done} {all:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 高四格的卡片：完成進度（進度條或圓環）只畫一次。
+#[test]
+fn progress_is_drawn_once() {
+    for size in [
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        for style in STYLES {
+            for (pending, done) in [(2, 1), (9, 3)] {
+                let w = styled(style, pending, done);
+                let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+                let gauges = w
+                    .on_render_flat(&ctx)
+                    .iter()
+                    .filter(|n| {
+                        matches!(
+                            n.kind,
+                            FlatNodeKind::ProgressBar { .. } | FlatNodeKind::RingGauge { .. }
+                        )
+                    })
+                    .count();
+                assert_eq!(gauges, 1, "{size:?} {style:?} {pending}+{done}");
+            }
+        }
+    }
+}
+
+/// 2×4 寫不下兩個以上的帳號名稱。
+#[test]
+fn narrow_column_counts_the_accounts() {
+    let ctx = FrameContext::for_size(WidgetSize::Tall2x4, ThemeMode::Dark, 1.0);
+    for (wire, said) in [
+        ("g=connected", "雲端同步：Google"),
+        ("g=connected;a=connected", "雲端同步：2 個帳號"),
+    ] {
+        let mut w = with_items(2);
+        assert!(
+            w.on_config_changed(&format!("todo_account_state=v1;{wire}"))
+                .is_ok()
+        );
+        let all = texts(&w.on_render_flat(&ctx));
+        assert!(all.iter().any(|(t, _)| t == said), "{all:?}");
+    }
 }
 
 /// 本機待辦超過上限時不刪除任何一項：載入全部保留、存回同樣的內容，新增的則拒絕並說明。

@@ -7,7 +7,9 @@
 // `export_widget!` 在 `wasm-component` 下會產生 WIT 綁定的 FFI 程式碼，其餘組建一律禁止 unsafe
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+pub mod history;
 pub mod modes;
+mod sections;
 pub mod shared;
 
 use deskkit_sdk::{FlatUiNode, FrameContext, UiNode, Widget, host_request_wakeup};
@@ -76,7 +78,10 @@ impl Widget for FocusWidget {
         let timer_changed = self.pomodoro.on_wakeup(timestamp_ms);
         let changed = match self.mode {
             FocusMode::Todo => self.todo.on_wakeup(timestamp_ms),
-            FocusMode::Pomodoro => timer_changed,
+            FocusMode::Pomodoro => {
+                self.todo.track_time(timestamp_ms);
+                timer_changed
+            }
         };
         if let Some(at_ms) = self.deferred_wakeup(timestamp_ms) {
             let _ = host_request_wakeup(at_ms);
@@ -95,22 +100,22 @@ impl Widget for FocusWidget {
             let changed = self.pomodoro.on_action(action_id);
             changed && self.mode == FocusMode::Pomodoro
         } else {
-            let changed = self.todo.on_action_with_payload(action_id, payload);
-            changed && self.mode == FocusMode::Todo
+            // 番茄鐘的大尺寸也列出待辦，內容變了就要重畫
+            self.todo.on_action_with_payload(action_id, payload)
         }
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         match self.mode {
             FocusMode::Todo => self.todo.on_render(ctx),
-            FocusMode::Pomodoro => self.pomodoro.on_render(ctx),
+            FocusMode::Pomodoro => self.pomodoro.render_with(ctx, &self.todo),
         }
     }
 
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         match self.mode {
             FocusMode::Todo => self.todo.on_render_flat(ctx),
-            FocusMode::Pomodoro => self.pomodoro.on_render_flat(ctx),
+            FocusMode::Pomodoro => shared::flatten(&self.pomodoro.render_with(ctx, &self.todo)),
         }
     }
 }

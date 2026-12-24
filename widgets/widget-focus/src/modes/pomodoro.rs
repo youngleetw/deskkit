@@ -12,16 +12,23 @@
 
 #![forbid(unsafe_code)]
 
+mod large;
+
 use deskkit_sdk::{
-    CARD_PADDING_DIP, ClickAction, ConfigMemory, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext,
-    Notification, SemanticColor, UiNode, Urgency, Widget, WidgetSize, host_cancel_notification,
-    host_kv_get, host_kv_set, host_schedule_notification,
+    CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, ClickAction, ConfigMemory, FONT_SECONDARY_MIN_DIP,
+    FlatUiNode, FrameContext, Notification, SemanticColor, UiNode, Urgency, Widget, WidgetSize,
+    host_cancel_notification, host_kv_get, host_kv_set, host_schedule_notification,
+    time::parse_host_tz,
 };
 
-use crate::shared::{PACKAGE_ID, card_title, centered, column, flatten, row};
+use crate::history::{Clock, DayLog};
+use crate::modes::todo::TodoMode;
+use crate::shared::{PACKAGE_ID, card_title, centered_text, column, flatten, row};
 
 /// 計時狀態在隔離 KV 中的鍵名。
 pub const STATE_KV_KEY: &str = "pomodoro_state";
+/// 每天專注分鐘數與番茄數在隔離 KV 中的鍵名。
+pub const LOG_KV_KEY: &str = "pomodoro_history";
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用。
 const ACTION_MIRRORED_KEYS: &[&str] = &["phase"];
 /// 階段結束提醒的排程 id。
@@ -107,6 +114,10 @@ pub struct PomodoroMode {
     /// 剛結束的階段：使用者按下任何操作前，標題改為「專注完成」／「休息結束」，
     /// 點通知回到卡片時一眼看得出剛剛發生了什麼
     finished: Option<PomodoroPhase>,
+    /// 目前時間與本機時區
+    clock: Clock,
+    /// 每天的專注紀錄
+    log: DayLog,
 }
 
 impl Default for PomodoroMode {
@@ -122,6 +133,8 @@ impl Default for PomodoroMode {
             config_memory: ConfigMemory::default(),
             scheduled_end_ms: None,
             finished: None,
+            clock: Clock::default(),
+            log: DayLog::default(),
         }
     }
 }
@@ -208,13 +221,14 @@ impl PomodoroMode {
 
     /// 四顆完成圓點的狀態（`true` 為已完成）與已完成的整輪數。
     ///
-    /// 每四顆番茄為一輪；剛滿一輪時四顆全亮，並以輪數標示累計。
+    /// 每四顆番茄為一輪；剛滿一輪、還在長休息時四顆全亮，回到專注就是新的一輪。
     fn session_dot_states(&self) -> ([bool; 4], u32) {
         let filled = usize::try_from(self.completed_sessions % 4).unwrap_or(0);
         let cycles = self.completed_sessions / 4;
+        let full = filled == 0 && cycles > 0 && self.phase != PomodoroPhase::Focus;
         let mut states = [false; 4];
         for (i, state) in states.iter_mut().enumerate() {
-            *state = i < filled || (filled == 0 && cycles > 0);
+            *state = i < filled || full;
         }
         (states, cycles)
     }
@@ -308,6 +322,9 @@ impl PomodoroMode {
     /// 套用設定。`phase` 只在設定值與上一次收到的不同時才套用（見 [`ConfigMemory`]）：
     /// 宿主每次推送的都是完整設定，內容沒變的 `phase` 不能把卡片上切換過、正在計時的階段改回去。
     fn apply_config(&mut self, config: &str) -> bool {
+        if let Some(offset) = parse_host_tz(config) {
+            self.clock.offset_min = Some(offset);
+        }
         let config = self
             .config_memory
             .changed_only(config, ACTION_MIRRORED_KEYS);
@@ -450,9 +467,12 @@ impl PomodoroMode {
     }
 
     /// 目前階段結束：專注結束累計一顆番茄並進入休息，休息結束回到專注；停止計時。
-    fn finish_phase(&mut self) {
+    /// 專注的紀錄記在結束的那一天（`end_ms`），重新啟動後才發現已結束也一樣。
+    fn finish_phase(&mut self, end_ms: u64) {
         self.finished = Some(self.phase);
         if self.phase == PomodoroPhase::Focus {
+            self.log.add(self.clock.day_of(end_ms), self.work_minutes);
+            let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
             self.completed_sessions = self.completed_sessions.saturating_add(1);
             self.phase = if self.completed_sessions % 4 == 0 {
                 PomodoroPhase::LongBreak
@@ -481,6 +501,9 @@ impl Widget for PomodoroMode {
         if let Some(raw) = host_kv_get(STATE_KV_KEY) {
             let _ = self.restore_state(&raw);
         }
+        if let Some(saved) = host_kv_get(LOG_KV_KEY) {
+            self.log = DayLog::from_wire(&saved);
+        }
         self.scheduled_end_ms = None;
         Ok(())
     }
@@ -493,8 +516,9 @@ impl Widget for PomodoroMode {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
+        let new_day = self.clock.tick(timestamp_ms);
         if !self.running {
-            return false;
+            return new_day;
         }
         let Some(end_ms) = self.end_ms else {
             // 剛按下開始：以這次喚醒的時間定出結束時間點，並請宿主在那時提醒
@@ -506,7 +530,7 @@ impl Widget for PomodoroMode {
         if timestamp_ms >= end_ms {
             // 提醒由宿主的排程送出（已到期，宿主正在或已經送出）：只忘掉預約，不取消
             self.scheduled_end_ms = None;
-            self.finish_phase();
+            self.finish_phase(end_ms);
             self.persist();
             return true;
         }
@@ -514,7 +538,7 @@ impl Widget for PomodoroMode {
         let left = u32::try_from((end_ms - timestamp_ms).div_ceil(1_000)).unwrap_or(u32::MAX);
         let left = left.min(self.current_phase_duration_secs());
         if left == self.remaining_secs {
-            return false;
+            return new_day;
         }
         self.remaining_secs = left;
         true
@@ -560,33 +584,50 @@ impl Widget for PomodoroMode {
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        self.render_with(ctx, &TodoMode::default())
+    }
+}
+
+impl PomodoroMode {
+    /// 依尺寸與風格排版；高四格的卡片同時列出 `todo` 未完成的項目。
+    pub(crate) fn render_with(&self, ctx: &FrameContext, todo: &TodoMode) -> UiNode {
+        if let Some(node) = self.render_tall(ctx.size, todo) {
+            return node;
+        }
         let bar = self.style == PomodoroStyle::BarMinimal;
         match ctx.size {
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4 => self.render_small(),
-            WidgetSize::Medium4x2 if bar => self.render_medium_bar(),
-            WidgetSize::Medium4x2 => self.render_medium_ring(),
-            WidgetSize::Large4x4 if bar => self.render_tall_bar(LARGE_BAR_TIME_SIZE),
-            WidgetSize::Large4x4 => self.render_large_ring(),
-            WidgetSize::XLarge6x4 if bar => self.render_tall_bar(WIDE_BAR_TIME_SIZE),
-            WidgetSize::XLarge6x4 => self.render_xlarge_ring(),
+            WidgetSize::Narrow1x2 if bar => self.render_narrow_bar(),
+            WidgetSize::Narrow1x2 => self.render_narrow_ring(),
+            WidgetSize::Short2x1 if bar => self.render_short_bar(),
+            WidgetSize::Short2x1 => self.render_short_ring(),
+            WidgetSize::Small2x2 if bar => self.render_small_bar(),
+            WidgetSize::Small2x2 => self.render_small_ring(),
+            _ if bar => self.render_medium_bar(),
+            _ => self.render_medium_ring(),
         }
     }
 }
 
 /// 根直欄或橫列，內距為標準卡片內距。
 fn padded(node: UiNode) -> UiNode {
+    with_padding(node, CARD_PADDING_DIP)
+}
+
+/// 1×2 與 2×1 的根直欄或橫列：內距較小。
+fn slim(node: UiNode) -> UiNode {
+    with_padding(node, CARD_PADDING_SLIM_DIP)
+}
+
+fn with_padding(node: UiNode, padding: f32) -> UiNode {
     match node {
         UiNode::VStack { gap, children, .. } => UiNode::VStack {
             gap,
-            padding: CARD_PADDING_DIP,
+            padding,
             children,
         },
         UiNode::HStack { gap, children, .. } => UiNode::HStack {
             gap,
-            padding: CARD_PADDING_DIP,
+            padding,
             children,
         },
         other => other,
@@ -711,8 +752,188 @@ impl PomodoroMode {
         )
     }
 
-    /// 2×2：時間為焦點，其下為進度條與操作鍵。
-    fn render_small(&self) -> UiNode {
+    /// 1×2 與 2×1 唯一的操作鍵：開始／暫停（重置與略過在右鍵選單）。
+    fn toggle_key(&self, height: f32) -> UiNode {
+        UiNode::Button {
+            action_id: "start_pause".to_string(),
+            label: String::new(),
+            icon: Some(self.toggle_icon().to_string()),
+        }
+        .with_size_hint(height)
+    }
+
+    /// 1×2 與 2×1 的小圓環：環內以圖示區分專注與休息，時間寫在環外。
+    fn mini_ring(&self, diameter: f32) -> UiNode {
+        let icon = match self.phase {
+            PomodoroPhase::Focus => "[stopwatch]",
+            PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => "[coffee]",
+        };
+        UiNode::RingGauge {
+            label: String::new(),
+            ratio: self.remaining_ratio(),
+            value_text: icon.to_string(),
+            color: self.phase.color(),
+        }
+        .with_stroke_width(5.0)
+        .with_width(diameter)
+    }
+
+    /// 分與秒上下兩行的大數字：直立的窄卡片用（一行放不下夠大的時間）。
+    fn stacked_time(&self, size: f32) -> UiNode {
+        let digits = |value: u32| UiNode::Text {
+            content: format!("[center]{value:02}"),
+            size,
+            weight: 500,
+            color: SemanticColor::Primary,
+            tabular_nums: true,
+            ellipsis: false,
+        };
+        column(
+            0.0,
+            vec![
+                digits(self.remaining_secs / 60),
+                digits(self.remaining_secs % 60),
+            ],
+        )
+    }
+
+    /// 1×2 圓環版：圓環、時間、階段，最下面是佔滿寬度的開始／暫停鍵。
+    fn render_narrow_ring(&self) -> UiNode {
+        slim(column(
+            0.0,
+            vec![
+                self.mini_ring(SLIM_RING_DIP),
+                UiNode::Spacer,
+                centered_text(
+                    self.format_mm_ss(),
+                    18.0,
+                    600,
+                    SemanticColor::Primary,
+                    false,
+                ),
+                centered_text(
+                    self.title_text(),
+                    FONT_SECONDARY_MIN_DIP,
+                    500,
+                    SemanticColor::Secondary,
+                    false,
+                ),
+                UiNode::Spacer,
+                self.toggle_key(SLIM_KEY_DIP),
+            ],
+        ))
+    }
+
+    /// 1×2 大數字版：分與秒上下兩行，其下為進度條與開始／暫停鍵。
+    fn render_narrow_bar(&self) -> UiNode {
+        slim(column(
+            0.0,
+            vec![
+                centered_text(
+                    self.title_text(),
+                    FONT_SECONDARY_MIN_DIP,
+                    500,
+                    SemanticColor::Secondary,
+                    false,
+                ),
+                UiNode::Spacer,
+                self.stacked_time(26.0),
+                self.progress_bar(),
+                UiNode::Spacer,
+                self.toggle_key(SLIM_KEY_DIP),
+            ],
+        ))
+    }
+
+    /// 2×1 圓環版：左為圓環，中間為時間與階段，右為開始／暫停鍵。
+    fn render_short_ring(&self) -> UiNode {
+        slim(row(
+            8.0,
+            vec![
+                self.mini_ring(46.0),
+                column(
+                    0.0,
+                    vec![
+                        self.time_node(19.0),
+                        Self::secondary(self.title_text().to_string(), FONT_SECONDARY_MIN_DIP),
+                    ],
+                )
+                .with_flex_share(1.0),
+                self.toggle_key(SLIM_KEY_DIP).with_width(SLIM_KEY_DIP),
+            ],
+        ))
+    }
+
+    /// 2×1 大數字版：時間與階段同列，其下為進度條，右為開始／暫停鍵。
+    fn render_short_bar(&self) -> UiNode {
+        // 時間旁只剩三個字寬，完成提示用短句
+        let phase = match self.finished {
+            Some(PomodoroPhase::Focus) => "完成",
+            Some(_) => "結束",
+            None => self.phase_title(),
+        };
+        slim(row(
+            8.0,
+            vec![
+                column(
+                    2.0,
+                    vec![
+                        row(
+                            5.0,
+                            vec![
+                                self.time_node(24.0),
+                                UiNode::Spacer,
+                                Self::secondary(phase.to_string(), FONT_SECONDARY_MIN_DIP),
+                            ],
+                        ),
+                        self.progress_bar(),
+                    ],
+                )
+                .with_flex_share(1.0),
+                self.toggle_key(SLIM_KEY_DIP).with_width(SLIM_KEY_DIP),
+            ],
+        ))
+    }
+
+    /// 2×2 圓環版：圓環取標題列與操作鍵之間的高度。
+    fn render_small_ring(&self) -> UiNode {
+        padded(column(
+            5.0,
+            vec![
+                self.header(false),
+                column(0.0, vec![self.ring(16.0, 6.0)]).with_flex_share(1.0),
+                self.controls(30.0, 4.0, None),
+            ],
+        ))
+    }
+
+    /// 剛結束一個階段時，接著要開始的階段（窄欄用，不寫冒號）。
+    fn next_phase_text(&self) -> String {
+        format!(
+            "接下來{} {} 分鐘",
+            self.phase_title(),
+            self.current_phase_duration_secs() / 60
+        )
+    }
+
+    /// 2×4 的狀態說明：寬度只有 128 DIP。
+    fn column_status(&self) -> UiNode {
+        let text = if self.finished.is_some() {
+            self.next_phase_text()
+        } else {
+            self.ends_at().unwrap_or_else(|| self.status_text())
+        };
+        centered_text(
+            text,
+            FONT_SECONDARY_MIN_DIP,
+            500,
+            SemanticColor::Secondary,
+            true,
+        )
+    }
+
+    /// 2×2 大數字版：時間為焦點，其下為進度條與操作鍵。
+    fn render_small_bar(&self) -> UiNode {
         padded(column(
             2.0,
             vec![
@@ -772,81 +993,18 @@ impl PomodoroMode {
             ],
         ))
     }
-
-    /// 4×4 圓環版：圓環為主視覺；專注控制台另列狀態與完成數。
-    fn render_large_ring(&self) -> UiNode {
-        let mut children = vec![
-            self.header(true),
-            column(0.0, vec![self.ring(48.0, 12.0)]).with_flex_share(1.0),
-        ];
-        if self.style == PomodoroStyle::Dashboard {
-            children.push(row(
-                8.0,
-                vec![
-                    Self::secondary(self.status_text(), FONT_SECONDARY_MIN_DIP),
-                    UiNode::Spacer,
-                    Self::secondary(self.completed_text(), FONT_SECONDARY_MIN_DIP),
-                ],
-            ));
-        } else if let Some(next) = self.up_next_caption() {
-            children.push(centered(Self::secondary(next, 13.0)));
-        }
-        children.push(centered(self.controls(40.0, 14.0, Some(96.0))));
-        padded(column(14.0, children))
-    }
-
-    /// 4×4 / 6×4 進度條版：置中的超大時間，進度條與操作鍵貼底。
-    fn render_tall_bar(&self, time_size: f32) -> UiNode {
-        padded(column(
-            10.0,
-            vec![
-                self.header(true),
-                UiNode::Spacer,
-                centered(self.time_node(time_size)),
-                centered(Self::secondary(self.status_text(), 13.0)),
-                UiNode::Spacer,
-                self.progress_bar(),
-                centered(self.controls(40.0, 14.0, Some(96.0))),
-            ],
-        ))
-    }
-
-    /// 6×4 圓環版：左側圓環用滿高度，右欄為階段、狀態、輪次、完成數與操作鍵。
-    fn render_xlarge_ring(&self) -> UiNode {
-        padded(row(
-            28.0,
-            vec![
-                column(0.0, vec![self.ring(60.0, 14.0)]).with_width(WIDE_RING_DIP),
-                column(
-                    4.0,
-                    vec![
-                        self.phase_heading(22.0),
-                        Self::secondary(self.status_text(), 13.0),
-                        UiNode::Spacer,
-                        self.round_row(),
-                        Self::secondary(self.completed_text(), 13.0),
-                        UiNode::Spacer,
-                        self.controls(40.0, 8.0, None),
-                    ],
-                )
-                .with_flex_share(1.0),
-            ],
-        ))
-    }
 }
 
 /// 宿主純圖示鍵的標準上限高度 (DIP)；更大的鍵需另外指定高度。
 const STANDARD_KEY_DIP: f32 = 36.0;
+/// 1×2 圓環直徑 (DIP)：卡片扣除左右內距的寬度。
+const SLIM_RING_DIP: f32 = 52.0;
+/// 1×2 與 2×1 的開始／暫停鍵高度 (DIP)。
+const SLIM_KEY_DIP: f32 = 30.0;
 /// 完成圓點的字級 (DIP)。
 const DOT_SIZE: f32 = 12.0;
 /// 4×2 圓環直徑 (DIP)：卡片扣除上下內距的高度。
 const MEDIUM_RING_DIP: f32 = 128.0;
-/// 6×4 圓環直徑 (DIP)。
-const WIDE_RING_DIP: f32 = 272.0;
-/// 4×4 進度條版的時間字級 (DIP)。
-const LARGE_BAR_TIME_SIZE: f32 = 84.0;
-/// 6×4 進度條版的時間字級 (DIP)。
-const WIDE_BAR_TIME_SIZE: f32 = 112.0;
 /// 每組（長休息前）的番茄數，與四顆完成圓點一致。
 const ROUNDS_PER_SET: u32 = 4;
 

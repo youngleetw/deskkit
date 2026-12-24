@@ -5,12 +5,7 @@ use super::*;
 
 const SAVED_CONFIG: &str = "phase = work\nwork_minutes = 25\ndisplay_style = ring_focus";
 const STYLES: [&str; 3] = ["ring_focus", "bar_minimal", "dashboard"];
-const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
 fn schedules(calls: &[NotifyCall]) -> Vec<(u64, String)> {
     calls
@@ -282,7 +277,7 @@ fn texts(p: &PomodoroMode, size: WidgetSize) -> Vec<String> {
         .to_flat_nodes()
         .into_iter()
         .filter_map(|n| match n.kind {
-            FlatNodeKind::Text { content, .. } => Some(content),
+            FlatNodeKind::Text { content, .. } => Some(content.replace("[center]", "")),
             _ => None,
         })
         .collect()
@@ -335,7 +330,8 @@ fn counts_down_pauses_and_advances_sessions() {
     assert!(!p.on_action("unknown"));
 }
 
-/// 每個尺寸與風格都有剩餘時間、進度與三顆圖示鍵，播放鍵為唯一的強調色主鍵且最寬。
+/// 每個尺寸與風格都有剩餘時間、進度與三顆圖示鍵，播放鍵為唯一的強調色主鍵且最寬；
+/// 1×2 與 2×1 只留播放鍵。
 #[test]
 fn every_layout_has_time_progress_and_three_keys() {
     for style in STYLES {
@@ -352,15 +348,13 @@ fn every_layout_has_time_progress_and_three_keys() {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(
-                keys,
-                [
-                    ("reset", "refresh:plain"),
-                    ("start_pause", "play:primary"),
-                    ("switch_phase", "next:plain")
-                ],
-                "{style} {size:?}"
-            );
+            let all = [
+                ("reset", "refresh:plain"),
+                ("start_pause", "play:primary"),
+                ("switch_phase", "next:plain"),
+            ];
+            let expected = if size.is_slim() { &all[1..2] } else { &all[..] };
+            assert_eq!(keys, expected, "{style} {size:?}");
             let gauges = flat
                 .iter()
                 .filter(|n| {
@@ -370,20 +364,29 @@ fn every_layout_has_time_progress_and_three_keys() {
                     )
                 })
                 .count();
-            assert_eq!(gauges, 1, "{style} {size:?}");
-            let times = flat
-                .iter()
-                .filter(|n| match &n.kind {
-                    FlatNodeKind::Text {
-                        content,
-                        tabular_nums,
-                        ..
-                    } => content == "25:00" && *tabular_nums,
-                    FlatNodeKind::RingGauge { value_text, .. } => value_text == "25:00",
-                    _ => false,
-                })
-                .count();
-            assert_eq!(times, 1, "{style} {size:?}");
+            // 圓環版的 4×4 與 6×4 另有四段的時間軸
+            let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+            let timeline = if large && style != "bar_minimal" {
+                4
+            } else {
+                0
+            };
+            assert_eq!(gauges, 1 + timeline, "{style} {size:?}");
+            // 直立的窄卡片把分與秒排成上下兩行
+            let mut shown = texts(&p, size);
+            shown.extend(flat.iter().filter_map(|n| match &n.kind {
+                FlatNodeKind::RingGauge { value_text, .. } => Some(value_text.clone()),
+                _ => None,
+            }));
+            let times = shown.iter().filter(|t| *t == "25:00").count();
+            let stacked = shown.windows(2).filter(|w| *w == ["25", "00"]).count();
+            let tall = size == WidgetSize::Narrow1x2;
+            let expected = if tall && style == "bar_minimal" {
+                (0, 1)
+            } else {
+                (1, 0)
+            };
+            assert_eq!((times, stacked), expected, "{style} {size:?}");
         }
     }
 }
@@ -392,13 +395,25 @@ fn every_layout_has_time_progress_and_three_keys() {
 fn round_caption_and_dots_follow_the_current_round() {
     let mut p = PomodoroMode::default();
     assert!(p.on_init("").is_ok());
-    for (completed, round) in [(0, 1), (2, 3), (4, 4), (5, 2)] {
+    // 長休息結束、回到專注就是新的一組
+    for (completed, round) in [(0, 1), (2, 3), (4, 1), (5, 2)] {
         p.completed_sessions = completed;
         assert_eq!(p.current_round(), round);
         for size in SIZES {
             let caption = format!("第 {round}/4 輪");
             let shown = texts(&p, size).contains(&caption);
-            assert_eq!(shown, size != WidgetSize::Small2x2, "{size:?}");
+            // 高四格的卡片在步驟清單寫「第 N 輪專注」；2×2 只有圓點；1×2 與 2×1 不寫輪次
+            let step = format!("第 {round} 輪專注");
+            let tall = matches!(
+                size,
+                WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+            );
+            assert_eq!(texts(&p, size).contains(&step), tall, "{size:?}");
+            let expected = matches!(
+                size,
+                WidgetSize::Medium4x2 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+            );
+            assert_eq!(shown, expected, "{size:?}");
         }
     }
     p.completed_sessions = 2;
@@ -412,5 +427,120 @@ fn round_caption_and_dots_follow_the_current_round() {
         ]
     );
     p.completed_sessions = 4;
+    p.phase = PomodoroPhase::LongBreak;
     assert_eq!(p.session_dot_colors(), [SemanticColor::Accent; 4]);
+}
+
+/// 專注完成後記下當天的分鐘數與顆數；沒有紀錄時不出現紀錄區。
+#[test]
+fn finished_sessions_fill_the_record_section() {
+    const NOW_MS: u64 = 1_798_102_800_000;
+    for style in STYLES {
+        let mut p = PomodoroMode::default();
+        assert!(p.on_init(&format!("display_style = {style}")).is_ok());
+        let _ = p.on_wakeup(NOW_MS);
+        let recorded = |p: &PomodoroMode, size| {
+            texts(p, size)
+                .iter()
+                .any(|t| t.contains("7 天") || t.starts_with("今天"))
+        };
+        let tall = [
+            WidgetSize::Tall2x4,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ];
+        for size in tall {
+            assert!(!recorded(&p, size), "{style} {size:?}");
+        }
+        assert!(p.on_action("start_pause"));
+        let _ = p.on_wakeup(NOW_MS);
+        assert!(p.on_wakeup(NOW_MS + 25 * 60 * 1_000));
+        for size in tall {
+            assert!(recorded(&p, size), "{style} {size:?}");
+        }
+        let today = p.clock.today().unwrap_or_default();
+        assert_eq!((p.log.on(today).minutes, p.log.on(today).count), (25, 1));
+        // 跳過休息不算專注
+        assert!(p.on_action("switch_phase"));
+        assert_eq!(p.log.on(today).count, 1);
+    }
+}
+
+/// 設定頁提供的「圓環」與「大數字」在每個尺寸都看得出差別。
+#[test]
+fn ring_and_number_styles_differ_at_every_size() {
+    for size in SIZES {
+        let has_ring = |style: &str| {
+            let mut p = PomodoroMode::default();
+            assert!(p.on_init(&format!("display_style = {style}")).is_ok());
+            p.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::RingGauge { .. }))
+        };
+        assert!(has_ring("ring_focus"), "{size:?}");
+        assert!(!has_ring("bar_minimal"), "{size:?}");
+    }
+}
+
+/// 階段結束的提示在每個尺寸都看得到；專注與休息不只靠顏色區分。
+#[test]
+fn finished_phase_is_visible_at_every_size() {
+    for style in STYLES {
+        let mut p = PomodoroMode::default();
+        assert!(p.on_init(&format!("display_style = {style}")).is_ok());
+        assert!(p.on_action("start_pause"));
+        let _ = p.on_wakeup(1_000);
+        assert!(p.on_wakeup(1_000 + 25 * 60 * 1_000));
+        for size in SIZES {
+            let shown = texts(&p, size);
+            assert!(
+                shown.iter().any(|t| t == "專注完成" || t == "完成"),
+                "{style} {size:?} {shown:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn upcoming_steps_never_list_a_step_that_is_already_over() {
+    let mut p = PomodoroMode::default();
+    assert!(p.on_init("").is_ok());
+    p.completed_sessions = 4;
+    p.phase = PomodoroPhase::LongBreak;
+    p.remaining_secs = p.current_phase_duration_secs();
+    for size in [
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        let shown = texts(&p, size);
+        assert!(shown.iter().any(|t| t == "長休息"), "{size:?} {shown:?}");
+        assert!(
+            !shown.iter().any(|t| t.ends_with("輪專注")),
+            "{size:?} {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_finished_phase_names_the_next_step_once() {
+    for style in ["ring_focus", "bar_minimal", "dashboard"] {
+        let mut p = PomodoroMode::default();
+        assert!(p.on_init(&format!("display_style={style}")).is_ok());
+        assert!(p.on_action("start_pause"));
+        let _ = p.on_wakeup(1_000);
+        assert!(p.on_wakeup(1_000 + 25 * 60 * 1_000));
+        for size in [
+            WidgetSize::Tall2x4,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let shown = texts(&p, size);
+            let named = shown
+                .iter()
+                .filter(|t| t.starts_with("接下來") && t.contains("短休息"))
+                .count();
+            assert_eq!(named, 1, "{style} {size:?} {shown:?}");
+        }
+    }
 }
