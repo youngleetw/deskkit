@@ -547,3 +547,109 @@ fn every_card_with_a_title_row_can_refresh() {
         Some("refresh")
     );
 }
+
+/// 更新按鈕在每個有標題列的尺寸都位於最上面那一列的最右邊。
+#[test]
+fn the_refresh_button_is_in_the_top_row() {
+    let samples = [
+        batch(None, Vec::new()),
+        batch(None, vec![device("備用旅行折疊式藍牙鍵盤", 100, true)]),
+        batch(Some(80), vec![device("A", 40, false)]),
+    ];
+    for data in samples {
+        for style in STYLES {
+            let widget = widget(style, &data);
+            for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
+                let nodes = flat(&widget, size);
+                let button = nodes
+                    .iter()
+                    .position(|n| matches!(n.kind, FlatNodeKind::Button { .. }))
+                    .expect("button");
+                // 自己與每一層直欄裡都是第一個，往右沒有其他內容
+                let mut at = button;
+                while let Some(parent) = nodes[at].parent {
+                    let siblings: Vec<u32> = nodes
+                        .iter()
+                        .filter(|n| n.parent == Some(parent))
+                        .map(|n| n.id)
+                        .collect();
+                    let up = nodes.iter().position(|n| n.id == parent).expect("parent");
+                    let edge = if matches!(nodes[up].kind, FlatNodeKind::HStack) {
+                        siblings.last()
+                    } else {
+                        siblings.first()
+                    };
+                    assert_eq!(edge, Some(&nodes[at].id), "{style} {size:?}");
+                    at = up;
+                }
+            }
+        }
+    }
+}
+
+/// 2×1 條列：只有一台在充電時，兩條電量條仍一樣長（電量欄同寬）。
+#[test]
+fn a_charging_bolt_does_not_change_the_bar_length() {
+    let data = batch(None, vec![device("A", 20, false), device("B", 100, true)]);
+    let nodes = flat(&widget(STYLES[0], &data), WidgetSize::Short2x1);
+    let widths: Vec<_> = nodes
+        .iter()
+        .filter(|n| matches!(n.kind, FlatNodeKind::HStack))
+        .filter_map(|n| n.style.width_dip)
+        .collect();
+    assert_eq!(widths.len(), 2);
+    assert!((widths[0] - widths[1]).abs() < f32::EPSILON, "{widths:?}");
+}
+
+/// 走勢只畫實際收到的讀數：剛加入時沒有圖，累積之後大尺寸才出現。
+#[test]
+fn the_trend_starts_empty_and_grows_from_real_readings() {
+    let chart = |widget: &PowerWidget, size| {
+        flat(widget, size).into_iter().find_map(|n| match n.kind {
+            FlatNodeKind::Sparkline { primary, .. } => Some(primary),
+            _ => None,
+        })
+    };
+    for style in STYLES {
+        let mut widget = widget(style, &batch(Some(80), vec![device("A", 40, false)]));
+        for size in SIZES {
+            assert_eq!(chart(&widget, size), None, "{style} {size:?}");
+        }
+        for step in 0..5_u8 {
+            let mut data = batch(Some(80 - step), vec![device("A", 40 - step, false)]);
+            data.timestamp_ms = 1_796_869_800_000 + u64::from(step) * 900_000;
+            assert!(widget.on_telemetry(&data));
+        }
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let points = chart(&widget, size).expect("chart");
+            assert_eq!(points.len(), 5, "{style} {size:?}");
+            assert!(points[0] > points[4], "{style} {size:?}");
+            assert!(has(&widget, size, "用掉 4%"), "{style} {size:?}");
+        }
+        assert_eq!(chart(&widget, WidgetSize::Medium4x2), None);
+    }
+}
+
+/// 單一裝置只寫那一部的細節：耳機的卡片不列出筆電的健康度。
+#[test]
+fn a_single_device_card_is_about_that_device() {
+    let mut data = batch(Some(80), vec![device("A", 40, false)]);
+    if let Some(battery) = data.battery.as_mut() {
+        battery.remaining_secs = Some(4 * 3600);
+        battery.health_pct = Some(90);
+        battery.full_charged_capacity_mwh = Some(60_000);
+    }
+    for style in &STYLES[2..] {
+        let wireless = widget(style, &data);
+        let host = widget(&format!("{style}\ntarget_mode = host"), &data);
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            assert!(!has(&wireless, size, "電池健康度"), "{style} {size:?}");
+            assert!(has(&wireless, size, "連線方式"), "{style} {size:?}");
+            assert!(has(&wireless, size, "本機"), "{style} {size:?}");
+            // 60 Wh 的 80% 用四小時
+            for text in ["90%", "48.0 Wh", "約 12 W"] {
+                assert!(has(&host, size, text), "{style} {size:?} {text}");
+            }
+        }
+    }
+}

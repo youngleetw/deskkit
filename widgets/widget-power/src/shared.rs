@@ -5,8 +5,11 @@
 use deskkit_sdk::{
     BatteryPrecision, BatterySnapshot, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP,
     DataWait, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, MaskedTelemetryBatch, Refresh,
-    SemanticColor, UiNode, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, refresh::Outcome,
+    SemanticColor, UiNode, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, host_kv_set,
+    refresh::Outcome,
 };
+
+use crate::history::{History, KV_KEY};
 
 /// 多裝置總覽與沒有裝置時的卡片標題。
 pub const TITLE: &str = "電池";
@@ -59,6 +62,12 @@ pub struct HostFacts {
     pub health_pct: Option<u8>,
     /// 充電循環次數
     pub cycle_count: Option<u32>,
+    /// 滿電容量 (mWh)
+    pub full_mwh: Option<u32>,
+    /// 設計容量 (mWh)
+    pub designed_mwh: Option<u32>,
+    /// 省電模式是否開啟
+    pub saver: bool,
 }
 
 impl Device {
@@ -103,6 +112,9 @@ impl Device {
                 remaining_mins: battery.remaining_secs.map(|s| s / 60).filter(|m| *m > 0),
                 health_pct: battery.health_pct,
                 cycle_count: battery.cycle_count,
+                full_mwh: battery.full_charged_capacity_mwh.filter(|mwh| *mwh > 0),
+                designed_mwh: battery.designed_capacity_mwh.filter(|mwh| *mwh > 0),
+                saver: battery.battery_saver,
             }),
         })
     }
@@ -115,6 +127,15 @@ impl Device {
     /// 電量文字：百分比，或來源只給等級時的「約 N%」與低／中／高。
     pub fn percent_text(&self) -> String {
         self.level.clone()
+    }
+
+    /// 來源回報的不是實測百分比時的說明。
+    pub const fn precision_note(&self) -> Option<&'static str> {
+        match self.precision {
+            BatteryPrecision::Exact => None,
+            BatteryPrecision::Step => Some("約略"),
+            BatteryPrecision::Level => Some("只有等級"),
+        }
     }
 
     /// 電量是「約 N%」這種刻度值。
@@ -164,6 +185,8 @@ pub struct PowerData {
     wait: DataWait,
     /// 「立即更新」按鈕
     pub refresh: Refresh,
+    /// 小工具自己記下的電量紀錄
+    pub history: History,
 }
 
 impl Default for PowerData {
@@ -175,6 +198,7 @@ impl Default for PowerData {
             show_protocol: false,
             wait: DataWait::default(),
             refresh: Refresh::new("refresh", REFRESH_GAP_MS),
+            history: History::default(),
         }
     }
 }
@@ -194,6 +218,7 @@ impl PowerData {
                 changed = true;
             }
         }
+        changed |= self.record(batch);
         let has_data = !self.is_loading();
         // 按了更新之後讀到的第一批電量就是結果
         if self
@@ -207,6 +232,45 @@ impl PowerData {
         }
         changed |= self.refresh.observe(batch.timestamp_ms);
         self.wait.observe(batch.timestamp_ms, has_data) || changed
+    }
+
+    /// 把這一批讀數記進電量紀錄；換到新的一格時保存，並回傳 `true`（走勢圖需要重畫）。
+    fn record(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        if batch.battery.is_none() && batch.wireless_devices.is_none() {
+            return false;
+        }
+        let moved = self.history.advance(batch.timestamp_ms);
+        let host = self.host().filter(|_| batch.battery.is_some());
+        let wireless = self
+            .wireless()
+            .filter(|_| batch.wireless_devices.is_some())
+            .collect::<Vec<_>>();
+        for dev in host.iter().chain(&wireless) {
+            // 只有「低／中／高」的不是讀數；同名的兩部裝置分不出是哪一部
+            let unique = wireless
+                .iter()
+                .filter(|other| other.name == dev.name)
+                .count()
+                <= 1;
+            if unique && dev.precision != BatteryPrecision::Level {
+                self.history.record(&dev.name, dev.percent, dev.charging);
+            }
+        }
+        if moved {
+            // 一格只保存一次；超出配額時留在記憶體，下一格再試
+            let _ = host_kv_set(KV_KEY, &self.history.serialize());
+        }
+        moved
+    }
+
+    /// 除了 `dev` 以外的裝置，電量低者優先。
+    pub fn others(&self, dev: &Device) -> Vec<Device> {
+        let mut all: Vec<Device> = self.host().into_iter().chain(self.wireless()).collect();
+        if let Some(index) = all.iter().position(|other| other == dev) {
+            all.remove(index);
+        }
+        all.sort_by_key(|other| other.percent);
+        all
     }
 
     /// 還沒有資料時的說法。
@@ -379,6 +443,44 @@ pub fn icon(name: &str, dip: u8) -> UiNode {
     }
 }
 
+/// 充電中閃電圖示在 `1x2` 圖示列佔的寬度 (DIP)。
+const NARROW_BOLT_DIP: f32 = 14.0;
+
+/// `1x2` 置中的裝置圖示；充電中的閃電放在右側，裝置圖示仍在正中央。
+pub fn centered_icon(dev: &Device, dip: u8) -> UiNode {
+    let mut children = vec![UiNode::Spacer, icon(dev.icon, dip), UiNode::Spacer];
+    if dev.charging {
+        children.insert(0, column(0.0, Vec::new()).with_width(NARROW_BOLT_DIP));
+        children.push(bolt(FONT_SECONDARY_MIN_DIP).with_width(NARROW_BOLT_DIP));
+    }
+    row(0.0, children)
+}
+
+/// 左為圓環、右為標題與內容的卡面：標題列貼齊上緣，更新按鈕與其他尺寸在同一個位置。
+pub fn beside_ring(ring: UiNode, title: Vec<UiNode>, details: Vec<UiNode>) -> Card {
+    // 兩邊都是直欄時各欄等高並對齊上緣
+    let ring = column(0.0, vec![ring]).with_width(128.0);
+    // 橫列也會分走剩餘高度：留白的份量遠大於它，標題列才會貼齊上緣
+    let space = || UiNode::Spacer.with_flex_share(GROW_SCALE);
+    let mut info = title;
+    info.push(space());
+    info.extend(details);
+    info.push(space());
+    let info = column(0.0, info).with_flex_share(1.0);
+    Card::new(0.0).grow(row(MEDIUM_RING_GAP_DIP, vec![ring, info]), 128.0)
+}
+
+/// 4×2 圓環與右欄的間距 (DIP)。
+const MEDIUM_RING_GAP_DIP: f32 = 18.0;
+
+/// 4×2 圓環右欄的寬度 (DIP)。
+pub const MEDIUM_INFO_DIP: f32 = 304.0 - 128.0 - MEDIUM_RING_GAP_DIP;
+
+/// 狀態文字，充電中在右側帶閃電圖示；文字與上下行靠左對齊。
+pub fn with_bolt(status: UiNode, size: f32) -> UiNode {
+    row(2.0, vec![status, bolt(size), UiNode::Spacer])
+}
+
 /// 橫列。
 pub fn row(gap: f32, children: Vec<UiNode>) -> UiNode {
     UiNode::HStack {
@@ -406,6 +508,8 @@ pub fn text_width(text: &str, size: f32) -> f32 {
             'M' | 'W' => 0.88,
             'A'..='Z' => 0.7,
             ' ' | '-' | '.' | '\'' => 0.35,
+            'i' | 'j' | 'l' => 0.3,
+            'f' | 'r' | 't' => 0.4,
             'a'..='z' => 0.53,
             _ => 0.56,
         })
@@ -469,9 +573,20 @@ pub fn header(title: impl Into<String>, trailing: Option<UiNode>) -> UiNode {
     row(6.0, children)
 }
 
-/// 標題列，最右邊是「立即更新」。
-pub fn refresh_header(data: &PowerData, title: impl Into<String>) -> UiNode {
-    header(title, Some(data.refresh.button()))
+/// 標題列，最右邊是「立即更新」；`width_dip` 為整列寬度，放得下時按鈕左邊寫更新的結果。
+pub fn refresh_header(data: &PowerData, title: impl Into<String>, width_dip: f32) -> UiNode {
+    let title = title.into();
+    let fits = |note: &&str| {
+        text_width(&title, FONT_BODY_MIN_DIP) + text_width(note, FONT_SECONDARY_MIN_DIP)
+            <= width_dip - 36.0
+    };
+    let note = data.refresh.note().filter(fits);
+    let mut children =
+        vec![label(title, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary).with_flex_share(1.0)];
+    children
+        .extend(note.map(|text| label(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Tertiary)));
+    children.push(data.refresh.button());
+    row(6.0, children)
 }
 
 /// `1x2`、`2x1` 的圓環直徑 (DIP)：等於扣掉內距後的寬或高。
@@ -523,9 +638,32 @@ impl Card {
         self.grow(UiNode::Spacer, dip)
     }
 
+    /// 固定高度的留白，不隨剩餘高度伸縮。
+    pub fn pad(self, dip: f32) -> Self {
+        // 沒有內容的直欄，高度就是上下內距
+        self.fixed(UiNode::VStack {
+            gap: 0.0,
+            padding: dip / 2.0,
+            children: Vec::new(),
+        })
+    }
+
     /// 直徑約 `diameter_dip` 的圓環列。
     pub fn rings(self, node: UiNode, diameter_dip: f32) -> Self {
         self.grow(node, diameter_dip - RING_MIN_DIP)
+    }
+
+    /// 巢狀在橫列裡的直欄：高度分配與卡面相同，不加內距。
+    pub fn into_column(self) -> UiNode {
+        // 巢狀的橫列與直欄至少有 1 份的伸展：權重放大之後它們才等於不伸展
+        let items = self.items.into_iter().map(|(node, dip)| {
+            if dip > 0.0 {
+                node.with_flex_share(dip * GROW_SCALE)
+            } else {
+                node
+            }
+        });
+        column(self.gap, items.collect())
     }
 
     /// 樹狀節點。
@@ -551,6 +689,9 @@ impl Card {
         flat
     }
 }
+
+/// 找不到指定裝置時的開頭。
+pub const NOT_FOUND: &str = "找不到";
 
 /// 沒有電量可顯示時的說明。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -603,33 +744,27 @@ impl Notice {
             }
             lines
         };
-        let beside = |ring_dip: f32, gap: f32| {
-            let mut info = vec![refresh_header(data, TITLE)];
-            info.extend(lines("", 15.0));
-            row(
-                gap,
-                vec![
-                    empty_ring().with_width(ring_dip),
-                    column(4.0, info).with_flex_share(1.0),
-                ],
-            )
-        };
         match size {
             WidgetSize::Small2x2 => Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(refresh_header(data, TITLE))
+                .fixed(refresh_header(data, TITLE, size.content_dimensions().0))
                 .rings(row(0.0, vec![empty_ring()]), 86.0)
                 .fixed(column(0.0, lines("[center]", FONT_BODY_MIN_DIP))),
             WidgetSize::Narrow1x2 => self.narrow_card(),
             WidgetSize::Short2x1 => self.short_card(),
             WidgetSize::Tall2x4 => self.tall_card(data),
-            WidgetSize::Medium4x2 => Card::new(0.0).rings(beside(128.0, 18.0), 128.0),
-            WidgetSize::Large4x4 => Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(refresh_header(data, TITLE))
-                .space(8.0)
-                .rings(row(0.0, vec![empty_ring()]), 195.0)
-                .space(12.0)
-                .fixed(column(2.0, lines("[center]", 15.0))),
-            WidgetSize::XLarge6x4 => Card::new(0.0).rings(beside(232.0, 28.0), 304.0),
+            WidgetSize::Medium4x2 => beside_ring(
+                empty_ring(),
+                vec![refresh_header(data, TITLE, MEDIUM_INFO_DIP)],
+                lines("", 15.0),
+            ),
+            // 圓環不隨卡片放大：沒有資料時整組置中
+            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => Card::new(CARD_GAP_TIGHT_DIP)
+                .fixed(refresh_header(data, TITLE, size.content_dimensions().0))
+                .space(60.0)
+                .rings(row(0.0, vec![empty_ring()]), 96.0)
+                .space(4.0)
+                .fixed(column(2.0, lines("[center]", 15.0)))
+                .space(70.0),
         }
     }
 
@@ -648,7 +783,11 @@ impl Notice {
     }
 
     fn short_card(&self) -> Card {
-        let lines = wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0);
+        let lines = match self.headline.strip_prefix(NOT_FOUND) {
+            // 「第 2 台裝置」整段放第二行，不從中間斷開
+            Some(target) => vec![NOT_FOUND.to_string(), target.trim_start().to_string()],
+            None => wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0),
+        };
         Card::slim(0.0)
             .space(1.0)
             .fixed(row(
@@ -672,7 +811,7 @@ impl Notice {
             )
         });
         Card::new(CARD_GAP_TIGHT_DIP)
-            .fixed(refresh_header(data, TITLE))
+            .fixed(refresh_header(data, TITLE, 128.0))
             .space(24.0)
             .rings(row(0.0, vec![empty_ring()]), 128.0)
             .space(8.0)
