@@ -1329,6 +1329,7 @@ impl ThumbnailHost {
             self.warmed_at_ms = now_ms;
             let warm = ManagerThumbnailRequest {
                 theme: other,
+                on_gpu: true,
                 ..req.clone()
             };
             let _ = rasterize(&mut self.offscreen, gpu, &warm, nodes, &backdrop);

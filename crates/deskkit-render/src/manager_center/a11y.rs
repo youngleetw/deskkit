@@ -3511,6 +3511,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 width_px: 1,
                 height_px: 1,
                 bgra_pixels: vec![0; 4],
+                image: None,
                 outset_dip: 0.0,
                 revision: 1,
                 sample,

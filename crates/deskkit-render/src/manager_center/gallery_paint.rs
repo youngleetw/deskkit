@@ -1818,7 +1818,23 @@ pub unsafe fn paint_detail_preview(
                 priority: gallery::ThumbPriority::Visible,
                 center: f32::midpoint(card.top, card.bottom),
             });
-            draw_thumbnail(page, ui, &key, card, scale, None)?;
+            // 整張卡片：縮圖換成即時內容時，底下的「示意」標籤也一起重畫
+            let reach = D2D_RECT_F {
+                left: page.x0 - 1.0,
+                top: y - 1.0,
+                right: page.x1 + 1.0,
+                bottom: y + card_h + 1.0,
+            };
+            let skip = culled(&reach);
+            ui.frame.cards.push(CardFrame {
+                key: key.clone(),
+                id: None,
+                reach,
+                widget: w_idx,
+            });
+            if !skip {
+                draw_thumbnail(page, ui, &key, card, scale, None)?;
+            }
         }
         let caption = format!(
             "{}{}",

@@ -309,7 +309,7 @@ pub fn desktop_inputs(
     // 只有數值、儀表或走勢圖在移動的卡片：以約 30 Hz 步進（被覆蓋的卡片不重繪，不列入）
     let gauge_due = widgets
         .iter()
-        .filter(|w| !w.covered)
+        .filter(|w| !w.covered && !w.behind.hidden())
         .filter_map(|w| w.animator.next_step())
         .min();
     [

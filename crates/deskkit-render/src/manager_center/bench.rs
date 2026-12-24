@@ -232,6 +232,12 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
         })
     }
 
+    /// 視窗在前景（`true`）或讓給其他程式。
+    pub fn set_active(&mut self, active: bool) {
+        self.runtime.ui.window_active = active;
+        self.runtime.redraw(HWND::default());
+    }
+
     /// 看得見與附近的縮圖都做好了。
     #[must_use]
     pub fn settled(&self) -> bool {

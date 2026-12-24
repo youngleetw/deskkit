@@ -35,6 +35,7 @@ mod launcher_preview;
 mod live_thumbs;
 mod logging;
 mod manager_bench;
+mod manager_cover;
 mod notifications;
 mod package_file;
 mod package_migration;
@@ -253,6 +254,8 @@ struct ActiveWidget {
     next_wakeup_due_ms: u64,
     /// 所在螢幕目前被全螢幕程式覆蓋（覆蓋期間不呼叫小工具；解除時立即喚醒並重繪）
     covered: bool,
+    /// 被管理中心完全擋住
+    behind: manager_cover::Behind,
     /// 宿主動作的觸發條件狀態（背景同步的最小間隔與延後中的請求）
     action_gate: HostActionThrottle<HostActionRequest>,
     /// 目前桌面上顯示的是熔斷隔離卡片（熔斷狀態改變時要重繪）
@@ -3701,9 +3704,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut gallery_drop = gallery_drop::GalleryDrop::default();
                         let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
                         let mut account_desk = accounts::AccountDesk::default();
+                        let mut manager_covers = None;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
+                                ManagerHostEvent::Covers(area) => {
+                                    manager_covers = area;
+                                    if area.is_none() {
+                                        manager_cover::update(&mut widgets, None, false);
+                                    }
+                                    false
+                                }
                                 ManagerHostEvent::DesktopTick => {
+                                    manager_cover::update(&mut widgets, manager_covers, peeking);
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
                                         w.sandbox.flush_storage_if_due();
@@ -11425,6 +11437,7 @@ fn mount_widget(
         last_paint_origin: None,
         next_wakeup_due_ms: 0,
         covered: false,
+        behind: manager_cover::Behind::default(),
         action_gate: HostActionThrottle::new(),
         isolated_shown: false,
         card_changed_settings: BTreeSet::new(),
@@ -12704,6 +12717,11 @@ fn render_dirty_widgets(
         let gpu_only = step_due || glass_moved || tone_changed || font_changed;
         if !w.dirty && !gpu_only {
             continue;
+        }
+        match w.behind.paint(now) {
+            manager_cover::Paint::Later => continue,
+            manager_cover::Paint::Settled => w.animator.settle_values(),
+            manager_cover::Paint::Normal => {}
         }
         let need_wasm = w.dirty || w.last_nodes.is_empty();
         w.dirty = false;

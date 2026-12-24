@@ -98,6 +98,7 @@ pub mod bench;
 pub mod card_tilt;
 mod collate;
 mod colors;
+mod cover;
 mod dropdown;
 mod focus_ring;
 mod folder_field;
@@ -336,8 +337,10 @@ pub struct ManagerThumbnail {
     pub width_px: u32,
     /// 像素高度（含四周陰影外擴邊）
     pub height_px: u32,
-    /// 緊密排列的預乘 BGRA 像素（長度 = 寬 × 高 × 4）
+    /// 緊密排列的預乘 BGRA 像素（長度 = 寬 × 高 × 4）；有 `image` 時為空
     pub bgra_pixels: Vec<u8>,
+    /// 留在共用繪圖裝置上的圖（只在 [`ManagerThumbnailRequest::on_gpu`] 時）
+    pub image: Option<crate::GpuImage>,
     /// 卡片四周的陰影外擴邊（卡片 DIP，未乘縮圖比例）
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
@@ -384,6 +387,8 @@ pub struct ManagerThumbnailRequest {
     pub deferred: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
+    /// 可以直接給共用繪圖裝置上的圖（[`ManagerThumbnail::image`]），不必回讀像素
+    pub on_gpu: bool,
 }
 
 /// 要在桌面上新增的一個小工具實例（[`ManagerCenterResult::add_instances`]）。
@@ -714,6 +719,9 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 管理中心開啟期間的背景桌面影格推進（持續執行拖移落點預覽、磁吸自動歸位、彈簧滑移、懸停與遙測更新）
     DesktopTick,
+    /// 管理中心完全擋住的桌面範圍（螢幕像素：左、上、右、下），在 [`Self::DesktopTick`] 之前更新；
+    /// 視窗在移動、變淡、切到背景或關閉時為 `None`
+    Covers(Option<(i32, i32, i32, i32)>),
     /// 詢問桌面上發生、管理中心要跟上的事（右鍵選單的動作、堆疊變更、卡片要求開啟設定頁）。每個影格在
     /// [`Self::DesktopTick`] 之後詢問，管理中心送出下一次變更前一定已經跟上
     PollDesktopRequest {
@@ -1731,6 +1739,8 @@ struct ManagerUiState {
     shelf_tilt: card_tilt::ShelfTilt,
     /// 最近一次繪製的內容（局部重畫用）
     frame: retained::FrameNotes,
+    /// 擋住桌面卡片的狀態
+    cover: cover::CoverState,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -2068,6 +2078,7 @@ impl ManagerUiState {
             thumb_progress: gallery_runtime::ThumbProgress::default(),
             shelf_tilt: card_tilt::ShelfTilt::default(),
             frame: retained::FrameNotes::default(),
+            cover: cover::CoverState::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -2169,9 +2180,14 @@ impl ManagerUiState {
     }
 
     /// 放入一張縮圖結果；被取代的舊縮圖連同 GPU 位圖一併釋放。
-    fn store_thumbnail(&mut self, key: ThumbKey, state: ThumbState) {
+    fn store_thumbnail(&mut self, key: ThumbKey, mut state: ThumbState) {
         // 同鍵重新產生（例如裝置重建）時舊位圖也要換掉
         self.thumb_bitmaps.remove(&key);
+        if let ThumbState::Ready(img) = &mut state
+            && let Some(image) = img.image.take()
+        {
+            self.thumb_bitmaps.insert(key.clone(), image.bitmap);
+        }
         for gone in self.thumbs.insert(key, state) {
             self.thumb_bitmaps.remove(&gone);
         }
@@ -4469,6 +4485,7 @@ impl WindowRuntime<'_, '_> {
             };
         }
         // 桌面小工具的拖移落點預覽、磁吸歸位、彈簧動畫與遙測刷新
+        self.report_cover(hwnd);
         let desktop_busy = (self.on_event)(ManagerHostEvent::DesktopTick);
         let (desktop_changed, raise) = self.follow_desktop(hwnd);
         self.poll_shelf_drag(hwnd);
@@ -6700,6 +6717,8 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             slot.ticks.end(hwnd);
+            // 退場時會變淡：底下的卡片先補畫
+            runtime.end_cover();
             // 拖移中關閉（Alt+F4、系統匣結束）：先收掉分身並恢復不透明，再播退場動畫
             runtime.cancel_shelf_drag(hwnd, ManagerDragCancel::Closed);
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
@@ -8193,6 +8212,7 @@ unsafe fn paint_manager_window(
     ui.thumb_wants.clear();
     ui.frame.cards.clear();
     ui.frame.list = None;
+    ui.frame.title_bar = false;
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.title_bar_rect = None;
@@ -8626,6 +8646,16 @@ unsafe fn paint_manager_window(
             ctx.PopLayer();
         }
         let content_end = tab_res?;
+        if ui.active_tab != MANAGER_TAB_GALLERY {
+            // 右緣留給捲軸
+            ui.frame.list = Some(D2D_RECT_F {
+                left: SIDEBAR_WIDTH_DIP + 2.0,
+                top: slide_y + TITLE_BAR_H,
+                right: w - 16.0,
+                bottom: h,
+            });
+            ui.frame.title_bar = true;
+        }
         ui.content_extent = content_end - content_top + 8.0 + 22.0;
         let content_bar_top = if ui.list_clip_top > 0.0 {
             ui.list_clip_top + 2.0
