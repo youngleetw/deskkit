@@ -38,6 +38,7 @@ const PERMISSIONS: [&str; 16] = [
     ha::PERM_AI_USAGE,
     ha::PERM_LAUNCHER_OPEN,
     ha::PERM_CARD_PROMPT,
+    ha::PERM_ALBUM_CONTROL,
 ];
 
 /// 每一種宿主動作，加上外部連結。

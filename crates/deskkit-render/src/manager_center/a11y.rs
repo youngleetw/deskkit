@@ -1186,7 +1186,12 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             } else {
                 value
             };
-            Description::button(format!("{label}：編輯"), shown)
+            let verb = if super::folder_field::is_folder(ui, *w, k) {
+                "選擇資料夾"
+            } else {
+                "編輯"
+            };
+            Description::button(format!("{label}：{verb}"), shown)
         }
         HitId::WidgetAction(w, a) => {
             let manifest = &ui.widgets.get(*w)?.manifest;

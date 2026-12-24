@@ -1250,6 +1250,18 @@ impl LayoutEngine {
                 asset_id,
                 corner_radius,
             } => {
+                if let Some(photo) = crate::photo::PhotoAsset::parse(asset_id) {
+                    return self
+                        .tree
+                        .new_leaf_with_context(
+                            photo_style(photo.area),
+                            Some(PrimitiveKind::Image {
+                                asset_id: asset_id.clone(),
+                                corner_radius: *corner_radius,
+                            }),
+                        )
+                        .map_err(|e| RenderError::Layout(format!("{e:?}")));
+                }
                 // `asset_id` 可帶 `@<邊長>` 後綴指定顯示尺寸（例：`icon:music@96` 作為封面主視覺）
                 let (base_id, explicit) = split_asset_size(asset_id);
                 let dim = explicit.unwrap_or(if base_id.starts_with("icon:") {
@@ -1309,6 +1321,41 @@ impl LayoutEngine {
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
         }
+    }
+}
+
+/// 照片不佔版面空間：以絕對位置鋪在其他內容後面。
+fn photo_style(area: crate::photo::PhotoArea) -> Style {
+    use crate::photo::PhotoArea;
+    let (left, top, size) = match area {
+        PhotoArea::Fill => (
+            0.0,
+            0.0,
+            Size {
+                width: percent(1.0_f32),
+                height: percent(1.0_f32),
+            },
+        ),
+        PhotoArea::Rect(x, y, w, h) => (
+            x,
+            y,
+            Size {
+                width: length(w),
+                height: length(h),
+            },
+        ),
+    };
+    Style {
+        position: taffy::Position::Absolute,
+        inset: Rect {
+            left: length(left),
+            top: length(top),
+            right: auto(),
+            bottom: auto(),
+        },
+        size,
+        flex_shrink: 0.0,
+        ..Style::DEFAULT
     }
 }
 
@@ -1586,6 +1633,12 @@ impl DrawPrimitive {
     }
 }
 
+/// 鋪在內容後面的照片。
+fn is_photo(prim: &DrawPrimitive) -> bool {
+    matches!(&prim.kind, PrimitiveKind::Image { asset_id, .. }
+        if crate::photo::PhotoAsset::parse(asset_id).is_some())
+}
+
 /// 依點擊座標 `(x_dip, y_dip)` 在排版原語中查找命中的互動按鈕 `action_id`。
 #[must_use]
 pub fn hit_test_action(primitives: &[DrawPrimitive], x_dip: f32, y_dip: f32) -> Option<&str> {
@@ -1704,7 +1757,7 @@ pub(crate) fn audit_primitives_with_padding(
                     prim.x, prim.y, prim.width, prim.height
                 ),
             });
-        } else if padding_dip > 0.0 {
+        } else if padding_dip > 0.0 && !is_photo(prim) {
             // 更新按鈕的點擊範圍刻意超出內距，圖形本身仍對齊
             let (bleed_x, bleed_y) = match &prim.kind {
                 PrimitiveKind::Button { icon, label, .. }

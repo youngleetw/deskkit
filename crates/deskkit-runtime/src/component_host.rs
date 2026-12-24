@@ -1144,6 +1144,7 @@ impl WasmComponentHost {
             epoch_gate: Arc::clone(&self.epoch_gate),
             poisoned: false,
             last_config: None,
+            host_state: None,
             config_generation: next_config_generation(),
             limits: self.limits,
             breaker,
@@ -1258,6 +1259,8 @@ pub struct SandboxedComponentWidget {
     poisoned: bool,
     /// 最近一次 `on-init` / `on-config-changed` 的設定字串（重建時重跑 `on-init` 用）
     last_config: Option<String>,
+    /// 宿主附加在設定字串末尾的狀態行（`鍵=值`），不會存進設定檔；重建實例時一併重送
+    host_state: Option<String>,
     /// 設定世代：建立與每次 `on-init` / `on-config-changed` 時取得行程內唯一的新值，宿主據此
     /// 判斷設定是否改變，不必每一輪重新比對設定內容
     config_generation: u64,
@@ -1271,6 +1274,29 @@ pub struct SandboxedComponentWidget {
     rebuilds: u32,
     /// 測試用的時間位移（正式執行恆為 0）
     clock_skew: Duration,
+}
+
+/// 去掉 Manifest 標為 `host_only` 的欄位：這些值（例如資料夾路徑）只留在宿主，不進沙盒。
+fn without_host_only<'a>(manifest: &WidgetManifest, config: &'a str) -> Cow<'a, str> {
+    let hidden = |line: &str| {
+        line.split_once('=').is_some_and(|(key, _)| {
+            let key = key.trim();
+            manifest
+                .config
+                .iter()
+                .any(|f| f.host_only && f.key.trim() == key)
+        })
+    };
+    if !manifest.config.iter().any(|f| f.host_only) || !config.lines().any(hidden) {
+        return Cow::Borrowed(config);
+    }
+    Cow::Owned(
+        config
+            .lines()
+            .filter(|line| !hidden(line))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// 行程內遞增的設定世代來源（不同實例的世代也不會重複）。
@@ -1301,18 +1327,38 @@ impl SandboxedComponentWidget {
         &self.code_sha256
     }
 
-    /// 為宣告 `[refresh] local_time = true` 的小工具於設定字串末尾附加本機時區偏移。
+    /// 傳給小工具的設定字串：去掉 `host_only` 的欄位，末尾附加宿主狀態，
+    /// 宣告 `[refresh] local_time = true` 時再附加本機時區偏移。
     fn with_host_context<'a>(&self, config: &'a str) -> Cow<'a, str> {
-        if !self.manifest.refresh.local_time {
-            return Cow::Borrowed(config);
+        let config = without_host_only(&self.manifest, config);
+        let offset = self.manifest.refresh.local_time.then(|| {
+            let offset = HOST_UTC_OFFSET_MINUTES.load(Ordering::Relaxed);
+            format!("{HOST_TZ_CONFIG_KEY}={offset}")
+        });
+        if self.host_state.is_none() && offset.is_none() {
+            return config;
         }
-        let offset = HOST_UTC_OFFSET_MINUTES.load(Ordering::Relaxed);
-        let separator = if config.is_empty() || config.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        Cow::Owned(format!("{config}{separator}{HOST_TZ_CONFIG_KEY}={offset}"))
+        let mut out = config.into_owned();
+        for line in self.host_state.iter().chain(offset.iter()) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        Cow::Owned(out)
+    }
+
+    /// 更新宿主附加的狀態行（`鍵=值`，不含換行）並以現有設定重送一次；內容沒變時不呼叫小工具。
+    ///
+    /// # Errors
+    /// 同 [`Self::on_config_changed`]。
+    pub fn push_host_state(&mut self, line: &str) -> Result<bool, RuntimeError> {
+        if self.host_state.as_deref() == Some(line) {
+            return Ok(false);
+        }
+        self.host_state = Some(line.to_string());
+        let config = self.last_config.clone().unwrap_or_default();
+        self.on_config_changed(&config).map(|_| true)
     }
 
     /// 取得此小工具之 `WidgetManifest`。

@@ -60,6 +60,8 @@ pub const PERM_AI_USAGE: &str = "ai.usage";
 pub const PERM_LAUNCHER_OPEN: &str = "launcher.open";
 /// 權限名稱：請宿主替自己的動作開啟文字輸入框。
 pub const PERM_CARD_PROMPT: &str = "card.prompt";
+/// 權限名稱：切換自己卡片上的照片，並開啟資料夾選擇視窗（小工具拿不到路徑與照片內容）。
+pub const PERM_ALBUM_CONTROL: &str = "album.control";
 
 /// `card/prompt` 的動詞。
 const CARD_PROMPT_VERB: &str = "card/prompt";
@@ -260,6 +262,18 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
         name: PERM_CARD_PROMPT,
         description_zh: "在你點擊小工具時開啟文字輸入框，並取得你在裡面輸入的文字",
         verbs: &[CARD_PROMPT_VERB],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_ALBUM_CONTROL,
+        description_zh: "由 DeskKit 在這張卡片顯示你選的資料夾裡的照片（小工具拿不到路徑與照片內容）",
+        verbs: &[
+            "album/next",
+            "album/prev",
+            "album/toggle",
+            "album/pick-folder",
+            "album/rescan",
+        ],
         requires_clipboard_write: false,
     },
 ];

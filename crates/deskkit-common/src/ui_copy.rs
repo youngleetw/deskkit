@@ -319,7 +319,7 @@ pub const LAUNCHER_CHECKING: &str = "正在檢查…";
 /// 啟動器：檔案選擇器的標題。
 pub const LAUNCHER_PICK_TITLE: &str = "選擇要加入啟動器的 App、捷徑或檔案";
 /// 啟動器：資料夾選擇器的標題。
-pub const LAUNCHER_PICK_FOLDER_TITLE: &str = "選擇要加入啟動器的資料夾";
+pub const LAUNCHER_PICK_FOLDER_TITLE: &str = "選擇資料夾";
 /// 啟動器：檔案選擇器的「App 與捷徑」篩選。
 pub const LAUNCHER_FILTER_APPS: &str = "App 與捷徑 (*.exe;*.lnk)";
 /// 啟動器：檔案選擇器的「所有檔案」篩選。

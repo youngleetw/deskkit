@@ -20,6 +20,9 @@ mod ink_blocks;
 pub mod layout;
 pub mod manager_center;
 mod option_art;
+pub mod photo;
+pub mod photo_decode;
+pub mod photo_exif;
 pub mod painter;
 pub mod stack_dots;
 pub mod theme;
@@ -118,6 +121,10 @@ pub struct RenderPacket<'a> {
     pub font_family: Option<String>,
     /// 宿主提供的圖示磚點陣圖示（依按鈕 `action_id`；例如啟動器的 App 圖示），`None` 為沒有
     pub tile_images: Option<std::sync::Arc<TileImages>>,
+    /// 宿主提供給 `photo:` 圖片的照片（相簿）；`None` 時照片的位置畫中性底色
+    pub photos: Option<std::sync::Arc<photo::PhotoSet>>,
+    /// 滑鼠停在這張卡片上的進度（`0.0..=1.0`）：`:hover` 按鈕的不透明度
+    pub card_hover: f32,
 }
 
 /// 宿主提供給圖示磚的點陣圖示（BGRA、預乘 alpha、由上而下，每列 `width × 4` 位元組）。
@@ -257,6 +264,8 @@ impl RenderPacket<'_> {
             tone: WidgetToneConfig::default(),
             font_family: None,
             tile_images: None,
+            photos: None,
+            card_hover: 0.0,
         }
     }
 }
