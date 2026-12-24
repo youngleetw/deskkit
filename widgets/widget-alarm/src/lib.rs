@@ -7,6 +7,7 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 pub mod edit;
+pub mod first_time;
 pub mod list;
 pub mod model;
 pub mod place;
@@ -354,6 +355,7 @@ impl AlarmWidget {
                 }
                 self.changed();
             }
+            _ if action.starts_with("suggest:") => return self.accept(action),
             "snooze" => self.answer(true),
             "dismiss" => self.answer(false),
             _ => {
@@ -373,6 +375,22 @@ impl AlarmWidget {
                 }
             }
         }
+        true
+    }
+
+    /// 按了還沒有鬧鐘時的建議：新增並打開編輯。連按兩下只算一次。
+    fn accept(&mut self, action: &str) -> bool {
+        let index = action.rsplit(':').next().and_then(|i| i.parse().ok());
+        let suggestion = index.and_then(|i: usize| first_time::SUGGESTIONS.get(i));
+        let Some((hour, minute, days)) = suggestion.filter(|_| self.book.alarms().is_empty())
+        else {
+            return false;
+        };
+        let Some(id) = self.add(*hour, *minute, "") else {
+            return false;
+        };
+        self.edit(id, |a| a.days = *days);
+        self.editing = Some(id);
         true
     }
 
@@ -466,6 +484,11 @@ impl AlarmWidget {
                 "開啟鬧鐘"
             }),
             "edit" | "edit_shown" => named("編輯鬧鐘"),
+            "suggest" => {
+                let suggestion = first_time::SUGGESTIONS.get(id.parse::<usize>().ok()?)?;
+                let words = first_time::words(&self.view(self.now), *suggestion);
+                Some(format!("建議：新增 {words}的鬧鐘"))
+            }
             "add" | "prompt_add" => Some("新增鬧鐘".to_string()),
             "view_next" => Some("看下一個鬧鐘".to_string()),
             "relabel" => Some("輸入時間與標籤".to_string()),
