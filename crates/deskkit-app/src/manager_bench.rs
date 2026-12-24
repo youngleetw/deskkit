@@ -4,11 +4,13 @@
 //! （含走勢圖動畫），只是都畫到離屏位圖。情境：
 //! - `manager-scroll`：一開啟就捲動（縮圖都還沒做），接著在做好之後再捲一次；
 //! - `manager-soon`：開啟後停 4 秒才捲動；
-//! - `manager-pixels`：比較局部重畫與整個重畫的像素；
+//! - `manager-pixels`、`manager-pagepixels`：比較局部重畫與整個重畫的像素（小工具庫、設定頁）；
 //! - `manager-idle`：小工具庫，不操作；`manager-page`：一個小工具的設定頁，不操作；
-//! - `manager-hover`：滑鼠在卡片上移動。
+//! - `manager-still`：「外觀」頁（沒有即時預覽），不操作；`manager-away`：視窗不在前景；
+//! - `manager-pagescroll`：捲動設定頁；`manager-hover`：滑鼠在卡片上移動，接著停住。
 //!
-//! 名稱後面接數字為桌面與預覽的玻璃濃度（例如 `manager-scroll80`；預設 0）。`--seconds` 為每一段的長度。
+//! 名稱後面接數字為桌面與預覽的玻璃濃度（例如 `manager-scroll80`；預設 0），
+//! 再加 `-alone` 表示桌面上沒有卡片，只量管理中心自己（例如 `manager-idle-alone`）。`--seconds` 為每一段的長度。
 
 #![forbid(unsafe_code)]
 
@@ -21,9 +23,9 @@ use deskkit_common::package::{PackageRegistry, serialize_config_kv};
 use deskkit_common::{FlatUiNode, RefreshMode, ThemeMode, WidgetSize, WidgetToneConfig};
 use deskkit_desktop::PerfProcessSample;
 use deskkit_render::{
-    BenchSurface, FrameDiffCache, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerBench,
-    ManagerBenchAct, ManagerBenchReport, ManagerHostEvent, PaintResourceCache, RenderPacket,
-    SharedGpuDevice, WallpaperBlurCache, WidgetAnimator,
+    BenchSurface, FrameDiffCache, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_APPEARANCE,
+    MANAGER_TAB_GALLERY, ManagerBench, ManagerBenchAct, ManagerBenchReport, ManagerHostEvent,
+    PaintResourceCache, RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
 use deskkit_telemetry::{TelemetryChannel, TelemetryWorker, TelemetryWorkerConfig};
@@ -248,8 +250,11 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
         .split(',')
     {
         let name = name.trim();
-        let kind = name.trim_end_matches(|c: char| c.is_ascii_digit());
-        let glass: u8 = name[kind.len()..].parse().unwrap_or(0);
+        let (spec, alone) = name
+            .strip_suffix("-alone")
+            .map_or((name, false), |spec| (spec, true));
+        let kind = spec.trim_end_matches(|c: char| c.is_ascii_digit());
+        let glass: u8 = spec[kind.len()..].parse().unwrap_or(0);
         let bench = Bench {
             gpu: &gpu,
             wasm_host: &wasm_host,
@@ -261,6 +266,7 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
                 ..WidgetToneConfig::default()
             },
             length,
+            alone,
         };
         bench.scenario(name, kind)?;
     }
@@ -275,6 +281,8 @@ struct Bench<'a> {
     scratch: &'a std::path::Path,
     tone: WidgetToneConfig,
     length: Duration,
+    /// 桌面上沒有卡片：只量管理中心自己
+    alone: bool,
 }
 
 /// 縮圖宿主這一段花的時間。
@@ -292,6 +300,7 @@ impl Bench<'_> {
         let mut x = 40;
         let cards = DESK
             .iter()
+            .filter(|_| !self.alone)
             .filter_map(|(package, mode, size)| {
                 let pkg = self.registry.get(package)?;
                 let (mut sandbox, mut config) =
@@ -431,7 +440,9 @@ impl Bench<'_> {
         };
         let mut input = crate::preview_manager_input(self.registry, &self.scratch.join("configs"));
         input.widget_tone = self.tone;
-        let tab = if kind == "manager-page" {
+        let tab = if kind == "manager-still" {
+            MANAGER_TAB_APPEARANCE
+        } else if kind.starts_with("manager-page") {
             let index = input
                 .widgets
                 .iter()
@@ -460,6 +471,7 @@ impl Bench<'_> {
                 &report,
                 wall,
                 Duration::from_micros(cpu_us),
+                after.cycles.saturating_sub(before.cycles),
                 *spent.borrow(),
                 (desk.draws - draws.0, desk.draw_time.saturating_sub(draws.1)),
             );
@@ -482,16 +494,29 @@ impl Bench<'_> {
                 let _ = manager.run(ManagerBenchAct::Scroll, Duration::from_secs(8));
             }
         }
-        if kind == "manager-pixels" {
+        if kind.ends_with("pixels") {
             return Self::compare_pixels(&mut manager);
         }
         let act = match kind {
-            "manager-scroll" => ManagerBenchAct::Scroll,
+            "manager-scroll" | "manager-pagescroll" => ManagerBenchAct::Scroll,
             "manager-hover" => ManagerBenchAct::Hover,
-            "manager-idle" | "manager-page" => ManagerBenchAct::Idle,
+            "manager-idle" | "manager-page" | "manager-still" | "manager-away" => {
+                ManagerBenchAct::Idle
+            }
             _ => anyhow::bail!("不認得的量測情境「{name}」"),
         };
+        if act == ManagerBenchAct::Idle {
+            // 較遠的卡片在靜止後才備好：等它做完，量的才是穩定後的用量
+            let _ = manager.run(act, Duration::from_secs(8));
+        }
+        if kind == "manager-away" {
+            manager.set_active(false);
+        }
         measure("暖", &mut manager, act);
+        if kind == "manager-hover" {
+            let _ = manager.run(ManagerBenchAct::Idle, Duration::from_secs(1));
+            measure("停在卡片上", &mut manager, ManagerBenchAct::Idle);
+        }
         let stats = thumbs.borrow().stats();
         println!(
             "[BENCH-MANAGER]   縮圖 {} 張、沙盒載入 {} 次；最久：載入 {} ms、內容 {} ms、繪製 {} ms",
@@ -524,17 +549,19 @@ fn print_report(
     report: &ManagerBenchReport,
     wall: Duration,
     cpu: Duration,
+    cycles: u64,
     thumbs: ThumbTime,
     desk: (usize, Duration),
 ) {
     let secs = wall.as_secs_f64().max(0.001);
     let ms = |d: Duration| d.as_secs_f64() * 1_000.0;
     println!(
-        "[BENCH-MANAGER] {label}：每秒 {:.1} 格、每格 {} ms、間隔 {} ms、CPU {:.0} %",
+        "[BENCH-MANAGER] {label}：每秒 {:.1} 格、每格 {} ms、間隔 {} ms、CPU {:.1} %、{:.0} 百萬週期/s",
         report.cost_ms.len() as f64 / secs,
         spread(&report.cost_ms),
         spread(&report.interval_ms),
         cpu.as_secs_f64() / secs * 100.0,
+        cycles as f64 / 1e6 / secs,
     );
     println!(
         "[BENCH-MANAGER]   視窗 {:.0} ms/s；縮圖 {} 次（畫 {}）{:.0} ms/s、最長 {:.0} ms；桌面 {} 格 {:.0} ms/s；影格 {:.0} 次/s、一輪最長 {:.0} ms",
