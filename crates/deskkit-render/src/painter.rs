@@ -3585,12 +3585,9 @@ unsafe fn draw_sparkline_series(
     let step_x = plot_w / ((points.len() - 1) as f32);
     let bottom_y = primitive.y + primitive.height;
 
-    // 還沒有資料的部分在最前面（帶負號）：畫成很淡的細線，再平順爬升到第一筆讀數
+    // 還沒有資料的部分在最前面（帶負號）：沿著底部再平順爬升到第一筆讀數，粗細與顏色和其他部分相同
     let points = crate::chart_motion::with_ramp(points);
-    let first = points
-        .iter()
-        .position(|v| !crate::chart_motion::is_blank(*v))
-        .unwrap_or(points.len());
+    let has_reading = points.iter().any(|v| !crate::chart_motion::is_blank(*v));
     let coords: Vec<Vector2> = points
         .iter()
         .enumerate()
@@ -3636,33 +3633,13 @@ unsafe fn draw_sparkline_series(
         }
     };
 
-    // SAFETY: 於有效 `ctx` 建立平滑三次貝茲折線與選配半透明漸層填色路徑；`PushLayer`/`PopLayer` 成對。
+    // SAFETY: 於有效 `ctx` 建立平滑三次貝茲折線與選配半透明漸層填色路徑。
     unsafe {
-        if first > 0 {
-            let last_blank = first.min(coords.len() - 1);
-            let path = curve.path(gpu, 0..=last_blank, None)?;
-            let span = (coords[last_blank].X - primitive.x).max(1.0);
-            let ramp = (1.0 - crate::chart_motion::ramp_width() * step_x / span).clamp(0.0, 1.0);
-            let at = |x: f32| Vector2 {
-                X: x,
-                Y: primitive.y,
-            };
-            let joins = if first < coords.len() { 0.60 } else { 0.14 };
-            let brush = gradient(
-                &[(0.0, 0.05), (ramp, 0.14), (1.0, joins)],
-                at(primitive.x),
-                at(coords[last_blank].X),
-            )?;
-            ctx.DrawGeometry(&path, &brush, 1.2, resources.round_stroke.as_ref());
-        }
-        let Some(&start) = coords.get(first) else {
-            return Ok(());
-        };
         let end = coords.len() - 1;
-        if fill_area && first < end {
-            let area = curve.path(gpu, first..=end, Some(bottom_y))?;
+        if fill_area {
+            let area = curve.path(gpu, 0..=end, Some(bottom_y))?;
             // 漸層從折線最高點起算往下淡出：數值長期偏高時填色也不會變成一整塊實心色
-            let crest_y = coords[first..]
+            let crest_y = coords
                 .iter()
                 .map(|c| c.Y)
                 .fold(bottom_y, f32::min)
@@ -3677,52 +3654,20 @@ unsafe fn draw_sparkline_series(
                 at(crest_y),
                 at(bottom_y),
             )?;
-            if first > 0 {
-                // 讀數開始的地方慢慢浮現，不留下一道直邊
-                let fade = gradient(
-                    &[(0.0, 0.0), (1.0, 1.0)],
-                    Vector2 {
-                        X: start.X,
-                        Y: primitive.y,
-                    },
-                    Vector2 {
-                        X: (start.X + 4.0 * step_x.max(6.0)).min(coords[end].X.max(start.X + 1.0)),
-                        Y: primitive.y,
-                    },
-                )?;
-                let mut layer = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: D2D_RECT_F {
-                        left: primitive.x,
-                        top: primitive.y,
-                        right: primitive.x + primitive.width,
-                        bottom: bottom_y,
-                    },
-                    geometricMask: std::mem::ManuallyDrop::new(None),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(Some(fade.into())),
-                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-                };
-                ctx.PushLayer(&raw const layer, None);
-                ctx.FillGeometry(&area, &fill, None);
-                ctx.PopLayer();
-                std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
-            } else {
-                ctx.FillGeometry(&area, &fill, None);
-            }
+            ctx.FillGeometry(&area, &fill, None);
         }
 
         // 主曲線：俐落細線、圓頭圓角接合（不加光暈，維持 Apple 圖表的銳利感）
         let stroke_brush = make_brush(ctx, color)?;
-        if first < end {
-            let line = curve.path(gpu, first..=end, None)?;
-            ctx.DrawGeometry(
-                &line,
-                &stroke_brush,
-                stroke,
-                resources.round_stroke.as_ref(),
-            );
+        let line = curve.path(gpu, 0..=end, None)?;
+        ctx.DrawGeometry(
+            &line,
+            &stroke_brush,
+            stroke,
+            resources.round_stroke.as_ref(),
+        );
+        if !has_reading {
+            return Ok(());
         }
         // 最新資料點標記：主、次曲線都畫（次曲線略小），兩條線的樣式才一致
         let radius = if fill_area { 2.6 } else { 2.2 };
