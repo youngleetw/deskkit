@@ -107,6 +107,10 @@ pub enum State {
     Silent,
     /// 原廠軟體同時在問答，分不出答案
     Muddled,
+    /// 回覆了，但內容與規格不符：不是我們認識的裝置
+    Unfit,
+    /// 裝置表示自己醒著，卻不回答電量
+    Mute,
 }
 
 impl State {

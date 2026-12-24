@@ -7,7 +7,7 @@ use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 use crate::interface::{Bus, HidInterface, PlaceId};
 use crate::link::{Link, LinkError, LinkResult};
 use crate::reading::{Reading, Sighting, SlotState, Source, State};
-use crate::registry::{self, By, Entry, Protocol, Scene};
+use crate::registry::{self, By, Entry, Protocol, Scene, Text};
 use crate::standard;
 
 /// 開啟裝置的方式。一律與其他程式共用，不獨占。
@@ -54,8 +54,12 @@ const SLACK_MS: u64 = 5_000;
 const MINUTE_MS: u64 = 60_000;
 /// 使用電池時的詢問間隔：查詢會短暫喚醒裝置。
 const DISCHARGING_MS: u64 = 5 * MINUTE_MS;
-/// 標準欄位連續讀取失敗這麼多次後，直到重新插拔前不再詢問。
-const STANDARD_GIVE_UP: u32 = 3;
+/// 標準欄位連續讀取失敗這麼多次後，改為久久試一次：裝置可能只是睡著。
+const STANDARD_SLOW_AFTER: u32 = 3;
+/// 沒有回應的裝置最久隔這麼久再試一次；它可能只是關機或睡著，永遠不會因此停用。
+const SILENT_MS: u64 = 30 * MINUTE_MS;
+/// 醒著卻答錯或不回答這麼多次後停用，直到重新插拔。
+const STRIKES: u32 = 3;
 const NEVER: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,6 +85,8 @@ struct Track {
     slots: BTreeMap<u8, Memory>,
     /// 連續沒有讀到的次數
     misses: u32,
+    /// 醒著卻答錯或不回答的次數；讀到電量就歸零
+    strikes: u32,
     next_ms: u64,
     standby: Option<Box<dyn Link>>,
 }
@@ -89,9 +95,13 @@ struct Track {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
     Silent,
+    /// 醒著卻答錯或不回答
+    Strike,
     Away,
     Muddled,
-    Read { charging: bool },
+    Read {
+        charging: bool,
+    },
 }
 
 impl Track {
@@ -110,6 +120,7 @@ impl Track {
                 State::Silent => Outcome::Silent,
                 State::Away => Outcome::Away,
                 State::Muddled => Outcome::Muddled,
+                State::Unfit | State::Mute => Outcome::Strike,
                 State::Level(reading) => {
                     let charging = reading.charging == Some(true);
                     if reading.percent.is_some() {
@@ -131,12 +142,23 @@ impl Track {
         outcome
     }
 
-    /// 安排下一次詢問；沒有回應的裝置逐次拉長間隔。
-    fn schedule(&mut self, outcome: Outcome, passive: bool, once: bool, now: u64) {
+    /// 安排下一次詢問。
+    ///
+    /// 沒有回應代表可能睡著或關機，間隔逐次拉長到上限後一直保持，不會停用；
+    /// 只有醒著卻答錯或不回答累計 [`STRIKES`] 次的裝置，才停用到重新插拔。
+    fn schedule(&mut self, outcome: Outcome, passive: bool, now: u64) {
         if matches!(outcome, Outcome::Read { .. }) {
             self.misses = 0;
+            self.strikes = 0;
         } else {
             self.misses = self.misses.saturating_add(1);
+        }
+        if outcome == Outcome::Strike {
+            self.strikes = self.strikes.saturating_add(1);
+            if self.strikes >= STRIKES {
+                self.next_ms = NEVER;
+                return;
+            }
         }
         let doubled = |base: u64, most: u64| {
             let shift = self.misses.saturating_sub(1).min(6);
@@ -144,12 +166,11 @@ impl Track {
         };
         let wait = match outcome {
             _ if passive => MINUTE_MS,
-            Outcome::Silent if once => NEVER,
             Outcome::Read { charging: true } => MINUTE_MS,
             Outcome::Read { charging: false } => DISCHARGING_MS,
             Outcome::Away => doubled(MINUTE_MS, 5 * MINUTE_MS),
-            Outcome::Silent => doubled(MINUTE_MS, 15 * MINUTE_MS),
-            Outcome::Muddled => doubled(10 * MINUTE_MS, 60 * MINUTE_MS),
+            Outcome::Silent => doubled(MINUTE_MS, SILENT_MS),
+            Outcome::Strike | Outcome::Muddled => doubled(10 * MINUTE_MS, 60 * MINUTE_MS),
         };
         self.next_ms = now.saturating_add(wait);
     }
@@ -246,9 +267,9 @@ impl Engine {
         });
         let state = State::or_silent(reading);
         let outcome = track.absorb(state.alone(), now);
-        track.schedule(outcome, true, false, now);
-        if track.misses >= STANDARD_GIVE_UP {
-            track.next_ms = NEVER;
+        track.schedule(outcome, true, now);
+        if track.misses >= STANDARD_SLOW_AFTER {
+            track.next_ms = now.saturating_add(SILENT_MS);
         }
     }
 }
@@ -289,7 +310,28 @@ fn plan(interfaces: &[HidInterface], system_known: &HashSet<PlaceId>, policy: Po
             }
         }
     }
-    jobs
+    settle(jobs)
+}
+
+/// 同一個集合對上兩種產品時，比對過 USB 字串的優先；仍分不出來就都不問。
+/// 規格要求預設關閉的產品，同時插著兩部也視為分不出來。
+fn settle(jobs: Vec<Job>) -> Vec<Job> {
+    let named = |job: &Job| job.entry.text != Text::Any;
+    let blocked: Vec<bool> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, job)| {
+            jobs.iter().enumerate().any(|(j, other)| {
+                let shared = job.members.iter().any(|m| other.members.contains(m));
+                let twin = job.entry.held && job.key.entry == other.key.entry;
+                i != j && (twin || (shared && (named(other) || !named(job))))
+            })
+        })
+        .collect();
+    let kept = jobs.into_iter().zip(blocked);
+    kept.filter(|(_, blocked)| !blocked)
+        .map(|(job, _)| job)
+        .collect()
 }
 
 /// 有標準電量欄位、又沒有更好來源的裝置。
@@ -339,19 +381,18 @@ fn ask_one(
 ) {
     let entry = job.entry;
     let access = entry.access(policy.try_unverified);
+    let stays_open = entry.stays_open(policy.try_unverified);
     let budget = entry.budget_ms().min(left_ms);
-    let kept = track
-        .standby
-        .take()
-        .filter(|_| access == Access::Standby)
-        .map(|mut link| {
-            link.renew(budget);
-            link
-        });
+    let kept = track.standby.take().filter(|_| stays_open).map(|mut link| {
+        link.renew(budget);
+        link
+    });
+    let fresh = kept.is_none();
+    let last = track.slots.get(&0).and_then(|m| m.reading.percent);
     let result = match kept.or_else(|| host.open(&job.members, access, budget)) {
         Some(mut link) => {
-            let result = converse(entry, job, interfaces, policy, link.as_mut());
-            if access == Access::Standby && result != Err(LinkError::Failed) {
+            let result = converse(job, interfaces, policy, (fresh, last), link.as_mut());
+            if stays_open && result != Err(LinkError::Failed) {
                 track.standby = Some(link);
             }
             result
@@ -364,7 +405,8 @@ fn ask_one(
     let now = host.now_ms();
     let states = result.unwrap_or_default();
     // 保持開啟的通道沒有新報告，代表電量沒有改變，不是裝置沒有回應
-    let nothing_new = access == Access::Standby
+    let nothing_new = stays_open
+        && entry.quiet_means_unchanged()
         && track.standby.is_some()
         && states.iter().all(|s| s.state == State::Silent);
     let outcome = if nothing_new {
@@ -372,24 +414,29 @@ fn ask_one(
     } else {
         track.absorb(states, now)
     };
-    track.schedule(outcome, entry.is_passive(), entry.untested, now);
+    // 等事件的裝置有讀數之後只聽不問，可以每分鐘看一次
+    let only_listens = entry.is_passive() || (stays_open && !track.slots.is_empty());
+    track.schedule(outcome, only_listens, now);
 }
 
 fn converse(
-    entry: &'static Entry,
     job: &Job,
     interfaces: &[HidInterface],
     policy: Policy,
+    (fresh, last): (bool, Option<u8>),
     link: &mut dyn Link,
 ) -> LinkResult<Vec<SlotState>> {
     let first = job.members.first().and_then(|m| interfaces.get(*m));
     let scene = Scene {
-        entry,
+        entry: job.entry,
         bus: first.map_or(Bus::Usb, |hid| hid.bus),
         output_ids: first.map_or(&[], |hid| &hid.output_ids),
+        feature_ids: first.map_or(&[], |hid| &hid.feature_ids),
+        fresh,
+        last,
         try_unverified: policy.try_unverified,
     };
-    entry.read(link, &scene)
+    job.entry.read(link, &scene)
 }
 
 fn report(
@@ -428,7 +475,7 @@ fn report(
             name: reading
                 .name
                 .clone()
-                .unwrap_or_else(|| format!("{} {}", entry.brand, entry.name)),
+                .unwrap_or_else(|| format!("{} {}", entry.brand, entry.name).trim().to_string()),
             kind: reading.kind.unwrap_or(entry.kind),
             age_ms: (!memory.current).then(|| now.saturating_sub(memory.at_ms)),
             wired,
@@ -618,7 +665,7 @@ mod tests {
         for entry in registry::entries() {
             let active = !entry.is_passive();
             let weak = entry.untested || entry.evidence == BatteryEvidence::Observed;
-            assert_eq!(entry.needs_opt_in(), active && weak);
+            assert_eq!(entry.needs_opt_in(), entry.held || (active && weak));
         }
         // DAREU A3 只有單一來源
         let mut hid = HidInterface {
@@ -726,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_fields_stop_after_three_failures() {
+    fn standard_fields_slow_down_after_three_failures() {
         let field = standard::Field {
             kind: standard::ReportKind::Feature,
             report: 5,
@@ -748,6 +795,12 @@ mod tests {
             host.advance(MINUTE_MS);
         }
         assert_eq!(host.standard_reads, 3);
+        // 裝置可能只是睡著：之後久久再試一次
+        for _ in 0..60 {
+            round(&mut engine, &hids, &mut host);
+            host.advance(MINUTE_MS);
+        }
+        assert_eq!(host.standard_reads, 5);
         assert_eq!(host.opened.len(), 0);
 
         host.fields = Some(standard::Snapshot {
@@ -795,5 +848,173 @@ mod tests {
         };
         assert_eq!(round(&mut Engine::new(), &[aerox()], &mut host).len(), 0);
         assert_eq!(host.opened.len(), 0);
+    }
+
+    /// 裝置宣告自己醒著卻不回答：VGN F1 V2 SE 先答連線、不答電量。
+    fn f1_se() -> HidInterface {
+        HidInterface {
+            number: Some(2),
+            input_ids: vec![0],
+            output_ids: vec![0],
+            input_len: 65,
+            output_len: 65,
+            place: Some([9; 16]),
+            ..interface(0x391D, 0x1A16, 0xFF01, 0x10)
+        }
+    }
+
+    /// 停用規則：睡著或關機永遠會再試，只有醒著卻三次答錯或不答才停用到重新插拔。
+    #[test]
+    fn only_awake_devices_that_do_not_answer_are_given_up() {
+        let policy = Policy {
+            try_unverified: true,
+        };
+        let known = HashSet::new();
+        // 一整天沒有回應：間隔拉長到 30 分鐘，但一直再試；醒來後照常讀到
+        let hids = [aerox()];
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        for _ in 0..24 * 60 {
+            engine.round(&hids, &known, policy, &mut host);
+            host.advance(MINUTE_MS);
+        }
+        let tries = host.opened.len();
+        assert!((45..=60).contains(&tries), "{tries} 次");
+        host.reply(&[0x00, 0xD2, 0x11]);
+        host.advance(30 * MINUTE_MS);
+        let seen = engine.round(&hids, &known, policy, &mut host);
+        assert_eq!(seen[0].reading.percent, Some(80));
+
+        let hids = [f1_se()];
+        let answer = |what: u8, value: u8| {
+            let mut r = vec![0; 65];
+            (r[1], r[2], r[9]) = (0xAA, what, value);
+            r
+        };
+        // 三次說自己醒著卻不回答電量：停用
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        for _ in 0..24 * 60 {
+            host.replies.borrow_mut().clear();
+            host.reply(&answer(0xED, 2));
+            engine.round(&hids, &known, policy, &mut host);
+            host.advance(MINUTE_MS);
+        }
+        assert_eq!(host.opened.len(), 3);
+        // 重新插拔後重新開始
+        engine.round(&[], &known, policy, &mut host);
+        engine.round(&hids, &known, policy, &mut host);
+        assert_eq!(host.opened.len(), 4);
+    }
+
+    #[test]
+    fn two_products_on_one_collection_are_not_guessed() {
+        // 1D57:FA60 的接收器：讀到 GM3323D 的字串時採用該產品的刻度
+        let receiver = |text: Option<&str>| HidInterface {
+            input_ids: vec![3],
+            input_len: 5,
+            product_text: text.map(str::to_string),
+            place: Some([5; 16]),
+            ..interface(0x1D57, 0xFA60, 0x000A, 0)
+        };
+        for (text, expected) in [(None, "無線滑鼠"), (Some("GM3323D"), "GM3323D")] {
+            let hids = [receiver(text)];
+            let jobs = plan(&hids, &HashSet::new(), Policy::default());
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].entry.name, expected);
+        }
+        // 傳輸方式不同的兩種產品都符合：都不問
+        let either = HidInterface {
+            input_ids: vec![8, 9],
+            output_ids: vec![8],
+            feature_ids: vec![8],
+            input_len: 17,
+            output_len: 17,
+            feature_len: 17,
+            place: Some([6; 16]),
+            ..interface(0x25A7, 0xFA7C, 0xFF02, 2)
+        };
+        let all = Policy {
+            try_unverified: true,
+        };
+        assert_eq!(plan(&[either.clone()], &HashSet::new(), all).len(), 0);
+        let usual = HidInterface {
+            feature_ids: Vec::new(),
+            feature_len: 0,
+            ..either
+        };
+        assert_eq!(
+            plan(&[usual], &HashSet::new(), all)[0].entry.brand,
+            "Pulsar"
+        );
+    }
+
+    #[test]
+    fn held_products_need_the_switch_and_must_be_alone() {
+        let zen = |place| HidInterface {
+            input_ids: vec![0],
+            output_ids: vec![0],
+            input_len: 33,
+            output_len: 33,
+            place: Some([place; 16]),
+            ..interface(0x36B0, 0x3025, 0xFF60, 0x61)
+        };
+        let known = HashSet::new();
+        let on = Policy {
+            try_unverified: true,
+        };
+        assert_eq!(plan(&[zen(1)], &known, Policy::default()).len(), 0);
+        assert_eq!(plan(&[zen(1)], &known, on).len(), 1);
+        assert_eq!(plan(&[zen(1), zen(2)], &known, on).len(), 0);
+    }
+
+    /// 雷柏每 3 秒送出一次：保持開啟，安靜下來就是睡著了。
+    #[test]
+    fn heartbeats_that_stop_mean_the_mouse_is_asleep() {
+        let mouse = HidInterface {
+            input_ids: vec![7],
+            input_len: 19,
+            place: Some([8; 16]),
+            ..interface(0x24AE, 0x1B0F, 0xFF00, 2)
+        };
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let hids = [mouse];
+        let mut report = vec![0; 19];
+        (report[0], report[7], report[8]) = (7, 1, 88);
+        host.reply(&report);
+        let seen = round(&mut engine, &hids, &mut host);
+        assert_eq!((seen[0].reading.percent, seen[0].age_ms), (Some(88), None));
+        assert_eq!(seen[0].name, "雷柏 VT7S Air MAX V2");
+        host.advance(MINUTE_MS);
+        let before = host.now_ms();
+        let seen = round(&mut engine, &hids, &mut host);
+        assert!(seen[0].age_ms.is_some_and(|age| age >= MINUTE_MS));
+        assert_eq!(host.now_ms(), before, "佇列已累積一分鐘，不必再等");
+        assert_eq!(host.opened, [(vec![0], Access::Standby)]);
+        assert_eq!(host.sent.borrow().len(), 0);
+    }
+
+    /// 鍵盤查詢會重設睡眠計時：讀到之後只聽。
+    #[test]
+    fn keyboards_are_asked_once_and_stay_open() {
+        let keyboard = HidInterface {
+            input_ids: vec![0x13],
+            output_ids: vec![0x13],
+            input_len: 20,
+            output_len: 20,
+            place: Some([2; 16]),
+            ..interface(0x258A, 0x01BB, 0xFF02, 2)
+        };
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let hids = [keyboard];
+        let mut reply = vec![0; 20];
+        reply[..7].copy_from_slice(&[0x13, 0x4A, 1, 0, 2, 0x3B, 0x10]);
+        reply[19] = 0xAB;
+        host.reply(&reply);
+        for _ in 0..120 {
+            let seen = round(&mut engine, &hids, &mut host);
+            assert_eq!((seen[0].reading.percent, seen[0].age_ms), (Some(59), None));
+            host.advance(MINUTE_MS);
+        }
+        assert_eq!(host.sent.borrow().len(), 1);
+        assert_eq!(host.opened.len(), 1);
     }
 }

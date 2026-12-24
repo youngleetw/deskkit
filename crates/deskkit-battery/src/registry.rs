@@ -11,7 +11,8 @@ use crate::interface::{Bus, HidInterface};
 use crate::link::{Link, LinkResult};
 use crate::reading::SlotState;
 use crate::{
-    astro, asus, centurion, controllers, corsair, headsets, hidpp, hyperx, razer, sony, steelseries,
+    astro, asus, centurion, controllers, corsair, headsets, hidpp, hyperx, odm, razer, sony,
+    steelseries,
 };
 
 /// 這個產品 ID 代表的連線方式。
@@ -23,7 +24,8 @@ pub enum By {
     Cable,
 }
 
-/// 產品 ID 由多種產品共用時，另外要相符的 USB 字串。
+/// 產品 ID 由多種產品共用時，另外要相符的 USB 字串。除 [`Text::Product`] 與
+/// [`Text::Maker`] 外不分大小寫；讀不到字串時一律不相符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Text {
     /// 不需要
@@ -32,6 +34,42 @@ pub enum Text {
     Product(&'static str),
     /// 製造商字串必須相同
     Maker(&'static str),
+    /// 產品字串必須是其中之一
+    OneOf(&'static [&'static str]),
+    /// 產品字串必須含有其中之一
+    Has(&'static [&'static str]),
+    /// 讀得到產品字串，而且不含這段文字
+    Without(&'static str),
+    /// 製造商與產品字串都必須相同
+    Both(&'static str, &'static str),
+    /// 產品字串相同，而且裝置沒有寫製造商
+    NoMaker(&'static str),
+}
+
+impl Text {
+    /// USB 字串是否相符。
+    fn matches(self, hid: &HidInterface) -> bool {
+        let product = hid.product_text.as_deref();
+        let maker = hid.maker_text.as_deref();
+        let same = |have: Option<&str>, want: &str| {
+            have.is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+        };
+        let has = |want: &str| {
+            product.is_some_and(|p| p.to_ascii_lowercase().contains(&want.to_ascii_lowercase()))
+        };
+        match self {
+            Self::Any => true,
+            Self::Product(want) => product == Some(want),
+            Self::Maker(want) => maker == Some(want),
+            Self::OneOf(list) => list.iter().any(|want| same(product, want)),
+            Self::Has(list) => list.iter().any(|want| has(want)),
+            Self::Without(text) => product.is_some() && !has(text),
+            Self::Both(by, want) => same(maker, by) && same(product, want),
+            Self::NoMaker(want) => {
+                same(product, want) && maker.is_none_or(|maker| maker.trim().is_empty())
+            }
+        }
+    }
 }
 
 /// 報告 ID 與規格列出的長度範圍（含報告 ID）；規格沒有列長度時為 `None`。
@@ -41,6 +79,12 @@ pub struct Declared {
     pub id: u8,
     /// 長度範圍
     pub len: Option<(u16, u16)>,
+}
+
+/// 剛好這個長度。
+#[must_use]
+pub const fn exactly(len: u16) -> Option<(u16, u16)> {
+    Some((len, len))
 }
 
 /// 要開啟的集合。
@@ -53,6 +97,11 @@ pub struct Spot {
     output: Option<Declared>,
     input: Option<Declared>,
     feature: Option<Declared>,
+    /// 不論報告 ID，輸入、輸出、feature 必須剛好是這些長度（`0` 為沒有這種報告）
+    lens: [Option<u16>; 3],
+    bus: Option<Bus>,
+    /// 不得是這些 usage
+    not_usages: &'static [u16],
 }
 
 impl Spot {
@@ -67,6 +116,9 @@ impl Spot {
             output: None,
             input: None,
             feature: None,
+            lens: [None; 3],
+            bus: None,
+            not_usages: &[],
         }
     }
 
@@ -139,6 +191,41 @@ impl Spot {
         self
     }
 
+    /// 輸入報告剛好這麼長；`0` 為不得有輸入報告。
+    #[must_use]
+    pub const fn in_len(mut self, len: u16) -> Self {
+        self.lens[0] = Some(len);
+        self
+    }
+
+    /// 輸出報告剛好這麼長；`0` 為不得有輸出報告。
+    #[must_use]
+    pub const fn out_len(mut self, len: u16) -> Self {
+        self.lens[1] = Some(len);
+        self
+    }
+
+    /// feature 報告剛好這麼長；`0` 為不得有 feature 報告。
+    #[must_use]
+    pub const fn feat_len(mut self, len: u16) -> Self {
+        self.lens[2] = Some(len);
+        self
+    }
+
+    /// 限定連線方式。
+    #[must_use]
+    pub const fn over(mut self, bus: Bus) -> Self {
+        self.bus = Some(bus);
+        self
+    }
+
+    /// 排除這些 usage。
+    #[must_use]
+    pub const fn not(mut self, usages: &'static [u16]) -> Self {
+        self.not_usages = usages;
+        self
+    }
+
     /// 這個集合是否相符。
     #[must_use]
     pub fn matches(&self, hid: &HidInterface) -> bool {
@@ -146,7 +233,16 @@ impl Spot {
         // 系統鍵盤與滑鼠集合只有在對照表明確寫出時才會用到
         let system_ok =
             !hid.is_system_input() || (self.page.0 == 0x0001 && self.usage == Some(hid.usage));
-        (self.page.0..=self.page.1).contains(&hid.usage_page)
+        let have = [hid.input_len, hid.output_len, hid.feature_len];
+        let lens_ok = self
+            .lens
+            .iter()
+            .zip(have)
+            .all(|(want, have)| want.is_none_or(|want| want == have));
+        lens_ok
+            && self.bus.is_none_or(|bus| bus == hid.bus)
+            && !self.not_usages.contains(&hid.usage)
+            && (self.page.0..=self.page.1).contains(&hid.usage_page)
             && self.usage.is_none_or(|usage| usage == hid.usage)
             && same(self.number, hid.number)
             && same(self.collection, hid.collection)
@@ -168,6 +264,12 @@ fn declares(want: Option<Declared>, ids: &[u8], len: u16) -> bool {
 pub enum Place {
     /// 恰好一個集合；有兩個以上相符時不詢問
     One(Spot),
+    /// 先找第一種；完全沒有時才接受恰好一個第二種
+    Prefer(Spot, Spot),
+    /// 查詢與回覆分屬兩個集合（可以是同一個），各自必須恰好一個
+    Pair(Spot, Spot),
+    /// 同一部裝置還必須有其他幾個集合，才能確認是哪一種產品
+    Among(Spot, &'static [Spot]),
     /// Logitech `HID++`：短訊息與長訊息分屬兩個集合
     Hidpp(hidpp::Pages),
 }
@@ -197,6 +299,8 @@ pub enum Protocol {
     Pad(controllers::Style),
     /// 其他耳機品牌
     Headset(headsets::Style),
+    /// 滑鼠與鍵盤
+    Odm(odm::Style),
 }
 
 /// 對照表的一項。
@@ -222,6 +326,8 @@ pub struct Entry {
     pub evidence: BatteryEvidence,
     /// 規格標明未測試、互相矛盾，或查詢與設定共用同一個指令
     pub untested: bool,
+    /// 規格要求預設關閉，即使只是被動收資料
+    pub held: bool,
     /// 協定
     pub protocol: Protocol,
 }
@@ -247,6 +353,7 @@ impl Entry {
             text: Text::Any,
             evidence: BatteryEvidence::Independent,
             untested: false,
+            held: false,
             protocol,
         }
     }
@@ -272,6 +379,13 @@ impl Entry {
         self
     }
 
+    /// 規格要求預設關閉。
+    #[must_use]
+    pub const fn held(mut self) -> Self {
+        self.held = true;
+        self
+    }
+
     /// 必須相符的裝置字串。
     #[must_use]
     pub const fn text(mut self, text: Text) -> Self {
@@ -283,7 +397,8 @@ impl Entry {
     /// 只被動收資料的裝置不送出任何東西，不受此限制。
     #[must_use]
     pub fn needs_opt_in(&self) -> bool {
-        !self.is_passive() && (self.untested || self.evidence == BatteryEvidence::Observed)
+        self.held
+            || (!self.is_passive() && (self.untested || self.evidence == BatteryEvidence::Observed))
     }
 
     /// 是否只聽不問。
@@ -293,6 +408,7 @@ impl Entry {
             Protocol::Sony(style) => style.is_passive(),
             Protocol::Pad(style) => style.is_passive(),
             Protocol::Headset(style) => style.is_passive(),
+            Protocol::Odm(style) => matches!(style.access(), Access::Listen | Access::Standby),
             _ => false,
         }
     }
@@ -305,8 +421,23 @@ impl Entry {
             | Protocol::Headset(headsets::Style::JblQuantum) => Access::FeatureOnly,
             Protocol::Sony(style) => style.access(try_unverified),
             Protocol::Pad(controllers::Style::SteamReceiver) => Access::Standby,
+            Protocol::Odm(style) => style.access(),
             _ if self.is_passive() => Access::Listen,
             _ => Access::Converse,
+        }
+    }
+
+    /// 兩輪之間是否保持開啟，由系統佇列留住裝置主動送出的報告。
+    pub(crate) const fn stays_open(&self, try_unverified: bool) -> bool {
+        matches!(self.access(try_unverified), Access::Standby)
+            || matches!(self.protocol, Protocol::Odm(style) if style.waits_for_events())
+    }
+
+    /// 沒有新報告是否代表電量沒有改變；定時送出的裝置安靜下來則是睡著了。
+    pub(crate) const fn quiet_means_unchanged(&self) -> bool {
+        match self.protocol {
+            Protocol::Odm(style) => style.waits_for_events() || style.reports_changes_only(),
+            _ => true,
         }
     }
 
@@ -317,6 +448,8 @@ impl Entry {
             Protocol::Pad(controllers::Style::SteamReceiver) => 5 * 60_000,
             // 只在電量改變時送出，約每小時一次
             Protocol::Sony(sony::Style::Pulse3d) => 2 * 60 * 60_000,
+            // 鍵盤查詢會重設睡眠計時，平時只聽事件
+            Protocol::Odm(style) if style.waits_for_events() => 12 * 60 * 60_000,
             _ => 30 * 60_000,
         }
     }
@@ -329,25 +462,40 @@ impl Entry {
         }
     }
 
-    /// USB 字串是否相符；需要比對而讀不到字串時不相符。
-    fn text_matches(&self, hid: &HidInterface) -> bool {
-        match self.text {
-            Text::Any => true,
-            Text::Product(want) => hid.product_text.as_deref() == Some(want),
-            Text::Maker(want) => hid.maker_text.as_deref() == Some(want),
-        }
-    }
-
     /// 在同一部實體裝置的集合中找出要開啟的那些；找不到或有歧義時為 `None`。
     pub(crate) fn locate(&self, group: &[(usize, &HidInterface)]) -> Option<Vec<usize>> {
         let candidates = group.iter().filter(|(_, hid)| {
-            hid.vendor == self.vendor && hid.product == self.product && self.text_matches(hid)
+            hid.vendor == self.vendor && hid.product == self.product && self.text.matches(hid)
         });
+        let hits = |spot: Spot| -> Vec<usize> {
+            let matching = candidates.clone().filter(|(_, hid)| spot.matches(hid));
+            matching.map(|(index, _)| *index).collect()
+        };
+        let only = |spot: Spot| match hits(spot)[..] {
+            [index] => Some(index),
+            _ => None,
+        };
         match self.place {
-            Place::One(spot) => {
-                let mut hits = candidates.filter(|(_, hid)| spot.matches(hid));
-                let (index, _) = hits.next()?;
-                hits.next().is_none().then(|| vec![*index])
+            Place::One(spot) => only(spot).map(|index| vec![index]),
+            Place::Prefer(first, second) => {
+                let spot = if hits(first).is_empty() {
+                    second
+                } else {
+                    first
+                };
+                only(spot).map(|index| vec![index])
+            }
+            Place::Pair(ask, answer) => {
+                let (ask, answer) = (only(ask)?, only(answer)?);
+                Some(if ask == answer {
+                    vec![ask]
+                } else {
+                    vec![ask, answer]
+                })
+            }
+            Place::Among(spot, others) => {
+                let complete = others.iter().all(|other| !hits(*other).is_empty());
+                only(spot).filter(|_| complete).map(|index| vec![index])
             }
             Place::Hidpp(pages) => pages.locate(candidates.copied()),
         }
@@ -368,6 +516,7 @@ impl Entry {
             Protocol::Astro(style) => alone(astro::read(style, link)),
             Protocol::Pad(style) => alone(controllers::read(style, link)),
             Protocol::Headset(style) => alone(headsets::read(style, link)),
+            Protocol::Odm(style) => odm::read(style, link, scene),
         }
     }
 }
@@ -380,6 +529,12 @@ pub struct Scene<'a> {
     pub bus: Bus,
     /// 裝置宣告的輸出報告 ID
     pub output_ids: &'a [u8],
+    /// 裝置宣告的 feature 報告 ID
+    pub feature_ids: &'a [u8],
+    /// 這條通道剛開啟，佇列裡還沒有累積報告
+    pub fresh: bool,
+    /// 上一次讀到的電量
+    pub last: Option<u8>,
     /// 使用者是否允許未實測的查詢
     pub try_unverified: bool,
 }
@@ -397,6 +552,7 @@ static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         astro::entries(),
         controllers::entries(),
         headsets::entries(),
+        odm::entries(),
     ]
     .concat()
 });
@@ -491,7 +647,12 @@ mod tests {
         ] {
             assert!(!is_listed(0x35BB, product), "35BB:{product:04X}");
         }
-        assert!(entries().iter().all(|e| e.vendor != 0x045E));
+        // Xbox 手把由系統提供；微軟只列入一款滑鼠
+        assert!(
+            entries()
+                .iter()
+                .all(|e| e.vendor != 0x045E || e.product == 0x07B2)
+        );
     }
 
     #[test]
@@ -528,11 +689,60 @@ mod tests {
             unreachable!()
         };
         let mut hid = interface(entry.vendor, entry.product, 0, 0);
-        assert!(!entry.text_matches(&hid), "讀不到字串就不問");
+        assert!(!entry.text.matches(&hid), "讀不到字串就不問");
         hid.product_text = Some(format!("{want}2"));
-        assert!(!entry.text_matches(&hid));
+        assert!(!entry.text.matches(&hid));
         hid.product_text = Some(want.to_string());
-        assert!(entry.text_matches(&hid));
+        assert!(entry.text.matches(&hid));
+    }
+
+    #[test]
+    fn other_text_conditions_never_match_an_unreadable_string() {
+        let conditions = [
+            Text::OneOf(&["ml7", "Pad"]),
+            Text::Has(&["L7"]),
+            Text::Without("SE"),
+            Text::Both("maker", "ML7"),
+            Text::NoMaker("ML7"),
+        ];
+        let mut hid = interface(1, 2, 0, 0);
+        assert!(conditions.iter().all(|text| !text.matches(&hid)));
+        hid.product_text = Some("ML7 ".to_string());
+        let got = conditions.map(|text| text.matches(&hid));
+        assert_eq!(got, [true, true, true, false, true]);
+        hid.maker_text = Some("Maker".to_string());
+        hid.product_text = Some("ML7 SE".to_string());
+        let got = conditions.map(|text| text.matches(&hid));
+        assert_eq!(got, [false, true, false, false, false]);
+    }
+
+    #[test]
+    fn lengths_bus_and_collection_pairs() {
+        let spot = Spot::exact(0xFF00, 2)
+            .feat_len(0)
+            .out_len(19)
+            .over(Bus::Usb);
+        let mut hid = interface(1, 2, 0xFF00, 2);
+        hid.output_len = 19;
+        assert!(spot.matches(&hid));
+        hid.feature_len = 9;
+        assert!(!spot.matches(&hid));
+        hid.feature_len = 0;
+        hid.bus = Bus::Bluetooth;
+        assert!(!spot.matches(&hid));
+
+        let mut entry = entries()[0];
+        (entry.vendor, entry.product, entry.text) = (1, 2, Text::Any);
+        let (ask, answer) = (interface(1, 2, 0xFF02, 2), interface(1, 2, 0xFF02, 3));
+        entry.place = Place::Pair(Spot::exact(0xFF02, 2), Spot::exact(0xFF02, 3));
+        assert_eq!(entry.locate(&[(5, &ask), (6, &answer)]), Some(vec![5, 6]));
+        assert_eq!(entry.locate(&[(5, &ask)]), None);
+        entry.place = Place::Prefer(Spot::exact(0xFF02, 3), Spot::exact(0xFF02, 2));
+        assert_eq!(entry.locate(&[(5, &ask), (6, &answer)]), Some(vec![6]));
+        assert_eq!(entry.locate(&[(5, &ask)]), Some(vec![5]));
+        // 首選有兩個時不得改用次選
+        let twins = [(5, &ask), (6, &answer), (7, &answer)];
+        assert_eq!(entry.locate(&twins), None);
     }
 
     #[test]
@@ -550,13 +760,24 @@ mod tests {
         let mut table: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
         for e in entries() {
             let row = table.entry(e.brand).or_default();
-            if e.is_passive() {
-                row.1 += 1;
-            } else if e.needs_opt_in() {
+            if e.needs_opt_in() {
                 row.2 += 1;
+            } else if e.is_passive() {
+                row.1 += 1;
             } else {
                 row.0 += 1;
             }
+        }
+        for e in entries() {
+            let mark = match (e.is_passive(), e.needs_opt_in()) {
+                (_, true) => "開關",
+                (true, _) => "被動",
+                _ => "詢問",
+            };
+            println!(
+                "ID {:04X}:{:04X} {mark} {} {}",
+                e.vendor, e.product, e.brand, e.name
+            );
         }
         for (brand, (on, passive, opt_in)) in &table {
             println!("{brand}: 預設詢問 {on}、被動 {passive}、需開啟 {opt_in}");

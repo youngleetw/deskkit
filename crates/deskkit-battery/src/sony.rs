@@ -5,7 +5,7 @@ use deskkit_common::WirelessDeviceKind::{Gamepad, Headset};
 
 use crate::engine::Access;
 use crate::interface::Bus;
-use crate::link::{Link, LinkResult, ask, byte, sum, wait_for};
+use crate::link::{Link, LinkResult, ask, byte, latest, sum, wait_for};
 use crate::reading::{Reading, State, part};
 use crate::registry::{Entry, Place, Protocol, Scene, Spot};
 
@@ -65,22 +65,6 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
         }
         Style::InzoneHeadset => inzone(link, headset_values)?,
     })
-}
-
-/// 佇列中最後一份符合的報告。
-fn latest<T>(
-    link: &mut dyn Link,
-    mut accept: impl FnMut(&[u8]) -> Option<T>,
-) -> LinkResult<Option<T>> {
-    let mut last = None;
-    // 核心佇列最多 512 份，這裡只防止裝置送得比讀取快
-    for _ in 0..2_048 {
-        match link.receive(0)? {
-            Some(report) => last = accept(&report).or(last),
-            None => break,
-        }
-    }
-    Ok(last)
 }
 
 /// 完整報告中的電源位元組與下一個位元組。

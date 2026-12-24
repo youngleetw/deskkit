@@ -181,6 +181,9 @@ pub fn read_entry(
         entry,
         bus,
         output_ids,
+        feature_ids: &[],
+        fresh: true,
+        last: None,
         try_unverified: true,
     };
     entry.read(link, &scene).expect("收發失敗")

@@ -78,6 +78,22 @@ pub fn drain(link: &mut dyn Link) -> LinkResult<()> {
     Ok(())
 }
 
+/// 佇列中最後一份符合的報告，不等待。
+pub fn latest<T>(
+    link: &mut dyn Link,
+    mut accept: impl FnMut(&[u8]) -> Option<T>,
+) -> LinkResult<Option<T>> {
+    let mut last = None;
+    // 核心佇列最多 512 份，這裡只防止裝置送得比讀取快
+    for _ in 0..2_048 {
+        match link.receive(0)? {
+            Some(report) => last = accept(&report).or(last),
+            None => break,
+        }
+    }
+    Ok(last)
+}
+
 /// 在時間內等第一份符合的報告，其餘略過。
 pub fn wait_for<T>(
     link: &mut dyn Link,
