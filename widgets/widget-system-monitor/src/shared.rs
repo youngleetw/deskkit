@@ -361,7 +361,7 @@ fn fact_groups(facts: Vec<Fact>) -> Vec<Vec<Fact>> {
     let (system, now): (Vec<Fact>, Vec<Fact>) = rest.into_iter().partition(|(label, _)| {
         matches!(
             *label,
-            "邏輯處理器" | "處理序" | "執行緒" | "系統核心" | "分頁檔" | "總量" | "型號"
+            "邏輯核心" | "處理序" | "執行緒" | "系統核心" | "分頁檔" | "總量" | "型號"
         )
     });
     [now, over_time, system]

@@ -310,11 +310,11 @@ impl Overview {
     fn cpu_metric(&self) -> Option<Metric<'_>> {
         let cpu = self.cpu.as_ref()?;
         let speed = clock(cpu.mhz).filter(|_| self.show_freq);
-        let count = (cpu.cores > 0).then(|| format!("{} 個邏輯處理器", cpu.cores));
+        let count = (cpu.cores > 0).then(|| format!("{} 個邏輯核心", cpu.cores));
         let mut facts: Vec<Fact> = Vec::with_capacity(2);
         facts.extend(speed.clone().map(|v| ("時脈", v)));
         if cpu.cores > 0 {
-            facts.push(("邏輯處理器", cpu.cores.to_string()));
+            facts.push(("邏輯核心", cpu.cores.to_string()));
         }
         Some(Metric {
             name: "CPU",
@@ -514,12 +514,11 @@ impl Overview {
         }
     }
 
-    /// 只有名稱的小圓環：數值寫在旁邊或下方。
-    fn named_ring(&self, m: &Metric, diameter: f32) -> UiNode {
-        ring("", m.pct, m.name.to_string(), self.levels().color(m.pct))
+    /// 小圓環，中央為數值或名稱。線細一些，文字與圓環之間至少留 3 DIP。
+    fn valued_ring(&self, m: &Metric, content: String, diameter: f32) -> UiNode {
+        ring("", m.pct, content, self.levels().color(m.pct))
             .with_value_font_size(FONT_CAPTION_MIN_DIP)
-            // 線細一些，三個字母才不會碰到圓環
-            .with_stroke_width(if diameter < 40.0 { 3.0 } else { 4.0 })
+            .with_stroke_width(3.0)
             .with_width(diameter)
     }
 
@@ -532,9 +531,13 @@ impl Overview {
                 ChartStyle::Rings => vec![
                     row(
                         0.0,
-                        vec![UiNode::Spacer, self.named_ring(m, 42.0), UiNode::Spacer],
+                        vec![
+                            UiNode::Spacer,
+                            self.valued_ring(m, percent(m.pct), 48.0),
+                            UiNode::Spacer,
+                        ],
                     ),
-                    value,
+                    name,
                 ],
                 ChartStyle::Bars => vec![name, value, self.metric_bar(m)],
                 ChartStyle::Trend => vec![name, value],
@@ -566,13 +569,10 @@ impl Overview {
                 let rings = metrics
                     .iter()
                     .map(|m| {
-                        let value = centered(
-                            percent(m.pct),
-                            LABEL_SIZE,
-                            600,
-                            self.levels().text_color(m.pct),
-                        );
-                        fixed_column(36.0, 1.0, vec![self.named_ring(m, 36.0), value])
+                        // 圓環內徑放不下「100%」：只寫數字，圓環本身就是百分比
+                        let value = format!("{:.0}", m.pct);
+                        let name = centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary);
+                        fixed_column(36.0, 1.0, vec![self.valued_ring(m, value, 36.0), name])
                     })
                     .collect();
                 let mut children = spread(rings);
@@ -627,14 +627,14 @@ impl Overview {
 
     /// 2×2 圓環：每項一列，小圓環裡寫名稱、右側為數值。
     fn small_rings(&self, metrics: &[Metric]) -> UiNode {
-        let diameter = if metrics.len() > 2 { 38.0 } else { 50.0 };
+        let diameter = if metrics.len() > 2 { 42.0 } else { 50.0 };
         let rows = metrics
             .iter()
             .map(|m| {
                 row(
                     0.0,
                     vec![
-                        self.named_ring(m, diameter),
+                        self.valued_ring(m, m.name.to_string(), diameter),
                         UiNode::Spacer,
                         number(percent(m.pct), 22.0, 600, self.levels().text_color(m.pct)),
                     ],
@@ -950,14 +950,12 @@ impl Overview {
         out
     }
 
-    /// 6×4 圓環：每項一整欄，由上而下為圓環、細節、走勢與最耗的程式。
+    /// 6×4 圓環：每項一整欄，由上而下為圓環、細節、走勢與最耗的程式（顯示卡為引擎）。
     fn wide_rings(&self, metrics: &[Metric]) -> UiNode {
         let slots = visible_slots(WidgetSize::Small2x2);
         let mut columns = Vec::with_capacity(5);
         for m in metrics {
             m.history.show_last(slots);
-            let mut facts = m.facts.clone();
-            facts.push(("峰值", percent(m.history.peak())));
             let color = self.levels().color(m.pct);
             let mut blocks = vec![
                 stack(
@@ -974,24 +972,20 @@ impl Overview {
                         ),
                     ],
                 ),
-                stack(1.0, fact_rows(facts)),
-                plain_trend("", m.history, color),
+                stack(1.0, fact_rows(m.facts.clone())),
+                trend_block("", m.history, color, 2),
             ];
             match m.name {
                 "CPU" => blocks.extend(self.top(SortBy::Cpu, 2, Shape::Names)),
                 "RAM" => blocks.extend(self.top(SortBy::Memory, 2, Shape::Names)),
-                _ => blocks.extend(self.ranking.counts().map(|(processes, threads)| {
-                    let mut lines = vec![section(HEADING)];
-                    lines.extend(fact_rows(vec![("處理序", processes), ("執行緒", threads)]));
-                    stack(2.0, lines)
-                })),
+                _ => blocks.extend(self.busiest_engines(2)),
             }
             if !columns.is_empty() {
                 columns.push(UiNode::v_divider());
             }
             columns.push(section_column(blocks).with_flex_share(1.0));
         }
-        split_card(14.0, columns)
+        card(8.0, vec![self.heading_row(), row(14.0, columns)])
     }
 
     /// 6×4 橫條：左欄為三項用量與各自的細節，右欄為兩份排行。
@@ -1048,7 +1042,7 @@ impl Overview {
                 let mut facts: Vec<Fact> = m
                     .facts
                     .iter()
-                    .filter(|(label, _)| matches!(*label, "邏輯處理器" | "型號" | "可用"))
+                    .filter(|(label, _)| matches!(*label, "邏輯核心" | "型號" | "可用"))
                     .cloned()
                     .collect();
                 facts.extend(Self::trend_facts(m));
@@ -1169,6 +1163,17 @@ impl Overview {
         Some(stack(2.0, lines))
     }
 
+    /// 窄欄的引擎清單：橫條太短看不出比例，只寫數值。
+    fn busiest_engines(&self, count: usize) -> Option<UiNode> {
+        self.engines_drawn.set(true);
+        let mut lines = engine_rows(&self.engines, count);
+        if lines.is_empty() {
+            return None;
+        }
+        lines.insert(0, section("引擎"));
+        Some(stack(2.0, lines))
+    }
+
     /// 視訊記憶體的走勢；只有顯示卡，而且知道總容量時才有。
     fn vram_trend(&self, m: &Metric) -> Option<(&History, SemanticColor)> {
         let gpu = self.gpu.as_ref().filter(|_| m.name == "GPU")?;
@@ -1191,12 +1196,7 @@ impl Overview {
         }
         blocks.push(stack(2.0, fact_rows(facts)));
         if m.name == "GPU" {
-            // 窄欄的橫條太短，看不出比例：引擎只寫數值
-            self.engines_drawn.set(true);
-            let engines = engine_rows(&self.engines, 3);
-            if !engines.is_empty() {
-                blocks.push(stack(2.0, engines));
-            }
+            blocks.extend(self.busiest_engines(2));
         } else {
             blocks.extend(self.related(m, 2, Shape::Names));
         }
