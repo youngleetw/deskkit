@@ -11,7 +11,8 @@ const NOW_MS: u64 = NOW_S * 1_000;
 const HOUR: u64 = 3_600;
 const DAY: u64 = 86_400;
 
-const ALL_SIZES: [WidgetSize; 4] = [
+/// 有名稱列與更新按鈕、版面相近的四種尺寸；1×2、2×1 與 2×4 另有各自的測試。
+const CARDS: [WidgetSize; 4] = [
     WidgetSize::Small2x2,
     WidgetSize::Medium4x2,
     WidgetSize::Large4x4,
@@ -46,7 +47,10 @@ fn flat_for(w: &AiUsageWidget, size: WidgetSize) -> Vec<FlatUiNode> {
 fn texts(flat: &[FlatUiNode]) -> Vec<String> {
     flat.iter()
         .filter_map(|n| match &n.kind {
-            FlatNodeKind::Text { content, .. } => Some(content.replace('\u{200a}', " ")),
+            FlatNodeKind::Text { content, .. } => {
+                let content = content.trim_start_matches("[center]");
+                Some(content.replace('\u{200a}', " "))
+            }
             _ => None,
         })
         .collect()
@@ -223,7 +227,7 @@ fn hostile_wire_is_contained() {
     assert_eq!(usage(&w, "claude").quotas.len(), 8);
     assert_eq!(shown(&w, "codex"), Shown::NoData);
     assert_eq!(w.usage.updated_s, None);
-    for size in ALL_SIZES {
+    for size in WidgetSize::ALL {
         let flat = flat_for(&w, size);
         assert!(texts(&flat).iter().all(|t| !t.contains('[')), "{size:?}");
     }
@@ -244,7 +248,7 @@ fn failed_update_keeps_last_official_values_and_says_so() {
     ));
     // 未登入的服務之後狀態不明：不會變成有資料
     assert_eq!(shown(&w, "claude"), Shown::Failed);
-    for size in ALL_SIZES {
+    for size in CARDS {
         let flat = flat_for(&w, size);
         assert!(has_text(&flat, "剩 58%"), "{size:?}");
         assert!(has_text(&flat, "上次結果"), "{size:?}: {:?}", texts(&flat));
@@ -289,7 +293,7 @@ fn reset_countdowns() {
 
 // ---- 卡面 ----
 
-/// 4×4 與設計圖相同的資料：區塊順序、名稱、方案、額度名稱、百分比、重置倒數與頁尾。
+/// 4×4 與設計圖相同的資料：最上方是剩餘最少的一項，其餘與設計圖相同——區塊順序、名稱、方案、額度名稱、百分比、重置倒數與頁尾。
 #[test]
 fn large_card_matches_the_reference_content() {
     use SemanticColor::{Accent, Coral, Teal, Warning};
@@ -297,6 +301,10 @@ fn large_card_matches_the_reference_content() {
     configure(&mut w, "show_openrouter = false");
     let flat = flat_for(&w, WidgetSize::Large4x4);
     let expected = [
+        "剩餘最少",
+        "Claude 每週",
+        "12/31 10:20 重置",
+        "剩 18%",
         "Google Antigravity",
         "Google AI Pro",
         "Gemini · 每週",
@@ -334,7 +342,7 @@ fn large_card_matches_the_reference_content() {
         .iter()
         .filter(|n| matches!(n.kind, FlatNodeKind::Divider { .. }))
         .count();
-    assert_eq!(dividers, 2);
+    assert_eq!(dividers, 3);
 }
 
 /// 服務拒絕連線：保留上一次的數值並寫明原因；恢復後標示消失。
@@ -347,12 +355,12 @@ fn refused_connection_is_named_on_the_card() {
     let marked = |w: &AiUsageWidget, size, mark: &str| {
         texts(&flat_for(w, size)).iter().any(|t| t.contains(mark))
     };
-    for size in ALL_SIZES {
+    for size in CARDS {
         assert!(has_text(&flat_for(&w, size), "剩 58%"), "{size:?}");
         assert!(marked(&w, size, "服務拒絕連線"), "{size:?}");
     }
     configure(&mut w, &codex_only());
-    for size in ALL_SIZES {
+    for size in CARDS {
         assert!(!marked(&w, size, "服務拒絕連線"), "{size:?}");
         assert!(!marked(&w, size, "上次結果"), "{size:?}");
     }
@@ -371,7 +379,7 @@ fn states_without_data_are_finished_at_every_size() {
         ("ok", "refused", "服務拒絕連線", Some("fetch_now")),
     ] {
         let w = widget(&all_with_status(host, status));
-        for size in ALL_SIZES {
+        for size in CARDS {
             let flat = flat_for(&w, size);
             assert_eq!(count(&flat, headline), 1, "{size:?} {status}");
             assert!(
@@ -388,7 +396,11 @@ fn states_without_data_are_finished_at_every_size() {
             let found = buttons(&flat);
             match action {
                 Some(id) => assert!(found.iter().any(|(a, _)| a == id), "{size:?} {found:?}"),
-                None => assert!(found.iter().all(|(a, _)| a == "next_provider")),
+                None => assert!(
+                    found
+                        .iter()
+                        .all(|(a, _)| matches!(a.as_str(), "next_provider" | "fetch_now"))
+                ),
             }
             if status == "signed_out" {
                 // 不逐一列出服務，只有一個「新增帳號」鈕
@@ -417,10 +429,14 @@ fn signed_out_services_leave_the_card() {
     let mut w = widget(&format!(
         "ai_live_state = v2|ok|{NOW_S}|codex;signed_out;|claude;ok;;,18000,42,|gemini;signed_out;|openrouter;signed_out;"
     ));
-    for size in ALL_SIZES {
+    for size in CARDS {
         let flat = flat_for(&w, size);
         assert!(has_text(&flat, "剩 58%"), "{size:?}");
-        assert_eq!(bars(&flat).len(), 1, "{size:?}");
+        assert!(
+            !texts(&flat)
+                .iter()
+                .any(|t| t.contains("ChatGPT") || t.contains("登入"))
+        );
         let found = buttons(&flat);
         assert!(found.iter().all(|(a, _)| a == "fetch_now"), "{found:?}");
     }
@@ -463,7 +479,7 @@ fn services_without_a_result_share_one_quiet_row() {
         ("ok", "error", "unknown", "Claude 訂閱,OpenRouter", "無資料"),
     ] {
         let w = widget(&wire(host, claude, openrouter));
-        for size in &ALL_SIZES[1..] {
+        for size in &CARDS[1..] {
             let flat = flat_for(&w, *size);
             // 只有一個服務時寫出名稱；多個時只有圖示，名稱留給朗讀
             let spoken: Vec<&str> = flat
@@ -472,7 +488,6 @@ fn services_without_a_result_share_one_quiet_row() {
                 .collect();
             assert!(name.split(',').all(|n| spoken.contains(&n)), "{spoken:?}");
             assert_eq!(count(&flat, state), 1, "{size:?}");
-            assert_eq!(bars(&flat).len(), 1);
         }
     }
 }
@@ -497,7 +512,12 @@ fn nothing_is_dropped_without_saying_so() {
         ),
         (
             WidgetSize::XLarge6x4,
-            ["Antigravity", "Claude", "ChatGPT", "OpenRouter"],
+            [
+                "Google Antigravity",
+                "Claude 訂閱（Pro/Max）",
+                "ChatGPT / Codex 訂閱",
+                "OpenRouter",
+            ],
         ),
     ] {
         let flat = flat_for(&w, size);
@@ -513,7 +533,9 @@ fn nothing_is_dropped_without_saying_so() {
                     .ok()
             })
             .sum();
-        assert_eq!(bars(&flat).len() + hidden, 13, "{size:?}");
+        // 6×4 右欄另外標出剩餘最少的一項
+        let extra = usize::from(size == WidgetSize::XLarge6x4);
+        assert_eq!(bars(&flat).len() - extra + hidden, 13, "{size:?}");
         // 收起的是剩餘最多的：最緊的一項（已用 63%）一定看得到
         assert!(has_text(&flat, "剩 37%"), "{size:?}");
     }
@@ -560,7 +582,7 @@ fn small_card_picks_the_tightest_window_of_each_group() {
 fn metric_mode_used_applies_everywhere() {
     let mut w = widget(&reference());
     configure(&mut w, "metric_mode = used");
-    for size in ALL_SIZES {
+    for size in CARDS {
         let flat = flat_for(&w, size);
         assert!(texts(&flat).iter().all(|t| !t.contains('剩')), "{size:?}");
         assert!(texts(&flat).iter().any(|t| t.starts_with("已用 ")));
@@ -596,7 +618,7 @@ fn text_is_never_smaller_than_the_minimum() {
         all_with_status("ok", "signed_out"),
     ] {
         let w = widget(&config);
-        for card in ALL_SIZES {
+        for card in WidgetSize::ALL {
             for node in flat_for(&w, card) {
                 if let FlatNodeKind::Text { content, size, .. } = &node.kind {
                     assert!(*size >= FONT_CAPTION_MIN_DIP, "{card:?} {content}: {size}");
@@ -619,7 +641,6 @@ fn every_quota_is_read_as_one_sentence() {
         spoken.contains(&"Claude 訂閱 每週 剩 18% 1 天 17 小時後重置"),
         "{spoken:?}"
     );
-    assert!(spoken.contains(&"重新整理用量"));
     assert!(
         spoken
             .iter()
@@ -633,142 +654,6 @@ fn every_quota_is_read_as_one_sentence() {
     );
 }
 
-/// 6×4：兩個群組、各有相同時段的服務一欄一個群組，不論旁邊有幾個服務；朗讀時仍說出群組。
-#[test]
-fn paired_groups_share_rows_on_the_wide_card() {
-    let at = NOW_S + DAY;
-    let mut wire = format!(
-        "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,7,{at};Gemini,18000,30,{at};\
-         Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
-    );
-    let mut flat = Vec::new();
-    for id in ["claude", "codex", "openrouter"] {
-        let _ = write!(wire, "|{id};ok;;,18000,10,{at};,604800,20,{at}");
-        flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
-        for name in ["Gemini", "Claude/GPT"] {
-            assert_eq!(count(&flat, name), 1, "{id}");
-        }
-        assert!(!texts(&flat).iter().any(|t| t.contains("Gemini\u{200a}")));
-    }
-    let spoken: Vec<&str> = flat
-        .iter()
-        .filter_map(|n| n.accessible_label.as_deref())
-        .collect();
-    for start in [
-        "Google Antigravity Gemini 每週 剩 93%",
-        "Google Antigravity Claude/GPT 每週 剩 58%",
-        "Google Antigravity Gemini 5 小時 剩 70%",
-        "Google Antigravity Claude/GPT 5 小時 剩 100%",
-    ] {
-        assert!(spoken.iter().any(|s| s.starts_with(start)), "{spoken:?}");
-    }
-}
-
-/// 6×4 兩、三個服務：左右兩欄的額度都緊接在服務名稱下方，距離相同；各列額度的間距一致，
-/// 剩餘的高度都留在底部，兩欄的百分比一樣大。
-#[test]
-fn both_columns_start_right_under_the_service_name() {
-    let at = NOW_S + DAY;
-    let mut wire = format!(
-        "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,93,{at};Gemini,18000,0,{at};\
-         Claude/GPT,604800,85,{at};Claude/GPT,18000,0,{at}"
-    );
-    for id in ["claude", "codex"] {
-        let _ = write!(wire, "|{id};ok;;,18000,0,{at};,604800,20,{at}");
-        let flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
-        let node = |id: u32| flat.iter().find(|n| n.id == id);
-        let ancestors = |n: &FlatUiNode| {
-            std::iter::successors(n.parent.and_then(node), |n| n.parent.and_then(node))
-                .map(|n| n.id)
-                .collect::<Vec<_>>()
-        };
-        let is_column = |id: Option<u32>| {
-            id.and_then(node)
-                .is_some_and(|n| matches!(n.kind, FlatNodeKind::VStack))
-        };
-        let icons: Vec<usize> = (0..flat.len())
-            .filter(|&i| !services(&flat[i..=i]).is_empty())
-            .collect();
-        let mut leads = Vec::new();
-        for (nth, &icon) in icons.iter().enumerate() {
-            let end = icons.get(nth + 1).copied().unwrap_or(flat.len());
-            let bars: Vec<usize> = (icon..end)
-                .filter(|&i| matches!(flat[i].kind, FlatNodeKind::RangeBar { .. }))
-                .collect();
-            // 名稱到最後一列額度之間沒有會撐開的空白
-            let last = bars.last().copied().expect("bars");
-            assert!(
-                !flat[icon..last]
-                    .iter()
-                    .any(|n| matches!(n.kind, FlatNodeKind::Spacer) && is_column(n.parent)),
-                "{id}: {nth}"
-            );
-            let shared = |a: usize, b: usize| {
-                let of_b = ancestors(&flat[b]);
-                let common = ancestors(&flat[a]).into_iter().find(|id| of_b.contains(id));
-                common.and_then(node).map_or(0.0, |n| n.style.gap)
-            };
-            leads.push(shared(icon, bars[0]));
-            if nth == 0 {
-                // 兩列額度之間比名稱到額度寬，但不會離得很遠
-                let between = shared(bars[0], last);
-                assert!(between > leads[0] && between <= 16.0, "{between}");
-            }
-        }
-        assert!(leads[0] > 0.0);
-        assert!(
-            leads.iter().all(|gap| (gap - leads[0]).abs() < 0.01),
-            "{leads:?}"
-        );
-        let mut sizes: Vec<f32> = flat
-            .iter()
-            .filter_map(|n| match &n.kind {
-                FlatNodeKind::Text { content, size, .. } if content.contains('%') => Some(*size),
-                _ => None,
-            })
-            .collect();
-        sizes.dedup();
-        assert_eq!(sizes, [18.0], "{id}");
-    }
-}
-
-/// 6×4 四個服務：旁邊的區塊比較高時 `ChatGPT` 的兩項額度上下排列，順序不變。
-#[test]
-fn four_services_fill_the_wide_card() {
-    let at = NOW_S + DAY;
-    let antigravity = format!(
-        "gemini;ok;Pro;Gemini,604800,7,{at};Gemini,18000,30,{at};\
-         Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
-    );
-    let pair = |id: &str| format!("{id};ok;;,18000,42,{at};,604800,29,{at}");
-    let build = |codex: &str| {
-        let wire = format!(
-            "ai_live_state = v2|ok|1|{antigravity}|{}|{codex}|openrouter;ok;;,credits,63,",
-            pair("claude")
-        );
-        flat_for(&widget(&wire), WidgetSize::XLarge6x4)
-    };
-    // 兩項額度：一列一項，各自佔滿整欄的寬度
-    let flat = build(&pair("codex"));
-    let parent = |id: Option<u32>| id.and_then(|id| flat[usize::try_from(id).ok()?].parent);
-    let mut rows: Vec<_> = flat
-        .iter()
-        .filter(|n| matches!(n.kind, FlatNodeKind::RangeBar { .. }))
-        .map(|n| parent(n.parent))
-        .collect();
-    assert_eq!(rows.len(), 9);
-    rows.dedup();
-    // 兩個群組兩列、Claude 兩項並排一列、OpenRouter 一列；ChatGPT 的兩項上下排列
-    assert_eq!(rows.len(), 2 + 1 + 1 + 2);
-    assert_eq!(services(&flat), ["gemini", "codex", "claude", "openrouter"]);
-    // 只有一項額度：位置與兩個群組的並排都不變
-    let flat = build(&format!("codex;ok;;,2592000,12,{at}"));
-    assert_eq!(services(&flat), ["gemini", "codex", "claude", "openrouter"]);
-    for name in ["Gemini", "Claude/GPT"] {
-        assert_eq!(count(&flat, name), 1);
-    }
-}
-
 /// 已登入的服務都設為不顯示時，不會說「請登入帳號」。
 #[test]
 fn hidden_linked_services_are_not_called_signed_out() {
@@ -776,7 +661,7 @@ fn hidden_linked_services_are_not_called_signed_out() {
         "show_codex = false\nai_live_state = v2|ok|{NOW_S}|gemini;signed_out;|claude;signed_out;\
          |codex;ok;;,18000,42,|openrouter;signed_out;"
     );
-    for size in ALL_SIZES {
+    for size in CARDS {
         let flat = flat_for(&widget(&wire), size);
         assert!(!has_text(&flat, "請登入帳號"), "{size:?}");
         assert!(has_text(&flat, "未選擇任何服務"), "{size:?}");
@@ -802,7 +687,8 @@ fn many(n: usize) -> String {
 
 /// 一頁裡看得到的服務（依圖示）。
 fn services(flat: &[FlatUiNode]) -> Vec<&'static str> {
-    flat.iter()
+    let mut found: Vec<&'static str> = flat
+        .iter()
         .filter_map(|n| match &n.kind {
             FlatNodeKind::Image { asset_id, .. } => {
                 let icon = asset_id.strip_prefix("icon:")?.split(':').next()?;
@@ -810,7 +696,11 @@ fn services(flat: &[FlatUiNode]) -> Vec<&'static str> {
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    // 摘要與重置時間表也有圖示：依固定順序，每個服務只算一次
+    found.sort_by_key(|id| data::ai_provider_index(id));
+    found.dedup();
+    found
 }
 
 /// 每個尺寸在 1、2、3、4、6、10 個服務時一頁顯示幾個；翻頁後每個服務都看得到，順序不變。
@@ -826,12 +716,7 @@ fn every_size_pages_through_all_linked_services() {
             let mut seen = Vec::new();
             for _ in 0..n.div_ceil(per_page) {
                 let flat = flat_for(&w, size);
-                let mut page = services(&flat);
-                if size == WidgetSize::XLarge6x4 && n >= 4 {
-                    // 左右對齊的版面逐列排出（左、右、左、右…）；固定順序是先左欄再右欄
-                    let side = |odd: usize| page.iter().copied().skip(odd).step_by(2);
-                    page = side(0).chain(side(1)).collect();
-                }
+                let page = services(&flat);
                 assert!(page.len() <= per_page, "{size:?} {n}: {page:?}");
                 let others = n - page.len();
                 assert_eq!(
@@ -848,7 +733,7 @@ fn every_size_pages_through_all_linked_services() {
             let order: Vec<&str> = PROVIDERS.iter().take(n).map(|p| p.id).collect();
             assert_eq!(seen, order, "{size:?} {n}");
             // 最後一頁之後回到第一頁
-            assert_eq!(services(&flat_for(&w, size))[0], order[0]);
+            assert_eq!(services(&flat_for(&w, size)).first(), order.first());
         }
     }
 }
@@ -875,10 +760,10 @@ fn order_is_stable_and_unknown_services_are_skipped() {
         "ai_live_state = v2|ok|5|poe;ok;;,balance,,,1250,points|future-ai;ok;X;,18000,1,|kimi;signed_out;\
          |copilot;ok;;,2592000,10,|codex;ok;;,18000,1,|;;;|grok",
     );
-    for size in &ALL_SIZES[1..] {
+    for size in &CARDS[1..] {
         let flat = flat_for(&w, *size);
         // Grok 有提到但沒有狀態：是沒有資料的一列
-        assert_eq!(services(&flat), ["codex", "copilot", "poe", "grok"]);
+        assert_eq!(services(&flat), ["codex", "copilot", "grok", "poe"]);
     }
 }
 
@@ -886,7 +771,7 @@ fn order_is_stable_and_unknown_services_are_skipped() {
 #[test]
 fn balances_have_no_bar_and_no_percentage() {
     let w = widget("ai_live_state = v2|ok|5|poe;ok;;,balance,,,1250,points");
-    for size in ALL_SIZES {
+    for size in CARDS {
         let flat = flat_for(&w, size);
         assert!(
             has_text(&flat, "餘額") && has_text(&flat, "1,250 點"),
@@ -971,7 +856,7 @@ fn sync_result_with_unchanged_settings_keeps_the_provider_picked_on_the_card() {
 #[test]
 fn switch_button_only_sits_on_the_small_card() {
     let mut w = widget(&codex_only());
-    for size in ALL_SIZES {
+    for size in CARDS {
         let found = buttons(&flat_for(&w, size));
         assert!(
             found.iter().all(|(a, _)| a != "next_provider"),
@@ -979,7 +864,7 @@ fn switch_button_only_sits_on_the_small_card() {
         );
     }
     let two = widget(&reference());
-    for size in ALL_SIZES {
+    for size in CARDS {
         assert_eq!(
             buttons(&flat_for(&two, size))
                 .iter()
@@ -994,7 +879,8 @@ fn switch_button_only_sits_on_the_small_card() {
         .map(|p| format!("show_{} = false", p.id))
         .collect();
     configure(&mut w, &others.join("\n"));
-    assert_eq!(buttons(&flat_for(&w, WidgetSize::Small2x2)), Vec::new());
+    let only_refresh = [("fetch_now".to_string(), String::new())];
+    assert_eq!(buttons(&flat_for(&w, WidgetSize::Small2x2)), only_refresh);
     assert!(!w.on_action("next_provider"));
     configure(&mut w, "show_codex = false");
     assert!(has_text(
@@ -1122,4 +1008,457 @@ fn manifest_keeps_every_saved_key_and_value() {
         assert!(w.on_init(&format!("sync_interval_min = {minutes}")).is_ok());
         assert_eq!(w.sync_interval_min.to_string(), minutes);
     }
+}
+
+// ---- 1×2、2×1、2×4 ----
+
+/// 1×2 與 2×1 顯示所有服務中剩餘最少的一項，不論 2×2 選的是哪個服務。
+#[test]
+fn slim_cards_show_the_tightest_quota_of_all_services() {
+    let w = widget(&reference());
+    let narrow = flat_for(&w, WidgetSize::Narrow1x2);
+    assert_eq!(services(&narrow), ["claude"]);
+    assert_eq!(texts(&narrow), ["每週", "18%", "剩餘"]);
+    let short = flat_for(&w, WidgetSize::Short2x1);
+    assert_eq!(services(&short), ["claude"]);
+    assert_eq!(texts(&short), ["Claude", "剩 18%", "每週 · 1 天後重置"]);
+    for flat in [&narrow, &short] {
+        assert_eq!(bars(flat), [(0.18, SemanticColor::Warning)]);
+        assert_eq!(buttons(flat), []);
+        let spoken = |n: &FlatUiNode| {
+            let label = n.accessible_label.as_deref().unwrap_or_default();
+            label.starts_with("Claude 訂閱 ") && label.contains("18%") && label.contains("每週")
+        };
+        assert!(flat.iter().any(spoken));
+    }
+    // 有群組的服務：2×1 寫群組，圖示就是服務
+    let w = widget("ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,18000,3,;Claude/GPT,604800,95,");
+    let short = flat_for(&w, WidgetSize::Short2x1);
+    assert_eq!(texts(&short), ["Claude/GPT", "剩 5%", "每週"]);
+}
+
+/// 細長尺寸沒有標題與按鈕，每種狀態都有完整的說法；上次結果與更新中也看得到。
+#[test]
+fn slim_cards_name_every_state() {
+    for (host, status, narrow, short) in [
+        ("ok", "signed_out", "請登入帳號", "請登入帳號"),
+        ("syncing", "unknown", "更新中…", "更新中…"),
+        ("ok", "unknown", "無資料", "無資料"),
+        ("failed", "error", "無法取得用量", "無法取得用量"),
+        ("ok", "refused", "服務拒絕連線", "服務拒絕連線"),
+    ] {
+        let w = widget(&all_with_status(host, status));
+        let flat = flat_for(&w, WidgetSize::Narrow1x2);
+        assert_eq!(texts(&flat).concat(), narrow);
+        assert_eq!(buttons(&flat), []);
+        let flat = flat_for(&w, WidgetSize::Short2x1);
+        assert!(has_text(&flat, short), "{status}");
+        assert_eq!(buttons(&flat), []);
+    }
+    let mut w = widget(&codex_only());
+    configure(&mut w, "ai_live_state = v2|failed||codex;error;");
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        assert!(has_text(&flat_for(&w, size), "上次結果"), "{size:?}");
+    }
+    assert!(w.on_action("fetch_now"));
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        assert!(has_text(&flat_for(&w, size), "更新中…"), "{size:?}");
+    }
+    let none: Vec<String> = PROVIDERS
+        .iter()
+        .map(|p| format!("show_{} = false", p.id))
+        .collect();
+    let flat = flat_for(&widget(&none.join("\n")), WidgetSize::Narrow1x2);
+    assert_eq!(texts(&flat).concat(), "未選擇服務");
+}
+
+/// 只有餘額的服務在 1×2 用短寫，無條件捨去；2×1 寫完整數量。
+#[test]
+fn slim_cards_shorten_large_balances() {
+    for (wire, wanted) in [
+        ("1250,points", "1,250"),
+        ("34900,points", "3.4 萬"),
+        ("999999999,points", "9.9 億"),
+        ("12.5,usd", "$12.50"),
+        ("1234.99,usd", "$1,234"),
+        ("0,points", "0"),
+    ] {
+        let w = widget(&format!(
+            "ai_live_state = v2|ok|5|kilo;ok;;,balance,,,{wire}"
+        ));
+        let flat = flat_for(&w, WidgetSize::Narrow1x2);
+        assert!(has_text(&flat, wanted), "{wire}: {:?}", texts(&flat));
+        assert_eq!(bars(&flat), []);
+    }
+    let w = widget("ai_live_state = v2|ok|5|kilo;ok;;,balance,,,34900,points");
+    assert!(has_text(&flat_for(&w, WidgetSize::Short2x1), "34,900 點"));
+}
+
+/// 2×4 一頁最多六個服務，翻頁後每個服務都看得到；四個以內每項額度都看得到。
+#[test]
+fn tall_card_lists_every_service() {
+    for (n, pages) in [(1, 1), (2, 1), (3, 1), (4, 1), (6, 1), (10, 2)] {
+        let mut w = widget(&many(n));
+        let mut seen = Vec::new();
+        for _ in 0..pages {
+            let flat = flat_for(&w, WidgetSize::Tall2x4);
+            let page = services(&flat);
+            let others = n - page.len();
+            assert_eq!(
+                has_text(&flat, &format!("另有 {others} 個服務")),
+                others > 0
+            );
+            let quotas = if page.len() <= 4 { 2 } else { 1 };
+            assert_eq!(bars(&flat).len(), page.len() * quotas, "{n}");
+            assert_eq!(has_text(&flat, "接下來重置"), n == 3);
+            seen.extend(page);
+            assert!(w.on_action("next_page"));
+        }
+        let order: Vec<&str> = PROVIDERS.iter().take(n).map(|p| p.id).collect();
+        assert_eq!(seen, order);
+    }
+}
+
+/// 2×4 兩個群組的額度各在群組名稱下方，朗讀時每一項都說出群組。
+#[test]
+fn tall_card_keeps_groups_apart() {
+    let flat = flat_for(&widget(&reference()), WidgetSize::Tall2x4);
+    let spoken: Vec<&str> = flat
+        .iter()
+        .filter_map(|n| n.accessible_label.as_deref())
+        .collect();
+    for start in [
+        "Google Antigravity Gemini 剩 100% 每週",
+        "Google Antigravity Claude/GPT 剩 100% 5 小時",
+    ] {
+        assert!(spoken.iter().any(|s| s.starts_with(start)), "{spoken:?}");
+    }
+}
+
+/// 2×4 只有一部分服務是上次結果時標出是哪幾個；放不下全部額度時寫明收起幾項。
+#[test]
+fn tall_card_marks_old_results_and_hidden_quotas() {
+    let mut w = widget(&many(3));
+    configure(&mut w, "ai_live_state = v2|ok|5|claude;error;");
+    let flat = flat_for(&w, WidgetSize::Tall2x4);
+    assert_eq!(count(&flat, "上次"), 1);
+    assert!(has_text(&flat, "部分為上次結果"));
+    configure(&mut w, "ai_live_state = v2|ok|5|claude;refused;");
+    assert!(has_text(&flat_for(&w, WidgetSize::Tall2x4), "服務拒絕連線"));
+    let flat = flat_for(&widget(&crowded()), WidgetSize::Tall2x4);
+    assert!(has_text(&flat, "+7 項"), "{:?}", texts(&flat));
+    assert!(has_text(&flat, "剩 37%"));
+}
+
+// ---- 立即更新 ----
+
+/// 2×2 以上剛好一個更新按鈕：共用的箭頭，或沒有資料時的「重試」；還沒登入與細長尺寸沒有。
+#[test]
+fn every_card_has_exactly_one_way_to_refresh() {
+    let count = |w: &AiUsageWidget, size| {
+        let found = buttons(&flat_for(w, size));
+        found.iter().filter(|(a, _)| a == "fetch_now").count()
+    };
+    for config in [
+        codex_only(),
+        reference(),
+        crowded(),
+        many(6),
+        many(12),
+        all_with_status("ok", "unknown"),
+        all_with_status("failed", "error"),
+        all_with_status("syncing", "unknown"),
+        String::new(),
+    ] {
+        let w = widget(&config);
+        for size in WidgetSize::ALL {
+            assert_eq!(
+                count(&w, size),
+                usize::from(!size.is_slim()),
+                "{size:?} {config}"
+            );
+        }
+    }
+    let w = widget(&all_with_status("ok", "signed_out"));
+    assert!(WidgetSize::ALL.iter().all(|size| count(&w, *size) == 0));
+}
+
+/// 按下後轉動並寫「更新中…」，宿主回報後結束；一分鐘內再按只說剛更新過，不再送出要求。
+#[test]
+fn refresh_follows_the_host_result() {
+    use deskkit_sdk::refresh::{Outcome, RESULT_KEY};
+    let icon = |w: &AiUsageWidget, size| {
+        flat_for(w, size).into_iter().find_map(|n| match n.kind {
+            FlatNodeKind::Button {
+                action_id, icon, ..
+            } if action_id == "fetch_now" => icon,
+            _ => None,
+        })
+    };
+    let sizes = WidgetSize::ALL.into_iter().filter(|s| !s.is_slim());
+    for config in [codex_only(), many(6), all_with_status("failed", "error")] {
+        let mut w = widget(&config);
+        assert!(w.on_action("fetch_now"));
+        for size in sizes.clone() {
+            assert_eq!(icon(&w, size).as_deref(), Some("refresh:busy"), "{size:?}");
+            assert!(has_text(&flat_for(&w, size), "更新中…"), "{size:?}");
+        }
+        configure(
+            &mut w,
+            &format!("{RESULT_KEY} = {}", Outcome::Done.to_wire(1)),
+        );
+        assert_eq!(
+            icon(&w, WidgetSize::Large4x4).as_deref(),
+            Some("refresh:done")
+        );
+        w.last_fetch_request_ms = 7;
+        assert!(w.on_action("fetch_now"));
+        assert_eq!(w.last_fetch_request_ms, 7);
+        if config == codex_only() {
+            for size in sizes.clone() {
+                assert!(has_text(&flat_for(&w, size), "剛更新過"), "{size:?}");
+            }
+        }
+    }
+    let manifest =
+        deskkit_sdk::WidgetManifest::from_toml_str(include_str!("../manifest.toml")).expect("toml");
+    assert_eq!(
+        manifest.refresh_action(&std::collections::BTreeMap::new()),
+        Some("fetch_now")
+    );
+    assert_eq!(manifest.widget.sizes, WidgetSize::ALL);
+}
+
+// ---- 4×4 與 6×4 的資訊 ----
+
+/// 重置前還有多久、時段過了多少、用量快慢與平均可用都由官方數值算出；缺資料時不顯示。
+#[test]
+fn derived_facts_are_plain_arithmetic() {
+    use crate::view::facts::{Pace, allowance, clock, elapsed_pct, pace};
+    let quota = |window, used_pct, left: Option<u64>| data::Quota {
+        group: String::new(),
+        window,
+        used_pct,
+        reset_s: left.map(|left| NOW_S + left),
+    };
+    let week = Window::Seconds(7 * DAY);
+    let half = |used| quota(week, used, Some(7 * DAY / 2));
+    assert_eq!(elapsed_pct(&half(0), NOW_MS), Some(50));
+    for (used, wanted) in [
+        (39, Pace::Slow),
+        (40, Pace::Even),
+        (60, Pace::Even),
+        (61, Pace::Fast),
+        (100, Pace::Spent),
+    ] {
+        assert_eq!(pace(&half(used), NOW_MS), Some(wanted), "{used}");
+    }
+    assert_eq!(allowance(&half(30), NOW_MS).as_deref(), Some("每天 20%"));
+    assert_eq!(allowance(&half(99), NOW_MS).as_deref(), Some("每天不到 1%"));
+    let hours = quota(Window::Seconds(5 * HOUR), 50, Some(2 * HOUR));
+    assert_eq!(allowance(&hours, NOW_MS).as_deref(), Some("每小時 25%"));
+    for unknown in [
+        quota(week, 5, None),
+        quota(Window::Rolling, 5, Some(DAY)),
+        quota(week, 5, Some(0)),
+        // 重置時間比時段還長：資料對不起來
+        quota(Window::Seconds(5 * HOUR), 5, Some(DAY)),
+    ] {
+        assert_eq!(elapsed_pct(&unknown, NOW_MS), None);
+        assert_eq!(pace(&unknown, NOW_MS), None);
+    }
+    let at = |left| clock(NOW_S + left, NOW_MS, Some(480)).unwrap_or_default();
+    assert_eq!(at(HOUR), "今天 18:20");
+    assert_eq!(at(DAY), "明天 17:20");
+    assert_eq!(at(3 * DAY), "1/1 17:20");
+    assert_eq!(clock(NOW_S, NOW_MS, None), None);
+}
+
+/// 只有一個服務時每項額度寫出全部細節，而不是放大數字。
+#[test]
+fn one_service_shows_every_detail_on_large_cards() {
+    let w = widget(&format!("host_tz_offset_min=480\n{}", codex_only()));
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let flat = flat_for(&w, size);
+        for name in ["時間已過", "用量", "平均可用", "開始", "重置"] {
+            assert_eq!(count(&flat, name), 2, "{size:?} {name}");
+        }
+        for value in ["每小時 27%", "每天 20%", "今天 19:26", "1/2 04:20"] {
+            assert!(
+                has_text(&flat, value),
+                "{size:?} {value}: {:?}",
+                texts(&flat)
+            );
+        }
+        for node in &flat {
+            if let FlatNodeKind::Text { content, size, .. } = &node.kind {
+                assert!(*size <= 26.0, "{content}: {size}");
+            }
+        }
+    }
+}
+
+/// 6×4：最多四個服務時右欄是剩餘最少的一項與由近到遠的重置時間；五個以上時橫排在下方。
+#[test]
+fn wide_card_adds_the_tightest_quota_and_the_next_resets() {
+    let flat = flat_for(&widget(&reference()), WidgetSize::XLarge6x4);
+    assert_eq!(count(&flat, "剩餘最少"), 1);
+    let all = texts(&flat);
+    let list = all.iter().skip_while(|t| *t != "接下來重置");
+    let clocks: Vec<&str> = list
+        .map(String::as_str)
+        .filter(|t| t.contains(':'))
+        .collect();
+    assert_eq!(
+        clocks[..5],
+        [
+            "今天 22:14",
+            "今天 22:19",
+            "12/31 10:20",
+            "1/5 16:20",
+            "1/28 16:20"
+        ]
+    );
+    let flat = flat_for(&widget(&many(6)), WidgetSize::XLarge6x4);
+    assert_eq!(bars(&flat).len(), 12);
+    assert!(has_text(&flat, "剩餘最少") && has_text(&flat, "接下來重置"));
+    // 十個服務：兩項額度都在，名稱與方案也在
+    let flat = flat_for(&widget(&many(10)), WidgetSize::XLarge6x4);
+    assert_eq!(bars(&flat).len(), 20);
+    assert_eq!(count(&flat, "Pro"), 10);
+}
+
+// ---- 用量紀錄與走勢圖 ----
+
+const HOUR_MS: u64 = 3_600_000;
+
+/// 每小時成功更新一次、共 `hours` 小時的小工具；最後一次在 [`NOW_MS`]。
+fn recorded(hours: u64, entries: &str) -> AiUsageWidget {
+    let mut w = AiUsageWidget::default();
+    w.on_init("host_tz_offset_min=480").unwrap();
+    for back in (0..hours).rev() {
+        let at_ms = NOW_MS - back * HOUR_MS;
+        w.last_timestamp_ms = at_ms;
+        w.on_config_changed(&format!(
+            "ai_live_state = v2|ok|{}|{entries}",
+            at_ms / 1_000
+        ))
+        .unwrap();
+    }
+    w
+}
+
+fn two_windows(status: &str, session: u8, weekly: u8) -> String {
+    format!(
+        "codex;{status};Plus;,18000,{session},{};,604800,{weekly},{}",
+        NOW_S + 2 * HOUR,
+        NOW_S + 3 * DAY
+    )
+}
+
+fn charts(flat: &[FlatUiNode]) -> Vec<&Vec<f32>> {
+    let chart = |n: &'_ FlatUiNode| matches!(n.kind, FlatNodeKind::Sparkline { .. });
+    flat.iter()
+        .filter(|n| chart(n))
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::Sparkline { primary, .. } => Some(primary),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 真實紀錄還不夠時不畫圖，位置由其他資訊使用；夠了才出現，而且只寫實際涵蓋的時間。
+#[test]
+fn charts_appear_only_after_enough_real_samples() {
+    for (hours, wanted) in [(1, 0), (6, 0), (7, 1), (24, 1), (25, 2), (400, 2)] {
+        let w = recorded(hours, &two_windows("ok", 40, 60));
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            assert_eq!(
+                charts(&flat_for(&w, size)).len(),
+                wanted,
+                "{hours} {size:?}"
+            );
+        }
+    }
+    let flat = flat_for(
+        &recorded(7, &two_windows("ok", 40, 60)),
+        WidgetSize::XLarge6x4,
+    );
+    assert!(has_text(&flat, "近 6 小時"));
+    let flat = flat_for(
+        &recorded(400, &two_windows("ok", 40, 60)),
+        WidgetSize::XLarge6x4,
+    );
+    assert!(has_text(&flat, "近 24 小時") && has_text(&flat, "近 7 天"));
+    // 剩餘量模式畫剩餘量
+    assert!(charts(&flat)[0].iter().all(|v| (v - 0.6).abs() < 0.001));
+}
+
+/// 紀錄有上限、可以原樣讀回，不含方案名稱；失敗、重複與登出都不留下多餘的內容。
+#[test]
+fn history_is_bounded_and_private() {
+    use crate::history::History;
+    let w = recorded(400, &two_windows("ok", 40, 60));
+    let saved = w.history.to_text();
+    assert_eq!(History::parse(&saved), w.history);
+    assert!(!saved.contains("Plus") && saved.len() < 2 * (2 * 168 + 60));
+
+    // 全部服務、每個八項額度：仍遠低於 64 KB 的保存上限
+    let many: Vec<String> = PROVIDERS
+        .iter()
+        .map(|p| {
+            let quotas: Vec<String> = (0..8).map(|n| format!("群組{n},604800,100,")).collect();
+            format!("{};ok;;{}", p.id, quotas.join(";"))
+        })
+        .collect();
+    let text = recorded(200, &many.join("|")).history.to_text();
+    assert!(text.len() < 24 * 1_024, "{}", text.len());
+
+    let mut w = recorded(30, &two_windows("ok", 40, 60));
+    let before = w.history.clone();
+    let send = |w: &mut AiUsageWidget, at_s: u64, entries: &str| {
+        w.on_config_changed(&format!("ai_live_state = v2|ok|{at_s}|{entries}"))
+            .unwrap();
+    };
+    // 更新失敗時帶著的舊數值不算新的紀錄；較舊的結果不會改寫後來的紀錄
+    send(&mut w, NOW_S + HOUR, &two_windows("error", 99, 99));
+    send(&mut w, NOW_S - 5 * HOUR, &two_windows("ok", 99, 99));
+    assert_eq!(w.history, before);
+    send(&mut w, NOW_S + HOUR, "codex;signed_out;");
+    assert_eq!(w.history, History::default());
+
+    for broken in [
+        "",
+        "2\ncodex;,每週;1;0a",
+        "1\nnobody;,每週;1;0a",
+        "1\ncodex;x;y;z\ncodex",
+    ] {
+        assert_eq!(History::parse(broken), History::default(), "{broken}");
+    }
+}
+
+/// 沒有開機的時間以直線連接；太久沒有更新時不畫圖。
+#[test]
+fn gaps_are_joined_and_old_records_are_not_drawn() {
+    let mut w = AiUsageWidget::default();
+    let mut at = |back: u64, used: u8| {
+        w.on_config_changed(&format!(
+            "ai_live_state = v2|ok|{}|{}",
+            NOW_S - back * HOUR,
+            two_windows("ok", used, 0)
+        ))
+        .unwrap();
+    };
+    for (back, used) in [(12, 0), (11, 0), (10, 10), (4, 40), (1, 40), (0, 50)] {
+        at(back, used);
+    }
+    let codex = &w.usage.providers[data::ai_provider_index("codex").unwrap()];
+    let trend = w.history.trend("codex", &codex.quotas[0], NOW_MS).unwrap();
+    assert_eq!(trend.hours, 12);
+    assert_eq!(
+        trend.used,
+        [0, 0, 10, 15, 20, 25, 30, 35, 40, 40, 40, 40, 50]
+    );
+    let later = NOW_MS + 5 * HOUR_MS;
+    assert_eq!(w.history.trend("codex", &codex.quotas[0], later), None);
 }

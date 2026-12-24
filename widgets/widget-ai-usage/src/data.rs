@@ -119,6 +119,37 @@ impl Balance {
         })
     }
 
+    /// 1×2 用的短寫與單位（無條件捨去，不多報）：`1,250` 點、`3.4 萬` 點、`$12.50`。
+    pub fn brief(self) -> (String, &'static str) {
+        let whole = self.hundredths / 100;
+        let sign = if self.dollars { "$" } else { "" };
+        let scaled = |unit: u64, name: &str| {
+            let (int, tenth) = (whole / unit, whole % unit * 10 / unit);
+            if int >= 100 || tenth == 0 {
+                format!("{sign}{int} {name}")
+            } else {
+                format!("{sign}{int}.{tenth} {name}")
+            }
+        };
+        let amount = if whole >= 100_000_000 {
+            scaled(100_000_000, "億")
+        } else if whole >= 10_000 {
+            scaled(10_000, "萬")
+        } else if whole >= 100 {
+            let cents = 100 * whole;
+            let text = Self {
+                hundredths: cents,
+                dollars: false,
+            }
+            .text();
+            format!("{sign}{}", text.trim_end_matches(" 點"))
+        } else {
+            let text = self.text();
+            text.trim_end_matches(" 點").to_string()
+        };
+        (amount, if self.dollars { "美元" } else { "點" })
+    }
+
     /// `1,250 點`、`$12.50`。
     pub fn text(self) -> String {
         let whole = (self.hundredths / 100).to_string();
