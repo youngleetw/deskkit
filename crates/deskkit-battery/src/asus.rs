@@ -397,6 +397,33 @@ pub fn entries() -> Vec<Entry> {
         ),
     ]);
 
+    let keys = |gauge, id| Style::Keyboard { id, gauge };
+    let relay = Spot::pages(0xFF00, 0xFF01).mi(2).both(0x02, NUMBERED);
+    let hall = new(
+        0x1C10,
+        "ROG Azoth 96 HE",
+        Keyboard,
+        keys(Gauge::Usual, 0),
+        on(1),
+        By::Cable,
+    );
+    let omni = new(
+        0x1AD0,
+        "ROG 無線鍵盤",
+        Keyboard,
+        keys(Gauge::Usual, 2),
+        relay,
+        By::Radio,
+    );
+    let talk = Spot::exact(0xFF00, 0x0001).mi(3).both(0xCC, None);
+    let style = Style::Headset;
+    all.extend([
+        hall.observed(),
+        omni.observed(),
+        new(0x1E6B, "ROG Delta II PBZ", Headset, style, talk, By::Radio).observed(),
+        new(0x1B82, "ROG Pelta", Headset, style, talk, By::Cable).observed(),
+    ]);
+
     let anywhere = Spot::page(0xFF00).both(0x00, PLAIN);
     let (usual, falchion) = (Gauge::Usual, Gauge::Falchion);
     for (name, product, spot, gauge, by) in [
@@ -430,7 +457,6 @@ pub fn entries() -> Vec<Entry> {
         all.push(new(product, name, Keyboard, style, spot, by));
     }
 
-    let talk = Spot::exact(0xFF00, 0x0001).mi(3).both(0xCC, None);
     let feature = Spot::vendor().feat(0xFF, FEATURE);
     all.extend([
         new(

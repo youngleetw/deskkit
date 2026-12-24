@@ -2,22 +2,20 @@
 
 use deskkit_common::WirelessDeviceKind::{Keyboard, Mouse};
 
-use super::{
-    Model, Poll, Style as Odm, Talk, is_cable, level, listen, models, public, seen, staged,
-};
+use super::{Model, Style as Odm, Talk, is_cable, level, listen, models, public, seen, staged};
 use crate::engine::Access;
-use crate::link::{Link, LinkResult, body, byte, sum};
+use crate::link::{Link, LinkResult, body, byte};
 use crate::reading::{Reading, State};
 use crate::registry::{Entry, Scene, Spot, Text, exactly};
 
 /// 產品的格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
-    /// MCHOSE G 系列
+    /// MCHOSE G 系列與多個品牌共用的韌體
     McHose,
     /// VGN F1 V2 SE：先問連線
     F1Se,
-    /// 其他 VGN 與 X23
+    /// 其他 VGN
     Vgn,
     /// EWEADN X23 SE，輸出 65
     X23Se,
@@ -26,15 +24,14 @@ pub enum Style {
     N87,
     /// 舊版 X23：接收器每 5 秒自行送出
     X23Old,
-    /// EWEADN A5：520 位元組 feature
+    /// EWEADN A5：只聽它送出的報告 09；查詢的寫法互相矛盾，不使用
     A5,
 }
 
 impl Style {
     pub const fn access(self) -> Access {
         match self {
-            Self::X23Old => Access::Standby,
-            Self::A5 => Access::FeatureOnly,
+            Self::X23Old | Self::A5 => Access::Standby,
             _ => Access::Converse,
         }
     }
@@ -90,7 +87,12 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
                 _ => None,
             });
         }
-        Style::A5 => a5(link, is_cable(scene))?,
+        Style::A5 => {
+            return listen(link, scene, 2_000, |r| match *r {
+                [0x09, 0x0A, 0x05, percent @ 1..=100, ..] => Some(level(percent, None)),
+                _ => None,
+            });
+        }
     };
     Ok(state.unwrap_or(State::Silent))
 }
@@ -132,32 +134,6 @@ fn f1_se(link: &mut dyn Link, talk: &Talk, wired: bool) -> LinkResult<State> {
     Ok(state.unwrap_or(quiet))
 }
 
-fn a5(link: &mut dyn Link, wired: bool) -> LinkResult<Option<State>> {
-    let poll = Poll {
-        first: 20,
-        gap: 20,
-        reads: 2,
-    };
-    let request = |command: [u8; 5]| {
-        let mut request = [0x09, 0, 0, 0, 0, 0, 0];
-        request[2..].copy_from_slice(&command);
-        request[1] = sum(&request[2..]);
-        request
-    };
-    if !wired {
-        let online = poll.ask(link, &request([0x07, 0, 1, 0, 1]), |r| {
-            (byte(r, 0)? == 0x09 && byte(r, 2)? == 0x07).then(|| byte(r, 8))?
-        })?;
-        if online == Some(0) {
-            return Ok(Some(State::Away));
-        }
-    }
-    poll.ask(link, &request([0x09, 1, 1, 0, 1]), |r| {
-        (byte(r, 0)? == 0x09 && byte(r, 2)? == 0x09)
-            .then(|| byte(r, 8).map(|percent| level(percent, None)))?
-    })
-}
-
 pub fn entries() -> Vec<Entry> {
     const G3: &[Model] = &[("MCHOSE", "G3 V2", &[0x3837_4245], &[0x3837_418C])];
     const VGN: &[Model] = &[
@@ -172,7 +148,8 @@ pub fn entries() -> Vec<Entry> {
         ("VGN", "Dragonfly Y2 V2 Pro", &[0x391D_1A09], &[0x391D_100A]),
     ];
     const F1_SE: &[Model] = &[("VGN", "Dragonfly F1 V2 SE", &[0x391D_1A16], &[0x391D_1019])];
-    const X23: &[Model] = &[("EWEADN", "X23 Pro", &[0xA8A5_2255], &[0xA8A4_2255])];
+    // AJAZZ AJ139、EWEADN X23 Pro、K-snake X11 等共用
+    const X23: &[Model] = &[("", "無線滑鼠", &[0xA8A5_2255], &[0xA8A4_2255])];
     const X23_SE: &[Model] = &[("EWEADN", "X23 SE", &[0xA8A5_2255], &[0xA8A4_2255])];
     const X23_OLD: &[Model] = &[(
         "EWEADN",
@@ -194,13 +171,17 @@ pub fn entries() -> Vec<Entry> {
     let x23_se = set.mi(2).feat_len(0);
     let named = |entry: Entry| entry.text(Text::OneOf(&["EWEADN X23SE"]));
     let old = Spot::vendor().answer(0x04, exactly(32));
-    let a5 = Spot::exact(0xFF02, 0x0002).feat(0x09, exactly(520));
+    let a5 = Spot::exact(0xFF02, 0x0002).answer(0x09, None);
     [
         models(public(Mouse, Odm::Frame55(Style::McHose), usual), G3),
         models(make(Style::Vgn, usual), VGN),
         models(make(Style::F1Se, f1_se), F1_SE),
         // 同一個產品 ID 的 X23 SE 使用不同的請求，必須先讀到產品字串
-        models(make(Style::Vgn, usual).text(Text::Without("X23SE")), X23),
+        models(
+            make(Style::McHose, set.both(0x00, exactly(65)).feat_len(0))
+                .text(Text::Without("X23SE")),
+            X23,
+        ),
         models(
             named(make(Style::X23Se, x23_se.both(0x00, exactly(65)))),
             X23_SE,
@@ -210,7 +191,7 @@ pub fn entries() -> Vec<Entry> {
             X23_SE,
         ),
         models(make(Style::X23Old, old).held(), X23_OLD),
-        models(make(Style::A5, a5), A5),
+        models(public(Mouse, Odm::Frame55(Style::A5), a5), A5),
         models(
             seen(
                 Keyboard,
@@ -274,14 +255,14 @@ mod tests {
         assert_eq!(link.sent().len(), 0);
     }
 
-    /// 規格範例：73%。
+    /// 規格範例：65%、14%。
     #[test]
-    fn a5_uses_long_feature_reports() {
-        let mut link = Script::new()
-            .expect_feature(&[9, 9, 7, 0, 1, 0, 1])
-            .fetch(9, &padded(&[9, 0, 7, 0, 0, 0, 0, 0, 1], 520))
-            .expect_feature(&[9, 0x0C, 9, 1, 1, 0, 1])
-            .fetch(9, &padded(&[9, 0, 9, 0, 0, 0, 0, 0, 0x49], 520));
-        assert_eq!(only(read_as(0x258A, 0x0138, &mut link)).percent, Some(73));
+    fn a5_is_only_listened_to() {
+        for (value, percent) in [(0x41, 65), (0x0E, 14)] {
+            let mut link = Script::new().queued(&padded(&[9, 0x0A, 5, value], 64));
+            let got = only(read_as(0x258A, 0x0138, &mut link));
+            assert_eq!(got.percent, Some(percent));
+            assert_eq!(link.sent().len(), 0);
+        }
     }
 }

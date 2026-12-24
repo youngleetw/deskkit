@@ -18,6 +18,8 @@ const WINDOW_MS: u64 = 500;
 pub struct Style {
     prefix: &'static [u8],
     bridged: bool,
+    /// 百分比以 10% 為一級
+    tens: bool,
 }
 
 const NEW: &[u8] = &[0x50, 0x23];
@@ -125,7 +127,10 @@ fn decode(data: &[u8]) -> Option<Reading> {
 }
 
 pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
-    read_with(style, link, SOFTWARE)
+    Ok(match read_with(style, link, SOFTWARE)? {
+        State::Level(reading) if style.tens => State::Level(reading.estimated()),
+        state => state,
+    })
 }
 
 fn read_with(style: Style, link: &mut dyn Link, software: u8) -> LinkResult<State> {
@@ -169,7 +174,11 @@ pub fn entries() -> Vec<Entry> {
             (0x046D, product),
             (brand, name),
             Headset,
-            Protocol::Centurion(Style { prefix, bridged }),
+            Protocol::Centurion(Style {
+                prefix,
+                bridged,
+                tens: false,
+            }),
             Place::One(
                 Spot::exact(0xFFA0, 0x0001)
                     .mi(number)
@@ -177,7 +186,20 @@ pub fn entries() -> Vec<Entry> {
             ),
         )
     };
+    let g325 = Style {
+        prefix: NEW,
+        bridged: true,
+        tens: true,
+    };
     vec![
+        Entry::new(
+            (0x046D, 0x0B21),
+            ("Logitech", "G325 LIGHTSPEED"),
+            Headset,
+            Protocol::Centurion(g325),
+            Place::One(Spot::exact(0xFFA0, 0x0001).both(0x50, Some((64, 64)))),
+        )
+        .observed(),
         headset(0x0B35, "ASTRO", "A20 X", 5, NEW, true),
         headset(0x0B2E, "ASTRO", "A20 X", 3, NEW, false).cable(),
         headset(0x0AF7, "Logitech", "G PRO X 2 LIGHTSPEED", 3, FIRST, true)
@@ -190,7 +212,8 @@ pub fn entries() -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Script, padded};
+    use crate::interface::Bus;
+    use crate::testing::{Script, only, padded, read_entry};
 
     fn full(bytes: &[u8]) -> Vec<u8> {
         padded(bytes, 64)
@@ -202,6 +225,7 @@ mod tests {
         let style = Style {
             prefix: FIRST,
             bridged: true,
+            tens: false,
         };
         let mut link = Script::new()
             .expect(
@@ -255,6 +279,39 @@ mod tests {
                 0x50, 0x23, 0x0A, 0x00, 0x03, 0x11, 0x00, 0x05, 0x00, 0x00, 0x01, 0x01, 0x04
             ]
         );
+    }
+
+    /// 對照表的每一款都走完整個問答，順便核對送出的內容。
+    #[test]
+    fn every_listed_headset_is_read() {
+        for entry in crate::registry::entries() {
+            let Protocol::Centurion(style) = entry.protocol else {
+                continue;
+            };
+            let reply = |body: &[u8]| full(&frame(style.prefix, body));
+            let ask = |body: &[u8]| frame(style.prefix, body);
+            let level = [0x5A, 0x00, 0x00];
+            let mut link = if style.bridged {
+                let find = [3, 0x1A, 0, 5, 0, 0, 0x0A, 1, 4];
+                Script::new()
+                    .expect(&ask(&[0, 0x0A, 0, 3]), &[&reply(&[0, 0x0A, 3, 0, 0])])
+                    .expect(&ask(&find), &[&reply(&[3, 0x10, 0, 4, 0, 0, 0x0A, 4])])
+                    .expect(
+                        &ask(&[3, 0x1A, 0, 3, 0, 4, 0x0A]),
+                        &[&reply(&[&[3, 0x10, 0, 6, 0, 4, 0x0A], &level[..]].concat())],
+                    )
+            } else {
+                Script::new()
+                    .expect(&ask(&[0, 0x0A, 1, 4]), &[&reply(&[0, 0x0A, 4, 0, 0])])
+                    .expect(
+                        &ask(&[4, 0x0A]),
+                        &[&reply(&[&[4, 0x0A], &level[..]].concat())],
+                    )
+            };
+            let reading = only(read_entry(entry, Bus::Usb, &[], &mut link));
+            assert_eq!(reading.percent, Some(90), "{}", entry.name);
+            link.finished();
+        }
     }
 
     #[test]
