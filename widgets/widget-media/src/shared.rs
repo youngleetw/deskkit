@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FlatNodeKind, FlatUiNode, SemanticColor, UiNode,
+    CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_BODY_MIN_DIP, FlatNodeKind, FlatUiNode,
+    SemanticColor, UiNode, host_open_uri,
 };
 
 /// 套件識別碼。
@@ -160,6 +161,35 @@ pub fn sync_default_device(devices: &mut [MixerDevice], volume_pct: u8, muted: b
     }
 }
 
+/// 處理清單上單一裝置的 `vol_up:<序>`、`vol_down:<序>` 與 `toggle_mute:<序>`；
+/// 回傳是否需要重繪。不認得的動作或已經不在的裝置不處理。
+pub fn adjust_listed_device(devices: &mut [MixerDevice], action_id: &str, step: u8) -> bool {
+    let Some((action, idx)) = action_id.split_once(':') else {
+        return false;
+    };
+    let Some(device) = idx.parse().ok().and_then(|i: usize| devices.get_mut(i)) else {
+        return false;
+    };
+    let uri = match action {
+        "vol_up" => {
+            device.volume_pct = device.volume_pct.saturating_add(step).min(100);
+            device.muted = false;
+            format!("device-adjust?{step}|{}", device.id)
+        }
+        "vol_down" => {
+            device.volume_pct = device.volume_pct.saturating_sub(step);
+            format!("device-adjust?-{step}|{}", device.id)
+        }
+        "toggle_mute" => {
+            device.muted = !device.muted;
+            format!("device-mute?{}", device.id)
+        }
+        _ => return false,
+    };
+    let _ = host_open_uri(&format!("deskkit-action://audio/{uri}"));
+    true
+}
+
 fn parse_device(entry: &str) -> Option<MixerDevice> {
     let mut parts = entry.split('|');
     let id = parts.next()?.trim().to_string();
@@ -308,6 +338,16 @@ pub fn card(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
+/// 1×2 與 2×1 的卡片根直欄（較窄的內距）。
+#[must_use]
+pub fn slim_card(gap: f32, children: Vec<UiNode>) -> UiNode {
+    UiNode::VStack {
+        gap,
+        padding: CARD_PADDING_SLIM_DIP,
+        children,
+    }
+}
+
 /// 水平置中的單一節點。
 #[must_use]
 pub fn centered(node: UiNode) -> UiNode {
@@ -410,10 +450,30 @@ fn text_width(text: &str, size: f32) -> f32 {
     ems * size
 }
 
+/// 較接近實際的單行寬度 (DIP)，用來決定換行：估錯時排版引擎仍會省略，不影響內容。
+fn title_width(text: &str, size: f32) -> f32 {
+    let ems: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            _ if u32::from(ch) >= 0x2E80 => 1.0,
+            'M' | 'W' | 'm' | 'w' => 0.9,
+            'A'..='Z' => 0.68,
+            'i' | 'j' | 'l' | ' ' | '-' | '.' | ',' | '\'' => 0.3,
+            'f' | 'r' | 't' => 0.4,
+            _ => 0.59,
+        })
+        .sum();
+    ems * size
+}
+
 /// 把 `name` 縮短到與 `suffix` 合起來放得進 `width_dip`，讓接在名稱後面的 `suffix` 一定看得見。
 /// 用在名稱與數值共用一個文字欄位的按鈕：排版引擎只會省略整串文字的尾端，也就是數值。
 #[must_use]
 pub fn name_with_suffix(name: &str, suffix: &str, width_dip: f32, size: f32) -> String {
+    // 只有名稱：交給宿主依實際字寬省略
+    if suffix.is_empty() {
+        return name.to_string();
+    }
     let full = format!("{name} {suffix}");
     if text_width(&full, size) <= width_dip {
         return full;
@@ -428,6 +488,68 @@ pub fn name_with_suffix(name: &str, suffix: &str, width_dip: f32, size: f32) -> 
         }
     }
     format!("{}… {suffix}", kept.trim_end())
+}
+
+/// 把 `text` 分成最多 `max_lines` 行：英文在空白處、中文在任何字之間換行，標點不放在行首，
+/// 開括號不留在行尾。最後一行放剩下的全部文字，過長時由排版引擎省略。
+#[must_use]
+pub fn wrap_lines(text: &str, width_dip: f32, size: f32, max_lines: usize) -> Vec<String> {
+    // 字寬是估計值，自訂字型又可能略寬：留一點餘裕，前幾行才不會多出省略號
+    let room = width_dip * 0.96;
+    let mut rest = text.trim();
+    let mut lines = Vec::new();
+    while lines.len() + 1 < max_lines && title_width(rest, size) > room {
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let mut width = 0.0;
+        let mut at = None;
+        for pair in chars.windows(2) {
+            let [(_, ch), (next_at, next)] = pair else {
+                continue;
+            };
+            width += title_width(ch.encode_utf8(&mut [0; 4]), size);
+            if width > room {
+                break;
+            }
+            let wide = |c: char| u32::from(c) >= 0x2E80;
+            let splits = next.is_whitespace() || wide(*ch) || wide(*next);
+            if splits && !"，。、：；！？）」』》】…".contains(*next) && !"（「『《【".contains(*ch)
+            {
+                at = Some(*next_at);
+            }
+        }
+        // 第一個英文字就比一行長：自己一行，由排版引擎省略
+        let Some(at) = at.or_else(|| rest.find(char::is_whitespace)) else {
+            break;
+        };
+        let (line, after) = rest.split_at(at);
+        lines.push(line.trim_end().to_string());
+        rest = after.trim_start();
+    }
+    lines.push(rest.to_string());
+    lines
+}
+
+/// 用最少的行數放下整個 `text`，再取其中最大的字級（`sizes` 由大到小）；
+/// 到 `max_lines` 行仍放不下時用最小的字級，最後一行由排版引擎省略。
+#[must_use]
+pub fn wrap_title(
+    text: &str,
+    width_dip: f32,
+    sizes: &[f32],
+    max_lines: usize,
+) -> (f32, Vec<String>) {
+    let fits = |lines: &[String], size: f32| {
+        let room = width_dip * 0.96;
+        lines.iter().all(|line| title_width(line, size) <= room)
+    };
+    (1..=max_lines)
+        .flat_map(|count| sizes.iter().map(move |&size| (count, size)))
+        .map(|(count, size)| (size, wrap_lines(text, width_dip, size, count)))
+        .find(|(size, lines)| fits(lines, *size))
+        .unwrap_or_else(|| {
+            let size = sizes.last().copied().unwrap_or(FONT_BODY_MIN_DIP);
+            (size, wrap_lines(text, width_dip, size, max_lines))
+        })
 }
 
 /// 從 `sizes`（由大到小）挑出能讓 `text` 放進 `width_dip` 的最大字級；都放不下時用最小的，

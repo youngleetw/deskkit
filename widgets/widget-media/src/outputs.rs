@@ -26,7 +26,7 @@ const FAILED_MARK: &str = "!switch-failed";
 /// 「無法切換」顯示多久。
 const FAILED_SHOWN_MS: u64 = 4_000;
 /// 裝置按鈕內，文字以外的寬度 (DIP)：左側圖示與間距 32，右側內距 10。
-pub const LABEL_INSET_DIP: f32 = 42.0;
+const LABEL_INSET_DIP: f32 = 42.0;
 /// 沒有圖示的按鈕內，文字以外的寬度 (DIP)。
 const NAME_INSET_DIP: f32 = 22.0;
 /// 清單標題列的高度 (DIP)。
@@ -172,7 +172,7 @@ impl OutputPicker {
     #[must_use]
     pub fn render(&self, ctx: &FrameContext, devices: &[MixerDevice]) -> UiNode {
         let width = ctx.width_dip - 2.0 * CARD_PADDING_DIP;
-        let tall = matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+        let tall = ctx.height_dip > 200.0;
         // 4×2 超過三個裝置時分成兩欄
         let columns = if ctx.size == WidgetSize::Medium4x2 && devices.len() > SHORT_ROWS {
             2
@@ -190,8 +190,8 @@ impl OutputPicker {
                 .with_width(HEADER_KEY_DIP)
         };
         let mut header = vec![key(CLOSE, "close:plain")];
-        // 2×2 放不下標題與翻頁：平時留翻頁，要說明「無法切換」時留標題
-        let small = ctx.size == WidgetSize::Small2x2;
+        // 2×2 與 2×4 的標題列放不下標題與翻頁：平時留翻頁，要說明「無法切換」時留標題
+        let small = width < NARROW_LIST_DIP;
         if pages == 1 || !small || self.failed {
             header.push(self.title().with_flex_share(1.0));
         } else {
@@ -250,13 +250,15 @@ fn turned_page(start: usize, turned: i32, pages: usize) -> usize {
     wrap((start + i64::from(turned)).rem_euclid(pages))
 }
 
+/// 清單比這更窄時，標題列只放得下標題或翻頁其中之一。
+const NARROW_LIST_DIP: f32 = 200.0;
 /// 2×2 與 4×2 一欄幾個裝置。
 const SHORT_ROWS: usize = 3;
-/// 4×4 與 6×4 一頁幾個裝置。
+/// 2×4、4×4 與 6×4 一頁幾個裝置。
 const TALL_ROWS: usize = 6;
 const SHORT_ROW_DIP: f32 = 28.0;
-/// 4×4 與 6×4 裝置按鈕的高度 (DIP)。
-pub const TALL_ROW_DIP: f32 = 36.0;
+/// 2×4、4×4 與 6×4 裝置按鈕的高度 (DIP)。
+const TALL_ROW_DIP: f32 = 36.0;
 const COLUMN_GAP_DIP: f32 = 10.0;
 /// 按鈕至少這麼寬才寫出音量或「使用中」。
 const STATUS_MIN_DIP: f32 = 200.0;
@@ -289,12 +291,15 @@ pub fn device_button(device: &MixerDevice, width: f32, height: f32, status: bool
         .trim_end()
         .to_string(),
         icon: Some(
-            if device.is_default {
-                "check"
-            } else {
-                device.icon()
-            }
-            .to_string(),
+            // 沒有底色的列：勾號或圖示加名稱，滑鼠移上去才浮現按鈕
+            format!(
+                "{}:plain",
+                if device.is_default {
+                    "check"
+                } else {
+                    device.icon()
+                }
+            ),
         ),
     }
     .with_size_hint(height)
@@ -341,8 +346,6 @@ pub fn output_key(devices: &[MixerDevice]) -> Option<UiNode> {
 
 /// 輸出裝置按鈕的寬度 (DIP)。
 pub const OUTPUT_KEY_DIP: f32 = 54.0;
-/// 裝置列旁「更多」鍵的寬度 (DIP)。
-pub const MORE_KEY_DIP: f32 = 34.0;
 
 /// 只列得下 `max` 個時要列哪些：依清單順序，但使用中的裝置一定在內。
 #[must_use]
@@ -361,7 +364,10 @@ pub fn shown_devices(devices: &[MixerDevice], max: usize) -> Vec<usize> {
 pub fn name_buttons(flat: &mut [FlatUiNode], devices: &[MixerDevice]) {
     let current = devices.iter().find(|d| d.is_default);
     for node in flat {
-        let FlatNodeKind::Button { action_id, .. } = &node.kind else {
+        let FlatNodeKind::Button {
+            action_id, icon, ..
+        } = &node.kind
+        else {
             continue;
         };
         let name = match action_id.as_str() {
@@ -370,6 +376,18 @@ pub fn name_buttons(flat: &mut [FlatUiNode], devices: &[MixerDevice]) {
                 |d| format!("選擇輸出裝置，目前是 {}", d.name),
             )),
             CLOSE => Some("關閉裝置清單".to_string()),
+            // 靜音鍵的圖示也可能是裝置種類：朗讀按下後的結果
+            "toggle_mute" => Some(
+                if icon
+                    .as_deref()
+                    .is_some_and(|i| i.starts_with("speaker_mute"))
+                {
+                    "取消靜音"
+                } else {
+                    "靜音"
+                }
+                .to_string(),
+            ),
             PREV_PAGE => Some("上一頁".to_string()),
             NEXT_PAGE => Some("下一頁".to_string()),
             id => {
@@ -389,6 +407,13 @@ pub fn name_buttons(flat: &mut [FlatUiNode], devices: &[MixerDevice]) {
                         } else {
                             format!("將 {} 靜音", d.name)
                         }
+                    })
+                } else if let Some((action, idx)) = id.split_once(':') {
+                    let device = idx.parse().ok().and_then(|i: usize| devices.get(i));
+                    device.and_then(|d| match action {
+                        "vol_up" => Some(format!("提高 {} 的音量", d.name)),
+                        "vol_down" => Some(format!("降低 {} 的音量", d.name)),
+                        _ => None,
                     })
                 } else {
                     None
