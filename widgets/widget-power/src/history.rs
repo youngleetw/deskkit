@@ -1,0 +1,296 @@
+//! 電量紀錄：小工具自己從收到的讀數記下來，最多保留 24 小時。
+//!
+//! 只記實際讀到的電量；電腦關機或裝置沒有連線的時段留空，不補推測值。剛加入桌面時沒有任何紀錄。
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+
+/// 保存紀錄的鍵。
+pub const KV_KEY: &str = "battery_history";
+
+/// 一格的長度：15 分鐘。
+const SLOT_MS: u64 = 15 * 60 * 1_000;
+/// 一小時的格數。
+const SLOTS_PER_HOUR: usize = 4;
+/// 保留 24 小時。
+const MAX_SLOTS: usize = 24 * SLOTS_PER_HOUR;
+/// 最多記錄幾部裝置；超過時移除最久沒有出現的。
+const MAX_TRACKS: usize = 12;
+/// 讀數跨越幾格才畫圖（45 分鐘）。
+const MIN_CHART_SLOTS: usize = 4;
+
+/// 保存時代表「充電中」的位元與「沒有讀數」的值。
+const CHARGING: u8 = 0x80;
+const NO_READING: u8 = 0x7f;
+
+/// 一格的讀數。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Level {
+    percent: u8,
+    charging: bool,
+}
+
+/// 一部裝置的紀錄。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Track {
+    key: String,
+    /// 最後一格的編號（UNIX 時間 ÷ 15 分鐘）
+    last_slot: u64,
+    /// 由舊到新，最後一個屬於 `last_slot`；沒有讀數的時段為 `None`
+    levels: VecDeque<Option<Level>>,
+}
+
+/// 畫面用的摘要。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trend {
+    /// 折線的點 (0–1)，由舊到新
+    pub points: Vec<f32>,
+    /// 第一個點距離現在幾小時
+    pub hours: usize,
+    /// 這段時間用掉的百分點（只計算沒有充電時的下降）
+    pub used_pct: u32,
+}
+
+/// 所有裝置的電量紀錄。
+#[derive(Debug, Default)]
+pub struct History {
+    tracks: Vec<Track>,
+    now_slot: u64,
+}
+
+impl History {
+    /// 讀回保存的內容；看不懂的行略過。
+    pub fn load(raw: &str) -> Self {
+        Self {
+            tracks: raw
+                .lines()
+                .filter_map(parse_track)
+                .take(MAX_TRACKS)
+                .collect(),
+            now_slot: 0,
+        }
+    }
+
+    /// 保存用的文字：一行一部裝置，`名稱⇥最後一格⇥讀數`。
+    ///
+    /// 一格固定兩個字元，不經過格式化：滿載時（12 部 × 96 格）仍遠低於宿主單次呼叫的運算上限。
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for track in &self.tracks {
+            out.reserve(track.key.len() + 24 + track.levels.len() * 2);
+            out.push_str(&track.key);
+            out.push('\t');
+            out.push_str(&track.last_slot.to_string());
+            out.push('\t');
+            for level in &track.levels {
+                let byte = level.map_or(NO_READING, |level| {
+                    level.percent | if level.charging { CHARGING } else { 0 }
+                });
+                out.push(char::from(b'A' + (byte >> 4)));
+                out.push(char::from(b'A' + (byte & 0x0f)));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 前進到 `now_ms`；換到新的一格時回傳 `true`，此時才需要保存與重畫。
+    pub fn advance(&mut self, now_ms: u64) -> bool {
+        let slot = now_ms / SLOT_MS;
+        let moved = slot != self.now_slot;
+        self.now_slot = slot;
+        // 時鐘往回調時，未來的紀錄沒有意義
+        self.tracks.retain(|track| track.last_slot <= slot);
+        moved
+    }
+
+    /// 記下一筆讀數；同一格以最後一筆為準。
+    pub fn record(&mut self, name: &str, percent: u8, charging: bool) {
+        let key: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+        if key.is_empty() || self.now_slot == 0 {
+            return;
+        }
+        let level = Some(Level {
+            percent: percent.min(100),
+            charging,
+        });
+        let slot = self.now_slot;
+        let index = self.tracks.iter().position(|track| track.key == key);
+        let Some(track) = index.and_then(|i| self.tracks.get_mut(i)) else {
+            if self.tracks.len() >= MAX_TRACKS {
+                let oldest = (0..self.tracks.len()).min_by_key(|&i| self.tracks[i].last_slot);
+                if let Some(oldest) = oldest {
+                    self.tracks.remove(oldest);
+                }
+            }
+            self.tracks.push(Track {
+                key,
+                last_slot: slot,
+                levels: VecDeque::from([level]),
+            });
+            return;
+        };
+        let gap = usize::try_from(slot.saturating_sub(track.last_slot)).unwrap_or(MAX_SLOTS);
+        if gap >= MAX_SLOTS {
+            track.levels.clear();
+        } else if gap == 0 {
+            track.levels.pop_back();
+        } else {
+            track.levels.extend(std::iter::repeat_n(None, gap - 1));
+        }
+        track.levels.push_back(level);
+        while track.levels.len() > MAX_SLOTS {
+            track.levels.pop_front();
+        }
+        track.last_slot = slot;
+    }
+
+    fn track(&self, name: &str) -> Option<&Track> {
+        self.tracks.iter().find(|track| track.key == name)
+    }
+
+    /// 一部裝置的走勢；讀數太少時為 `None`。
+    pub fn trend(&self, name: &str) -> Option<Trend> {
+        let track = self.track(name)?;
+        // 剛好在最舊處的空格不算
+        let levels: Vec<Option<Level>> = track
+            .levels
+            .iter()
+            .copied()
+            .skip_while(Option::is_none)
+            .collect();
+        let known = levels.iter().flatten().count();
+        if levels.len() < MIN_CHART_SLOTS || known < MIN_CHART_SLOTS / 2 {
+            return None;
+        }
+        // 讀數之間以最後一次讀到的電量相連
+        let mut last = levels.first().copied().flatten()?;
+        let mut points = Vec::with_capacity(levels.len());
+        let mut used_pct = 0;
+        for level in &levels {
+            if let Some(level) = level {
+                if !level.charging {
+                    used_pct += u32::from(last.percent.saturating_sub(level.percent));
+                }
+                last = *level;
+            }
+            points.push(f32::from(last.percent) / 100.0);
+        }
+        Some(Trend {
+            hours: ((levels.len() + 1) / SLOTS_PER_HOUR).max(1),
+            points,
+            used_pct,
+        })
+    }
+
+    /// 上次充電是幾小時前（0 為不到一小時）；紀錄中沒有充電過時為 `None`。
+    pub fn hours_since_charge(&self, name: &str) -> Option<u64> {
+        let track = self.track(name)?;
+        let back = track
+            .levels
+            .iter()
+            .rev()
+            .position(|level| level.is_some_and(|level| level.charging))?;
+        let back = u64::try_from(back).ok()? + self.now_slot.saturating_sub(track.last_slot);
+        Some(back * SLOT_MS / 3_600_000)
+    }
+}
+
+fn parse_track(line: &str) -> Option<Track> {
+    let mut parts = line.split('\t');
+    let key = parts.next().filter(|key| !key.is_empty())?.to_string();
+    let last_slot = parts.next()?.parse().ok()?;
+    let mut levels: VecDeque<Option<Level>> = parts
+        .next()?
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let nibble = |i: usize| {
+                pair.get(i)
+                    .and_then(|byte| byte.checked_sub(b'A'))
+                    .filter(|nibble| *nibble < 16)
+            };
+            let byte = nibble(0)? << 4 | nibble(1)?;
+            let percent = byte & !CHARGING;
+            (percent <= 100).then_some(Level {
+                percent,
+                charging: byte & CHARGING != 0,
+            })
+        })
+        .collect();
+    while levels.len() > MAX_SLOTS {
+        levels.pop_front();
+    }
+    Some(Track {
+        key,
+        last_slot,
+        levels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START_MS: u64 = 1_796_869_800_000;
+
+    fn at(history: &mut History, slot: u64, percent: u8, charging: bool) -> bool {
+        let moved = history.advance(START_MS + slot * SLOT_MS);
+        history.record("本機", percent, charging);
+        moved
+    }
+
+    #[test]
+    fn nothing_is_drawn_before_there_are_real_readings() {
+        let mut history = History::default();
+        assert_eq!(history.trend("本機"), None);
+        for slot in 0..3 {
+            at(&mut history, slot, 80, false);
+        }
+        assert_eq!(history.trend("本機"), None);
+        at(&mut history, 3, 79, false);
+        let trend = history.trend("本機").expect("trend");
+        assert_eq!((trend.points.len(), trend.hours, trend.used_pct), (4, 1, 1));
+        assert_eq!(history.trend("滑鼠"), None);
+    }
+
+    #[test]
+    fn usage_ignores_charging_and_gaps_survive_a_round_trip() {
+        let mut history = History::default();
+        at(&mut history, 0, 50, false);
+        at(&mut history, 1, 45, false);
+        at(&mut history, 2, 60, true);
+        // 關機兩小時
+        at(&mut history, 10, 55, false);
+        assert_eq!(history.hours_since_charge("本機"), Some(2));
+        let trend = history.trend("本機").expect("trend");
+        assert_eq!((trend.points.len(), trend.used_pct), (11, 10));
+        let raw = history.serialize();
+        assert!(raw.ends_with("\tDCCNLMHPHPHPHPHPHPHPDH\n"), "{raw}");
+        let mut loaded = History::load(&raw);
+        loaded.advance(START_MS + 10 * SLOT_MS);
+        assert_eq!(loaded.trend("本機"), Some(trend));
+        assert_eq!(History::load("亂碼\nA\tx\t1").tracks, []);
+    }
+
+    #[test]
+    fn only_a_day_and_a_few_devices_are_kept() {
+        let mut history = History::default();
+        for slot in 0..200 {
+            assert!(at(&mut history, slot, 50, false));
+            assert!(!at(&mut history, slot, 49, false));
+        }
+        assert_eq!(history.tracks[0].levels.len(), MAX_SLOTS);
+        for i in 0..40 {
+            history.record(&format!("D{i}"), 50, false);
+        }
+        assert_eq!(history.tracks.len(), MAX_TRACKS);
+        assert!(history.serialize().len() < 3_000);
+        // 隔了一天以上：舊的走勢不再接續；時鐘往回調時清掉未來的紀錄
+        at(&mut history, 400, 30, false);
+        assert_eq!(history.trend("本機"), None);
+        history.advance(START_MS);
+        assert_eq!(history.tracks, []);
+    }
+}

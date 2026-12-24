@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod large;
 pub mod multi_device;
 pub mod single_device;
 

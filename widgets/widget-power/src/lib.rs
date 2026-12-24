@@ -8,15 +8,18 @@
 // `export_widget!` 產生的 WIT 膠合程式含 `unsafe`，只有編成元件時放行；各模組另外一律 forbid。
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+mod history;
 mod modes;
 mod shared;
 #[cfg(test)]
 mod tests;
 
 use deskkit_sdk::{
-    FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget, host_open_uri, refresh,
+    FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget, host_kv_get, host_open_uri,
+    refresh,
 };
 
+use history::History;
 use modes::{Mode, multi_device, single_device};
 use shared::{Card, PowerData};
 
@@ -65,6 +68,9 @@ impl Widget for PowerWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
+        if let Some(raw) = host_kv_get(history::KV_KEY) {
+            self.data.history = History::load(&raw);
+        }
         self.apply_config(config);
         Ok(())
     }
