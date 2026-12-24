@@ -143,11 +143,14 @@ impl WirelessCollector {
 
     /// 變更設定，從下一輪起生效。
     pub fn set_policy(&self, policy: Policy) {
-        if let Some(inner) = &self.inner {
-            inner
-                .shared
-                .try_unverified
-                .store(policy.try_unverified, Ordering::Release);
+        let Some(inner) = &self.inner else { return };
+        let on = policy.try_unverified;
+        if inner.shared.try_unverified.swap(on, Ordering::AcqRel) != on {
+            // 下一個要求立即開始新的一輪，不受最短間隔限制
+            let mut bell = inner.bell.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, at)) = bell.as_mut() {
+                *at = at.checked_sub(MIN_GAP).unwrap_or(*at);
+            }
         }
     }
 
@@ -254,6 +257,9 @@ impl Round {
         };
         let interfaces = self.hids.interfaces();
         let mut asked = self.engine.round(&interfaces, &known, policy, &mut host);
+        for change in self.engine.take_changes() {
+            tracing::info!("無線電量：{change}");
+        }
         for sighting in &mut asked {
             if sighting.kind == WirelessDeviceKind::Other {
                 sighting.kind = names::classify_device_kind(&sighting.name);

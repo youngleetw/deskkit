@@ -109,7 +109,8 @@ fn atk_8k(link: &mut dyn Link, wired: bool) -> LinkResult<State> {
         }
     }
     let state = once(4 * 350).ask(link, &request(LEVEL), |r| {
-        (byte(r, 7)? <= 1).then(|| battery(r))?
+        // 這個系列的 0% 是還沒有資料，附帶電壓也一樣
+        (byte(r, 7)? <= 1 && byte(r, 6)? != 0).then(|| battery(r))?
     })?;
     let quiet = if wired { State::Silent } else { State::Mute };
     Ok(state.unwrap_or(quiet))
@@ -310,5 +311,13 @@ mod tests {
             .expect(&request(ONLINE), &[&online(1)])
             .expect(&request(LEVEL), &[&r]);
         assert_eq!(only(read_as(0x373B, 0x1303, &mut link)).percent, Some(55));
+        let mut empty = reply(8, 0, 0, [0x0F, 0x3C], 0);
+        empty[16] = 0;
+        empty[16] = 0x55_u8.wrapping_sub(sum(&empty));
+        assert!(battery(&empty).is_some(), "其他型號：有電壓的 0% 是真的");
+        let mut link = Script::new()
+            .expect(&request(ONLINE), &[&online(1)])
+            .expect(&request(LEVEL), &[&empty]);
+        assert_eq!(state(read_as(0x373B, 0x1303, &mut link)), State::Mute);
     }
 }

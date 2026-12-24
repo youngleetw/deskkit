@@ -132,10 +132,15 @@ fn query_twice(link: &mut dyn Link, target: u8) -> LinkResult<Option<(u8, bool)>
     Ok(None)
 }
 
+/// 唯一會送出的請求。第三個位元組是真正的指令：AA 為讀取電量，其他值會寫入設定或讀取記憶體，
+/// 因此寫死在這裡，不接受參數。
+const fn request(target: u8) -> [u8; 3] {
+    [0xBA, target, 0xAA]
+}
+
 fn query_once(link: &mut dyn Link, target: u8) -> LinkResult<Option<(u8, bool)>> {
     crate::link::drain(link)?;
-    // 第三個位元組是真正的指令，AA 以外的值會寫入設定
-    link.send(&[0xBA, target, 0xAA])?;
+    link.send(&request(target))?;
     for _ in 0..4 {
         link.pause(50)?;
         match link.get_input(0xBA) {
@@ -365,7 +370,8 @@ pub fn entries() -> Vec<Entry> {
         asking("VT7 ULTRA NL", 0x186B, By::Radio, RADIO, 64, command),
         asking("VT9 Air", 0x1200, By::Radio, RADIO, 33, usb),
         asking("VT9 Air", 0x4400, By::Cable, CABLE, 33, command),
-        asking("VT9 Pro", 0x185A, By::Radio, RADIO, 33, command),
+        // 使用者擁有這一款並會實測；我們自己沒有驗證過
+        asking("VT9 Pro", 0x185A, By::Radio, RADIO, 33, command).on_trial(),
         asking("VT9 Pro 4K", 0x1601, By::Radio, RADIO, 33, command),
         // 沒有集合紀錄，只能靠宣告的報告辨認
         asking("VT3 PRO", 0x1231, By::Radio, RADIO, 33, Spot::vendor()).held(),
@@ -476,6 +482,100 @@ mod tests {
             assert_eq!(answer(bad), None);
         }
         assert_eq!(answer(&[0xBA, 1, 2, 130]), Some((100, true)));
+    }
+
+    /// 不管裝置回什麼、回幾次、有沒有回，都只會送出讀取電量的那一種請求。
+    #[test]
+    fn nothing_but_the_battery_request_is_ever_sent() {
+        struct Hostile {
+            clock: u64,
+            byte: u8,
+            reply: [u8; 33],
+        }
+        impl Link for Hostile {
+            fn now_ms(&self) -> u64 {
+                self.clock
+            }
+            fn renew(&mut self, _budget_ms: u64) {}
+            fn pause(&mut self, ms: u64) -> LinkResult<()> {
+                self.clock += ms;
+                Ok(())
+            }
+            fn send(&mut self, report: &[u8]) -> LinkResult<()> {
+                assert_eq!(report, [0xBA, 0xA5, 0xAA]);
+                Ok(())
+            }
+            fn send_control(&mut self, _report: &[u8]) -> LinkResult<()> {
+                unreachable!("只用中斷管線送出")
+            }
+            fn receive(&mut self, wait_ms: u64) -> LinkResult<Option<Vec<u8>>> {
+                self.clock += wait_ms;
+                Ok((wait_ms > 0).then(|| self.reply.to_vec()))
+            }
+            fn set_feature(&mut self, _report: &[u8]) -> LinkResult<()> {
+                unreachable!("不寫 feature 報告")
+            }
+            fn get_feature(&mut self, _id: u8) -> LinkResult<Vec<u8>> {
+                unreachable!("不讀 feature 報告")
+            }
+            fn get_input(&mut self, id: u8) -> LinkResult<Vec<u8>> {
+                assert_eq!(id, 0xBA);
+                // 每次的內容都不同，兩次讀數不會一致
+                self.byte = self.byte.wrapping_add(37);
+                let mut reply = self.reply;
+                reply[3] = self.byte;
+                Ok(reply.to_vec())
+            }
+        }
+        for target in 0..=u8::MAX {
+            assert_eq!(request(target), [0xBA, target, 0xAA]);
+        }
+        let entry = crate::testing::entry(0x24AE, 0x185A, 0);
+        assert_eq!(style_of(entry), Odm::Rapoo(Style::Query { target: 0xA5 }));
+        for first in [0xBA, 0xBB, 0x07, 0x00] {
+            for status in 0..=u8::MAX {
+                for stage in [0, 1, 2, 0xA4, 0xA5, 0xAA] {
+                    let mut reply = [0xA5; 33];
+                    reply[..3].copy_from_slice(&[first, status, stage]);
+                    let mut link = Hostile {
+                        clock: 0,
+                        byte: status,
+                        reply,
+                    };
+                    for last in [None, Some(50)] {
+                        assert!(query(&mut link, 0xA5, last).is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 第一代只有 VT9 Pro 的接收器預設詢問，而且仍標為沒有自己驗證過。
+    #[test]
+    fn only_the_vt9_pro_receiver_is_on_trial() {
+        let trial: Vec<_> = crate::registry::entries()
+            .iter()
+            .filter(|entry| entry.on_trial)
+            .collect();
+        assert_eq!(trial.len(), 1);
+        assert_eq!((trial[0].vendor, trial[0].product), (0x24AE, 0x185A));
+        assert_eq!(trial[0].evidence, deskkit_common::BatteryEvidence::Observed);
+        for entry in entries() {
+            if matches!(style_of(&entry), Odm::Rapoo(Style::Query { .. })) {
+                assert_eq!(entry.needs_opt_in(), entry.product != 0x185A);
+            }
+        }
+        // 別的長度、別的 usage 都不開啟
+        let hid = |usage, output_len| crate::HidInterface {
+            input_ids: vec![0xBA],
+            output_ids: vec![0xBA],
+            input_len: 33,
+            output_len,
+            ..interface(0x24AE, 0x185A, 0xFF00, usage)
+        };
+        let fits = |hid: crate::HidInterface| trial[0].locate(&[(0, &hid)]).is_some();
+        assert!(fits(hid(0x0E, 33)));
+        assert!(!fits(hid(0x02, 33)) && !fits(hid(0x0E, 64)));
     }
 
     #[test]

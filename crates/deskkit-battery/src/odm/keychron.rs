@@ -25,6 +25,10 @@ pub enum Style {
     /// Darmoshark 共用接收器，報告 51
     Darmoshark,
     MachenikeL7,
+    /// Keychron Nape Pro：直接連接，或經由配對三部裝置的接收器
+    NapePro {
+        receiver: bool,
+    },
     /// 自行改刷韌體的 Keychron 藍牙鍵盤：以媒體鍵報告夾帶電量
     Beacon,
 }
@@ -112,9 +116,36 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
                 fine.then_some(if asleep { State::Away } else { state })
             })?
         }
+        Style::NapePro { receiver } => {
+            if receiver {
+                match talk.ask(link, &[0x00, 0xB2], |r| nape_is_there(body(r)))? {
+                    None => return Ok(State::Silent),
+                    Some(false) => return Ok(State::Away),
+                    Some(true) => link.pause(50)?,
+                }
+            }
+            talk.ask(link, &[0x00, 0xA7, 0x31], |r| {
+                let p = body(r);
+                p.starts_with(&[0xA7, 0x31])
+                    .then(|| Some(level(byte(p, 2)?, Some(byte(p, 3)? != 0))))?
+            })?
+        }
         Style::Beacon => return listen(link, scene, 1_000, beacon),
     };
     Ok(state.unwrap_or(State::Silent))
+}
+
+/// 接收器的三個配對位置（各為 VID、PID、狀態）：唯一連線中的裝置是不是 Nape Pro。
+/// 電量查詢不能指定位置，因此同時連著別的裝置時不能確定讀到的是誰。
+fn nape_is_there(p: &[u8]) -> Option<bool> {
+    const NAPE_PRO: [u8; 4] = [0x34, 0x34, 0x40, 0x04];
+    if byte(p, 0)? != 0xB2 {
+        return None;
+    }
+    let slots = [p.get(2..7)?, p.get(7..12)?, p.get(12..17)?];
+    let mut online = slots.iter().filter(|slot| slot[4] == 1);
+    let first = online.next();
+    Some(online.next().is_none() && first.is_some_and(|slot| slot[..4] == NAPE_PRO))
 }
 
 /// 開頭的 00 加上 64 位元組訊框；最後一個位元組使總和為 A1。
@@ -184,6 +215,10 @@ pub fn entries() -> Vec<Entry> {
         .feat(0xB3, exactly(64))
         .answer(0xB4, exactly(64));
     let waizowl = Spot::exact(0xFF0A, 0x0001).both(0x00, exactly(65));
+    let nape = |receiver| {
+        let raw = Spot::exact(0xFF60, 0x0061).both(0x00, exactly(33));
+        make(Style::NapePro { receiver }, raw).held()
+    };
     let telink = Spot::exact(0x008C, 0x0001);
     let darmoshark = telink.mi(1).feat(0x51, exactly(21));
     let l7 = |mi| {
@@ -218,6 +253,11 @@ pub fn entries() -> Vec<Entry> {
         models(
             make(Style::Darmoshark, darmoshark).text(Text::Maker("Darmoshark")),
             &[("Darmoshark", "M3 / M3S / N3", &[0x248A_FF30], &[])],
+        ),
+        models(nape(true), &[("Keychron", "Nape Pro", &[0x3434_D026], &[])]),
+        models(
+            nape(false),
+            &[("Keychron", "Nape Pro", &[], &[0x3434_0440])],
         ),
         models(
             machenike,
@@ -278,6 +318,35 @@ mod tests {
             assert_eq!(reading.charging, Some(charging));
         }
         assert_eq!(waizowl(&[1, 0, 0x81, 1, 0]), None);
+    }
+
+    #[test]
+    fn nape_pro_is_confirmed_before_it_is_asked() {
+        let slots = |mouse: u8, other: u8| {
+            let list = [
+                0, 0xB2, 0, 0x34, 0x34, 0x40, 0x04, mouse, 0x34, 0x34, 0xD0, 0x28, other,
+            ];
+            padded(&list, 33)
+        };
+        let answer = padded(&[0, 0xA7, 0x31, 72, 1], 33);
+        let mut link = Script::new()
+            .expect(&[0, 0xB2], &[&slots(1, 0)])
+            .expect(&[0, 0xA7, 0x31], &[&slots(1, 0), &answer]);
+        let reading = only(read_as(0x3434, 0xD026, &mut link));
+        assert_eq!((reading.percent, reading.charging), (Some(72), Some(true)));
+        // 不在線上、還連著別的裝置、只有別的裝置：都不問電量
+        for (mouse, other) in [(0, 0), (1, 1), (0, 1)] {
+            let mut link = Script::new().expect(&[0, 0xB2], &[&slots(mouse, other)]);
+            assert_eq!(state(read_as(0x3434, 0xD026, &mut link)), State::Away);
+            assert_eq!(link.sent().len(), 1);
+        }
+        assert_eq!(nape_is_there(&slots(1, 0)[1..12]), None);
+
+        let mut cable = Script::new().expect(&[0, 0xA7, 0x31], &[&answer[..4], &answer]);
+        assert_eq!(only(read_as(0x3434, 0x0440, &mut cable)).percent, Some(72));
+        for product in [0xD026, 0x0440] {
+            assert!(crate::testing::entry(0x3434, product, 0).held);
+        }
     }
 
     /// 規格範例：88% 充電、66% 無線。

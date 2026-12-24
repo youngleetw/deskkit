@@ -3,7 +3,7 @@
 use deskkit_common::WirelessDeviceKind::{self, Headset, Keyboard, Mouse, Other};
 
 use crate::link::{Link, LinkResult, Pipe, Unlabelled, ask, ask_unlabelled, body, byte};
-use crate::reading::{Reading, SlotState, State};
+use crate::reading::{Reading, SlotState, State, steps};
 use crate::registry::{Entry, Place, Protocol, Scene, Spot};
 
 /// 屬性協定的「讀取」；寫入的動詞不會出現在這個模組。
@@ -189,7 +189,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<
     }
 }
 
-/// 段數與狀態；規格來源對其他段數的說法互相矛盾，視為未知。
+/// 五段電量與狀態。裝置只報告第幾段，這裡平均分配，因此只是大略的刻度；其他段數視為未知。
 fn older(r: &[u8]) -> Option<Reading> {
     let (step, state) = (byte(r, 4)?, byte(r, 5)?);
     let charging = match state {
@@ -197,11 +197,10 @@ fn older(r: &[u8]) -> Option<Reading> {
         2 => Some(true),
         _ => return None,
     };
-    let percent = [0, 15, 30, 50, 100].get(usize::from(step)).copied();
-    Some(percent.map_or_else(
-        || Reading::unknown_level(charging),
-        |p| Reading::percent(p).estimated().charging(charging),
-    ))
+    if step > 4 {
+        return Some(Reading::unknown_level(charging));
+    }
+    Some(steps(step, 25, 4).charging(charging))
 }
 
 fn void(r: &[u8]) -> Option<State> {
@@ -460,8 +459,11 @@ mod tests {
     fn older_protocol_steps() {
         assert_eq!(
             older(&[9, 9, 9, 9, 3, 1]),
-            Some(Reading::percent(50).estimated().charging(Some(false)))
+            Some(Reading::percent(75).estimated().charging(Some(false)))
         );
+        let levels = [0, 1, 2, 3, 4].map(|step| older(&[0, 0, 0, 0, step, 1]));
+        let levels = levels.map(|r| r.and_then(|r| r.percent));
+        assert_eq!(levels, [0, 25, 50, 75, 100].map(Some));
         assert_eq!(older(&[0, 0, 0, 0, 6, 2]).and_then(|r| r.percent), None);
         assert_eq!(older(&[0; 6]), None);
         assert_eq!(older(&[0; 4]), None);

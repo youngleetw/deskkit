@@ -7,7 +7,7 @@ use crate::link::{
     Link, LinkResult, Pipe, Unlabelled, ask, ask_unlabelled, body, byte, drain, sum, wait_for,
     word_be, word_le, xor,
 };
-use crate::reading::{Reading, State, from_curve, part};
+use crate::reading::{Reading, State, cell_level, part};
 use crate::registry::{By, Entry, Place, Protocol, Spot, Text};
 
 /// 產品的格式。
@@ -559,19 +559,6 @@ fn moondrop(link: &mut dyn Link) -> LinkResult<State> {
     Ok(percent.map_or(State::Silent, |p| known(p, None)))
 }
 
-const SYN_CELL: [(u16, u8); 10] = [
-    (3500, 0),
-    (3600, 3),
-    (3680, 15),
-    (3720, 26),
-    (3740, 34),
-    (3780, 53),
-    (3840, 66),
-    (3920, 78),
-    (4000, 92),
-    (4080, 100),
-];
-
 fn roccat(r: &[u8]) -> Option<State> {
     if !r.starts_with(&[0x8A, 0x83, 0x06]) {
         return None;
@@ -581,8 +568,7 @@ fn roccat(r: &[u8]) -> Option<State> {
         return Some(State::of(Reading::unknown_level(Some(true))));
     }
     let millivolts = word_le(r, 6).filter(|mv| *mv != 0)?;
-    from_curve(&SYN_CELL, millivolts)
-        .map(|p| State::of(Reading::percent(p).estimated().charging(Some(false))))
+    Some(State::of(cell_level(millivolts).charging(Some(false))))
 }
 
 fn roseselsa(r: &[u8], number: u8) -> Option<State> {
@@ -1168,7 +1154,7 @@ mod tests {
         assert_eq!(
             roccat(&[0x8A, 0x83, 6, 0, 0, 0, 0x64, 0x0F, 0, 0, 0]),
             Some(State::Level(
-                Reading::percent(82).estimated().charging(Some(false))
+                Reading::percent(70).estimated().charging(Some(false))
             ))
         );
         let rose = [0xDD, 1, 4, 0x0C, 0xD0, 0xCB, 0x64, 0xED, 0xAA];

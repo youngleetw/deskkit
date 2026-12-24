@@ -34,6 +34,7 @@ mod hyperx;
 mod interface;
 mod link;
 pub mod merge;
+mod note;
 mod odm;
 mod razer;
 mod reading;

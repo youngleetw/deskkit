@@ -3,8 +3,8 @@
 use deskkit_common::WirelessDeviceKind::{self, Gamepad, Keyboard};
 
 use crate::link::{Link, LinkResult, ask, byte, sum, wait_for};
-use crate::reading::{Reading, State, share, steps};
-use crate::registry::{Entry, Place, Protocol, Spot, Text};
+use crate::reading::{Reading, State, roughly, share, steps};
+use crate::registry::{Entry, Place, Protocol, Spot, Text, exactly};
 
 /// 產品的格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum Style {
     Retro108,
     BeitongPlain,
     BeitongScrambled,
-    /// `id` 為報告 ID；`tenths` 為十段（Apex 6），否則五段
+    /// `id` 為請求的報告 ID（回覆的 ID 可能不同）；`tenths` 為十段（Apex 6），否則五段
     FlydigiNew {
         id: u8,
         tenths: bool,
@@ -98,8 +98,9 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
         }
         Style::FlydigiNew { id, tenths } => {
             ask(link, &[id, 0x5A, 0xA5, 0x01, 0x02, 0x00], WINDOW_MS, |r| {
-                let (first, rest) = r.split_first()?;
-                (*first == id).then(|| flydigi_new(rest, tenths))?
+                // 回覆最前面的報告 ID 不一定與請求相同
+                let start = usize::from(byte(r, 0)? != 0x5A);
+                flydigi_new(r.get(start..)?, tenths)
             })?
         }
         Style::FlydigiOld => ask(link, &[0x05, 0xEC], 500, flydigi_old)?,
@@ -285,17 +286,18 @@ fn flydigi_new(r: &[u8], tenths: bool) -> Option<State> {
 }
 
 fn flydigi_old(r: &[u8]) -> Option<State> {
-    if byte(r, 0)? != 0x05 || byte(r, 1)? == 0xFE || byte(r, 15)? != 0xEC {
+    // 以 05 詢問、以 04 回答；04 FE 是按鍵資料
+    if r.len() != 32 || byte(r, 0)? != 0x04 || byte(r, 1)? == 0xFE || byte(r, 15)? != 0xEC {
         return None;
     }
     let (device, level, link) = (byte(r, 3)?, byte(r, 11)?, byte(r, 12)?);
     if device == 0 || (device == 0x19 && link == 2 && level == 0) {
         return Some(State::Silent);
     }
-    // 最早的型號直接送出電壓值
+    // 部分型號送出單位不明的電壓數值：98 為用盡、114 為充飽
     if (98..=114).contains(&level) {
         let percent = share(u32::from(level - 98), 16);
-        return Some(State::of(Reading::percent(percent).estimated()));
+        return Some(State::of(roughly(u32::from(percent))));
     }
     Some(flydigi_level(level, 20, 5))
 }
@@ -454,7 +456,12 @@ pub fn entries() -> Vec<Entry> {
     }
 
     let beitong = Spot::exact(0x00FF, 0x0003).mi(1).both(0x02, None);
-    let new_flydigi = |id| Spot::exact(0xFFA0, 0x0001).both(id, None);
+    // Apex 5 以 03 詢問、以 04 回答；其他兩款沒有報告 ID
+    let flydigi_page = Spot::exact(0xFFA0, 0x0001);
+    let apex5 = flydigi_page
+        .out(0x03, exactly(32))
+        .answer(0x04, exactly(32));
+    let plain_flydigi = flydigi_page.both(0x00, exactly(33));
     let flydigi = |id, tenths| Style::FlydigiNew { id, tenths };
     all.extend([
         new(
@@ -500,7 +507,7 @@ pub fn entries() -> Vec<Entry> {
             "Apex 5",
             Gamepad,
             flydigi(0x03, false),
-            new_flydigi(0x03),
+            apex5,
         ),
         new(
             (0x37D7, 0x2502),
@@ -508,7 +515,7 @@ pub fn entries() -> Vec<Entry> {
             "Apex 6",
             Gamepad,
             flydigi(0x00, true),
-            new_flydigi(0x00),
+            plain_flydigi,
         ),
         new(
             (0x37D7, 0x2401),
@@ -516,7 +523,7 @@ pub fn entries() -> Vec<Entry> {
             "Vader 5 Pro",
             Gamepad,
             flydigi(0x00, false),
-            new_flydigi(0x00),
+            plain_flydigi,
         ),
         new(
             (0x04B4, 0x2412),
@@ -524,8 +531,12 @@ pub fn entries() -> Vec<Entry> {
             "控制器",
             Gamepad,
             Style::FlydigiOld,
-            Spot::exact(0xFFA0, 0x0001).out(0x05, Some((12, 32))),
-        ),
+            flydigi_page
+                .out(0x05, Some((12, 32)))
+                .answer(0x04, exactly(32)),
+        )
+        // 電量位元組只有單一來源
+        .observed(),
         new(
             (0x4131, 0x3519),
             "Leadjoy",
@@ -659,15 +670,23 @@ mod tests {
     #[test]
     fn flydigi() {
         let answer = [
-            0x03, 0x5A, 0xA5, 0x01, 0x20, 0x00, 0x80, 0x01, 0, 0, 0, 0, 0x13,
+            0x04, 0x5A, 0xA5, 0x01, 0x20, 0x00, 0x80, 0x01, 0, 0, 0, 0, 0x13,
         ];
         let request = [0x03, 0x5A, 0xA5, 0x01, 0x02, 0x00];
-        let mut link = Script::new().expect(&request, &[&padded(&answer, 33)]);
+        let mut link = Script::new().expect(&request, &[&padded(&answer, 32)]);
         let reading = only(read_as(0x37D7, 0x2501, &mut link));
         assert_eq!(
             reading,
             Reading::percent(60).estimated().charging(Some(true))
         );
+        // 沒有報告 ID 的機型：Windows 在前面補 00
+        let mut plain = answer;
+        plain[0] = 0;
+        let mut link = Script::new().expect(
+            &[0, 0x5A, 0xA5, 1, 2, 0],
+            &[&[0x04, 0xFE, 1], &padded(&plain, 33)],
+        );
+        assert_eq!(only(read_as(0x37D7, 0x2401, &mut link)).percent, Some(60));
         // 提早一個位元組的格式
         let early = [0x5A, 0xA5, 1, 0, 0x82, 0, 0, 0, 0, 0, 0x04];
         assert!(
@@ -675,12 +694,19 @@ mod tests {
         );
         assert_eq!(flydigi_new(&early[..6], false), None);
 
-        let old = at(32, &[(0, 5), (3, 0x14), (11, 0x03), (15, 0xEC)]);
+        let old = at(32, &[(0, 4), (3, 0x14), (11, 0x03), (15, 0xEC)]);
         assert!(matches!(flydigi_old(&old), Some(State::Level(r)) if r.percent == Some(60)));
-        let raw = at(32, &[(0, 5), (3, 0x14), (11, 106), (15, 0xEC)]);
+        let raw = at(32, &[(0, 4), (3, 0x14), (11, 106), (15, 0xEC)]);
         assert!(matches!(flydigi_old(&raw), Some(State::Level(r)) if r.percent == Some(50)));
-        let input = at(32, &[(0, 5), (1, 0xFE), (3, 1), (15, 0xEC)]);
+        let input = at(32, &[(0, 4), (1, 0xFE), (3, 1), (15, 0xEC)]);
         assert_eq!(flydigi_old(&input), None);
+        let echo = at(32, &[(0, 5), (3, 0x14), (11, 0x03), (15, 0xEC)]);
+        assert_eq!(flydigi_old(&echo), None, "請求的報告 ID 不是回覆");
+        let entry = crate::testing::entry(0x04B4, 0x2412, 0);
+        assert!(entry.needs_opt_in());
+        let mut link = Script::new().expect(&[5, 0xEC], &[&input, &old]);
+        let reading = only(read_as(0x04B4, 0x2412, &mut link));
+        assert_eq!(reading.percent, Some(60));
     }
 
     /// 規格範例 7。

@@ -1,11 +1,12 @@
 //! 每一輪決定問誰、多久再問、沒有回應時沿用什麼。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 
 use crate::interface::{Bus, HidInterface, PlaceId};
 use crate::link::{Link, LinkError, LinkResult};
+use crate::note::{Notebook, Status, describe};
 use crate::reading::{Reading, Sighting, SlotState, Source, State};
 use crate::registry::{self, By, Entry, Protocol, Scene, Text};
 use crate::standard;
@@ -189,6 +190,7 @@ struct Job {
 #[derive(Default)]
 pub struct Engine {
     tracks: HashMap<Key, Track>,
+    notes: Notebook,
 }
 
 impl Engine {
@@ -196,6 +198,11 @@ impl Engine {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 取走上次之後的狀態改變，每部裝置一行，供寫入日誌；不含路徑、序號或自訂名稱。
+    pub fn take_changes(&mut self) -> Vec<String> {
+        self.notes.take()
     }
 
     /// 執行一輪：詢問到期的裝置，回傳目前看得到的所有讀數。
@@ -217,6 +224,8 @@ impl Engine {
             .collect();
         // 拔除的裝置連同長期開著的通道一起放掉
         self.tracks.retain(|key, _| present.contains(key));
+        self.notes.keep(interfaces);
+        note_unasked(&mut self.notes, &jobs, interfaces, system_known, policy);
 
         let start = host.now_ms();
         for (key, members) in &standard {
@@ -236,7 +245,11 @@ impl Engine {
             }
             let track = self.tracks.entry(job.key).or_default();
             if track.is_due(host.now_ms()) {
-                ask_one(track, job, interfaces, policy, left, host);
+                let status = ask_one(track, job, interfaces, policy, left, host);
+                if let Some(status) = status {
+                    let unit = (job.key.place, job.key.vendor, job.key.product);
+                    self.notes.note(unit, job.entry, status);
+                }
             }
         }
 
@@ -371,6 +384,49 @@ fn plan_standard(
         .collect()
 }
 
+/// 認得的產品沒有詢問時說明原因。
+fn note_unasked(
+    notes: &mut Notebook,
+    jobs: &[Job],
+    interfaces: &[HidInterface],
+    system_known: &HashSet<PlaceId>,
+    policy: Policy,
+) {
+    let units: BTreeSet<Unit> = interfaces
+        .iter()
+        .filter(|hid| {
+            let from_system = hid.place.is_some_and(|place| system_known.contains(&place));
+            !from_system
+        })
+        .map(|hid| (hid.place, hid.vendor, hid.product))
+        .collect();
+    for unit in units {
+        let asked = jobs
+            .iter()
+            .any(|job| (job.key.place, job.key.vendor, job.key.product) == unit);
+        let listed: Vec<&Entry> = registry::entries()
+            .iter()
+            .filter(|entry| (entry.vendor, entry.product) == (unit.1, unit.2))
+            // 共用識別碼的產品要靠名稱分辨：不能說它就是哪一款
+            .filter(|entry| entry.text == Text::Any)
+            .collect();
+        let Some(first) = listed.first().filter(|_| !asked) else {
+            continue;
+        };
+        let allowed = |entry: &&Entry| policy.try_unverified || !entry.needs_opt_in();
+        let status = if listed.iter().any(allowed) {
+            let own = interfaces
+                .iter()
+                .filter(|hid| (hid.place, hid.vendor, hid.product) == unit);
+            Status::NoPlace(describe(own))
+        } else {
+            Status::NeedsSwitch
+        };
+        notes.note(unit, first, status);
+    }
+}
+
+/// 詢問一部裝置；回傳這次的狀態，沒有新消息時為 `None`。
 fn ask_one(
     track: &mut Track,
     job: &Job,
@@ -378,7 +434,7 @@ fn ask_one(
     policy: Policy,
     left_ms: u64,
     host: &mut dyn Host,
-) {
+) -> Option<Status> {
     let entry = job.entry;
     let access = entry.access(policy.try_unverified);
     let stays_open = entry.stays_open(policy.try_unverified);
@@ -400,10 +456,15 @@ fn ask_one(
         None => Err(LinkError::Failed),
     };
     if result == Err(LinkError::Cancelled) {
-        return;
+        return None;
     }
+    let failed = result.is_err();
     let now = host.now_ms();
     let states = result.unwrap_or_default();
+    let reading = states.iter().find_map(|s| match &s.state {
+        State::Level(reading) => Some((reading.percent, reading.charging)),
+        _ => None,
+    });
     // 保持開啟的通道沒有新報告，代表電量沒有改變，不是裝置沒有回應
     let nothing_new = stays_open
         && entry.quiet_means_unchanged()
@@ -417,6 +478,21 @@ fn ask_one(
     // 等事件的裝置有讀數之後只聽不問，可以每分鐘看一次
     let only_listens = entry.is_passive() || (stays_open && !track.slots.is_empty());
     track.schedule(outcome, only_listens, now);
+    if nothing_new {
+        return None;
+    }
+    Some(match outcome {
+        _ if failed => Status::Closed,
+        _ if track.next_ms == NEVER => Status::Stopped,
+        Outcome::Silent => Status::Silent,
+        Outcome::Strike => Status::Wrong,
+        Outcome::Away => Status::Away,
+        Outcome::Muddled => Status::Muddled,
+        Outcome::Read { .. } => {
+            let (percent, charging) = reading.unwrap_or_default();
+            Status::Read { percent, charging }
+        }
+    })
 }
 
 fn converse(
@@ -640,6 +716,62 @@ mod tests {
     }
 
     #[test]
+    fn one_line_is_written_per_state_change() {
+        let vt9 = HidInterface {
+            input_ids: vec![0xBA],
+            output_ids: vec![0xBA],
+            input_len: 33,
+            output_len: 33,
+            place: Some([7; 16]),
+            product_text: Some("SN-12345".to_string()),
+            ..interface(0x24AE, 0x185A, 0xFF00, 0x0E)
+        };
+        let mut engine = Engine::new();
+        let mut host = Fake::default();
+        let hids = [vt9.clone()];
+        round(&mut engine, &hids, &mut host);
+        let first = engine.take_changes();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].starts_with("雷柏 VT9 Pro：沒有回應"), "{first:?}");
+        host.advance(MINUTE_MS);
+        round(&mut engine, &hids, &mut host);
+        assert_eq!(engine.take_changes().len(), 0, "狀態沒有改變");
+
+        assert!(
+            host.sent
+                .borrow()
+                .iter()
+                .all(|r| r[..] == [0xBA, 0xA5, 0xAA])
+        );
+
+        // 百分比改變不算新的狀態，開始充電才算
+        let mut engine = Engine::new();
+        let mut written = Vec::new();
+        for value in [0x0B, 0x0A, 0x8A] {
+            host.reply(&[0xD2, value, 0]);
+            round(&mut engine, &[aerox()], &mut host);
+            written.push(engine.take_changes().len());
+            host.advance(DISCHARGING_MS);
+        }
+        assert_eq!(written, [1, 0, 1]);
+
+        let mut other = vt9.clone();
+        other.usage = 2;
+        let mut air = vt9;
+        air.product = 0x1601;
+        let mut engine = Engine::new();
+        engine.round(&[other, air], &HashSet::new(), Policy::default(), &mut host);
+        let lines = engine.take_changes();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("FF00:0002 輸入 33 輸出 33"))
+        );
+        assert!(lines.iter().any(|l| l.contains("嘗試讀取未實測的裝置")));
+        assert!(!lines.concat().contains("12345"));
+    }
+
+    #[test]
     fn unknown_and_mismatching_devices_are_never_opened() {
         let mut unknown = aerox();
         unknown.product = 0x9999;
@@ -665,7 +797,10 @@ mod tests {
         for entry in registry::entries() {
             let active = !entry.is_passive();
             let weak = entry.untested || entry.evidence == BatteryEvidence::Observed;
-            assert_eq!(entry.needs_opt_in(), entry.held || (active && weak));
+            assert_eq!(
+                entry.needs_opt_in(),
+                entry.held || (active && weak && !entry.on_trial)
+            );
         }
         // DAREU A3 只有單一來源
         let mut hid = HidInterface {

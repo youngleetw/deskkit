@@ -125,6 +125,39 @@ mod tests {
     use crate::testing::{Script, entry, only, padded, read_as, read_entry, state};
 
     /// 規格範例：87%，2.4G。
+    /// 長度包含報告 ID：只支援 00 加 64 位元組。
+    #[test]
+    fn only_the_65_byte_form_is_opened() {
+        for entry in entries() {
+            if entry.name == "A98" {
+                continue;
+            }
+            let (page, usage) = if entry.product == 0x7FFF {
+                (0xFF01, 1)
+            } else {
+                (0xFF02, 2)
+            };
+            let fits = |len| {
+                let text = if entry.name == "ML7" {
+                    "ML7"
+                } else {
+                    "Keyboard"
+                };
+                let hid = crate::HidInterface {
+                    number: Some(0),
+                    input_ids: vec![0],
+                    output_ids: vec![0],
+                    input_len: len,
+                    output_len: len,
+                    product_text: Some(text.to_string()),
+                    ..crate::testing::interface(entry.vendor, entry.product, page, usage)
+                };
+                entry.locate(&[(0, &hid)]).is_some()
+            };
+            assert!(fits(65) && !fits(64), "{}", entry.name);
+        }
+    }
+
     #[test]
     fn keyboards_are_asked_once() {
         let ask: &[u8] = &[0, 0xAA, 0x55, 0xCC, 0x33, 0x0E];

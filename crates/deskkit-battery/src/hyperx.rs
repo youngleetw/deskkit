@@ -3,7 +3,7 @@
 use deskkit_common::WirelessDeviceKind::{self, Headset, Mouse};
 
 use crate::link::{Link, LinkResult, ask, ask_any_pipe, body, byte, word_be};
-use crate::reading::{Reading, State, from_curve};
+use crate::reading::{Reading, State, cell_level};
 use crate::registry::{Entry, Place, Protocol, Spot};
 
 /// 產品的格式。
@@ -22,21 +22,6 @@ pub enum Style {
 }
 
 const WINDOW_MS: u64 = 600;
-
-/// Cloud Flight 電壓對照：依觀察到的範圍選定，誤差約一成。
-const FLIGHT_CELL: [(u16, u8); 11] = [
-    (3300, 0),
-    (3674, 10),
-    (3733, 20),
-    (3754, 30),
-    (3774, 40),
-    (3794, 50),
-    (3824, 60),
-    (3860, 70),
-    (3910, 80),
-    (3960, 90),
-    (3980, 100),
-];
 
 /// 問一題，回覆必須以 `start` 開頭，取第 `at` 個位元組。
 fn value(link: &mut dyn Link, request: &[u8], start: &[u8], at: usize) -> LinkResult<Option<u8>> {
@@ -162,11 +147,7 @@ fn cloud_flight(r: &[u8]) -> Option<State> {
     Some(match word_be(r, 3)? {
         0 | 4_701.. => State::Silent,
         4_116.. => State::of(Reading::unknown_level(Some(true))),
-        4_096.. => State::of(Reading::percent(100).estimated()),
-        millivolts => State::or_silent(
-            from_curve(&FLIGHT_CELL, millivolts)
-                .map(|percent| Reading::percent(percent).estimated().charging(Some(false))),
-        ),
+        millivolts => State::of(cell_level(millivolts).charging(Some(false))),
     })
 }
 
@@ -410,7 +391,7 @@ mod tests {
         let reading = only(read_as(0x0951, 0x16C4, &mut link));
         assert_eq!(
             reading,
-            Reading::percent(78).estimated().charging(Some(false))
+            Reading::percent(60).estimated().charging(Some(false))
         );
         let at = |mv: u16| {
             let [high, low] = mv.to_be_bytes();
@@ -422,7 +403,7 @@ mod tests {
             at(4_116),
             Some(State::Level(Reading::unknown_level(Some(true))))
         );
-        assert!(matches!(at(4_100), Some(State::Level(r)) if r.percent == Some(100)));
+        assert!(matches!(at(4_100), Some(State::Level(r)) if r.percent == Some(90)));
         assert_eq!(cloud_flight(&[0x21, 0xFF, 0x05, 0x0F, 0x3C]), None);
     }
 

@@ -180,7 +180,11 @@ pub fn entries() -> Vec<Entry> {
     [
         models(make(ten, vendor), TEN),
         models(either(ten, vendor, lite), LITE),
-        models(make(Style::Usual { command: 0x30 }, vendor), THIRTY),
+        // 與 SC580 共用產品 ID，有 feature 集合的是 SC580
+        models(
+            make(Style::Usual { command: 0x30 }, vendor).unless(feature),
+            THIRTY,
+        ),
         models(make(Style::Aj179, aj179).held(), AJAZZ),
         models(either(Style::Legion, legion(33), legion(32)), LEGION),
         models(make(Style::Sc580, feature), SC580),
@@ -210,6 +214,33 @@ mod tests {
         assert_eq!(pushed(&[0xC1, 0, 0, 1]), None);
         assert_eq!(usual(&[0x10, 0, 1], 0x10), None);
         assert_eq!(usual(&reply[1..], 0x30), None);
+    }
+
+    /// 089D:062F 與 088D:062E 有兩款產品：每次只會問其中一款。
+    #[test]
+    fn shared_receivers_are_asked_once() {
+        for (vendor, product) in [(0x089D, 0x062F), (0x088D, 0x062E)] {
+            let vendor_page = crate::HidInterface {
+                input_ids: vec![0],
+                output_ids: vec![0],
+                input_len: 33,
+                output_len: 33,
+                ..crate::testing::interface(vendor, product, 0xFF01, 0x10)
+            };
+            let feature = crate::HidInterface {
+                feature_ids: vec![0x0F],
+                feature_len: 33,
+                ..crate::testing::interface(vendor, product, 0xFF00, 1)
+            };
+            let names = |group: &[(usize, &crate::HidInterface)]| -> Vec<&str> {
+                let fits = |e: &&Entry| e.locate(group).is_some();
+                let all = crate::registry::entries().iter();
+                all.filter(fits).map(|e| e.name).collect()
+            };
+            assert_eq!(names(&[(0, &vendor_page)]), ["S9 / H2"]);
+            assert_eq!(names(&[(0, &vendor_page), (1, &feature)]), ["SC580"]);
+            assert_eq!(names(&[(1, &feature)]), ["SC580"]);
+        }
     }
 
     /// 規格範例：90% 充電。

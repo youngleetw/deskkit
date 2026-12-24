@@ -4,7 +4,7 @@ use deskkit_common::BatteryPartKind::{Case, Left, Right};
 use deskkit_common::WirelessDeviceKind::{self, Headset, Keyboard, Mouse};
 
 use crate::link::{Link, LinkResult, ask, byte, word_le};
-use crate::reading::{Reading, State, from_curve, part, steps};
+use crate::reading::{Reading, State, cell_level, part, steps};
 use crate::registry::{By, Entry, Place, Protocol, Spot};
 
 /// 讀取。其他開頭會寫入或儲存設定，不在這個模組出現。
@@ -201,33 +201,8 @@ fn strix_go(r: &[u8]) -> State {
         0x00 => return State::Away,
         _ => return State::Silent,
     }
-    let charging = state == 0x0A;
-    // 充電時量到的電壓偏高
-    let millivolts = millivolts.saturating_sub(if charging { 160 } else { 0 });
-    let percent = match millivolts {
-        4_100.. => 100,
-        3_800.. => 75,
-        3_700.. => 50,
-        3_500.. => 25,
-        _ => 10,
-    };
-    State::of(
-        Reading::percent(percent)
-            .estimated()
-            .charging(Some(charging)),
-    )
+    State::of(cell_level(millivolts).charging(Some(state == 0x0A)))
 }
-
-const H3_CELL: [(u16, u8); 8] = [
-    (3320, 0),
-    (3500, 8),
-    (3600, 20),
-    (3700, 35),
-    (3800, 55),
-    (3900, 70),
-    (4000, 85),
-    (4150, 100),
-];
 
 /// `None` 代表數值還沒準備好，要再問一次。
 fn tuf_h3(r: &[u8]) -> Option<State> {
@@ -238,13 +213,9 @@ fn tuf_h3(r: &[u8]) -> Option<State> {
     match (state, millivolts) {
         (0x0A, _) => None,
         (_, 0) => Some(State::Away),
-        _ => from_curve(&H3_CELL, millivolts).map(|percent| {
-            State::of(
-                Reading::percent(percent)
-                    .estimated()
-                    .charging(Some(state == 0x05)),
-            )
-        }),
+        _ => Some(State::of(
+            cell_level(millivolts).charging(Some(state == 0x05)),
+        )),
     }
 }
 
@@ -642,7 +613,7 @@ mod tests {
         let report = [0xFF, 0x1B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xD8, 0x0E];
         assert_eq!(
             strix_go(&report),
-            State::Level(Reading::percent(75).estimated().charging(Some(false)))
+            State::Level(Reading::percent(40).estimated().charging(Some(false)))
         );
         assert_eq!(
             strix_go(&[0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
@@ -653,7 +624,7 @@ mod tests {
         assert_eq!(
             tuf_h3(&h3),
             Some(State::Level(
-                Reading::percent(55).estimated().charging(Some(true))
+                Reading::percent(40).estimated().charging(Some(true))
             ))
         );
         let mut waiting = h3;

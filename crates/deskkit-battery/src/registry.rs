@@ -320,6 +320,8 @@ pub struct Entry {
     pub by: By,
     /// 要開啟的集合
     pub place: Place,
+    /// 同一部裝置有這種集合時是另一款產品，不詢問
+    pub unless: Option<Spot>,
     /// 共用產品 ID 的額外條件
     pub text: Text,
     /// 查詢方式的查證程度
@@ -328,6 +330,8 @@ pub struct Entry {
     pub untested: bool,
     /// 規格要求預設關閉，即使只是被動收資料
     pub held: bool,
+    /// 有使用者表示擁有並願意測試，不必開啟開關就詢問；查證程度不因此改變
+    pub on_trial: bool,
     /// 協定
     pub protocol: Protocol,
 }
@@ -350,10 +354,12 @@ impl Entry {
             kind,
             by: By::Radio,
             place,
+            unless: None,
             text: Text::Any,
             evidence: BatteryEvidence::Independent,
             untested: false,
             held: false,
+            on_trial: false,
             protocol,
         }
     }
@@ -386,6 +392,20 @@ impl Entry {
         self
     }
 
+    /// 由擁有這個產品的使用者測試，預設就詢問。
+    #[must_use]
+    pub const fn on_trial(mut self) -> Self {
+        self.on_trial = true;
+        self
+    }
+
+    /// 有這種集合時就是另一款產品。
+    #[must_use]
+    pub const fn unless(mut self, spot: Spot) -> Self {
+        self.unless = Some(spot);
+        self
+    }
+
     /// 必須相符的裝置字串。
     #[must_use]
     pub const fn text(mut self, text: Text) -> Self {
@@ -398,7 +418,9 @@ impl Entry {
     #[must_use]
     pub fn needs_opt_in(&self) -> bool {
         self.held
-            || (!self.is_passive() && (self.untested || self.evidence == BatteryEvidence::Observed))
+            || (!self.is_passive()
+                && !self.on_trial
+                && (self.untested || self.evidence == BatteryEvidence::Observed))
     }
 
     /// 是否只聽不問。
@@ -468,6 +490,10 @@ impl Entry {
 
     /// 在同一部實體裝置的集合中找出要開啟的那些；找不到或有歧義時為 `None`。
     pub(crate) fn locate(&self, group: &[(usize, &HidInterface)]) -> Option<Vec<usize>> {
+        let is_other = |spot: Spot| group.iter().any(|(_, hid)| spot.matches(hid));
+        if self.unless.is_some_and(is_other) {
+            return None;
+        }
         let candidates = group.iter().filter(|(_, hid)| {
             hid.vendor == self.vendor && hid.product == self.product && self.text.matches(hid)
         });

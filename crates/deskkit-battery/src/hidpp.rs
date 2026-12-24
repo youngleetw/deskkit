@@ -7,7 +7,7 @@ use deskkit_common::WirelessDeviceKind::{self, Headset, Keyboard, Mouse, Other};
 
 use crate::interface::{Bus, HidInterface};
 use crate::link::{Link, LinkError, LinkResult, drain, wait_for, word_be};
-use crate::reading::{Reading, SlotState, State, from_curve};
+use crate::reading::{Reading, SlotState, State, cell_level};
 use crate::registry::{Entry, Place, Protocol, Scene};
 
 const SHORT: u8 = 0x10;
@@ -29,39 +29,6 @@ const REGISTER_READ: u8 = 0x81;
 const REGISTER_MILEAGE: u8 = 0x0D;
 const REGISTER_STATUS: u8 = 0x07;
 
-/// 鋰電池電壓對照（毫伏、百分比）。
-const CELL: [(u16, u8); 13] = [
-    (3500, 0),
-    (3579, 2),
-    (3646, 5),
-    (3671, 10),
-    (3717, 20),
-    (3751, 30),
-    (3778, 40),
-    (3811, 50),
-    (3859, 60),
-    (3922, 70),
-    (3989, 80),
-    (4067, 90),
-    (4186, 100),
-];
-const G533_CELL: [(u16, u8); 6] = [
-    (3330, 0),
-    (3680, 5),
-    (3750, 20),
-    (3790, 30),
-    (3850, 50),
-    (4200, 100),
-];
-const G535_CELL: [(u16, u8); 6] = [
-    (3310, 0),
-    (3664, 5),
-    (3730, 20),
-    (3766, 30),
-    (3817, 50),
-    (4175, 100),
-];
-
 /// 這個產品 ID 是什麼。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -73,7 +40,7 @@ pub enum Role {
     Headset(HeadsetCell),
 }
 
-/// 耳機的電壓曲線與備用查詢。
+/// 耳機的電壓下限與備用查詢。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadsetCell {
     Common,
@@ -82,11 +49,11 @@ pub enum HeadsetCell {
 }
 
 impl HeadsetCell {
-    const fn curve(self) -> &'static [(u16, u8)] {
+    /// 低於這個電壓（毫伏）的不是電量：耳機早就關機了。
+    const fn floor(self) -> u16 {
         match self {
-            Self::Common => &CELL,
-            Self::G533 => &G533_CELL,
-            Self::G535 => &G535_CELL,
+            Self::Common => 0,
+            Self::G533 | Self::G535 => 3_200,
         }
     }
 
@@ -547,12 +514,7 @@ fn voltage(data: &[u8; 16]) -> Option<Reading> {
     let millivolts = word_be(data, 0).filter(|mv| plausible(*mv))?;
     let flags = data[2];
     let charging = flags & 0x80 != 0 && matches!(flags & 0x07, 0 | 1);
-    let percent = from_curve(&CELL, millivolts)?;
-    Some(
-        Reading::percent(percent)
-            .estimated()
-            .charging(Some(charging)),
-    )
+    Some(cell_level(millivolts).charging(Some(charging)))
 }
 
 /// 功能 1F20：耳機電壓；沒有連上時為 `None`。
@@ -562,13 +524,12 @@ fn headset_voltage(data: &[u8; 16], cell: HeadsetCell) -> Option<Reading> {
         return None;
     }
     let charging = Some(flags & 0x06 != 0);
-    let floor = cell.curve().first().map_or(0, |p| p.0);
     let level = word_be(data, 0)
-        .filter(|mv| plausible(*mv) && (cell == HeadsetCell::Common || *mv >= floor))
-        .and_then(|mv| from_curve(cell.curve(), mv));
+        .filter(|mv| plausible(*mv) && *mv >= cell.floor())
+        .map(cell_level);
     Some(level.map_or_else(
         || Reading::unknown_level(charging),
-        |percent| Reading::percent(percent).estimated().charging(charging),
+        |reading| reading.charging(charging),
     ))
 }
 
@@ -856,7 +817,7 @@ mod tests {
     #[test]
     fn voltage_becomes_an_estimate() {
         let reading = voltage(&data(&[0x0E, 0xE2, 0x00])).expect("電壓");
-        assert_eq!(reading.percent, Some(50));
+        assert_eq!(reading.percent, Some(40));
         assert_eq!(reading.charging, Some(false));
         assert_eq!(reading.precision, deskkit_common::BatteryPrecision::Step);
         assert_eq!(voltage(&data(&[0x01, 0x00, 0x00])), None);
@@ -894,12 +855,12 @@ mod tests {
     #[test]
     fn headset_voltage_and_switched_off_headset() {
         let on = headset_voltage(&data(&[0x0F, 0x9E, 0x03]), HeadsetCell::Common).expect("開機");
-        assert_eq!((on.percent, on.charging), (Some(81), Some(true)));
+        assert_eq!((on.percent, on.charging), (Some(80), Some(true)));
         assert_eq!(
             headset_voltage(&data(&[0x0F, 0x9E, 0x00]), HeadsetCell::Common),
             None
         );
-        // 低於 0% 的電壓不是讀數
+        // 太低的電壓不是讀數
         let low = headset_voltage(&data(&[0x0C, 0x00, 0x01]), HeadsetCell::G533).expect("開機");
         assert_eq!(low.percent, None);
     }

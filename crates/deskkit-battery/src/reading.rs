@@ -205,22 +205,28 @@ pub fn steps(step: u8, size: u8, top: u8) -> Reading {
     Reading::percent(step.saturating_mul(size).min(100)).estimated()
 }
 
-/// 依「電壓、百分比」對照點（由低到高）線性內插；超出兩端取端點。
-pub fn from_curve(points: &[(u16, u8)], millivolts: u16) -> Option<u8> {
-    let (first, last) = (points.first()?, points.last()?);
-    if millivolts <= first.0 {
-        return Some(first.1);
-    }
-    if millivolts >= last.0 {
-        return Some(last.1);
-    }
-    let pair = points.windows(2).find(|p| millivolts <= p[1].0)?;
-    let ((low_mv, low), (high_mv, high)) = (pair[0], pair[1]);
-    let span = u32::from(high_mv - low_mv).max(1);
-    let gain = u32::from(high - low) * u32::from(millivolts - low_mv);
-    // 先放大再四捨五入，49.7 才會成為 50
-    let percent = u32::from(low) + (gain + span / 2) / span;
-    u8::try_from(percent).ok()
+/// 單顆鋰電池的電壓換算成大略的電量，取到最接近的 10%。
+///
+/// 這是依一般電池常識自訂的三段直線，不是任何產品的對照表：充飽約 4.2 V；大部分電量在
+/// 3.65–3.95 V 之間平緩下降；3.4 V 以下幾乎用盡。負載、溫度與充電都會使電壓偏移，
+/// 只能當作估計。
+pub fn cell_level(millivolts: u16) -> Reading {
+    const BENDS: [(u32, u32); 4] = [(3_400, 0), (3_650, 10), (3_950, 75), (4_200, 100)];
+    let now = u32::from(millivolts);
+    let percent = BENDS
+        .windows(2)
+        .find(|part| now < part[1].0)
+        .map_or(100, |part| {
+            let ((from, low), (to, high)) = (part[0], part[1]);
+            low + now.saturating_sub(from) * (high - low) / (to - from)
+        });
+    roughly(percent)
+}
+
+/// 粗略的估計值：取到最接近的 10%。
+pub fn roughly(percent: u32) -> Reading {
+    let tens = (percent.min(100) + 5) / 10 * 10;
+    Reading::percent(u8::try_from(tens).unwrap_or(100)).estimated()
 }
 
 #[cfg(test)]
@@ -247,12 +253,20 @@ mod tests {
     }
 
     #[test]
-    fn curves_interpolate_and_clamp() {
-        let points = [(3500, 0), (3778, 40), (3811, 50), (4186, 100)];
-        assert_eq!(from_curve(&points, 3000), Some(0));
-        assert_eq!(from_curve(&points, 3810), Some(50));
-        assert_eq!(from_curve(&points, 4300), Some(100));
-        assert_eq!(from_curve(&[], 4000), None);
+    fn cell_voltage_gives_coarse_estimates() {
+        let at = |mv| cell_level(mv).percent;
+        assert_eq!((at(0), at(3_400)), (Some(0), Some(0)));
+        assert_eq!((at(3_650), at(3_850)), (Some(10), Some(50)));
+        assert_eq!((at(4_200), at(u16::MAX)), (Some(100), Some(100)));
+        let mut last = 0;
+        for mv in 3_000..4_500 {
+            let reading = cell_level(mv);
+            assert_eq!(reading.precision, deskkit_common::BatteryPrecision::Step);
+            let percent = reading.percent.expect("一定有估計值");
+            assert!(percent % 10 == 0 && (last..=last + 10).contains(&percent));
+            last = percent;
+        }
+        assert_eq!(roughly(250).percent, Some(100));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::{
 use crate::engine::Access;
 use crate::interface::Bus;
 use crate::link::{Link, LinkResult, body, byte, drain, wait_for, word_le};
-use crate::reading::{Reading, State, from_curve};
+use crate::reading::{Reading, State, cell_level};
 use crate::registry::{Entry, Scene, Spot, Text, exactly};
 
 /// 產品的格式。
@@ -95,7 +95,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
             TALK.ask(link, &request, |r| {
                 let p = body(r);
                 (p.starts_with(&[0x0D, 0xB0, 0x01]) && byte(p, 6)? == 0x05)
-                    .then(|| level(p[8], Some(p[9] == 1)))
+                    .then(|| Some(level(byte(p, 8)?, Some(byte(p, 9)? == 1))))?
             })?
         }
         Style::MsiGm41 => {
@@ -421,17 +421,6 @@ fn ninjutso(link: &mut dyn Link, asks_online: bool) -> LinkResult<State> {
 }
 
 fn niceboy(r: &[u8]) -> Option<State> {
-    /// 一般鋰電池的放電曲線（毫伏、百分比）。
-    const CURVE: &[(u16, u8)] = &[
-        (3_300, 0),
-        (3_600, 10),
-        (3_700, 25),
-        (3_800, 50),
-        (3_900, 65),
-        (4_000, 80),
-        (4_100, 92),
-        (4_180, 100),
-    ];
     let r = r.strip_prefix(&[0x05])?;
     if r.get(1..3)? != [0xFA, 0x48] {
         return None;
@@ -441,7 +430,7 @@ fn niceboy(r: &[u8]) -> Option<State> {
         return Some(State::Away);
     }
     let millivolts = u16::try_from(u32::from(raw) * 4_125 / 1_000).ok()?;
-    let reading = Reading::percent(from_curve(CURVE, millivolts)?).estimated();
+    let reading = cell_level(millivolts);
     Some(State::Level(reading.charging(Some(byte(r, 5)? != 0))))
 }
 
@@ -719,6 +708,30 @@ mod tests {
     }
 
     /// 規格範例中「一問一答」的裝置。
+    /// 截短的回覆只當作沒有回應。
+    #[test]
+    fn short_msi_replies_are_ignored() {
+        let entry = crate::registry::entries()
+            .iter()
+            .find(|e| e.protocol == crate::registry::Protocol::Odm(Odm::Single(Style::MsiPro)))
+            .expect("MSI");
+        let ask = |reply: &[u8]| {
+            let request: &[u8] = &[0, 0x0D, 0xB0, 1, 0, 0, 0, 5];
+            let mut link = Script::new().expect(request, &[reply]);
+            crate::testing::state(crate::testing::read_entry(
+                entry,
+                crate::Bus::Usb,
+                &[],
+                &mut link,
+            ))
+        };
+        let reply = [0, 0x0D, 0xB0, 1, 0, 0, 0, 5, 0, 0x30, 1];
+        for len in 0..reply.len() {
+            assert_eq!(ask(&reply[..len]), State::Silent, "{len}");
+        }
+        assert_eq!(ask(&reply), level(48, Some(true)));
+    }
+
     #[test]
     fn single_question_devices() {
         type Case<'a> = (u32, &'a [u8], Vec<u8>, u8, Option<bool>);
@@ -782,12 +795,12 @@ mod tests {
                 80,
                 Some(false),
             ),
-            // 原始 933 → 約 3849 mV → 曲線上約 57%
+            // 原始 933 → 約 3849 mV → 估計約 50%
             (
                 0x248A_FA02,
                 &[5, 0x24, 0xFA, 0x48],
                 padded(&[5, 0x24, 0xFA, 0x48, 0xA5, 3], 33),
-                57,
+                50,
                 Some(false),
             ),
         ];
