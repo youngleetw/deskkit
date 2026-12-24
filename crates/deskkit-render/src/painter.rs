@@ -2790,7 +2790,8 @@ unsafe fn draw_primitive(
                 // 圖示名稱的樣式後綴：`:primary` 強調色實心膠囊＋白色圖示與文字；`:plain` 只有圖示、
                 // 平時不畫底色（懸停／按下才淡淡浮現）；`:disabled` 變淡且不回應。
                 // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
-                let primary = style == ButtonStyle::Primary;
+                let danger = style == ButtonStyle::Danger;
+                let primary = style == ButtonStyle::Primary || danger;
                 let quiet = matches!(
                     style,
                     ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
@@ -2808,7 +2809,11 @@ unsafe fn draw_primitive(
                 let bg_color = if primary {
                     // 懸停略亮、按下略暗（實心按鈕不能沿用灰色控制項的疊色）
                     let lit = mix_color(
-                        palette.accent,
+                        if danger {
+                            palette.danger
+                        } else {
+                            palette.accent
+                        },
                         ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         hover * 0.12,
                     );
