@@ -20,6 +20,7 @@ pub mod layout_bundle;
 pub mod layout_store;
 pub mod monitors;
 pub mod occlusion;
+pub(crate) mod popup_menu;
 pub mod runtime_loop;
 pub mod scene_store;
 pub mod single_instance;
@@ -109,8 +110,8 @@ pub use virtual_desktop::{
     window_is_view_candidate,
 };
 pub use widget_menu::{
-    WidgetMenuCommand, WidgetMenuEntry, WidgetMenuSpec, build_widget_menu_entries,
-    show_widget_context_menu,
+    OpenWidgetMenu, WidgetMenuCommand, WidgetMenuEntry, WidgetMenuPoll, WidgetMenuSpec,
+    build_widget_menu_entries, open_widget_context_menu,
 };
 pub use window::{
     BackdropMode, DragZOrderOp, PendingResize, WidgetWindow, WidgetWindowConfig,

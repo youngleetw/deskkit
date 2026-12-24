@@ -1,19 +1,23 @@
 //! 桌面小工具的右鍵選單（調整大小、設定此小工具、從桌面移除、開啟管理中心）。
 //!
-//! 選單項目由純函式 [`build_widget_menu_entries`] 產生（可單元測試）；[`show_widget_context_menu`]
-//! 只負責以 `TrackPopupMenuEx` 顯示並回傳使用者的選擇。右鍵訊息只會在卡片本體上收到
+//! 選單項目由純函式 [`build_widget_menu_entries`] 產生（可單元測試）；[`open_widget_context_menu`]
+//! 在專用執行緒上顯示（見 [`crate::popup_menu`]），選擇以 [`OpenWidgetMenu::poll`] 取得，選單開著時
+//! 小工具照常更新。右鍵訊息只會在卡片本體上收到
 //! （圓角外與投影外擴邊在 `WM_NCHITTEST` 已回傳 `HTTRANSPARENT`），桌面圖示的右鍵選單不受影響。
 
 #![allow(unsafe_code)]
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use deskkit_common::WidgetSize;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_LEFTALIGN, TPM_TOPALIGN,
 };
 use windows::core::{HSTRING, PCWSTR};
+
+use crate::popup_menu::{self, MenuPlacement};
 
 /// 右鍵選單的指令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,48 +287,100 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
     entries
 }
 
-/// 在螢幕座標 `(x, y)`（實體像素）顯示右鍵選單，回傳使用者選的指令（按 Esc 或點選單外為 `None`）。
-///
-/// `owner` 為收到右鍵的小工具視窗；選單關閉後立即銷毀，不殘留任何 USER 物件。
-#[must_use]
-pub fn show_widget_context_menu(
-    owner: HWND,
-    entries: &[WidgetMenuEntry],
-    x: i32,
-    y: i32,
-) -> Option<WidgetMenuCommand> {
-    // SAFETY: 建立暫時性彈出選單，所有字串以 `HSTRING` 保存並存活到 `AppendMenuW` 返回；
-    // `TrackPopupMenuEx` 以 `TPM_RETURNCMD` 同步回傳選擇，之後立即 `DestroyMenu`。
-    // `SetForegroundWindow` 是 `TrackPopupMenu` 文件要求的步驟（否則點選單外不會關閉選單）。
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        // 指令 ID 從 1 開始（0 代表沒有選擇），依「攤平後」的順序編號，子選單項目也有自己的 ID
-        let mut flat: Vec<&WidgetMenuEntry> = Vec::new();
-        append_menu_entries(menu, entries, &mut flat);
-        let _ = SetForegroundWindow(owner);
-        let chosen = TrackPopupMenuEx(
-            menu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            x,
-            y,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        let idx = usize::try_from(chosen.0).ok()?.checked_sub(1)?;
-        flat.get(idx).filter(|e| e.enabled).and_then(|e| e.command)
+/// 開著的右鍵選單；丟掉它不會關閉選單，只是不再理會選擇。
+#[derive(Debug)]
+pub struct OpenWidgetMenu {
+    choice: Receiver<Option<WidgetMenuCommand>>,
+}
+
+/// [`OpenWidgetMenu::poll`] 的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetMenuPoll {
+    /// 使用者還沒選
+    Open,
+    /// 選單已關閉；按 Esc 或點選單外為 `None`
+    Closed(Option<WidgetMenuCommand>),
+}
+
+impl OpenWidgetMenu {
+    /// 使用者選了什麼（不等待）。
+    #[must_use]
+    pub fn poll(&self) -> WidgetMenuPoll {
+        match self.choice.try_recv() {
+            Ok(choice) => WidgetMenuPoll::Closed(choice),
+            Err(TryRecvError::Empty) => WidgetMenuPoll::Open,
+            Err(TryRecvError::Disconnected) => WidgetMenuPoll::Closed(None),
+        }
+    }
+
+    /// 已經有結果的選單（測試宿主的處理流程用，不顯示任何視窗）。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resolved(choice: Option<WidgetMenuCommand>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(choice);
+        Self { choice: rx }
     }
 }
 
-/// 把項目加入選單（子選單遞迴建立）；`flat` 依 ID 順序收集可選的項目。
+/// 在螢幕座標 `(x, y)`（實體像素）打開右鍵選單並立即返回；使用者選好後喚醒 UI 執行緒，
+/// 以 [`OpenWidgetMenu::poll`] 取得結果。
+///
+/// `card` 為收到右鍵的小工具視窗，選單關閉後取回焦點。無法開啟選單時回傳 `None`。
+#[must_use]
+pub fn open_widget_context_menu(
+    card: HWND,
+    entries: Vec<WidgetMenuEntry>,
+    x: i32,
+    y: i32,
+) -> Option<OpenWidgetMenu> {
+    let commands = selectable_commands(&entries);
+    let (tx, choice) = mpsc::channel();
+    popup_menu::show(
+        MenuPlacement {
+            align: TPM_LEFTALIGN | TPM_TOPALIGN,
+            at: (x, y),
+            focus_after: card,
+        },
+        move || {
+            // SAFETY: 剛建立的有效選單；交給 `popup_menu` 顯示並銷毀。
+            unsafe {
+                let menu = CreatePopupMenu().ok()?;
+                append_menu_entries(menu, &entries, &mut 0);
+                Some(menu)
+            }
+        },
+        move |id| {
+            let _ = tx.send(command_for_id(&commands, id));
+            crate::runtime_loop::wake_ui_thread();
+        },
+    )
+    .then_some(OpenWidgetMenu { choice })
+}
+
+/// 依選單 ID 的順序（從 1 開始，子選單項目依攤平後的順序）列出每個項目的指令；變灰的為 `None`。
+fn selectable_commands(entries: &[WidgetMenuEntry]) -> Vec<Option<WidgetMenuCommand>> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if !entry.submenu.is_empty() {
+            out.extend(selectable_commands(&entry.submenu));
+        } else if entry.command.is_some() {
+            out.push(entry.command.filter(|_| entry.enabled));
+        }
+    }
+    out
+}
+
+/// 選單 ID 對應的指令（0 = 沒有選擇）。
+fn command_for_id(commands: &[Option<WidgetMenuCommand>], id: usize) -> Option<WidgetMenuCommand> {
+    commands.get(id.checked_sub(1)?).copied().flatten()
+}
+
+/// 把項目加入選單（子選單遞迴建立）；`last_id` 為上一個用掉的 ID，編號順序同 [`selectable_commands`]。
 ///
 /// # Safety
 /// `menu` 必須是有效的選單控制代碼。
-unsafe fn append_menu_entries<'a>(
-    menu: HMENU,
-    entries: &'a [WidgetMenuEntry],
-    flat: &mut Vec<&'a WidgetMenuEntry>,
-) {
+unsafe fn append_menu_entries(menu: HMENU, entries: &[WidgetMenuEntry], last_id: &mut usize) {
     for entry in entries {
         let label = HSTRING::from(entry.label.as_str());
         // SAFETY: `menu` 由呼叫端保證有效；字串在 `AppendMenuW` 返回前存活；子選單交給父選單擁有，
@@ -332,9 +388,11 @@ unsafe fn append_menu_entries<'a>(
         unsafe {
             if !entry.submenu.is_empty() {
                 let Ok(sub) = CreatePopupMenu() else {
+                    // 編號仍要往前走，後面的項目才對得上
+                    *last_id += selectable_commands(&entry.submenu).len();
                     continue;
                 };
-                append_menu_entries(sub, &entry.submenu, flat);
+                append_menu_entries(sub, &entry.submenu, last_id);
                 if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr())).is_err() {
                     // 沒有交給父選單擁有：自己銷毀，不外洩
                     let _ = DestroyMenu(sub);
@@ -354,8 +412,8 @@ unsafe fn append_menu_entries<'a>(
             if !entry.enabled {
                 flags |= MF_GRAYED;
             }
-            flat.push(entry);
-            let _ = AppendMenuW(menu, flags, flat.len(), PCWSTR(label.as_ptr()));
+            *last_id += 1;
+            let _ = AppendMenuW(menu, flags, *last_id, PCWSTR(label.as_ptr()));
         }
     }
 }
@@ -387,6 +445,64 @@ mod tests {
             stack_candidates: candidates,
             stack_undo: None,
         }
+    }
+
+    #[test]
+    fn menu_ids_match_the_commands_including_submenus_and_greyed_items() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+        let members = [("天氣".to_string(), true), ("股市".to_string(), false)];
+        let mut stacked = spec("天氣", &[WidgetSize::Small2x2], WidgetSize::Small2x2, &[]);
+        stacked.stack_auto_rotate = Some(true);
+        stacked.stack_members = &members;
+        stacked.can_rearrange = false;
+        let entries = build_widget_menu_entries(&stacked);
+        let commands = selectable_commands(&entries);
+        // 沒有選擇、超出範圍
+        assert_eq!(command_for_id(&commands, 0), None);
+        assert_eq!(command_for_id(&commands, commands.len() + 1), None);
+        // 設定、再放一個、子選單的兩個成員（第二個變灰）、自動輪替…
+        assert_eq!(
+            commands[..5],
+            [
+                Some(WidgetMenuCommand::Configure),
+                Some(WidgetMenuCommand::Duplicate),
+                Some(WidgetMenuCommand::ShowInStack(0)),
+                None,
+                Some(WidgetMenuCommand::ToggleAutoRotate),
+            ]
+        );
+        assert_eq!(
+            command_for_id(&commands, commands.len()),
+            Some(WidgetMenuCommand::OpenManager)
+        );
+
+        // 真正的選單使用相同的編號（只建立、不顯示）
+        // SAFETY: 本測試建立的選單，檢查後立即銷毀。
+        unsafe {
+            let menu = CreatePopupMenu().expect("menu");
+            let mut last = 0;
+            append_menu_entries(menu, &entries, &mut last);
+            assert_eq!(last, commands.len());
+            let bottom = GetMenuItemCount(Some(menu)) - 1;
+            assert_eq!(GetMenuItemID(menu, bottom) as usize, commands.len());
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    fn an_open_menu_reports_its_choice_once_it_closes() {
+        let (tx, choice) = mpsc::channel();
+        let menu = OpenWidgetMenu { choice };
+        assert_eq!(menu.poll(), WidgetMenuPoll::Open);
+        tx.send(Some(WidgetMenuCommand::Configure)).expect("send");
+        assert_eq!(
+            menu.poll(),
+            WidgetMenuPoll::Closed(Some(WidgetMenuCommand::Configure))
+        );
+        // 選單執行緒意外結束：視為沒有選擇，不會一直等
+        drop(tx);
+        assert_eq!(menu.poll(), WidgetMenuPoll::Closed(None));
     }
 
     #[test]

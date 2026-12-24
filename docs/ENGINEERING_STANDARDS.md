@@ -39,6 +39,10 @@ flowchart LR
 2. **遙測與 I/O 工作執行緒**：所有系統採集（PDH、`GetIfTable2`、Wi-Fi、ICMP Ping、白名單 HTTP 代理）均於背景執行緒非同步執行，透過 `PostMessage(WM_APP_TELEMETRY)` 將快照投遞回 UI 執行緒。
 3. **單一合併計時器（Coalesced Timer）**：所有週期性遙測對齊至單一喚醒點（`CreateWaitableTimerEx` / `SetCoalescableTimer` 搭配容忍度），並支援**依頻道獨立設定最小採集間隔**（如 CPU 1s、磁碟容量 30s）。
 4. **定點喚醒（`request-wakeup(at-ms)`）**：時鐘、番茄鐘、倒數計時類小工具透過精準時間點喚醒，不強迫跟隨 1 秒全局輪詢。
+5. **系統的巢狀訊息迴圈不能停住桌面**：
+   - 右鍵選單與系統匣選單（`TrackPopupMenuEx`）在自己的短期執行緒上顯示（`deskkit-desktop/src/popup_menu.rs`），結果送回 UI 執行緒；不得在 UI 執行緒直接呼叫。
+   - 管理中心的移動、縮放、標題列系統選單與檔案選擇視窗由系統自己跑迴圈：只在這段期間以計時器推進桌面影格（`manager_center/modal_ticks.rs`），結束時立即移除計時器，平常不多醒來。
+   - 桌面小工具的右鍵選單由主迴圈與 `DesktopTick` 共用 `widget_menu_host.rs`；桌面上的變更以 `ManagerHostEvent::PollDesktopRequest` 交給開著的管理中心，不得被它的下一次變更蓋回去。
 
 ---
 
