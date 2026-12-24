@@ -10,6 +10,10 @@
 //! - ID 未改變的套件（`weather`／`stocks`／`ai-usage`／`launcher`）、第三方套件與無法解析的鍵
 //!   一律原樣保留，不重新編號、不加設定。
 //!
+//! # 從仍在使用的套件分出去的模式
+//! [`MODE_SPLITS`] 是另一張表：只搬目前設為該模式的實例（呼叫端以 `splits` 指明），來源套件繼續使用，
+//! 其餘實例與以套件 ID 記錄的資料都不受影響。
+//!
 //! # 停用中的實例：[`MigrationPlan::retained`]
 //! 宿主啟動時會刪除「不在啟用清單中的 `#n`」的設定、資料與外觀。舊套件的主實例停用時沒有後綴，
 //! 不會被清除；遷移後卻可能變成 `#n`。這些新鍵列在 `retained`，宿主必須：
@@ -111,6 +115,146 @@ impl LegacyPackage {
             .values
             .insert(MODE_CONFIG_KEY.to_string(), self.mode.to_string());
     }
+}
+
+/// 從仍在使用的套件分出去的一個模式：目前設為 `when_mode` 的實例搬到新套件，其餘留在原處。
+///
+/// 與 [`LEGACY_MIGRATION_MAP`] 分開：來源套件沒有被取代，以套件 ID 記錄的資料（類別、通知開關、
+/// 移除清單）是**複製**而不是搬移，帳號憑證不動。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeSplit {
+    /// 來源套件 ID（仍在使用）
+    pub from_package: &'static str,
+    /// 要搬走的模式
+    pub when_mode: &'static str,
+    /// 新套件 ID
+    pub to_package: &'static str,
+    /// 在新套件中的模式
+    pub new_mode: &'static str,
+    /// 來源套件的預設尺寸（用途同 [`LegacyPackage::legacy_size`]）
+    pub legacy_size: WidgetSize,
+    /// 新套件沒有的設定鍵：不帶走
+    pub dropped_keys: &'static [&'static str],
+}
+
+impl ModeSplit {
+    /// 把來源套件的一份設定改寫成新套件的格式。可重複呼叫。
+    pub fn migrate_config(&self, config: &mut StoredConfig) {
+        for key in self.dropped_keys {
+            config.values.remove(*key);
+            config.user_set.remove(*key);
+        }
+        config
+            .values
+            .insert(MODE_CONFIG_KEY.to_string(), self.new_mode.to_string());
+    }
+}
+
+/// 分出去的模式：番茄鐘由「專注與待辦」搬到「計時」。
+pub const MODE_SPLITS: &[ModeSplit] = &[ModeSplit {
+    from_package: "com.deskkit.focus",
+    when_mode: "pomodoro",
+    to_package: "com.deskkit.timer",
+    new_mode: "pomodoro",
+    legacy_size: WidgetSize::Medium4x2,
+    dropped_keys: &[
+        "todo_layout",
+        "google_client_id",
+        "google_client_secret",
+        "ms_client_id",
+        "apple_id",
+        "apple_app_password",
+        "notes_raw",
+        "todo_state",
+        "todo_account_state",
+    ],
+}];
+
+/// 這個實例所屬的套件有模式分出去時的規則（不論實例目前是哪一個模式）；不合法的鍵回傳 `None`。
+#[must_use]
+pub fn split_source(key: &str) -> Option<&'static ModeSplit> {
+    InstanceKey::parse(key)?;
+    let package = package_of(key);
+    MODE_SPLITS
+        .iter()
+        .find(|split| split.from_package == package)
+}
+
+/// 目前模式為 `mode` 的實例要搬到哪裡；沒有記錄模式的實例是來源套件的第一個模式，不搬。
+#[must_use]
+pub fn mode_split(key: &str, mode: Option<&str>) -> Option<&'static ModeSplit> {
+    split_source(key).filter(|split| mode == Some(split.when_mode))
+}
+
+/// 一個實例換鍵的依據。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRule {
+    /// 舊套件整併
+    Legacy(&'static LegacyPackage),
+    /// 模式分出去成為新套件
+    Split(&'static ModeSplit),
+}
+
+impl KeyRule {
+    /// `key` 已確定要換鍵（在計畫或日誌裡）時的依據。
+    #[must_use]
+    pub fn of_moved(key: &str) -> Option<Self> {
+        renamed_legacy(key)
+            .map(Self::Legacy)
+            .or_else(|| split_source(key).map(Self::Split))
+    }
+
+    /// 設定為 `mode` 的實例是否要換鍵。
+    #[must_use]
+    pub fn for_mode(key: &str, mode: Option<&str>) -> Option<Self> {
+        renamed_legacy(key)
+            .map(Self::Legacy)
+            .or_else(|| mode_split(key, mode).map(Self::Split))
+    }
+
+    /// 新套件 ID。
+    #[must_use]
+    pub const fn package_id(self) -> &'static str {
+        match self {
+            Self::Legacy(legacy) => legacy.package_id,
+            Self::Split(split) => split.to_package,
+        }
+    }
+
+    /// 新套件中的模式。
+    #[must_use]
+    pub const fn mode(self) -> &'static str {
+        match self {
+            Self::Legacy(legacy) => legacy.mode,
+            Self::Split(split) => split.new_mode,
+        }
+    }
+
+    /// 沒有記錄尺寸的實例原本顯示的尺寸。
+    #[must_use]
+    pub const fn legacy_size(self) -> WidgetSize {
+        match self {
+            Self::Legacy(legacy) => legacy.legacy_size,
+            Self::Split(split) => split.legacy_size,
+        }
+    }
+
+    /// 把設定改寫成新套件的格式。
+    pub fn migrate_config(self, config: &mut StoredConfig) {
+        match self {
+            Self::Legacy(legacy) => legacy.migrate_config(config),
+            Self::Split(split) => split.migrate_config(config),
+        }
+    }
+}
+
+/// 分出去的模式的一個實例要怎麼處理（由宿主依設定與情境的內容判斷）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitScope {
+    /// 桌面上的就是要搬走的模式：整個實例搬到新鍵
+    Moved,
+    /// 桌面上的留在原處，只有情境裡用到要搬走的模式：情境改用新鍵，資料複製一份
+    ScenesOnly,
 }
 
 /// 一份設定檔的內容（磁碟上的原始值，機密可維持加密）。
@@ -357,8 +501,10 @@ pub struct KeyMigration {
     pub old_key: String,
     /// 新實例鍵
     pub new_key: String,
-    /// 舊套件的對照（以 [`LegacyPackage::migrate_config`] 改寫這個實例的設定）
-    pub legacy: &'static LegacyPackage,
+    /// 換鍵的依據（以 [`KeyRule::migrate_config`] 改寫這個實例的設定）
+    pub rule: KeyRule,
+    /// 舊鍵留在版面上、只有情境改用新鍵（見 [`SplitScope::ScenesOnly`]）
+    pub scenes_only: bool,
 }
 
 /// 遷移計畫：哪些實例鍵要換成什麼（不含未變動的鍵）。
@@ -388,6 +534,13 @@ impl MigrationPlan {
         self.entries.iter().find(|entry| entry.old_key == key)
     }
 
+    /// 只含版面也要換鍵的項目（不含只有情境換鍵的）。
+    pub fn for_layout(&self) -> Self {
+        let mut plan = self.clone();
+        plan.entries.retain(|entry| !entry.scenes_only);
+        plan
+    }
+
     /// 遷移後的實例鍵；不需變動的鍵原樣回傳。
     #[must_use]
     pub fn new_key<'a>(&'a self, key: &'a str) -> &'a str {
@@ -400,7 +553,14 @@ impl MigrationPlan {
 /// `enabled` 為啟用清單（順序決定誰優先取得無後綴的鍵）；`others` 為其餘仍有版面或設定資料的
 /// 實例鍵（停用中、情境使用中…），順序不影響結果。**所有**仍在使用的鍵都必須傳入，
 /// 計畫才能保證不與它們衝突。
-pub fn plan_instance_migration(enabled: &[String], others: &[String]) -> MigrationPlan {
+///
+/// `splits` 為要依 [`MODE_SPLITS`] 處理的實例；它們的舊鍵仍然佔位（來源套件還在使用，不可在這次分給
+/// 別的實例）。
+pub fn plan_instance_migration(
+    enabled: &[String],
+    others: &[String],
+    splits: &BTreeMap<String, SplitScope>,
+) -> MigrationPlan {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut ordered: Vec<&str> = enabled
         .iter()
@@ -434,29 +594,46 @@ pub fn plan_instance_migration(enabled: &[String], others: &[String]) -> Migrati
             }
         }
     }
-    for key in &ordered {
-        let Some(legacy) = renamed_legacy(key) else {
-            continue;
+    let scope_of = |key: &str| splits.get(key).filter(|_| split_source(key).is_some());
+    // 只有情境用到的副本最後分配：桌面上的優先取得無後綴的鍵
+    let copies = |key: &&&str| scope_of(key) == Some(&SplitScope::ScenesOnly);
+    let (last, first): (Vec<&&str>, Vec<&&str>) = ordered.iter().partition(copies);
+    for key in first.into_iter().chain(last) {
+        let scope = scope_of(key);
+        let rule = match (renamed_legacy(key), scope) {
+            (Some(legacy), _) => KeyRule::Legacy(legacy),
+            (None, Some(_)) => match split_source(key) {
+                Some(split) => KeyRule::Split(split),
+                None => continue,
+            },
+            (None, None) => continue,
         };
-        let taken = used.entry(legacy.package_id).or_default();
+        let package_id = rule.package_id();
+        let taken = used.entry(package_id).or_default();
         let index = if taken.contains(&1) {
             next_free_index(taken.iter().copied())
         } else {
             Some(1)
         };
-        let Some(new_key) = index.and_then(|n| InstanceKey::new(legacy.package_id, n)) else {
+        let Some(new_key) = index.and_then(|n| InstanceKey::new(package_id, n)) else {
             plan.unallocated.push((*key).to_string());
             continue;
         };
         taken.insert(new_key.index());
+        let scenes_only = scope == Some(&SplitScope::ScenesOnly);
         // 停用的舊主實例原本不會被清除；停用的舊 `#n` 則是已移除、等待清除的實例
-        if !new_key.is_primary() && package_of(key) == *key && !enabled.iter().any(|e| e == key) {
+        if !new_key.is_primary()
+            && !scenes_only
+            && package_of(key) == *key
+            && !enabled.iter().any(|e| e == key)
+        {
             plan.retained.push(new_key.to_string());
         }
         plan.entries.push(KeyMigration {
             old_key: (*key).to_string(),
             new_key: new_key.to_string(),
-            legacy,
+            rule,
+            scenes_only,
         });
     }
     plan
@@ -502,14 +679,25 @@ pub fn migrate_instances<L>(
             .map(|item| item.instance_key.clone())
             .collect()
     };
-    let plan = plan_instance_migration(&keys(true), &keys(false));
+    let splits = instances
+        .iter()
+        .filter(|item| {
+            let mode = item
+                .config
+                .as_ref()
+                .and_then(|c| c.values.get(MODE_CONFIG_KEY));
+            mode_split(&item.instance_key, mode.map(String::as_str)).is_some()
+        })
+        .map(|item| (item.instance_key.clone(), SplitScope::Moved))
+        .collect();
+    let plan = plan_instance_migration(&keys(true), &keys(false), &splits);
     let migrated = instances
         .into_iter()
         .map(|mut item| {
             if let Some(entry) = plan.entry(&item.instance_key) {
                 item.instance_key.clone_from(&entry.new_key);
                 entry
-                    .legacy
+                    .rule
                     .migrate_config(item.config.get_or_insert_default());
             }
             item
@@ -598,6 +786,21 @@ pub fn migrate_package_notifications(
         }
     }
     out
+}
+
+/// 有實例依 [`MODE_SPLITS`] 搬走時，把來源套件的設定（類別、通知開關…）複製給新套件；
+/// 新套件已有設定時沿用，來源套件的不動。`moved` 為搬走的舊實例鍵。
+pub fn copy_split_records<'k, T: Clone>(
+    by_package: &mut BTreeMap<String, T>,
+    moved: impl IntoIterator<Item = &'k str>,
+) {
+    for split in moved.into_iter().filter_map(split_source) {
+        if let Some(value) = by_package.get(split.from_package).cloned() {
+            by_package
+                .entry(split.to_package.to_string())
+                .or_insert(value);
+        }
+    }
 }
 
 /// 去掉已改名的舊套件，其餘項目原樣保留。
@@ -969,7 +1172,7 @@ mod tests {
             let new = if launch == 1 {
                 plan.retained.clone()
             } else {
-                let again = plan_instance_migration(&enabled, &retained);
+                let again = plan_instance_migration(&enabled, &retained, &BTreeMap::new());
                 assert!(again.is_noop());
                 again.retained
             };
@@ -989,7 +1192,8 @@ mod tests {
 
     #[test]
     fn 停用中的實例取得主鍵時不需要保留清單() {
-        let plan = plan_instance_migration(&[], &strings(&["com.deskkit.calendar"]));
+        let plan =
+            plan_instance_migration(&[], &strings(&["com.deskkit.calendar"]), &BTreeMap::new());
         assert_eq!(plan.entries[0].new_key, "com.deskkit.time");
         assert_eq!(plan.retained.len(), 0);
     }
@@ -1257,8 +1461,11 @@ mod tests {
         ]);
         let mut backward = forward.clone();
         backward.reverse();
-        let plan = plan_instance_migration(&enabled, &forward);
-        assert_eq!(plan, plan_instance_migration(&enabled, &backward));
+        let plan = plan_instance_migration(&enabled, &forward, &BTreeMap::new());
+        assert_eq!(
+            plan,
+            plan_instance_migration(&enabled, &backward, &BTreeMap::new())
+        );
         let news: Vec<(&str, &str)> = plan
             .entries
             .iter()
@@ -1308,7 +1515,7 @@ mod tests {
             .map(|key| key.to_string())
             .collect();
         enabled.push("com.deskkit.battery".to_string());
-        let plan = plan_instance_migration(&enabled, &[]);
+        let plan = plan_instance_migration(&enabled, &[], &BTreeMap::new());
         assert!(plan.is_noop());
         assert_eq!(plan.unallocated, strings(&["com.deskkit.battery"]));
     }

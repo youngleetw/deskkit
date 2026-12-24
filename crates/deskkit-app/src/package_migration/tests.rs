@@ -13,6 +13,8 @@ use deskkit_desktop::layout_bundle::{BundleInstance, BundleMonitor, SceneContent
 use deskkit_desktop::scene_store::{Scene, load_scenes, save_scenes};
 use deskkit_desktop::{SmartStackGroup, WidgetPlacement, load_layout, save_layout_atomic};
 
+use deskkit_common::family::migration::renamed_legacy;
+
 use super::*;
 
 /// 內容標記：設定裡不認得的鍵必須原樣保留，測試也用它認出「同一個」小工具。
@@ -1011,10 +1013,10 @@ fn 保留中的套件完全不動() {
     migrated(launch(&dir, CleanUp::Now, OK).unwrap());
     assert_clean(&dir);
 
-    // 註冊表是空的（找不到任何套件）：全部保留
+    // 註冊表是空的（找不到任何套件）：全部保留（18 個舊套件，加上有模式要分出去的「待辦」）
     assert_eq!(
         held_packages(&PackageRegistry::default()).packages.len(),
-        18
+        19
     );
 }
 
@@ -2120,4 +2122,415 @@ fn 匯入舊版匯出的版面檔() {
     let same = content.clone();
     migrate_imported(&mut content, &local.0, &[]);
     assert_eq!(content, same);
+}
+
+/// 「專注與待辦」裡的番茄鐘搬到「計時」（`MODE_SPLITS`）。
+mod mode_split {
+    use super::*;
+
+    const RUNNING: &str = "v1;0;1;900;1790000900000;2";
+    const LOG: &str = "v1;2026-12-24:4:100";
+    const END_MS: u64 = 1_790_000_900_000;
+
+    fn put(dir: &TempDir, key: &str, mode: Option<&str>, notes: &str) {
+        let mut config = StoredConfig::default();
+        for (name, value) in [
+            ("display_style", "bar_minimal"),
+            ("phase", "short_break"),
+            ("work_minutes", "40"),
+            ("todo_layout", "grid"),
+            ("google_client_secret", SECRET_TEXT),
+            (MARK, key),
+        ] {
+            config.values.insert(name.into(), value.into());
+        }
+        config.user_set.insert("work_minutes".into());
+        if let Some(mode) = mode {
+            config.values.insert("mode".into(), mode.into());
+        }
+        let bytes = stored_config_bytes(&config).unwrap();
+        dir.write(&format!("configs/{key}.toml"), &bytes);
+        dir.write(&format!("configs/{key}.toml.bak"), &bytes);
+        let kv = BTreeMap::from([
+            ("notes_v1", notes),
+            ("pomodoro_state", RUNNING),
+            ("pomodoro_history", LOG),
+        ]);
+        dir.write(
+            &format!("widget-data/{key}/kv.json"),
+            serde_json::to_vec(&kv).unwrap(),
+        );
+    }
+
+    fn kv(dir: &TempDir, key: &str, name: &str) -> Option<String> {
+        let raw = fs::read(dir.0.join(format!("widget-data/{key}/kv.json"))).ok()?;
+        serde_json::from_slice::<BTreeMap<String, String>>(&raw)
+            .unwrap()
+            .remove(name)
+    }
+
+    fn value(dir: &TempDir, key: &str, name: &str) -> Option<String> {
+        dir.config(key).values.remove(name)
+    }
+
+    fn scene(items: &[(&str, &str)]) -> Scene {
+        Scene {
+            id: "scene-1".into(),
+            name: "工作".into(),
+            content: SceneContent {
+                monitors: vec![BundleMonitor {
+                    ref_id: 0,
+                    primary: true,
+                    cols: 12,
+                    rows: 8,
+                    origin_dip: [0, 0],
+                }],
+                instances: (0i32..)
+                    .zip(items)
+                    .map(|(col, (key, mode))| BundleInstance {
+                        key: id(key),
+                        package_version: "1.0.0".into(),
+                        name: "卡片".into(),
+                        size: WidgetSize::Medium4x2,
+                        monitor_ref: 0,
+                        col,
+                        row: 0,
+                        config: BTreeMap::from([
+                            ("mode".to_string(), (*mode).to_string()),
+                            ("todo_layout".to_string(), "grid".to_string()),
+                        ]),
+                        tone: None,
+                        font: None,
+                        category: Some("custom:1".into()),
+                    })
+                    .collect(),
+                stacks: vec![SmartStackGroup {
+                    stack_id: "s1".into(),
+                    widget_ids: items.iter().map(|(key, _)| id(key)).collect(),
+                    active_index: 0,
+                    auto_rotate: false,
+                }],
+            },
+        }
+    }
+
+    /// 桌面上：待辦、沒有內容的番茄鐘 `#2`、藏著待辦的番茄鐘 `#3`；`#4` 是已移除的番茄鐘。
+    /// 情境：`#3` 用到待辦，第一張待辦卡片在情境裡是番茄鐘。
+    fn build_split(tag: &str) -> TempDir {
+        let dir = TempDir::new(tag);
+        put(&dir, &id("focus"), Some("todo"), "[ ] 桌面上的待辦");
+        put(&dir, &id("focus#2"), Some("pomodoro"), "");
+        put(&dir, &id("focus#3"), Some("pomodoro"), "[ ] 買牛奶");
+        put(&dir, &id("focus#4"), Some("pomodoro"), "");
+        put(&dir, &id("focus#5"), None, "[ ] 從未改過設定");
+        let on = ["focus#2", "focus", "focus#3", "focus#5"].map(id);
+        let mut layout = PersistedLayout {
+            enabled_widgets: on.to_vec(),
+            onboarding_completed: true,
+            removed_bundled: vec![id("media")],
+            ..PersistedLayout::default()
+        };
+        for (n, key) in (0i32..).zip(&on) {
+            layout
+                .monitor_layouts
+                .entry("fp".into())
+                .or_default()
+                .push(placement(key, n, ""));
+        }
+        layout
+            .widget_sizes
+            .insert(id("focus#2"), WidgetSize::Large4x4);
+        layout
+            .widget_fonts
+            .insert(id("focus#2"), "Noto Sans TC".into());
+        layout
+            .widget_categories
+            .insert(id("focus"), "custom:1".into());
+        layout.custom_categories = vec![deskkit_common::CustomCategory {
+            id: "custom:1".into(),
+            name: "我的分類".into(),
+            color_hue: 30,
+        }];
+        layout.smart_stacks = vec![SmartStackGroup {
+            stack_id: "stack-1".into(),
+            widget_ids: vec![id("focus#5"), id("focus#2")],
+            active_index: 1,
+            auto_rotate: true,
+        }];
+        dir.save(&layout);
+        save_scenes(
+            &dir.0.join("scenes.json"),
+            &SceneFile {
+                scenes: vec![scene(&[
+                    ("focus", "pomodoro"),
+                    ("focus#2", "pomodoro"),
+                    ("focus#3", "todo"),
+                ])],
+                ..SceneFile::default()
+            },
+        )
+        .unwrap();
+        let store = serde_json::json!({
+            "version": 1, "global_enabled": true,
+            "per_widget": {id("focus"): false},
+            "scheduled": [{
+                "instance_key": id("focus#2"), "id": "phase-end", "at_ms": END_MS,
+                "notification": {"title": "專注結束", "body": ""}
+            }],
+        });
+        dir.write(NOTIFICATIONS_FILE, serde_json::to_vec(&store).unwrap());
+        dir.write("secrets/todo-google--com_ddeskkit_dfocus.bin", b"token");
+        dir
+    }
+
+    /// 分家完成後使用者看到的內容。`cleaned`：舊檔案已經可以刪除。
+    fn assert_split(dir: &TempDir, cleaned: bool) {
+        let layout = dir.layout();
+        assert_eq!(
+            layout.enabled_widgets,
+            ["timer", "focus", "timer#2", "focus#5"].map(id)
+        );
+        // 搬走的：設定、執行中的倒數與紀錄都在；待辦與帳號的設定不帶走
+        for (key, old) in [("timer", "focus#2"), ("timer#2", "focus#3")] {
+            let key = id(key);
+            for (name, wanted) in [
+                ("mode", "pomodoro"),
+                ("display_style", "bar_minimal"),
+                ("phase", "short_break"),
+                ("work_minutes", "40"),
+                (MARK, &id(old)),
+            ] {
+                assert_eq!(
+                    value(dir, &key, name).as_deref(),
+                    Some(wanted),
+                    "{key} {name}"
+                );
+            }
+            assert_eq!(value(dir, &key, "todo_layout"), None);
+            assert_eq!(value(dir, &key, "google_client_secret"), None);
+            assert!(dir.config(&key).user_set.contains("work_minutes"));
+            assert_eq!(kv(dir, &key, "pomodoro_state").as_deref(), Some(RUNNING));
+            assert_eq!(kv(dir, &key, "pomodoro_history").as_deref(), Some(LOG));
+        }
+        // 位置、尺寸、字型、堆疊
+        let places = &layout.monitor_layouts["fp"];
+        let col_of = |key: &str| {
+            places
+                .iter()
+                .find(|p| p.stem == id(key))
+                .map(|p| p.grid_col)
+        };
+        assert_eq!(
+            ["timer", "focus", "timer#2", "focus#5"].map(col_of),
+            [Some(0), Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(layout.widget_sizes[&id("timer")], WidgetSize::Large4x4);
+        assert_eq!(layout.widget_sizes[&id("timer#2")], WidgetSize::Medium4x2);
+        assert_eq!(layout.widget_fonts[&id("timer")], "Noto Sans TC");
+        assert_eq!(
+            layout.smart_stacks[0].widget_ids,
+            [id("focus#5"), id("timer")]
+        );
+        // 以套件記錄的資料：複製，來源不變
+        for package in ["focus", "timer"] {
+            assert_eq!(layout.widget_categories[&id(package)], "custom:1");
+        }
+        assert_eq!(layout.removed_bundled, [id("media")]);
+        assert!(
+            dir.0
+                .join("secrets/todo-google--com_ddeskkit_dfocus.bin")
+                .exists()
+        );
+        // 待辦卡片原封不動
+        for (key, notes, mode) in [
+            ("focus", "[ ] 桌面上的待辦", Some("todo")),
+            ("focus#5", "[ ] 從未改過設定", None),
+        ] {
+            assert_eq!(kv(dir, &id(key), "notes_v1").as_deref(), Some(notes));
+            assert_eq!(value(dir, &id(key), "mode").as_deref(), mode);
+            assert_eq!(value(dir, &id(key), "todo_layout").as_deref(), Some("grid"));
+        }
+        // 藏在番茄鐘裡的待辦：停用但保留，成為待辦
+        assert_eq!(
+            kv(dir, &id("focus#3"), "notes_v1").as_deref(),
+            Some("[ ] 買牛奶")
+        );
+        assert!(layout.retained_instances.contains(&id("focus#3")));
+        assert_eq!(value(dir, &id("focus#3"), "mode").as_deref(), Some("todo"));
+        // 沒有內容的舊鍵清掉
+        assert_eq!(
+            dir.0.join("widget-data").join(id("focus#2")).exists(),
+            !cleaned
+        );
+        assert_eq!(
+            dir.0
+                .join("configs")
+                .join(format!("{}.toml", id("focus#2")))
+                .exists(),
+            !cleaned
+        );
+        // 情境：每個項目依自己存的模式
+        let scenes = load_scenes(&dir.0.join("scenes.json"));
+        let content = &scenes.scenes[0].content;
+        let keys: Vec<&str> = content.instances.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["timer#3", "timer", "focus#3"].map(id));
+        assert_eq!(content.stacks[0].widget_ids, keys);
+        assert!(!content.instances[0].config.contains_key("todo_layout"));
+        assert!(content.instances[2].config.contains_key("todo_layout"));
+        assert!(
+            content
+                .instances
+                .iter()
+                .all(|i| i.category.as_deref() == Some("custom:1"))
+        );
+        assert_eq!(
+            kv(dir, &id("timer#3"), "pomodoro_state").as_deref(),
+            Some(RUNNING)
+        );
+        assert_eq!(
+            value(dir, &id("timer#3"), "mode").as_deref(),
+            Some("pomodoro")
+        );
+        // 提醒跟著走，只有一則；通知開關複製
+        let raw = fs::read_to_string(dir.0.join(NOTIFICATIONS_FILE)).unwrap();
+        let store = NotifyStore::load_json(&raw).0;
+        let scheduled: Vec<(&str, u64)> = store
+            .scheduled
+            .iter()
+            .map(|s| (s.instance_key.as_str(), s.at_ms))
+            .collect();
+        assert_eq!(scheduled, [(id("timer").as_str(), END_MS)]);
+        assert!(!store.allows(&id("timer")) && !store.allows(&id("focus")));
+    }
+
+    #[test]
+    fn a_pomodoro_moves_with_everything_and_todo_cards_stay() {
+        let dir = build_split("split");
+        assert!(matches!(
+            launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+            Outcome::Migrated(_)
+        ));
+        assert_split(&dir, false);
+        // 收尾之前，新舊鍵都不可分給別的小工具
+        let reserved = protected_keys(&dir.0);
+        assert!(reserved.contains(&id("focus#2")) && reserved.contains(&id("timer")));
+        assert_eq!(
+            launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+            resumed(true)
+        );
+        assert_split(&dir, true);
+        // 之後的啟動不再有任何變動
+        let before = dir.digest(&[]);
+        for _ in 0..2 {
+            assert_eq!(
+                launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+                Outcome::NotNeeded
+            );
+        }
+        assert_eq!(dir.digest(&[]), before);
+        let backup = fs::read_dir(dir.0.join(BACKUPS_DIR)).unwrap().count();
+        assert_eq!(backup, 1);
+    }
+
+    /// 在任何一個改動磁碟的步驟之前中斷，再啟動兩次的結果都與一次完成相同。
+    #[test]
+    fn an_interrupted_split_ends_the_same() {
+        let steps = AtomicUsize::new(0);
+        let count: StepHook<'_> = &|_| {
+            steps.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let dir = build_split("split-count");
+        launch(&dir, CleanUp::Now, count).unwrap();
+        assert_split(&dir, true);
+        let total = steps.load(Ordering::Relaxed);
+        assert!(total > 10, "{total}");
+        for stop in 0..total {
+            let dir = build_split("split-stop");
+            let left = Cell::new(stop);
+            let hook: StepHook<'_> = &|_| {
+                if left.get() == 0 {
+                    return Err(io::Error::other("中斷"));
+                }
+                left.set(left.get() - 1);
+                Ok(())
+            };
+            let _ = launch(&dir, CleanUp::Now, hook);
+            launch(&dir, CleanUp::Now, OK).unwrap();
+            launch(&dir, CleanUp::Now, OK).unwrap();
+            assert_split(&dir, true);
+        }
+    }
+
+    /// 收尾之前使用者又把待辦放在同一個鍵上：收尾不可刪掉它，也不可再把它當成番茄鐘搬走。
+    #[test]
+    fn a_new_todo_on_an_old_key_survives_the_clean_up() {
+        for still_on_desktop in [true, false] {
+            let dir = TempDir::new("split-reuse");
+            put(&dir, &id("focus"), Some("pomodoro"), "");
+            dir.save(&PersistedLayout {
+                enabled_widgets: vec![id("focus")],
+                onboarding_completed: true,
+                ..PersistedLayout::default()
+            });
+            launch(&dir, CleanUp::Keep, OK).unwrap();
+            let mut layout = dir.layout();
+            assert_eq!(layout.enabled_widgets, [id("timer")]);
+            if still_on_desktop {
+                layout.enabled_widgets.push(id("focus"));
+                dir.save(&layout);
+            }
+            let notes = BTreeMap::from([("notes_v1", "[ ] 新的待辦")]);
+            dir.write(
+                &format!("widget-data/{}/kv.json", id("focus")),
+                serde_json::to_vec(&notes).unwrap(),
+            );
+            assert_eq!(
+                launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+                resumed(true)
+            );
+            assert_eq!(
+                launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+                Outcome::NotNeeded
+            );
+            assert_eq!(
+                kv(&dir, &id("focus"), "notes_v1").as_deref(),
+                Some("[ ] 新的待辦")
+            );
+            assert_eq!(value(&dir, &id("focus"), "mode").as_deref(), Some("todo"));
+            assert_eq!(dir.layout().enabled_widgets, layout.enabled_widgets);
+        }
+    }
+
+    /// 新套件不在（安裝不完整）：番茄鐘卡片留在原處，什麼都不改。
+    #[test]
+    fn a_missing_timer_package_leaves_everything_alone() {
+        let dir = build_split("split-held");
+        let before = dir.digest(&[]);
+        let held = held_packages(&PackageRegistry::default());
+        assert!(held.packages.contains(&id("focus")));
+        let outcome = run(&Options {
+            data_dir: &dir.0,
+            held: &held,
+            first_run_order: &[],
+            now: now(),
+            utc_offset_minutes: 480,
+            clean_up: CleanUp::OnLaterLaunch,
+            free_bytes: None,
+        })
+        .unwrap();
+        assert_eq!(outcome, Outcome::NotNeeded);
+        assert_eq!(dir.digest(&[]), before);
+    }
+
+    /// 匯入由分家前的版本匯出的版面：番茄鐘項目變成計時，待辦項目不變。
+    #[test]
+    fn imported_layouts_follow_the_same_rule() {
+        let dir = TempDir::new("split-import");
+        let mut content = scene(&[("focus", "todo"), ("focus#2", "pomodoro")]).content;
+        migrate_imported(&mut content, &dir.0, &[id("focus")]);
+        let keys: Vec<&str> = content.instances.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["focus", "timer"].map(id));
+        assert_eq!(content.stacks[0].widget_ids, keys);
+    }
 }

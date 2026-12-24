@@ -756,12 +756,6 @@ impl TodoMode {
         row(16.0, vec![list(left), list(right)]).with_flex_share(1.0)
     }
 
-    /// 沒有顯示待辦時仍要知道現在的時間：在番茄鐘的卡片上勾選也會記在正確的日子。
-    pub(crate) fn track_time(&mut self, now_ms: u64) {
-        self.last_timestamp_ms = now_ms;
-        self.clock.tick(now_ms);
-    }
-
     /// 記下或取消今天的一次完成；還不知道現在時間時不記，前幾天完成的項目改回未完成也不影響今天。
     fn record_done(&mut self, key: &str, done: bool) {
         let Some(today) = self.clock.today() else {

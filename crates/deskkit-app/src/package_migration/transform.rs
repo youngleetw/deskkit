@@ -5,14 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use deskkit_common::family::migration::{
-    MigrationPlan, StoredConfig, legacy_id_of_stem, migrate_package_categories,
-    migrate_package_notifications, migrate_removed_packages, plan_instance_migration,
-    renamed_legacy,
+    KeyRule, MigrationPlan, SplitScope, StoredConfig, copy_split_records, legacy_id_of_stem,
+    migrate_package_categories, migrate_package_notifications, migrate_removed_packages,
+    mode_split, plan_instance_migration, renamed_legacy, split_source,
 };
+use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::instance::allocate_instance_key;
 use deskkit_common::{InstanceKey, package_of};
 use deskkit_desktop::PersistedLayout;
-use deskkit_desktop::layout_bundle::SceneContent;
+use deskkit_desktop::layout_bundle::{BundleInstance, SceneContent};
 use deskkit_desktop::scene_store::SceneFile;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +24,10 @@ pub struct DiskKeys {
     pub live: BTreeSet<String>,
     /// 有任何檔案（含備份與另存檔）：新鍵不可與它們相同
     pub present: BTreeSet<String>,
+    /// 設定檔目前是要分出去的模式的實例（見 [`deskkit_common::family::migration::MODE_SPLITS`]）
+    pub split: BTreeSet<String>,
+    /// 其中藏著待辦內容的實例：舊鍵要留著
+    pub hidden_todos: BTreeSet<String>,
 }
 
 /// 這次不處理的舊小工具：原樣保留，之後的啟動再試。
@@ -45,21 +50,60 @@ impl Held {
         self.allows_package(key) && !self.keys.contains(key)
     }
 
+    /// 這個實例可以依模式分出去。
+    fn allows_split(&self, key: &str) -> bool {
+        split_source(key).is_some_and(|split| !self.packages.contains(split.from_package))
+            && !self.keys.contains(key)
+    }
+
     /// 這個舊套件還有實例留在原處：它「已被使用者移除」的記錄要留到最後一個實例搬走為止，
     /// 否則之後搬移時會重新出現在桌面上。
     pub fn keeps_removed_record(&self, id: &str) -> bool {
-        self.packages.contains(id) || self.keys.iter().any(|key| package_of(key) == id)
+        self.packages.contains(id)
+            || (renamed_legacy(id).is_some() && self.keys.iter().any(|key| package_of(key) == id))
     }
 }
 
 /// 啟用清單裡、但套件已被使用者移除（隱藏）的舊實例：桌面上原本就看不到。
 fn is_hidden(layout: &PersistedLayout, key: &str) -> bool {
-    renamed_legacy(key).is_some_and(|legacy| {
-        layout
+    KeyRule::of_moved(key).is_some()
+        && layout
             .removed_bundled
             .iter()
-            .any(|id| id == legacy.legacy_id)
-    })
+            .any(|id| id == package_of(key))
+}
+
+/// 設定內容所屬的模式。
+fn mode_in(config: &BTreeMap<String, String>) -> Option<&str> {
+    config.get(MODE_CONFIG_KEY).map(String::as_str)
+}
+
+/// 情境用到、而且不是要分出去的模式的實例鍵：舊鍵要留著。
+pub fn scene_keys_staying(scenes: &SceneFile) -> BTreeSet<&str> {
+    scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| &scene.content.instances)
+        .filter(|inst| {
+            split_source(&inst.key).is_some()
+                && mode_split(&inst.key, mode_in(&inst.config)).is_none()
+        })
+        .map(|inst| inst.key.as_str())
+        .collect()
+}
+
+/// 要依模式分出去的實例，以及它們的處理方式。
+fn split_scopes(scenes: &SceneFile, disk: &DiskKeys, held: &Held) -> BTreeMap<String, SplitScope> {
+    let mut scopes: BTreeMap<String, SplitScope> = scenes
+        .scenes
+        .iter()
+        .flat_map(|scene| &scene.content.instances)
+        .filter(|inst| mode_split(&inst.key, mode_in(&inst.config)).is_some())
+        .map(|inst| (inst.key.clone(), SplitScope::ScenesOnly))
+        .collect();
+    scopes.extend(disk.split.iter().map(|k| (k.clone(), SplitScope::Moved)));
+    scopes.retain(|key, _| held.allows_split(key));
+    scopes
 }
 
 /// 把早期版面的 stem（`widget_system_usage`）換成套件 ID。同一個實例已有明確記錄時以明確的為準。
@@ -161,6 +205,16 @@ pub fn plan(
     all.extend(layout.enabled_widgets.iter().map(String::as_str));
     all.extend(disk.present.iter().map(String::as_str));
 
+    let mut splits = split_scopes(scenes, disk, held);
+    // 已移除、等待清除的 `#n` 不搬（規則與下面的舊套件相同）
+    splits.retain(|key, scope| {
+        *scope == SplitScope::ScenesOnly
+            || package_of(key) == key
+            || layout.enabled_widgets.contains(key)
+            || in_scenes.contains(key.as_str())
+            || retained.contains(key.as_str())
+    });
+
     let mut enabled: Vec<String> = layout.enabled_widgets.clone();
     if enabled.is_empty() && !layout.onboarding_completed {
         enabled = first_run_order
@@ -170,6 +224,9 @@ pub fn plan(
             .collect();
     }
     enabled.retain(|key| {
+        if splits.get(key) == Some(&SplitScope::Moved) {
+            return !is_hidden(layout, key);
+        }
         renamed_legacy(key).is_none() || (held.allows_instance(key) && !is_hidden(layout, key))
     });
 
@@ -195,7 +252,7 @@ pub fn plan(
         })
         .map(str::to_string)
         .collect();
-    plan_instance_migration(&enabled, &others)
+    plan_instance_migration(&enabled, &others, &splits)
 }
 
 /// 版面中以套件 ID 記錄的資料是否還有要改寫的舊套件。
@@ -241,13 +298,22 @@ fn except_held<V: Clone>(
     out
 }
 
-/// 改寫整份版面（座標、尺寸、色調…的值一律不變，只換鍵）並寫入整併編號。
+/// 改寫整份版面（座標、尺寸、色調…的值一律不變，只換鍵）並寫入整併編號。`hidden` 為舊鍵要留著的實例
+/// （藏著待辦）：停用但保留資料，可以從小工具庫放回來。
 pub fn migrate_layout(
     layout: &PersistedLayout,
     plan: &MigrationPlan,
     held: &Held,
+    hidden: &BTreeSet<String>,
     migration_id: &str,
 ) -> PersistedLayout {
+    let plan = &plan.for_layout();
+    let split: Vec<&str> = plan
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.rule, KeyRule::Split(_)))
+        .map(|entry| entry.old_key.as_str())
+        .collect();
     let mut out = layout.clone();
     // 已被使用者移除的舊小工具不因整併而重新出現在桌面上（設定與資料保留）
     out.enabled_widgets
@@ -263,7 +329,7 @@ pub fn migrate_layout(
         // 沒有記錄尺寸的實例一直以舊套件的預設尺寸顯示：明確記下，不改用新套件的預設尺寸
         if !layout.widget_sizes.contains_key(&entry.old_key) {
             out.widget_sizes
-                .insert(entry.new_key.clone(), entry.legacy.legacy_size);
+                .insert(entry.new_key.clone(), entry.rule.legacy_size());
         }
     }
     out.widget_tones = rename_map(&layout.widget_tones, plan);
@@ -286,6 +352,14 @@ pub fn migrate_layout(
         .cloned()
         .collect();
     out.removed_bundled = migrate_removed_packages(&removed);
+    let mut also_removed: BTreeMap<String, ()> =
+        removed.iter().map(|id| (id.clone(), ())).collect();
+    copy_split_records(&mut also_removed, split.iter().copied());
+    for id in also_removed.into_keys() {
+        if renamed_legacy(&id).is_none() && !out.removed_bundled.contains(&id) {
+            out.removed_bundled.push(id);
+        }
+    }
     // 舊套件全部移除過、桌面上卻已有整合套件的小工具：不可因此把它隱藏
     out.removed_bundled.retain(|id| {
         layout.removed_bundled.contains(id)
@@ -302,11 +376,11 @@ pub fn migrate_layout(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    out.widget_categories = except_held(&categories, held, |rest| {
+    let mut categories = except_held(&categories, held, |rest| {
         migrate_package_categories(rest, &layout.enabled_widgets)
-    })
-    .into_iter()
-    .collect();
+    });
+    copy_split_records(&mut categories, split.iter().copied());
+    out.widget_categories = categories.into_iter().collect();
 
     // 舊的主實例停用後設定與資料一直保留；換成 `#n` 後也必須如此，不論目前是否啟用
     // （否則把待辦從桌面拿掉、重新啟動後內容就會被清除）
@@ -315,11 +389,19 @@ pub fn migrate_layout(
         let is_primary = package_of(&entry.new_key) == entry.new_key;
         let hidden = layout.enabled_widgets.contains(&entry.old_key)
             && !out.enabled_widgets.contains(&entry.new_key);
-        if (was_primary || hidden)
+        let was_retained = layout.retained_instances.contains(&entry.old_key);
+        if (was_primary || hidden || was_retained)
             && !is_primary
             && !out.retained_instances.contains(&entry.new_key)
         {
             out.retained_instances.push(entry.new_key.clone());
+        }
+    }
+    out.retained_instances
+        .retain(|key| plan.entry(key).is_none());
+    for key in hidden {
+        if plan.entry(key).is_some() && !out.retained_instances.contains(key) {
+            out.retained_instances.push(key.clone());
         }
     }
     out.package_migration = Some(migration_id.to_string());
@@ -345,7 +427,7 @@ pub fn migrate_imported(content: &mut SceneContent, local: &BTreeMap<String, Opt
     let mut taken: BTreeSet<String> = content
         .instances
         .iter()
-        .filter(|inst| renamed_legacy(&inst.key).is_none())
+        .filter(|inst| rule_of(inst).is_none())
         .map(|inst| inst.key.clone())
         .collect();
     let mut locals: Vec<(InstanceKey, &Option<String>)> = local
@@ -355,19 +437,19 @@ pub fn migrate_imported(content: &mut SceneContent, local: &BTreeMap<String, Opt
     locals.sort_by_key(|(key, _)| key.index());
     let mut map = KeyMap::new();
     for inst in &content.instances {
-        let Some(legacy) = renamed_legacy(&inst.key) else {
+        let Some(rule) = rule_of(inst) else {
             continue;
         };
         let same_kind = locals
             .iter()
             .filter(|(key, mode)| {
-                key.package() == legacy.package_id && mode.as_deref() == Some(legacy.mode)
+                key.package() == rule.package_id() && mode.as_deref() == Some(rule.mode())
             })
             .map(|(key, _)| key.to_string())
             .find(|key| !taken.contains(key));
         let fresh = || {
             let used = local.keys().chain(&taken).map(String::as_str);
-            allocate_instance_key(legacy.package_id, used).map(|key| key.to_string())
+            allocate_instance_key(rule.package_id(), used).map(|key| key.to_string())
         };
         if let Some(new_key) = same_kind.or_else(fresh) {
             taken.insert(new_key.clone());
@@ -379,7 +461,29 @@ pub fn migrate_imported(content: &mut SceneContent, local: &BTreeMap<String, Opt
     }
 }
 
+/// 情境（或匯入檔）裡的一個項目是否要換鍵：依它**自己存的**模式判斷。
+fn rule_of(inst: &BundleInstance) -> Option<KeyRule> {
+    KeyRule::for_mode(&inst.key, mode_in(&inst.config))
+}
+
+/// 匯入檔裡有要換鍵的項目。
+pub fn needs_migration(content: &SceneContent) -> bool {
+    content.instances.iter().any(|inst| rule_of(inst).is_some())
+}
+
 fn migrate_scene(content: &mut SceneContent, keys: &KeyMap) {
+    // 模式留在原處的項目不換鍵，堆疊裡的同一個鍵也不換
+    let staying: BTreeSet<String> = content
+        .instances
+        .iter()
+        .filter(|inst| rule_of(inst).is_none())
+        .map(|inst| inst.key.clone())
+        .collect();
+    let keys: &KeyMap = &keys
+        .iter()
+        .filter(|(old, _)| !staying.contains(*old))
+        .map(|(old, new)| (old.clone(), new.clone()))
+        .collect();
     // 類別以套件為單位套用：同一情境中合併到同一套件的實例必須得到同一個類別，規則與版面相同
     let mut overrides = BTreeMap::new();
     let mut order = Vec::new();
@@ -397,19 +501,20 @@ fn migrate_scene(content: &mut SceneContent, keys: &KeyMap) {
         }
         return;
     }
-    let categories = migrate_package_categories(&overrides, &order);
+    let mut categories = migrate_package_categories(&overrides, &order);
+    copy_split_records(&mut categories, order.iter().map(String::as_str));
     for inst in &mut content.instances {
-        let (Some(new_key), Some(legacy)) = (keys.get(&inst.key), renamed_legacy(&inst.key)) else {
+        let (Some(new_key), Some(rule)) = (keys.get(&inst.key), rule_of(inst)) else {
             continue;
         };
         let mut config = StoredConfig {
             values: std::mem::take(&mut inst.config),
             user_set: BTreeSet::new(),
         };
-        legacy.migrate_config(&mut config);
+        rule.migrate_config(&mut config);
         inst.config = config.values;
         inst.key.clone_from(new_key);
-        inst.category = categories.get(legacy.package_id).cloned();
+        inst.category = categories.get(rule.package_id()).cloned();
     }
     for stack in &mut content.stacks {
         rename_by_map(&mut stack.widget_ids, keys);
@@ -511,6 +616,17 @@ pub fn migrate_notifications(
         });
     }
     if let Some(switches) = root.get_mut("per_widget").and_then(|v| v.as_object_mut()) {
+        let mut copied: BTreeMap<String, serde_json::Value> = switches
+            .iter()
+            .map(|(id, on)| (id.clone(), on.clone()))
+            .collect();
+        copy_split_records(&mut copied, keys.keys().map(String::as_str));
+        for (id, on) in copied {
+            if !switches.contains_key(&id) {
+                switches.insert(id, on);
+                changed = true;
+            }
+        }
         let eligible: BTreeMap<String, bool> = switches
             .iter()
             .filter(|(id, _)| held.allows_package(id))

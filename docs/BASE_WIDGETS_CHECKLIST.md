@@ -19,7 +19,8 @@
 | **磁碟與網路** | `com.deskkit.io-network` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 磁碟活動 `disk-io`<br>儲存空間 `disk-space`<br>網路狀態 `network` | `BW-20` disk-activity<br>`BW-03` storage<br>`BW-02` network-status | `[ ]` 尚未實測 |
 | **電力與裝置** | `com.deskkit.power` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 裝置電量 `multi-device`<br>單一裝置 `single-device` | `BW-04a`／`BW-04b` battery<br>device-battery | `[ ]` 尚未實測 |
 | **日期與時間** | `com.deskkit.time` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 行事曆 `calendar`<br>時鐘 `clock`<br>倒數日 `countdown`<br>時間進度 `progress` | `BW-11` calendar<br>`BW-05` clock<br>`BW-24` countdown<br>`BW-25` time-progress | `[ ]` 尚未實測 |
-| **專注與待辦** | `com.deskkit.focus` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 待辦 `todo`<br>番茄鐘 `pomodoro` | `BW-08` notes-todo<br>`BW-09` pomodoro | `[ ]` 尚未實測 |
+| **待辦** | `com.deskkit.focus` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-08` notes-todo | `[ ]` 尚未實測 |
+| **計時** | `com.deskkit.timer` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 倒數計時 `timer`<br>碼錶 `stopwatch`<br>番茄鐘 `pomodoro` | `BW-09` pomodoro（番茄鐘由 `com.deskkit.focus` 搬來） | `[ ]` 尚未實測 |
 | **媒體與音效** | `com.deskkit.media` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 正在播放 `now-playing`<br>音量 `volume-mixer` | `BW-06` media-player<br>`BW-13`／`BW-14` quick-actions | `[ ]` 尚未實測 |
 | **天氣預報** | `com.deskkit.weather` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-07`（ID 不變） | `[ ]` 尚未實測 |
 | **股市資訊** | `com.deskkit.stocks` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-22`（ID 不變） | `[ ]` 尚未實測 |

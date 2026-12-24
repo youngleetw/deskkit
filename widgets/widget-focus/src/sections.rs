@@ -59,19 +59,6 @@ pub fn heading(name: impl Into<String>, note: Option<String>) -> UiNode {
     row(6.0, children)
 }
 
-/// 以細線分隔、間距平均的區塊。
-#[must_use]
-pub fn divided(blocks: Vec<UiNode>) -> UiNode {
-    let mut children = Vec::with_capacity(blocks.len() * 4);
-    for (index, block) in blocks.into_iter().enumerate() {
-        if index > 0 {
-            children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer]);
-        }
-        children.push(block);
-    }
-    column(0.0, children).with_flex_share(1.0)
-}
-
 /// 以細線分隔、固定間距、由上往下排的區塊。
 #[must_use]
 pub fn stack(blocks: Vec<UiNode>) -> UiNode {
@@ -90,19 +77,6 @@ pub fn stack(blocks: Vec<UiNode>) -> UiNode {
 pub fn space(height_dip: f32) -> UiNode {
     let edge = || column(0.0, Vec::new());
     column(height_dip.max(0.0), vec![edge(), edge()])
-}
-
-/// 一格統計：數值在上，名稱在下。
-#[must_use]
-pub fn stat(text: impl Into<String>, name: &str) -> UiNode {
-    column(
-        0.0,
-        vec![
-            value(text, 17.0, 600, SemanticColor::Primary),
-            label(name, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary),
-        ],
-    )
-    .with_flex_share(1.0)
 }
 
 /// 最近 7 天的直條圖：高度為當天的數量（以最多的一天為滿格），今天以強調色標示，下方為星期。
