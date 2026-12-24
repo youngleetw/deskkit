@@ -18206,10 +18206,8 @@ label = "重新整理"
                 ManagerHostEvent::QueryScenes(_, slot) => {
                     *slot = (!sent.replace(true)).then(&scenes_view);
                 }
-                ManagerHostEvent::PollDesktopRequest { request, .. } => {
-                    if !asked.replace(true) {
-                        request.focus = Some(MANAGER_FOCUS_SCENES.to_string());
-                    }
+                ManagerHostEvent::PollDesktopRequest { request, .. } if !asked.replace(true) => {
+                    request.focus = Some(MANAGER_FOCUS_SCENES.to_string());
                 }
                 _ => {}
             }
