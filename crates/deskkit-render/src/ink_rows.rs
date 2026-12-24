@@ -206,11 +206,11 @@ fn cut(costs: &[[f32; 2]], links: &[(usize, usize, f32)]) -> Vec<bool> {
 /// 每一段屬於哪一片：同色而且彼此牽制的連在一起（同一片的字一樣濃）。
 pub(crate) fn patches(segments: &[Segment], walls: &[Box4], inks: &[bool]) -> Vec<usize> {
     let mut of: Vec<usize> = (0..segments.len()).collect();
-    let links = links(segments, walls);
+    let pulled = links(segments, walls);
     let mut changed = true;
     while changed {
         changed = false;
-        for (a, b, _) in &links {
+        for (a, b, _) in &pulled {
             if inks[*a] == inks[*b] && of[*a] != of[*b] {
                 let least = of[*a].min(of[*b]);
                 of[*a] = least;
@@ -309,7 +309,7 @@ mod tests {
         );
         // 卡片已經有底色：不換
         assert_eq!(choose(&one(0.80, 0.20), &[], false, 1.5, None), [false]);
-        assert!(choose(&[], &[], true, 0.0, None).is_empty());
+        assert_eq!(choose(&[], &[], true, 0.0, None), [] as [bool; 0]);
     }
 
     /// 與逐一列舉的最佳結果相同。
