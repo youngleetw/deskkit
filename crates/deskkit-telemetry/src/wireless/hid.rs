@@ -628,14 +628,14 @@ impl Pipe {
     }
 }
 
-enum Waited {
+pub(super) enum Waited {
     Ready(usize),
     TimedOut,
     Cancelled,
 }
 
 /// 等待任一事件；`cancel` 永遠排第一個。
-fn wait_any(cancel: Option<&Cancel>, events: &[HANDLE], wait_ms: u64) -> Waited {
+pub(super) fn wait_any(cancel: Option<&Cancel>, events: &[HANDLE], wait_ms: u64) -> Waited {
     let offset = u32::from(cancel.is_some());
     let handles: Vec<HANDLE> = cancel
         .map(Cancel::raw)
