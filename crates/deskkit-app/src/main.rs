@@ -6268,6 +6268,8 @@ fn step_desktop_widgets_frame(
                         None
                     };
                     if let Ok((dirty, _)) = w.sandbox.on_action(action_id, payload.as_deref()) {
+                        // 點擊可能改變小工具要的喚醒時間（例如「剛更新過」該何時收起），重新預約
+                        w.next_wakeup_due_ms = 0;
                         if dirty {
                             w.dirty = true;
                         }
@@ -6854,6 +6856,8 @@ fn dispatch_manager_actions(
             let _ = w
                 .sandbox
                 .on_action(&trigger.action_id, trigger.payload.as_deref());
+            // 與卡片上的點擊相同：讓小工具重新預約喚醒時間
+            w.next_wakeup_due_ms = 0;
             let host_actions = w.sandbox.take_host_actions();
             if dispatch_host_actions(w, &host_actions, configs_dir, weather_tx) {
                 needs_refresh = true;
