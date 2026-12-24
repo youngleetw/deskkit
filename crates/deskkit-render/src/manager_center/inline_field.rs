@@ -47,6 +47,14 @@ const EM_SETMARGINS: u32 = 0x00D3;
 const EC_LEFTMARGIN_RIGHTMARGIN: usize = 0x0001 | 0x0002;
 /// `EM_SETSEL`：選取範圍（0, -1 = 全選）。
 const EM_SETSEL: u32 = 0x00B1;
+/// 分層子視窗。系統只允許資訊清單宣告支援 Windows 8 以上的程式建立；測試執行檔沒有資訊清單，改用一般子視窗。
+pub(super) const LAYERED_CHILD: WINDOW_EX_STYLE = if cfg!(test) {
+    WINDOW_EX_STYLE(0)
+} else {
+    WS_EX_LAYERED
+};
+/// `EM_LIMITTEXT`：可輸入的字數上限。
+const EM_LIMITTEXT: u32 = 0x00C5;
 /// 預設遮罩字元（Unicode Bullet `•`）。
 const PASSWORD_MASK_CHAR: usize = 0x2022;
 /// 子視窗與子類別化識別碼（與搜尋欄 `0x05EA` 區隔）。
@@ -153,7 +161,7 @@ impl InlineTextField {
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WINDOW_EX_STYLE(0),
+                LAYERED_CHILD,
                 w!("EDIT"),
                 PCWSTR::null(),
                 WS_CHILD | WINDOW_STYLE(u32::try_from(ES_AUTOHSCROLL).unwrap_or(0x80)),
@@ -344,6 +352,22 @@ impl InlineTextField {
                 Some(WPARAM(1)),
                 Some(LPARAM(cue.as_ptr() as isize)),
             );
+        }
+    }
+
+    /// 不透明度（0 時仍可輸入，由底下自繪的欄位顯示文字）。
+    pub fn set_opacity(&self, alpha: u8) {
+        // SAFETY: `self.hwnd` 為有效的分層子視窗。
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+
+    /// 最多可輸入幾個字。
+    pub fn set_max_chars(&self, max: usize) {
+        // SAFETY: `self.hwnd` 為有效的 `EDIT`。
+        unsafe {
+            let _ = SendMessageW(self.hwnd, EM_LIMITTEXT, Some(WPARAM(max)), Some(LPARAM(0)));
         }
     }
 

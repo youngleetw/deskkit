@@ -29,6 +29,7 @@ use windows::core::PCWSTR;
 
 use crate::collectors::WindowsTelemetryProvider;
 use crate::hub::{TelemetryChannel, TelemetryHub};
+use crate::{WirelessCollector, WirelessPolicy};
 
 /// UI 執行緒接收最新遙測批次之自訂視窗訊息 ID（`WM_APP + 0x101`）。
 pub const WM_APP_TELEMETRY: u32 = WM_APP + 0x101;
@@ -44,6 +45,8 @@ pub struct TelemetryWorkerConfig {
     pub channels: Vec<TelemetryChannel>,
     /// 每次採集後以執行緒訊息 `WM_APP_TELEMETRY` 喚醒建立者（呼叫 `spawn` 的 UI）執行緒
     pub notify_ui_thread: bool,
+    /// 無線電量：是否嘗試讀取未實測的裝置（預設關閉）
+    pub wireless: WirelessPolicy,
 }
 
 impl Default for TelemetryWorkerConfig {
@@ -64,12 +67,13 @@ impl Default for TelemetryWorkerConfig {
                 TelemetryChannel::MediaNowPlaying,
             ],
             notify_ui_thread: false,
+            wireless: WirelessPolicy::default(),
         }
     }
 }
 
 /// RAII 封裝之 Win32 核心事件控制代碼（可跨執行緒安全共享並於最後一個擁有者釋放時關閉）。
-struct SharedEventGuard(HANDLE);
+pub(crate) struct SharedEventGuard(HANDLE);
 
 // SAFETY: Win32 Event `HANDLE` 為核心物件，跨執行緒呼叫 `SetEvent` / `WaitForMultipleObjects` / `CloseHandle` 皆為執行緒安全。
 unsafe impl Send for SharedEventGuard {}
@@ -77,7 +81,7 @@ unsafe impl Send for SharedEventGuard {}
 unsafe impl Sync for SharedEventGuard {}
 
 impl SharedEventGuard {
-    fn create(manual_reset: bool) -> Option<Self> {
+    pub(crate) fn create(manual_reset: bool) -> Option<Self> {
         // SAFETY: 建立匿名 Win32 Event 物件，失敗回傳 None，成功由 Drop 關閉。
         let handle = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()).ok()? };
         if handle.is_invalid() {
@@ -87,7 +91,7 @@ impl SharedEventGuard {
         }
     }
 
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         if !self.0.is_invalid() {
             // SAFETY: `self.0` 為有效核心事件控制代碼。
             unsafe {
@@ -96,7 +100,7 @@ impl SharedEventGuard {
         }
     }
 
-    const fn raw(&self) -> HANDLE {
+    pub(crate) const fn raw(&self) -> HANDLE {
         self.0
     }
 }
@@ -183,6 +187,7 @@ pub struct TelemetryWorker {
     rebuild_provider: Arc<AtomicBool>,
     pending_channels: Arc<Mutex<Option<Vec<TelemetryChannel>>>>,
     notify_enabled: Arc<AtomicBool>,
+    wireless: WirelessCollector,
     stop: Arc<AtomicBool>,
     stop_event: Option<Arc<SharedEventGuard>>,
     wake_event: Option<Arc<SharedEventGuard>>,
@@ -205,6 +210,7 @@ impl TelemetryWorker {
         let notify_enabled = Arc::new(AtomicBool::new(config.notify_ui_thread));
         // SAFETY: 無參數查詢目前（建立者）執行緒 ID。
         let ui_thread_id = unsafe { GetCurrentThreadId() };
+        let wireless = WirelessCollector::new(config.wireless);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = SharedEventGuard::create(true).map(Arc::new);
         let wake_event = SharedEventGuard::create(false).map(Arc::new);
@@ -217,6 +223,7 @@ impl TelemetryWorker {
         let rebuild_provider_bg = Arc::clone(&rebuild_provider);
         let pending_channels_bg = Arc::clone(&pending_channels);
         let notify_enabled_bg = Arc::clone(&notify_enabled);
+        let wireless_bg = wireless.clone();
         let stop_bg = Arc::clone(&stop);
         let stop_ev_bg = stop_event.clone();
         let wake_ev_bg = wake_event.clone();
@@ -224,7 +231,9 @@ impl TelemetryWorker {
         let handle = thread::Builder::new()
             .name("deskkit-telemetry-worker".to_string())
             .spawn(move || {
-                let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
+                // 重建採集器時沿用，已讀到的電量與詢問間隔不會因睡眠喚醒而歸零
+                let provider = || WindowsTelemetryProvider::with_wireless(wireless_bg.clone());
+                let mut hub = TelemetryHub::new(provider());
                 for ch in config.channels {
                     hub.subscribe(ch);
                 }
@@ -274,7 +283,7 @@ impl TelemetryWorker {
                     // 睡眠喚醒後就地重建採集器（PDH 查詢、網路介面表等控制代碼），保留目前的頻道
                     if rebuild_provider_bg.swap(false, Ordering::AcqRel) {
                         let channels = hub.active_channels();
-                        hub = TelemetryHub::new(WindowsTelemetryProvider::new());
+                        hub = TelemetryHub::new(provider());
                         hub.set_channels(&channels);
                     }
                     // 增刪小工具後的新頻道清單（只取最後一次設定）
@@ -361,6 +370,7 @@ impl TelemetryWorker {
             rebuild_provider,
             pending_channels,
             notify_enabled,
+            wireless,
             stop,
             stop_event,
             wake_event,
@@ -414,6 +424,11 @@ impl TelemetryWorker {
     /// 開關每次採集後對建立者執行緒的 `WM_APP_TELEMETRY` 通知（沒有小工具時關閉）。
     pub fn set_notify_ui_thread(&self, enabled: bool) {
         self.notify_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// 變更無線電量的選擇，從下一輪起生效。
+    pub fn set_wireless_policy(&self, policy: WirelessPolicy) {
+        self.wireless.set_policy(policy);
     }
 
     /// 是否每秒（整秒之後 [`SECOND_PHASE_MS`]）以 `WM_APP_TELEMETRY` 喚醒建立者執行緒
@@ -553,6 +568,7 @@ mod tests {
             tolerable_delay_ms: 50,
             channels: Vec::new(),
             notify_ui_thread: false,
+            ..TelemetryWorkerConfig::default()
         });
         worker.set_power_saver_mode(true);
         worker.trigger_refresh();

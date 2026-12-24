@@ -19,8 +19,100 @@ network_http = []
 filesystem = "none"
 notifications = true
 notifications_usage = "鬧鐘時間到時提醒你"
+host_actions = ["card.prompt"]
 
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 1000
 local_time = true
+
+[notifications]
+style = "alarm"
+actions = ["snooze", "dismiss"]
+snooze_setting = "snooze_minutes"
+sound_setting = "sound"
+
+[[config]]
+key = "use_24h"
+label = "24 小時制"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "snooze_minutes"
+label = "稍後提醒"
+description = "按「稍後」之後多久再響一次"
+type = "choice"
+default = "10"
+presentation = "segmented"
+
+[[config.options]]
+value = "5"
+label = "5 分鐘"
+
+[[config.options]]
+value = "10"
+label = "10 分鐘"
+
+[[config.options]]
+value = "15"
+label = "15 分鐘"
+
+[[config]]
+key = "sound"
+label = "聲音"
+description = "音量跟著 Windows；電腦靜音、睡眠或關機時不會響。"
+type = "choice"
+default = "alarm"
+presentation = "dropdown"
+
+[[config.options]]
+value = "alarm"
+label = "鬧鈴（持續）"
+
+[[config.options]]
+value = "chime"
+label = "提示音（一次）"
+
+[[config.options]]
+value = "silent"
+label = "不出聲"
+
+[[actions]]
+id = "add_alarm"
+label = "新增鬧鐘…"
+button_label = "新增"
+description = "輸入時間，後面可以加標籤"
+prompt_text = true
+prompt_title = "新增鬧鐘"
+prompt_placeholder = "例如 7:30 或 7:30 起床"
+prompt_confirm = "新增"
+prompt_kind = "clock"
+menu = true
+primary = true
+
+[[actions]]
+id = "edit_next"
+label = "編輯下一個鬧鐘…"
+button_label = "編輯"
+description = "修改下一個會響的鬧鐘的時間與標籤"
+menu = true
+
+[[actions]]
+id = "edit_time"
+label = "編輯鬧鐘的時間與標籤"
+button_label = "編輯"
+description = "修改在卡片上選的鬧鐘"
+card_only = true
+prompt_text = true
+prompt_title = "編輯鬧鐘"
+prompt_placeholder = "例如 7:30 或 7:30 起床"
+prompt_confirm = "完成"
+prompt_kind = "clock"
+
+[[actions]]
+id = "disable_all"
+label = "全部關閉"
+button_label = "全部關閉"
+description = "關閉所有鬧鐘；不會刪除"
+menu = true

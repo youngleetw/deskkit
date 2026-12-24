@@ -20,10 +20,10 @@ use windows_numerics::Vector2;
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, CollapsibleGroup, GROUP_GAP, HitId, HitZone, InlineEditState,
     MANAGER_RADIUS_DIP, ManagerColors, ManagerHostEvent, ManagerUiState, PageCtx, PendingModal,
-    ROW_H, ROW_H_CAPTION, SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SHEET_W, SheetGeom,
-    TextPromptRequest, TextStyle, UNDO_REMOVAL_WINDOW, WindowRuntime, a11y, button_width,
-    draw_mac_button, draw_ui_paragraph, draw_ui_text, draw_ui_text_in, gallery_paint, inline_field,
-    measure_wrapped_lines, paint_sheet_backdrop, solid, stroke_inset_rounded,
+    ROW_H, ROW_H_CAPTION, SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SHEET_W, SheetGeom, TextStyle,
+    UNDO_REMOVAL_WINDOW, WindowRuntime, a11y, button_width, draw_mac_button, draw_ui_paragraph,
+    draw_ui_text, draw_ui_text_in, gallery_paint, inline_field, measure_wrapped_lines,
+    paint_sheet_backdrop, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 
@@ -1029,24 +1029,12 @@ impl WindowRuntime<'_, '_> {
 /// 使用者取消或名稱空白時回傳 `None`。
 pub(super) fn run_scene_modal(
     modal: PendingModal,
-    (owner, dark_mode): (isize, bool),
-    prompt_text: &mut dyn FnMut(&TextPromptRequest<'_>) -> Option<String>,
+    owner: isize,
+    ask_name: &mut dyn FnMut(String) -> Option<String>,
     pick_layout_file: &mut dyn FnMut(isize, bool) -> Option<PathBuf>,
 ) -> Option<SceneModalResult> {
-    let mut ask = |title: &str, initial: &str| {
-        prompt_text(&TextPromptRequest {
-            owner_hwnd: owner,
-            title,
-            initial_text: initial,
-            confirm_label: ui_copy::SCENE_NAME_CONFIRM,
-            dark_mode,
-        })
-        .filter(|s| !s.trim().is_empty())
-    };
     match modal {
-        PendingModal::AddScene { name } => {
-            ask(ui_copy::SCENE_NAME_PROMPT_TITLE, &name).map(SceneModalResult::Add)
-        }
+        PendingModal::AddScene { name } => ask_name(name).map(SceneModalResult::Add),
         PendingModal::PickLayout { save: true } => {
             pick_layout_file(owner, true).map(SceneModalResult::Export)
         }

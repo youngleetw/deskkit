@@ -28,11 +28,12 @@ use windows::UI::Composition::{
     CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual, Visual,
 };
 use windows::UI::ViewManagement::UISettings;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-    D2D1_ROUNDED_RECT, ID2D1DeviceContext,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_PRIMITIVE_BLEND_COPY,
+    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::System::WinRT::Composition::{
@@ -73,8 +74,57 @@ pub(crate) struct HostMetrics {
 }
 
 impl HostMetrics {
+    /// 卡片的像素大小（內容表面的大小）。
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn card_px(self) -> (u32, u32) {
+        let px = |dip: f32| self.px(dip).max(1.0) as u32;
+        (px(self.card_width), px(self.card_height))
+    }
+
     fn px(self, dip: f32) -> f32 {
         (dip * self.scale).round()
+    }
+}
+
+/// 把 `source` 的 `area` 原樣換到目標上以 `to` 為左上角的位置（像素）。
+///
+/// # Safety
+/// `ctx` 必須位於有效的 `BeginDraw`/`EndDraw` 區間內，且 `source` 屬於同一個 Direct2D 裝置。
+#[allow(clippy::cast_precision_loss)]
+pub(crate) unsafe fn copy_pixels(
+    ctx: &ID2D1DeviceContext,
+    source: &ID2D1Bitmap1,
+    area: RECT,
+    to: POINT,
+) {
+    let from = D2D_RECT_F {
+        left: area.left as f32,
+        top: area.top as f32,
+        right: area.right as f32,
+        bottom: area.bottom as f32,
+    };
+    let dest = D2D_RECT_F {
+        left: to.x as f32,
+        top: to.y as f32,
+        right: (to.x + area.right - area.left) as f32,
+        bottom: (to.y + area.bottom - area.top) as f32,
+    };
+    // SAFETY: 呼叫端保證位於有效繪製區間；矩形在呼叫期間有效。來源位圖為 96 DPI，單位即像素。
+    unsafe {
+        ctx.SetDpi(96.0, 96.0);
+        ctx.SetTransform(&Matrix3x2::identity());
+        ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+        ctx.DrawBitmap(
+            source,
+            Some(&raw const dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Some(&raw const from),
+            None,
+        );
+        ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
 }
 
@@ -544,6 +594,26 @@ impl CompositionHost {
             metrics.card_width,
             metrics.card_height,
         )
+    }
+
+    /// 把 `source` 的 `area`（像素；來源與內容表面一對一）換上內容表面，其餘維持原樣。
+    ///
+    /// # Errors
+    /// 內容表面無法開始或結束繪製時回傳 [`RenderError`]。
+    pub(crate) fn present(&self, source: &ID2D1Bitmap1, area: RECT) -> Result<(), RenderError> {
+        let interop: ICompositionDrawingSurfaceInterop =
+            wrap("ICompositionDrawingSurfaceInterop", self.surface.cast())?;
+        let mut offset = POINT::default();
+        // SAFETY: `area` 與 `offset` 在呼叫期間有效；`BeginDraw`/`EndDraw` 成對。表面位於合成器共用的
+        // 圖集內，`copy_pixels` 只寫入回傳的位移起算、與 `area` 同大的範圍。
+        unsafe {
+            let ctx: ID2D1DeviceContext = wrap(
+                "surface BeginDraw",
+                interop.BeginDraw(Some(&raw const area), &raw mut offset),
+            )?;
+            copy_pixels(&ctx, source, area, offset);
+            wrap("surface EndDraw", interop.EndDraw())
+        }
     }
 
     /// 結束繪製並提交給合成器。

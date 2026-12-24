@@ -207,6 +207,7 @@ impl Bench<'_> {
             tolerable_delay_ms: 50,
             channels: Vec::new(),
             notify_ui_thread: false,
+            ..TelemetryWorkerConfig::default()
         });
         let before = settle(Duration::from_millis(600));
         let mut host = ThumbnailHost::new(self.gpu, &self.data_dir, MAX_LIVE_SANDBOXES);

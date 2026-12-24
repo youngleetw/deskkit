@@ -19,7 +19,9 @@
 | **磁碟與網路** | `com.deskkit.io-network` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 磁碟活動 `disk-io`<br>儲存空間 `disk-space`<br>網路狀態 `network` | `BW-20` disk-activity<br>`BW-03` storage<br>`BW-02` network-status | `[ ]` 尚未實測 |
 | **電力與裝置** | `com.deskkit.power` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 裝置電量 `multi-device`<br>單一裝置 `single-device` | `BW-04a`／`BW-04b` battery<br>device-battery | `[ ]` 尚未實測 |
 | **日期與時間** | `com.deskkit.time` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 行事曆 `calendar`<br>時鐘 `clock`<br>倒數日 `countdown`<br>時間進度 `progress` | `BW-11` calendar<br>`BW-05` clock<br>`BW-24` countdown<br>`BW-25` time-progress | `[ ]` 尚未實測 |
-| **專注與待辦** | `com.deskkit.focus` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 待辦 `todo`<br>番茄鐘 `pomodoro` | `BW-08` notes-todo<br>`BW-09` pomodoro | `[ ]` 尚未實測 |
+| **鬧鐘** | `com.deskkit.alarm` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | 新增 | `[ ]` 尚未實測 |
+| **待辦** | `com.deskkit.focus` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-08` notes-todo | `[ ]` 尚未實測 |
+| **計時** | `com.deskkit.timer` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 倒數計時 `timer`<br>碼錶 `stopwatch`<br>番茄鐘 `pomodoro` | `BW-09` pomodoro（番茄鐘由 `com.deskkit.focus` 搬來） | `[ ]` 尚未實測 |
 | **媒體與音效** | `com.deskkit.media` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 正在播放 `now-playing`<br>音量 `volume-mixer` | `BW-06` media-player<br>`BW-13`／`BW-14` quick-actions | `[ ]` 尚未實測 |
 | **天氣預報** | `com.deskkit.weather` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-07`（ID 不變） | `[ ]` 尚未實測 |
 | **股市資訊** | `com.deskkit.stocks` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-22`（ID 不變） | `[ ]` 尚未實測 |
@@ -99,8 +101,8 @@
 
 ---
 
-### `BW-04a` 本機電池（P0）與 `BW-04b` 無線週邊電量監控（P1 — 參考 `Wireless-Device-Battery-Monitor`）
-- **架構與對照規格（參考 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor)）**：
+### `BW-04a` 本機電池（P0）與 `BW-04b` 無線週邊電量監控（P1）
+- **架構**（目前的程式依獨立撰寫的介面規格重新實作，沒有使用其他專案的程式碼；多數型號尚未實機驗證）：
   - **`BW-04a`（P0，已落地）**：本機電池電量、充電狀態、剩餘估計時間、省電模式與 `IOCTL_BATTERY_QUERY_INFORMATION` 硬體健康度/循環次數（桌機無電池誠實呈現）。
   - **`BW-04b`（P1，Phase 2 規劃，納入 `power.wireless_devices` 免提權遙測頻道）**：免安裝龐大廠商套件（不依賴 G HUB / Synapse / iCUE / GG）且免核心驅動，直接以純 Rust 透過低階使用者態介面採集無線滑鼠、鍵盤、耳機與遊戲手把電量：
     - **支援協定矩陣**：
@@ -110,8 +112,27 @@
       4. **Bluetooth / BLE GATT Battery Service & BLE 廣播封包**：通用藍牙週邊與支援 BLE 廣播的無線耳機（如 AirPods / Beats）。
     - **採集與省電策略**：於獨立 `TelemetryWorker` 背景執行緒每 **60 秒**低頻輪詢，並於系統喚醒（`WM_POWERBROADCAST`）或 USB/藍牙裝置熱插拔（`WM_DEVICECHANGE`）時即時刷新；未提供電池報告的私有接收器誠實標示「不支援」絕不估算造假。
     - **macOS 簡約視覺呈現**：2×2 / 4×2 圓環清單顯示各裝置電量百分比，低電量（`<= 15%`）切 `Danger` 紅框警示、充電中顯示 `⚡` 圖示，裝置篩選與隱藏清單收容於系統匣管理中心。
-- **確認項目**：`[x]` 已將 `Wireless-Device-Battery-Monitor` 規格納入 `BW-04b` 未來開發規劃
-- **實際支援範圍（2026-12-24 檢查程式碼）**：已接上的來源只有藍牙（Windows 提供的單一電量）、XInput 手把（四段）、標準 HID 電池頁（`0x85`）與雷柏 2.4G。Logitech HID++、Razer、SteelSeries、Corsair、HyperX、DualSense 只有封包解碼與單元測試，**沒有送出查詢**，2.4G 連線時讀不到；AirPods／Beats 的左右耳與充電盒（BLE 廣播）尚未實作。
+- **確認項目**：`[x]` 已將無線週邊電量納入 `BW-04b` 未來開發規劃
+- **實際支援範圍（2026-12-24，全部依規格撰寫，沒有在任何裝置上實機驗證）**：協定在 `crates/deskkit-battery`，Windows 收發在 `crates/deskkit-telemetry/src/wireless`；完整清單以 `deskkit_battery::registry` 為準。
+  - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi（Apex 5／6、Vader 5 Pro）、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP，以及格式有公開資料佐證的代工方案滑鼠與鍵盤（`crates/deskkit-battery/src/odm`）。
+  - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT／V30 系列滑鼠（第一代的 `BB` 與第二代的 `07` 報告）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
+  - 預設關閉（「嘗試讀取未實測的裝置」；在「電力與裝置」的設定頁，適用於所有裝置電量小工具，切換後立即生效；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、較舊的 Flydigi（04B4:2412）、Keychron Nape Pro、雷柏 MT760／MT760 NL／VT7 ULTRA NL、VT3SE 系列、V500 Pro 鍵盤，與只有型號清單的雷柏機種。
+  - 藍牙耳機與喇叭（`crates/deskkit-battery/src/buds`，全部未在實機驗證）：
+    - 預設開啟，只接收：Windows 自己的藍牙電量（0 視為未知；耳機斷線後不再顯示留下的舊數值）、Fast Pair 廣播（發送位址必須就是已連接的那部裝置，因此很少收得到；數值最多保留 5 分鐘）。
+    - 預設關閉（同一個「嘗試讀取未實測的裝置」開關）：任何由 DeskKit 開啟的連線。先收聽 Fast Pair 訊息流（不送出任何東西）；它沒有電量時才用廠商的服務：Samsung Galaxy Buds、Nothing／CMF、Sony、Soundcore、華為／榮耀、Moto Buds。EMBERTON II 與 JBL（Charge 6、Flip 7、Live 770NC）的電量在低功耗藍牙那一側，只在 Windows 已顯示該側連上時才讀，因此多半不會有數值。
+    - 限制：只對已配對而且此刻已連接的裝置；麥克風使用中不開啟；一次一條，讀完立即關閉（開啟最多 4 秒）；成功後 10 分鐘再讀，失敗後等 5、10、20、30 分鐘；發現其他程式正在使用時，這次執行期間不再開啟（關閉再開啟開關可重試）。
+    - Sony：電量指令 22 在第一代機型屬於關機指令範圍，只有同一條連線上收到剛好 8 個位元組的協定資訊後才組得出來（`Generation2`）；沒有回答就停止。WH-1000XM6 不詢問。能送出的訊框全部列在 `buds/frame.rs` 的允許清單，由測試逐一比對。
+  - 雷柏 VT9 Pro 接收器（24AE:185A）**只聽不問**：公開專案記載反覆以控制管道讀取輸入報告會讓同系列滑鼠卡死，所以對 185A、1200、4400、1231、4431、1601 不送任何查詢，也不讀 feature 或標準電量欄位，開關打開也一樣（`ListenOnly` 與測試 `nothing_can_be_sent_to_the_listening_series`）。只以唯讀方式開啟 `FF00:0002`、輸入長度剛好 7 的集合，首次最多聽 5 秒，收不到就維持沒有讀數；記錄檔在狀態改變時各寫一行（讀到／沒有收到報告／收到但不能採用），不含報告內容。使用者回報 VT9 Pro 可以運作，用的是先前交付的測試版：它的舊程式同樣只被動收聽 24AE:185A（`FF00:0002`、7 位元組的 `BB` 報告），沒有送出任何東西。所以「只聽不問」的方式有一部實機支持；**現在重寫的讀取程式本身還沒有實機測試**，充電狀態、以及是否與雷柏軟體顯示的電量一致也都還不知道。
+  - 第二輪新增（全部尚未實機驗證）：ZOWIE、WLMouse、Glorious、Pulsar 的 Sonix 接收器、達爾優、CHERRY、ATK／VXE／VGN、ATK N9 耳機（虛擬序列埠，獨占開啟，被占用就略過）、Darmoshark、WAIZOWL。Glorious 第二代無線（093A）只聽不問、預設開啟；其餘查詢都在上面的開關之後。ZOWIE 只送兩個固定的讀取請求；Pulsar 5402 等接收器絕不送 Compx 請求，前一個請求沒有答案之前不送第二個。
+  - 第三輪新增（全部尚未實機驗證，查詢都在上面的開關之後）：見 `deskkit_battery::registry` 引用的 `headsets_more`、`hyperx_more`、`razer_more`、`controllers_more`，以及 `odm` 的 `shared_mice`、`single_more`、`keyboards_more`、`keychron_mice`、`nearlink`。Bloody 滑鼠只聽不問；Keychron 接收器先確認連著認得的滑鼠才問電量；QCY H3 Pro 向 Windows 的電池裝置讀取，只開啟路徑含該產品 ID 的電池。
+  - 手機電量（`layout.json` 的 `phone_link_battery`，預設關閉，與上面的開關無關）：只讀「手機連結」的 `StartMenuCompanion.json`，只取名稱、電量與充電，其餘立刻丟棄，不記錄也不儲存；「複製裝置報告」以「手機」代替名稱。英文與日文比對完整字串；中文（繁、簡）要整句都由已知的電量與連線用詞組成才採用，還沒看過真正的字樣；其他語言什麼都不顯示。只以自行編寫的檔案測試過。
+  - 能送出的報告以允許清單限制：`crates/deskkit-battery/src/allowed_frames.txt` 逐協定列出，測試以多種回覆推動每一部列出的裝置並逐一核對；另有測試確認整份對照表沒有一個集合會同時被當成兩種產品來問。
+  - 沒有回應的處理：睡眠、關機或沒有回應的裝置不會停用，間隔由 1 分鐘逐步拉長到 30 分鐘；答非所問，或顯示醒著卻沒有電量，連續 3 次才停用到重新插拔。
+  - 系統來源：藍牙電量屬性、XInput（四段）、標準 HID 電量欄位（usage page 06、0D、85）。
+  - 不支援：需要切換接收器模式的 Razer Barracuda／BlackShark V3 等、需要獨占序列埠的 INZONE H7／H9、必須即時逐段確認的 Bytech「Wireless 8K」接收器，以及多款產品共用識別碼又沒有名稱可分辨的裝置。
+  - 只回報電壓的裝置以一條自訂的單顆鋰電池近似曲線換算，取到 10%，標示「約」；只回報段數的裝置平均分配。
+  - 左右耳、充電盒、舊讀數的時間與「不知道是否充電」經 WIT 0.6 的選填欄位傳給小工具。
+  - 每部裝置的狀態改變時寫一行日誌：產品名稱、狀態、電量或原因，不含裝置路徑、序號或位址。
 
 ---
 

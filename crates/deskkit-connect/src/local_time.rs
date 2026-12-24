@@ -1,8 +1,9 @@
 //! 本機時區查詢（供連結層把「更新時間」換算成使用者當地時間）。
 #![allow(unsafe_code)] // FFI 邊界模組：每個 unsafe 區塊皆附 SAFETY 說明
 
-use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
 
 /// 一天的分鐘數。
 const DAY_MINUTES: i32 = 24 * 60;
@@ -13,6 +14,52 @@ pub(crate) fn utc_offset_minutes() -> i32 {
     // SAFETY: 兩個函式皆無參數、僅回傳以值傳遞的 `SYSTEMTIME`，沒有指標或生命週期前置條件。
     let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
     offset_between(&local, &utc)
+}
+
+/// 往後找時差變動的範圍。
+const LOOK_AHEAD_MS: u64 = 60 * 86_400_000;
+/// 1601-01-01 到 1970-01-01 的 100 奈秒數。
+const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+
+/// 某個時間點（UNIX ms）的本機時差（分鐘）；系統無法換算時為 `None`。
+pub(crate) fn offset_at(unix_ms: u64) -> Option<i32> {
+    let ticks = unix_ms
+        .checked_mul(10_000)?
+        .checked_add(UNIX_EPOCH_AS_FILETIME)?;
+    let file_time = FILETIME {
+        dwLowDateTime: u32::try_from(ticks & 0xFFFF_FFFF).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
+    };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: 三個指標都指向本函式堆疊上的結構，只在呼叫期間使用；時區參數為空代表目前的時區。
+    unsafe {
+        FileTimeToSystemTime(&raw const file_time, &raw mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(None, &raw const utc, &raw mut local).ok()?;
+    }
+    Some(offset_between(&local, &utc))
+}
+
+/// `now_ms` 之後 [`LOOK_AHEAD_MS`] 內的下一次時差變動（時間取整到分鐘）。
+pub(crate) fn next_change(
+    now_ms: u64,
+    offset_at: impl Fn(u64) -> Option<i32>,
+) -> Option<(u64, i32)> {
+    const MINUTE_MS: u64 = 60_000;
+    let current = offset_at(now_ms)?;
+    let (mut same, mut changed) = (now_ms / MINUTE_MS, (now_ms + LOOK_AHEAD_MS) / MINUTE_MS);
+    if offset_at(changed * MINUTE_MS)? == current {
+        return None;
+    }
+    while changed - same > 1 {
+        let middle = same + (changed - same) / 2;
+        if offset_at(middle * MINUTE_MS)? == current {
+            same = middle;
+        } else {
+            changed = middle;
+        }
+    }
+    let at = changed * MINUTE_MS;
+    Some((at, offset_at(at)?))
 }
 
 /// 由西元年月日換算的連續天數（僅用於相減，起點無關緊要）。
@@ -56,6 +103,27 @@ mod tests {
             wMinute: minute,
             ..SYSTEMTIME::default()
         }
+    }
+
+    #[test]
+    fn the_next_change_is_found_to_the_minute() {
+        // 2027-03-28 01:00 UTC：歐洲中部由 +60 變成 +120
+        const CHANGE: u64 = 1_806_195_600_000;
+        let zone = |ms: u64| Some(if ms >= CHANGE { 120 } else { 60 });
+        for before in [1, 61_000, 20 * 86_400_000, 59 * 86_400_000] {
+            assert_eq!(next_change(CHANGE - before, zone), Some((CHANGE, 120)));
+        }
+        assert_eq!(next_change(CHANGE - 61 * 86_400_000, zone), None);
+        assert_eq!(next_change(CHANGE, zone), None);
+        assert_eq!(next_change(CHANGE, |_| None), None);
+    }
+
+    #[test]
+    fn the_system_offset_agrees_with_the_current_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        assert_eq!(offset_at(now), Some(utc_offset_minutes()));
     }
 
     #[test]

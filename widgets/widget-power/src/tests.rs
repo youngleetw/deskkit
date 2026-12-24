@@ -1,9 +1,9 @@
 //! 兩種模式的資料、字詞與版面測試；實際排版由宿主的版面稽核檢查。
 
 use deskkit_sdk::{
-    BatteryPrecision, BatterySnapshot, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode,
-    FrameContext, MaskedTelemetryBatch, SemanticColor, ThemeMode, Widget, WidgetManifest,
-    WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, FONT_CAPTION_MIN_DIP,
+    FlatNodeKind, FlatUiNode, FrameContext, MaskedTelemetryBatch, SemanticColor, ThemeMode, Widget,
+    WidgetManifest, WidgetSize, WirelessBatteryDetails, WirelessDeviceBattery, WirelessDeviceKind,
 };
 
 use super::PowerWidget;
@@ -25,6 +25,7 @@ fn device(name: &str, percent: u8, charging: bool) -> WirelessDeviceBattery {
         percent,
         charging,
         protocol: "BLE".to_string(),
+        details: None,
     }
 }
 
@@ -403,7 +404,31 @@ fn target_selection_and_keyword() {
         title("target_mode = host\ndevice_keyword = airpods"),
         "AirPods"
     );
-    assert_eq!(title("target_mode = host\ndevice_keyword = none"), "本機");
+    assert_eq!(title("target_mode = device:AirPods"), "AirPods");
+    assert_eq!(title("target_mode = match:mx"), "MX Master");
+    assert_eq!(title("target_mode = nope"), "K3");
+}
+
+/// 同名的兩部以順序分辨；選的那一部不在時說明，不改成另一部。
+#[test]
+fn a_chosen_device_is_never_replaced_by_another() {
+    let both = batch(
+        Some(70),
+        vec![device("AirPods", 8, false), device("AirPods", 64, false)],
+    );
+    let second = "mode = single-device\ntarget_mode = device#2:AirPods";
+    let one = batch(Some(70), vec![device("AirPods", 8, false)]);
+    for size in SIZES {
+        assert!(has(&widget(second, &both), size, "64%"), "{size:?}");
+        let alone = widget(second, &one);
+        assert!(!says(&alone, size, "8%"), "{size:?}");
+        assert!(says(&alone, size, "沒有連線"), "{size:?}");
+    }
+    assert!(has(
+        &widget(second, &one),
+        WidgetSize::Medium4x2,
+        "AirPods（第 2 部）"
+    ));
 }
 
 #[test]
@@ -411,22 +436,16 @@ fn missing_targets_explain_themselves() {
     let data = batch(None, vec![device("A", 50, false)]);
     let shows = |config: &str, text: &str| {
         let widget = widget(&format!("mode = single-device\n{config}"), &data);
-        SIZES.into_iter().all(|size| {
-            // 1×2 一行只有四個字：不寫是哪一部
-            let text = if size == WidgetSize::Narrow1x2 && text.starts_with("找不到") {
-                "找不到這部裝置"
-            } else {
-                text
-            };
-            says(&widget, size, text)
-        })
+        SIZES.into_iter().all(|size| says(&widget, size, text))
     };
     assert!(shows("target_mode = host", "未偵測到電池"));
-    assert!(shows("target_mode = slot_3", "找不到 第 3 台裝置"));
+    assert!(shows("target_mode = slot_3", "這部裝置沒有連線"));
     assert!(shows(
         "target_mode = slot_3\ndevice_keyword = Buds",
-        "找不到 Buds"
+        "這部裝置沒有連線"
     ));
+    let named = widget("mode = single-device\ndevice_keyword = Buds", &data);
+    assert!(has(&named, WidgetSize::Medium4x2, "Buds"));
 }
 
 #[test]
@@ -666,4 +685,165 @@ fn a_single_device_card_is_about_that_device() {
             }
         }
     }
+}
+
+/// 耳機：左耳、右耳、充電盒；`old_mins` 為幾分鐘前的讀數。
+fn earbuds(values: [(Option<u8>, bool); 3], old_mins: Option<u64>) -> MaskedTelemetryBatch {
+    use BatteryPartKind::{Case, Left, Right};
+    let now_ms = 10 * 3_600_000;
+    let mut dev = device("AirPods Pro", 9, values[0].1);
+    dev.details = Some(WirelessBatteryDetails {
+        parts: [Left, Right, Case]
+            .into_iter()
+            .zip(values)
+            .map(|(kind, (percent, charging))| BatteryPart {
+                kind,
+                percent,
+                charging: Some(charging),
+            })
+            .collect(),
+        old_since_ms: old_mins.map(|mins| now_ms - mins * 60_000),
+        ..WirelessBatteryDetails::default()
+    });
+    MaskedTelemetryBatch {
+        timestamp_ms: now_ms,
+        ..batch(None, vec![dev])
+    }
+}
+
+fn icons(widget: &PowerWidget, size: WidgetSize, name: &str) -> usize {
+    let is_it = |n: &&FlatUiNode| format!("{:?}", n.kind).contains(&format!("\"{name}\""));
+    flat(widget, size).iter().filter(is_it).count()
+}
+
+/// 放得下的尺寸列出三個部位，其餘只有代表值；沒有回報的部位寫「--」，不補數字。
+#[test]
+fn earbuds_show_three_values_where_there_is_room() {
+    let data = earbuds([(Some(9), false), (Some(71), false), (None, false)], None);
+    for style in &STYLES[2..] {
+        let widget = widget(style, &data);
+        for size in SIZES {
+            assert!(has(&widget, size, "9%"), "{style} {size:?}");
+            let roomy = matches!(
+                size,
+                WidgetSize::Medium4x2
+                    | WidgetSize::Tall2x4
+                    | WidgetSize::Large4x4
+                    | WidgetSize::XLarge6x4
+            );
+            for text in ["左耳", "右耳", "71%", "充電盒", "--"] {
+                assert_eq!(has(&widget, size, text), roomy, "{style} {size:?} {text}");
+            }
+        }
+    }
+    // 清單裡寫成一行，沒有回報的部位不寫；高型卡片還有別的裝置時三項仍然都在
+    let mut list = data;
+    let others = [device("A", 50, false), device("B", 60, false)];
+    list.wireless_devices.as_mut().expect("裝置").extend(others);
+    let tall = widget(&format!("{}\ndevice_keyword = airpods", STYLES[2]), &list);
+    for text in ["左耳", "右耳", "充電盒"] {
+        assert!(has(&tall, WidgetSize::Tall2x4, text), "{text}");
+    }
+    let bars = widget(STYLES[0], &list);
+    for (widget, size) in [
+        (&bars, WidgetSize::Small2x2),
+        (&bars, WidgetSize::Large4x4),
+        (&widget(STYLES[1], &list), WidgetSize::XLarge6x4),
+    ] {
+        let line = texts(widget, size)
+            .into_iter()
+            .find(|t| t.contains('左') && t.contains('右') && t.contains("71"));
+        assert!(line.is_some_and(|line| !line.contains('盒')), "{size:?}");
+    }
+    // 6×4 條列的三個部位各有一條電量條
+    for text in ["左", "右", "71%", "盒", "--"] {
+        assert!(has(&bars, WidgetSize::XLarge6x4, text), "{text}");
+    }
+}
+
+/// 6×4 不留大片空白：單一裝置的圓環佔滿左欄；兩台時各自列出細節。
+#[test]
+fn extra_large_cards_use_their_area() {
+    let mut data = batch(Some(80), vec![device("A", 40, false)]);
+    if let Some(battery) = data.battery.as_mut() {
+        battery.health_pct = Some(90);
+    }
+    let pair = widget(STYLES[0], &data);
+    for text in ["電池健康度", "連線方式", "低電量提醒"] {
+        assert!(has(&pair, WidgetSize::XLarge6x4, text), "{text}");
+    }
+    data.wireless_devices = Some(["A", "B", "C"].map(|n| device(n, 40, false)).to_vec());
+    data.battery = batch(None, Vec::new()).battery;
+    let three = texts(&widget(STYLES[0], &data), WidgetSize::XLarge6x4);
+    assert_eq!(three.iter().filter(|t| *t == "藍牙").count(), 3);
+}
+
+/// 舊讀數變淡並寫出時間：不算低電量、不顯示充電，也不記進電量紀錄。
+#[test]
+fn old_readings_are_dimmed_and_dated() {
+    let data = earbuds(
+        [(Some(9), true), (Some(71), true), (Some(45), true)],
+        Some(12),
+    );
+    for style in STYLES {
+        let widget = widget(style, &data);
+        for size in SIZES {
+            assert!(says(&widget, size, "12 分鐘前"), "{style} {size:?}");
+            assert!(!says(&widget, size, "充電中"), "{style} {size:?}");
+            assert!(!says(&widget, size, "電量偏低"), "{style} {size:?}");
+            assert_eq!(icons(&widget, size, "bolt"), 0, "{style} {size:?}");
+            for (_, color) in rings(&widget, size) {
+                assert_eq!(color, SemanticColor::Tertiary, "{style} {size:?}");
+            }
+        }
+        assert!(!widget.data.history.serialize().contains("AirPods"));
+    }
+    let fresh = earbuds([(Some(9), true), (Some(71), true), (Some(45), true)], None);
+    assert!(
+        widget(STYLES[2], &fresh)
+            .data
+            .history
+            .serialize()
+            .contains("AirPods")
+    );
+}
+
+#[test]
+fn an_old_reading_redraws_once_a_minute() {
+    let mut data = earbuds([(Some(50), false); 3], Some(5));
+    let mut widget = widget(STYLES[2], &data);
+    let mut redraws = 0;
+    for _ in 0..120 {
+        data.timestamp_ms += 1_000;
+        redraws += usize::from(widget.on_telemetry(&data));
+    }
+    assert_eq!(redraws, 2);
+    assert!(says(&widget, WidgetSize::Medium4x2, "7 分鐘前"));
+}
+
+/// 來源沒有說明是否充電時，不寫「使用電池」也不寫「充電中」。
+#[test]
+fn unknown_charging_is_left_out() {
+    let mut dev = device("耳機", 60, false);
+    dev.details = Some(WirelessBatteryDetails {
+        charging_unknown: true,
+        ..WirelessBatteryDetails::default()
+    });
+    let unknown = batch(None, vec![dev.clone(), dev]);
+    let plain = device("耳機", 60, false);
+    let known = batch(None, vec![plain.clone(), plain]);
+    let mut seen = false;
+    for style in STYLES {
+        let (unknown, known) = (widget(style, &unknown), widget(style, &known));
+        for size in SIZES {
+            seen |= says(&known, size, "使用電池");
+            assert!(has(&unknown, size, "60%"), "{style} {size:?}");
+            assert!(!says(&unknown, size, "使用電池"), "{style} {size:?}");
+            // 總覽的「充電中 0 台」是確定在充電的台數，不是哪一台的狀態
+            if says(&unknown, size, "充電中") {
+                assert!(says(&unknown, size, "其他"), "{style} {size:?}");
+            }
+        }
+    }
+    assert!(seen, "知道的時候會寫");
 }

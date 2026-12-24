@@ -43,7 +43,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
+    DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
@@ -93,6 +93,7 @@ use crate::typography::{FontSystem, soften_weight};
 
 mod a11y;
 mod accounts;
+pub mod bench;
 pub mod card_tilt;
 mod collate;
 mod colors;
@@ -103,6 +104,7 @@ mod font_ui;
 mod gallery;
 mod gallery_paint;
 mod gallery_runtime;
+mod host_options;
 mod ia;
 mod inline_field;
 mod instances;
@@ -110,10 +112,14 @@ mod keyboard;
 mod list_field;
 mod modal_ticks;
 mod notify_ui;
+mod retained;
 mod scene_ui;
 mod search_field;
+mod shared_fields;
+mod sheet;
 mod shelf_drag;
 mod stack_ui;
+mod text_cache;
 mod tiles;
 mod tone_model;
 mod tone_ui;
@@ -136,6 +142,10 @@ pub use instances::{
     instance_labels as manager_instance_labels, instance_name as manager_instance_name,
 };
 pub use list_field::ManagerPreviewList;
+pub use sheet::{
+    LauncherSheet, OpenSheet, SheetCheck, SheetPoll, SheetRequest, TargetInspect, TargetPicker,
+    open_sheet,
+};
 pub use shelf_drag::{ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView};
 pub use update_ui::{
     ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress,
@@ -335,6 +345,7 @@ pub struct ManagerThumbnail {
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的要求與回覆旗標
 #[derive(Debug, Clone)]
 pub struct ManagerThumbnailRequest {
     /// 套件 ID
@@ -365,6 +376,10 @@ pub struct ManagerThumbnailRequest {
     pub unchanged: bool,
     /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
+    /// 可以分次做：宿主載入小工具之後先設 `deferred` 返回，下一次才繪製（每次佔用 UI 執行緒較短）
+    pub may_defer: bool,
+    /// 宿主已做完一部分：`result` 留空，管理中心處理完輸入與畫格後立刻再問
+    pub deferred: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
 }
@@ -675,6 +690,8 @@ pub struct ManagerCenterResult {
     pub shelf_size: WidgetSize,
     /// 「堆疊」群組的變更（`FP-70`；一次性，宿主依序排入堆疊操作佇列）
     pub stack_edits: Vec<ManagerStackEdit>,
+    /// 列在小工具設定頁的全域設定（鍵以 [`SHARED_FIELD_PREFIX`] 開頭）
+    pub shared_settings: BTreeMap<String, String>,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -849,6 +866,12 @@ pub enum ManagerHostEvent<'a> {
     SceneCommand(ManagerSceneCommand),
     /// 定期向宿主查詢帳號狀態。第一個值為管理中心看過的版本：宿主只在版本不同時填入（新版本, 內容）
     QueryAccounts(u64, &'a mut Option<(u64, ManagerAccountsView)>),
+    /// 定期向宿主索取 `options_from` 的選項。第一個值為管理中心看過的版本：宿主只在版本不同時填入
+    /// （新版本, 內容）
+    QueryHostOptions(
+        u64,
+        &'a mut Option<(u64, Vec<deskkit_common::host_options::HostOptionList>)>,
+    ),
     /// 使用者對帳號的操作（登入、取消、立即更新、登出；結果以下次 `QueryAccounts` 回報）
     AccountCommand(ManagerAccountCommand),
     /// 將文字寫入系統剪貼簿（單一小工具設定頁「複製識別碼」）
@@ -873,27 +896,10 @@ pub struct ManagerDesktopRequest {
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
 pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(20);
 
-/// 原生文字輸入對話框請求（支援預填文字、自訂按鈕文案、DPI 感知與深色標題列）。
-#[derive(Debug, Clone, Copy)]
-pub struct TextPromptRequest<'a> {
-    /// 父視窗代碼（供對話框置中對齊；0 表示依螢幕置中）
-    pub owner_hwnd: isize,
-    /// 視窗標題
-    pub title: &'a str,
-    /// 預填內容（重新命名或編輯既有設定時自動全選）
-    pub initial_text: &'a str,
-    /// 確認按鈕文字（例如 `"新增 (Enter)"` 或 `"儲存 (Enter)"`）
-    pub confirm_label: &'a str,
-    /// 是否套用深色視窗標題列
-    pub dark_mode: bool,
-}
-
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
 ///
-/// 原生模態檔案／資料夾／文字挑選器皆與 `on_event` 分離，使管理中心得以於 `WndProc` 外執行並在期間維持桌面小工具運作。
+/// 原生模態檔案／資料夾挑選器皆與 `on_event` 分離，使管理中心得以於 `WndProc` 外執行並在期間維持桌面小工具運作。
 pub struct ManagerHostCallbacks<'a> {
-    /// 彈出原生中文 IME 文字輸入框（帶入標題、預填文字、確認按鈕文案與主題，回傳使用者輸入字串）
-    pub prompt_text: &'a mut dyn FnMut(&TextPromptRequest<'_>) -> Option<String>,
     /// 彈出原生 Windows 資料夾選擇器以挑選小工具套件目錄（帶入父視窗代碼確保模態鎖定）
     pub pick_package_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows 檔案選擇器以挑選 `.dkwidget` 單檔套件（`FP-33`；帶入父視窗代碼）
@@ -915,6 +921,7 @@ pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
     ManagerSceneRow, ManagerScenesView,
 };
+pub use shared_fields::SHARED_FIELD_PREFIX;
 pub use stack_ui::{
     ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
     ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
@@ -1588,6 +1595,8 @@ struct ManagerUiState {
     scenes: scene_ui::SceneUiState,
     /// 設定頁的「帳號」清單
     accounts: accounts::AccountUi,
+    /// 由宿主提供的下拉選項
+    host_options: host_options::HostOptions,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -1708,6 +1717,8 @@ struct ManagerUiState {
     thumb_progress: gallery_runtime::ThumbProgress,
     /// 滑鼠停在展示架卡片上時的傾斜（`T2.3`）
     shelf_tilt: card_tilt::ShelfTilt,
+    /// 最近一次繪製的內容（局部重畫用）
+    frame: retained::FrameNotes,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -1935,6 +1946,7 @@ impl ManagerUiState {
             undo_list: None,
             scenes: scene_ui::SceneUiState::default(),
             accounts: accounts::AccountUi::default(),
+            host_options: host_options::HostOptions::default(),
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -2037,6 +2049,7 @@ impl ManagerUiState {
             thumb_backdrop: gallery_runtime::BackdropEpoch::default(),
             thumb_progress: gallery_runtime::ThumbProgress::default(),
             shelf_tilt: card_tilt::ShelfTilt::default(),
+            frame: retained::FrameNotes::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -2423,9 +2436,10 @@ impl ManagerUiState {
         active |= self.entrance.step(dt, 15.0);
         active |= self.content_alpha.step(dt, 22.0);
         active |= self.content_slide_y.step(dt, 24.0);
-        let scrolling = self.sidebar_scroll.step(dt, 28.0) | self.content_scroll.step(dt, 28.0);
+        let sidebar_scrolling = self.sidebar_scroll.step(dt, 28.0);
+        active |= sidebar_scrolling;
+        let scrolling = self.content_scroll.step(dt, 28.0) | sidebar_scrolling;
         self.keyboard_scrolling &= scrolling;
-        active |= scrolling;
         if self.active_tab < MANAGER_FIRST_WIDGET_TAB {
             self.sidebar_sys_pill_y.set(sidebar_sys_y(self.active_tab));
             active |= self.sidebar_sys_pill_y.step(dt, 28.0);
@@ -2476,6 +2490,11 @@ impl ManagerUiState {
             }
             active |= menu.anim.step(dt, dropdown::OPEN_OMEGA);
         }
+        // 以下三種可以局部重畫；其他動畫進行中（以及剛停下的那一格）整個重畫
+        let calm = !active;
+        self.frame.list_only = calm && self.frame.calm;
+        self.frame.calm = calm;
+        active |= scrolling;
         active |= self.thumb_progress.step_fades(now);
         let tilting = self.shelf_tilt.deck.advance(now).animating;
         active |= tilting;
@@ -2504,7 +2523,8 @@ impl ManagerUiState {
 
     fn to_result(&self) -> ManagerCenterResult {
         // 允許全部停用：桌面上不顯示任何小工具是合法狀態（管理中心顯示空狀態說明）
-        let updates: Vec<ManagerWidgetUpdate> = self
+        let mut shared_settings = BTreeMap::new();
+        let mut updates: Vec<ManagerWidgetUpdate> = self
             .widgets
             .iter()
             .map(|w| ManagerWidgetUpdate {
@@ -2518,7 +2538,11 @@ impl ManagerUiState {
                 font_override: w.font_override.clone(),
             })
             .collect();
+        for update in &mut updates {
+            shared_fields::take(&mut update.config_values, &mut shared_settings);
+        }
         ManagerCenterResult {
+            shared_settings,
             theme: self.preferred_theme,
             theme_follows_system: self.theme_follows_system,
             locked: self.locked,
@@ -2658,6 +2682,8 @@ enum Presenter {
     Composition(CompositionHost),
     /// 系統合成器無法建立時的後備：直接以 `DirectComposition` 表面呈現（無陰影與材質）
     Legacy(WidgetSurface),
+    /// 量測用的離屏位圖，沒有視窗（[`bench`]）
+    Offscreen(bench::Canvas),
 }
 
 /// 縮放比例改變後管理中心視窗的新位置與大小（實體像素）。
@@ -3343,6 +3369,8 @@ struct WindowRuntime<'a, 'b> {
     pending_modal: Option<PendingModal>,
     /// 縮圖產生的計時（量測開啟到第一畫格、到全部縮圖完成）
     thumb_clock: gallery_runtime::ThumbClock,
+    /// 上一格的畫面：捲動、滑過與每秒更新只重畫改變的部分
+    retained: retained::RetainedFrame,
     /// 從展示架把卡片拖到桌面
     shelf_drag: shelf_drag::ShelfDrag,
 }
@@ -3684,7 +3712,7 @@ impl WindowRuntime<'_, '_> {
                         false
                     }
                 }
-                Presenter::Pending => true,
+                Presenter::Pending | Presenter::Offscreen(_) => true,
             };
             if !resized_ok {
                 // 後備：原地縮放失敗時重建承載層
@@ -3718,6 +3746,10 @@ impl WindowRuntime<'_, '_> {
     }
 
     fn ensure_anim_timer(&mut self, hwnd: HWND) {
+        if matches!(self.presenter, Presenter::Offscreen(_)) {
+            // 沒有視窗可以掛計時器：由量測的迴圈推進
+            return;
+        }
         // 一次性的喚醒（安裝完成回饋開始淡出或到期）：只在沒有逐格動畫時需要
         let wake = (!self.ui.animating)
             .then(|| self.ui.pending_wake(Instant::now()))
@@ -3760,9 +3792,113 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
+    /// 是否看得到（量測用的離屏內容一律看得到）。
+    fn visibility(&self, hwnd: HWND) -> WindowVisibility {
+        if matches!(self.presenter, Presenter::Offscreen(_)) {
+            WindowVisibility::Shown
+        } else {
+            window_visibility(hwnd)
+        }
+    }
+
+    /// 滾輪轉動：側邊欄或右側內容往目標捲動 `step`（DIP）。
+    fn wheel_scroll(&mut self, hwnd: HWND, in_sidebar: bool, step: f32) {
+        if in_sidebar {
+            let max = compute_max_sidebar_scroll(&self.ui);
+            let next = (self.ui.sidebar_scroll.target + step).clamp(0.0, max);
+            self.ui.sidebar_scroll.set(next);
+        } else {
+            let max = compute_max_content_scroll(&self.ui);
+            let next = (self.ui.content_scroll.target + step).clamp(0.0, max);
+            self.ui.content_scroll.set(next);
+        }
+        let now = Instant::now();
+        let outline = self.ui.end_card_hover(now);
+        if !self.ui.animating {
+            self.ui.animating = true;
+            self.ui.last_frame = now;
+        }
+        if outline {
+            self.redraw(hwnd);
+        } else {
+            // 位置由計時器推進：這一刻還沒有東西改變，不必重畫
+            self.ensure_anim_timer(hwnd);
+        }
+    }
+
+    /// 滑鼠移到另一個項目上：在展示架的卡片之間只重畫那兩張。
+    fn change_hover(&mut self, hwnd: HWND, hit: Option<HitId>) {
+        let old = std::mem::replace(&mut self.ui.hovered, hit);
+        let damage = self.ui.hover_damage(old.as_ref());
+        self.redraw_damage(hwnd, &damage);
+    }
+
+    /// 推進動畫之後重畫：只有清單、淡入與傾斜在動時局部重畫，捲動停下來時整個重畫。
+    fn redraw_step(&mut self, hwnd: HWND) {
+        let moving = self.ui.animating || !self.retained.is_shifted();
+        if moving && self.ui.frame.list_only {
+            self.redraw_damage(hwnd, &retained::Damage::Areas(Vec::new()));
+        } else {
+            self.redraw(hwnd);
+        }
+    }
+
+    /// 整個視窗重畫。
     fn redraw(&mut self, hwnd: HWND) {
+        self.redraw_damage(hwnd, &retained::Damage::All);
+    }
+
+    /// 把 `damage` 畫到保留的畫面上，再送到視窗；回傳是否完成（否則由呼叫端直接畫在視窗上）。
+    fn present_retained(&mut self, damage: &retained::Damage) -> bool {
+        let material = match &self.presenter {
+            Presenter::Composition(host) => host.has_material,
+            Presenter::Offscreen(_) => false,
+            Presenter::Pending | Presenter::Legacy(_) => return false,
+        };
+        self.ui.dpi_scale = self.dpi_scale;
+        let size = self.metrics.card_px();
+        let scale = self.metrics.scale;
+        let painted = self
+            .retained
+            .paint(self.gpu, &mut self.ui, damage, size, scale, material);
+        let area = match painted {
+            Ok(Some(area)) => area,
+            Ok(None) => return true,
+            Err(RenderError::DeviceLost(_)) => {
+                self.ui.drop_gpu_thumbnails();
+                return true;
+            }
+            Err(_) => return false,
+        };
+        let Some(bitmap) = self.retained.bitmap() else {
+            return false;
+        };
+        let sent = match &mut self.presenter {
+            Presenter::Composition(host) => host.present(bitmap, area),
+            Presenter::Offscreen(canvas) => canvas.present(bitmap, area),
+            Presenter::Pending | Presenter::Legacy(_) => return false,
+        };
+        if sent.is_err() {
+            self.retained.forget();
+        }
+        true
+    }
+
+    /// 重畫 `damage`，以及每秒更新中換了內容、還沒重畫的卡片（同一張卡片才不會新舊各半）。
+    fn redraw_damage(&mut self, hwnd: HWND, damage: &retained::Damage) {
+        let changed = self.ui.thumb_progress.take_changed();
+        let damage = &damage
+            .clone()
+            .and(self.ui.thumb_damage(changed.iter()), !changed.is_empty());
+        if let Presenter::Offscreen(canvas) = &self.presenter {
+            canvas.begin();
+        }
+        if self.present_retained(damage) {
+            self.after_redraw(hwnd);
+            return;
+        }
         match &mut self.presenter {
-            Presenter::Pending => return,
+            Presenter::Pending | Presenter::Offscreen(_) => return,
             Presenter::Composition(host) => {
                 self.ui.dpi_scale = self.dpi_scale;
                 if let Ok(ctx) = host.begin_draw(self.metrics) {
@@ -3801,14 +3937,20 @@ impl WindowRuntime<'_, '_> {
                 }
             }
         }
+        self.after_redraw(hwnd);
+    }
+
+    fn after_redraw(&mut self, hwnd: HWND) {
         // 內容變短（回到清單前改了視窗大小、搜尋或換尺寸）：不停在底下的空白處，下一格就回來
         let max_scroll = compute_max_content_scroll(&self.ui);
         if self.ui.content_scroll.target > max_scroll + 0.5 {
             self.ui.content_scroll = SpringVal::new(max_scroll);
             self.ui.animating = true;
         }
-        self.sync_search_field(hwnd);
-        self.sync_inline_field(hwnd);
+        if !matches!(self.presenter, Presenter::Offscreen(_)) {
+            self.sync_search_field(hwnd);
+            self.sync_inline_field(hwnd);
+        }
         self.thumb_clock.frame_drawn();
         self.sync_uia();
         self.ui.recheck_card_hover(Instant::now());
@@ -3895,6 +4037,7 @@ impl WindowRuntime<'_, '_> {
         let undo_banner = self.ui.undo_banner.take();
         let scenes = std::mem::take(&mut self.ui.scenes);
         let accounts = std::mem::take(&mut self.ui.accounts);
+        let host_options = std::mem::take(&mut self.ui.host_options);
         // 「加入」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
         let last_instance_add = self.ui.last_instance_add.take();
         let hovered = self.ui.hovered.take();
@@ -3951,6 +4094,8 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_banner = undo_banner;
         self.ui.scenes = scenes;
         self.ui.accounts = accounts;
+        self.ui.host_options = host_options;
+        self.ui.fill_host_options();
         self.ui.last_instance_add = last_instance_add;
         self.ui.hovered = hovered;
         self.ui.font_links_expanded = font_links_expanded;
@@ -4282,15 +4427,20 @@ impl WindowRuntime<'_, '_> {
             .map(|w| w.instance_key.clone())
     }
 
+    /// 系統匣「結束」、`--quit` 或登出／關機等著管理中心關閉。
+    fn exit_requested(&mut self) -> bool {
+        let mut pending = false;
+        let _ = (self.on_event)(ManagerHostEvent::ExitPending(&mut pending));
+        pending
+    }
+
     /// 管理中心開著時的一個影格：推進桌面小工具，再處理宿主送來的狀態、預覽與背景工作。
     /// `show_manager_center` 的迴圈與系統巢狀迴圈（移動、縮放、視窗選單）共用。
     fn pump_frame(&mut self, hwnd: HWND) -> FrameOutcome {
         // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
-        let mut exit_pending = false;
-        let _ = (self.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
-        if exit_pending {
+        if self.exit_requested() {
             return FrameOutcome {
-                exit_pending,
+                exit_pending: true,
                 ..FrameOutcome::default()
             };
         }
@@ -4309,6 +4459,7 @@ impl WindowRuntime<'_, '_> {
             | self.poll_stacks(Instant::now())
             | self.poll_scenes(Instant::now())
             | self.poll_accounts(hwnd)
+            | self.poll_host_options(Some(Instant::now()))
         {
             self.ui.last_frame = Instant::now();
             self.redraw(hwnd);
@@ -4665,10 +4816,14 @@ impl WindowRuntime<'_, '_> {
                     entry.card_changed_settings.retain(|k| *k != key);
                     entry
                         .config_values
-                        .insert(key, if cur { "false" } else { "true" }.to_string());
-                    self.ui
-                        .config_dirty_widgets
-                        .insert(entry.instance_key.clone());
+                        .insert(key.clone(), if cur { "false" } else { "true" }.to_string());
+                    if shared_fields::is_shared(&key) {
+                        shared_fields::spread(&mut self.ui.widgets, w_idx, &key);
+                    } else {
+                        self.ui
+                            .config_dirty_widgets
+                            .insert(entry.instance_key.clone());
+                    }
                     self.ui.animating = true;
                     live_changed = true;
                 }
@@ -4693,6 +4848,8 @@ impl WindowRuntime<'_, '_> {
             HitId::ConfigDropdown(w_idx, key) => {
                 // 再按一次同一個控制項：關閉
                 if !self.ui.close_menu() {
+                    let _ = self.poll_host_options(None);
+                    self.ui.fill_host_options();
                     if let Some(menu) = config_choice_menu(&self.ui, w_idx, &key) {
                         self.open_menu(hwnd, menu);
                         return;
@@ -6029,7 +6186,6 @@ pub fn show_manager_center(
     register_manager_class();
 
     let ManagerHostCallbacks {
-        prompt_text,
         pick_package_folder,
         pick_package_file,
         pick_font_file,
@@ -6084,6 +6240,7 @@ pub fn show_manager_center(
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock,
+            retained: retained::RetainedFrame::default(),
             shelf_drag: shelf_drag::ShelfDrag::default(),
         }),
     });
@@ -6274,6 +6431,7 @@ pub fn show_manager_center(
             // 第一個畫格就有情境清單（不先閃過空狀態）
             let _ = runtime.poll_scenes(Instant::now());
             let _ = runtime.poll_accounts(hwnd);
+            let _ = runtime.poll_host_options(None);
             runtime.redraw(hwnd);
             if let Presenter::Composition(host) = &runtime.presenter {
                 host.play_entrance();
@@ -6381,15 +6539,22 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     PendingModal::AddCategory { assign_widget } => {
-                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
-                        let req = TextPromptRequest {
-                            owner_hwnd: hwnd.0 as isize,
-                            title: "新增小工具類別（最多 16 字）",
-                            initial_text: "",
-                            confirm_label: "新增 (Enter)",
-                            dark_mode,
+                        let request = {
+                            let rt = slot.runtime.borrow();
+                            let existing = rt.ui.custom_categories.clone();
+                            sheet::SheetRequest::category(
+                                "新增類別",
+                                "新增",
+                                String::new(),
+                                move |name| {
+                                    add_custom_category(&mut existing.clone(), name)
+                                        .err()
+                                        .map(|err| err.to_string())
+                                },
+                                rt.ui.theme,
+                            )
                         };
-                        let raw = prompt_text(&req);
+                        let raw = sheet::show_sheet(gpu, hwnd, request);
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
                         };
@@ -6403,22 +6568,23 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     PendingModal::RenameCategory { cat_id } => {
-                        let (current_name, dark_mode) = {
+                        let request = {
                             let rt = slot.runtime.borrow();
-                            (
-                                resolve_category_descriptor(&cat_id, &rt.ui.custom_categories).name,
-                                !matches!(rt.ui.theme, ThemeMode::Light),
+                            let existing = rt.ui.custom_categories.clone();
+                            let id = cat_id.clone();
+                            sheet::SheetRequest::category(
+                                "重新命名類別",
+                                "儲存",
+                                resolve_category_descriptor(&cat_id, &existing).name,
+                                move |name| {
+                                    rename_custom_category(&mut existing.clone(), &id, name)
+                                        .err()
+                                        .map(|err| err.to_string())
+                                },
+                                rt.ui.theme,
                             )
                         };
-                        let title = format!("重新命名類別「{current_name}」（最多 16 字）");
-                        let req = TextPromptRequest {
-                            owner_hwnd: hwnd.0 as isize,
-                            title: &title,
-                            initial_text: &current_name,
-                            confirm_label: "儲存 (Enter)",
-                            dark_mode,
-                        };
-                        let raw = prompt_text(&req);
+                        let raw = sheet::show_sheet(gpu, hwnd, request);
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
                         };
@@ -6431,20 +6597,9 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     PendingModal::ActionPrompt { action, .. } => {
-                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
-                        let title = if action.prompt_title.is_empty() {
-                            action.label.as_str()
-                        } else {
-                            action.prompt_title.as_str()
-                        };
-                        let req = TextPromptRequest {
-                            owner_hwnd: hwnd.0 as isize,
-                            title,
-                            initial_text: "",
-                            confirm_label: "送出 (Enter)",
-                            dark_mode,
-                        };
-                        let entered = prompt_text(&req);
+                        let theme = slot.runtime.borrow().ui.theme;
+                        let request = sheet::SheetRequest::action(&action, String::new(), theme);
+                        let entered = sheet::show_sheet(gpu, hwnd, request);
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
                         };
@@ -6467,11 +6622,19 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     modal @ (PendingModal::AddScene { .. } | PendingModal::PickLayout { .. }) => {
-                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
+                        let (theme, scenes) = {
+                            let rt = slot.runtime.borrow();
+                            (rt.ui.theme, rt.ui.scenes.view.scenes.clone())
+                        };
                         let result = scene_ui::run_scene_modal(
                             modal,
-                            (hwnd.0 as isize, dark_mode),
-                            &mut *prompt_text,
+                            hwnd.0 as isize,
+                            &mut |name| {
+                                let taken: Vec<&str> =
+                                    scenes.iter().map(|s| s.name.as_str()).collect();
+                                let request = sheet::SheetRequest::scene_name(name, &taken, theme);
+                                sheet::show_sheet(gpu, hwnd, request)
+                            },
                             &mut *pick_layout_file,
                         );
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
@@ -6659,6 +6822,8 @@ pub struct ManagerPreviewOverlay {
     pub look_open: bool,
     /// 小工具設定頁開啟指定設定（`config` 鍵名）的下拉選單
     pub open_dropdown: Option<String>,
+    /// 由宿主提供的下拉選項
+    pub host_options: Vec<deskkit_common::host_options::HostOptionList>,
     /// 預覽「帳號」清單的狀態、選單、輸入步驟與確認工作表
     pub accounts: Option<ManagerPreviewAccounts>,
     /// 預覽清單設定的新增、編輯或選單
@@ -6916,6 +7081,9 @@ fn preview_ui_state(
     }
     if let Some(edit_key) = &overlay.inline_edit_key {
         preview_inline_edit(&mut ui, edit_key, tab);
+    }
+    if !overlay.host_options.is_empty() {
+        ui.set_host_options(overlay.host_options.clone());
     }
     if let Some(preview) = &overlay.accounts {
         accounts::apply_preview(&mut ui, preview, tab);
@@ -7679,7 +7847,7 @@ unsafe extern "system" fn manager_wndproc(
                     }
                     rt.ui.step_animations(Instant::now());
                     match window_visibility(hwnd) {
-                        WindowVisibility::Shown => rt.redraw(hwnd),
+                        WindowVisibility::Shown => rt.redraw_step(hwnd),
                         WindowVisibility::Cloaked => {
                             // 被 DWM 遮蔽（其他虛擬桌面）：動畫照常推進但不重畫，收斂時停掉計時器；
                             // 再次看得到（回到前景或顯示）時重畫一次
@@ -7734,19 +7902,7 @@ unsafe extern "system" fn manager_wndproc(
                         } else {
                             false
                         };
-                        if in_sidebar {
-                            let max_sb = compute_max_sidebar_scroll(&rt.ui);
-                            let next = (rt.ui.sidebar_scroll.target + step).clamp(0.0, max_sb);
-                            rt.ui.sidebar_scroll.set(next);
-                        } else {
-                            let max_ct = compute_max_content_scroll(&rt.ui);
-                            let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
-                            rt.ui.content_scroll.set(next);
-                        }
-                        let _ = rt.ui.end_card_hover(Instant::now());
-                        rt.ui.animating = true;
-                        rt.ui.last_frame = Instant::now();
-                        rt.redraw(hwnd);
+                        rt.wheel_scroll(hwnd, in_sidebar, step);
                     }
                     Some(LRESULT(0))
                 }
@@ -7776,9 +7932,11 @@ unsafe extern "system" fn manager_wndproc(
                         let outline =
                             rt.ui
                                 .point_shelf_card(new_hover.as_ref(), at, Instant::now());
-                        if new_hover != rt.ui.hovered || press_changed || outline {
+                        if press_changed || outline {
                             rt.ui.hovered = new_hover;
                             rt.redraw(hwnd);
+                        } else if new_hover != rt.ui.hovered {
+                            rt.change_hover(hwnd, new_hover);
                         } else if rt.ui.animating && !rt.timer_running {
                             // 傾斜由計時器逐格重畫，不隨每則滑鼠訊息重畫
                             rt.ensure_anim_timer(hwnd);
@@ -8006,6 +8164,8 @@ unsafe fn paint_manager_window(
     ui.inert_hits.clear();
     ui.info_zones.clear();
     ui.thumb_wants.clear();
+    ui.frame.cards.clear();
+    ui.frame.list = None;
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.title_bar_rect = None;
@@ -12242,6 +12402,7 @@ fn fits_segmented(
 ) -> bool {
     (2..=deskkit_common::MAX_SEGMENTED_OPTIONS).contains(&listed)
         && field.presentation != Some(ConfigPresentation::Dropdown)
+        && field.options_from.is_empty()
         && segment_width <= inner * 0.6
 }
 
@@ -12310,6 +12471,9 @@ fn config_choice_menu(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<Me
         .map(|(i, o)| {
             MenuEntry::Item(MenuItem {
                 checked: i == selected,
+                icon: Some(o.extra.icon).filter(|icon| !icon.is_empty()),
+                detail: o.extra.detail.clone(),
+                disabled: o.extra.disabled,
                 ..MenuItem::new(o.value.clone(), o.label.clone())
             })
         })
@@ -14260,6 +14424,15 @@ fn measure_ui_text(dwrite: &IDWriteFactory, text: &str, size: f32, weight: u16) 
     if text.is_empty() {
         return 0.0;
     }
+    let key = text_cache::MeasureKey {
+        text: text.to_string(),
+        size: size.to_bits(),
+        weight,
+        width: None,
+    };
+    if let Some(known) = text_cache::measured(&key) {
+        return known;
+    }
     let approx: f32 = text
         .chars()
         .map(|c| if c.is_ascii() { size * 0.58 } else { size })
@@ -14281,6 +14454,7 @@ fn measure_ui_text(dwrite: &IDWriteFactory, text: &str, size: f32, weight: u16) 
         });
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         if layout.GetMetrics(&raw mut metrics).is_ok() {
+            text_cache::keep_measure(key, metrics.widthIncludingTrailingWhitespace);
             metrics.widthIncludingTrailingWhitespace
         } else {
             approx
@@ -14298,6 +14472,16 @@ fn measure_wrapped_lines(
 ) -> u32 {
     if text.is_empty() {
         return 0;
+    }
+    let key = text_cache::MeasureKey {
+        text: text.to_string(),
+        size: size.to_bits(),
+        weight,
+        width: Some(width.to_bits()),
+    };
+    if let Some(known) = text_cache::measured(&key) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        return known as u32;
     }
     let estimate = || {
         let w = measure_ui_text(dwrite, text, size, weight);
@@ -14323,7 +14507,10 @@ fn measure_wrapped_lines(
         });
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         if layout.GetMetrics(&raw mut metrics).is_ok() {
-            metrics.lineCount.max(1)
+            let lines = metrics.lineCount.max(1);
+            #[allow(clippy::cast_precision_loss)]
+            text_cache::keep_measure(key, lines as f32);
+            lines
         } else {
             estimate()
         }
@@ -14349,6 +14536,7 @@ fn release_ui_fonts() {
     UI_FONTS.with(|cell| {
         cell.borrow_mut().take();
     });
+    text_cache::clear();
 }
 
 /// 管理中心以 `font_px` 實體像素渲染文字時適用的 GDI 字族（M02-⑤：
@@ -14515,12 +14703,59 @@ unsafe fn draw_ui_text_in(
         wrap,
         top,
     } = style;
-    if text.is_empty() {
+    if text.is_empty() || retained::culled(&rect) {
         return Ok(());
     }
+    let key = text_cache::LayoutKey {
+        text: text.to_string(),
+        size: size.to_bits(),
+        weight,
+        align,
+        wrap,
+        top,
+        width: (rect.right - rect.left).max(1.0).to_bits(),
+        height: (rect.bottom - rect.top).max(1.0).to_bits(),
+    };
+    let layout = if let Some(layout) = text_cache::layout(&key) {
+        layout
+    } else {
+        let layout = create_ui_layout(dwrite, text, style, &rect)?;
+        text_cache::keep_layout(key, layout.clone());
+        layout
+    };
+    // SAFETY: `ctx` 位於有效的繪製區間（呼叫端保證）；排版物件由快取與這裡共同持有。
+    unsafe {
+        let brush = solid(ctx, color)?;
+        ctx.DrawTextLayout(
+            Vector2 {
+                X: rect.left,
+                Y: rect.top,
+            },
+            &layout,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+    }
+    Ok(())
+}
+
+/// 依樣式排版一段文字（放不下時以省略號結尾）。
+fn create_ui_layout(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    style: TextStyle,
+    rect: &D2D_RECT_F,
+) -> Result<IDWriteTextLayout, RenderError> {
+    let TextStyle {
+        size,
+        weight,
+        align,
+        wrap,
+        top,
+    } = style;
     let wide: Vec<u16> = text.encode_utf16().collect();
     let soft_weight = soften_weight(weight);
-    // SAFETY: 透過有效 `dwrite` 與 `ctx` 以共用字體系統繪製文字。
+    // SAFETY: `wide` 的生命週期涵蓋 `CreateTextLayout`；格式與排版物件由有效的 `dwrite` 建立。
     unsafe {
         let format = with_ui_fonts(dwrite, |fonts| {
             fonts.create_format(dwrite, size, soft_weight)
@@ -14560,17 +14795,7 @@ unsafe fn draw_ui_text_in(
             fonts.refine_layout(&layout, wide.len(), size, true);
             fonts.soften_cjk_runs(&layout, &wide, weight);
         });
-        let brush = solid(ctx, color)?;
-        ctx.DrawTextLayout(
-            Vector2 {
-                X: rect.left,
-                Y: rect.top,
-            },
-            &layout,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
-        Ok(())
+        Ok(layout)
     }
 }
 
@@ -17070,6 +17295,7 @@ default = "true"
                 pending_window_cmd: None,
                 pending_modal: None,
                 thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+                retained: retained::RetainedFrame::default(),
                 shelf_drag: shelf_drag::ShelfDrag::default(),
             }),
         }
@@ -17453,6 +17679,7 @@ default = "true"
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+            retained: retained::RetainedFrame::default(),
             shelf_drag: shelf_drag::ShelfDrag::default(),
         };
         let mut slot = ManagerWindowSlot {
@@ -17531,6 +17758,7 @@ default = "true"
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+            retained: retained::RetainedFrame::default(),
             shelf_drag: shelf_drag::ShelfDrag::default(),
         };
         // 預設「堆疊」收合；宿主回報可復原的解散時橫幅送達，群組隨之展開
@@ -17923,7 +18151,7 @@ label = "重新整理"
         }
     }
 
-    fn form_ui(values: &[(&str, &str)]) -> ManagerUiState {
+    pub(super) fn form_ui(values: &[(&str, &str)]) -> ManagerUiState {
         let mut input = manager_input_stub();
         input.widgets = vec![form_entry(values)];
         let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
@@ -18028,6 +18256,7 @@ label = "重新整理"
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+            retained: retained::RetainedFrame::default(),
         };
         paint_offscreen(&gpu, &mut runtime.ui);
         test(&mut runtime);
@@ -18035,6 +18264,25 @@ label = "重新整理"
 
     fn value<'a>(rt: &'a WindowRuntime<'_, '_>, key: &str) -> Option<&'a str> {
         rt.ui.widgets[0].config_values.get(key).map(String::as_str)
+    }
+
+    /// 全域設定：同款小工具的各頁一起改變，不寫進小工具自己的設定。
+    #[test]
+    fn shared_fields_follow_on_every_page_and_leave_the_widget_settings() {
+        const KEY: &str = "host:test";
+        let mut ui = form_ui(&[(KEY, "false"), ("mode", "clock")]);
+        let mut second = form_entry(&[(KEY, "false")]);
+        second.instance_key.push_str("#2");
+        ui.widgets.push(second);
+        ui.widgets[1]
+            .config_values
+            .insert(KEY.to_string(), "true".to_string());
+        shared_fields::spread(&mut ui.widgets, 1, KEY);
+        let result = ui.to_result();
+        assert_eq!(result.shared_settings[KEY], "true");
+        assert_eq!(ui.widgets[0].config_values[KEY], "true");
+        assert_eq!(result.widgets[0].config_values.len(), 1);
+        assert!(result.widgets[1].config_values.is_empty());
     }
 
     #[test]
@@ -18241,6 +18489,7 @@ label = "重新整理"
                 label: format!("選項 {n}"),
                 legacy: false,
                 picture: "dial".to_string(),
+                ..Default::default()
             });
         }
         use_tiles(
@@ -18525,6 +18774,7 @@ label = "重新整理"
                 label: format!("選項 {n}"),
                 legacy: false,
                 picture: String::new(),
+                ..Default::default()
             });
         }
         let mut menu = config_choice_menu(&ui, 0, "mode").expect("menu");
@@ -18599,12 +18849,14 @@ label = "重新整理"
                 label: "更舊的".to_string(),
                 legacy: true,
                 picture: String::new(),
+                ..Default::default()
             });
             f.options.push(deskkit_common::ConfigChoiceOption {
                 value: "third".to_string(),
                 label: "點陣".to_string(),
                 legacy: false,
                 picture: String::new(),
+                ..Default::default()
             });
         }
         ui.widgets[0]

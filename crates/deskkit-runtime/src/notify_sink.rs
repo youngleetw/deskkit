@@ -17,6 +17,8 @@ pub struct NotifyOrigin<'a> {
     pub widget_id: &'a str,
     /// 實例鍵（第一個實例即套件 ID，其餘為 `套件 ID#n`）
     pub instance_key: &'a str,
+    /// manifest 宣告 `[notifications] style = "alarm"`（只有官方小工具可以）
+    pub alarm: bool,
 }
 
 /// 宿主端的通知處理（由 `deskkit-app` 實作並以 [`crate::WasmComponentHost::set_notify_sink`] 掛上）。
@@ -47,6 +49,13 @@ pub trait NotifySink: Send + Sync {
 
     /// 取消這個實例的所有排程。
     fn cancel_all(&self, origin: NotifyOrigin<'_>);
+
+    /// 這個實例最近的鬧鐘結果（[`deskkit_common::notify_policy::events_to_wire`] 的格式）；
+    /// 附在設定字串後面交給小工具。沒有時為 `None`。
+    fn events(&self, instance_key: &str) -> Option<String> {
+        let _ = instance_key;
+        None
+    }
 }
 
 /// 沙盒端的權限與內容檢查：通過時回傳清理後的通知。

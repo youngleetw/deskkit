@@ -169,12 +169,12 @@ pub(crate) fn classify_foreground(
     fg_rect: RectI32,
     target: RectI32,
 ) -> ForegroundCover {
-    use crate::{actions, drop_preview, toast_window, tray, window};
-    // DeskKit 自己的介面在前景：管理中心與便條輸入框是使用者正在操作的視窗（提示不浮在上面）；
+    use crate::{drop_preview, toast_window, tray, window};
+    // DeskKit 自己的介面在前景：管理中心與輸入框是使用者正在操作的視窗（提示不浮在上面）；
     // 卡片、提示、拖移落點預覽與系統匣控制視窗屬於桌面本身
     if class_name == tray::MANAGER_WINDOW_CLASS_NAME
         || class_name == MANAGER_DIALOG_CLASS_NAME
-        || class_name == actions::NOTE_DIALOG_CLASS_NAME
+        || class_name == deskkit_common::SHEET_WINDOW_CLASS_NAME
     {
         return ForegroundCover::Manager;
     }
@@ -249,7 +249,7 @@ mod tests {
             ForegroundCover::Manager
         );
         assert_eq!(
-            classify_foreground("DeskKitTransientNoteDialogClass", away, card),
+            classify_foreground(deskkit_common::SHEET_WINDOW_CLASS_NAME, away, card),
             ForegroundCover::Manager
         );
         assert_eq!(
@@ -260,7 +260,7 @@ mod tests {
 
     #[test]
     fn exported_class_names_match_the_registered_classes() {
-        use crate::{actions, drop_preview, toast_window, tray, window};
+        use crate::{drop_preview, toast_window, tray, window};
         let pairs = [
             (
                 window::WIDGET_WINDOW_CLASS,
@@ -275,7 +275,6 @@ mod tests {
                 drop_preview::DROP_PREVIEW_CLASS,
                 drop_preview::DROP_PREVIEW_CLASS_NAME,
             ),
-            (actions::NOTE_DIALOG_CLASS, actions::NOTE_DIALOG_CLASS_NAME),
             (MANAGER_WINDOW_CLASS, MANAGER_DIALOG_CLASS_NAME),
         ];
         for (registered, exported) in pairs {

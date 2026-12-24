@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCLBUTTONDOWN, WM_SIZING, WM_TIMER,
 };
 
+use super::sheet::dismiss_popup;
 use super::{ManagerHostEvent, ManagerWindowSlot, WindowRuntime, raise_manager_window, shelf_drag};
 
 /// 巢狀迴圈期間推進影格的計時器。
@@ -125,6 +126,13 @@ impl<'a, 'b> ManagerWindowSlot<'a, 'b> {
             let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
                 return;
             };
+            if kind == ModalLoop::Dialog && runtime.exit_requested() {
+                // 系統匣「結束」：對話框（或選擇視窗）關閉後，外層迴圈才能關閉管理中心
+                drop(runtime);
+                dismiss_popup(hwnd);
+                arm(hwnd, IDLE_PACE_MS);
+                return;
+            }
             match kind {
                 ModalLoop::Dialog => (
                     super::FrameOutcome::default(),

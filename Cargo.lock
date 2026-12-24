@@ -368,6 +368,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskkit-battery"
+version = "0.10.0"
+dependencies = [
+ "deskkit-common",
+]
+
+[[package]]
 name = "deskkit-cli"
 version = "0.10.0"
 dependencies = [
@@ -423,6 +430,7 @@ dependencies = [
  "deskkit-common",
  "taffy",
  "thiserror",
+ "tracing",
  "windows",
  "windows-core",
  "windows-numerics",
@@ -453,8 +461,10 @@ dependencies = [
 name = "deskkit-telemetry"
 version = "0.10.0"
 dependencies = [
+ "deskkit-battery",
  "deskkit-common",
  "serde_json",
+ "tracing",
  "windows",
  "windows-core",
 ]

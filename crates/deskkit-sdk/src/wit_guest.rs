@@ -12,8 +12,9 @@ use crate::{
     FlatNodeKind, FlatUiNode, FrameContext as SdkFrameContext, GpuSnapshot, Hue, JustifyMode,
     MaskedTelemetryBatch as SdkMaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
     NetworkSnapshot, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, WidgetSize,
-    WirelessDeviceBattery, WirelessDeviceKind,
+    WirelessBatteryDetails, WirelessDeviceBattery, WirelessDeviceKind,
 };
+use crate::{BatteryPart, BatteryPartKind};
 use crate::{
     CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
     GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
@@ -224,13 +225,7 @@ pub fn from_wit_batch(
         wireless_devices: b.wireless_devices.map(|devices| {
             devices
                 .into_iter()
-                .map(|d| WirelessDeviceBattery {
-                    name: d.name,
-                    kind: from_wit_wireless_kind(d.kind),
-                    percent: d.percent,
-                    charging: d.charging,
-                    protocol: d.protocol,
-                })
+                .map(|d| from_wit_wireless(d, b.timestamp_ms))
                 .collect()
         }),
         gpu: b.gpu.map(|g| GpuSnapshot {
@@ -250,6 +245,43 @@ pub fn from_wit_batch(
         }),
     };
     (base, performance)
+}
+
+fn from_wit_wireless(
+    d: wit_telemetry::WirelessDeviceBattery,
+    now_ms: u64,
+) -> WirelessDeviceBattery {
+    let parts: Vec<BatteryPart> = [
+        (BatteryPartKind::Left, d.left),
+        (BatteryPartKind::Right, d.right),
+        (BatteryPartKind::Case, d.case),
+    ]
+    .into_iter()
+    .filter_map(|(kind, part)| {
+        part.map(|p| BatteryPart {
+            kind,
+            percent: p.percent,
+            charging: p.charging,
+        })
+    })
+    .collect();
+    let old_since_ms = d
+        .age_secs
+        .map(|age| now_ms.saturating_sub(age.saturating_mul(1_000)));
+    let has_details = !parts.is_empty() || old_since_ms.is_some() || d.charging_unknown;
+    WirelessDeviceBattery {
+        name: d.name,
+        kind: from_wit_wireless_kind(d.kind),
+        percent: d.percent,
+        charging: d.charging,
+        protocol: d.protocol,
+        details: has_details.then(|| WirelessBatteryDetails {
+            parts,
+            old_since_ms,
+            charging_unknown: d.charging_unknown,
+            ..WirelessBatteryDetails::default()
+        }),
+    }
 }
 
 fn from_wit_wireless_kind(kind: wit_telemetry::WirelessDeviceKind) -> WirelessDeviceKind {

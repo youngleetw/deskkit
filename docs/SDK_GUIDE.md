@@ -371,6 +371,16 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 各快照的欄位定義在 `crates/deskkit-common/src/lib.rs`，SDK 已全部重新匯出（`deskkit_sdk::CpuSnapshot` 等）。
 需要保留歷史值畫走勢圖時，可以用 `deskkit_sdk::RingBuffer`。
 
+`wireless_devices` 的每一部裝置除了代表電量 `percent` 與 `charging`，還有選填的細節（0.6 起）。
+沒有回報的項目不會補數字，以這些方法讀取：
+
+| 方法 | WIT 欄位 | 內容 |
+| :--- | :--- | :--- |
+| `part(BatteryPartKind::Left)`、`Right`、`Case` | `left`、`right`、`case` | 左耳、右耳、充電盒各自的電量與是否充電中；整項或其中一個值都可能是 `None` |
+| `age_secs(batch.timestamp_ms)` | `age-secs` | 裝置睡眠或沒有回應時沿用的舊讀數是幾秒前讀到的；目前的讀數為 `None`。請標明時間，不要當成現在的電量 |
+| `charging_unknown()` | `charging-unknown` | `true` 表示來源沒有說明是否充電中，此時 `charging` 為 `false` 但不代表沒有在充電 |
+| `level_text()`、`precision()` | `protocol` 的結尾 | 實測百分比、固定刻度（「約 N%」）或只有低／中／高 |
+
 未知的頻道名稱會讓 `wgt verify` 失敗。
 
 ## 6. 宿主功能
@@ -500,6 +510,10 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 `days_in_month`、`weekday_from_days`（0 = 週一）、`parse_date("YYYY-MM-DD")`、`LocalDateTime::day_of_year`、
 `seconds_of_day`。
 
+鬧鐘（`[notifications] style = "alarm"`）只開放給官方小工具：通知會留在畫面上並持續響鈴，宿主把每次的結果以
+`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面，另附下一次時差變動 `host_tz_next=<UNIX ms>;<之後的分鐘數>`。
+其他小工具宣告這個樣式時，manifest 驗證會失敗。
+
 ## 8. `manifest.toml` 完整欄位
 
 ```toml
@@ -549,6 +563,7 @@ picture = "bars_three"                # 選填：tiles 的示意圖名稱，見�
 value = "rings"
 label = "圓環"
 legacy = false                        # 選填：true 表示只為舊設定保留的選項，見下方說明
+# options_from = "power.devices"      # 選填（寫在 [[config]]）：再加上宿主提供的選項，見下方「由宿主提供的選項」
 
 [[config]]
 key = "interval"
@@ -648,6 +663,33 @@ list = { item = "symbol", max_items = 12, empty = "還沒有股票" }
 小工具仍要檢查內容：舊版存下的值可能不符合規則，設定頁會保留並標出原因，不會自動刪除。
 不認得 `list` 的舊版 DeskKit 會拒絕這份 Manifest，請把 `min_host_version` 設成你測試過、支援清單的版本。
 
+**由宿主提供的選項（`options_from`）**
+
+`type = "choice"` 的下拉選單可以再列出目前實際有的東西，不必在資訊清單寫死「裝置 #1」：
+
+```toml
+[permissions]
+telemetry = ["power.wireless_devices"]
+
+[[config]]
+key = "target_mode"
+label = "顯示哪部裝置"
+type = "choice"
+default = "auto_lowest"
+presentation = "dropdown"
+options_from = "power.devices"
+[[config.options]]
+value = "auto_lowest"
+label = "電量最低的裝置"
+```
+
+- `options` 排在前面，宿主的選項接在後面；不認得的來源只是沒有額外的選項。只能用在下拉選單。
+- 目前的來源只有 `power.devices`（需要 `power.wireless_devices` 權限）：有電池的電腦先列「本機電池」，接著是現在讀得到電量的無線裝置，附圖示與電量。清單來自宿主已經讀到的資料，選單開著時也會更新，不會另外輪詢。
+- 存下來的值：`host` 為本機電池，`device:名稱` 為那一部，`device#2:名稱` 為同名的第 2 部；沒有路徑、序號或位址。小工具用 `deskkit_sdk::host_options::DeviceChoice` 解析，再以 `position()` 對照遙測裡的裝置名稱。
+- 選了的裝置不在時選項仍然留著，寫成「名稱（沒有連線）」。`position()` 會回傳 `None`：請說明那一部沒有連線，不要改成顯示別的裝置。
+- 值相同的 `legacy` 選項會在宿主提供時列出（例如「本機電池」）。`slot_1`～`slot_3` 與 `match:部分名稱` 是舊的寫法，宿主找到裝置後會換成 `device:名稱`。
+- 宿主程式以 `deskkit_common::host_options::fill()` 把清單併進欄位；任何列出設定選項的地方（管理中心、卡片右鍵選單）呼叫同一個函式就會有相同的內容。
+
 ### 多模式小工具的欄位
 
 一個套件用鍵名為 `mode` 的 `choice` 設定提供多種模式時，可以再宣告以下欄位：
@@ -709,7 +751,7 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 4. `match ctx.size` 補上新的尺寸 `Narrow1x2`、`Short2x1`、`Tall2x4`。沒有列在 `sizes` 的尺寸不會收到，可以與最接近的尺寸共用版面。
 5. 重新執行 `wgt build`，再以 `--dry-run` 與 `--audit-layout` 檢查每個尺寸。
 
-0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，以及分類用的語意色 `Coral` 與 `Teal`。
+0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，分類用的語意色 `Coral` 與 `Teal`，以及無線裝置的左右耳、充電盒、舊讀數時間與充電未知（見第 5 節 `wireless_devices`）。
 
 安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
 以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。按鈕為左「取消」、右「安裝」，預設按鈕是「取消」（Enter 與 Esc 都是取消），

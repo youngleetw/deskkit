@@ -15,9 +15,9 @@ use anyhow::Result;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::serialize_config_kv;
 use deskkit_common::{
-    BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice, DiskVolumeSnapshot,
-    MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch, UNKNOWN_PCT,
-    WirelessDeviceBattery, WirelessDeviceKind,
+    BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice,
+    DiskVolumeSnapshot, MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch,
+    UNKNOWN_PCT, WirelessBatteryDetails, WirelessDeviceBattery, WirelessDeviceKind,
 };
 use deskkit_runtime::SandboxedComponentWidget;
 
@@ -236,7 +236,7 @@ pub struct SampleCase {
     pub baseline_config: BTreeMap<String, String>,
 }
 
-/// 一般示意資料中由宿主回寫的狀態（天氣、行程、AI 用量、股票報價）。
+/// 一般示意資料中由宿主回寫的狀態（天氣、行程、AI 用量、股票報價），以及鬧鐘的示意清單。
 #[must_use]
 pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
     match package_id {
@@ -276,9 +276,53 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
         "com.deskkit.album" => vec![album_wire("ok;1;24;0;2024-10-03;0")],
+        "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
+        "com.deskkit.timer" => vec![timer_wires(now_ms)],
         _ => Vec::new(),
     }
+}
+
+/// 計時的示意狀態：倒數 12:30、碼錶記下三段、番茄鐘第 2 輪，以及一週的紀錄。
+fn timer_wires(now_ms: u64) -> String {
+    let offset_min = i64::from(deskkit_connect::local_utc_offset_minutes());
+    let local_ms = i64::try_from(now_ms).unwrap_or(0) + offset_min * 60_000;
+    let day_ms = i64::try_from(DAY_MS).unwrap_or(1);
+    let today = local_ms.div_euclid(day_ms);
+    // 今天已經過了多久：示意的時刻不會落到昨天
+    let since_midnight = u64::try_from(local_ms.rem_euclid(day_ms)).unwrap_or(0);
+    let ago = |ms: u64| now_ms.saturating_sub(ms);
+    let earlier = since_midnight.min(3 * 3_600_000) / 2;
+    let recents = [
+        (1_500, ago(earlier / 2)),
+        (600, ago(earlier)),
+        (210, ago(since_midnight + 9 * 3_600_000)),
+        (2_700, ago(DAY_MS * 2 + since_midnight / 2)),
+        (300, ago(DAY_MS * 3 + since_midnight / 2)),
+    ]
+    .map(|(secs, at)| format!("{secs}@{at}"))
+    .join(",");
+    let week = [
+        (6, 25, 1),
+        (5, 50, 2),
+        (3, 75, 3),
+        (2, 50, 2),
+        (1, 100, 4),
+        (0, 25, 1),
+    ]
+    .map(|(back, minutes, count)| format!("{}:{minutes}:{count}", today - back))
+    .join(";");
+    let end = now_ms + 750_000;
+    let started = ago(172_000);
+    [
+        format!("timer_countdown|v1;1500;1;750;{end};{recents};1500;{today}:1500"),
+        format!("timer_log|v1;{today}:40:3"),
+        format!("timer_stopwatch|v1;1;0;{started};49500,88400,130500"),
+        format!("pomodoro_state|v1;0;1;750;{end};1"),
+        format!("pomodoro_history|v1;{week}"),
+    ]
+    .map(|state| format!("preview_state = {state}"))
+    .join("\n")
 }
 
 /// 天氣：宿主沒有資料，也沒有正在進行的更新。
@@ -1045,6 +1089,26 @@ fn io_network() -> Vec<AuditSample> {
     ]
 }
 
+/// 耳機各部位的電量（依左耳、右耳、充電盒）；`old_since_ms` 為舊讀數的時間。
+fn earbuds(values: [(Option<u8>, bool); 3], old_since_ms: Option<u64>) -> WirelessBatteryDetails {
+    use BatteryPartKind::{Case, Left, Right};
+    WirelessBatteryDetails {
+        parts: [Left, Right, Case]
+            .into_iter()
+            .zip(values)
+            .map(|(kind, (percent, charging))| BatteryPart {
+                kind,
+                percent,
+                charging: Some(charging),
+            })
+            .collect(),
+        old_since_ms,
+        charging_unknown: old_since_ms.is_some(),
+        ..WirelessBatteryDetails::default()
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn power() -> Vec<AuditSample> {
     let device = |name: &str, kind, percent, charging| WirelessDeviceBattery {
         name: name.to_string(),
@@ -1052,6 +1116,7 @@ fn power() -> Vec<AuditSample> {
         percent,
         charging,
         protocol: "Bluetooth".to_string(),
+        details: None,
     };
     let devices = [
         device(
@@ -1114,6 +1179,30 @@ fn power() -> Vec<AuditSample> {
                     BatteryPrecision::Level
                 };
                 dev.set_source("XInput", precision);
+            }
+        }),
+        // 三項都是最寬的「100%」而且都在充電
+        sample("earbuds", 1, true).tune(|batch, _| {
+            for dev in batch.wireless_devices.iter_mut().flatten() {
+                dev.details = Some(earbuds([(Some(100), true); 3], None));
+            }
+        }),
+        sample("earbuds-partial", 4, false).tune(|batch, _| {
+            if let Some(dev) = batch.wireless_devices.iter_mut().flatten().next() {
+                (dev.percent, dev.charging) = (12, false);
+                dev.details = Some(earbuds(
+                    [(Some(12), false), (Some(83), true), (None, false)],
+                    None,
+                ));
+            }
+        }),
+        sample("old-readings", 3, false).tune(|batch, _| {
+            let since = batch.timestamp_ms.saturating_sub(59 * 60_000);
+            for dev in batch.wireless_devices.iter_mut().flatten() {
+                dev.details = Some(earbuds(
+                    [(Some(64), false), (Some(71), false), (Some(45), false)],
+                    Some(since),
+                ));
             }
         }),
         AuditSample::new("no-readings", &[]).no_readings(),
@@ -1198,8 +1287,53 @@ fn focus() -> Vec<AuditSample> {
     ]
 }
 
+/// 鬧鐘小工具的示意內容鍵：只在記憶體使用，不排程、不響。
+const ALARM_KEY: &str = "alarm_preview_state";
+/// 管理中心預覽的三個鬧鐘。
+pub const DEMO_ALARMS: &str = "1;7;30;31;1;起床|2;9;0;0;0;|3;22;30;127;1;準備睡覺";
+/// 一般使用的七個鬧鐘。
+const SEVEN_ALARMS: &str = "1;6;0;96;1;晨跑|2;7;30;31;1;起床|3;9;0;0;0;|4;12;30;127;1;吃藥|\
+                            5;18;0;31;1;下班|6;22;30;127;1;準備睡覺|7;23;30;127;0;關燈";
+
 fn alarm() -> Vec<AuditSample> {
-    Vec::new()
+    // 當天 23:18：下一個鬧鐘是明天 07:30
+    let night = DEMO_NOW_MS - DEMO_NOW_MS % (24 * 60 * MINUTE_MS) + (15 * 60 + 18) * MINUTE_MS;
+    let sample = |name, wire: String| {
+        AuditSample::new(name, &[])
+            .push(format!("{ALARM_KEY} = {wire}"))
+            .at(night, Varies::Data)
+    };
+    let scene = |name, scene: &str| sample(name, format!("{SEVEN_ALARMS}@{scene}"));
+    let long: Vec<String> = (0..8)
+        .map(|i| {
+            format!(
+                "{i};{};59;{};1;一二三四五六七八九十十一",
+                10 + i,
+                0b101_0101 >> (i % 3)
+            )
+        })
+        .collect();
+    let twelve = |sample: AuditSample| sample.with_config("use_24h", "false");
+    vec![
+        sample("empty", String::new()),
+        sample("seven", SEVEN_ALARMS.to_string()),
+        sample("eight-long", long.join("|")),
+        sample("all-off", SEVEN_ALARMS.replace(";1;", ";0;")),
+        scene("missed", "missed=2"),
+        scene("snoozed", "snooze=2"),
+        scene("unanswered", "unanswered=2"),
+        scene("ringing", "ring=2"),
+        scene("editing", "edit=2"),
+        scene("bin-pressed", "armed=2"),
+        sample("ringing-long", format!("{}@ring=7", long.join("|"))),
+        sample("editing-long", format!("{}@edit=7", long.join("|"))),
+        // 只有一個、只響一次：沒有「接下來」
+        sample("one-ringing", "1;7;30;0;1;起床@ring=1".to_string()),
+        twelve(sample("empty-12h", String::new())),
+        twelve(sample("seven-12h", SEVEN_ALARMS.to_string())),
+        twelve(scene("ringing-12h", "ring=4")),
+        twelve(scene("editing-12h", "edit=4")),
+    ]
 }
 
 /// 相簿的宿主狀態：`狀態;第幾張;總數;暫停;日期;略過數`。
@@ -1226,15 +1360,59 @@ fn album() -> Vec<AuditSample> {
 }
 
 fn timer() -> Vec<AuditSample> {
-    let started = |name, ago_ms: u64| {
-        AuditSample::new(name, &["pomodoro"])
-            .step(Step::Action("start_pause"))
-            .step(Step::Wakeup(DEMO_NOW_MS - ago_ms))
+    let countdown = |name, state: String| {
+        AuditSample::new(name, &["timer"])
+            .push(timer_wires(DEMO_NOW_MS))
+            .push(format!("preview_state = timer_countdown|v1;{state}"))
     };
+    let stopwatch = |name, state: String| {
+        AuditSample::new(name, &["stopwatch"])
+            .push(format!("preview_state = timer_stopwatch|v1;{state}"))
+    };
+    let pomodoro = |name, state: String| {
+        AuditSample::new(name, &["pomodoro"])
+            .push(timer_wires(DEMO_NOW_MS))
+            .push(format!("preview_state = pomodoro_state|v1;{state}"))
+    };
+    let now = DEMO_NOW_MS;
+    let recents = format!(
+        "1500@{},600@{},210@{}",
+        now - 20 * MINUTE_MS,
+        now - 50 * MINUTE_MS,
+        now - DAY_MS
+    );
+    let laps: Vec<String> = (1..=99_u64).map(|n| (n * 41_300).to_string()).collect();
     vec![
-        // 最短的階段是 5 分鐘：開始 3 分 7 秒後每種階段都還在計時
-        started("running", 3 * MINUTE_MS + 7_000),
-        started("finished", 61 * MINUTE_MS),
+        countdown("ready", format!("1500;0;1500;0;{recents};1500")),
+        countdown("paused", format!("1500;2;672;0;{recents};1500")),
+        countdown(
+            "time-up",
+            format!("1500;3;0;{};{recents};1500", now - 60_000),
+        ),
+        countdown(
+            "over-an-hour",
+            format!("5400;1;3920;{};{recents};5400", now + 3_920_000),
+        ),
+        AuditSample::new("first-use", &["timer", "stopwatch", "pomodoro"]).at(now, Varies::Config),
+        stopwatch(
+            "stopwatch-paused",
+            "0;172400;0;49500,88400,130500".to_string(),
+        ),
+        stopwatch(
+            "99-laps",
+            format!("1;4100000;{};{}", now - 5_000, laps.join(",")),
+        ),
+        pomodoro("focus-ready", "0;0;1500;0;1".to_string()),
+        pomodoro(
+            "short-break-running",
+            format!("1;1;192;{};2", now + 192_000),
+        ),
+        pomodoro("long-break-ready", "2;0;900;0;4".to_string()),
+        pomodoro("finished", format!("0;1;5;{};2", now - 1_000)),
+        // 沒有紀錄、按下開始：不畫空的圖
+        AuditSample::new("no-record-running", &["pomodoro"])
+            .step(Step::Action("start_pause"))
+            .step(Step::Wakeup(now - 187_000)),
     ]
 }
 
@@ -1323,7 +1501,7 @@ mod tests {
     use crate::style_matrix::style_cases;
 
     /// 有示意狀態的套件（套件 ID 去掉前綴，同時是 `widgets/widget-*` 的資料夾名稱）。
-    const PACKAGES: [&str; 10] = [
+    const PACKAGES: [&str; 11] = [
         "ai-usage",
         "stocks",
         "weather",
@@ -1334,6 +1512,7 @@ mod tests {
         "focus",
         "media",
         "album",
+        "alarm",
     ];
 
     fn manifest(name: &str) -> WidgetManifest {

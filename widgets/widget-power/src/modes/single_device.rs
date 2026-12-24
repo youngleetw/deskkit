@@ -2,26 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+use deskkit_sdk::host_options::DeviceChoice;
 use deskkit_sdk::{FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
 use super::large::{single_large, single_tall, single_xlarge};
 use crate::shared::{
-    Card, Device, MEDIUM_INFO_DIP, NOT_FOUND, Notice, PowerData, SLIM_RING_DIP, beside_ring, bolt,
-    column, duration_text, header, icon, label, refresh_header, row, text_width, with_bolt,
+    Card, Device, MEDIUM_INFO_DIP, Notice, PowerData, SLIM_RING_DIP, beside_ring, bolt, column,
+    duration_text, header, icon, label, refresh_header, row, text_width, with_bolt,
     wrap_name_anywhere,
 };
-
-/// 要追蹤的裝置。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Target {
-    /// 未充電且電量最低的無線裝置，沒有時為本機
-    #[default]
-    AutoLowest,
-    /// 本機電池
-    Host,
-    /// 第 n 台無線裝置（從 0 起算）
-    Slot(usize),
-}
 
 /// 電量的呈現方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -34,27 +23,30 @@ pub enum Style {
 }
 
 /// 這個模式的設定。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Settings {
-    target: Target,
+    target: DeviceChoice,
+    /// 舊版的設定：名稱包含這段文字的裝置，優先於 `target`
     keyword: String,
     style: Style,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            target: DeviceChoice::Lowest,
+            keyword: String::new(),
+            style: Style::default(),
+        }
+    }
 }
 
 impl Settings {
     /// 套用一個設定鍵；不屬於這個模式的鍵略過。
     pub fn apply(&mut self, key: &str, value: &str) {
         match key {
-            "target_mode" => {
-                self.target = match value {
-                    "host" => Target::Host,
-                    "slot_1" => Target::Slot(0),
-                    "slot_2" => Target::Slot(1),
-                    "slot_3" => Target::Slot(2),
-                    _ => Target::AutoLowest,
-                };
-            }
-            "device_keyword" => self.keyword = value.to_string(),
+            "target_mode" => self.target = DeviceChoice::parse(value),
+            "device_keyword" => self.keyword = value.trim().to_string(),
             "single_device_display_style" => {
                 self.style = if value == "horizontal_bar" {
                     Style::Bar
@@ -66,24 +58,28 @@ impl Settings {
         }
     }
 
-    /// 名稱符合關鍵字的裝置優先；沒有關鍵字或找不到時依 `target_mode`。
-    fn resolve(&self, data: &PowerData) -> Option<Device> {
-        let keyword = self.keyword.to_lowercase();
-        if !keyword.is_empty() {
-            let named = data
-                .wireless()
-                .find(|d| d.name.to_lowercase().contains(&keyword));
-            if named.is_some() {
-                return named;
-            }
+    /// 使用者選的裝置。
+    fn choice(&self) -> DeviceChoice {
+        if self.keyword.is_empty() {
+            self.target.clone()
+        } else {
+            DeviceChoice::Matching(self.keyword.clone())
         }
-        match self.target {
-            Target::AutoLowest => data
+    }
+
+    /// 要顯示的裝置；指定的那一部不在時為 `None`，不改成別的裝置。
+    fn resolve(&self, data: &PowerData) -> Option<Device> {
+        match self.choice() {
+            DeviceChoice::Lowest => data
                 .wireless()
                 .min_by_key(|d| (d.charging, d.percent))
                 .or_else(|| data.host()),
-            Target::Host => data.host(),
-            Target::Slot(index) => data.wireless().nth(index),
+            DeviceChoice::Host => data.host(),
+            choice => {
+                let devices: Vec<Device> = data.wireless().collect();
+                let at = choice.position(devices.iter().map(|dev| dev.name.as_str()))?;
+                devices.into_iter().nth(at)
+            }
         }
     }
 
@@ -92,22 +88,21 @@ impl Settings {
         if data.is_loading() {
             return Notice::loading(data);
         }
-        let missing = |name: &str| Notice {
-            headline: format!("{NOT_FOUND}{name}"),
-            short: &["找不到", "這部裝置"],
-            details: &["確認裝置已開機並連線"],
-        };
-        if !self.keyword.is_empty() {
-            return missing(&format!(" {}", self.keyword));
-        }
-        match self.target {
-            Target::AutoLowest => Notice::no_devices(),
-            Target::Host => Notice {
+        let choice = self.choice();
+        match choice {
+            DeviceChoice::Lowest => Notice::no_devices(),
+            DeviceChoice::Host => Notice {
                 headline: "未偵測到電池".to_string(),
                 short: &["未偵測到", "電池"],
                 details: &["這台電腦沒有內建電池"],
+                title: None,
             },
-            Target::Slot(index) => missing(&format!("第 {} 台裝置", index + 1)),
+            _ => Notice {
+                headline: "這部裝置沒有連線".to_string(),
+                short: &["這部裝置", "沒有連線"],
+                details: &["確認裝置已開機並連線"],
+                title: choice.name(),
+            },
         }
     }
 }
@@ -164,8 +159,11 @@ fn narrow_card(data: &PowerData, dev: &Device, style: Style) -> Card {
         .filter(|_| data.is_low(dev))
     {
         lines.push(caption(duration_text(mins), data.status_color(dev)));
+    } else if let Some(age) = dev.age_text() {
+        // 一行只放得下四個字多一點：不留空白
+        lines.push(caption(age.replace(' ', ""), data.status_color(dev)));
     } else if data.is_low(dev) || dev.charging {
-        lines.push(caption(data.state(dev).to_string(), data.status_color(dev)));
+        lines.push(caption(data.state(dev), data.status_color(dev)));
     }
     let value = row(
         0.0,
@@ -206,8 +204,8 @@ fn narrow_card(data: &PowerData, dev: &Device, style: Style) -> Card {
 
 /// 2×1：左為圓環，右為電量與名稱；大數字樣式改為名稱、電量與一條電量條。
 fn short_card(data: &PowerData, dev: &Device, style: Style) -> Card {
-    // 電量偏低的本機改寫還能用多久：圖示已經看得出是這台電腦
-    let (caption, color) = data.low_remaining(dev).map_or_else(
+    // 電量偏低的本機改寫還能用多久，舊讀數改寫時間：圖示已經看得出是哪一種裝置
+    let (caption, color) = data.notice(dev).map_or_else(
         || (dev.name.clone(), SemanticColor::Secondary),
         |text| (text, data.status_color(dev)),
     );
@@ -284,8 +282,8 @@ fn small_ring_title(data: &PowerData, dev: &Device) -> UiNode {
     let title = small_title(data, dev, badge);
     let line = |text: String| label(text, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev));
     let second = if dev.charging && !beside_name {
-        with_bolt(line(data.state(dev).to_string()), FONT_SECONDARY_MIN_DIP)
-    } else if let Some(text) = data.low_remaining(dev) {
+        with_bolt(line(data.state(dev)), FONT_SECONDARY_MIN_DIP)
+    } else if let Some(text) = data.notice(dev) {
         line(text)
     } else {
         return title;
@@ -314,7 +312,17 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
                 ],
             ))
             .space(1.0)
-            .fixed(hero_number(data, dev, 48.0))
+            .fixed(match data.parts_row(dev) {
+                Some(parts) => row(
+                    12.0,
+                    vec![
+                        // 三個部位佔了右半邊，數字小一級才放得下「100%」與閃電
+                        hero_number(data, dev, 40.0).with_flex_share(1.0),
+                        parts.with_width(MEDIUM_INFO_DIP),
+                    ],
+                ),
+                None => hero_number(data, dev, 48.0),
+            })
             .space(1.0)
             .fixed(data.bar(dev));
     }
@@ -322,7 +330,7 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
     let status = if dev.host.is_some() {
         data.status_lines(dev)
     } else {
-        vec![data.state(dev).to_string()]
+        vec![data.state(dev)]
     };
     let wrapped = wrap_name_anywhere(&dev.name, FONT_BODY_MIN_DIP, SMALL_TITLE_DIP).len() > 1;
     let number_size = if wrapped || status.len() > 1 {
@@ -381,6 +389,10 @@ fn medium_details(data: &PowerData, dev: &Device) -> Vec<UiNode> {
             .into_iter()
             .map(|line| with_bolt(line, FONT_BODY_MIN_DIP))
             .collect();
+    }
+    if let Some(parts) = data.parts_row(dev) {
+        lines.push(parts);
+        return lines;
     }
     let extra = dev.host.map_or_else(
         || Some(dev.kind.to_string()),

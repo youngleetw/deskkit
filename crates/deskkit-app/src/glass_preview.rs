@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
 use deskkit_render::{OffscreenRenderer, RenderPacket, SharedGpuDevice, WallpaperBlurCache};
 use deskkit_runtime::ComponentFrameContext;
@@ -31,7 +31,7 @@ type Placed = (
     (f32, f32),
 );
 
-const CARDS: [Placed; 6] = [
+const CARDS: [Placed; 11] = [
     (
         "com.deskkit.weather",
         &[],
@@ -68,6 +68,36 @@ const CARDS: [Placed; 6] = [
         WidgetSize::Medium4x2,
         (40.0, 408.0),
     ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "timer")],
+        WidgetSize::Medium4x2,
+        (40.0, 592.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "pomodoro")],
+        WidgetSize::Large4x4,
+        (752.0, 224.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "pomodoro")],
+        WidgetSize::Tall2x4,
+        (1104.0, 224.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "stopwatch")],
+        WidgetSize::Large4x4,
+        (400.0, 224.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "timer")],
+        WidgetSize::XLarge6x4,
+        (400.0, 440.0),
+    ),
 ];
 
 #[allow(clippy::too_many_lines)]
@@ -97,7 +127,10 @@ pub fn run(
     let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
     let mut index = String::new();
     for (n, (id, config, size, (x, y))) in CARDS.iter().enumerate() {
-        let pkg = registry.get(id).with_context(|| format!("沒有 {id}"))?;
+        let Some(pkg) = registry.get(id) else {
+            println!("[GLASS] 沒有 {id}，略過");
+            continue;
+        };
         let (mut sandbox, mut values): (_, BTreeMap<String, String>) =
             crate::load_preview_sandbox(&host, pkg, &defaults)?;
         for (key, value) in *config {
