@@ -2,6 +2,7 @@
 //!
 //! - 可開啟的項目（`link`）一項一列：圖示、名稱、灰色的目標，右側「⋯」可編輯、上移、下移、移除。
 //! - 標籤與代號（`tag`、`symbol`）排成一排膠囊：「×」移除，點膠囊本身可以前後移動。
+//! - 城市（`city`）同樣排成膠囊，但「＋ 新增」打開的是城市選單，不必打字。
 //! - 新增與編輯都在清單裡就地輸入；規則與存檔格式見 [`deskkit_common::config_list`]。
 //!
 //! 只有一個原生輸入欄：在欄位之間移動時，前一欄的內容先收回 [`ListEdit`]。
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use deskkit_common::cities;
 use deskkit_common::config_list::{self, ConfigListSpec, ListItemKind};
 use deskkit_common::launcher::{self, TargetKind};
 use deskkit_common::{ConfigPresentation, ThemeMode, WidgetConfigField, ui_copy};
@@ -194,6 +196,10 @@ fn items_of(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<(ListItemKin
     Some((spec.item, items))
 }
 
+fn is_city_list(ui: &ManagerUiState, w_idx: usize, key: &str) -> bool {
+    items_of(ui, w_idx, key).is_some_and(|(kind, _)| kind == ListItemKind::City)
+}
+
 /// 這個欄位進行中的新增或編輯。
 fn edit_of<'a>(ui: &'a ManagerUiState, w_idx: usize, key: &str) -> Option<&'a ListEdit> {
     let entry = ui.widgets.get(w_idx)?;
@@ -223,6 +229,9 @@ fn item_text(kind: ListItemKind, raw: &str) -> (String, String, bool) {
             return (name.to_string(), raw.to_string(), false);
         }
     }
+    if let Some(city) = cities::find(raw).filter(|_| kind == ListItemKind::City) {
+        return (city.label.to_string(), String::new(), false);
+    }
     if kind != ListItemKind::Link {
         return (
             raw.to_string(),
@@ -239,6 +248,38 @@ fn item_text(kind: ListItemKind, raw: &str) -> (String, String, bool) {
         error.unwrap_or_default().to_string(),
         true,
     )
+}
+
+/// 「＋ 新增」的城市選單：依地區分組，已經在清單裡的不再列出。
+fn build_city_menu(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<MenuPopover> {
+    let (_, items) = items_of(ui, w_idx, key)?;
+    let mut entries = Vec::new();
+    for (region, all) in cities::REGIONS {
+        let left: Vec<MenuEntry> = all
+            .iter()
+            .filter(|city| items.iter().all(|item| item != city.id))
+            .map(|city| MenuEntry::Item(MenuItem::new(city.id, city.label)))
+            .collect();
+        if left.is_empty() {
+            continue;
+        }
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        // 地區名稱：看得到但不能選
+        entries.push(MenuEntry::Item(MenuItem {
+            disabled: true,
+            ..MenuItem::new(format!("region:{region}"), region)
+        }));
+        entries.extend(left);
+    }
+    Some(MenuPopover::new(
+        MenuOwner::ListAdd(w_idx, key.to_string()),
+        HitId::List(w_idx, key.to_string(), ListHit::Add),
+        "新增城市",
+        MenuKind::Commands,
+        entries,
+    ))
 }
 
 /// 一項的選單。
@@ -289,6 +330,13 @@ impl WindowRuntime<'_, '_> {
         hit: &ListHit,
     ) -> bool {
         match hit {
+            ListHit::Add if is_city_list(&self.ui, w_idx, key) => {
+                if !self.ui.close_menu() {
+                    if let Some(menu) = build_city_menu(&self.ui, w_idx, key) {
+                        self.open_menu(hwnd, menu);
+                    }
+                }
+            }
             ListHit::Add => self.open_list_form(hwnd, w_idx, key, None),
             ListHit::More(index) => {
                 // 再按一次同一個控制項：關閉
@@ -312,6 +360,39 @@ impl WindowRuntime<'_, '_> {
             ListHit::Cancel => self.close_list_form(hwnd),
         }
         false
+    }
+
+    /// 「＋ 新增」的選單選定的項目：加到清單最後。
+    pub(super) fn list_add_picked(&mut self, hwnd: HWND, w_idx: usize, key: &str, id: &str) {
+        if self.add_picked(w_idx, key, id) {
+            self.emit_live_change();
+        }
+        self.after_input(hwnd);
+    }
+
+    fn add_picked(&mut self, w_idx: usize, key: &str, id: &str) -> bool {
+        let Some((kind, mut items)) = items_of(&self.ui, w_idx, key) else {
+            return false;
+        };
+        let Ok(item) = config_list::check_item(kind, &items, "", id) else {
+            return false;
+        };
+        items.push(item);
+        self.store_list(w_idx, key, &items);
+        let full = self
+            .ui
+            .widgets
+            .get(w_idx)
+            .and_then(|entry| list_field(entry, key))
+            .is_some_and(|(_, spec)| items.len() >= spec.max_items);
+        // 加滿後沒有「＋ 新增」：焦點放在剛加入的項目
+        let focus = if full {
+            ListHit::More(items.len() - 1)
+        } else {
+            ListHit::Add
+        };
+        self.focus_list(w_idx, key, focus);
+        true
     }
 
     /// 選單選定的動作。
@@ -655,7 +736,7 @@ const fn input_label(kind: ListItemKind, input: ListInput) -> &'static str {
         (_, ListInput::Name) => "名稱",
         (ListItemKind::Link, ListInput::Text) => "目標",
         (ListItemKind::Symbol, ListInput::Text) => "代號",
-        (ListItemKind::Tag, ListInput::Text) => "內容",
+        (ListItemKind::Tag | ListItemKind::City, ListInput::Text) => "內容",
     }
 }
 
@@ -665,7 +746,7 @@ const fn placeholder(kind: ListItemKind, input: ListInput) -> &'static str {
         (_, ListInput::Name) => "",
         (ListItemKind::Link, ListInput::Text) => "網址、App、資料夾或檔案",
         (ListItemKind::Symbol, ListInput::Text) => "輸入一個代號",
-        (ListItemKind::Tag, ListInput::Text) => "輸入一個項目",
+        (ListItemKind::Tag | ListItemKind::City, ListInput::Text) => "輸入一個項目",
     }
 }
 
@@ -1385,7 +1466,12 @@ pub(super) fn describe(
     match hit {
         ListHit::Add => {
             let (field, _) = list_field(ui.widgets.get(w_idx)?, key)?;
-            button(format!("新增{}", field.label), "")
+            Some((
+                format!("新增{}", field.label),
+                String::new(),
+                // 城市從選單挑選
+                kind == ListItemKind::City,
+            ))
         }
         ListHit::More(i) => {
             let (name, detail, _) = item(*i)?;
@@ -1471,6 +1557,7 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewLis
         return;
     };
     let index = match preview {
+        ManagerPreviewList::Add(..) if is_city_list(ui, w_idx, &key) => return,
         ManagerPreviewList::Add(..) => None,
         ManagerPreviewList::Edit(i) => Some(*i),
         ManagerPreviewList::Menu(_) => return,
@@ -1496,13 +1583,17 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewLis
 
 /// 開啟預覽的選單（控制項位置在第一次繪製後才知道）。
 pub(super) fn open_preview_menu(ui: &mut ManagerUiState, preview: &ManagerPreviewList) {
-    let ManagerPreviewList::Menu(index) = preview else {
-        return;
-    };
     let Some((w_idx, key)) = preview_list(ui) else {
         return;
     };
-    if let Some(mut menu) = build_menu(ui, w_idx, &key, *index) {
+    let menu = match preview {
+        ManagerPreviewList::Menu(index) => build_menu(ui, w_idx, &key, *index),
+        ManagerPreviewList::Add(..) if is_city_list(ui, w_idx, &key) => {
+            build_city_menu(ui, w_idx, &key)
+        }
+        _ => return,
+    };
+    if let Some(mut menu) = menu {
         menu.anim.snap();
         ui.menu = Some(menu);
         ui.sync_menu_focus();
@@ -1584,6 +1675,40 @@ mod tests {
         ("item_4", "C:\\Users"),
         ("item_9", "run.bat"),
     ];
+
+    #[test]
+    fn cities_are_picked_from_a_menu_and_stored_in_order() {
+        let ui = page(
+            "widget-time",
+            &[("mode", "clock"), ("cities", "taipei,oslo")],
+        );
+        run(ui, |rt| {
+            let menu = build_city_menu(&rt.ui, 0, "cities").expect("menu");
+            assert!(
+                menu.items()
+                    .all(|(_, i)| i.id != "taipei" && i.id != "oslo")
+            );
+            assert!(
+                menu.items()
+                    .any(|(_, i)| i.id == "seoul" && i.label == "首爾")
+            );
+            let first = menu.highlighted.and_then(|i| menu.item(i)).expect("first");
+            assert_eq!(first.id, "tokyo");
+            assert!(rt.add_picked(0, "cities", "seoul"));
+            assert!(!rt.add_picked(0, "cities", "oslo"), "已經有了");
+            assert!(!rt.add_picked(0, "cities", "region:歐洲"));
+            assert_eq!(value(rt, "cities"), "taipei,oslo,seoul");
+            assert!(rt.edit_list(HWND::default(), (0, "cities", 2), "up"));
+            assert_eq!(value(rt, "cities"), "taipei,seoul,oslo");
+            assert!(rt.edit_list(HWND::default(), (0, "cities", 0), "remove"));
+            assert_eq!(
+                rt.ui.undo_list.as_ref().map(|u| u.name.as_str()),
+                Some("台北")
+            );
+            assert!(rt.undo_list_item(HWND::default()));
+            assert_eq!(value(rt, "cities"), "taipei,seoul,oslo");
+        });
+    }
 
     #[test]
     fn launcher_lists_only_pinned_items_and_edits_keep_the_stored_format() {

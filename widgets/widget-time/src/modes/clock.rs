@@ -7,6 +7,7 @@ mod large;
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
+use deskkit_sdk::cities::{self, City, DstRule};
 use deskkit_sdk::time::{
     LocalDateTime, civil_from_days, config_pairs, days_from_civil, weekday_from_days,
 };
@@ -22,63 +23,43 @@ use crate::shared::{
     weekday_text,
 };
 
-/// 日光節約時間規則（宿主只給本地時區偏移，其他城市由時間戳自行推算）。
-#[derive(Debug, Clone, Copy)]
-enum DstRule {
-    /// 美國：3 月第二個週日 02:00 本地 → 11 月第一個週日 02:00 本地。
-    Us,
-    /// 英國：3 月最後一個週日 01:00 UTC → 10 月最後一個週日 01:00 UTC。
-    Uk,
-    /// 澳洲東南部：10 月第一個週日 → 隔年 4 月第一個週日（雪梨當地 02:00／03:00）。
-    Au,
-}
-
-/// 城市時區（相對 UTC 的標準時間偏移分鐘）。
-#[derive(Debug, Clone, Copy)]
-struct City {
-    label: &'static str,
-    offset_minutes: i32,
-    dst: Option<DstRule>,
-    /// 緯度與經度（推算日出日落，決定白天或夜晚的圖示）
-    place: (f64, f64),
-}
-
-const fn city(
-    label: &'static str,
-    offset_minutes: i32,
-    dst: Option<DstRule>,
-    place: (f64, f64),
-) -> City {
-    City {
-        label,
-        offset_minutes,
-        dst,
-        place,
-    }
-}
-
-const CITIES: [City; 6] = [
-    city("台北", 480, None, (25.04, 121.56)),
-    city("東京", 540, None, (35.68, 139.69)),
-    city("新加坡", 480, None, (1.35, 103.82)),
-    city("倫敦", 0, Some(DstRule::Uk), (51.51, -0.13)),
-    city("紐約", -300, Some(DstRule::Us), (40.71, -74.01)),
-    city("舊金山", -480, Some(DstRule::Us), (37.77, -122.42)),
+/// `cities` 設定的預設值（同 `manifest.toml`）。清單沒有動過時照原本的規則挑城市，
+/// 舊卡片升級後顯示的城市不變；使用者改過清單後一律依清單的順序。
+const DEFAULT_CITIES: &str = "taipei,tokyo,san_francisco,singapore,london,new_york,\
+                              sydney,paris,dubai,new_delhi,chicago,honolulu";
+/// 清單沒動過時的順序：前六座為原本的城市，其餘補在大卡片。
+const ORIGINAL_ORDER: [&str; 12] = [
+    "taipei",
+    "tokyo",
+    "singapore",
+    "london",
+    "new_york",
+    "san_francisco",
+    "sydney",
+    "paris",
+    "dubai",
+    "new_delhi",
+    "chicago",
+    "honolulu",
 ];
+/// 小卡片列出的城市，以及可以代表本機時區的城市，只取前六座。
+const ORIGINAL_MAIN: usize = 6;
+/// 清單沒動過時，2×2 與 4×2 世界時鐘的三座城市。
+const ORIGINAL_COMPACT: [&str; 3] = ["taipei", "tokyo", "san_francisco"];
 
-/// 4×4 與 6×4 另外列出的城市。
-const MORE_CITIES: [City; 6] = [
-    city("雪梨", 600, Some(DstRule::Au), (-33.87, 151.21)),
-    // 歐盟與英國在同一刻切換日光節約時間
-    city("巴黎", 60, Some(DstRule::Uk), (48.86, 2.35)),
-    city("杜拜", 240, None, (25.20, 55.27)),
-    city("新德里", 330, None, (28.61, 77.21)),
-    city("芝加哥", -360, Some(DstRule::Us), (41.88, -87.63)),
-    city("檀香山", -600, None, (21.31, -157.86)),
-];
+fn cities_by_id<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'static City> {
+    ids.into_iter()
+        .filter_map(|id| cities::find(id.trim()))
+        .collect()
+}
 
-/// 2×2 與 4×2 世界時鐘只放得下三座城市。
-const COMPACT_CITIES: [City; 3] = [CITIES[0], CITIES[1], CITIES[5]];
+/// 代表本機時區的城市。只看原本的六座：使用者挑的城市不代表他人在那裡。
+fn city_of_offset(now_ms: u64, offset_minutes: i32) -> Option<&'static City> {
+    ORIGINAL_ORDER[..ORIGINAL_MAIN]
+        .iter()
+        .filter_map(|id| cities::find(id))
+        .find(|city| city_offset_at(city, now_ms) == offset_minutes)
+}
 
 /// 可被卡片動作改變的設定鍵（見 [`ConfigMemory`]）。
 const ACTION_MIRRORED_KEYS: &[&str] = &["clock_display_style", "use_24h"];
@@ -118,6 +99,8 @@ pub(crate) struct Clock {
     show_seconds: bool,
     show_lunar: bool,
     style: Style,
+    /// 使用者排過的城市；`None` 為沒有動過清單
+    cities: Option<Vec<&'static City>>,
     last_tick: Option<u64>,
     /// 今天的曆書區塊（大尺寸）
     almanac: RefCell<DayCache>,
@@ -147,6 +130,7 @@ impl Default for Clock {
             show_seconds: false,
             show_lunar: true,
             style: Style::Classic,
+            cities: None,
             last_tick: None,
             almanac: RefCell::default(),
         }
@@ -160,6 +144,9 @@ impl Clock {
             match key {
                 "use_24h" => self.use_24h = is_on(value),
                 "show_seconds" => self.show_seconds = is_on(value),
+                "cities" => {
+                    self.cities = (value != DEFAULT_CITIES).then(|| cities_by_id(value.split(',')));
+                }
                 "clock_show_lunar" => self.show_lunar = is_on(value),
                 "clock_display_style" => {
                     self.style = STYLES
@@ -314,9 +301,7 @@ impl<'a> Face<'a> {
             weekday,
             lunar_short: lunar.filter(|_| clock.show_lunar).map(format_lunar_short),
             lunar_full: lunar.map(format_lunar_date),
-            local_label: CITIES
-                .iter()
-                .find(|c| city_offset_at(c, env.now_ms) == env.offset_minutes)
+            local_label: city_of_offset(env.now_ms, env.offset_minutes)
                 .map_or("本地", |c| c.label),
         }
     }
@@ -332,11 +317,42 @@ impl<'a> Face<'a> {
             .map_or_else(|| date.clone(), |lunar| format!("{date} · {lunar}"))
     }
 
-    /// 與本地不同時區的城市（同時區者不重複列出）。
-    fn remote_cities(&self) -> impl Iterator<Item = &'static City> + '_ {
-        CITIES
-            .iter()
-            .filter(|c| city_offset_at(c, self.env.now_ms) != self.env.offset_minutes)
+    /// 本地時間以外的城市，依清單的順序。
+    ///
+    /// 清單沒動過時，與本地相同時區的城市不重複列出；使用者自己挑的只略過本地那一座。
+    fn remote_cities(&self) -> Vec<&'static City> {
+        let Some(chosen) = &self.clock.cities else {
+            let mut main = cities_by_id(ORIGINAL_ORDER[..ORIGINAL_MAIN].iter().copied());
+            main.retain(|c| city_offset_at(c, self.env.now_ms) != self.env.offset_minutes);
+            return main;
+        };
+        let mut remote = chosen.clone();
+        remote.retain(|c| c.label != self.local_label);
+        remote
+    }
+
+    /// 世界時鐘的城市：依清單的順序，本地也在內。
+    fn world_cities(&self, count: usize) -> Vec<&'static City> {
+        let mut cities = match &self.clock.cities {
+            Some(chosen) => chosen.clone(),
+            None if count <= ORIGINAL_COMPACT.len() => cities_by_id(ORIGINAL_COMPACT),
+            None => cities_by_id(ORIGINAL_ORDER),
+        };
+        cities.truncate(count);
+        cities
+    }
+
+    /// 只放得下兩座的世界時鐘：本地時間不必重複，留給另外兩個時區；不夠時才放本地。
+    fn two_cities(&self) -> Vec<&'static City> {
+        let mut two = match &self.clock.cities {
+            Some(_) => self.remote_cities(),
+            None => cities_by_id(ORIGINAL_COMPACT[1..].iter().copied()),
+        };
+        if two.len() < 2 {
+            two = self.world_cities(2);
+        }
+        two.truncate(2);
+        two
     }
 
     // ---- 主時間 ----
@@ -459,8 +475,12 @@ impl<'a> Face<'a> {
         } else {
             let diff = remote - self.env.offset_minutes;
             let sign = if diff > 0 { '+' } else { '−' };
-            let half = if diff.abs() % 60 == 30 { ".5" } else { "" };
-            format!("{sign}{}{half} 小時", diff.abs() / 60)
+            let whole = diff.abs() / 60;
+            match diff.abs() % 60 {
+                0 => format!("{sign}{whole} 小時"),
+                30 => format!("{sign}{whole}.5 小時"),
+                rest => format!("{sign}{whole} 時 {rest} 分"),
+            }
         };
         // 窄欄放不下兩者：時間已經寫在旁邊，「昨天／明天」比時差重要
         let narrow = match self.size {
@@ -481,7 +501,12 @@ impl<'a> Face<'a> {
     /// 條列：左為城市與時差，右為時間。
     fn city_row(&self, city: &City, time_size: f32) -> UiNode {
         hstack(
-            CARD_GAP_COMPACT_DIP,
+            // 12 小時制的時間較寬：讓出間距，五個字的城市才放得下
+            if self.suffix.is_some() {
+                4.0
+            } else {
+                CARD_GAP_COMPACT_DIP
+            },
             vec![
                 vstack(0.0, vec![city_name(city), caption(self.city_diff(city))]),
                 text(self.city_time(city), time_size, 400, SemanticColor::Primary),
@@ -502,7 +527,7 @@ impl<'a> Face<'a> {
         .with_flex_share(1.0)
     }
 
-    fn city_cards(&self, cities: &[City], time_size: f32) -> UiNode {
+    fn city_cards(&self, cities: &[&City], time_size: f32) -> UiNode {
         hstack(
             12.0,
             cities
@@ -515,6 +540,12 @@ impl<'a> Face<'a> {
     // ---- 風格 ----
 
     fn classic(&self) -> UiNode {
+        // 沒有城市可列：時間放大，不留半張空白
+        if matches!(self.size, WidgetSize::Medium4x2 | WidgetSize::Tall2x4)
+            && self.remote_cities().is_empty()
+        {
+            return self.giant();
+        }
         match self.size {
             WidgetSize::Narrow1x2 => self.narrow_digits(
                 Some(centered_caption(self.local_label)),
@@ -544,7 +575,7 @@ impl<'a> Face<'a> {
                 left.extend(self.lunar_short.as_deref().map(caption));
                 let time_size = if self.clock.use_24h { 18.0 } else { 16.0 };
                 let mut right = Vec::with_capacity(5);
-                for city in self.remote_cities().take(3) {
+                for city in self.remote_cities().into_iter().take(3) {
                     if !right.is_empty() {
                         right.push(UiNode::Spacer);
                     }
@@ -613,7 +644,7 @@ impl<'a> Face<'a> {
         ];
         top.extend(self.lunar_short.as_deref().map(caption));
         let mut children = vec![vstack(0.0, top), UiNode::Spacer, UiNode::divider()];
-        for city in self.remote_cities().take(4) {
+        for city in self.remote_cities().into_iter().take(4) {
             children.push(UiNode::Spacer);
             children.push(self.city_row(city, self.narrow_time_size()));
         }
@@ -664,55 +695,122 @@ impl<'a> Face<'a> {
         hstack(5.0, row)
     }
 
+    /// 直欄裡平均分散的幾列：上下也留相同的空白。
+    fn spaced(rows: Vec<UiNode>) -> Vec<UiNode> {
+        let mut children = Vec::with_capacity(rows.len() * 2 + 1);
+        children.push(UiNode::Spacer);
+        for row in rows {
+            children.push(row);
+            children.push(UiNode::Spacer);
+        }
+        children
+    }
+
+    /// 2×2 只有一座城市：與「經典」相同，時間放大。
+    fn only_city(&self, city: &City) -> UiNode {
+        let size = if self.clock.use_24h { 46.0 } else { 26.0 };
+        card(
+            0.0,
+            vec![
+                title(city.label),
+                UiNode::Spacer,
+                text(self.city_time(city), size, 400, SemanticColor::Primary),
+                UiNode::Spacer,
+                caption(self.city_diff(city)),
+            ],
+        )
+    }
+
     fn world(&self) -> UiNode {
         let twelve = !self.clock.use_24h;
+        let slots = match self.size {
+            WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => 2,
+            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => 3,
+            WidgetSize::Tall2x4 => 6,
+            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => return self.large(),
+        };
+        let shown = if slots == 2 {
+            self.two_cities()
+        } else {
+            self.world_cities(slots)
+        };
+        // 一座城市也沒選：至少還有本地時間
+        if shown.is_empty() {
+            return self.classic();
+        }
+        let full = shown.len() == slots;
+        let row = |size: f32| -> Vec<UiNode> {
+            shown.iter().map(|city| self.city_row(city, size)).collect()
+        };
         match self.size {
-            // 放得下兩座：本地時間不必重複，留給另外兩個時區
             WidgetSize::Narrow1x2 => slim_card(
                 0.0,
-                vec![
-                    self.narrow_city(&COMPACT_CITIES[1]),
-                    UiNode::Spacer,
-                    self.narrow_city(&COMPACT_CITIES[2]),
-                ],
+                shown
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, city)| {
+                        let gap = (index > 0).then_some(UiNode::Spacer);
+                        gap.into_iter().chain([self.narrow_city(city)])
+                    })
+                    .collect(),
             ),
             WidgetSize::Short2x1 => slim_card(
                 2.0,
-                COMPACT_CITIES[1..]
-                    .iter()
-                    .map(|city| self.short_city(city))
-                    .collect(),
+                shown.iter().map(|city| self.short_city(city)).collect(),
             ),
+            WidgetSize::Medium4x2 => {
+                let size = match (shown.len(), twelve) {
+                    (3, true) => 19.0,
+                    (3, false) => 32.0,
+                    (2, true) => 28.0,
+                    (2, false) => 44.0,
+                    _ => 48.0,
+                };
+                card(
+                    0.0,
+                    vec![
+                        self.city_cards(&shown, size),
+                        UiNode::Spacer,
+                        caption(self.long_footnote()),
+                    ],
+                )
+            }
+            WidgetSize::Small2x2 if shown.len() == 1 => self.only_city(shown[0]),
+            _ if full => {
+                let mut rows = Vec::with_capacity(slots * 2);
+                for row in row(self.narrow_time_size()) {
+                    if !rows.is_empty() {
+                        rows.push(UiNode::Spacer);
+                    }
+                    rows.push(row);
+                }
+                card(0.0, rows)
+            }
             WidgetSize::Tall2x4 => {
-                let mut rows = Vec::with_capacity(11);
-                for city in &CITIES {
-                    if !rows.is_empty() {
-                        rows.push(UiNode::Spacer);
-                    }
-                    rows.push(self.city_row(city, self.narrow_time_size()));
-                }
-                card(0.0, rows)
+                let rows = if shown.len() <= 3 {
+                    let size = if twelve { 24.0 } else { 34.0 };
+                    let block = |city: &&City| {
+                        vstack(
+                            0.0,
+                            vec![
+                                city_name(city),
+                                text(self.city_time(city), size, 400, SemanticColor::Primary),
+                                caption(self.city_diff(city)),
+                            ],
+                        )
+                    };
+                    shown.iter().map(block).collect()
+                } else {
+                    row(self.narrow_time_size())
+                };
+                let mut children = Self::spread(Vec::new(), rows);
+                children.push(UiNode::Spacer);
+                children.push(UiNode::divider());
+                children.push(caption(&*self.short_date));
+                children.extend(self.lunar_short.as_deref().map(caption));
+                card(6.0, children)
             }
-            WidgetSize::Small2x2 => {
-                let size = self.narrow_time_size();
-                let mut rows = Vec::with_capacity(5);
-                for city in &COMPACT_CITIES {
-                    if !rows.is_empty() {
-                        rows.push(UiNode::Spacer);
-                    }
-                    rows.push(self.city_row(city, size));
-                }
-                card(0.0, rows)
-            }
-            WidgetSize::Medium4x2 => card(
-                0.0,
-                vec![
-                    self.city_cards(&COMPACT_CITIES, if twelve { 19.0 } else { 32.0 }),
-                    UiNode::Spacer,
-                    caption(self.long_footnote()),
-                ],
-            ),
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => self.large(),
+            _ => card(0.0, Self::spaced(row(self.narrow_time_size()))),
         }
     }
 
@@ -919,12 +1017,13 @@ impl<'a> Face<'a> {
             SemanticColor::Primary,
         )];
         date.extend(self.shown_lunar_full().map(caption));
-        let mut children = vec![dial(self.env, false), vstack(2.0, date), UiNode::divider()];
-        children.extend(
-            self.remote_cities()
-                .take(2)
-                .map(|city| self.city_row(city, self.narrow_time_size())),
-        );
+        let mut children = vec![dial(self.env, false), vstack(2.0, date)];
+        for (index, city) in self.remote_cities().into_iter().take(2).enumerate() {
+            if index == 0 {
+                children.push(UiNode::divider());
+            }
+            children.push(self.city_row(city, self.narrow_time_size()));
+        }
         card(12.0, children)
     }
 
@@ -951,7 +1050,7 @@ impl<'a> Face<'a> {
             SemanticColor::Primary,
         )];
         right.extend(self.shown_lunar_full().map(caption));
-        for city in self.remote_cities().take(cities) {
+        for city in self.remote_cities().into_iter().take(cities) {
             right.push(UiNode::Spacer);
             right.push(self.city_row(city, time_size));
         }
@@ -1039,20 +1138,23 @@ fn first_sunday_from(year: i64, month: u32, day: u32) -> i64 {
     start + i64::from(6 - weekday_from_days(start).min(6))
 }
 
-/// 該年日光節約期間的起訖（UTC 秒）；`standard_offset` 為標準時間的偏移分鐘：
-/// 美國各時區在自己當地的 02:00 切換。
+/// 該年兩次調整時鐘的時刻（UTC 秒）；`standard_offset` 為標準時間的偏移分鐘。
+///
+/// 北半球在兩者之間是日光節約時間，南半球相反（見 [`is_southern`]）。
 fn dst_window(rule: DstRule, year: i64, standard_offset: i32) -> (i64, i64) {
     let at = |month, day, hour: i64| first_sunday_from(year, month, day) * 86_400 + hour * 3_600;
+    let shift = i64::from(standard_offset) * 60;
     match rule {
-        DstRule::Us => {
-            let shift = i64::from(standard_offset) * 60;
-            // 結束時還在日光節約時間：當地 02:00 是標準時間 01:00
-            (at(3, 8, 2) - shift, at(11, 1, 1) - shift)
-        }
-        DstRule::Uk => (at(3, 25, 1), at(10, 25, 1)),
-        // 南半球：這段期間是標準時間（前一天 16:00 UTC 切換）
-        DstRule::Au => (at(4, 1, -8), at(10, 1, -8)),
+        // 結束時還在日光節約時間：當地 02:00 是標準時間 01:00
+        DstRule::NorthAmerica => (at(3, 8, 2) - shift, at(11, 1, 1) - shift),
+        DstRule::Europe => (at(3, 25, 1), at(10, 25, 1)),
+        DstRule::Australia => (at(4, 1, 2) - shift, at(10, 1, 2) - shift),
+        DstRule::NewZealand => (at(4, 1, 2) - shift, at(9, 24, 2) - shift),
     }
+}
+
+const fn is_southern(rule: DstRule) -> bool {
+    matches!(rule, DstRule::Australia | DstRule::NewZealand)
 }
 
 /// 城市在指定時刻的 UTC 偏移（分鐘，含日光節約）。
@@ -1064,7 +1166,7 @@ fn city_offset_at(city: &City, now_ms: u64) -> i32 {
     let (year, _, _) = civil_from_days(secs.div_euclid(86_400));
     let (start, end) = dst_window(rule, year, city.offset_minutes);
     let inside = (start..end).contains(&secs);
-    let summer = inside != matches!(rule, DstRule::Au);
+    let summer = inside != is_southern(rule);
     city.offset_minutes + if summer { 60 } else { 0 }
 }
 
@@ -1197,20 +1299,265 @@ mod tests {
         }
     }
 
+    fn city(id: &str) -> &'static City {
+        cities::find(id).expect("city")
+    }
+
+    /// `2026-03-08 07:00` UTC。
+    fn utc(year: i64, month: u32, day: u32, hour: i64, minute: i64) -> i64 {
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60
+    }
+
+    fn offset(id: &str, secs: i64) -> i32 {
+        city_offset_at(city(id), u64::try_from(secs).unwrap_or(0) * 1_000)
+    }
+
+    /// 每種規則在 2026 與 2027 年的切換時刻，與 Windows 時區資料（2026-12 讀出）逐一核對：
+    /// 切換前一秒是舊時間，那一刻起是新時間。
     #[test]
-    fn daylight_saving_shifts_only_the_cities_that_use_it() {
-        let at = |month, day| {
-            u64::try_from(days_from_civil(2026, month, day) * 86_400 + 43_200).unwrap_or(0) * 1_000
+    fn clocks_change_at_the_published_moments() {
+        for (id, changes) in [
+            (
+                "new_york",
+                [
+                    (utc(2026, 3, 8, 7, 0), -240),
+                    (utc(2026, 11, 1, 6, 0), -300),
+                    (utc(2027, 3, 14, 7, 0), -240),
+                    (utc(2027, 11, 7, 6, 0), -300),
+                ],
+            ),
+            (
+                "chicago",
+                [
+                    (utc(2026, 3, 8, 8, 0), -300),
+                    (utc(2026, 11, 1, 7, 0), -360),
+                    (utc(2027, 3, 14, 8, 0), -300),
+                    (utc(2027, 11, 7, 7, 0), -360),
+                ],
+            ),
+            (
+                "denver",
+                [
+                    (utc(2026, 3, 8, 9, 0), -360),
+                    (utc(2026, 11, 1, 8, 0), -420),
+                    (utc(2027, 3, 14, 9, 0), -360),
+                    (utc(2027, 11, 7, 8, 0), -420),
+                ],
+            ),
+            (
+                "seattle",
+                [
+                    (utc(2026, 3, 8, 10, 0), -420),
+                    (utc(2026, 11, 1, 9, 0), -480),
+                    (utc(2027, 3, 14, 10, 0), -420),
+                    (utc(2027, 11, 7, 9, 0), -480),
+                ],
+            ),
+            (
+                "london",
+                [
+                    (utc(2026, 3, 29, 1, 0), 60),
+                    (utc(2026, 10, 25, 1, 0), 0),
+                    (utc(2027, 3, 28, 1, 0), 60),
+                    (utc(2027, 10, 31, 1, 0), 0),
+                ],
+            ),
+            (
+                "berlin",
+                [
+                    (utc(2026, 3, 29, 1, 0), 120),
+                    (utc(2026, 10, 25, 1, 0), 60),
+                    (utc(2027, 3, 28, 1, 0), 120),
+                    (utc(2027, 10, 31, 1, 0), 60),
+                ],
+            ),
+            (
+                "helsinki",
+                [
+                    (utc(2026, 3, 29, 1, 0), 180),
+                    (utc(2026, 10, 25, 1, 0), 120),
+                    (utc(2027, 3, 28, 1, 0), 180),
+                    (utc(2027, 10, 31, 1, 0), 120),
+                ],
+            ),
+            (
+                "sydney",
+                [
+                    (utc(2026, 4, 4, 16, 0), 600),
+                    (utc(2026, 10, 3, 16, 0), 660),
+                    (utc(2027, 4, 3, 16, 0), 600),
+                    (utc(2027, 10, 2, 16, 0), 660),
+                ],
+            ),
+            (
+                "adelaide",
+                [
+                    (utc(2026, 4, 4, 16, 30), 570),
+                    (utc(2026, 10, 3, 16, 30), 630),
+                    (utc(2027, 4, 3, 16, 30), 570),
+                    (utc(2027, 10, 2, 16, 30), 630),
+                ],
+            ),
+            (
+                "auckland",
+                [
+                    (utc(2026, 4, 4, 14, 0), 720),
+                    (utc(2026, 9, 26, 14, 0), 780),
+                    (utc(2027, 4, 3, 14, 0), 720),
+                    (utc(2027, 9, 25, 14, 0), 780),
+                ],
+            ),
+        ] {
+            // 四次切換依序交替，第一次之前等於第二次之後
+            let mut before = changes[1].1;
+            for (at, after) in changes {
+                assert_eq!(offset(id, at - 1), before, "{id} {at}");
+                assert_eq!(offset(id, at), after, "{id} {at}");
+                before = after;
+            }
+            // 跨年時不變
+            assert_eq!(offset(id, utc(2027, 1, 1, 0, 0)), changes[1].1, "{id}");
+        }
+    }
+
+    /// 同一種規則的城市都在自己的當地時間切換；沒有規則的城市整年不變。
+    #[test]
+    fn every_city_follows_its_own_rule_all_year() {
+        for c in cities::all() {
+            let all: Vec<i32> = (0..365)
+                .map(|day| offset(c.id, utc(2027, 1, 1, 12, 0) + day * 86_400))
+                .collect();
+            let summer = all.iter().filter(|m| **m == c.offset_minutes + 60).count();
+            let standard = all.iter().filter(|m| **m == c.offset_minutes).count();
+            assert_eq!(summer + standard, 365, "{}", c.id);
+            let expected = match c.dst {
+                None => 0,
+                Some(DstRule::NorthAmerica) => 238,
+                Some(DstRule::Europe) => 217,
+                Some(DstRule::Australia) => 183,
+                Some(DstRule::NewZealand) => 190,
+            };
+            assert!(summer.abs_diff(expected) <= 1, "{} {summer}", c.id);
+        }
+        // 2026 年起不再調整的城市：冬天與夏天相同
+        for (id, minutes) in [("vancouver", -420), ("calgary", -360), ("phoenix", -420)] {
+            assert_eq!(offset(id, utc(2026, 12, 15, 0, 0)), minutes);
+            assert_eq!(offset(id, utc(2027, 7, 15, 0, 0)), minutes);
+        }
+    }
+
+    /// 升級前就在桌面上的卡片：清單沒動過，每種尺寸與風格的內容都與沒有這個設定時相同。
+    #[test]
+    fn an_untouched_list_keeps_the_cities_shown_before() {
+        let manifest = include_str!("../../manifest.toml");
+        assert!(manifest.contains(&format!("default = \"{DEFAULT_CITIES}\"")));
+        for size in ALL_SIZES {
+            for (style, _) in STYLES {
+                let style = format!("clock_display_style = {style}");
+                let with_default = format!("{style}\ncities = {DEFAULT_CITIES}");
+                let at = env(NOW_MS, 480);
+                assert_eq!(texts(&style, size, at), texts(&with_default, size, at));
+            }
+        }
+        let names = |size, style: &str| -> Vec<String> {
+            texts(
+                &format!("clock_display_style = {style}"),
+                size,
+                env(NOW_MS, 480),
+            )
+            .into_iter()
+            .map(|t| t.rsplit(' ').next().unwrap_or_default().to_string())
+            .filter(|t| cities::all().any(|c| c.label == t))
+            .collect()
         };
-        let offsets = |now_ms| CITIES.map(|c| city_offset_at(&c, now_ms) / 60);
-        assert_eq!(offsets(at(1, 15)), [8, 9, 8, 0, -5, -8]);
-        assert_eq!(offsets(at(7, 15)), [8, 9, 8, 1, -4, -7]);
-        // 2026 年美國 3/8 起、11/1 止；英國 3/29 起、10/25 止
-        assert_eq!(offsets(at(3, 7))[3..], [0, -5, -8]);
-        assert_eq!(offsets(at(3, 8))[3..], [0, -4, -7]);
-        assert_eq!(offsets(at(3, 29))[3..], [1, -4, -7]);
-        assert_eq!(offsets(at(10, 25))[3..], [0, -4, -7]);
-        assert_eq!(offsets(at(11, 1))[3..], [0, -5, -8]);
+        let original = ["台北", "東京", "新加坡", "倫敦", "紐約", "舊金山"];
+        assert_eq!(names(WidgetSize::Tall2x4, "world_clock"), original);
+        assert_eq!(
+            names(WidgetSize::Small2x2, "world_clock"),
+            ["台北", "東京", "舊金山"]
+        );
+        assert_eq!(
+            names(WidgetSize::Short2x1, "world_clock"),
+            ["東京", "舊金山"]
+        );
+        assert_eq!(
+            names(WidgetSize::Medium4x2, "classic"),
+            ["台北", "東京", "倫敦", "紐約"]
+        );
+        let large = names(WidgetSize::Large4x4, "world_clock");
+        assert_eq!(large[..6], original);
+        assert_eq!(large[6..], ["雪梨", "巴黎"]);
+        assert_eq!(names(WidgetSize::XLarge6x4, "world_clock").len(), 9);
+    }
+
+    /// 使用者排的順序就是卡片的順序，前面的城市先放上小卡片。
+    #[test]
+    fn chosen_cities_fill_every_size_in_the_chosen_order() {
+        let list = "seoul,vancouver,singapore,taipei,london,mumbai,auckland,oslo,chicago,rome";
+        let shown = |size, style: &str| {
+            let all = texts(
+                &format!("clock_display_style = {style}\ncities = {list}"),
+                size,
+                env(NOW_MS, 480),
+            );
+            all.iter()
+                .map(|t| t.rsplit(' ').next().unwrap_or_default().to_string())
+                .filter(|t| cities::all().any(|c| c.label == t))
+                .collect::<Vec<_>>()
+        };
+        let order: Vec<&str> = list.split(',').map(|id| city(id).label).collect();
+        for (size, count) in [
+            (WidgetSize::Narrow1x2, 2),
+            (WidgetSize::Short2x1, 2),
+            (WidgetSize::Small2x2, 3),
+            (WidgetSize::Medium4x2, 3),
+            (WidgetSize::Tall2x4, 6),
+            (WidgetSize::Large4x4, 8),
+            (WidgetSize::XLarge6x4, 9),
+        ] {
+            assert_eq!(shown(size, "world_clock"), order[..count], "{size:?}");
+        }
+        // 其他風格：本地已經是主時間，不重複；同時區但自己挑的城市照樣列出
+        assert_eq!(
+            shown(WidgetSize::Medium4x2, "classic"),
+            ["台北", "首爾", "溫哥華", "新加坡"]
+        );
+    }
+
+    /// 只選一兩座或全部移除：每種尺寸都還有本地或所選城市的時間。
+    #[test]
+    fn a_short_or_empty_list_still_makes_a_card() {
+        for list in [
+            "",
+            "mumbai",
+            "taipei",
+            "oslo,taipei",
+            "oslo,rome,seoul,chicago",
+        ] {
+            for size in ALL_SIZES {
+                for (style, _) in STYLES {
+                    let config = format!("clock_display_style = {style}\ncities = {list}");
+                    let node = clock(&config).render(size, env(NOW_MS, 480));
+                    let dial = node
+                        .to_flat_nodes()
+                        .iter()
+                        .any(|n| matches!(n.kind, FlatNodeKind::AnalogClock { .. }));
+                    assert!(
+                        dial || visible_texts(&node).join("|").contains(":56")
+                            || visible_texts(&node).join("|").contains(":26")
+                            || visible_texts(&node).contains(&"56".to_string()),
+                        "{list} {style} {size:?}"
+                    );
+                }
+            }
+        }
+        // 加德滿都與台北差 2 小時 15 分
+        let all = texts(
+            "clock_display_style = world_clock\ncities = kathmandu",
+            WidgetSize::Medium4x2,
+            env(NOW_MS, 480),
+        );
+        assert!(all.contains(&"−2 時 15 分".to_string()), "{all:?}");
     }
 
     /// 日出日落只在時區有對應城市時顯示，而且一定寫出是哪個城市。
@@ -1225,25 +1572,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(shown(480), ["台北日出", "台北日落"], "{style}");
-            // UTC+5:45（加德滿都）不在城市表內
+            // UTC+5:45 沒有代表的城市
             assert!(shown(345).is_empty(), "{style}");
-        }
-    }
-
-    /// 澳洲的夏令時間跨過新年。
-    #[test]
-    fn sydney_is_on_summer_time_over_the_new_year() {
-        let sydney = &MORE_CITIES[0];
-        for (month, day, hours) in [
-            (1, 10, 11),
-            (4, 4, 11),
-            (4, 6, 10),
-            (10, 3, 10),
-            (10, 5, 11),
-        ] {
-            let day = deskkit_sdk::time::days_from_civil(2026, month, day);
-            let now_ms = u64::try_from(day).unwrap() * 86_400_000;
-            assert_eq!(city_offset_at(sydney, now_ms), hours * 60, "{month}/{day}");
         }
     }
 
@@ -1338,30 +1668,6 @@ mod tests {
                 assert!(!all.contains("冬月"), "{style} {size:?}: {all}");
                 assert!(!all.contains("  ·") && !all.contains("·  "), "{all}");
             }
-        }
-    }
-
-    /// 美國各時區在自己當地的 02:00 切換，不跟著東部時間。
-    #[test]
-    fn us_cities_switch_at_their_own_two_oclock() {
-        let zone = |label: &str| {
-            let mut all = CITIES.iter().chain(&MORE_CITIES);
-            *all.find(|c| c.label == label).expect("city")
-        };
-        let at = |month, day, minutes: i64| {
-            let secs = days_from_civil(2026, month, day) * 86_400 + minutes * 60;
-            u64::try_from(secs).unwrap_or(0) * 1_000
-        };
-        for (label, standard) in [("紐約", -300), ("芝加哥", -360), ("舊金山", -480)] {
-            let city = zone(label);
-            let utc = |local: i32, offset: i32| i64::from(local - offset);
-            // 2026-03-08 當地 01:59 → 03:00，2026-11-01 當地 01:59（日光節約）→ 01:00
-            let spring = utc(120, standard);
-            assert_eq!(city_offset_at(&city, at(3, 8, spring - 1)), standard);
-            assert_eq!(city_offset_at(&city, at(3, 8, spring)), standard + 60);
-            let autumn = utc(120, standard + 60);
-            assert_eq!(city_offset_at(&city, at(11, 1, autumn - 1)), standard + 60);
-            assert_eq!(city_offset_at(&city, at(11, 1, autumn)), standard);
         }
     }
 

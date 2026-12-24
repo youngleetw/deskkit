@@ -364,6 +364,8 @@ pub const LIST_ERR_TAG_LONG: &str = "最多 40 個字";
 pub const LIST_ERR_TAG_SEPARATOR: &str = "一次輸入一個，不要包含逗號";
 /// 清單設定錯誤：清單裡已經有了。
 pub const LIST_ERR_DUPLICATE: &str = "清單裡已經有了";
+/// 設定檔裡的城市不在城市表。
+pub const LIST_ERR_CITY: &str = "找不到這座城市";
 /// 啟動器：沒有名稱、也推不出名稱的項目（桌面提示中代替名稱）。
 pub const LAUNCHER_UNNAMED_ITEM: &str = "這個項目";
 /// 啟動器：點了項目但無法開啟（桌面提示主文字；`{name}` 為項目名稱）。

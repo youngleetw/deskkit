@@ -182,6 +182,16 @@ label = "只有數字"
 picture = "digits"
 
 [[config]]
+key = "cities"
+label = "城市"
+description = "依照這裡的順序放上卡片；小卡片只放得下前面兩三座。點城市可以前後移動"
+type = "text"
+default = "taipei,tokyo,san_francisco,singapore,london,new_york,sydney,paris,dubai,new_delhi,chicago,honolulu"
+presentation = "list"
+list = { item = "city", max_items = 16, empty = "還沒有城市" }
+visible_when = { key = "mode", equals = "clock" }
+
+[[config]]
 key = "use_24h"
 label = "24 小時制"
 type = "bool"

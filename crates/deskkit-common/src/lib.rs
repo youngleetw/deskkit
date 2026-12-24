@@ -104,6 +104,9 @@ pub mod launcher;
 /// 清單設定（`presentation = "list"`）的存檔格式與輸入檢查。
 pub mod config_list;
 
+/// 世界時鐘的城市表
+pub mod cities;
+
 /// AI 服務的對照表。
 pub mod ai_providers;
 

@@ -132,6 +132,8 @@ pub enum MenuOwner {
     Account(usize, super::accounts::AccountMenu),
     /// 清單設定的一項 `(小工具索引, 設定鍵, 第幾項)`；項目識別碼見 `list_field`
     ListItem(usize, String, usize),
+    /// 清單設定的「＋ 新增」 `(小工具索引, 設定鍵)`；項目識別碼為要加入的值
+    ListAdd(usize, String),
 }
 
 /// 選單的種類（決定 UI Automation 的角色）。

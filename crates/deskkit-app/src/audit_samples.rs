@@ -1223,6 +1223,20 @@ fn time() -> Vec<AuditSample> {
             .with_config("use_24h", "false")
             .with_config("show_seconds", "true")
             .at(LATE_EVENING_MS, Varies::Config),
+        // 使用者自選城市：很少、剛好幾座，以及名稱與時差都最長的情況
+        config_only("no-cities", &["clock"]).with_config("cities", ""),
+        config_only("one-city", &["clock"]).with_config("cities", "vancouver"),
+        config_only("two-cities", &["clock"]).with_config("cities", "taipei,vancouver"),
+        config_only("four-cities", &["clock"]).with_config("cities", "taipei,seoul,london,vancouver"),
+        config_only("six-cities", &["clock"])
+            .with_config("cities", "seoul,taipei,paris,sydney,chicago,mumbai"),
+        config_only("long-cities", &["clock"])
+            .with_config(
+                "cities",
+                "stockholm,amsterdam,kathmandu,johannesburg,san_francisco,honolulu,ho_chi_minh,barcelona,copenhagen",
+            )
+            .with_config("use_24h", "false")
+            .at(LATE_EVENING_MS, Varies::Config),
         config_only("five-digit-countdown", &["countdown"])
             .with_config("title", "全家人一起環遊世界的約定")
             .with_config("target_date", "2060-10-01"),

@@ -8763,6 +8763,7 @@ fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
 fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     const LAUNCHER: &str = "com.deskkit.launcher";
     const STOCKS: &str = "com.deskkit.stocks";
+    const TIME: &str = "com.deskkit.time";
     let typed =
         |name: &str, text: &str| ManagerPreviewList::Add(name.to_string(), text.to_string());
     let page = (820.0, 760.0);
@@ -8796,6 +8797,10 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         (LAUNCHER, true, None, min, 200.0, light, "launcher_items_text150"),
         (LAUNCHER, true, Some(ManagerPreviewList::Edit(1)), min, 260.0, dark, "launcher_edit_text150"),
         (STOCKS, false, None, min, 160.0, light, "stocks_full_text150"),
+        (TIME, false, None, page, 330.0, light, "cities_light"),
+        (TIME, false, None, page, 330.0, dark, "cities_dark"),
+        (TIME, false, Some(typed("", "")), page, 330.0, light, "cities_add_light"),
+        (TIME, false, Some(typed("", "")), page, 330.0, dark, "cities_add_dark"),
     ];
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (id, pinned, list, window, scroll, theme, name) in rows {
@@ -8807,6 +8812,11 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         if theme == ThemeMode::HighContrast {
             input.system_high_contrast = true;
             input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+        }
+        if id == TIME {
+            let values = &mut input.widgets[idx].config_values;
+            values.insert("mode".to_string(), "clock".to_string());
+            values.insert("clock_display_style".to_string(), "world_clock".to_string());
         }
         // 放滿的清單：啟動器 32 項、股市 12 個代號
         let full = name.contains("_full_");

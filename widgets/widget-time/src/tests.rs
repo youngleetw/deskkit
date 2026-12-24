@@ -88,6 +88,7 @@ fn each_mode_shows_only_its_own_settings() {
         [
             "mode",
             "clock_display_style",
+            "cities",
             "use_24h",
             "show_seconds",
             "clock_show_lunar"

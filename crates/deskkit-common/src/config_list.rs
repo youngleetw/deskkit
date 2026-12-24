@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ConfigFieldType, ConfigTier, ManifestError, WidgetConfigField, launcher, ui_copy};
+use crate::{
+    ConfigFieldType, ConfigTier, ManifestError, WidgetConfigField, cities, launcher, ui_copy,
+};
 
 /// 一份清單最多可宣告的項目數。
 pub const MAX_LIST_ITEMS: usize = 32;
@@ -36,6 +38,8 @@ pub enum ListItemKind {
     Symbol,
     /// 可開啟的項目：名稱與目標（網址、App、資料夾或檔案），存成 `名稱 | 目標`
     Link,
+    /// 世界時鐘的城市：存識別碼，從 [`crate::cities`] 的城市表選擇，不能自由輸入
+    City,
 }
 
 impl ListItemKind {
@@ -126,6 +130,7 @@ fn split_joined(kind: ListItemKind, raw: &str) -> Vec<String> {
     for part in raw.split(is_separator) {
         let item = match kind {
             ListItemKind::Symbol => part.trim().to_ascii_uppercase(),
+            ListItemKind::City => part.trim().to_ascii_lowercase(),
             ListItemKind::Tag | ListItemKind::Link => part.trim().to_string(),
         };
         if !item.is_empty() && !items.contains(&item) {
@@ -215,6 +220,15 @@ pub fn check_item(
                 Ok(symbol)
             }
         }
+        ListItemKind::City => {
+            if cities::find(text).is_none() {
+                Err(ui_copy::LIST_ERR_CITY)
+            } else if others.iter().any(|o| o == text) {
+                Err(ui_copy::LIST_ERR_DUPLICATE)
+            } else {
+                Ok(text.to_string())
+            }
+        }
         ListItemKind::Tag => {
             if text.is_empty() {
                 Err(ui_copy::LIST_ERR_TAG_EMPTY)
@@ -240,6 +254,9 @@ pub fn stored_item_error(kind: ListItemKind, item: &str) -> Option<&'static str>
             Err(e) => Some(e.message_zh()),
         },
         ListItemKind::Symbol => (!is_symbol(item)).then_some(ui_copy::LIST_ERR_SYMBOL),
+        ListItemKind::City => cities::find(item)
+            .is_none()
+            .then_some(ui_copy::LIST_ERR_CITY),
         ListItemKind::Tag => None,
     }
 }
@@ -397,6 +414,26 @@ mod tests {
         // 刻意清空就是空的，不會變回預設值
         let cleared = BTreeMap::from([("symbols".to_string(), String::new())]);
         assert_eq!(read_items(field, spec, &cleared).len(), 0);
+    }
+
+    #[test]
+    fn world_clock_cities_are_stored_by_id_in_the_chosen_order() {
+        let m = official("widget-time");
+        let (field, spec) = list_field(&m);
+        assert_eq!(spec.item, ListItemKind::City);
+        // 預設清單全部找得到，而且還留有新增的位置
+        let items = read_items(field, spec, &BTreeMap::new());
+        assert!(items.len() < spec.max_items);
+        for item in &items {
+            assert_eq!(stored_item_error(spec.item, item), None, "{item}");
+        }
+        let old = BTreeMap::from([(field.key.clone(), "seoul, Paris,atlantis,seoul".to_string())]);
+        let items = read_items(field, spec, &old);
+        assert_eq!(items, ["seoul", "paris", "atlantis"]);
+        assert!(stored_item_error(spec.item, &items[2]).is_some());
+        assert_eq!(check_item(spec.item, &items, "", "oslo"), Ok("oslo".into()));
+        assert!(check_item(spec.item, &items, "", "paris").is_err());
+        assert!(check_item(spec.item, &items, "", "台北").is_err());
     }
 
     #[test]

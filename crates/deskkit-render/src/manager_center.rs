@@ -5122,6 +5122,7 @@ impl WindowRuntime<'_, '_> {
             MenuOwner::ListItem(w_idx, key, index) => {
                 self.list_menu_picked(hwnd, (w_idx, &key, index), id);
             }
+            MenuOwner::ListAdd(w_idx, key) => self.list_add_picked(hwnd, w_idx, &key, id),
             MenuOwner::ConfigChoice(w_idx, key) => {
                 let option = self
                     .ui
