@@ -1620,8 +1620,21 @@ pub(crate) fn audit_primitives_with_padding(
                 ),
             });
         } else if padding_dip > 0.0 {
-            let over_right = prim.x + prim.width - (width_dip - padding_dip);
-            let over_bottom = prim.y + prim.height - (height_dip - padding_dip);
+            // 更新按鈕的點擊範圍刻意超出內距，圖形本身仍對齊
+            let (bleed_x, bleed_y) = match &prim.kind {
+                PrimitiveKind::Button { icon, label, .. }
+                    if label.is_empty()
+                        && matches!(
+                            crate::icons::button_style(icon.as_deref()).1,
+                            ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
+                        ) =>
+                {
+                    QUIET_BUTTON_BLEED
+                }
+                _ => (0.0, 0.0),
+            };
+            let over_right = prim.x + prim.width - (width_dip - padding_dip) - bleed_x;
+            let over_bottom = prim.y + prim.height - (height_dip - padding_dip) - bleed_y;
             // 1 DIP 以內視為捨入誤差
             if over_right > 1.0 || over_bottom > 1.0 {
                 issues.push(LayoutIssue {

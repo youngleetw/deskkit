@@ -9927,6 +9927,18 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             "opened_1200",
             opened("system-monitor", Some("memory"), in_window(1200.0, 750.0)),
         ),
+        // 七種尺寸都支援的內容，與最窄的一種尺寸
+        (
+            "opened_sizes_1200",
+            opened("power", Some("single-device"), in_window(1200.0, 1000.0)),
+        ),
+        (
+            "narrow_1000",
+            sized(
+                WidgetSize::Narrow1x2,
+                category("all", in_window(1000.0, 720.0)),
+            ),
+        ),
         ("all_1000", category("all", in_window(1000.0, 720.0))),
         ("system_820", category("system", in_window(820.0, 580.0))),
         (

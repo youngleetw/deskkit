@@ -623,9 +623,9 @@ fn placed_instance(ui: &ManagerUiState, content: &ShelfContent) -> Option<usize>
 }
 
 /// 尺寸選擇一段的寬度：每段是照比例畫的卡片外形，名稱由螢幕閱讀器朗讀。
-const SIZE_SEG_W: f32 = 32.0;
+const SIZE_SEG_W: f32 = 34.0;
 /// 尺寸選擇的外形中一格的邊長。
-const SIZE_CELL: f32 = 3.6;
+const SIZE_CELL: f32 = 4.2;
 /// 搜尋欄與尺寸選擇的距離。
 const HEADER_CONTROL_GAP: f32 = 12.0;
 /// 打開一種內容時，前往設定頁的按鈕文字。

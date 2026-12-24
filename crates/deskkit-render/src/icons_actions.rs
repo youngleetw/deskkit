@@ -104,6 +104,31 @@ impl<'a> IconPen<'a> {
         start_deg: f32,
         end_deg: f32,
     ) -> Result<(), RenderError> {
+        // SAFETY: 由呼叫端保證位於有效繪製階段。
+        unsafe { self.stroke_arc(radius, start_deg, end_deg, None) }
+    }
+
+    /// 圓弧加上弧端的箭頭（兩臂長 `arm`，向左與向上）。
+    ///
+    /// 同一個幾何一次畫完：半透明的顏色在交接處才不會疊出亮點。
+    unsafe fn arc_arrow(
+        &self,
+        radius: f32,
+        start_deg: f32,
+        end_deg: f32,
+        arm: f32,
+    ) -> Result<(), RenderError> {
+        // SAFETY: 由呼叫端保證位於有效繪製階段。
+        unsafe { self.stroke_arc(radius, start_deg, end_deg, Some(arm)) }
+    }
+
+    unsafe fn stroke_arc(
+        &self,
+        radius: f32,
+        start_deg: f32,
+        end_deg: f32,
+        arrow: Option<f32>,
+    ) -> Result<(), RenderError> {
         let rad = self.r * radius;
         let at = |deg: f32| Vector2 {
             X: self.cx + rad * deg.to_radians().cos(),
@@ -135,6 +160,23 @@ impl<'a> IconPen<'a> {
                 },
             });
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if let Some(arm) = arrow {
+                let tip = at(end_deg);
+                let arm = self.r * arm;
+                sink.BeginFigure(
+                    Vector2 {
+                        X: tip.X - arm,
+                        Y: tip.Y,
+                    },
+                    D2D1_FIGURE_BEGIN_HOLLOW,
+                );
+                sink.AddLine(tip);
+                sink.AddLine(Vector2 {
+                    X: tip.X,
+                    Y: tip.Y - arm,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
             sink.Close()
                 .map_err(|e| classify_dx_error("icon arc close", &e))?;
             self.ctx
@@ -225,12 +267,8 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 pen.line(-0.18, 0.46, 0.60, -0.42);
             }
             "refresh" => {
-                // Apple SF Symbols arrow.clockwise：290° 順時針圓弧 + 弧端無縫銜接的俐落 V 形箭頭
-                pen.arc(0.68, 30.0, 315.0)?;
-                let tip_x = 0.68 * (315.0_f32).to_radians().cos();
-                let tip_y = 0.68 * (315.0_f32).to_radians().sin();
-                pen.line(tip_x - 0.34, tip_y + 0.04, tip_x + 0.04, tip_y + 0.02);
-                pen.line(tip_x + 0.02, tip_y - 0.34, tip_x + 0.04, tip_y + 0.02);
+                // Apple SF Symbols arrow.clockwise：順時針圓弧 + 弧端的 V 形箭頭
+                pen.arc_arrow(0.68, 30.0, 315.0, 0.42)?;
             }
             "lock" => {
                 pen.round_rect(-0.58, -0.08, 0.58, 0.80, 0.20, true);

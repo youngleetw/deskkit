@@ -583,12 +583,6 @@ impl Notice {
 
     /// 與有資料時相同的骨架：標題、空的圓環與說明，沒有任何數值。
     pub fn card(self, data: &PowerData, size: WidgetSize) -> Card {
-        let ring = || UiNode::RingGauge {
-            label: String::new(),
-            ratio: 0.0,
-            value_text: String::new(),
-            color: SemanticColor::Tertiary,
-        };
         let lines = |align: &str, headline_dip: f32| {
             let mut lines = vec![label(
                 format!("{align}{}", self.headline),
@@ -614,7 +608,7 @@ impl Notice {
             row(
                 gap,
                 vec![
-                    ring().with_width(ring_dip),
+                    empty_ring().with_width(ring_dip),
                     column(4.0, info).with_flex_share(1.0),
                 ],
             )
@@ -622,90 +616,94 @@ impl Notice {
         match size {
             WidgetSize::Small2x2 => Card::new(CARD_GAP_TIGHT_DIP)
                 .fixed(refresh_header(data, TITLE))
-                .rings(row(0.0, vec![ring()]), 86.0)
+                .rings(row(0.0, vec![empty_ring()]), 86.0)
                 .fixed(column(0.0, lines("[center]", FONT_BODY_MIN_DIP))),
-            WidgetSize::Narrow1x2 => {
-                // 一行放得下四個字：較長的主文字改用短句
-                let short: Vec<UiNode> = if self.short.is_empty() {
-                    wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 52.0)
-                } else {
-                    self.short.iter().map(ToString::to_string).collect()
-                }
-                .into_iter()
-                .map(|line| {
-                    label(
-                        format!("[center]{line}"),
-                        FONT_SECONDARY_MIN_DIP,
-                        500,
-                        SemanticColor::Secondary,
-                    )
-                })
-                .collect();
-                Card::slim(CARD_GAP_TIGHT_DIP)
-                    .space(1.0)
-                    .fixed(row(0.0, vec![ring().with_width(SLIM_RING_DIP)]))
-                    .fixed(column(0.0, short))
-                    .space(1.0)
-            }
-            WidgetSize::Short2x1 => Card::slim(0.0)
-                .space(1.0)
-                .fixed(row(
-                    10.0,
-                    vec![
-                        ring().with_width(44.0),
-                        column(
-                            0.0,
-                            wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0)
-                                .into_iter()
-                                .map(|line| {
-                                    label(
-                                        line,
-                                        FONT_SECONDARY_MIN_DIP,
-                                        500,
-                                        SemanticColor::Secondary,
-                                    )
-                                })
-                                .collect(),
-                        )
-                        .with_flex_share(1.0),
-                    ],
-                ))
-                .space(1.0),
-            WidgetSize::Tall2x4 => {
-                let text = |line: &str, size_dip: f32, weight: u16| {
-                    label(
-                        format!("[center]{line}"),
-                        size_dip,
-                        weight,
-                        SemanticColor::Secondary,
-                    )
-                };
-                let mut lines: Vec<UiNode> =
-                    wrap_name_anywhere(&self.headline, FONT_BODY_MIN_DIP, 128.0)
-                        .iter()
-                        .map(|line| text(line, FONT_BODY_MIN_DIP, 500))
-                        .collect();
-                lines.extend(
-                    self.details
-                        .iter()
-                        .map(|line| text(line, FONT_SECONDARY_MIN_DIP, 400)),
-                );
-                Card::new(CARD_GAP_TIGHT_DIP)
-                    .fixed(refresh_header(data, TITLE))
-                    .space(24.0)
-                    .rings(row(0.0, vec![ring()]), 128.0)
-                    .space(8.0)
-                    .fixed(column(2.0, lines))
-                    .space(40.0)
-            }
+            WidgetSize::Narrow1x2 => self.narrow_card(),
+            WidgetSize::Short2x1 => self.short_card(),
+            WidgetSize::Tall2x4 => self.tall_card(data),
             WidgetSize::Medium4x2 => Card::new(0.0).rings(beside(128.0, 18.0), 128.0),
             WidgetSize::Large4x4 => Card::new(CARD_GAP_TIGHT_DIP)
                 .fixed(refresh_header(data, TITLE))
                 .space(8.0)
-                .rings(row(0.0, vec![ring()]), 195.0)
+                .rings(row(0.0, vec![empty_ring()]), 195.0)
                 .space(12.0)
                 .fixed(column(2.0, lines("[center]", 15.0))),
             WidgetSize::XLarge6x4 => Card::new(0.0).rings(beside(232.0, 28.0), 304.0),
         }
     }
+
+    fn narrow_card(&self) -> Card {
+        // 一行放得下四個字：較長的主文字改用短句
+        let short = if self.short.is_empty() {
+            wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 52.0)
+        } else {
+            self.short.iter().map(ToString::to_string).collect()
+        };
+        Card::slim(CARD_GAP_TIGHT_DIP)
+            .space(1.0)
+            .fixed(row(0.0, vec![empty_ring().with_width(SLIM_RING_DIP)]))
+            .fixed(notice_lines(&short, "[center]", FONT_SECONDARY_MIN_DIP))
+            .space(1.0)
+    }
+
+    fn short_card(&self) -> Card {
+        let lines = wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0);
+        Card::slim(0.0)
+            .space(1.0)
+            .fixed(row(
+                10.0,
+                vec![
+                    empty_ring().with_width(44.0),
+                    notice_lines(&lines, "", FONT_SECONDARY_MIN_DIP).with_flex_share(1.0),
+                ],
+            ))
+            .space(1.0)
+    }
+
+    fn tall_card(&self, data: &PowerData) -> Card {
+        let headline = wrap_name_anywhere(&self.headline, FONT_BODY_MIN_DIP, 128.0);
+        let details = self.details.iter().map(|line| {
+            label(
+                format!("[center]{line}"),
+                FONT_SECONDARY_MIN_DIP,
+                400,
+                SemanticColor::Secondary,
+            )
+        });
+        Card::new(CARD_GAP_TIGHT_DIP)
+            .fixed(refresh_header(data, TITLE))
+            .space(24.0)
+            .rings(row(0.0, vec![empty_ring()]), 128.0)
+            .space(8.0)
+            .fixed(column(
+                2.0,
+                std::iter::once(notice_lines(&headline, "[center]", FONT_BODY_MIN_DIP))
+                    .chain(details)
+                    .collect(),
+            ))
+            .space(40.0)
+    }
+}
+
+/// 沒有資料時的空圓環。
+fn empty_ring() -> UiNode {
+    UiNode::RingGauge {
+        label: String::new(),
+        ratio: 0.0,
+        value_text: String::new(),
+        color: SemanticColor::Tertiary,
+    }
+}
+
+/// 已經換好行的主文字。
+fn notice_lines(lines: &[String], align: &str, size_dip: f32) -> UiNode {
+    let line = |line: &String| {
+        label(
+            format!("{align}{line}"),
+            size_dip,
+            500,
+            SemanticColor::Secondary,
+        )
+    };
+    column(0.0, lines.iter().map(line).collect())
 }

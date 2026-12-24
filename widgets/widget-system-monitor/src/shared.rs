@@ -370,30 +370,17 @@ pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'
         ),
     };
     match (size, blank) {
-        (
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4,
-            Blank::Ring(_),
-        ) => card(
+        (WidgetSize::Narrow1x2 | WidgetSize::Short2x1 | WidgetSize::Tall2x4, _) => {
+            empty_card(WidgetSize::Small2x2, heading, message, blank)
+        }
+        (WidgetSize::Small2x2, Blank::Ring(_)) => card(
             4.0,
             vec![title(heading), graphic, says("[center]", TITLE_SIZE)],
         ),
-        (
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4,
-            Blank::Rings(names),
-        ) => empty_card(size, heading, message, Blank::Tracks(names)),
-        (
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4,
-            Blank::Tracks(names),
-        ) => {
+        (WidgetSize::Small2x2, Blank::Rings(names)) => {
+            empty_card(size, heading, message, Blank::Tracks(names))
+        }
+        (WidgetSize::Small2x2, Blank::Tracks(names)) => {
             let mut children = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
             children.extend(names.iter().take(3).map(track));
             card(4.0, children)
@@ -419,13 +406,9 @@ pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'
                 stack(0.0, vec![graphic]),
             ],
         ),
-        (
-            WidgetSize::Small2x2
-            | WidgetSize::Narrow1x2
-            | WidgetSize::Short2x1
-            | WidgetSize::Tall2x4,
-            Blank::Chart(_),
-        ) => card(4.0, vec![title(heading), says("", MESSAGE_SIZE), graphic]),
+        (WidgetSize::Small2x2, Blank::Chart(_)) => {
+            card(4.0, vec![title(heading), says("", MESSAGE_SIZE), graphic])
+        }
         (WidgetSize::Medium4x2, _) => split_card(
             18.0,
             vec![

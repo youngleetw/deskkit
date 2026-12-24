@@ -252,7 +252,7 @@ fn short_card(data: &PowerData, dev: &Device, style: Style) -> Card {
     let card = Card::slim(0.0).space(1.0);
     match style {
         Style::Ring => {
-            let mut value = vec![data.percent_node(dev, dev.percent_size(22.0, 78.0))];
+            let mut value = vec![data.percent_node(dev, dev.percent_size(22.0, 72.0))];
             if dev.charging {
                 value.push(bolt(FONT_BODY_MIN_DIP));
             }
@@ -286,7 +286,14 @@ fn tall_card(data: &PowerData, dev: &Device, style: Style) -> Card {
     let mut name = wrap_name_anywhere(&dev.name, FONT_BODY_MIN_DIP, 104.0).into_iter();
     let mut title = vec![refresh_header(data, name.next().unwrap_or_default())];
     title.extend(name.map(|line| header(line, None)));
-    let facts = facts(data, dev);
+    let mut facts = facts(data, dev);
+    for (name, ..) in &mut facts {
+        // 一列只有 128 DIP：名稱縮短，時間才完整
+        if *name == REMAINING {
+            *name = "剩餘";
+        }
+    }
+    let hero = dev.percent_size(if dev.charging { 40.0 } else { 48.0 }, 128.0);
     let card = Card::new(CARD_GAP_TIGHT_DIP).fixed(column(0.0, title));
     match style {
         Style::Ring => card
@@ -296,7 +303,7 @@ fn tall_card(data: &PowerData, dev: &Device, style: Style) -> Card {
             .fixed(fact_list(facts, 4.0)),
         Style::Bar => card
             .space(16.0)
-            .fixed(hero_number(dev, dev.percent_size(48.0, 128.0)))
+            .fixed(hero_number(dev, hero))
             .space(4.0)
             .fixed(data.bar(dev))
             .space(24.0)
@@ -471,6 +478,8 @@ fn medium_details(data: &PowerData, dev: &Device) -> Vec<UiNode> {
     lines
 }
 
+const REMAINING: &str = "剩餘時間";
+
 /// 詳細資訊（名稱、內容、內容顏色）；系統沒有提供的項目不列出。
 fn facts(data: &PowerData, dev: &Device) -> Vec<(&'static str, String, SemanticColor)> {
     let primary = SemanticColor::Primary;
@@ -484,7 +493,7 @@ fn facts(data: &PowerData, dev: &Device) -> Vec<(&'static str, String, SemanticC
     let mut list = vec![("狀態", state.to_string(), state_color)];
     if let Some(host) = dev.host {
         if let Some(mins) = host.remaining_mins.filter(|_| !dev.charging) {
-            list.push(("剩餘時間", duration_text(mins), primary));
+            list.push((REMAINING, duration_text(mins), primary));
         }
         if let Some(pct) = host.health_pct {
             list.push(("電池健康度", format!("{pct}%"), primary));
