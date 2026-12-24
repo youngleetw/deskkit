@@ -166,3 +166,18 @@ fn presets_accept_loose_input() {
     assert_eq!(parse_presets(""), DEFAULT_PRESETS);
     assert_eq!(parse_presets("1,2,3,4,5,6,7,8").len(), 6);
 }
+
+/// 狀態裡沒有記下當天最長的一次時，由最近的紀錄得出；別天的紀錄不算。
+#[test]
+fn todays_longest_run_falls_back_to_the_recent_ones() {
+    const NOW: u64 = 1_766_642_400_000;
+    let day = CLOCK.day_of(NOW);
+    let mut c = Countdown::default();
+    let yesterday = NOW - 86_400_000;
+    let recents = format!("600@{NOW},1500@{NOW},5400@{yesterday}");
+    assert!(c.restore(&format!("v1;1500;0;1500;0;{recents};1500")));
+    assert_eq!(c.longest_on(day, &CLOCK), 1_500);
+    assert!(c.restore(&format!("v1;1500;0;1500;0;{recents};1500;{day}:3000")));
+    assert_eq!(c.longest_on(day, &CLOCK), 3_000);
+    assert_eq!(c.longest_on(day + 1, &CLOCK), 0);
+}

@@ -1278,8 +1278,26 @@ fn focus() -> Vec<AuditSample> {
         DEMO_NOW_MS / 1_000,
         cloud.join(";")
     ));
+    // 前幾天陸續完成幾項：最近 7 天的長條
+    let day_ms = 24 * 60 * MINUTE_MS;
+    let open: Vec<String> = TITLES.iter().map(|title| format!("[ ] {title}")).collect();
+    let done = [
+        (5, "toggle:0"),
+        (3, "toggle:1"),
+        (3, "toggle:2"),
+        (1, "toggle:3"),
+    ];
+    let week = done.into_iter().fold(
+        AuditSample::new("done-this-week", &[]).push(open.join("\n")),
+        |sample, (days_ago, id)| {
+            sample
+                .step(Step::Wakeup(DEMO_NOW_MS - days_ago * day_ms))
+                .step(Step::Action(id))
+        },
+    );
     // 「清單」「雙欄」「焦點」各畫一次（`style_matrix` 交叉 `todo_layout`）
     vec![
+        week,
         AuditSample::new("three-todos", &[]).push(notes[..3].join("\n")),
         AuditSample::new("all-done", &[]).push("[x] 預約牙醫\n[x] 買牛奶"),
         AuditSample::new("empty-list", &[]).push(""),

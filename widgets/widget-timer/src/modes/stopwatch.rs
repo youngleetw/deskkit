@@ -23,6 +23,9 @@ const MAX_LAPS: usize = 99;
 /// 碼錶最長走到 99:59:59，之後停住。
 const MAX_MS: u64 = 360_000_000 - 1;
 
+/// 還沒有分段時的說明。
+const LAP_HINT: &str = "按旗子記下時間";
+
 /// 已經按下、等著下一次喚醒定時間的動作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -197,22 +200,10 @@ impl Stopwatch {
     fn face(&self, size: WidgetSize) -> Face {
         let elapsed = self.elapsed_ms();
         let idle = !self.running && !self.can_reset();
-        let current = clock_text(secs(self.current_ms()));
-        let count = self.laps.len();
-        let last = count.checked_sub(1).map(|i| tenth_text(self.split_ms(i)));
-        let last = last.map(|t| format!("上一段 {t}")).unwrap_or_default();
         let status = if idle {
             "按 ▶ 開始".to_string()
-        } else if !self.running {
-            format!("共 {count} 段")
-        } else if size == WidgetSize::Large4x4 {
-            let gap = if last.is_empty() { "" } else { " · " };
-            format!("這一段 {current}{gap}{last}")
-        } else if size.is_slim() && elapsed >= 3_600_000 {
-            // 這時每分鐘才更新一次，不寫會變舊的秒數
-            format!("共 {count} 段")
         } else {
-            format!("{} · {current}", count + 1)
+            self.status(size)
         };
         Face {
             style: Style::Number,
@@ -221,7 +212,12 @@ impl Stopwatch {
             } else {
                 "已暫停"
             },
-            tag: if idle { String::new() } else { status.clone() },
+            // 還沒有分段時「這一段」就是全部的時間，不再寫一次
+            tag: if self.laps.is_empty() {
+                String::new()
+            } else {
+                status.clone()
+            },
             secs: secs(elapsed),
             tenth: (!self.running && !idle).then(|| u8::try_from(elapsed / 100 % 10).unwrap_or(0)),
             ratio: None,
@@ -233,7 +229,7 @@ impl Stopwatch {
                 "已暫停"
             },
             status,
-            second: last,
+            second: String::new(),
             length: String::new(),
             running: self.running,
             can_reset: self.can_reset(),
@@ -246,29 +242,61 @@ impl Stopwatch {
         }
     }
 
+    /// 目前這一段的長度；停下來時寫到十分之一秒。
+    fn current_text(&self) -> String {
+        let current = self.current_ms();
+        if self.running {
+            clock_text(secs(current))
+        } else {
+            tenth_text(current)
+        }
+    }
+
+    /// 狀態行：只寫卡片上別處看不到的事。
+    fn status(&self, size: WidgetSize) -> String {
+        let count = self.laps.len();
+        let slim_hour = size.is_slim() && self.elapsed_ms() >= 3_600_000;
+        if count == 0 {
+            return match size {
+                WidgetSize::Medium4x2 if self.running => LAP_HINT,
+                _ if self.running => "計時中",
+                _ => "還沒有分段",
+            }
+            .to_string();
+        }
+        match size {
+            // 旁邊兩列就是這一段與上一段
+            WidgetSize::Medium4x2 => format!("共 {count} 段"),
+            // 明細區已經有段數與每一段的長度
+            WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => {
+                format!("這一段 {}", self.current_text())
+            }
+            // 超過一小時的窄卡片每分鐘才更新一次，不寫會變舊的秒數
+            _ if !self.running || slim_hour => format!("共 {count} 段"),
+            _ => format!("{} · {}", count + 1, self.current_text()),
+        }
+    }
+
     /// 依尺寸排版；碼錶沒有總長，兩種風格都是大數字。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
-        self.face(size).render(size, |c| match size {
+        let face = self.face(size);
+        if self.laps.is_empty() && matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            // 還沒有分段可列：時間放大，用滿整張卡片
+            return face.render_hero(size);
+        }
+        face.render(size, |c| match size {
             WidgetSize::Medium4x2 => {
-                let count = self.laps.len();
-                let current = if self.running || self.can_reset() {
-                    clock_text(secs(self.current_ms()))
-                } else {
-                    String::new()
+                let Some(last) = self.laps.len().checked_sub(1) else {
+                    return;
                 };
-                let last = count
-                    .checked_sub(1)
-                    .map(|i| tenth_text(self.split_ms(i)))
-                    .unwrap_or_default();
+                let last = tenth_text(self.split_ms(last));
                 for (y, name, text, color) in [
-                    (46.0, "這一段", current, SemanticColor::Primary),
+                    (46.0, "這一段", self.current_text(), SemanticColor::Primary),
                     (68.0, "上一段", last, SemanticColor::Secondary),
                 ] {
-                    if !text.is_empty() {
-                        let cells = vec![note(name), UiNode::Spacer, value(text, 13.0, 500, color)];
-                        c.put(Rect::new(148.0, y, 156.0, 20.0), row(6.0, cells));
-                    }
+                    let cells = vec![note(name), UiNode::Spacer, value(text, 13.0, 500, color)];
+                    c.put(Rect::new(148.0, y, 156.0, 20.0), row(6.0, cells));
                 }
             }
             WidgetSize::Tall2x4 => self.lap_rows(c, (0.0, 172.0, 128.0), 3, 22.0, false),
@@ -312,7 +340,7 @@ impl Stopwatch {
         let mut top = y + 21.0;
         if laps == 0 {
             let text = label(
-                "按旗子記下時間",
+                LAP_HINT,
                 FONT_SECONDARY_MIN_DIP,
                 500,
                 SemanticColor::Tertiary,
