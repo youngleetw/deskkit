@@ -13,6 +13,9 @@ use crate::canvas::{Canvas, Rect};
 use crate::sections::strut;
 use crate::shared::{Style, clock_text, column, label, row, value};
 
+/// 畫得出來的最大字級 (DIP)。
+const HERO_DIP: f32 = 96.0;
+
 /// 一個尺寸的按鍵矩形（內容座標）；沒有的鍵為 `None`。
 #[derive(Debug, Clone, Copy)]
 pub struct Keys {
@@ -169,6 +172,34 @@ impl Face {
         detail(&mut c);
         self.place_keys(&mut c, &keys(size));
         let (width, height, padding) = content_area(size);
+        c.into_root(width, height, padding)
+    }
+
+    /// 4×4、6×4 沒有明細可列時：時間放大，用滿按鍵以上的空間；按鍵的位置與 [`Self::render`] 相同。
+    #[must_use]
+    pub fn render_hero(&self, size: WidgetSize) -> UiNode {
+        let mut c = Canvas::default();
+        let (width, height, padding) = content_area(size);
+        let wide = size == WidgetSize::XLarge6x4;
+        let (font, long_font) = match self.secs {
+            // `99:59:59.9` 在 4×4 只放得下 72
+            36_000.. if !wide => (72.0, 72.0),
+            _ if wide => (HERO_DIP, HERO_DIP),
+            _ => (HERO_DIP, 76.0),
+        };
+        c.put(Rect::new(0.0, 0.0, width, 21.0), heading_title(self.title));
+        // 6×4 的按鍵在左下角：時間也靠左對齊
+        c.put(
+            Rect::new(0.0, 64.0, width, 132.0),
+            self.big_time(font, long_font, !wide),
+        );
+        let status = if wide {
+            note(self.status.clone())
+        } else {
+            centered_note(self.status.clone())
+        };
+        c.put(Rect::new(0.0, 204.0, width, 17.0), status);
+        self.place_keys(&mut c, &keys(size));
         c.into_root(width, height, padding)
     }
 
@@ -481,6 +512,19 @@ impl Face {
                 self.ring(30.0, 24.0, 10.0, ratio),
             );
         } else {
+            if self.ratio.is_none() {
+                // 碼錶沒有「−」「＋」：時間與狀態放大，置中在標題與按鍵之間
+                let long = if self.secs >= 36_000 { 32.0 } else { 36.0 };
+                c.put(
+                    Rect::new(0.0, 98.0, 140.0, 66.0),
+                    self.big_time(48.0, long, true),
+                );
+                c.put(
+                    Rect::new(0.0, 166.0, 140.0, 17.0),
+                    centered_note(self.status.clone()),
+                );
+                return;
+            }
             c.put(
                 Rect::new(0.0, 48.0, 140.0, 56.0),
                 self.big_time(40.0, 30.0, true),

@@ -404,6 +404,13 @@ impl Countdown {
         let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
     }
 
+    /// `day` 當天最長的一次（秒）；沒有另外記下時由最近的紀錄得出。
+    fn longest_on(&self, day: i64, clock: &Clock) -> u32 {
+        let noted = (self.longest.0 == day).then_some(self.longest.1);
+        let recent = self.recent.iter().filter(|r| clock.day_of(r.end_ms) == day);
+        recent.map(|r| r.secs).chain(noted).max().unwrap_or(0)
+    }
+
     fn ends_text(&self, clock: &Clock) -> Option<String> {
         Some(format!("{} 結束", clock.time_text(self.end_ms?)?))
     }
@@ -516,11 +523,7 @@ impl Countdown {
                 rule(c, 172.0, 248.0, 308.0);
                 let day = clock.today().unwrap_or(0);
                 let today = self.log.on(day);
-                let longest = if self.longest.0 == day {
-                    self.longest.1
-                } else {
-                    0
-                };
+                let longest = self.longest_on(day, clock);
                 let items = [
                     (today.count.to_string(), "今天次數"),
                     (minutes_text(today.minutes), "今天總長"),
