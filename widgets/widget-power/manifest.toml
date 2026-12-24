@@ -79,6 +79,7 @@ label = "顯示哪部裝置"
 type = "choice"
 default = "auto_lowest"
 presentation = "dropdown"
+options_from = "power.devices"
 visible_when = { key = "mode", equals = "single-device" }
 
 [[config.options]]
@@ -88,26 +89,30 @@ label = "電量最低的裝置"
 [[config.options]]
 value = "host"
 label = "本機電池"
+legacy = true
 
 [[config.options]]
 value = "slot_1"
-label = "無線裝置 #1"
+label = "第 1 台無線裝置"
+legacy = true
 
 [[config.options]]
 value = "slot_2"
-label = "無線裝置 #2"
+label = "第 2 台無線裝置"
+legacy = true
 
 [[config.options]]
 value = "slot_3"
-label = "無線裝置 #3"
+label = "第 3 台無線裝置"
+legacy = true
 
 [[config]]
 key = "device_keyword"
 label = "依名稱指定裝置"
-description = "例如 AirPods；留空時依上方的選擇"
+description = "舊版的設定，讀取時併入「顯示哪部裝置」"
 type = "text"
 default = ""
-visible_when = { key = "mode", equals = "single-device" }
+tier = "internal"
 
 [[config]]
 key = "single_device_display_style"

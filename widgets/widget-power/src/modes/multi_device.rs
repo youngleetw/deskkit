@@ -75,6 +75,7 @@ pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
             headline: "沒有選擇裝置".to_string(),
             short: &["沒有選擇", "裝置"],
             details: &["請在設定中開啟", "要顯示的裝置"],
+            title: None,
         }
         .card(data, size),
         [] => Notice::no_devices().card(data, size),
@@ -421,8 +422,8 @@ fn small_list(data: &PowerData, devices: &[Device]) -> Card {
     let names: Vec<Vec<String>> = shown
         .iter()
         .map(|d| {
-            if d.age_mins.is_some() {
-                // 下一行要寫時間，名稱只有一行
+            if d.age_mins.is_some() || d.parts.is_some() {
+                // 下一行要寫時間或左右耳與充電盒，名稱只有一行
                 vec![d.name.clone()]
             } else {
                 wrap_name_anywhere(&d.name, FONT_SECONDARY_MIN_DIP, 128.0)
@@ -431,7 +432,7 @@ fn small_list(data: &PowerData, devices: &[Device]) -> Card {
         .collect();
     // 兩台的名稱（或名稱加剩餘時間）都要兩行時，百分比縮小一級才放得下
     let two_lines =
-        |(dev, name): (&Device, &Vec<String>)| name.len() > 1 || data.notice(dev).is_some();
+        |(dev, name): (&Device, &Vec<String>)| name.len() > 1 || second_line(data, dev).is_some();
     let percent_size = if shown.iter().zip(&names).all(two_lines) {
         15.0
     } else {
@@ -453,12 +454,22 @@ fn small_list(data: &PowerData, devices: &[Device]) -> Card {
                 .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
         );
         lines.extend(
-            data.notice(dev)
-                .map(|text| label(text, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev))),
+            second_line(data, dev)
+                .map(|(text, color)| label(text, FONT_SECONDARY_MIN_DIP, 500, color)),
         );
         card = card.space(1.0).fixed(column(0.0, lines));
     }
     card
+}
+
+/// 2×2 名稱下方的一行：剩餘時間或讀取時間，其次為耳機各部位的電量。
+fn second_line(data: &PowerData, dev: &Device) -> Option<(String, SemanticColor)> {
+    data.notice(dev)
+        .map(|text| (text, data.status_color(dev)))
+        .or_else(|| {
+            dev.parts_line(128.0)
+                .map(|text| (text, SemanticColor::Secondary))
+        })
 }
 
 /// 2×2 圓環：電量最低的兩台，環下寫百分比。

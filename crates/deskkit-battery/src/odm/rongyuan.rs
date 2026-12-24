@@ -38,9 +38,19 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<Vec<SlotState>> {
             poll(45).ask(link, &request(0xF7), |r| receiver(r, prefers_new))?
         }
         Style::B75 => poll(14).ask(link, &[0x00, 0xF7], b75)?.map(State::alone),
-        Style::Royalaxe => poll(25)
-            .ask(link, &request(0x83), royalaxe)?
-            .map(State::alone),
+        Style::Royalaxe => {
+            let mut blank = 0;
+            let state = poll(25).ask(link, &request(0x83), |r| {
+                blank += u32::from(!r.is_empty() && r.iter().all(|b| *b == 0));
+                royalaxe(r)
+            })?;
+            // 三次都是空白才改讀 Akko 的狀態；回了別的內容就不再送任何東西
+            let state = match state {
+                None if blank == 3 => poll(25).ask(link, &[0x00, 0xFB], akko)?,
+                other => other,
+            };
+            state.map(State::alone)
+        }
     };
     Ok(states.unwrap_or_else(|| State::Silent.alone()))
 }
@@ -107,6 +117,16 @@ fn royalaxe(r: &[u8]) -> Option<State> {
     }
 }
 
+/// 睡眠時的百分比是舊值。
+fn akko(r: &[u8]) -> Option<State> {
+    match *r {
+        // 醒著或閒置
+        [0, 1, percent, 0 | 1, 1, ..] => Some(level(percent, None)),
+        [0, 0, 1..=100, 1, 0, ..] => Some(State::Away),
+        _ => None,
+    }
+}
+
 pub fn entries() -> Vec<Entry> {
     const SECOND: &[Model] = &[
         ("Akko", "Air 01", &[0x3151_5006], &[]),
@@ -144,7 +164,7 @@ pub fn entries() -> Vec<Entry> {
         ),
         models(
             make(Keyboard, Style::Royalaxe, keyboard),
-            &[("ROYALAXE", "R87", &[0x25A7_2420], &[])],
+            &[("ROYALAXE / Akko", "無線鍵盤", &[0x25A7_2420], &[])],
         ),
     ]
     .concat()
@@ -208,6 +228,23 @@ mod tests {
         let reading = only(answered(id, ask, &[0, 0, 0x4C, 1, 1, 0, 1]));
         assert_eq!((reading.percent, reading.charging), (Some(76), Some(true)));
         assert_eq!(state(answered(id, ask, &[0, 0, 0x4C])), State::Away);
-        assert_eq!(state(answered(id, ask, &[0])), State::Silent);
+
+        let blank = padded(&[0], 65);
+        for (reply, expected) in [
+            (&[0, 1, 0x38, 0, 1], level(56, None)),
+            (&[0, 1, 0x38, 1, 1], level(56, None)),
+            (&[0, 0, 0x38, 1, 0], State::Away),
+        ] {
+            let mut link = Script::new()
+                .expect_feature(ask)
+                .fetch(0, &blank)
+                .fetch(0, &blank)
+                .fetch(0, &blank)
+                .expect_feature(&[0, 0xFB])
+                .fetch(0, &padded(reply, 65));
+            assert_eq!(state(read_as(id.0, id.1, &mut link)), expected);
+        }
+        let other = answered(id, ask, &[0, 5, 5, 5, 5, 5, 5]);
+        assert_eq!(state(other), State::Silent);
     }
 }

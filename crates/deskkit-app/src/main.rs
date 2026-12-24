@@ -21,6 +21,7 @@ mod card_dialogs;
 mod card_menu;
 mod crash_recovery;
 mod desktop_toast;
+mod device_options;
 mod diagnostics;
 mod first_run_network;
 mod gallery_drop;
@@ -2623,7 +2624,7 @@ fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
 /// 啟動整個工作階段共用的背景遙測執行緒（之後只以 [`sync_telemetry_worker`] 就地調整）。
 fn spawn_telemetry_worker_for_widgets(
     widgets: &[ActiveWidget],
-    try_unverified: bool,
+    wireless: WirelessPolicy,
 ) -> TelemetryWorker {
     TelemetryWorker::spawn(TelemetryWorkerConfig {
         // 更新速度（wave 7）：250ms 為工作執行緒合併計時器下限（`.max(250)`），4Hz 空拍
@@ -2633,7 +2634,7 @@ fn spawn_telemetry_worker_for_widgets(
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
-        wireless: WirelessPolicy { try_unverified },
+        wireless,
     })
 }
 
@@ -3083,7 +3084,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
     let mut worker =
-        spawn_telemetry_worker_for_widgets(&widgets, persisted.try_unverified_batteries);
+        spawn_telemetry_worker_for_widgets(&widgets, shared_settings::policy(&persisted));
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();
@@ -3652,6 +3653,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::OpenManager => {
                         monitors = usable_monitors();
                         let latest_snap = worker.latest_snapshot();
+                        device_options::settle(&mut widgets, &latest_snap, &configs_dir, true);
+                        let mut option_desk = device_options::OptionDesk::default();
                         let mut center_input = build_manager_input(
                             &registry,
                             &widgets,
@@ -4500,6 +4503,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         tx: &weather_tx,
                                     };
                                     *slot = account_desk.query(seen, &env);
+                                    false
+                                }
+                                ManagerHostEvent::QueryHostOptions(seen, slot) => {
+                                    *slot = option_desk.query(seen, &worker.latest_snapshot());
                                     false
                                 }
                                 ManagerHostEvent::AccountCommand(command) => {
@@ -5995,6 +6002,7 @@ fn step_desktop_widgets_frame(
             snap.battery.as_ref().is_some_and(|b| b.battery_saver)
                 || deskkit_desktop::is_remote_session(),
         );
+        device_options::settle(widgets, &snap, configs_dir, false);
         Some(snap)
     } else {
         None
@@ -7263,9 +7271,11 @@ fn execute_host_actions(
                                 let lines: Vec<String> = devs
                                     .iter()
                                     .map(|d| {
+                                        // 手機名稱常含本人姓名
+                                        let phone = deskkit_telemetry::is_from_phone_link(d);
+                                        let name = if phone { "手機" } else { &d.name };
                                         format!(
-                                            "- {} [{:?}] {} (charging={}, protocol={})",
-                                            d.name,
+                                            "- {name} [{:?}] {} (charging={}, protocol={})",
                                             d.kind,
                                             d.level_text(),
                                             d.charging,
@@ -7420,7 +7430,7 @@ fn run_live_benchmark(
     }
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
 
-    let worker = spawn_telemetry_worker_for_widgets(&widgets, false);
+    let worker = spawn_telemetry_worker_for_widgets(&widgets, WirelessPolicy::default());
     // 等待背景遙測執行緒完成首拍熱身（PDH / COM / 藍牙裝置列舉初始化），再開始量測穩態待機 CPU 與 Handle 穩定度
     let warmup_end = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < warmup_end {
@@ -8013,6 +8023,7 @@ fn render_manager_previews(
     shots.extend(shelf_preview_shots(&base));
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
+    shots.extend(device_menu_shots(&base));
     shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
@@ -8747,6 +8758,70 @@ fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             MANAGER_FIRST_WIDGET_TAB + idx,
             format!("manager_settings_menu_{name}"),
         ));
+    }
+    shots
+}
+
+/// 「顯示哪部裝置」開啟中的選單：多部裝置（含很長的名稱與同名的兩部）、選了的裝置不在、沒有裝置。
+fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let Some(idx) = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.power")
+    else {
+        return Vec::new();
+    };
+    let several: &[(&str, WirelessDeviceKind, u8)] = &[
+        ("雷柏 VT9 Pro", WirelessDeviceKind::Mouse, 74),
+        ("AirPods Pro", WirelessDeviceKind::Headset, 80),
+        ("AirPods Pro", WirelessDeviceKind::Headset, 35),
+        (
+            "會議室共用無線降噪耳機（三樓東側）2.4 GHz",
+            WirelessDeviceKind::Headset,
+            100,
+        ),
+        ("MX Keys", WirelessDeviceKind::Keyboard, 60),
+        ("Xbox Wireless Controller", WirelessDeviceKind::Gamepad, 50),
+    ];
+    let mut shots = Vec::new();
+    for (name, devices, value) in [
+        ("several", several, "device#2:AirPods Pro"),
+        ("gone", &several[1..], "device:雷柏 VT9 Pro"),
+        ("none", &several[..0], "auto_lowest"),
+    ] {
+        let devices: Vec<_> = devices
+            .iter()
+            .map(|(name, kind, percent)| WirelessDeviceBattery {
+                name: (*name).to_string(),
+                kind: *kind,
+                percent: *percent,
+                ..WirelessDeviceBattery::default()
+            })
+            .collect();
+        let battery = deskkit_common::BatterySnapshot {
+            percent: Some(76),
+            ..deskkit_common::BatterySnapshot::default()
+        };
+        let battery = (name != "none").then_some(&battery);
+        let list = deskkit_common::host_options::power_devices(battery, &devices, 0);
+        for (theme, theme_name) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut input = base.clone();
+            input.theme = theme;
+            let values = &mut input.widgets[idx].config_values;
+            values.insert("mode".to_string(), "single-device".to_string());
+            values.insert("target_mode".to_string(), value.to_string());
+            let overlay = ManagerPreviewOverlay {
+                open_dropdown: Some("target_mode".to_string()),
+                host_options: vec![list.clone()],
+                ..ManagerPreviewOverlay::default()
+            };
+            shots.push((
+                input,
+                overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_settings_menu_device_{name}_{theme_name}"),
+            ));
+        }
     }
     shots
 }

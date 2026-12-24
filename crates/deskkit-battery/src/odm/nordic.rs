@@ -49,7 +49,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
         Style::Feature { sprime } => {
             let poll = Poll {
                 first: if sprime { 15 } else { 80 },
-                gap: 15,
+                gap: if sprime { 15 } else { 90 },
                 reads: 4,
             };
             poll.ask(link, &[0x05, 0x15, 0x00, 0x00, 0x01], |r| {
@@ -91,7 +91,7 @@ pub fn entries() -> Vec<Entry> {
         "Sprime",
         "PM1",
         &[0x1915_AC1C, 0x1915_AD8C],
-        &[0x1915_AC11, 0x1915_AC12],
+        &[0x1915_AC11, 0x1915_AC12, 0x1915_AC13],
     )];
     let make = |style, spot| seen(Mouse, Odm::Nordic(style), spot);
     let chaos = |page| make(Style::Chaos, Spot::exact(page, 1).both(0x02, exactly(33)));
@@ -103,6 +103,21 @@ pub fn entries() -> Vec<Entry> {
         models(
             feature(false, Spot::page(0xFFA0)),
             &[("Ninjutso", "Sora V2", &[0x1915_AE1C], &[0x1915_AE11])],
+        ),
+        models(
+            feature(false, Spot::exact(0xFFA0, 0x0001)),
+            &[(
+                "Ninjutso",
+                "Sora V2 8K",
+                &[
+                    0x1915_AE8A,
+                    0x1915_AE8C,
+                    0x1915_AE12,
+                    0x1915_AE14,
+                    0x1915_AE16,
+                ],
+                &[],
+            )],
         ),
         models(feature(true, Spot::exact(0xFFA0, 0x0001)), SPRIME),
     ]
