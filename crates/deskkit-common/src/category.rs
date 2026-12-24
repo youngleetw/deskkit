@@ -16,7 +16,7 @@ use thiserror::Error;
 use crate::family::registry::family_of_package;
 
 /// 類別顯示名稱長度上限（字元）。
-pub(crate) const MAX_CATEGORY_NAME_CHARS: usize = 16;
+pub const MAX_CATEGORY_NAME_CHARS: usize = 16;
 /// 使用者自訂類別數量上限（確保管理中心篩選列與設定列維持簡潔排版）。
 pub const MAX_CUSTOM_CATEGORIES: usize = 12;
 

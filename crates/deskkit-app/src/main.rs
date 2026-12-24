@@ -3506,6 +3506,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             scenes: &mut scenes,
             configs_dir: &configs_dir,
             weather_tx: &weather_tx,
+            theme: active_theme,
         });
         if dialog_effect.refresh_telemetry {
             worker.trigger_refresh();
@@ -3638,15 +3639,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         // 小工具庫的即時預覽：管理中心開啟期間與桌面共用引擎的暫時性沙盒（關閉時整組釋放）
                         let mut thumb_host: Option<live_thumbs::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
-                        let mut prompt_cb = |req: &deskkit_render::TextPromptRequest<'_>| {
-                            deskkit_desktop::actions::show_text_input_dialog(
-                                req.owner_hwnd,
-                                req.title,
-                                req.initial_text,
-                                req.confirm_label,
-                                req.dark_mode,
-                            )
-                        };
                         let mut folder_cb = pick_package_folder_dialog_owned;
                         let mut package_file_cb = pick_package_file_dialog;
                         let mut font_file_cb = pick_font_file_dialog;
@@ -3746,6 +3738,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             scenes: &mut scenes,
                                             configs_dir: &configs_dir,
                                             weather_tx: &weather_tx,
+                                            theme: active_theme,
                                         });
                                     if dialog_effect.config_changed {
                                         manager_link.refresh();
@@ -5243,7 +5236,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
                         let mut layout_file_cb = scenes::pick_layout_file;
                         let callbacks = ManagerHostCallbacks {
-                            prompt_text: &mut prompt_cb,
                             pick_package_folder: &mut folder_cb,
                             pick_package_file: &mut package_file_cb,
                             pick_font_file: &mut font_file_cb,

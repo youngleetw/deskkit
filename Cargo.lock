@@ -423,6 +423,7 @@ dependencies = [
  "deskkit-common",
  "taffy",
  "thiserror",
+ "tracing",
  "windows",
  "windows-core",
  "windows-numerics",

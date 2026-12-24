@@ -2914,6 +2914,9 @@ impl PromptKind {
     }
 }
 
+/// 對話框視窗的類別名稱（`deskkit-render` 註冊，`deskkit-desktop` 判斷前景視窗時要認得它）。
+pub const SHEET_WINDOW_CLASS_NAME: &str = "DeskKitSheetWindowClass";
+
 /// 右鍵選單最多同時列出的小工具動作數。
 pub const MAX_MENU_ACTIONS: usize = 6;
 /// 右鍵選單最多列出的設定子選單數。
