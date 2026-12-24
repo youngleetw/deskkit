@@ -78,6 +78,15 @@ pub struct StatusInk {
     pub glyph: ColorRgba,
 }
 
+/// 通透卡片上一塊內容後方的顏色，以及沒有隨它調整過的強調色。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AccentPlace {
+    /// 後方桌布的平均色
+    pub under: ColorRgba,
+    /// 原本的強調色
+    pub accent: ColorRgba,
+}
+
 /// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ThemePalette {
@@ -136,6 +145,8 @@ pub(crate) struct ThemePalette {
     pub chart_grid: Option<ColorRgba>,
     /// 通透卡片上成功、警告、危險文字的顏色；`None` 時由 [`Self::resolve_text_semantic`] 推算
     pub status: Option<[StatusInk; 3]>,
+    /// 通透卡片上強調色控制項所在的位置；其他卡片為 `None`
+    pub place: Option<AccentPlace>,
     /// 小圓鈕等浮起元件底下的影子顏色（不透明度由各元件決定）
     pub shade: ColorRgba,
 }
@@ -186,6 +197,7 @@ impl ThemePalette {
                 clear: 0.0,
                 chart_grid: None,
                 status: None,
+                place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             },
             ThemeMode::Dark => Self {
@@ -222,6 +234,7 @@ impl ThemePalette {
                 clear: 0.0,
                 chart_grid: None,
                 status: None,
+                place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             },
             ThemeMode::Tinted => {
@@ -258,6 +271,7 @@ impl ThemePalette {
                     clear: 0.0,
                     chart_grid: None,
                     status: None,
+                    place: None,
                     shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
                 }
             }
@@ -309,6 +323,7 @@ impl ThemePalette {
             clear: 0.0,
             chart_grid: None,
             status: None,
+            place: None,
             shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
         }
     }
@@ -726,6 +741,10 @@ impl ThemePalette {
                 self.surface_bg_fallback.b,
                 self.surface_bg_fallback.a * (1.0 - 0.14 * t),
             ),
+            place: self.place.map(|place| AccentPlace {
+                accent: desat(place.accent, 0.72),
+                ..place
+            }),
             status: self.status.map(|all| {
                 all.map(|ink| StatusInk {
                     figure: fade_to(ink.figure, 0.85, !dark_ink),

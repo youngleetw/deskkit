@@ -24,6 +24,10 @@ use crate::theme::ThemePalette;
 const SWITCH: (f32, f32, f32) = (30.0, 18.0, 14.0);
 /// 透明卡片上細邊的不透明度：亮墨色與暗墨色。
 const EDGE_ALPHA: (f32, f32) = (0.22, 0.14);
+/// 強調色與後方桌布幾乎同色時，細邊改用這麼濃的白色。
+const EDGE_STRONG: f32 = 0.62;
+/// 強調色與桌布的顏色相差（RGB 距離）：低於第一個值算同色，超過第二個值就夠分明。
+const EDGE_NEAR: (f32, f32) = (0.22, 0.62);
 /// 直條上方的圓角 (DIP)。
 const COLUMN_RADIUS: f32 = 2.0;
 
@@ -36,17 +40,39 @@ pub(super) fn switch_state(icon: &str) -> Option<bool> {
     }
 }
 
-/// 透明卡片上強調色控制項（主要按鈕、開啟的開關、圓環）外圍的細邊，顏色跟著所在位置的墨色；
-/// 一般卡片與高對比不需要。
-pub(super) fn accent_edge(palette: &ThemePalette) -> Option<ColorRgba> {
+/// 主要按鈕與開啟的開關的底色：透明卡片上維持原本的強調色，不隨桌布調亮或調暗，上面的白字才清楚。
+pub(super) fn accent_fill(palette: &ThemePalette) -> ColorRgba {
+    palette.place.map_or(palette.accent, |place| place.accent)
+}
+
+/// 透明卡片上強調色控制項（主要按鈕、開啟的開關、圓環）外圍的細邊；一般卡片與高對比不需要。
+///
+/// 顏色跟著所在位置的墨色；`color` 與後方桌布越接近，細邊越白越清楚。
+pub(super) fn accent_edge(palette: &ThemePalette, color: ColorRgba) -> Option<ColorRgba> {
     if palette.high_contrast || palette.clear <= 0.001 {
         return None;
     }
     let bright = luma(palette.text_primary) > 0.5;
     let alpha = if bright { EDGE_ALPHA.0 } else { EDGE_ALPHA.1 };
+    let apart = palette.place.map_or(1.0, |place| {
+        let under = place.under;
+        ((color.r - under.r).powi(2) + (color.g - under.g).powi(2) + (color.b - under.b).powi(2))
+            .sqrt()
+    });
+    let near = ((EDGE_NEAR.1 - apart) / (EDGE_NEAR.1 - EDGE_NEAR.0)).clamp(0.0, 1.0);
+    let ink = palette.text_primary;
+    let (rgb, alpha) = if near > 0.0 {
+        let from = EDGE_ALPHA.0;
+        (
+            ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            from + (EDGE_STRONG - from) * near,
+        )
+    } else {
+        (ink, alpha)
+    };
     Some(ColorRgba {
         a: alpha * palette.clear,
-        ..palette.text_primary
+        ..rgb
     })
 }
 
@@ -128,12 +154,18 @@ pub(super) unsafe fn draw_switch(
             palette.text_primary
         } else {
             let fill = if on {
-                palette.accent
+                accent_fill(palette)
             } else {
                 palette.gauge_track
             };
             ctx.FillRoundedRectangle(&raw const pill, &make_brush(ctx, dim(fill))?);
-            if let Some(edge) = accent_edge(palette) {
+            // 關的時候沒有強調色，細邊只跟著墨色
+            let color = if on {
+                fill
+            } else {
+                ColorRgba::new(9.0, 9.0, 9.0, 1.0)
+            };
+            if let Some(edge) = accent_edge(palette, color) {
                 draw_edge(ctx, &pill, dim(edge))?;
             }
             ColorRgba::new(1.0, 1.0, 1.0, 1.0)

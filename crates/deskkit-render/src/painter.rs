@@ -53,7 +53,7 @@ use windows::core::HSTRING;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::device::{SharedGpuDevice, classify_dx_error};
-use crate::glass::{self, TextShadow};
+use crate::glass;
 use crate::icons::{
     ButtonStyle, IconSurface, button_style, draw_vector_icon_on, split_inline_icon,
 };
@@ -65,9 +65,11 @@ use crate::theme::ThemePalette;
 use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
+use ink_looks::{BlockLooks, GAUGE_LABEL_BAND, InkMemory, block_looks, caption_rect};
 
 mod bench_surface;
 mod control_paint;
+mod ink_looks;
 mod motion;
 mod photo_paint;
 mod text_layer;
@@ -1207,11 +1209,7 @@ impl OffscreenRenderer {
                     let rect = caption_rect(&p)?;
                     let blocks = blocks.as_ref()?;
                     let (_, (palette, _)) = blocks.captions.iter().find(|(of, _)| *of == at)?;
-                    Some((
-                        label.clone(),
-                        [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height],
-                        palette.text_secondary,
-                    ))
+                    Some((label.clone(), rect, palette.text_secondary))
                 }
                 _ => None,
             })
@@ -1538,13 +1536,6 @@ pub(crate) unsafe fn capture_offscreen(
     }
 }
 
-/// 上一次選的字色（`true` 為深墨字）：整張卡片，以及每一組內容。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct InkMemory {
-    card: Option<bool>,
-    inks: Vec<(u64, bool)>,
-}
-
 /// 這張卡片在目前位置的配色。
 struct CardLook {
     palette: ThemePalette,
@@ -1572,264 +1563,6 @@ fn card_tone(packet: &RenderPacket) -> deskkit_common::WidgetToneConfig {
 /// 這張卡片的字重補償；排版與繪製共用。
 fn card_heavier(packet: &RenderPacket) -> glass::Heavier {
     glass::heavier(packet.theme, card_tone(packet))
-}
-
-/// 每一組內容的配色與字色。
-struct BlockLooks {
-    /// 每個原語屬於哪一組
-    of: Vec<usize>,
-    looks: Vec<(ThemePalette, bool)>,
-    /// 圓環下方標籤的配色（原語索引）
-    captions: Vec<(usize, (ThemePalette, bool))>,
-    /// 白字與深墨字的陰影；沒有用到的為 `None`
-    shadows: [Option<TextShadow>; 2],
-}
-
-impl BlockLooks {
-    fn palette(&self, primitive: usize) -> Option<&(ThemePalette, bool)> {
-        self.looks.get(self.of.get(primitive).copied().unwrap_or(0))
-    }
-}
-
-/// 透明卡片：每一組內容依後方的桌布選字色；其他卡片為 `None`。
-#[allow(clippy::too_many_lines)]
-fn block_looks(
-    packet: &RenderPacket,
-    wallpaper: Option<&WallpaperBlurCache>,
-    look: &CardLook,
-    primitives: &[DrawPrimitive],
-    held: &mut InkMemory,
-) -> Option<BlockLooks> {
-    let Some(card) = look.ink else {
-        *held = InkMemory::default();
-        return None;
-    };
-    let tone = card_tone(packet);
-    let blocks = crate::ink_blocks::group(&packet.nodes, primitives);
-    // 原語（DIP）後方的桌布範圍（快取像素）
-    let behind = |p: &DrawPrimitive| {
-        look.src_rect.map(|src| {
-            let x = (src.right - src.left) / packet.width_dip.max(1.0);
-            let y = (src.bottom - src.top) / packet.height_dip.max(1.0);
-            [
-                src.left + p.x * x,
-                src.top + p.y * y,
-                src.left + (p.x + p.width) * x,
-                src.top + (p.y + p.height) * y,
-            ]
-        })
-    };
-    // 每一組內容的範圍；圓環下方的標籤各自成組，接在後面
-    let mut statuses: Vec<[Option<glass::StatusSeen>; 3]> = vec![[None; 3]; blocks.ids.len()];
-    let mut parts: Vec<Vec<DrawPrimitive>> = vec![Vec::new(); blocks.ids.len()];
-    let mut ids: Vec<u64> = blocks.ids.iter().map(|id| u64::from(*id)).collect();
-    let mut captions = Vec::new();
-    for (at, (p, block)) in primitives.iter().zip(&blocks.of).enumerate() {
-        if let (Some(part), false) = (
-            parts.get_mut(*block),
-            matches!(p.kind, PrimitiveKind::Divider { .. }),
-        ) {
-            part.push(p.clone());
-        }
-        if let (Some(status), Some(rect), Some(wallpaper), Some(own)) = (
-            status_of(p),
-            behind(&inked(p)),
-            wallpaper,
-            statuses.get_mut(*block),
-        ) {
-            let seen = glass::status_seen(&look.toned, tone, status, |visit| {
-                wallpaper.grid().each(rect, visit);
-            });
-            if let Some(seen) = seen {
-                let slot = &mut own[status];
-                *slot = Some(slot.map_or(seen, |s| std::array::from_fn(|v| s[v].min(seen[v]))));
-            }
-        }
-        if let Some(rect) = caption_rect(p) {
-            captions.push((at, parts.len()));
-            ids.push((1 << 32) | at as u64);
-            parts.push(vec![rect]);
-        }
-    }
-    let seen: Vec<_> = parts
-        .iter()
-        .map(|part| {
-            let (mut sum, mut weight) = ([0.0_f32; 3], 0.0_f32);
-            // 有文字的一組只看文字：每一段各自量，以最差的一段為準
-            let texts = part
-                .iter()
-                .any(|p| matches!(p.kind, PrimitiveKind::Text { .. }));
-            let seen = part
-                .iter()
-                .filter(|p| !texts || matches!(p.kind, PrimitiveKind::Text { .. }))
-                .filter_map(|p| {
-                    let rect = behind(&inked(p))?;
-                    let wallpaper = wallpaper?;
-                    glass::seen(&look.toned, tone, |visit| {
-                        wallpaper.grid().each(rect, |cell, area| {
-                            for (total, v) in sum.iter_mut().zip([cell.r, cell.g, cell.b]) {
-                                *total += v * area;
-                            }
-                            weight += area;
-                            visit(cell, area);
-                        });
-                    })
-                })
-                .reduce(glass::Seen::worse);
-            let local = seen.map(|_| {
-                let [r, g, b] = sum.map(|total| total / weight);
-                ColorRgba::new(r, g, b, 1.0)
-            });
-            (seen, local)
-        })
-        .collect();
-    // 重複的幾列排成的一欄（與並排圓環的標籤）一起決定字色
-    let mut inks = vec![
-        glass::Choice {
-            dark: card,
-            ..glass::Choice::default()
-        };
-        parts.len()
-    ];
-    for column in crate::ink_blocks::columns(&parts, blocks.ids.len()) {
-        let before: Option<Vec<bool>> = (held.card == Some(card))
-            .then(|| {
-                let of = |part: &usize| {
-                    let found = held.inks.iter().find(|(id, _)| *id == ids[*part]);
-                    found.map(|(_, dark)| *dark)
-                };
-                column.iter().map(of).collect()
-            })
-            .flatten();
-        let members: Vec<_> = column.iter().map(|part| seen[*part].0).collect();
-        let labels = column.iter().any(|part| *part >= blocks.ids.len());
-        let chosen = if labels {
-            glass::sibling_ink(card, &members, before.as_deref())
-        } else {
-            glass::column_ink(tone, card, &members, before.as_deref())
-        };
-        // 同一欄的次要文字也一樣濃
-        let firm = members
-            .iter()
-            .zip(&chosen)
-            .filter_map(|(seen, dark)| seen.map(|s| s.firm(*dark)))
-            .fold(0.0, f32::max);
-        for (part, dark) in column.iter().zip(&chosen) {
-            inks[*part].dark = *dark;
-            inks[*part].firm = firm;
-        }
-        // 同一欄的漲跌與狀態一起決定
-        let coloured: Vec<(usize, usize, (bool, glass::StatusSeen))> = column
-            .iter()
-            .filter_map(|part| Some((*part, statuses.get(*part)?)))
-            .flat_map(|(part, seen)| {
-                let dark = inks[part].dark;
-                seen.iter()
-                    .enumerate()
-                    .filter_map(move |(status, seen)| Some((part, status, (dark, (*seen)?))))
-            })
-            .collect();
-        let entries: Vec<_> = coloured.iter().map(|(.., entry)| *entry).collect();
-        for ((part, status, _), pick) in coloured.iter().zip(glass::status_picks(&entries)) {
-            inks[*part].status[*status] = Some(pick);
-        }
-    }
-    let mut shadows = [None, None];
-    let mut looks: Vec<(ThemePalette, bool)> = seen
-        .iter()
-        .zip(&inks)
-        .map(|((_, local), choice)| {
-            let (palette, shadow) = glass::apply_ink(
-                &look.toned,
-                packet.theme,
-                tone,
-                look.average,
-                local.or(look.average),
-                choice,
-            );
-            shadows[usize::from(choice.dark)] = shadow;
-            (palette.apply_sonoma_fade(packet.sonoma_fade), choice.dark)
-        })
-        .collect();
-    *held = InkMemory {
-        card: Some(card),
-        inks: ids
-            .into_iter()
-            .zip(inks.into_iter().map(|choice| choice.dark))
-            .collect(),
-    };
-    let captions = captions
-        .into_iter()
-        .filter_map(|(at, part)| Some((at, *looks.get(part)?)))
-        .collect();
-    looks.truncate(blocks.ids.len());
-    Some(BlockLooks {
-        of: blocks.of,
-        looks,
-        captions,
-        shadows,
-    })
-}
-
-/// 用到成功、警告、危險色的文字與圖形：[`glass::status_seen`] 的編號。
-fn status_of(p: &DrawPrimitive) -> Option<usize> {
-    let (PrimitiveKind::Text { color, .. }
-    | PrimitiveKind::Sparkline { color, .. }
-    | PrimitiveKind::RingGauge { color, .. }
-    | PrimitiveKind::ArcGauge { color, .. }
-    | PrimitiveKind::ProgressBar { color, .. }) = &p.kind
-    else {
-        return None;
-    };
-    match color {
-        SemanticColor::Success => Some(0),
-        SemanticColor::Warning => Some(1),
-        SemanticColor::Danger => Some(2),
-        _ => None,
-    }
-}
-
-/// 文字真正著墨的範圍：排版給的寬度常常比字寬，靠左的字只看左邊那一段。其他原語原樣。
-fn inked(p: &DrawPrimitive) -> DrawPrimitive {
-    let mut out = DrawPrimitive {
-        kind: PrimitiveKind::Divider { vertical: false },
-        ..*p
-    };
-    if let PrimitiveKind::Text { content, size, .. } = &p.kind {
-        if !content.starts_with("[center]") && !content.starts_with("[today]") {
-            let em: f32 = content
-                .chars()
-                .map(|c| if c.is_ascii() { 0.6 } else { 1.05 })
-                .sum();
-            out.width = p.width.min(em * size);
-        }
-    }
-    out
-}
-
-/// 圓環下方保留給標籤的高度（DIP）。
-const GAUGE_LABEL_BAND: f32 = 18.0;
-
-/// 圓環下方標籤的範圍。
-fn caption_rect(p: &DrawPrimitive) -> Option<DrawPrimitive> {
-    let (PrimitiveKind::RingGauge { label, .. } | PrimitiveKind::ArcGauge { label, .. }) = &p.kind
-    else {
-        return None;
-    };
-    let width: f32 = label
-        .chars()
-        .map(|c| if c.is_ascii() { 7.0 } else { 11.5 })
-        .sum();
-    let width = width.min(p.width);
-    // 與 `draw_radial_gauge` 相同的位置：緊貼圓環下緣
-    let avail = p.width.min(p.height - GAUGE_LABEL_BAND);
-    (!label.is_empty()).then_some(DrawPrimitive {
-        x: p.x + (p.width - width) * 0.5,
-        y: p.y + f32::midpoint(p.height - GAUGE_LABEL_BAND, avail) + 4.0,
-        width,
-        height: 13.0,
-        kind: PrimitiveKind::Divider { vertical: false },
-    })
 }
 
 fn card_palette(
@@ -1956,7 +1689,7 @@ unsafe fn draw_packet_into_context(
 /// 這一幀的配色與字色。
 struct FrameLook {
     card: CardLook,
-    blocks: Option<BlockLooks>,
+    blocks: Option<std::sync::Arc<BlockLooks>>,
 }
 
 /// 依後方的桌布決定配色與字色；上一次的字色由 [`PaintResourceCache::held`] 帶入並更新。
@@ -2983,7 +2716,7 @@ unsafe fn draw_primitive(
                         if danger {
                             palette.danger
                         } else {
-                            palette.accent
+                            control_paint::accent_fill(palette)
                         },
                         ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         hover * 0.12,
@@ -3040,7 +2773,9 @@ unsafe fn draw_primitive(
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
                 }
-                if let Some(edge) = control_paint::accent_edge(palette).filter(|_| primary) {
+                if let Some(edge) =
+                    control_paint::accent_edge(palette, bg_color).filter(|_| primary)
+                {
                     control_paint::draw_edge(ctx, &pill, edge)?;
                 }
                 if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
@@ -3117,7 +2852,7 @@ unsafe fn draw_primitive(
                             palette.text_tertiary.r,
                             palette.text_tertiary.g,
                             palette.text_tertiary.b,
-                            palette.text_tertiary.a * 0.7,
+                            palette.text_tertiary.a * (0.7 + 0.2 * palette.clear),
                         ),
                         _ => palette.text_primary,
                     };
@@ -3525,7 +3260,8 @@ unsafe fn draw_radial_gauge(
             ctx.DrawEllipse(&raw const ellipse, &track_brush, track_w, None);
         }
 
-        if let Some(edge) = control_paint::accent_edge(palette).filter(|_| ratio > 0.004) {
+        if let Some(edge) = control_paint::accent_edge(palette, sem_color).filter(|_| ratio > 0.004)
+        {
             // 透明卡片：已完成段外圍一圈細邊，強調色在同色的桌布上也看得出範圍
             draw_arc_path(
                 ctx,
