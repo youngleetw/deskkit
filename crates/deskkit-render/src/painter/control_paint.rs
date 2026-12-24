@@ -1,0 +1,194 @@
+//! 卡片控制項的小零件：開關、直條圖的一根，以及透明卡片上強調色控制項的細邊。
+
+#![allow(unsafe_code)]
+
+use deskkit_common::ColorRgba;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext,
+};
+
+use windows_numerics::Vector2;
+
+use super::make_brush;
+use crate::RenderError;
+use crate::device::{SharedGpuDevice, classify_dx_error};
+use crate::glass::luma;
+use crate::layout::DrawPrimitive;
+use crate::theme::ThemePalette;
+
+/// 開關的膠囊寬、高與圓鈕直徑 (DIP)。
+const SWITCH: (f32, f32, f32) = (30.0, 18.0, 14.0);
+/// 透明卡片上細邊的不透明度：亮墨色與暗墨色。
+const EDGE_ALPHA: (f32, f32) = (0.22, 0.14);
+/// 直條上方的圓角 (DIP)。
+const COLUMN_RADIUS: f32 = 2.0;
+
+/// 圖示名稱代表的開關狀態；不是開關時為 `None`。
+pub(super) fn switch_state(icon: &str) -> Option<bool> {
+    match icon {
+        "switch_on" => Some(true),
+        "switch_off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 透明卡片上強調色控制項（主要按鈕、開啟的開關、圓環）外圍的細邊，顏色跟著所在位置的墨色；
+/// 一般卡片與高對比不需要。
+pub(super) fn accent_edge(palette: &ThemePalette) -> Option<ColorRgba> {
+    if palette.high_contrast || palette.clear <= 0.001 {
+        return None;
+    }
+    let bright = luma(palette.text_primary) > 0.5;
+    let alpha = if bright { EDGE_ALPHA.0 } else { EDGE_ALPHA.1 };
+    Some(ColorRgba {
+        a: alpha * palette.clear,
+        ..palette.text_primary
+    })
+}
+
+/// 沿著膠囊內緣畫 1 DIP 的細邊。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_edge(
+    ctx: &ID2D1DeviceContext,
+    pill: &D2D1_ROUNDED_RECT,
+    edge: ColorRgba,
+) -> Result<(), RenderError> {
+    let inner = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: pill.rect.left + 0.5,
+            top: pill.rect.top + 0.5,
+            right: pill.rect.right - 0.5,
+            bottom: pill.rect.bottom - 0.5,
+        },
+        radiusX: (pill.radiusX - 0.5).max(0.0),
+        radiusY: (pill.radiusY - 0.5).max(0.0),
+    };
+    // SAFETY: 由呼叫端保證位於繪製區間內。
+    unsafe {
+        ctx.DrawRoundedRectangle(&raw const inner, &make_brush(ctx, edge)?, 1.0, None);
+    }
+    Ok(())
+}
+
+/// 開關：開 = 強調色底、圓鈕在右；關 = 中性底軌、圓鈕在左。在按鈕範圍內置中。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_switch(
+    ctx: &ID2D1DeviceContext,
+    primitive: &DrawPrimitive,
+    palette: &ThemePalette,
+    on: bool,
+    disabled: bool,
+    press: f32,
+) -> Result<(), RenderError> {
+    let scale = 1.0 - 0.04 * press;
+    let (width, height, knob) = (SWITCH.0 * scale, SWITCH.1 * scale, SWITCH.2 * scale);
+    let (cx, cy) = (
+        primitive.x + primitive.width * 0.5,
+        primitive.y + primitive.height * 0.5,
+    );
+    let pill = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - width * 0.5,
+            top: cy - height * 0.5,
+            right: cx + width * 0.5,
+            bottom: cy + height * 0.5,
+        },
+        radiusX: height * 0.5,
+        radiusY: height * 0.5,
+    };
+    let fade = if disabled { 0.45 } else { 1.0 };
+    let dim = |c: ColorRgba| ColorRgba { a: c.a * fade, ..c };
+    let travel = (width - height) * 0.5;
+    let handle = D2D1_ELLIPSE {
+        point: Vector2 {
+            X: cx + if on { travel } else { -travel },
+            Y: cy,
+        },
+        radiusX: knob * 0.5,
+        radiusY: knob * 0.5,
+    };
+    // SAFETY: 由呼叫端保證位於繪製區間內。
+    unsafe {
+        let knob_color = if palette.high_contrast {
+            // 高對比：關的時候只畫外框，圓鈕用前景色
+            let base = make_brush(ctx, dim(palette.text_primary))?;
+            if on {
+                let fill = make_brush(ctx, dim(palette.accent))?;
+                ctx.FillRoundedRectangle(&raw const pill, &fill);
+            }
+            ctx.DrawRoundedRectangle(&raw const pill, &base, 1.0, None);
+            palette.text_primary
+        } else {
+            let fill = if on {
+                palette.accent
+            } else {
+                palette.gauge_track
+            };
+            ctx.FillRoundedRectangle(&raw const pill, &make_brush(ctx, dim(fill))?);
+            if let Some(edge) = accent_edge(palette) {
+                draw_edge(ctx, &pill, dim(edge))?;
+            }
+            ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+        };
+        ctx.FillEllipse(&raw const handle, &make_brush(ctx, dim(knob_color))?);
+    }
+    Ok(())
+}
+
+/// `[col]`：直條圖的一根，佔滿節點寬度，上方圓角、下方平；上下各留 1 DIP（與 `[bar]` 相同）。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_column(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    primitive: &DrawPrimitive,
+    color: ColorRgba,
+) -> Result<(), RenderError> {
+    let (left, right) = (primitive.x, primitive.x + primitive.width);
+    let (top, bottom) = (primitive.y + 1.0, primitive.y + primitive.height - 1.0);
+    let radius = COLUMN_RADIUS
+        .min((right - left) * 0.5)
+        .min(bottom - top)
+        .max(0.0);
+    let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let corner = |x: f32, y: f32| D2D1_ARC_SEGMENT {
+        point: at(x, y),
+        size: D2D_SIZE_F {
+            width: radius,
+            height: radius,
+        },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    // SAFETY: 路徑幾何於本區塊建立、關閉並立即填色；由呼叫端保證位於繪製區間內。
+    unsafe {
+        let path = gpu
+            .d2d_factory
+            .CreatePathGeometry()
+            .map_err(|e| classify_dx_error("column", &e))?;
+        let sink = path
+            .Open()
+            .map_err(|e| classify_dx_error("column open", &e))?;
+        sink.BeginFigure(at(left, bottom), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(at(left, top + radius));
+        sink.AddArc(&corner(left + radius, top));
+        sink.AddLine(at(right - radius, top));
+        sink.AddArc(&corner(right, top + radius));
+        sink.AddLine(at(right, bottom));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()
+            .map_err(|e| classify_dx_error("column close", &e))?;
+        ctx.FillGeometry(&path, &make_brush(ctx, color)?, None);
+    }
+    Ok(())
+}

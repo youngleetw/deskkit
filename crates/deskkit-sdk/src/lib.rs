@@ -19,7 +19,10 @@ pub use config_memory::ConfigMemory;
 pub use data_wait::{DataWait, NO_DATA_TEXT, UPDATING_TEXT};
 /// 開啟輸入框的 `deskkit-action://card/prompt` URI（需要 `card.prompt` 權限）。
 pub use deskkit_common::host_actions::card_prompt_uri;
-pub use deskkit_common::notify_policy::{ClickAction, Notification, NotifyError, Urgency};
+pub use deskkit_common::notify_policy::{
+    ClickAction, NOTIFY_EVENTS_CONFIG_KEY, Notification, NotifyError, NotifyEvent, NotifyOutcome,
+    Urgency, parse_events as parse_notify_events,
+};
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,

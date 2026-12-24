@@ -3070,6 +3070,44 @@ pub struct ManifestRefreshSection {
     pub local_time: bool,
 }
 
+/// 通知的呈現方式（`[notifications] style`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStyle {
+    /// 一般通知
+    #[default]
+    Standard,
+    /// 鬧鐘：留在畫面上、鈴聲持續到使用者處理，結果回報給小工具
+    Alarm,
+}
+
+/// 鬧鐘通知上的按鈕（`[notifications] actions`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmButton {
+    /// 稍後提醒：宿主把同一個排程往後延
+    Snooze,
+    /// 關閉
+    Dismiss,
+}
+
+/// `manifest.toml` `[notifications]` 區段（選用；沒有這一段時都是一般通知）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManifestNotificationsSection {
+    /// 呈現方式；`alarm` 只開放給官方小工具
+    #[serde(default)]
+    pub style: NotificationStyle,
+    /// 通知上的按鈕
+    #[serde(default)]
+    pub actions: Vec<AlarmButton>,
+    /// 稍後提醒的分鐘數取自哪一個設定
+    #[serde(default)]
+    pub snooze_setting: String,
+    /// 聲音（`alarm`、`chime`、`silent`）取自哪一個設定
+    #[serde(default)]
+    pub sound_setting: String,
+}
+
 /// 完整小工具套件 Manifest 結構（對應 `manifest.toml`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidgetManifest {
@@ -3086,6 +3124,9 @@ pub struct WidgetManifest {
     /// 該小工具專屬的管理中心快捷動作（`[[actions]]`）
     #[serde(default)]
     pub actions: Vec<WidgetActionDecl>,
+    /// 通知的呈現方式（`[notifications]`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<ManifestNotificationsSection>,
 }
 
 impl ManifestPermissionsSection {
@@ -3244,6 +3285,7 @@ impl WidgetManifest {
         #[cfg(not(target_arch = "wasm32"))]
         widget_config::check_config_visibility(&self.config)?;
         self.check_telemetry_by_mode()?;
+        self.check_notifications()?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(
@@ -3254,6 +3296,41 @@ impl WidgetManifest {
             family::migration::check_manifest_family(self).map_err(ManifestError::Validation)?;
         }
         self.check_actions()
+    }
+
+    /// 是否以鬧鐘的方式響（宿主回報結果、不受連發限制）。
+    #[must_use]
+    pub fn rings_like_an_alarm(&self) -> bool {
+        self.notifications
+            .as_ref()
+            .is_some_and(|n| n.style == NotificationStyle::Alarm)
+    }
+
+    /// 檢查 `[notifications]`：需要通知權限、鬧鐘只開放給官方小工具、引用的設定要存在。
+    fn check_notifications(&self) -> Result<(), ManifestError> {
+        let Some(section) = &self.notifications else {
+            return Ok(());
+        };
+        if !self.permissions.notifications {
+            return Err(ManifestError::Validation(
+                "[notifications] requires permissions.notifications = true".to_string(),
+            ));
+        }
+        if section.style == NotificationStyle::Alarm
+            && !self.widget.id.starts_with(consent::OFFICIAL_ID_PREFIX)
+        {
+            return Err(ManifestError::Validation(
+                "notifications.style = \"alarm\" is only available to official widgets".to_string(),
+            ));
+        }
+        for key in [&section.snooze_setting, &section.sound_setting] {
+            if !key.is_empty() && !self.config.iter().any(|f| f.key == *key) {
+                return Err(ManifestError::Validation(format!(
+                    "[notifications] refers to undeclared config key '{key}'"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 檢查 `[[actions]]`：文字長度、顯示條件與引用的設定。
@@ -3671,7 +3748,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 10);
+        assert_eq!(checked, 13);
     }
 
     #[test]
@@ -4189,6 +4266,24 @@ preferred_interval_ms = 1000
             widths(Some(f32::MAX), None, None).0,
             Some(MAX_STYLE_WIDTH_DIP)
         );
+    }
+
+    #[test]
+    fn only_official_widgets_can_ring_like_an_alarm() {
+        let manifest = |id: &str, permission: bool, setting: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"{id}\"\nname = \"A\"\nversion = \"1.0.0\"\n\
+                 min_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\
+                 [permissions]\nnotifications = {permission}\n\
+                 [refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\
+                 [notifications]\nstyle = \"alarm\"\nactions = [\"snooze\", \"dismiss\"]\n\
+                 sound_setting = \"{setting}\"\n"
+            ))
+        };
+        assert!(manifest("com.deskkit.x", true, "").is_ok_and(|m| m.rings_like_an_alarm()));
+        assert!(manifest("com.example.x", true, "").is_err());
+        assert!(manifest("com.deskkit.x", false, "").is_err());
+        assert!(manifest("com.deskkit.x", true, "missing").is_err());
     }
 
     #[test]

@@ -5,12 +5,14 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use deskkit_common::notify_policy::NOTIFY_EVENTS_CONFIG_KEY;
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
     AlignMode, BatteryPartKind, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, Hue, JustifyMode,
@@ -65,6 +67,20 @@ static HOST_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
 
 /// 宿主附加於設定字串之本機時區鍵名（僅提供給 `[refresh] local_time = true` 的小工具）。
 pub(crate) const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
+
+/// 下一次時差變動的 `(時間 UNIX ms, 之後的偏移分鐘)`；沒有時為 `None`。只交給鬧鐘。
+static HOST_NEXT_UTC_CHANGE: Mutex<Option<(u64, i32)>> = Mutex::new(None);
+
+/// 下一次時差變動附加於設定字串的鍵名（`時間 ms;之後的偏移分鐘`；只給鬧鐘類小工具）。
+const HOST_TZ_NEXT_CONFIG_KEY: &str = "host_tz_next";
+
+/// 更新下一次時差變動；回傳是否與先前不同。鬧鐘據此事先排好日光節約前後的時間，不必等到當天醒來。
+pub fn set_host_next_utc_change(next: Option<(u64, i32)>) -> bool {
+    let mut current = HOST_NEXT_UTC_CHANGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *current, next) != next
+}
 
 /// 更新宿主本機時區偏移（分鐘，東正西負）；回傳數值是否與先前不同。
 pub fn set_host_utc_offset_minutes(minutes: i32) -> bool {
@@ -159,6 +175,7 @@ impl ComponentStoreState {
         NotifyOrigin {
             widget_id: &self.manifest.widget.id,
             instance_key: &self.instance_key,
+            alarm: self.manifest.rings_like_an_alarm(),
         }
     }
 
@@ -1301,7 +1318,8 @@ impl SandboxedComponentWidget {
         &self.code_sha256
     }
 
-    /// 為宣告 `[refresh] local_time = true` 的小工具於設定字串末尾附加本機時區偏移。
+    /// 為宣告 `[refresh] local_time = true` 的小工具於設定字串末尾附加本機時區偏移；鬧鐘類另外附加
+    /// 下一次時差變動與宿主記下的通知結果。
     fn with_host_context<'a>(&self, config: &'a str) -> Cow<'a, str> {
         if !self.manifest.refresh.local_time {
             return Cow::Borrowed(config);
@@ -1312,7 +1330,24 @@ impl SandboxedComponentWidget {
         } else {
             "\n"
         };
-        Cow::Owned(format!("{config}{separator}{HOST_TZ_CONFIG_KEY}={offset}"))
+        let mut out = format!("{config}{separator}{HOST_TZ_CONFIG_KEY}={offset}");
+        if self.manifest.rings_like_an_alarm() {
+            let next = *HOST_NEXT_UTC_CHANGE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = next.map_or_else(String::new, |(at, after)| format!("{at};{after}"));
+            let state = self.store.data();
+            let events = state
+                .notify_sink
+                .as_ref()
+                .and_then(|sink| sink.events(&state.instance_key))
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "\n{HOST_TZ_NEXT_CONFIG_KEY}={next}\n{NOTIFY_EVENTS_CONFIG_KEY}={events}"
+            );
+        }
+        Cow::Owned(out)
     }
 
     /// 取得此小工具之 `WidgetManifest`。

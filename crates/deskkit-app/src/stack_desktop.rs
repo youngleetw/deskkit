@@ -185,6 +185,20 @@ pub(super) fn parked_sandboxes_mut(
         .flat_map(|w| w.stack.parked.iter_mut().map(|p| &mut p.sandbox))
 }
 
+/// 重新推送設定並喚醒一個暫存中的成員（鬧鐘的結果要讓它排下一次）；沒有暫存時回傳 `false`。
+pub(super) fn wake_parked(widgets: &mut [ActiveWidget], instance_key: &str, now_ms: u64) -> bool {
+    let member = widgets
+        .iter_mut()
+        .flat_map(|w| w.stack.parked.iter_mut())
+        .find(|p| p.instance_key == instance_key);
+    member.is_some_and(|p| {
+        let kv = crate::serialize_config_kv(&p.config_values);
+        let _ = p.sandbox.on_config_changed(&kv);
+        let _ = p.sandbox.on_wakeup(now_ms);
+        true
+    })
+}
+
 /// 暫存中成員的（套件 ID, 設定與宿主回寫的資料）；唯讀，供小工具庫的預覽取用已有的資料。
 pub(super) fn parked_configs(
     widget: &ActiveWidget,

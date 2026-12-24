@@ -877,7 +877,8 @@ impl LayoutEngine {
                 ellipsis,
             } => {
                 // `[bar]`（行程彩色細直條）為固定寬度裝飾，不可被同列文字擠壓成 0 寬
-                let is_bar = content == "[bar]";
+                // `[col]`（直條圖的一根）同樣固定，寬度取節點的 `width-dip`
+                let is_bar = matches!(content.as_str(), "[bar]" | "[col]");
                 let style = Style {
                     size: Size::auto(),
                     // 橫列中的文字可收縮寬度；直欄中的文字不可被壓縮行高，
@@ -1732,9 +1733,9 @@ pub(crate) fn audit_primitives_with_padding(
             }
         }
         let font_size = match &prim.kind {
-            // `[bar]` 是行程的彩色直條，不是文字
+            // `[bar]` 是行程的彩色直條、`[col]` 是直條圖的一根，不是文字
             PrimitiveKind::Text { content, size, .. }
-                if !content.trim().is_empty() && content != "[bar]" =>
+                if !content.trim().is_empty() && !matches!(content.as_str(), "[bar]" | "[col]") =>
             {
                 Some(*size)
             }

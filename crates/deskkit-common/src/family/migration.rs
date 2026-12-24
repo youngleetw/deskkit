@@ -1,4 +1,4 @@
-//! 舊 22 套件 → 新 10 套件的無損遷移：[`LEGACY_MIGRATION_MAP`] 對照表與純函數遷移計畫。
+//! 舊 22 套件 → 新套件的無損遷移：[`LEGACY_MIGRATION_MAP`] 對照表與純函數遷移計畫。
 //!
 //! # 契約
 //! - **版面與設定一起遷移**：[`migrate_instances`] 同時改寫實例鍵與該實例的設定（寫入
@@ -261,7 +261,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     LegacyPackage {
         legacy_id: "com.deskkit.pomodoro",
         legacy_size: WidgetSize::Medium4x2,
-        package_id: "com.deskkit.focus",
+        package_id: "com.deskkit.timer",
         mode: "pomodoro",
         legacy_variant: "pomodoro",
         renamed_keys: &[],
@@ -640,7 +640,7 @@ pub fn resolve_instance_key(key: &str) -> Option<(&'static WidgetFamily, &'stati
 /// 規則：
 /// - 兩者皆空＝未宣告（向後相容），直接通過；
 /// - 僅宣告其一 → 錯誤（必須成對出現；[`WidgetManifest::validate`] 亦會先擋下）；
-/// - 家族 ID 必須是 10 個官方家族之一或後備家族 `other`；
+/// - 家族 ID 必須是官方家族之一或後備家族 `other`；
 /// - 官方套件的家族必須與註冊表一致，款式必須是該套件的模式之一；
 ///   尚未退役的舊套件則必須宣告它原本的款式（零漂移）；
 /// - 第三方套件（非內建）可歸入 `other`，款式 ID 為任意合法 ID 字串
@@ -659,17 +659,22 @@ pub fn check_manifest_family(manifest: &WidgetManifest) -> Result<(), String> {
     }
     if family_id != FAMILY_OTHER.id && family_by_id(family_id).is_none() {
         return Err(format!(
-            "未知的家族 ID '{family_id}'：必須是 10 個官方家族之一，或後備家族 '{}'",
+            "未知的家族 ID '{family_id}'：必須是官方家族之一，或後備家族 '{}'",
             FAMILY_OTHER.id
         ));
     }
     let package_id = manifest.widget.id.as_str();
     if let Some((family, _)) = family_of_package(package_id) {
         let mut allowed: Vec<&str> = modes_of_package(package_id).map(|mode| mode.id).collect();
+        let mut families = vec![family.id];
         if let Some(legacy) = legacy_package(package_id) {
             allowed.push(legacy.legacy_variant);
+            // 番茄鐘的舊套件宣告的是當時的家族「專注與待辦」
+            if legacy.mode == "pomodoro" {
+                families.push("focus-tasks");
+            }
         }
-        if family_id != family.id || !allowed.contains(&variant_id) {
+        if !families.contains(&family_id) || !allowed.contains(&variant_id) {
             return Err(format!(
                 "內建套件 '{package_id}' 宣告的家族／款式（{family_id}/{variant_id}）與註冊表（{}/{}）不一致",
                 family.id,
@@ -817,10 +822,16 @@ mod tests {
             }
             checked.insert(id.to_string());
             let find = |key: &str| manifest.config.iter().find(|f| f.key == key);
-            let mode = find(MODE_CONFIG_KEY).expect("mode field");
-            let declared: Vec<&str> = mode.options.iter().map(|o| o.value.as_str()).collect();
             let expected: Vec<&str> = modes_of_package(id).map(|m| m.id).collect();
-            assert_eq!(declared, expected, "{id} modes");
+            match find(MODE_CONFIG_KEY) {
+                Some(mode) => {
+                    let declared: Vec<&str> =
+                        mode.options.iter().map(|o| o.value.as_str()).collect();
+                    assert_eq!(declared, expected, "{id} modes");
+                }
+                // 只有一種內容的套件不必讓使用者選
+                None => assert_eq!(expected.len(), 1, "{id} modes"),
+            }
             for legacy in members {
                 for old in legacy_manifest_fields(legacy.legacy_id) {
                     let key = legacy.new_config_key(&old.key);
@@ -854,7 +865,7 @@ mod tests {
             .filter(|f| renamed_members(f.package_id).next().is_some())
             .map(|f| f.package_id.to_string())
             .collect();
-        assert_eq!(expected.len(), 6);
+        assert_eq!(expected.len(), 7);
         assert_eq!(checked, expected);
     }
 
@@ -1033,16 +1044,17 @@ mod tests {
         ]);
         let after = migrate_package_notifications(&before);
         let expected = owned(&[
-            ("com.deskkit.focus", false),
+            ("com.deskkit.timer", false),
+            ("com.deskkit.focus", true),
             ("com.deskkit.time", true),
             ("com.other.x", false),
         ]);
         assert_eq!(after, expected);
         assert_eq!(migrate_package_notifications(&after), after);
         // 整合套件已有的開關不被取代
-        let decided = owned(&[("com.deskkit.focus", true), ("com.deskkit.pomodoro", false)]);
+        let decided = owned(&[("com.deskkit.timer", true), ("com.deskkit.pomodoro", false)]);
         assert_eq!(
-            migrate_package_notifications(&decided).get("com.deskkit.focus"),
+            migrate_package_notifications(&decided).get("com.deskkit.timer"),
             Some(&true)
         );
     }
@@ -1113,7 +1125,7 @@ mod tests {
             ("com.deskkit.countdown", "com.deskkit.time", "countdown"),
             ("com.deskkit.time-progress", "com.deskkit.time", "progress"),
             ("com.deskkit.notes-todo", "com.deskkit.focus", "todo"),
-            ("com.deskkit.pomodoro", "com.deskkit.focus", "pomodoro"),
+            ("com.deskkit.pomodoro", "com.deskkit.timer", "pomodoro"),
             (
                 "com.deskkit.media-player",
                 "com.deskkit.media",
@@ -1136,9 +1148,12 @@ mod tests {
             let variant = variant_by_id(mode).expect("模式必存在於註冊表");
             assert_eq!(variant.package_id, package_id, "{legacy_id}");
         }
-        // 每個模式恰好有一個來源
+        // 除了這幾個沒有舊套件的新模式，每個模式恰好有一個來源
+        let new_modes = ["alarm", "timer", "stopwatch", "album"];
         let modes: BTreeSet<&str> = LEGACY_MIGRATION_MAP.iter().map(|l| l.mode).collect();
-        assert_eq!(modes.len(), VARIANTS.len());
+        assert_eq!(modes.len(), expected.len());
+        assert!(new_modes.iter().all(|mode| !modes.contains(mode)));
+        assert_eq!(modes.len() + new_modes.len(), VARIANTS.len());
     }
 
     #[test]
@@ -1332,6 +1347,7 @@ mod tests {
                 preferred_interval_ms: 1000,
                 local_time: false,
             },
+            notifications: None,
             config: Vec::new(),
             actions: Vec::new(),
         }
@@ -1487,7 +1503,7 @@ mod tests {
 
     #[test]
     fn 向後相容_家族清單完整性() {
-        // FAMILIES 的 10 個 ID 皆可通过 family_by_id 找回（注册表自洽）
+        // FAMILIES 的每個 ID 皆可通过 family_by_id 找回（注册表自洽）
         for family in FAMILIES {
             assert_eq!(
                 family_by_id(family.id).map(|found| found.id),

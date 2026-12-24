@@ -1,7 +1,7 @@
 //! 小工具類別標籤與使用者自訂類別模型（純資料與驗證邏輯，無 Win32 相依）。
 //!
 //! 支援：
-//! - 內建標準類別：10 個官方類別（與 [`crate::family::registry::FAMILIES`] 一一對應）與 `未分類`
+//! - 內建標準類別：10 個官方類別（每個 [`crate::family::registry::FAMILIES`] 屬於其中一個）與 `未分類`
 //! - `manifest.toml` 的選填 `[widget].category` 欄位（省略時自動依官方套件 ID 推斷）
 //! - 使用者自訂類別（新增、改名、刪除）與單一小工具的類別覆寫（向下相容持久化於 `layout.json`）
 
@@ -488,17 +488,21 @@ mod tests {
     fn builtin_inference_covers_official_widgets_and_falls_back_to_other() {
         let category =
             |id: &str, manifest: &str| default_category_for(id, manifest, &[]).to_string();
-        // 每個官方家族對應同名的內建類別，順序一致
+        // 每個官方家族都屬於內建類別，順序一致；一個類別可以有多個家族
         let official: Vec<&str> = BUILTIN_CATEGORIES.iter().map(|c| c.id).collect();
-        let families: Vec<&str> = crate::family::registry::FAMILIES
+        let mut families: Vec<&str> = crate::family::registry::FAMILIES
             .iter()
             .map(|f| f.category_id)
             .collect();
+        families.dedup();
         assert_eq!(official[..official.len() - 1], families[..]);
         assert_eq!(category("com.deskkit.system-monitor", ""), CATEGORY_SYSTEM);
         // 舊套件的 Manifest 仍宣告改版前的類別：以註冊表為準
         assert_eq!(category("com.deskkit.storage", "system"), CATEGORY_STORAGE);
         assert_eq!(category("com.deskkit.stocks", "life"), CATEGORY_FINANCE);
+        assert_eq!(category("com.deskkit.alarm", ""), CATEGORY_TIME);
+        assert_eq!(category("com.deskkit.timer", ""), CATEGORY_FOCUS);
+        assert_eq!(category("com.deskkit.album", ""), CATEGORY_LIFE);
         assert_eq!(category("com.example.thirdparty", ""), CATEGORY_OTHER);
         // 第三方以舊顯示名稱宣告仍可對應
         assert_eq!(

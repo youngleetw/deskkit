@@ -1029,12 +1029,13 @@ fn 已移除的舊小工具不會重新出現() {
     dir.save(&layout);
     let summary = migrated(launch(&dir, CleanUp::Now, OK).unwrap());
     let layout = dir.layout();
-    assert_eq!(layout.removed_bundled, vec![id("focus")]);
+    assert_eq!(layout.removed_bundled, vec![id("focus"), id("timer")]);
     for old in ["notes-todo", "pomodoro#2"] {
         let item = summary.moved.iter().find(|m| m.old_key == id(old)).unwrap();
         assert!(!item.enabled && !layout.enabled_widgets.contains(&item.new_key));
         assert_eq!(dir.config(&item.new_key).values[MARK], id(old));
-        assert!(item.new_key == id("focus") || layout.retained_instances.contains(&item.new_key));
+        let primary = package_of(&item.new_key) == item.new_key;
+        assert!(primary || layout.retained_instances.contains(&item.new_key));
     }
 }
 
@@ -1362,7 +1363,7 @@ const EXPECTED: &[ExpectedRow] = &[
     ),
     (
         "pomodoro",
-        "focus",
+        "timer",
         "pomodoro",
         &[
             ("phase", "long_break", "phase"),
@@ -1435,6 +1436,10 @@ fn 改名的設定與手寫的對照一致() {
         let manifest = WidgetManifest::from_toml_str(&fs::read_to_string(path).unwrap()).unwrap();
         for (key, value) in &expected {
             let field = manifest.config.iter().find(|f| f.key == *key);
+            if field.is_none() && key == "mode" && *new == "focus" {
+                // 待辦只有一種內容，不宣告模式；設定檔裡留著的值不影響它
+                continue;
+            }
             let field = field.unwrap_or_else(|| unreachable!("{new} 沒有設定 {key}"));
             assert!(
                 field.options.is_empty() || field.options.iter().any(|o| o.value == *value),
@@ -1897,7 +1902,7 @@ fn 情境寫不進去時提醒仍會換鍵() {
     let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
     assert_eq!(summary.warnings.len(), 1);
     let raw = fs::read_to_string(dir.0.join(NOTIFICATIONS_FILE)).unwrap();
-    assert!(!raw.contains("com.deskkit.pomodoro") && raw.contains("com.deskkit.focus"));
+    assert!(!raw.contains("com.deskkit.pomodoro") && raw.contains("com.deskkit.timer"));
     assert!(
         fs::read_to_string(dir.0.join("scenes.json.bak"))
             .unwrap()
@@ -1965,7 +1970,7 @@ fn 過期的提醒不會蓋過搬過去的提醒() {
     let future = 2_000_000_000_000;
     // 不確定會配到第幾個：每一個可能的新鍵都放一則過期的
     let mut before = vec![("pomodoro", "phase-end", future)];
-    before.extend(["focus", "focus#2", "focus#3", "focus#4"].map(|key| (key, "phase-end", 5)));
+    before.extend(["timer", "timer#2", "timer#3", "timer#4"].map(|key| (key, "phase-end", 5)));
     note(&before);
     // 情境檔寫不進去：收尾未完成，下次啟動會重做
     let lock = open_shared(&dir.0.join("scenes.json"), 1);
@@ -2108,9 +2113,9 @@ fn 匯入舊版匯出的版面檔() {
     content.stacks[0].widget_ids[1] = id("pomodoro");
     migrate_imported(&mut content, &local.0, &[id("focus#2")]);
     assert_eq!(content.instances[0].key, id("focus"));
-    assert_eq!(content.instances[1].key, id("focus#3"));
+    assert_eq!(content.instances[1].key, id("timer"));
     assert_eq!(content.instances[1].config["mode"], "pomodoro");
-    assert_eq!(content.stacks[0].widget_ids, [id("focus"), id("focus#3")]);
+    assert_eq!(content.stacks[0].widget_ids, [id("focus"), id("timer")]);
     // 已是新格式：不動
     let same = content.clone();
     migrate_imported(&mut content, &local.0, &[]);

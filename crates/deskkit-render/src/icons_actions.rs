@@ -43,7 +43,7 @@ pub fn is_action_icon(name: &str) -> bool {
             | "folder"
             | "envelope"
             | "app_grid"
-    )
+    ) || crate::icons_time::is_time_icon(name)
 }
 
 /// 單次圖示繪製所需的共用參數。
@@ -76,7 +76,7 @@ impl<'a> IconPen<'a> {
         }
     }
 
-    fn pt(&self, x: f32, y: f32) -> Vector2 {
+    pub(crate) fn pt(&self, x: f32, y: f32) -> Vector2 {
         Vector2 {
             X: self.cx + self.r * x,
             Y: self.cy + self.r * y,
@@ -349,7 +349,7 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 pen.line(-0.74, -0.46, 0.0, 0.10);
                 pen.line(0.0, 0.10, 0.74, -0.46);
             }
-            _ => return Ok(false),
+            _ => return crate::icons_time::draw_time_icon(pen, name),
         }
     }
     Ok(true)
@@ -357,7 +357,7 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
 
 impl IconPen<'_> {
     /// 以偏移圓心畫圓弧（座標皆為半徑倍率）。
-    unsafe fn arc_at(
+    pub(crate) unsafe fn arc_at(
         &self,
         ox: f32,
         oy: f32,

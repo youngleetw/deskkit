@@ -19,7 +19,10 @@ members = [
     "widgets/widget-io-network",
     "widgets/widget-power",
     "widgets/widget-time",
+    "widgets/widget-alarm",
     "widgets/widget-focus",
+    "widgets/widget-timer",
+    "widgets/widget-album",
     "widgets/widget-media",
 ]
 

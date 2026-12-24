@@ -66,6 +66,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
+mod control_paint;
 mod motion;
 mod text_layer;
 mod tile_paint;
@@ -490,8 +491,8 @@ impl TextMeasurer for DirectWriteMeasurer<'_> {
         tabular_nums: bool,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        if content == "[bar]" {
-            // 行事曆行程的彩色細直條：固定寬度，高度由字級決定
+        if matches!(content, "[bar]" | "[col]") {
+            // 行程的彩色細直條與直條圖的一根：高度由字級決定；`[col]` 的寬度另由節點指定
             return (3.0, (size * 1.25).max(14.0));
         }
         let (icon_opt, raw_text) = split_inline_icon(content);
@@ -2366,6 +2367,8 @@ unsafe fn draw_primitive(
                     };
                     let bar_brush = make_brush(ctx, col)?;
                     ctx.FillRoundedRectangle(&raw const bar, &bar_brush);
+                } else if content == "[col]" {
+                    control_paint::draw_column(ctx, gpu, primitive, col)?;
                 } else if let Some(dotted_text) = content.strip_prefix("[dot]").map(str::trim) {
                     // 月曆上有行程的日期：置中數字 + 下方小圓點
                     draw_text(
@@ -2807,7 +2810,8 @@ unsafe fn draw_primitive(
                 // 圖示名稱的樣式後綴：`:primary` 強調色實心膠囊＋白色圖示與文字；`:plain` 只有圖示、
                 // 平時不畫底色（懸停／按下才淡淡浮現）；`:disabled` 變淡且不回應。
                 // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
-                let primary = style == ButtonStyle::Primary;
+                let danger = style == ButtonStyle::Danger;
+                let primary = style == ButtonStyle::Primary || danger;
                 let quiet = matches!(
                     style,
                     ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
@@ -2825,7 +2829,11 @@ unsafe fn draw_primitive(
                 let bg_color = if primary {
                     // 懸停略亮、按下略暗（實心按鈕不能沿用灰色控制項的疊色）
                     let lit = mix_color(
-                        palette.accent,
+                        if danger {
+                            palette.danger
+                        } else {
+                            palette.accent
+                        },
                         ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         hover * 0.12,
                     );
@@ -2880,6 +2888,9 @@ unsafe fn draw_primitive(
                 } else {
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
+                }
+                if let Some(edge) = control_paint::accent_edge(palette).filter(|_| primary) {
+                    control_paint::draw_edge(ctx, &pill, edge)?;
                 }
                 if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
@@ -2944,6 +2955,8 @@ unsafe fn draw_primitive(
                             icon_surface,
                         )?;
                     }
+                } else if let Some(on) = chosen_icon.and_then(control_paint::switch_state) {
+                    control_paint::draw_switch(ctx, primitive, palette, on, disabled, press)?;
                 } else if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
                         _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
@@ -3355,6 +3368,21 @@ unsafe fn draw_radial_gauge(
             ctx.DrawEllipse(&raw const ellipse, &track_brush, track_w, None);
         }
 
+        if let Some(edge) = control_paint::accent_edge(palette).filter(|_| ratio > 0.004) {
+            // 透明卡片：已完成段外圍一圈細邊，強調色在同色的桌布上也看得出範圍
+            draw_arc_path(
+                ctx,
+                gpu,
+                resources,
+                cx,
+                cy,
+                radius,
+                start_angle,
+                ratio.clamp(0.004, 0.999) * max_sweep,
+                stroke_w + 2.0,
+                &make_brush(ctx, edge)?,
+            )?;
+        }
         if ratio > 0.004 {
             if !open_arc && ratio >= 0.998 {
                 let ellipse = D2D1_ELLIPSE {

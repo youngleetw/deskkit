@@ -31,6 +31,8 @@ pub enum ButtonStyle {
     Standard,
     /// `:primary`：強調色實心膠囊、白色圖示與文字（主要動作）
     Primary,
+    /// `:danger`：與 `:primary` 相同但用警示紅（再按一次就刪除）
+    Danger,
     /// `:plain`：只有圖示，平時不畫底色（次要的媒體控制等）
     Plain,
     /// `:quiet`：與 `:plain` 相同但更安靜：14 DIP 的淡色圖示，滑鼠移上去才變清楚（更新按鈕）
@@ -56,6 +58,8 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     };
     let (base, style) = if let Some(base) = name.strip_suffix(":primary") {
         (base, ButtonStyle::Primary)
+    } else if let Some(base) = name.strip_suffix(":danger") {
+        (base, ButtonStyle::Danger)
     } else if let Some(base) = name.strip_suffix(":plain") {
         (base, ButtonStyle::Plain)
     } else if let Some(base) = name.strip_suffix(":quiet") {
@@ -2224,6 +2228,10 @@ mod tests {
         assert_eq!(
             button_style(Some("next:plain")),
             (Some("next"), ButtonStyle::Plain)
+        );
+        assert_eq!(
+            button_style(Some("trash:danger")),
+            (Some("trash"), ButtonStyle::Danger)
         );
         for (icon, style) in [
             ("refresh:quiet", ButtonStyle::Quiet),

@@ -1089,9 +1089,12 @@ mod tests {
             include_str!("../../../../widgets/widget-io-network/manifest.toml"),
             include_str!("../../../../widgets/widget-power/manifest.toml"),
             include_str!("../../../../widgets/widget-time/manifest.toml"),
+            include_str!("../../../../widgets/widget-alarm/manifest.toml"),
             include_str!("../../../../widgets/widget-focus/manifest.toml"),
+            include_str!("../../../../widgets/widget-timer/manifest.toml"),
             include_str!("../../../../widgets/widget-media/manifest.toml"),
             include_str!("../../../../widgets/widget-weather/manifest.toml"),
+            include_str!("../../../../widgets/widget-album/manifest.toml"),
             include_str!("../../../../widgets/widget-stocks/manifest.toml"),
             include_str!("../../../../widgets/widget-ai-usage/manifest.toml"),
             include_str!("../../../../widgets/widget-launcher/manifest.toml"),
@@ -1146,7 +1149,10 @@ mod tests {
     #[test]
     fn search_lists_only_the_contents_that_match() {
         for (query, expected) in [
-            ("番茄鐘", vec![("focus", Some("pomodoro"))]),
+            ("番茄鐘", vec![("timer", Some("pomodoro"))]),
+            ("碼錶", vec![("timer", Some("stopwatch"))]),
+            ("鬧鐘", vec![("alarm", None)]),
+            ("照片", vec![("album", None)]),
             ("記憶體", vec![("system-monitor", Some("memory"))]),
             ("處理器", vec![("system-monitor", Some("cpu"))]),
             ("GPU", vec![("system-monitor", Some("gpu"))]),
@@ -1461,7 +1467,7 @@ mod tests {
         let layouts = SHELF_SIZES.map(|size| layout_shelf(&groups, size, 928.0));
         for old in &layouts {
             for new in &layouts {
-                for (g, i) in [(0, 3), (3, 0), (10, 5)] {
+                for (g, i) in [(0, 3), (3, 0), (13, 5)] {
                     let top = old.groups[g][i].frame.top;
                     let next = keep_in_view(old, new, top);
                     // 同一列的第一張

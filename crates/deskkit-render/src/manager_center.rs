@@ -1436,7 +1436,12 @@ fn third_party_icon(widget_id: &str) -> &'static str {
         ("network", "wifi"),
         ("notes", "checklist"),
         ("todo", "checklist"),
-        ("pomodoro", "stopwatch"),
+        ("pomodoro", "tomato"),
+        ("alarm", "bell"),
+        ("timer", "timer"),
+        ("stopwatch", "stopwatch"),
+        ("album", "photo"),
+        ("photo", "photo"),
         ("audio", "speaker"),
         ("storage", "drive"),
         ("disk", "drive"),
@@ -18295,6 +18300,14 @@ label = "重新整理"
     fn official_manifests_use_known_pictures_and_one_line_descriptions() {
         for (name, text) in [
             (
+                "alarm",
+                include_str!("../../../widgets/widget-alarm/manifest.toml"),
+            ),
+            (
+                "album",
+                include_str!("../../../widgets/widget-album/manifest.toml"),
+            ),
+            (
                 "focus",
                 include_str!("../../../widgets/widget-focus/manifest.toml"),
             ),
@@ -18321,6 +18334,10 @@ label = "重新整理"
             (
                 "time",
                 include_str!("../../../widgets/widget-time/manifest.toml"),
+            ),
+            (
+                "timer",
+                include_str!("../../../widgets/widget-timer/manifest.toml"),
             ),
             (
                 "weather",
