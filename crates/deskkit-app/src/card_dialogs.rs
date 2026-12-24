@@ -14,6 +14,7 @@
 use std::path::Path;
 use std::sync::{Mutex, PoisonError, mpsc};
 
+use deskkit_common::{PromptKind, WidgetActionDecl, WidgetManifest};
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::text_dialog::{
     OpenTextDialog, TextDialogKind, TextDialogPoll, open_text_dialog,
@@ -21,7 +22,8 @@ use deskkit_desktop::text_dialog::{
 use deskkit_desktop::{LaunchValidator, PersistedLayout, is_system_light_theme};
 
 use super::{
-    ActiveWidget, StackRequest, dispatch_host_actions, launcher_host, scenes, smart_stack,
+    ActiveWidget, ManagerActionTrigger, StackRequest, dispatch_host_actions,
+    dispatch_manager_actions, launcher_host, scenes, smart_stack,
 };
 
 /// 輸入的文字要交給誰。
@@ -31,6 +33,8 @@ pub(super) enum DialogTarget {
     Note(String),
     /// 啟動器的新增項目（實例鍵）
     Launcher(String),
+    /// 小工具自己的動作（實例鍵, 動作 ID）：文字以 `on_action(id, Some(文字))` 送回
+    Action(String, String),
     /// 把目前桌面存成情境的名稱
     SceneName,
 }
@@ -38,7 +42,7 @@ pub(super) enum DialogTarget {
 impl DialogTarget {
     fn widget(&self) -> Option<&str> {
         match self {
-            Self::Note(key) | Self::Launcher(key) => Some(key),
+            Self::Note(key) | Self::Launcher(key) | Self::Action(key, _) => Some(key),
             Self::SceneName => None,
         }
     }
@@ -81,6 +85,48 @@ pub(super) fn request_launch_target(widget: &ActiveWidget, validator: LaunchVali
     );
 }
 
+/// 小工具的動作要先輸入文字（右鍵選單，或小工具以 `card/prompt` 要求）。標題、提示字、按鈕與檢查方式
+/// 取自 manifest。
+pub(super) fn request_action(widget: &ActiveWidget, action: &WidgetActionDecl, initial: String) {
+    request(
+        DialogTarget::Action(widget.id().to_string(), action.id.clone()),
+        TextDialogKind::Text {
+            card: widget.window.hwnd().0 as isize,
+            title: action.prompt_heading().to_string(),
+            placeholder: action.prompt_placeholder.clone(),
+            check: action.prompt_kind,
+            initial,
+            confirm: action.effective_prompt_confirm().to_string(),
+        },
+    );
+}
+
+/// 小工具在卡片上請宿主開輸入框（`card/prompt`）；不是這個動作時回傳 `false`。
+///
+/// 只能在 `execute_host_actions` 完成權限與觸發條件（使用者點擊）檢查後呼叫。
+pub(super) fn handle_prompt(widget: &ActiveWidget, action_path: &str) -> bool {
+    let Some(prompt) = deskkit_common::host_actions::parse_card_prompt(action_path) else {
+        return false;
+    };
+    if let Some(action) = prompt_action(&widget.pkg.manifest, &prompt.action) {
+        request_action(widget, action, prompt.initial);
+    } else {
+        tracing::warn!(
+            widget_id = widget.id(),
+            "card/prompt 指定的動作不存在，或沒有宣告 prompt_text"
+        );
+    }
+    true
+}
+
+/// manifest 中可以帶文字的動作。
+fn prompt_action<'a>(manifest: &'a WidgetManifest, id: &str) -> Option<&'a WidgetActionDecl> {
+    manifest
+        .actions
+        .iter()
+        .find(|a| a.prompt_text && a.id == id)
+}
+
 /// 已送出、等小工具掛載的文字。
 #[derive(Debug, PartialEq, Eq)]
 struct Answer {
@@ -121,6 +167,9 @@ impl CardDialogs {
             DialogTarget::SceneName,
             |kind| open_text_dialog(kind, dark),
             TextDialogKind::Text {
+                card: 0,
+                placeholder: String::new(),
+                check: PromptKind::Text,
                 title: deskkit_common::ui_copy::SCENE_NAME_PROMPT_TITLE.to_string(),
                 initial: default_name,
                 confirm: deskkit_common::ui_copy::SCENE_NAME_CONFIRM.to_string(),
@@ -206,6 +255,20 @@ impl CardDialogs {
                         effect.refresh_telemetry |= add_note(w, &text, t.configs_dir, t.weather_tx);
                         effect.config_changed = true;
                     }
+                }
+                DialogTarget::Action(widget_id, action_id) => {
+                    let trigger = ManagerActionTrigger {
+                        widget_id,
+                        action_id,
+                        payload: Some(text),
+                    };
+                    effect.refresh_telemetry |= dispatch_manager_actions(
+                        t.widgets,
+                        &[trigger],
+                        t.configs_dir,
+                        Some(t.weather_tx),
+                    );
+                    effect.config_changed = true;
                 }
                 DialogTarget::Launcher(key) => {
                     if let Some(w) = t.widgets.iter_mut().find(|w| w.id() == key) {
@@ -355,6 +418,42 @@ mod tests {
         // 只要求一次，不會每一輪都催堆疊
         assert_eq!(dialogs.take_ready(|_| false).1, Vec::<String>::new());
         assert_eq!(dialogs.take_ready(|key| key == NOTE).0.len(), 1);
+    }
+
+    #[test]
+    fn only_actions_that_take_text_can_be_prompted_for() {
+        let manifest = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.example.prompt"
+name = "P"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+[permissions]
+host_actions = ["card.prompt"]
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+[[actions]]
+id = "set_time"
+label = "設定時間…"
+prompt_text = true
+[[actions]]
+id = "reset"
+label = "重設"
+"#,
+        )
+        .expect("valid");
+        assert!(prompt_action(&manifest, "set_time").is_some());
+        assert!(prompt_action(&manifest, "reset").is_none());
+        assert!(prompt_action(&manifest, "missing").is_none());
+
+        // 結果跟著實例走：卡片移除後不套用
+        let target = DialogTarget::Action(NOTE.to_string(), "set_time".to_string());
+        assert!(target.exists(&desk(&[NOTE])));
+        assert!(!target.exists(&desk(&[])));
     }
 
     #[test]

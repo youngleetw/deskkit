@@ -24,6 +24,10 @@ use crate::popup_menu::{self, MenuPlacement};
 pub enum WidgetMenuCommand {
     /// 立即更新這個小工具的資料
     Refresh,
+    /// 小工具自己的第 n 個動作（清單由呼叫端提供；manifest `[[actions]] menu = true`）
+    Action(u8),
+    /// 把第 n 個設定改成第 m 個選項（清單由呼叫端提供；manifest `[[config]] menu = true`）
+    SetOption(u8, u8),
     /// 改為指定尺寸
     Resize(WidgetSize),
     /// 開啟管理中心並切到此小工具的設定頁
@@ -85,6 +89,15 @@ impl WidgetMenuEntry {
     }
 }
 
+/// 右鍵選單中的一個設定子選單。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidgetMenuSetting {
+    /// 設定的顯示名稱
+    pub label: String,
+    /// 選項：(顯示名稱, 是目前的值)
+    pub options: Vec<(String, bool)>,
+}
+
 /// 產生右鍵選單所需的狀態。
 #[derive(Debug, Clone, Copy)]
 pub struct WidgetMenuSpec<'a> {
@@ -92,6 +105,10 @@ pub struct WidgetMenuSpec<'a> {
     pub widget_name: &'a str,
     /// 這個小工具目前的內容可以「立即更新」
     pub can_refresh: bool,
+    /// 小工具自己的動作（顯示名稱）
+    pub actions: &'a [String],
+    /// 可以直接在選單上改的設定
+    pub settings: &'a [WidgetMenuSetting],
     /// 支援的尺寸
     pub sizes: &'a [WidgetSize],
     /// 目前尺寸
@@ -120,6 +137,7 @@ pub struct WidgetMenuSpec<'a> {
 /// - 能復原上一個堆疊操作時，第一項是「復原疊放」等（後接分隔線；版面鎖定時變灰），與 macOS「編輯」
 ///   選單的「復原」相同位置。
 /// - 「立即更新」（取得外部資訊的小工具；最小的尺寸放不下按鈕時也能更新）。
+/// - 小工具自己的動作與設定子選單（目前的值打勾），上下各一條分隔線。
 /// - 「大小 ▸」由小到大列出支援的尺寸（目前尺寸打勾）；在堆疊中時改稱「堆疊大小」，整組一起改。
 /// - 設定與「再放一個」。
 /// - 堆疊：在堆疊中時「顯示 ▸（成員清單）」「自動輪替」「將「X」移出堆疊」「解散堆疊」；不在堆疊中時列出可以
@@ -143,6 +161,14 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
             deskkit_common::refresh::LABEL,
             WidgetMenuCommand::Refresh,
         ));
+    }
+    let own = own_entries(spec);
+    if !own.is_empty() {
+        if spec.can_refresh {
+            entries.push(WidgetMenuEntry::separator());
+        }
+        entries.extend(own);
+        entries.push(WidgetMenuEntry::separator());
     }
     if spec.sizes.len() > 1 {
         let sizes = WidgetSize::ALL
@@ -184,7 +210,7 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
             enabled: true,
         });
     }
-    if spec.can_refresh || spec.sizes.len() > 1 {
+    if spec.sizes.len() > 1 || entries.last().is_some_and(|e| e.command.is_some()) {
         entries.push(WidgetMenuEntry::separator());
     }
     let configure = if name.is_empty() {
@@ -297,6 +323,37 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
         WidgetMenuCommand::OpenManager,
     ));
     entries
+}
+
+/// 小工具自己的動作與設定子選單。
+fn own_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEntry> {
+    let index = |i: usize| u8::try_from(i).unwrap_or(u8::MAX);
+    let actions = spec
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, label)| WidgetMenuEntry::item(label, WidgetMenuCommand::Action(index(i))));
+    let settings = spec
+        .settings
+        .iter()
+        .enumerate()
+        .filter(|(_, setting)| !setting.options.is_empty())
+        .map(|(i, setting)| WidgetMenuEntry {
+            submenu: setting
+                .options
+                .iter()
+                .enumerate()
+                .map(|(k, (label, current))| WidgetMenuEntry {
+                    checked: *current,
+                    ..WidgetMenuEntry::item(label, WidgetMenuCommand::SetOption(index(i), index(k)))
+                })
+                .collect(),
+            label: setting.label.clone(),
+            command: None,
+            checked: false,
+            enabled: true,
+        });
+    actions.chain(settings).collect()
 }
 
 /// 開著的右鍵選單；丟掉它不會關閉選單，只是不再理會選擇。
@@ -447,6 +504,8 @@ mod tests {
         WidgetMenuSpec {
             widget_name: name,
             can_refresh: false,
+            actions: &[],
+            settings: &[],
             sizes,
             current,
             can_rearrange: true,
@@ -569,6 +628,67 @@ mod tests {
         assert_eq!(entries[0].label, "立即更新");
         assert!(entries[0].enabled);
         assert_eq!(entries[1].command, None);
+    }
+
+    #[test]
+    fn the_widgets_own_actions_sit_between_refresh_and_size() {
+        use WidgetMenuCommand as C;
+        let actions = ["開始／暫停".to_string(), "設定時間…".to_string()];
+        let settings = [WidgetMenuSetting {
+            label: "模式".to_string(),
+            options: vec![("倒數計時".to_string(), true), ("碼錶".to_string(), false)],
+        }];
+        let sizes = [WidgetSize::Small2x2, WidgetSize::Medium4x2];
+        let full = WidgetMenuSpec {
+            can_refresh: true,
+            actions: &actions,
+            settings: &settings,
+            ..spec("計時", &sizes, WidgetSize::Small2x2, &[])
+        };
+        let entries = build_widget_menu_entries(&full);
+        assert_eq!(
+            commands(&entries)[..9],
+            [
+                Some(C::Refresh),
+                None,
+                Some(C::Action(0)),
+                Some(C::Action(1)),
+                None, // 模式 ▸
+                None,
+                None, // 大小 ▸
+                None,
+                Some(C::Configure),
+            ]
+        );
+        let mode = &entries[4];
+        assert_eq!(mode.label, "模式");
+        assert_eq!(
+            commands(&mode.submenu),
+            [Some(C::SetOption(0, 0)), Some(C::SetOption(0, 1))]
+        );
+        assert!(mode.submenu[0].checked && !mode.submenu[1].checked);
+        // 選單編號與子選單的順序一致
+        let flat = selectable_commands(&entries);
+        assert_eq!(command_for_id(&flat, 5), Some(C::SetOption(0, 1)));
+
+        // 任何組合都不會有相連或開頭的分隔線
+        for (can_refresh, actions, sizes) in [
+            (false, &actions[..], &sizes[..1]),
+            (false, &actions[..], &sizes[..]),
+            (true, &actions[..], &sizes[..1]),
+            (true, &[][..], &sizes[..1]),
+        ] {
+            let entries = build_widget_menu_entries(&WidgetMenuSpec {
+                can_refresh,
+                actions,
+                settings: &[],
+                sizes,
+                ..full
+            });
+            let line = |e: &WidgetMenuEntry| e.command.is_none() && e.submenu.is_empty();
+            assert!(!line(&entries[0]));
+            assert!(entries.windows(2).all(|w| !(line(&w[0]) && line(&w[1]))));
+        }
     }
 
     #[test]

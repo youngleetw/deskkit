@@ -58,6 +58,82 @@ pub const PERM_AI_USAGE: &str = "ai.usage";
 /// 小工具只送出項目序號（`launcher/open?slot=N`），實際目標一律由宿主從該實例的設定檔讀取，
 /// 沙盒無法指定任意路徑或網址（見 `crate::launcher`）。v1 只開放給內建套件（宿主另行檢查）。
 pub const PERM_LAUNCHER_OPEN: &str = "launcher.open";
+/// 權限名稱：請宿主替自己的動作開啟文字輸入框。
+pub const PERM_CARD_PROMPT: &str = "card.prompt";
+
+/// `card/prompt` 的動詞。
+const CARD_PROMPT_VERB: &str = "card/prompt";
+/// 輸入框預填文字的長度上限（字元）。
+pub const MAX_PROMPT_INITIAL_CHARS: usize = 200;
+
+/// 小工具請宿主開啟的輸入框：標題、提示字、按鈕與檢查方式取自 `[[actions]]` 中 `action` 的欄位
+/// （必須宣告 `prompt_text = true`），結果以 `on_action(action, Some(文字))` 送回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardPrompt {
+    /// `[[actions]]` 的 `id`
+    pub action: String,
+    /// 預填文字（全選）；可為空
+    pub initial: String,
+}
+
+/// 組出開啟輸入框的完整 URI，交給 SDK 的 `host_open_uri`；需要 `card.prompt` 權限與使用者點擊。
+#[must_use]
+pub fn card_prompt_uri(action: &str, initial: &str) -> String {
+    let mut uri = format!("{HOST_ACTION_SCHEME}{CARD_PROMPT_VERB}?action={action}&initial=");
+    for c in initial.chars().take(MAX_PROMPT_INITIAL_CHARS) {
+        // 其他字元（含中文）原樣傳遞；只有會被誤讀的才編碼
+        match c {
+            '%' => uri.push_str("%25"),
+            '&' => uri.push_str("%26"),
+            '\n' | '\r' => uri.push_str("%20"),
+            _ => uri.push(c),
+        }
+    }
+    uri
+}
+
+/// 解析 `card/prompt?action=<動作 id>&initial=<文字>`（`initial` 可省略）；不是這個動作或沒有寫
+/// `action` 時回傳 `None`。
+#[must_use]
+pub fn parse_card_prompt(action_path: &str) -> Option<CardPrompt> {
+    let query = action_path.trim().strip_prefix(CARD_PROMPT_VERB)?;
+    let query = query.strip_prefix('?')?;
+    let mut prompt = CardPrompt {
+        action: String::new(),
+        initial: String::new(),
+    };
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("action", id)) => prompt.action = percent_decode(id).trim().to_string(),
+            Some(("initial", text)) => {
+                prompt.initial = percent_decode(text)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_PROMPT_INITIAL_CHARS)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    (!prompt.action.is_empty()).then_some(prompt)
+}
+
+/// `%XX` 還原成原本的位元組；不完整的 `%` 照原樣保留。
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let decoded = (b == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|h| h.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(decoded.unwrap_or(b));
+        i += if decoded.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// 單一宿主動作權限的定義。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +254,12 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
         name: PERM_LAUNCHER_OPEN,
         description_zh: "開啟你在此小工具設定中釘選的 App、資料夾與網址（只能開啟你自己填入的項目）",
         verbs: &["launcher/open", "launcher/add", "launcher/more"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_CARD_PROMPT,
+        description_zh: "在你點擊小工具時開啟文字輸入框，並取得你在裡面輸入的文字",
+        verbs: &[CARD_PROMPT_VERB],
         requires_clipboard_write: false,
     },
 ];
@@ -651,6 +733,7 @@ preferred_interval_ms = 1000
             "launcher/open?slot=1",
             "launcher/add",
             "launcher/more",
+            "card/prompt?action=label",
             "unknown/verb",
         ] {
             let mut throttle = HostActionThrottle::new();
@@ -762,5 +845,48 @@ mode = "on_wakeup"
 preferred_interval_ms = 1000
 "#;
         assert!(WidgetManifest::from_toml_str(raw).is_err());
+    }
+
+    #[test]
+    fn card_prompts_round_trip_their_text() {
+        for initial in ["", "07:30 起床", "A&B=100%", "50%25", "?a=b"] {
+            let uri = card_prompt_uri("edit_label", initial);
+            let path = uri.strip_prefix(HOST_ACTION_SCHEME).unwrap_or_default();
+            assert_eq!(host_action_verb(path), "card/prompt");
+            let prompt = parse_card_prompt(path).expect(initial);
+            assert_eq!(
+                (prompt.action.as_str(), prompt.initial.as_str()),
+                ("edit_label", initial)
+            );
+        }
+        // 手寫的網址：沒有編碼、沒有預填、不完整的百分號
+        let plain = parse_card_prompt("card/prompt?action=set&initial=5% 折扣%2").expect("plain");
+        assert_eq!(plain.initial, "5% 折扣%2");
+        assert_eq!(
+            parse_card_prompt("card/prompt?action=set").map(|p| p.initial),
+            Some(String::new())
+        );
+        let long = "字".repeat(MAX_PROMPT_INITIAL_CHARS + 50);
+        let capped = parse_card_prompt(&format!("card/prompt?action=set&initial={long}"));
+        assert_eq!(
+            capped.map(|p| p.initial.chars().count()),
+            Some(MAX_PROMPT_INITIAL_CHARS)
+        );
+        for bad in [
+            "card/prompt",
+            "card/prompt?initial=x",
+            "card/other?action=x",
+            "notes/add",
+        ] {
+            assert_eq!(parse_card_prompt(bad), None, "{bad}");
+        }
+        let without = manifest_with("", false);
+        assert!(
+            without
+                .authorize_host_action("card/prompt?action=x")
+                .is_err()
+        );
+        let with = manifest_with(r#""card.prompt""#, false);
+        assert!(with.authorize_host_action("card/prompt?action=x").is_ok());
     }
 }

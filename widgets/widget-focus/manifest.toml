@@ -104,6 +104,9 @@ button_label = "新增"
 description = "輸入一則新的待辦事項"
 prompt_text = true
 prompt_title = "新增待辦事項"
+prompt_placeholder = "要做什麼？"
+prompt_confirm = "新增"
+menu = true
 primary = true
 
 [[actions]]
@@ -111,6 +114,7 @@ id = "clear_done"
 label = "清除已完成項目"
 button_label = "清除"
 description = "移除所有已打勾的項目"
+menu = true
 
 [[actions]]
 id = "cycle_style"

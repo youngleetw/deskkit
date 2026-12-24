@@ -1526,7 +1526,7 @@ enum PendingModal {
     },
     ActionPrompt {
         w_idx: usize,
-        action: WidgetActionDecl,
+        action: Box<WidgetActionDecl>,
     },
     /// 清單設定：選擇檔案或資料夾填入「目標」
     PickListTarget {
@@ -4738,8 +4738,10 @@ impl WindowRuntime<'_, '_> {
                 if let Some(entry) = self.ui.widgets.get(w_idx) {
                     if let Some(act) = entry.manifest.actions.get(a_idx).cloned() {
                         if act.prompt_text {
-                            self.pending_modal =
-                                Some(PendingModal::ActionPrompt { w_idx, action: act });
+                            self.pending_modal = Some(PendingModal::ActionPrompt {
+                                w_idx,
+                                action: Box::new(act),
+                            });
                             return;
                         }
                         let widget_id = entry.instance_key.clone();
