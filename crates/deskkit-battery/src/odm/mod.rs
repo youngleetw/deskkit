@@ -174,6 +174,10 @@ fn seen(kind: WirelessDeviceKind, style: Style, spot: Spot) -> Entry {
 }
 
 /// 以同一個範本展開多個產品。
+#[allow(
+    clippy::large_types_passed_by_value,
+    reason = "只在第一次建立對照表時執行"
+)]
 fn models(template: Entry, list: &[Model]) -> Vec<Entry> {
     let mut all = Vec::new();
     for (brand, name, radio, cable) in list {

@@ -66,7 +66,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
             patient.ask(link, &request, |r| {
                 let p = body(r);
                 p.starts_with(&[0xAA, 0x30])
-                    .then(|| x23_se(byte(p, 8)?, byte(p, 9)?))?
+                    .then(|| Some(x23_se(byte(p, 8)?, byte(p, 9)?)))?
             })?
         }
         Style::X23SeF0 => {
@@ -77,7 +77,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
                     [0xF0, _, 0xAA | 0xF0, 0x30, ..] => 3,
                     _ => return None,
                 };
-                x23_se(byte(r, at + 7)?, byte(r, at + 8)?)
+                Some(x23_se(byte(r, at + 7)?, byte(r, at + 8)?))
             })?
         }
         Style::N87 => talk.ask(link, &[0xF0, 0x30, 0x02, 0x00, 0x02], |r| {
@@ -101,8 +101,8 @@ fn usual(p: &[u8]) -> Option<State> {
     (p.starts_with(&[0xAA, 0x30]) && charging <= 2).then(|| level(p[8], Some(charging != 0)))
 }
 
-fn x23_se(percent: u8, charging: u8) -> Option<State> {
-    Some(level(percent, (charging != 0xFF).then_some(charging != 0)))
+fn x23_se(percent: u8, charging: u8) -> State {
+    level(percent, (charging != 0xFF).then_some(charging != 0))
 }
 
 fn f1_se(link: &mut dyn Link, talk: &Talk, wired: bool) -> LinkResult<State> {

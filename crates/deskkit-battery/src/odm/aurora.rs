@@ -68,14 +68,14 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
         link.set_feature(&[0, 0, 0, target, 0x02, 0x00, 0x83])?;
         link.pause(first)?;
         let start = link.now_ms();
-        let mut stale = 0;
+        let mut leftovers = 0;
         while link.now_ms().saturating_sub(start) < NOT_READY_MS {
             match parse(&link.get_feature(0)?, style, target) {
                 Some(Reply::Done(done)) => return Ok(done),
                 Some(Reply::Pending) => state = State::Away,
                 Some(Reply::Stale) | None => {
-                    stale += 1;
-                    if stale > 1 {
+                    leftovers += 1;
+                    if leftovers > 1 {
                         continue 'send;
                     }
                 }

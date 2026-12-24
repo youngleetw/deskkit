@@ -152,11 +152,8 @@ fn query_once(link: &mut dyn Link, target: u8) -> LinkResult<Option<(u8, bool)>>
 }
 
 fn answer(r: &[u8]) -> Option<(u8, bool)> {
-    let (stage, percent) = match *r {
-        [0xBA, 0x01, stage, percent, ..] | [0xBB, _, _, _, _, stage, percent, ..] => {
-            (stage, percent)
-        }
-        _ => return None,
+    let ([0xBA, 0x01, stage, percent, ..] | [0xBB, _, _, _, _, stage, percent, ..]) = *r else {
+        return None;
     };
     let charging = match stage {
         1 => false,

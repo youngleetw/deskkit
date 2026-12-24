@@ -76,6 +76,10 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
 }
 
 pub fn entries() -> Vec<Entry> {
+    const APPLE: &[u32] = &[0x05AC_024F];
+    const LT75: Text = Text::Has(&["LANGTU", "LT75", "LT95"]);
+    const F88: Text = Text::Has(&["LANGTU", "F88"]);
+    const VK: Text = Text::OneOf(&["VK 75 Wireless Receiver", "VK99Pro Wireless Receiver"]);
     let make = |style, spot| seen(Keyboard, Odm::Sonix(style), spot);
     let vendor = Spot::exact(0xFF60, 0x0061);
     let plain = |spot: Spot, len| spot.both(0x00, exactly(len));
@@ -130,10 +134,6 @@ pub fn entries() -> Vec<Entry> {
     let command = |spot| make(Style::Command20, plain(spot, 33)).held();
     let radio = command(Spot::vendor().mi(3));
     let wired = |mi| command(Spot::vendor().mi(mi));
-    const APPLE: &[u32] = &[0x05AC_024F];
-    const LT75: Text = Text::Has(&["LANGTU", "LT75", "LT95"]);
-    const F88: Text = Text::Has(&["LANGTU", "F88"]);
-    const VK: Text = Text::OneOf(&["VK 75 Wireless Receiver", "VK99Pro Wireless Receiver"]);
     let gs3108: Text = Text::OneOf(&["GS3108T-PRO 2.4G"]);
     all.extend(
         [

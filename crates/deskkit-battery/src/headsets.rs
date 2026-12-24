@@ -40,6 +40,9 @@ pub enum Style {
     Xiberia,
     ZhuAudio,
     Misiom,
+    /// Stealth 600 PC Gen 3：Airoha 訊框中的 `CoAP` 讀取
+    TurtleBeach,
+    IkfPro2,
 }
 
 /// `55 65 pp ss` 中狀態碼的意義。
@@ -146,6 +149,8 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
             ];
             ask(link, &request, WINDOW_MS, zhuaudio)?
         }
+        Style::TurtleBeach => return turtle_beach(link),
+        Style::IkfPro2 => ikf_pro_2(link)?,
         Style::Misiom => {
             // 回覆只有百分比，沒有可供比對的編號
             let reply = ask_unlabelled(link, Pipe::Interrupt, &[0x55, 0x70], WINDOW_MS, |r| {
@@ -228,6 +233,107 @@ fn airoha(link: &mut dyn Link) -> LinkResult<State> {
         }
     }
     Ok(State::Away)
+}
+
+/// 自選的 `CoAP` 記號，用來認出自己的回覆。
+const TOKEN: [u8; 4] = *b"DKit";
+
+fn turtle_beach(link: &mut dyn Link) -> LinkResult<State> {
+    let mut request = vec![
+        0x06, 0x12, 0x00, 0x05, 0x5A, 0x0E, 0x00, 0x02, 0x99, 0x44, 0x01, 0x00, 0x01,
+    ];
+    request.extend_from_slice(&TOKEN);
+    request.extend_from_slice(b"\xB3GSI");
+    link.send(&request)?;
+    let mut stream = Vec::new();
+    for _ in 0..20 {
+        link.pause(30)?;
+        let report = link.get_input(0x07)?;
+        let Some(valid) = byte(&report, 1).filter(|count| *count > 0) else {
+            continue;
+        };
+        let end = (3 + usize::from(valid)).min(report.len());
+        stream.extend_from_slice(report.get(3..end).unwrap_or_default());
+        if let Some(state) = coap_level(&stream) {
+            return Ok(state);
+        }
+    }
+    Ok(State::Away)
+}
+
+/// 在位元組流中找出帶著自己記號的 `CoAP` 回覆。
+fn coap_level(stream: &[u8]) -> Option<State> {
+    let mut at = 0;
+    while let Some([0x05, kind, low, high, tail @ ..]) = stream.get(at..) {
+        let length = usize::from(u16::from_le_bytes([*low, *high]));
+        let content = tail.get(..length)?;
+        at += 4 + length;
+        let ([0x02, 0x99, message @ ..], 0x5B | 0x5D) = (content, kind) else {
+            continue;
+        };
+        if byte(message, 0)? & 0xCF != 0x44
+            || !matches!(byte(message, 1)?, 0x40..=0x5F)
+            || message.get(4..8)? != TOKEN
+        {
+            continue;
+        }
+        let options = message.get(8..)?;
+        let start = options.iter().position(|b| *b == 0xFF)? + 1;
+        return Some(kvp_level(&String::from_utf8_lossy(options.get(start..)?)));
+    }
+    None
+}
+
+/// `{"KVP":{"240":"85","250":"1"}}`：240 為電量，250 為充電。
+fn kvp_level(text: &str) -> State {
+    let object = text
+        .split_once("\"KVP\"")
+        .and_then(|(_, rest)| rest.split_once('{'))
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(inside, _)| inside);
+    let Some(object) = object else {
+        return State::Unfit;
+    };
+    let value = |name: &str| {
+        object.split(',').find_map(|pair| {
+            let (key, value) = pair.split_once(':')?;
+            let clean = |part: &str| part.trim().trim_matches('"').to_string();
+            (clean(key) == name).then(|| clean(value).parse::<u8>().ok())?
+        })
+    };
+    let charging = value("250").filter(|v| *v <= 1).map(|v| v == 1);
+    match value("240").filter(|percent| *percent <= 100) {
+        Some(percent) => known(percent, charging),
+        None => State::of(Reading::unknown_level(charging)),
+    }
+}
+
+fn ikf_pro_2(link: &mut dyn Link) -> LinkResult<Option<State>> {
+    link.send(&[
+        0x02, 0x55, 0x80, 0x00, 0x06, 0x00, 0xFF, 0x00, 0x02, 0xFA, 0x0C, 0xAA,
+    ])?;
+    for _ in 0..4 {
+        link.pause(50)?;
+        if let Some(state) = ikf_reply(&link.get_feature(0x03)?) {
+            return Ok(Some(state));
+        }
+    }
+    Ok(None)
+}
+
+fn ikf_reply(r: &[u8]) -> Option<State> {
+    let (length, count) = (usize::from(word_le(r, 4)?), usize::from(byte(r, 8)?));
+    if !r.starts_with(&[0x03, 0x55, 0x80, 0x00])
+        || byte(r, 6)? != 0xFF
+        || length != count + 4
+        || byte(r, 5 + length)? != 0xAA
+    {
+        return None;
+    }
+    match *r.get(9..9 + count)? {
+        [0xFA, 0x0C, percent, ..] | [0x0C, percent, ..] => Some(known(percent, None)),
+        _ => None,
+    }
 }
 
 fn alienware(link: &mut dyn Link) -> LinkResult<State> {
@@ -583,6 +689,21 @@ pub fn entries() -> Vec<Entry> {
         .observed(),
     ]);
 
+    let turtle = ff13(3);
+    let ikf = Spot::page(0xFF00)
+        .over(crate::interface::Bus::Usb)
+        .out(0x02, Some((64, 128)))
+        .feat(0x03, Some((12, 128)));
+    let stealth = Style::TurtleBeach;
+    all.extend([
+        new((0x10F5, 0x224C), "Turtle Beach", "Stealth 600 Gen 3", stealth, turtle)
+            .observed()
+            .untested(),
+        new((0x38B1, 0x3419), "iKF", "V11 Pro 2.0", Style::IkfPro2, ikf)
+            .observed()
+            .untested(),
+    ]);
+
     let (usual, id55) = (
         Style::Plain55(States::Usual),
         Spot::exact(0xFF90, 0x0001).both(0x55, None),
@@ -777,7 +898,7 @@ pub fn entries() -> Vec<Entry> {
             "ROCCAT",
             "Syn Max Air",
             Style::Roccat,
-            Spot::exact(0xFF00, 0x0001).mi(0).both(0x00, None),
+            Spot::exact(0xFF00, 0x0001).mi(0).both(0x00, Some((65, 65))),
         )
         .observed(),
         new(
@@ -1089,5 +1210,51 @@ mod tests {
             assert_eq!(mchose(&zeros), None);
             assert_eq!(aula_g9(&zeros), None);
         }
+    }
+
+    /// 規格範例：85% 充電，回覆分成兩份送達。
+    #[test]
+    fn turtle_beach_reads_json_over_coap() {
+        let json = br#"{"KVP":{"240":"85","250":"1"},"OR":"GSI"}"#;
+        let mut body = vec![0x02, 0x99, 0x64, 0x45, 0x00, 0x01];
+        body.extend_from_slice(&TOKEN);
+        body.push(0xFF);
+        body.extend_from_slice(json);
+        let mut stream = vec![0x05, 0x5D, body.len() as u8, 0x00];
+        stream.extend_from_slice(&body);
+        let part = |bytes: &[u8]| {
+            let mut r = vec![0x07, bytes.len() as u8, 0x00];
+            r.extend_from_slice(bytes);
+            padded(&r, 62)
+        };
+        let mut request = vec![6, 0x12, 0, 5, 0x5A, 0x0E, 0, 2, 0x99, 0x44, 1, 0, 1];
+        request.extend_from_slice(b"DKit\xB3GSI");
+        let mut link = Script::new()
+            .expect(&request, &[])
+            .fetch(0x07, &part(&stream[..30]))
+            .fetch(0x07, &part(&[]))
+            .fetch(0x07, &part(&stream[30..]));
+        let reading = only(read_as(0x10F5, 0x224C, &mut link));
+        assert_eq!((reading.percent, reading.charging), (Some(85), Some(true)));
+        // 別人的記號與不完整的文字
+        stream[12] ^= 1;
+        assert_eq!(coap_level(&stream), None);
+        assert_eq!(kvp_level("{}"), State::Unfit);
+        assert_eq!(kvp_level(r#"{"KVP":{"240":130}}"#), State::Silent);
+        assert_eq!(kvp_level(r#"{"KVP":{"240":60}}"#), known(60, None));
+    }
+
+    /// 規格範例：60%；FA 可能省略。
+    #[test]
+    fn ikf_v11_pro_2() {
+        let long = [3, 0x55, 0x80, 0, 7, 0, 0xFF, 0, 3, 0xFA, 0x0C, 0x3C, 0xAA];
+        let short = [3, 0x55, 0x80, 0, 6, 0, 0xFF, 0, 2, 0x0C, 0x3C, 0xAA];
+        for reply in [&long[..], &short[..]] {
+            assert_eq!(ikf_reply(&padded(reply, 64)), Some(known(60, None)));
+        }
+        let mut bad = long;
+        bad[12] = 0;
+        assert_eq!(ikf_reply(&bad), None);
+        assert_eq!(ikf_reply(&long[..9]), None);
     }
 }

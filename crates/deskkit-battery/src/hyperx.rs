@@ -240,7 +240,7 @@ pub fn entries() -> Vec<Entry> {
         .mi(2)
         .out(0x50, Some((64, 64)))
         .answer(0x51, Some((64, 64)));
-    let haste = Spot::exact(0xFF00, 0x0001).mi(2).both(0x00, None);
+    let haste = Spot::exact(0xFF00, 0x0001).mi(2).both(0x00, Some((65, 65)));
     vec![
         headset(
             HP,

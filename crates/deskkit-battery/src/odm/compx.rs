@@ -116,6 +116,7 @@ fn atk_8k(link: &mut dyn Link, wired: bool) -> LinkResult<State> {
 }
 
 pub fn entries() -> Vec<Entry> {
+    const PIKACHU: &str = "ATK F1 V3 PIKACHU Edition";
     const EITHER: &[Model] = &[
         ("ATK", "Dragonfly F1 4K", &[0x3554_F505], &[]),
         ("ATK", "Dragonfly F1 Pro", &[], &[0x3554_F502]),
@@ -220,7 +221,6 @@ pub fn entries() -> Vec<Entry> {
 
     let eight_k = make(Style::Atk8k, first.mi(1).feat_len(0));
     all.extend(models(eight_k, &[("ATK", "8K M", &[0x373B_1303], &[])]));
-    const PIKACHU: &str = "ATK F1 V3 PIKACHU Edition";
     all.extend(models(
         eight_k.text(Text::Product(PIKACHU)),
         &[("ATK", "F1 V3 PIKACHU Edition", &[], &[0x373B_132A])],

@@ -405,6 +405,7 @@ impl Entry {
     #[must_use]
     pub const fn is_passive(&self) -> bool {
         match self.protocol {
+            Protocol::Razer(style) => style.is_passive(),
             Protocol::Sony(style) => style.is_passive(),
             Protocol::Pad(style) => style.is_passive(),
             Protocol::Headset(style) => style.is_passive(),
@@ -420,7 +421,8 @@ impl Entry {
             | Protocol::Asus(asus::Style::StrixGo | asus::Style::TufH3)
             | Protocol::Headset(headsets::Style::JblQuantum) => Access::FeatureOnly,
             Protocol::Sony(style) => style.access(try_unverified),
-            Protocol::Pad(controllers::Style::SteamReceiver) => Access::Standby,
+            Protocol::Pad(controllers::Style::SteamReceiver)
+            | Protocol::Razer(razer::Style::Notices) => Access::Standby,
             Protocol::Odm(style) => style.access(),
             _ if self.is_passive() => Access::Listen,
             _ => Access::Converse,
@@ -447,7 +449,9 @@ impl Entry {
             // 規格：輸入仍持續到達時最多沿用 5 分鐘
             Protocol::Pad(controllers::Style::SteamReceiver) => 5 * 60_000,
             // 只在電量改變時送出，約每小時一次
-            Protocol::Sony(sony::Style::Pulse3d) => 2 * 60 * 60_000,
+            Protocol::Sony(sony::Style::Pulse3d) | Protocol::Razer(razer::Style::Notices) => {
+                2 * 60 * 60_000
+            }
             // 鍵盤查詢會重設睡眠計時，平時只聽事件
             Protocol::Odm(style) if style.waits_for_events() => 12 * 60 * 60_000,
             _ => 30 * 60_000,
@@ -607,7 +611,6 @@ mod tests {
             (0x1532, 0x0583),
             (0x1532, 0x0555),
             (0x1532, 0x0556),
-            (0x1532, 0x1014),
             (0x1532, 0x057A),
             (0x1532, 0x0095),
             (0x047F, 0x02EE),
@@ -642,6 +645,11 @@ mod tests {
         for (vendor, product) in excluded {
             assert!(!is_listed(vendor, product), "{vendor:04X}:{product:04X}");
         }
+        // 查詢需要切換接收器模式，只能聽
+        let mut sharks = entries()
+            .iter()
+            .filter(|e| (e.vendor, e.product) == (0x1532, 0x1014));
+        assert!(sharks.all(Entry::is_passive));
         for product in [
             0xA100, 0xA215, 0xA21B, 0xA227, 0xA22E, 0xA231, 0xA236, 0xB001, 0xB0C9,
         ] {

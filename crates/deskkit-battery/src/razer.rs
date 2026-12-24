@@ -17,6 +17,14 @@ pub enum Style {
     BlackShark2020,
     /// `BlackShark` V2 `HyperSpeed`、Kraken Kitty V3 Pro
     HeadsetFrame { id: u8, counting: bool, by: By },
+    /// `BlackShark` V2 Pro（PlayStation）：電量改變時主動送出，只聽不問
+    Notices,
+}
+
+impl Style {
+    pub const fn is_passive(self) -> bool {
+        matches!(self, Self::Notices)
+    }
 }
 
 /// 讀取電量。
@@ -42,8 +50,10 @@ enum Reply {
     Busy,
     /// 無線裝置睡眠、關機或不在範圍內
     Unreachable,
-    /// 失敗或不支援
+    /// 失敗
     Refused,
+    /// 不支援這個查詢
+    Unsupported,
     /// 不是這次查詢的回覆
     Foreign,
 }
@@ -60,6 +70,7 @@ fn parse(report: &[u8], id: u8, command: u8) -> Reply {
         0x02 if xor(&body[2..88]) == body[88] => Reply::Value(body[9]),
         0x02 => Reply::Foreign,
         0x04 => Reply::Unreachable,
+        0x05 => Reply::Unsupported,
         _ => Reply::Refused,
     }
 }
@@ -69,19 +80,23 @@ fn query(link: &mut dyn Link, id: u8, command: u8) -> LinkResult<Reply> {
     let mut last = Reply::Busy;
     for _ in 0..2 {
         link.set_feature(&frame(id, command))?;
-        // 分別在送出後 30、60、120、200 毫秒讀取
-        for wait in [30, 30, 60, 80] {
+        let mut unreachable = false;
+        // 每次讀取前分別再等這麼久
+        for wait in [30, 60, 120, 200] {
             link.pause(wait)?;
             last = parse(&link.get_feature(0x00)?, id, command);
-            // Synapse 共用同一個報告，讀到別人的答案時再等下一次
-            if !matches!(last, Reply::Busy | Reply::Foreign) {
-                break;
+            // Synapse 共用同一個報告，剛送出時的「無法連上」也常是暫時的：再等下一次
+            match last {
+                Reply::Value(_) | Reply::Unsupported => return Ok(last),
+                Reply::Unreachable => unreachable = true,
+                _ => {}
             }
         }
-        if last != Reply::Unreachable {
-            break;
+        if !unreachable {
+            return Ok(last);
         }
-        link.pause(5)?;
+        last = Reply::Unreachable;
+        link.pause(60)?;
     }
     Ok(last)
 }
@@ -91,6 +106,7 @@ fn read_frame(link: &mut dyn Link, id: u8, by: By) -> LinkResult<State> {
         Reply::Value(raw) => raw,
         Reply::Unreachable => return Ok(State::Away),
         Reply::Foreign => return Ok(State::Muddled),
+        Reply::Unsupported => return Ok(State::Unfit),
         Reply::Busy | Reply::Refused => return Ok(State::Silent),
     };
     // 剛醒來時會回報 0，不是真的沒電
@@ -190,7 +206,39 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
         Style::Frame { id, by } => read_frame(link, id, by),
         Style::BlackShark2020 => read_blackshark_2020(link),
         Style::HeadsetFrame { id, counting, by } => read_headset(link, id, counting, by),
+        Style::Notices => read_notices(link),
     }
+}
+
+/// 電量與充電狀態分開送出：依序看過佇列，各取最後一份。
+fn read_notices(link: &mut dyn Link) -> LinkResult<State> {
+    let (mut percent, mut charging) = (None, None);
+    for _ in 0..1_024 {
+        let Some(r) = link.receive(0)? else {
+            break;
+        };
+        match notice(&r) {
+            Some((0x21, level @ 1..=100)) => percent = Some(level),
+            Some((0x2A, state @ (0 | 1))) => charging = Some(state == 1),
+            _ => {}
+        }
+    }
+    Ok(State::of(match percent {
+        Some(level) => Reading::percent(level).charging(charging),
+        None => Reading::unknown_level(charging),
+    }))
+}
+
+/// 主動通知的種類與數值；第 1 個位元組之後只有宣告的個數有效。
+fn notice(r: &[u8]) -> Option<(u8, u8)> {
+    let [0x02, count, 0x50, 0x49, 0x08, ..] = *r else {
+        return None;
+    };
+    let end = 2 + usize::from(count);
+    let [what, 0x02, 0x01, value] = *r.get(12..end.min(r.len()))? else {
+        return None;
+    };
+    Some((what, value))
 }
 
 /// 交易編號、名稱、無線產品 ID、有線產品 ID。
@@ -334,7 +382,19 @@ pub fn entries() -> Vec<Entry> {
         counting: true,
         by: By::Radio,
     };
+    let notices = Spot::exact(0xFF00, 0x0001)
+        .mi(3)
+        .answer(0x02, Some((64, 64)));
     all.extend([
+        Entry {
+            evidence: deskkit_common::BatteryEvidence::Independent,
+            ..headset(
+                0x1014,
+                "BlackShark V2 Pro（PlayStation）",
+                Style::Notices,
+                notices,
+            )
+        },
         headset(
             0x0528,
             "BlackShark V2 Pro (2020)",
@@ -381,17 +441,24 @@ mod tests {
         assert_eq!((reading.percent, reading.charging), (Some(71), Some(true)));
     }
 
-    /// 規格範例 3。
+    /// 規格範例 3；「無法連上」在同一輪之內可能只是暫時的。
     #[test]
-    fn asleep_only_after_two_tries() {
+    fn asleep_only_after_two_rounds() {
         let away = reply(4, 0x1F, LEVEL, 0);
-        let mut link = Script::new()
-            .expect_feature(&frame(0x1F, LEVEL))
-            .fetch(0, &away)
-            .expect_feature(&frame(0x1F, LEVEL))
-            .fetch(0, &away);
+        let round = |mut link: Script| {
+            link = link.expect_feature(&frame(0x1F, LEVEL));
+            for _ in 0..4 {
+                link = link.fetch(0, &away);
+            }
+            link
+        };
+        let mut link = round(round(Script::new()));
         assert_eq!(state(read_as(0x1532, 0x00C1, &mut link)), State::Away);
         link.finished();
+        let mut unsupported = Script::new()
+            .expect_feature(&frame(0x1F, LEVEL))
+            .fetch(0, &reply(5, 0x1F, LEVEL, 0));
+        assert_eq!(state(read_as(0x1532, 0x00C1, &mut unsupported)), State::Unfit);
     }
 
     #[test]
@@ -453,5 +520,24 @@ mod tests {
         assert_eq!(blackshark_2020(&off), State::Away);
         assert_eq!(blackshark_2020(&report[..14]), State::Silent);
         assert_eq!(blackshark_2020(&[0; 64]), State::Silent);
+    }
+
+    #[test]
+    fn notices_are_collected_without_asking() {
+        let push = |what, value| {
+            let mut r = vec![0x02, 0x0E, 0x50, 0x49, 0x08, 0, 0, 0, 0, 0, 4, 0];
+            r.extend_from_slice(&[what, 0x02, 0x01, value]);
+            // 之後的位元組是舊資料
+            padded(&r, 64)
+        };
+        let mut link = Script::new()
+            .queued(&push(0x21, 80))
+            .queued(&push(0x2A, 1))
+            .queued(&push(0x21, 79));
+        let reading = only(read_as(RAZER, 0x1014, &mut link));
+        assert_eq!((reading.percent, reading.charging), (Some(79), Some(true)));
+        assert_eq!(link.sent().len(), 0);
+        assert_eq!(notice(&push(0x21, 80)[..15]), None);
+        assert_eq!(notice(&[]), None);
     }
 }

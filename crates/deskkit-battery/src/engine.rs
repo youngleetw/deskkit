@@ -935,7 +935,10 @@ mod tests {
         let all = Policy {
             try_unverified: true,
         };
-        assert_eq!(plan(&[either.clone()], &HashSet::new(), all).len(), 0);
+        assert_eq!(
+            plan(std::slice::from_ref(&either), &HashSet::new(), all).len(),
+            0
+        );
         let usual = HidInterface {
             feature_ids: Vec::new(),
             feature_len: 0,
