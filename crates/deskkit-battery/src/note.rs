@@ -19,6 +19,8 @@ pub enum Status {
     },
     /// 沒有回應：可能睡著、關機或不在範圍內
     Silent,
+    /// 收到報告，但內容不能採用
+    Discarded,
     /// 接收器說裝置不在線上
     Away,
     /// 讀到的回覆不一致，可能與原廠軟體的查詢混在一起
@@ -68,7 +70,10 @@ impl fmt::Display for Status {
                     None => "",
                 })
             }
-            Self::Silent => f.write_str("沒有回應（可能睡眠、關機或不在範圍內），稍後再試"),
+            Self::Silent => {
+                f.write_str("沒有回應或沒有收到報告（可能睡眠、關機或不在範圍內），稍後再試")
+            }
+            Self::Discarded => f.write_str("收到報告，但內容不能採用，稍後再試"),
             Self::Away => f.write_str("裝置不在線上，稍後再試"),
             Self::Muddled => f.write_str("兩次讀數不一致（可能與原廠軟體同時使用），稍後再試"),
             Self::Wrong => f.write_str("回答不符合預期，稍後再試"),

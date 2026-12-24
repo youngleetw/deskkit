@@ -65,6 +65,47 @@ pub trait Link {
     fn get_input(&mut self, id: u8) -> LinkResult<Vec<u8>>;
 }
 
+/// 只收輸入報告的通道：寫入、feature 與控制管道的讀取一律失敗，不會傳到裝置。
+pub struct ListenOnly<'a>(pub &'a mut dyn Link);
+
+impl Link for ListenOnly<'_> {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+
+    fn renew(&mut self, budget_ms: u64) {
+        self.0.renew(budget_ms);
+    }
+
+    fn pause(&mut self, ms: u64) -> LinkResult<()> {
+        self.0.pause(ms)
+    }
+
+    fn send(&mut self, _report: &[u8]) -> LinkResult<()> {
+        Err(LinkError::Failed)
+    }
+
+    fn send_control(&mut self, _report: &[u8]) -> LinkResult<()> {
+        Err(LinkError::Failed)
+    }
+
+    fn receive(&mut self, wait_ms: u64) -> LinkResult<Option<Vec<u8>>> {
+        self.0.receive(wait_ms)
+    }
+
+    fn set_feature(&mut self, _report: &[u8]) -> LinkResult<()> {
+        Err(LinkError::Failed)
+    }
+
+    fn get_feature(&mut self, _id: u8) -> LinkResult<Vec<u8>> {
+        Err(LinkError::Failed)
+    }
+
+    fn get_input(&mut self, _id: u8) -> LinkResult<Vec<u8>> {
+        Err(LinkError::Failed)
+    }
+}
+
 /// 一次最多丟棄的舊報告，避免高頻裝置讓迴圈停不下來。
 const MAX_DRAIN: usize = 1_024;
 

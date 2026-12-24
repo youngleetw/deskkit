@@ -318,7 +318,7 @@ mod tests {
     /// 規格第五節：全部留在開關後面；第一到第四節：完全不列入。
     #[test]
     fn held_and_excluded_products() {
-        let held: [u32; 24] = [
+        let held: [u32; 22] = [
             0x3151_5026,
             0x36B0_3025,
             0x342D_E411,
@@ -340,9 +340,7 @@ mod tests {
             0x320F_706F,
             0x248A_5B50,
             0x0C45_1007,
-            0x24AE_1231,
-            0x24AE_4431,
-            0x24AE_14A9,
+            0x24AE_418A,
         ];
         let find = |ids: u32| {
             registry::entries()

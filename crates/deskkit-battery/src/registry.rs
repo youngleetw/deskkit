@@ -330,8 +330,8 @@ pub struct Entry {
     pub untested: bool,
     /// 規格要求預設關閉，即使只是被動收資料
     pub held: bool,
-    /// 有使用者表示擁有並願意測試，不必開啟開關就詢問；查證程度不因此改變
-    pub on_trial: bool,
+    /// 兩次詢問至少相隔幾分鐘；0 為不另外限制
+    pub rest_mins: u8,
     /// 協定
     pub protocol: Protocol,
 }
@@ -359,7 +359,7 @@ impl Entry {
             evidence: BatteryEvidence::Independent,
             untested: false,
             held: false,
-            on_trial: false,
+            rest_mins: 0,
             protocol,
         }
     }
@@ -392,10 +392,10 @@ impl Entry {
         self
     }
 
-    /// 由擁有這個產品的使用者測試，預設就詢問。
+    /// 規格限制的最短詢問間隔。
     #[must_use]
-    pub const fn on_trial(mut self) -> Self {
-        self.on_trial = true;
+    pub const fn rest(mut self, minutes: u8) -> Self {
+        self.rest_mins = minutes;
         self
     }
 
@@ -418,9 +418,7 @@ impl Entry {
     #[must_use]
     pub fn needs_opt_in(&self) -> bool {
         self.held
-            || (!self.is_passive()
-                && !self.on_trial
-                && (self.untested || self.evidence == BatteryEvidence::Observed))
+            || (!self.is_passive() && (self.untested || self.evidence == BatteryEvidence::Observed))
     }
 
     /// 是否只聽不問。
@@ -606,7 +604,17 @@ pub fn is_listed(vendor: u16, product: u16) -> bool {
 pub fn needs_text(vendor: u16, product: u16) -> bool {
     entries()
         .iter()
-        .any(|e| e.vendor == vendor && e.product == product && e.text != Text::Any)
+        .filter(|e| (e.vendor, e.product) == (vendor, product))
+        .any(|e| e.text != Text::Any || e.name.is_empty())
+}
+
+/// 除了收聽之外什麼都不能做的產品：對照表的每一項都只聽不問，也不讀取系統的標準電量欄位。
+#[must_use]
+pub fn must_not_be_asked(vendor: u16, product: u16) -> bool {
+    vendor == 0x24AE && is_listed(vendor, product) && {
+        let own = |e: &&Entry| (e.vendor, e.product) == (vendor, product);
+        entries().iter().filter(own).all(Entry::is_passive)
+    }
 }
 
 #[cfg(test)]

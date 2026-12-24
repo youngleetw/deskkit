@@ -866,6 +866,7 @@ impl Host for HidHost<'_> {
     fn open(&mut self, members: &[usize], access: Access, budget_ms: u64) -> Option<Box<dyn Link>> {
         let (rights, buffers) = match access {
             Access::FeatureOnly => (0, 0),
+            Access::ReadAndFeature => (GENERIC_READ.0, TALK_BUFFERS),
             Access::Listen | Access::Standby => (GENERIC_READ.0, LISTEN_BUFFERS),
             Access::Converse => (GENERIC_READ.0 | GENERIC_WRITE.0, TALK_BUFFERS),
         };

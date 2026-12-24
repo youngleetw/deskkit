@@ -162,6 +162,11 @@ pub fn entries() -> Vec<Entry> {
             CHERRY_30S,
         ),
         models(keyboard(Style::Keyboard, keys), KZZI),
+        // 查詢會影響鍵盤的睡眠，規格限制最多每 10 分鐘一次
+        models(
+            keyboard(Style::Keyboard, long).rest(10),
+            &[("雷柏", "V500 Pro", &[0x24AE_407B], &[])],
+        ),
         // 多款鍵盤共用，狀態欄的意義相反：由集合配置決定
         models(rainy, &[("", "Rainy75", &[0x320F_5088], &[])]),
         models(

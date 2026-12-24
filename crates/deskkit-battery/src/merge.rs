@@ -55,7 +55,14 @@ fn one_source_per_place(mut all: Vec<Sighting>) -> Vec<Sighting> {
         });
         match same {
             None => kept.push(s),
-            Some(k) if k.source == Source::Vendor && s.source == Source::Vendor => kept.push(s),
+            // 同一個產品有兩種讀法（主動送出與查詢）時仍是同一部；接收器上的裝置沒有產品識別
+            Some(k)
+                if k.source == Source::Vendor
+                    && s.source == Source::Vendor
+                    && (k.product.is_none() || k.product != s.product || k.slot != s.slot) =>
+            {
+                kept.push(s);
+            }
             Some(k) => {
                 if k.kind == WirelessDeviceKind::Other {
                     k.kind = s.kind;

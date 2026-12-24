@@ -16,6 +16,8 @@ use crate::standard;
 pub enum Access {
     /// 只收發 feature 報告，不要求讀寫權限（系統獨占的鍵鼠集合也能用）
     FeatureOnly,
+    /// 只讀輸入報告，另以 feature 報告發問；不要求寫入權限
+    ReadAndFeature,
     /// 只讀輸入報告，讀完就關閉
     Listen,
     /// 只讀輸入報告，兩輪之間保持開啟，由系統佇列保留裝置偶爾才送出的報告
@@ -96,6 +98,8 @@ struct Track {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Outcome {
     Silent,
+    /// 收到的報告都不能採用
+    Discarded,
     /// 醒著卻答錯或不回答
     Strike,
     Away,
@@ -119,6 +123,7 @@ impl Track {
         for SlotState { slot, state } in states {
             let result = match state {
                 State::Silent => Outcome::Silent,
+                State::Discarded => Outcome::Discarded,
                 State::Away => Outcome::Away,
                 State::Muddled => Outcome::Muddled,
                 State::Unfit | State::Mute => Outcome::Strike,
@@ -170,7 +175,7 @@ impl Track {
             Outcome::Read { charging: true } => MINUTE_MS,
             Outcome::Read { charging: false } => DISCHARGING_MS,
             Outcome::Away => doubled(MINUTE_MS, 5 * MINUTE_MS),
-            Outcome::Silent => doubled(MINUTE_MS, SILENT_MS),
+            Outcome::Silent | Outcome::Discarded => doubled(MINUTE_MS, SILENT_MS),
             Outcome::Strike | Outcome::Muddled => doubled(10 * MINUTE_MS, 60 * MINUTE_MS),
         };
         self.next_ms = now.saturating_add(wait);
@@ -361,7 +366,8 @@ fn plan_standard(
     let mut found: BTreeMap<Unit, Vec<usize>> = BTreeMap::new();
     for (index, hid) in interfaces.iter().enumerate() {
         let id = (hid.place, hid.vendor, hid.product);
-        let covered = supplies.contains(&id)
+        let covered = registry::must_not_be_asked(hid.vendor, hid.product)
+            || supplies.contains(&id)
             || hid.place.is_some_and(|place| system_known.contains(&place))
             || jobs
                 .iter()
@@ -478,6 +484,8 @@ fn ask_one(
     // 等事件的裝置有讀數之後只聽不問，可以每分鐘看一次
     let only_listens = entry.is_passive() || (stays_open && !track.slots.is_empty());
     track.schedule(outcome, only_listens, now);
+    let rest = u64::from(entry.rest_mins) * MINUTE_MS;
+    track.next_ms = track.next_ms.max(now.saturating_add(rest));
     if nothing_new {
         return None;
     }
@@ -485,6 +493,7 @@ fn ask_one(
         _ if failed => Status::Closed,
         _ if track.next_ms == NEVER => Status::Stopped,
         Outcome::Silent => Status::Silent,
+        Outcome::Discarded => Status::Discarded,
         Outcome::Strike => Status::Wrong,
         Outcome::Away => Status::Away,
         Outcome::Muddled => Status::Muddled,
@@ -513,6 +522,21 @@ fn converse(
         try_unverified: policy.try_unverified,
     };
     job.entry.read(link, &scene)
+}
+
+/// 對照表的名稱；型號不明的產品加上它自己的產品字串。
+fn default_name(job: &Job, interfaces: &[HidInterface]) -> String {
+    let own = || {
+        let mut members = job.members.iter().filter_map(|m| interfaces.get(*m));
+        members.find_map(|hid| hid.product_text.as_deref())
+    };
+    let name = match job.entry.name {
+        "" => own().unwrap_or("無線裝置"),
+        name => name,
+    };
+    format!("{} {}", job.entry.brand, name.trim())
+        .trim()
+        .to_string()
 }
 
 fn report(
@@ -551,7 +575,7 @@ fn report(
             name: reading
                 .name
                 .clone()
-                .unwrap_or_else(|| format!("{} {}", entry.brand, entry.name).trim().to_string()),
+                .unwrap_or_else(|| default_name(job, interfaces)),
             kind: reading.kind.unwrap_or(entry.kind),
             age_ms: (!memory.current).then(|| now.saturating_sub(memory.at_ms)),
             wired,
@@ -718,57 +742,130 @@ mod tests {
     #[test]
     fn one_line_is_written_per_state_change() {
         let vt9 = HidInterface {
-            input_ids: vec![0xBA],
-            output_ids: vec![0xBA],
-            input_len: 33,
-            output_len: 33,
+            input_ids: vec![0xBB],
+            input_len: 7,
             place: Some([7; 16]),
             product_text: Some("SN-12345".to_string()),
-            ..interface(0x24AE, 0x185A, 0xFF00, 0x0E)
+            ..interface(0x24AE, 0x185A, 0xFF00, 0x02)
         };
         let mut engine = Engine::new();
         let mut host = Fake::default();
         let hids = [vt9.clone()];
-        round(&mut engine, &hids, &mut host);
-        let first = engine.take_changes();
-        assert_eq!(first.len(), 1);
-        assert!(first[0].starts_with("雷柏 VT9 Pro：沒有回應"), "{first:?}");
-        host.advance(MINUTE_MS);
-        round(&mut engine, &hids, &mut host);
-        assert_eq!(engine.take_changes().len(), 0, "狀態沒有改變");
-
-        assert!(
-            host.sent
-                .borrow()
-                .iter()
-                .all(|r| r[..] == [0xBA, 0xA5, 0xAA])
-        );
-
-        // 百分比改變不算新的狀態，開始充電才算
-        let mut engine = Engine::new();
-        let mut written = Vec::new();
-        for value in [0x0B, 0x0A, 0x8A] {
-            host.reply(&[0xD2, value, 0]);
-            round(&mut engine, &[aerox()], &mut host);
-            written.push(engine.take_changes().len());
-            host.advance(DISCHARGING_MS);
+        let mut lines = Vec::new();
+        for heard in [
+            &[][..],
+            &[],
+            &[0xBB, 0xB0, 0x42, 0x20, 3, 1, 0x4A],
+            // 百分比改變不算新的狀態，開始充電才算
+            &[0xBB, 0xB0, 0x42, 0x20, 3, 1, 0x49],
+            &[0xBB, 0xB0, 0x42, 0x20, 3, 2, 0x49],
+            &[0xBB, 0xB0, 0x42, 0x20, 3, 2, 0x7F],
+            &[0xBB, 0xB0, 0x42, 0x20, 3, 0, 0x49],
+            &[],
+        ] {
+            if !heard.is_empty() {
+                host.reply(heard);
+            }
+            round(&mut engine, &hids, &mut host);
+            lines.push(engine.take_changes().concat());
+            host.advance(MINUTE_MS);
         }
-        assert_eq!(written, [1, 0, 1]);
+        let expected = [
+            "沒有回應或沒有收到報告",
+            "",
+            "讀到電量 74%，使用電池",
+            "",
+            "讀到電量 73%，充電中",
+            "電量未知，充電中",
+            "收到報告，但內容不能採用",
+            "沒有回應或沒有收到報告",
+        ];
+        for (line, expected) in lines.iter().zip(expected) {
+            if expected.is_empty() {
+                assert_eq!(line, "");
+            } else {
+                assert!(
+                    line.starts_with(&format!("雷柏 VT9 Pro：{expected}")),
+                    "{line}"
+                );
+            }
+        }
+        // 只開啟過唯讀、保持開啟的通道，什麼都沒有送出
+        assert_eq!(host.opened, [(vec![0], Access::Standby)]);
+        assert_eq!(host.sent.borrow().len(), 0);
 
         let mut other = vt9.clone();
-        other.usage = 2;
-        let mut air = vt9;
-        air.product = 0x1601;
+        other.input_len = 10;
+        let mut cable = vt9;
+        cable.product = 0x418A;
         let mut engine = Engine::new();
-        engine.round(&[other, air], &HashSet::new(), Policy::default(), &mut host);
-        let lines = engine.take_changes();
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("FF00:0002 輸入 33 輸出 33"))
+        engine.round(
+            &[other, cable],
+            &HashSet::new(),
+            Policy::default(),
+            &mut host,
         );
+        let lines = engine.take_changes();
+        assert!(lines.iter().any(|l| l.contains("FF00:0002 輸入 10 輸出 0")));
         assert!(lines.iter().any(|l| l.contains("嘗試讀取未實測的裝置")));
         assert!(!lines.concat().contains("12345"));
+        assert_eq!(host.opened.len(), 1);
+    }
+
+    /// 找不到集合時也不會改走系統的標準電量欄位。
+    #[test]
+    fn a_silent_series_is_never_asked_through_the_standard_fields() {
+        let battery = vec![standard::Field {
+            kind: standard::ReportKind::Feature,
+            report: 5,
+            page: 0x06,
+            usage: 0x20,
+            min: 0,
+            max: 100,
+        }];
+        let mut host = Fake::default();
+        for (product, reads) in [
+            (0x185A, 0),
+            (0x1200, 0),
+            (0x1231, 0),
+            (0x1601, 0),
+            (0xFFFE, 1),
+        ] {
+            let hid = HidInterface {
+                battery: battery.clone(),
+                ..interface(0x24AE, product, 0x0C, 1)
+            };
+            host.standard_reads = 0;
+            round(&mut Engine::new(), &[hid], &mut host);
+            assert_eq!(host.standard_reads, reads, "{product:04X}");
+        }
+        assert_eq!(host.opened.len(), 0);
+    }
+
+    #[test]
+    fn a_product_with_a_rest_period_waits_that_long() {
+        let hid = HidInterface {
+            input_ids: vec![4],
+            output_ids: vec![4],
+            input_len: 64,
+            output_len: 64,
+            ..interface(0x24AE, 0x407B, 0xFF1C, 0x92)
+        };
+        let mut engine = Engine::new();
+        let mut host = Fake::default();
+        let policy = Policy {
+            try_unverified: true,
+        };
+        for opened in [1, 1, 2] {
+            engine.round(
+                std::slice::from_ref(&hid),
+                &HashSet::new(),
+                policy,
+                &mut host,
+            );
+            assert_eq!(host.opened.len(), opened);
+            host.advance(5 * MINUTE_MS);
+        }
     }
 
     #[test]
@@ -797,10 +894,7 @@ mod tests {
         for entry in registry::entries() {
             let active = !entry.is_passive();
             let weak = entry.untested || entry.evidence == BatteryEvidence::Observed;
-            assert_eq!(
-                entry.needs_opt_in(),
-                entry.held || (active && weak && !entry.on_trial)
-            );
+            assert_eq!(entry.needs_opt_in(), entry.held || (active && weak));
         }
         // DAREU A3 只有單一來源
         let mut hid = HidInterface {
