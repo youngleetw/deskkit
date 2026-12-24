@@ -11,6 +11,7 @@ pub mod desktop_icons;
 pub mod dpapi;
 pub mod drop_preview;
 pub mod gallery_drag;
+pub mod game_check;
 pub mod ghost_window;
 pub mod grid;
 pub mod health_monitor;
@@ -56,6 +57,7 @@ pub use gallery_drag::{
     CancelReason, DRAG_THRESHOLD_DIP, DragCommand, DragEnv, DragEvent, DragItem, DropResult,
     DropState, GalleryDrag, GrabPoint, MANAGER_DRAG_OPACITY, exceeds_drag_threshold,
 };
+pub use game_check::GameCheck;
 pub use ghost_window::{GhostPicture, GhostWindow, apply_window_command};
 pub use grid::{GridConfig, RectI32};
 pub use health_monitor::{

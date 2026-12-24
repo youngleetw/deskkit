@@ -666,6 +666,12 @@ pub const PROMPT_CONFIRM_DEFAULT: &str = "確定";
 pub const ALARM_SNOOZE: &str = "稍後提醒";
 /// 鬧鐘通知上的按鈕：停止響鈴。
 pub const ALARM_DISMISS: &str = "關閉";
+/// 沒有標籤的鬧鐘通知內文。
+pub const ALARM_NO_LABEL: &str = "時間到了";
+/// 遊戲結束後的通知標題（`{count}`）。
+pub const ALARM_HELD_TITLE: &str = "玩遊戲時有 {count} 個鬧鐘沒有響";
+/// 遊戲結束後的通知內文放不下時的結尾（`{count}` = 全部幾個）。
+pub const ALARM_HELD_MORE: &str = "…等 {count} 個";
 
 #[cfg(test)]
 mod tests {

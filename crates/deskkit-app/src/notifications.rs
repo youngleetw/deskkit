@@ -63,6 +63,8 @@ pub(super) struct Outgoing {
     pub notification: Notification,
     /// 到期的鬧鐘（結果要回報給小工具）；一般通知為 `None`
     pub alarm: Option<ScheduledNotification>,
+    /// 跳出橫幅但不出聲
+    pub silent: bool,
 }
 
 /// 規則、排程與待送清單（純資料；檔案寫入由 [`Notifier`] 負責）。
@@ -183,6 +185,7 @@ impl NotifyCenter {
                 instance_key: instance_key.to_string(),
                 notification: n,
                 alarm: None,
+                silent: false,
             }),
             Admit::Duplicate => {
                 tracing::debug!(widget_id, "60 秒內已送過相同內容的通知，略過");
@@ -215,6 +218,7 @@ impl NotifyCenter {
                         instance_key: entry.instance_key.clone(),
                         notification: entry.notification.clone(),
                         alarm: Some(entry),
+                        silent: false,
                     });
                 }
                 continue;
@@ -358,6 +362,7 @@ struct Delivered {
     body: String,
     expires_at_ms: u64,
     alarm: bool,
+    silent: bool,
 }
 
 /// 主迴圈擁有的通知送出器。
@@ -373,6 +378,8 @@ pub(super) struct Notifier {
     warned_no_channel: bool,
     /// 上次查詢下一次時差變動的時間
     zone_checked_ms: u64,
+    /// 前景是不是全螢幕遊戲（只在鬧鐘到期或有鬧鐘被留住時查詢）
+    games: deskkit_desktop::GameCheck,
 }
 
 /// 這次主迴圈處理通知所需的桌面狀態。
@@ -412,6 +419,7 @@ impl Notifier {
             next_token: 1,
             warned_no_channel: false,
             zone_checked_ms: 0,
+            games: deskkit_desktop::GameCheck::default(),
         }
     }
 
@@ -434,6 +442,11 @@ impl Notifier {
             }
             center.expire_ringing(now_ms);
             center.poll(now_ms);
+            center.hold_during_games(
+                |key| Self::quiet_in_games(registry, configs_dir, key),
+                || self.games.is_playing(),
+                now_ms,
+            );
             if let Some(store) = center.take_save(now_ms) {
                 self.save(&store);
             }
@@ -486,6 +499,7 @@ impl Notifier {
             body: n.body.clone(),
             expires_at_ms: now_ms.saturating_add(n.expires_ms()),
             alarm: alarm.is_some(),
+            silent: out.silent,
         };
         if self.recent.len() >= RECENT_DELIVERIES {
             self.recent.pop_front();
@@ -497,6 +511,7 @@ impl Notifier {
             body: n.body,
             attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", name),
             passive: n.urgency == Urgency::Passive,
+            silent: out.silent,
             expires_at_ms: delivered.expires_at_ms,
             tag: out.alarm.as_ref().map_or_else(
                 || toast_tag(&delivered.instance_key),
@@ -531,7 +546,7 @@ impl Notifier {
             } else {
                 d.body.clone()
             };
-            t.show_notification_for(&d.title, &body, Some(d.token))
+            t.show_notification_for(&d.title, &body, d.silent, Some(d.token))
         });
         if !shown && !self.warned_no_channel {
             self.warned_no_channel = true;

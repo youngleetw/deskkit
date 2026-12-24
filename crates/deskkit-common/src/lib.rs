@@ -3137,6 +3137,9 @@ pub struct ManifestNotificationsSection {
     /// 聲音（`alarm`、`chime`、`silent`）取自哪一個設定
     #[serde(default)]
     pub sound_setting: String,
+    /// 玩全螢幕遊戲時不響（`true`／`false`）取自哪一個設定；沒有填時照常響
+    #[serde(default)]
+    pub games_setting: String,
 }
 
 /// 完整小工具套件 Manifest 結構（對應 `manifest.toml`）。
@@ -3355,7 +3358,11 @@ impl WidgetManifest {
                 "notifications.style = \"alarm\" is only available to official widgets".to_string(),
             ));
         }
-        for key in [&section.snooze_setting, &section.sound_setting] {
+        for key in [
+            &section.snooze_setting,
+            &section.sound_setting,
+            &section.games_setting,
+        ] {
             if !key.is_empty() && !self.config.iter().any(|f| f.key == *key) {
                 return Err(ManifestError::Validation(format!(
                     "[notifications] refers to undeclared config key '{key}'"
@@ -4398,13 +4405,16 @@ preferred_interval_ms = 1000
                  [permissions]\nnotifications = {permission}\n\
                  [refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\
                  [notifications]\nstyle = \"alarm\"\nactions = [\"snooze\", \"dismiss\"]\n\
-                 sound_setting = \"{setting}\"\n"
+                 {setting}\n"
             ))
         };
         assert!(manifest("com.deskkit.x", true, "").is_ok_and(|m| m.rings_like_an_alarm()));
         assert!(manifest("com.example.x", true, "").is_err());
         assert!(manifest("com.deskkit.x", false, "").is_err());
-        assert!(manifest("com.deskkit.x", true, "missing").is_err());
+        for key in ["snooze_setting", "sound_setting", "games_setting"] {
+            let line = format!("{key} = \"missing\"");
+            assert!(manifest("com.deskkit.x", true, &line).is_err(), "{key}");
+        }
     }
 
     #[test]
