@@ -869,9 +869,7 @@ impl LiveInstance {
                 self.epoch += 1;
             }
         }
-        // 時鐘被往回調時，先前的預約時間不再可信
-        let due =
-            now_ms >= self.wake_due_ms || self.wake_due_ms > now_ms + crate::MAX_WAKEUP_DEFER_MS;
+        let due = crate::policy::wakeup_is_due(now_ms, self.wake_due_ms);
         if pkg.manifest.refresh.mode == RefreshMode::OnWakeup && due {
             let _ = self.sandbox.take_next_wakeup_ms();
             if self.sandbox.on_wakeup(now_ms).is_ok_and(|(dirty, _)| dirty) {
@@ -1246,8 +1244,7 @@ impl ThumbnailHost {
         let settings = preview_settings(&pkg.manifest, &req.config_values);
         let channels: Vec<TelemetryChannel> = pkg
             .manifest
-            .active_telemetry(&settings)
-            .iter()
+            .shown_telemetry(&settings, req.size)
             .filter_map(|name| TelemetryChannel::from_permission_name(name))
             .collect();
         let local_ready = self.want_local_state(&pkg.manifest, now_ms);
@@ -1332,6 +1329,7 @@ impl ThumbnailHost {
             self.warmed_at_ms = now_ms;
             let warm = ManagerThumbnailRequest {
                 theme: other,
+                on_gpu: true,
                 ..req.clone()
             };
             let _ = rasterize(&mut self.offscreen, gpu, &warm, nodes, &backdrop);

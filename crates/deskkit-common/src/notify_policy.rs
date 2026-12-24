@@ -239,16 +239,19 @@ pub enum NotifyOutcome {
     Dismissed,
     /// 響了 [`ALARM_RING_MS`] 都沒有人理會，或程式在響的時候結束
     Unanswered,
+    /// 正在玩全螢幕遊戲：沒有響，之後也不補響
+    InGame,
 }
 
 impl NotifyOutcome {
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 7] = [
         (Self::Fired, "fired"),
         (Self::Late, "late"),
         (Self::Dropped, "dropped"),
         (Self::Snoozed, "snoozed"),
         (Self::Dismissed, "dismissed"),
         (Self::Unanswered, "unanswered"),
+        (Self::InGame, "in-game"),
     ];
 
     /// 這個結果之後不會再有同一次響鈴的其他結果。

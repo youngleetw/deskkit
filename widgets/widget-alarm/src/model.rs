@@ -204,6 +204,15 @@ pub enum Note {
     Missed,
     /// 響過但沒有人理會
     Unanswered,
+    /// 正在玩全螢幕遊戲，沒有響
+    InGame,
+}
+
+impl Note {
+    /// 沒有響（不論原因）。
+    const fn is_miss(self) -> bool {
+        matches!(self, Self::Missed | Self::InGame)
+    }
 }
 
 /// 重新排程要做的事。
@@ -263,13 +272,14 @@ impl Book {
                 "hint" => book.hint_shown = value == "1",
                 "plan" => book.plan.extend(Ring::parse(value)),
                 "ringing" => book.ringing.extend(Ring::parse(value)),
-                "rang" | "missed" | "unanswered" => {
+                "rang" | "missed" | "unanswered" | "game" => {
                     let id = f.next().and_then(|v| v.parse::<u32>().ok());
                     let at = f.next().and_then(|v| v.parse::<u64>().ok());
                     let Some((id, at)) = id.zip(at) else { continue };
                     match key {
                         "rang" => drop(book.rang.insert(id, at)),
                         "missed" => drop(book.notes.insert(id, (Note::Missed, at))),
+                        "game" => drop(book.notes.insert(id, (Note::InGame, at))),
                         _ => drop(book.notes.insert(id, (Note::Unanswered, at))),
                     }
                 }
@@ -301,6 +311,7 @@ impl Book {
             let key = match note {
                 Note::Missed => "missed",
                 Note::Unanswered => "unanswered",
+                Note::InGame => "game",
             };
             format!("{key}={id};{at}")
         }));
@@ -334,7 +345,7 @@ impl Book {
     /// 有幾個鬧鐘沒有響。
     #[must_use]
     pub fn missed_count(&self) -> usize {
-        self.notes.values().filter(|n| n.0 == Note::Missed).count()
+        self.notes.values().filter(|n| n.0.is_miss()).count()
     }
 
     /// 最近一個沒有響的鬧鐘（`now` 之前 12 小時內）。
@@ -342,7 +353,7 @@ impl Book {
     pub fn recent_miss(&self, now: u64) -> Option<u32> {
         self.notes
             .iter()
-            .filter(|(_, (note, at))| *note == Note::Missed && now.saturating_sub(*at) < DAY_MS / 2)
+            .filter(|(_, (note, at))| note.is_miss() && now.saturating_sub(*at) < DAY_MS / 2)
             .max_by_key(|(_, (_, at))| *at)
             .map(|(id, _)| *id)
     }
@@ -549,6 +560,7 @@ impl Book {
                 NotifyOutcome::Dismissed => self.finish(&ring),
                 NotifyOutcome::Unanswered => self.finish_with(&ring, Note::Unanswered),
                 NotifyOutcome::Dropped => self.finish_with(&ring, Note::Missed),
+                NotifyOutcome::InGame => self.finish_with(&ring, Note::InGame),
             }
         }
         news
@@ -687,6 +699,7 @@ impl Book {
             "ring" => self.ringing.push(ring),
             "snooze" => self.snooze(ring, now, 10),
             "missed" => drop(self.notes.insert(id, (Note::Missed, due))),
+            "game" => drop(self.notes.insert(id, (Note::InGame, due))),
             "unanswered" => {
                 self.notes.insert(id, (Note::Unanswered, due));
             }

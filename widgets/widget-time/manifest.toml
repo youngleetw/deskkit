@@ -96,7 +96,7 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "event_reminder"
 label = "行程開始前提醒"
-description = "通知會顯示行程名稱，和別人共用螢幕時請留意。全天行程不提醒；改期或取消要等卡片下一次更新（每 15 分鐘；收在堆疊後面時等它再顯示）才會跟著改"
+description = "通知會顯示行程名稱；全天行程不提醒"
 type = "choice"
 default = "off"
 presentation = "dropdown"

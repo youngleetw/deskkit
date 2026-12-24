@@ -27,7 +27,7 @@
 2. **內容比卡片重要。** 卡片底透明度由使用者調整（18–100%），但文字對比度靠語意色自動加深（`resolve_text_semantic`），不靠加大字級。
 3. **狀態用動線表達，不用圖示堆疊。** 所有狀態轉換走彈簧（零過衝或受控過衝），見 §12 參數表。
 4. **四種尺寸是四種版面，不是縮放。** 每個宣告尺寸都必須是獨立完整的版面（`WIDGET_DEVELOPMENT.md` §6.8），通過 `--audit-layout`。
-5. **小工具只說語意，不說顏色。** 小工具回傳 `SemanticColor::*` 與節點樹；深色、淺色、tinted、高對比、玻璃_boost 全部由宿主決定（`WIDGET_DEVELOPMENT.md` §6.9）。10 個官方小工具的原始碼沒有硬編碼 RGB（§10 例外清單）。
+5. **小工具只說語意，不說顏色。** 小工具回傳 `SemanticColor::*` 與節點樹；深色、淺色、tinted、高對比、玻璃_boost 全部由宿主決定（`WIDGET_DEVELOPMENT.md` §6.9）。13 個官方小工具的原始碼沒有硬編碼 RGB（§10 例外清單）。
 
 ---
 
@@ -292,7 +292,7 @@ AI 代理在產出或修改任何程式碼時，**絕對不可出現以下特徵
 | **載入中** | 等待期間一律「更新中…」，逾時仍沒有資料改為「無資料」（`deskkit_sdk::DataWait`）；讀不到的單一數值顯示「--」；**不得用 0 或空值冒充** | `system-monitor`、`io-network`、`power`、`ai-usage` `Shown::Syncing` |
 | **空** | 說明「為什麼是空的」（沒有硬體／尚未設定／無資料），給下一步動作 | `power` 的單一裝置（說明找不到哪一部裝置）、`launcher` 的 `render_empty` 新增提示 |
 | **錯誤降級** | 保留舊資料＋標記「已 N 天未更新／無法取得」；不閃退、不空白 | `stocks`：`last_failed` →「無法取得報價」、stale →「已 N 天未更新」；`time` 行事曆的 `SyncStatus::Failed` |
-| **尺寸變體** | manifest 宣告的每個尺寸都是獨立完整版面；代碼分支與 manifest 一致 | 全部 10 個（`--audit-layout --audit-strict` 檢查） |
+| **尺寸變體** | manifest 宣告的每個尺寸都是獨立完整版面；代碼分支與 manifest 一致 | 全部 13 個（`--audit-layout --audit-strict` 檢查） |
 
 上表規定桌面上的卡片。管理中心的預覽在沒有資料時改用標示「示意」的示意內容，規則見 `DESIGN_LANGUAGE.md` 的「誠實空狀態」。
 

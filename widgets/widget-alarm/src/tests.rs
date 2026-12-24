@@ -184,6 +184,22 @@ fn unanswered_alarms_are_marked_and_saved() {
 }
 
 #[test]
+fn alarms_held_back_by_a_game_are_marked_and_saved() {
+    let mut w = widget("1;7;30;0;1;起床|2;8;0;127;1;");
+    w.on_wakeup(THU);
+    let plan = scheduled();
+    let (id, at) = (&plan[0].0, plan[0].1);
+    events(&mut w, &format!("1;{id};in-game;{at}"), at);
+    assert_eq!(w.book.note(1), Some((Note::InGame, at)));
+    assert_eq!(w.book.missed_count(), 1);
+    assert!(w.book.ringing().is_none());
+    let once = w.book.get(1).expect("alarm");
+    assert!(!once.on, "只響一次的不會再補響");
+    let again = Book::load(&w.book.alarms_text(), &w.book.state_text());
+    assert_eq!(again, w.book, "重新啟動後標示還在");
+}
+
+#[test]
 fn alarms_in_the_same_minute_ring_together() {
     let mut w = widget("1;7;30;127;1;起床|2;7;30;0;1;吃藥|3;8;0;0;1;");
     w.on_wakeup(THU);
@@ -407,6 +423,7 @@ fn fixed_controls_do_not_move() {
         EIGHT.to_string(),
         all_off,
         format!("{EIGHT}@missed=2"),
+        format!("{EIGHT}@game=2"),
         format!("{EIGHT}@snooze=2"),
         format!("{EIGHT}@unanswered=6"),
     ];
@@ -558,6 +575,9 @@ fn words_for_when_and_repeats() {
     let w = staged("2;7;30;31;1;起床@missed=2");
     let small = text_of(&w, WidgetSize::Small2x2);
     assert!(small.contains("今天 07:30 沒有響"), "{small}");
+    let w = staged("2;7;30;31;1;起床@game=2");
+    let small = text_of(&w, WidgetSize::Small2x2);
+    assert!(small.contains("07:30 遊戲中沒有響"), "{small}");
     let medium = text_of(&staged(EIGHT), WidgetSize::Medium4x2);
     // 23:18 之後最近的是 23:45
     assert!(medium.contains("27 分後"), "{medium}");

@@ -253,9 +253,9 @@ pub fn after_ms(now: Instant, ms: Option<u32>) -> Option<Instant> {
 /// 喚醒最多延後這麼久，讓遙測那一次喚醒順便處理它：每秒一次喚醒，而不是兩次。
 pub const TELEMETRY_MERGE_MS: u32 = 75;
 // 遙測落在整秒後 5～55 ms（相位加上合併計時器 50 ms 的容許延後）：合併時間要涵蓋
-const _: () = assert!(TELEMETRY_MERGE_MS > deskkit_telemetry::worker::SECOND_PHASE_MS + 50);
+const _: () = assert!(TELEMETRY_MERGE_MS > deskkit_telemetry::pace::SECOND_PHASE_MS + 50);
 // 遙測偏離整秒超過這個範圍就會重新對齊：合併時間也要涵蓋它
-const _: () = assert!(TELEMETRY_MERGE_MS > deskkit_telemetry::worker::PHASE_TOLERANCE_MS);
+const _: () = assert!(TELEMETRY_MERGE_MS > deskkit_telemetry::pace::PHASE_TOLERANCE_MS);
 
 /// 小工具預約喚醒的等待時間：遙測會在整秒後不久叫醒 UI 執行緒時延後 [`TELEMETRY_MERGE_MS`]
 /// （到期的預約在那一次喚醒中處理；遙測沒來時最多晚這麼久）。
@@ -309,7 +309,7 @@ pub fn desktop_inputs(
     // 只有數值、儀表或走勢圖在移動的卡片：以約 30 Hz 步進（被覆蓋的卡片不重繪，不列入）
     let gauge_due = widgets
         .iter()
-        .filter(|w| !w.covered)
+        .filter(|w| !w.covered && !w.behind.hidden())
         .filter_map(|w| w.animator.next_step())
         .min();
     [

@@ -67,6 +67,8 @@ pub enum LifecycleEffect {
     ResumeWidgets,
     /// 自睡眠喚醒：重建遙測執行緒（PDH／網路控制代碼）後通知 `on-resume` 並喚醒
     RebuildTelemetryAndResume,
+    /// 系統時間被調整：小工具立即喚醒重新對時，並刷新遙測
+    WakeAndRefresh,
     /// 只要求遙測立即刷新
     RefreshTelemetry,
 }
@@ -91,6 +93,7 @@ pub fn lifecycle_effect(cmd: TrayCommand, flags: &mut PauseFlags) -> Option<Life
             flags.power_suspended = false;
             Some(LifecycleEffect::RebuildTelemetryAndResume)
         }
+        TrayCommand::SystemTimeChanged => Some(LifecycleEffect::WakeAndRefresh),
         TrayCommand::PowerStatusChanged | TrayCommand::DevicesChanged => {
             Some(LifecycleEffect::RefreshTelemetry)
         }
@@ -153,6 +156,10 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
             }
             wake_all_widgets(t.widgets);
         }
+        LifecycleEffect::WakeAndRefresh => {
+            wake_all_widgets(t.widgets);
+            t.worker.trigger_refresh();
+        }
         LifecycleEffect::RefreshTelemetry => t.worker.trigger_refresh(),
     }
     true
@@ -200,6 +207,20 @@ mod tests {
         // 解除鎖定時仍在全螢幕：遙測維持暫停
         flags.fullscreen = true;
         assert!(flags.telemetry_suspended());
+    }
+
+    #[test]
+    fn a_changed_clock_wakes_widgets_and_telemetry_without_changing_the_pause() {
+        let mut flags = PauseFlags {
+            hidden_all: true,
+            ..PauseFlags::default()
+        };
+        let before = flags;
+        assert_eq!(
+            lifecycle_effect(TrayCommand::SystemTimeChanged, &mut flags),
+            Some(LifecycleEffect::WakeAndRefresh)
+        );
+        assert_eq!(flags, before);
     }
 
     #[test]

@@ -47,9 +47,11 @@ const EMPTY_MESSAGE_SIZE: f32 = 15.0;
 const SYMBOL_MIN_WIDTH: f32 = 84.0;
 /// 走勢線期間標註：走勢線為近一個月日收盤，與當日漲跌是不同期間。
 const PERIOD_LABEL: &str = "1 個月走勢";
-/// 2×2 漲跌字串至多這麼多字元時，報價日期與漲跌同列（`▼ 5.00 (0.24%)` 為 14 字元）；
-/// 更長時日期改放下一行，避免同列擠出卡片。
+/// 2×2 漲跌字串至多這麼多字元時，「未更新」與漲跌同列（`▼ 5.00 (0.24%)` 為 14 字元）；
+/// 更長時改放下一行，避免同列擠出卡片。
 const SMALL_CHANGE_INLINE_CHARS: usize = 14;
+/// 2×2 能與漲跌同列的提示長度（「未更新」）。
+const SMALL_MARK_INLINE_CHARS: usize = 3;
 
 /// 沒有資料時走勢圖位置的格線數。
 const EMPTY_GRID_LINES: u8 = 3;
@@ -1157,7 +1159,7 @@ impl StocksWidget {
     /// 為次要色的「未更新」。一切正常時為 `None`。
     fn small_mark(&self, first: &Entry, now_ms: u64) -> Option<(String, SemanticColor)> {
         self.stale_date(now_ms)
-            .map(|date| (date, SemanticColor::Warning))
+            .map(|date| (format!("{date} 報價"), SemanticColor::Warning))
             .or_else(|| {
                 self.offline_and_outdated(first, now_ms)
                     .then(|| ("未更新".to_string(), SemanticColor::Secondary))
@@ -1165,18 +1167,19 @@ impl StocksWidget {
     }
 
     /// 2×2 漲跌列：需要時在漲跌末尾接 12 DIP 的提示（見 [`Self::small_mark`]，2×2 唯一的過期與
-    /// 未更新提示）；漲跌字串太長、同列放不下時提示改放下一行。
+    /// 未更新提示）；同列放不下時提示改放下一行（漲跌字串太長，或提示是「12/6 報價」）。
     fn small_change_rows(&self, first: &Entry, now_ms: u64) -> Vec<UiNode> {
         let change = self.change_node(first, FONT_SECONDARY_MIN_DIP);
         let Some((mark, color)) = self.small_mark(first, now_ms) else {
             return vec![change];
         };
+        let short_mark = mark.chars().count() <= SMALL_MARK_INLINE_CHARS;
         let mark_node = text_node(mark, FONT_SECONDARY_MIN_DIP, 500, color, true);
         let change_chars = match &change {
             UiNode::Text { content, .. } => content.chars().count(),
             _ => 0,
         };
-        if change_chars <= SMALL_CHANGE_INLINE_CHARS {
+        if short_mark && change_chars <= SMALL_CHANGE_INLINE_CHARS {
             vec![UiNode::HStack {
                 // 兩側各一個間距：再大就放不下 14 個字元的漲跌與三個字的提示
                 gap: 4.0,
@@ -1216,7 +1219,8 @@ impl StocksWidget {
             }
         }
         UiNode::VStack {
-            gap: 3.0,
+            // 提示自成一行時多一列：間距收 1 DIP，走勢線不必更矮
+            gap: if children.len() > 4 { 2.0 } else { 3.0 },
             padding: CARD_PADDING_DIP,
             children,
         }
@@ -1661,17 +1665,24 @@ stocks_live_state = {LIVE}"
             })
             .count();
         assert_eq!(warnings, 1, "只有一個過期提示");
-        let date = style_of(&stale, "12/10");
+        let date = style_of(&stale, "12/10 報價");
         let change = style_of(&stale, "\u{25BC} 5.00 (0.24%)");
         assert!(
             matches!(date, Some((s, SemanticColor::Warning, _)) if (s - FONT_SECONDARY_MIN_DIP).abs() < 0.01)
         );
-        assert_eq!(date.map(|d| d.2), change.map(|c| c.2), "日期與漲跌同列");
+        let parent = date
+            .and_then(|d| d.2)
+            .and_then(|i| stale.get(i as usize))
+            .map(|n| &n.kind);
+        assert!(
+            matches!(parent, Some(FlatNodeKind::VStack)),
+            "寫明是報價的日期自成一行：{parent:?}"
+        );
         // 2×2 仍不放完整的更新時間文字
         assert!(!texts(&stale).iter().any(|t| t.contains("未更新")));
 
         let fresh = render_at(NOW_MS);
-        assert_eq!(style_of(&fresh, "12/10"), None);
+        assert_eq!(style_of(&fresh, "12/10 報價"), None);
         assert!(change.is_some() && style_of(&fresh, "\u{25BC} 5.00 (0.24%)").is_some());
     }
 
@@ -1690,7 +1701,7 @@ stocks_live_state = {LIVE}"
             let mut ctx = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
             ctx.timestamp_ms = now_ms;
             let nodes = w.on_render_flat(&ctx);
-            let has_date = texts(&nodes).iter().any(|t| t == "12/10");
+            let has_date = texts(&nodes).iter().any(|t| t == "12/10 報價");
             (color_of(&nodes, "未更新"), has_date)
         };
         let quiet = (None, false);

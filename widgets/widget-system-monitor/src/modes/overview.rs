@@ -109,6 +109,10 @@ pub struct Overview {
     gpu_history: History,
     ram_history: History,
     ranking: Ranking,
+    /// 視訊記憶體的已用與總量；總量 0 為未知
+    vram: (u64, u64),
+    /// 最近一筆顯示卡使用率的時間
+    gpu_ms: u64,
     /// 視訊記憶體佔用的走勢
     vram_history: History,
     /// 顯示卡各引擎的使用率，忙碌的在前（只看顯示卡時列出）
@@ -133,6 +137,8 @@ impl Default for Overview {
             gpu_history: History::seconds(),
             ram_history: History::seconds(),
             ranking: Ranking::default(),
+            vram: (0, 0),
+            gpu_ms: 0,
             vram_history: History::seconds(),
             engines: Vec::new(),
             engines_drawn: Cell::new(true),
@@ -193,6 +199,7 @@ impl Overview {
     pub fn suspend(&mut self) {
         self.cpu = None;
         self.gpu = None;
+        self.vram = (0, 0);
         self.ram = None;
         self.gpu_presence = Presence::default();
         self.gpu_missing = false;
@@ -203,6 +210,14 @@ impl Overview {
     /// 收下同一批的進階效能資料（程式排行）；回傳看得見的內容是否改變。
     pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
         let mut dirty = self.ranking.performance(batch);
+        // 整台電腦的視訊記憶體用量只有細項才有；沒有細項時是未知，不拿摘要裡的數字充當
+        let vram = batch.gpu_detail.as_ref().map_or((0, 0), |detail| {
+            (
+                display_bytes(detail.dedicated_used_bytes),
+                detail.dedicated_total_bytes,
+            )
+        });
+        dirty |= self.set_vram(vram);
         if let Some(detail) = &batch.gpu_detail {
             let mut next = detail.engines.clone();
             next.truncate(MAX_ENGINES);
@@ -215,6 +230,22 @@ impl Overview {
             }
         }
         dirty
+    }
+
+    /// 視訊記憶體的（已用、總量），總量 0 為未知；與同一批的使用率一起記錄。
+    fn set_vram(&mut self, vram: (u64, u64)) -> bool {
+        self.vram = vram;
+        let Some(gpu) = self.gpu.as_mut() else {
+            return false;
+        };
+        let changed = (gpu.used, gpu.total) != vram;
+        (gpu.used, gpu.total) = vram;
+        if vram.1 > 0 && self.gpu_ms > 0 {
+            // 捲動與改變都已由負載與用量判斷
+            let pct = whole_pct(ratio_of(vram.0, vram.1) * 100.0);
+            self.vram_history.record(self.gpu_ms, pct);
+        }
+        changed && self.details_drawn.get() && matches!(self.shown, Shown::All | Shown::Gpu)
     }
 
     /// 是否已有可顯示的讀數。
@@ -263,16 +294,13 @@ impl Overview {
         if let Some(gpu) = &batch.gpu {
             let next = Reading {
                 pct: whole_pct(gpu.utilization_pct),
-                used: display_bytes(gpu.vram_used_bytes),
-                total: gpu.vram_total_bytes,
+                // 同一批的細項稍後送達（[`Self::performance`]），先沿用上一批的用量
+                used: self.vram.0,
+                total: self.vram.1,
                 adapter: gpu.adapter_name.clone(),
                 ..Reading::default()
             };
-            if next.total > 0 {
-                // 與負載同時記錄：捲動與改變都已由負載與用量判斷
-                let pct = whole_pct(ratio_of(next.used, next.total) * 100.0);
-                self.vram_history.record(now, pct);
-            }
+            self.gpu_ms = now;
             let on = shows(Shown::Gpu);
             update(&mut self.gpu, &mut self.gpu_history, next, on);
         }
@@ -293,6 +321,7 @@ impl Overview {
             dirty |= matches!(self.shown, Shown::All | Shown::Gpu);
         }
         if missing && self.gpu.take().is_some() {
+            self.vram = (0, 0);
             self.gpu_history.clear();
             self.vram_history.clear();
             self.engines.clear();
@@ -569,8 +598,13 @@ impl Overview {
                 let rings = metrics
                     .iter()
                     .map(|m| {
-                        // 圓環內徑放不下「100%」：只寫數字，圓環本身就是百分比
-                        let value = format!("{:.0}", m.pct);
+                        // 內徑放得下「99%」；滿的時候才省略單位
+                        let value = percent(m.pct);
+                        let value = if value == "100%" {
+                            "100".to_string()
+                        } else {
+                            value
+                        };
                         let name = centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary);
                         fixed_column(36.0, 1.0, vec![self.valued_ring(m, value, 36.0), name])
                     })

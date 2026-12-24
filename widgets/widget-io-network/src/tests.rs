@@ -275,3 +275,79 @@ fn heading_row_keeps_its_height_in_every_layout() {
         }
     }
 }
+
+#[path = "../../shown_telemetry.rs"]
+mod shown_telemetry;
+
+/// 看不到的頻道不該採集：Manifest 列出的尺寸與每一種外觀實際畫出來的一致。
+#[test]
+fn the_manifest_knows_which_sizes_show_each_channel() {
+    use deskkit_sdk::{
+        DiskIoDevice, DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, MaskedTelemetryBatch,
+        NetworkSnapshot, PerformanceBatch,
+    };
+    const GB: u64 = 1 << 30;
+
+    let mut looks = Vec::new();
+    for (mode, key, styles) in [
+        ("disk-io", "disk_io_display_style", &["trend", "ring"][..]),
+        (
+            "disk-space",
+            "disk_space_display_style",
+            &["ring_hero", "bars_list", "minimal_cards"][..],
+        ),
+        (
+            "network",
+            "network_display_style",
+            &["sparkline", "speed_gauges", "compact_cards"][..],
+        ),
+    ] {
+        for style in styles {
+            looks.push(format!("mode = {mode}\n{key} = {style}"));
+        }
+    }
+    let loads = [1_u8, 9].map(|load| {
+        (1..6_u64)
+            .map(|second| {
+                let part = u64::from(load);
+                let batch = MaskedTelemetryBatch {
+                    timestamp_ms: 1_796_901_472_000 + second * 1_000,
+                    network: Some(NetworkSnapshot {
+                        interface_name: "乙太網路".to_string(),
+                        is_connected: true,
+                        rx_bytes_per_sec: part * 1_000_000,
+                        tx_bytes_per_sec: part * 50_000,
+                        ..NetworkSnapshot::default()
+                    }),
+                    disk: Some(DiskSnapshot {
+                        volumes: vec![DiskVolumeSnapshot {
+                            mount: "C:\\".to_string(),
+                            used_bytes: part * 100 * GB,
+                            total_bytes: 1_000 * GB,
+                            free_bytes: (10 - part) * 100 * GB,
+                            used_pct: f32::from(load) * 10.0,
+                        }],
+                    }),
+                    ..MaskedTelemetryBatch::default()
+                };
+                let performance = PerformanceBatch {
+                    disk_io: Some(DiskIoSnapshot {
+                        devices: vec![DiskIoDevice {
+                            name: "0 C:".to_string(),
+                            read_bytes_per_sec: part * 2_000_000,
+                            write_bytes_per_sec: part * 1_000_000,
+                            active_pct: f32::from(load) * 10.0,
+                        }],
+                    }),
+                    ..PerformanceBatch::default()
+                };
+                (batch, performance)
+            })
+            .collect::<Vec<_>>()
+    });
+    shown_telemetry::assert_manifest_matches_the_cards::<IoNetworkWidget>(
+        include_str!("../manifest.toml"),
+        &looks,
+        &loads,
+    );
+}

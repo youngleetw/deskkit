@@ -9,10 +9,11 @@
 
 use super::*;
 use crate::desktop_toast::{DesktopToast, ToastAnchor, ToastContent};
-use crate::smart_stack::{self, StackOp, StackOpKind, StackSnapshot};
+use crate::smart_stack::{self, CardSpot, DeskBefore, StackOp, StackOpKind, StackSnapshot};
 use crate::stack_ops::{
     self, NoticeAnchor, QueuedStackOp, StackNotice, StackOps, ValidEdit, scope_fingerprint,
 };
+use deskkit_desktop::SmartStackGroup;
 use deskkit_render::ManagerStackNoticeKind;
 use deskkit_render::stack_dots::DotSide;
 use deskkit_render::{StackIndicator, StackVisual};
@@ -1512,6 +1513,7 @@ fn done_message(kind: StackOpKind, name: Option<&str>) -> String {
         StackOpKind::Joined => ui_copy::TOAST_JOINED_STACK.to_string(),
         StackOpKind::Unstacked => ui_copy::TOAST_UNSTACKED.to_string(),
         StackOpKind::Dissolved => ui_copy::TOAST_DISSOLVED.to_string(),
+        StackOpKind::Rearranged => ui_copy::TOAST_REARRANGED.to_string(),
         StackOpKind::Removed => {
             ui_copy::with_name(ui_copy::TOAST_REMOVED_NAMED, name.unwrap_or_default())
         }
@@ -1911,6 +1913,120 @@ fn run_remove(
     });
 }
 
+/// 右鍵「從桌面移除」不在堆疊中的卡片**之前**呼叫：移除完成後要給使用者的提示與復原資料。
+pub(super) fn removal_notice(
+    state: &InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    key: &str,
+) -> Option<StackNotice> {
+    let w = state.widgets.iter().find(|w| w.id() == key)?;
+    Some(StackNotice::Done {
+        snapshot: snapshot_for(state, env_, &StackOp::Remove(key.to_string())),
+        anchor: NoticeAnchor {
+            window: None,
+            ..anchor_of(w)
+        },
+        name: Some(w.display_name()),
+        manager_position: None,
+        takeover_failed: false,
+    })
+}
+
+/// 桌面上每張卡片目前（滑移中的取終點）的位置。
+pub(super) fn card_spots(widgets: &[ActiveWidget]) -> Vec<CardSpot> {
+    widgets
+        .iter()
+        .map(|w| {
+            (
+                w.id().to_string(),
+                w.monitor_device.clone(),
+                settled_rect(w),
+            )
+        })
+        .collect()
+}
+
+/// 把卡片移回記下的位置（系統匣與管理中心的「重新排列」復原共用）。
+pub(super) fn move_cards_back(
+    gpu: &SharedGpuDevice,
+    widgets: &mut [ActiveWidget],
+    stacks: &[SmartStackGroup],
+    monitors: &[MonitorDescriptor],
+    cards: &[CardSpot],
+) {
+    for w in widgets.iter_mut() {
+        let Some((_, device, rect)) = smart_stack::spot_of(cards, stacks, w.id()) else {
+            continue;
+        };
+        let monitor = monitors
+            .iter()
+            .find(|m| m.device_name == *device)
+            .or_else(|| find_monitor_for_rect(monitors, *rect))
+            .or_else(|| monitors.first());
+        if let Some(monitor) = monitor {
+            move_widget_to(gpu, w, monitor, *rect, (0.0, 0.0));
+        }
+    }
+}
+
+/// 系統匣「重新排列小工具」完成：在一張沒有被其他視窗蓋住的卡片旁提示，並提供復原。
+pub(super) fn notify_rearranged(
+    widgets: &[ActiveWidget],
+    ops: &mut StackOps,
+    snapshot: StackSnapshot,
+) {
+    let Some(card) = widgets
+        .iter()
+        .find(|w| !toast_blocked(false, settled_rect(w)))
+        .or_else(|| widgets.first())
+    else {
+        return;
+    };
+    ops.notify(StackNotice::Done {
+        snapshot,
+        anchor: anchor_of(card),
+        name: None,
+        manager_position: None,
+        takeover_failed: false,
+    });
+}
+
+/// 復原「重新排列」：卡片全部滑回原位；重新排列後才出現、佔住這些位置的卡片讓開，再與被撤下的卡片
+/// 一起找空位。原本在桌面上的每一張都回來時回傳 `true`。
+fn undo_rearrange(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    desk: &DeskBefore,
+) -> bool {
+    let stacks = &state.persisted.smart_stacks;
+    move_cards_back(ctx.gpu, state.widgets, stacks, env_.monitors, &desk.cards);
+    state.widgets.retain_mut(|w| {
+        let rect = settled_rect(w);
+        let keep = smart_stack::spot_of(&desk.cards, stacks, w.id()).is_some()
+            || !desk.cards.iter().any(|(_, _, spot)| spot.intersects(rect));
+        if !keep {
+            w.sandbox.flush_storage();
+            for p in &mut w.stack.parked {
+                p.sandbox.flush_storage();
+            }
+        }
+        keep
+    });
+    state
+        .persisted
+        .monitor_layouts
+        .insert(desk.monitor_fp.clone(), desk.placements.clone());
+    mount_missing_after_restore(ctx, state, env_, &desk.placements);
+    let stacks = &state.persisted.smart_stacks;
+    desk.cards.iter().all(|card| {
+        state
+            .widgets
+            .iter()
+            .any(|w| smart_stack::spot_of(&desk.cards, stacks, w.id()) == Some(card))
+    })
+}
+
 /// 復原 `op_id` 那一個操作；它不是最後一個、已過期或之後有其他變更時拒絕並說明。
 fn run_undo(
     ctx: SpawnContext<'_>,
@@ -1937,6 +2053,19 @@ fn run_undo(
                 ..anchor_of(w)
             })
     };
+    if let Some(desk) = &snapshot.desk {
+        // 換過螢幕：舊位置可能在畫面外，不復原
+        if desk.monitor_fp != env_.monitor_fp {
+            ops.notify(StackNotice::UndoStale(anchor(state.widgets)));
+            return;
+        }
+        let complete = undo_rearrange(ctx, state, env_, desk);
+        ops.mark_undo_ran();
+        if let Some(anchor) = anchor(state.widgets).filter(|_| !complete) {
+            ops.notify(StackNotice::UndoNoRoom(anchor));
+        }
+        return;
+    }
     // 先確認每個要回到桌面的成員都放得下：放不下時什麼都不改（`F3`；不留下改到一半的版面）
     if !undo_fits(state, env_, &snapshot) {
         // 復原已取走（之後要騰出空位本身就是桌面變更，舊的復原不再適用）
@@ -2520,6 +2649,7 @@ mod tests {
                 groups: Vec::new(),
                 placements: Vec::new(),
                 enabled_entry: None,
+                desk: None,
                 op_id: 7,
             },
             anchor: anchor_at(0),
@@ -2527,6 +2657,79 @@ mod tests {
             manager_position,
             takeover_failed: false,
         }
+    }
+
+    /// 不在堆疊中的卡片被移除、系統匣「重新排列」：和堆疊操作相同的提示與 60 秒復原。
+    #[test]
+    fn removing_a_card_and_rearranging_offer_the_same_undo() {
+        let keys = ["a".to_string(), "b".to_string()];
+        let place = |key: &str, col| WidgetPlacement {
+            stem: key.to_string(),
+            size: WidgetSize::Small2x2,
+            monitor_device: "m".to_string(),
+            grid_col: col,
+            grid_row: 0,
+        };
+        let removed = smart_stack::snapshot_before(
+            &StackOp::Remove("a".to_string()),
+            &[],
+            &keys,
+            &|k: &str| Some(place(k, 3)),
+        );
+        let rearranged = smart_stack::snapshot_rearrange(
+            DeskBefore {
+                monitor_fp: "fp".to_string(),
+                cards: vec![("a".into(), "m".into(), RectI32::new(0, 0, 10, 10))],
+                placements: vec![place("a", 3)],
+            },
+            &[],
+        );
+        for (snapshot, name, message, label) in [
+            (removed, Some("時鐘"), "已從桌面移除「時鐘」", "復原移除"),
+            (rearranged, None, "已重新排列小工具", "復原重新排列"),
+        ] {
+            let mut ops = StackOps::default();
+            ops.notify(StackNotice::Done {
+                snapshot,
+                anchor: anchor_at(0),
+                name: name.map(str::to_string),
+                manager_position: None,
+                takeover_failed: false,
+            });
+            let last = ops.last_undo_entry(Instant::now()).expect("可以復原");
+            assert_eq!(stack_ops::undo_label(last.kind), label);
+            let notice = ops.take_notices().pop().expect("notice");
+            let (content, _, payload, tip) =
+                notice_content(notice, false, None).expect("桌面上的提示");
+            assert_eq!(content.message, message);
+            assert!(content.action.is_some() && !tip);
+            assert_eq!(payload, Some(last.op_id));
+            assert!(ops.take_undo(last.op_id, Instant::now()).is_ok());
+        }
+    }
+
+    #[test]
+    fn cards_go_back_even_when_their_stack_shows_another_member() {
+        let stacks = [SmartStackGroup {
+            stack_id: "s".into(),
+            widget_ids: vec!["a".into(), "b".into()],
+            active_index: 0,
+            auto_rotate: true,
+        }];
+        let desk = DeskBefore {
+            monitor_fp: "fp".into(),
+            cards: vec![
+                ("a".into(), "m".into(), RectI32::new(0, 0, 10, 10)),
+                ("c".into(), "m".into(), RectI32::new(50, 0, 10, 10)),
+            ],
+            placements: Vec::new(),
+        };
+        let x = |key: &str| smart_stack::spot_of(&desk.cards, &stacks, key).map(|c| c.2.x);
+        // 期間自動輪替到「b」：它回到「a」原本的位置
+        assert_eq!((x("a"), x("b"), x("c")), (Some(0), Some(0), Some(50)));
+        assert_eq!(x("new"), None, "重新排列後才出現的卡片");
+        let members = smart_stack::snapshot_rearrange(desk.clone(), &stacks).members;
+        assert_eq!(members, ["a", "b", "c"]);
     }
 
     #[test]

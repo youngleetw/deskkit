@@ -40,7 +40,7 @@ use super::search_field::{
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
     ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
+    Presenter, SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
@@ -447,7 +447,8 @@ pub fn thumb_state_from(result: Result<ManagerThumbnail, String>) -> ThumbState 
         Ok(t) => ThumbState::Ready(ThumbImage {
             width_px: t.width_px,
             height_px: t.height_px,
-            pixels: Some(t.bgra_pixels),
+            pixels: t.image.is_none().then_some(t.bgra_pixels),
+            image: t.image,
             outset_dip: t.outset_dip * THUMB_SCALE,
             revision: t.revision,
             sample: t.sample,
@@ -505,6 +506,7 @@ pub fn manager_thumbnail_requests(
                         may_defer: false,
                         deferred: false,
                         pending: false,
+                        on_gpu: false,
                     })
             })
         })
@@ -1350,6 +1352,11 @@ impl WindowRuntime<'_, '_> {
             may_defer,
             deferred: false,
             pending: false,
+            // 後備的呈現方式不保證使用同一個繪圖裝置
+            on_gpu: matches!(
+                self.presenter,
+                Presenter::Composition(_) | Presenter::Offscreen(_)
+            ),
         };
         let _ = (self.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
         match request.result {
@@ -1924,6 +1931,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             width_px: 2,
             height_px: 1,
             bgra_pixels: vec![0; 8],
+            image: None,
             outset_dip: 16.0,
             revision: 0,
             sample: false,

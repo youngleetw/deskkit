@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::http::{self, HttpRequest};
+use crate::sync_gate::SyncGate;
 use crate::{ActionContext, LiveUpdate, local_time, report_refresh, spawn_job};
 use deskkit_common::refresh::Outcome as RefreshOutcome;
 
@@ -53,7 +54,7 @@ const TAIPEI_OFFSET_S: u64 = 8 * 3600;
 const DAY_S: i64 = 86_400;
 
 /// 各（小工具, 代號清單）最近一次開始抓取的時間。
-static LAST_SYNC: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+static LAST_SYNC: SyncGate = SyncGate::new(MIN_SYNC_GAP);
 /// 台股日收盤歷史快取：Yahoo 代號 →（取得時間, 交易日序與收盤價）。
 static HISTORY: Mutex<BTreeMap<String, (Instant, DailySeries)>> = Mutex::new(BTreeMap::new());
 
@@ -740,15 +741,7 @@ fn admit(widget_id: &str, targets: &[Target]) -> bool {
         key.push(',');
         key.push_str(&target.display);
     }
-    let Ok(mut recent) = LAST_SYNC.lock() else {
-        return true;
-    };
-    recent.retain(|_, at| at.elapsed() < MIN_SYNC_GAP);
-    if recent.contains_key(&key) {
-        return false;
-    }
-    recent.insert(key, Instant::now());
-    true
+    LAST_SYNC.admit(&key)
 }
 
 /// 處理屬於本模組的宿主動作；非本模組路徑回傳 `false`。

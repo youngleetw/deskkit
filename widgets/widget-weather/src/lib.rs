@@ -18,7 +18,8 @@ use deskkit_sdk::time::{
 };
 use deskkit_sdk::{
     CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode,
-    FrameContext, Refresh, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri, refresh,
+    FrameContext, Refresh, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
+    host_request_wakeup, refresh,
 };
 
 /// 有資料但最近一次同步失敗時的標記。
@@ -140,6 +141,8 @@ pub struct WeatherWidget {
     local_offset_minutes: i32,
     /// 標題列的「立即更新」按鈕
     refresh: Refresh,
+    /// 宿主最近一次的更新結果（原文）
+    last_refresh_result: String,
 }
 
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
@@ -162,6 +165,7 @@ impl Default for WeatherWidget {
             clock_ms: 0,
             local_offset_minutes: DEFAULT_OFFSET_MINUTES,
             refresh: Refresh::new("sync_weather", REFRESH_GAP_MS),
+            last_refresh_result: String::new(),
         }
     }
 }
@@ -289,6 +293,12 @@ impl WeatherWidget {
     fn apply_refresh_result(&mut self, raw: &str) {
         let was_updating = self.refresh.is_updating();
         self.refresh.apply_result(Some(raw));
+        // 宿主剛連線過、這次沒有連線：不是失敗，不必等到逾時。舊的回報會隨設定再送來，只算一次
+        let fresh = raw != self.last_refresh_result;
+        raw.clone_into(&mut self.last_refresh_result);
+        if fresh && refresh::Outcome::from_wire(raw) == Some(refresh::Outcome::TooSoon) {
+            self.sync_requested = false;
+        }
         if !was_updating || self.refresh.is_updating() {
             return;
         }
@@ -388,10 +398,9 @@ impl WeatherWidget {
 
     fn trigger_sync(&mut self) {
         self.sync_requested = true;
-        // 時鐘尚未建立時保持 `last_request_ms == 0`，`on_wakeup` 首次執行時補蓋
-        if self.clock_ms != 0 {
-            self.last_request_ms = self.clock_ms;
-        }
+        // 上次喚醒可能是一分鐘前，`clock_ms` 不能當成現在：由緊接著的 `on_wakeup` 蓋上請求時間
+        // （宿主在設定改變與點擊之後會立即喚醒一次）
+        self.last_request_ms = 0;
         let uri = format!("deskkit-action://weather/sync?{}", self.city_query);
         let _ = host_open_uri(&uri);
     }
@@ -409,6 +418,20 @@ impl WeatherWidget {
         } else {
             SYNC_INTERVAL_MS
         }
+    }
+
+    /// 下一次需要醒來的時間：下一分鐘（當地換日）、下次同步、等待回應的期限、「立即更新」的說明收起，
+    /// 取最早的一個；進位到整秒，與其他小工具一起醒來。
+    fn next_wakeup(&self, now_ms: u64) -> u64 {
+        let minute = (now_ms / 60_000 + 1) * 60_000;
+        let sync = self.last_request_ms.saturating_add(if self.sync_requested {
+            SYNC_TIMEOUT_MS + 1
+        } else {
+            self.retry_interval_ms()
+        });
+        let at = minute.min(sync);
+        let at = self.refresh.next_wakeup().map_or(at, |note| at.min(note));
+        at.div_ceil(1_000) * 1_000
     }
 
     /// 五狀態規格（`DESIGN_SYSTEM` §11）的目前狀態。
@@ -1265,6 +1288,7 @@ impl Widget for WeatherWidget {
         if self.last_request_ms == 0 && self.sync_requested {
             // 時鐘建立前發出的請求：補蓋請求時間，逾時看門狗才有效
             self.last_request_ms = timestamp_ms;
+            let _ = host_request_wakeup(self.next_wakeup(timestamp_ms));
             return note_changed;
         }
         let since_request = timestamp_ms.saturating_sub(self.last_request_ms);
@@ -1277,7 +1301,9 @@ impl Widget for WeatherWidget {
         // 首次啟動（`last_request_ms == 0`）立即同步，維持原有行為
         if !self.sync_requested && since_request >= self.retry_interval_ms() {
             self.trigger_sync();
+            self.last_request_ms = timestamp_ms;
         }
+        let _ = host_request_wakeup(self.next_wakeup(timestamp_ms));
         // 僅在顯示的狀態真的改變時重繪，不提高重繪頻率
         note_changed || self.sync_state() != shown
     }
@@ -2368,6 +2394,57 @@ mod tests {
         assert_eq!(w.last_request_ms, t_retry);
     }
 
+    /// 每分鐘最多醒來一次，而且不錯過逾時、重試與「立即更新」說明的收起；數小時內的行為
+    /// 與每秒喚醒相同。
+    #[test]
+    fn asks_only_for_the_wakeups_it_needs() {
+        let start = 1_800_000_000_250_u64;
+        // 宿主一直沒有回應：逾時、每 5 分鐘重試、再逾時
+        let run = |every_second: bool| {
+            let mut w = WeatherWidget::default();
+            let (mut now, mut wakes, mut seen) = (start, 0_u32, Vec::new());
+            while now < start + 3 * 3_600_000 {
+                let before = (w.sync_state(), w.last_request_ms);
+                w.on_wakeup(now);
+                wakes += 1;
+                let after = (w.sync_state(), w.last_request_ms);
+                if after != before {
+                    seen.push((now / 1_000, after.0));
+                }
+                assert!(w.next_wakeup(now) > now);
+                now = if every_second {
+                    (now / 1_000 + 1) * 1_000
+                } else {
+                    w.next_wakeup(now).min(now + 60_000)
+                };
+            }
+            (wakes, seen)
+        };
+        let (often, expected) = run(true);
+        let (few, seen) = run(false);
+        assert_eq!(seen, expected);
+        assert!(often >= 10_800);
+        // 三小時 180 分鐘，加上每次逾時一次
+        assert!((180..=260).contains(&few), "{few}");
+    }
+
+    /// 卡片上的要求以真正送出的時間計逾時，不是上一次喚醒的時間。
+    #[test]
+    fn a_request_between_wakeups_gets_its_full_time() {
+        let mut w = live_widget();
+        let t0 = 1_800_000_000_000_u64;
+        w.on_wakeup(t0);
+        assert!(w.on_config_changed("city = 東京").is_ok());
+        w.on_wakeup(t0 + 59_000);
+        assert_eq!(w.last_request_ms, t0 + 59_000);
+        w.on_wakeup(t0 + 59_000 + SYNC_TIMEOUT_MS);
+        assert!(w.sync_requested && !w.last_failed);
+        assert_eq!(
+            w.next_wakeup(t0 + 61_000),
+            t0 + 59_000 + SYNC_TIMEOUT_MS + 1_000
+        );
+    }
+
     /// 有即時資料但同步失敗：保留舊資料並標記「已過期」（警告色）；
     /// 重新同步成功後清除標記。
     #[test]
@@ -2726,5 +2803,20 @@ mod tests {
         assert!(!w.sync_requested);
         assert_eq!(w.sync_state(), SyncState::Ready);
         assert_eq!(w.status(), Some(("剛更新過", SemanticColor::Secondary)));
+    }
+
+    /// 不是使用者按的同步被宿主擋下（剛連線過）：不必等到逾時，也不標示失敗；同一筆回報只算一次。
+    #[test]
+    fn a_background_sync_held_back_by_the_host_is_not_a_failure() {
+        let mut w = live_widget();
+        w.trigger_sync();
+        let held = refresh::Outcome::TooSoon.to_wire(1);
+        let push = format!("{} = {held}", refresh::RESULT_KEY);
+        assert!(w.on_config_changed(&push).is_ok());
+        assert!(!w.sync_requested);
+        assert_eq!(w.sync_state(), SyncState::Ready);
+        w.trigger_sync();
+        assert!(w.on_config_changed(&push).is_ok());
+        assert!(w.sync_requested, "舊的回報不影響新的要求");
     }
 }

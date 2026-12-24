@@ -15,7 +15,7 @@ flowchart TD
     WIT["wit/widget.wit (0.6，唯一契約真相)"]
     COMMON["deskkit-common\n(#![forbid(unsafe_code)])\nDIP 網格 / RingBuffer / FlatUiNode\n強型別 Manifest / PackageRegistry"]
     SDK["deskkit-sdk\n(#![forbid(unsafe_code)])\nWidget trait + export_widget!"]
-    WIDGETS["widgets/* (10 個官方套件)\n編譯為 wasm32-wasip2 -> .cwasm AOT"]
+    WIDGETS["widgets/* (13 個官方套件)\n編譯為 wasm32-wasip2 -> .cwasm AOT"]
 
     DESKTOP["deskkit-desktop\nWin32 宿主 / Shell COM IFolderView\nUIA Provider / 系統事件自癒\nEDID 拓撲 / 佈局持久化 / Minidump"]
     RENDER["deskkit-render\nDirect2D / DirectWrite / DComp\nIDCompositionSurface / Taffy\n自模糊桌布快取 / 彈簧微動畫"]
@@ -141,6 +141,6 @@ flowchart LR
 
 ## 5. CI/CD 與供應鏈守門（`S0-07` / `SC-39`）
 
-- `.github/workflows/ci.yml`（`windows-latest`）：自動執行 `check-all.ps1`（格式、`clippy -D warnings`、全 Workspace 測試含 WARP 離屏渲染與沙盒熔斷測試、全部 10 個官方小工具 WASM 檢查）、`build-widgets-aot.ps1`（`wasm32-wasip2` + `wgt verify` + `wgt pack-pkg`）、純零 JIT `deskkit-app --no-default-features --dry-run` 冒煙測試與 `cargo-deny`。
+- `.github/workflows/ci.yml`（`windows-latest`）：自動執行 `check-all.ps1`（格式、`clippy -D warnings`、全 Workspace 測試含 WARP 離屏渲染與沙盒熔斷測試、全部 13 個官方小工具 WASM 檢查）、`build-widgets-aot.ps1`（`wasm32-wasip2` + `wgt verify` + `wgt pack-pkg`）、純零 JIT `deskkit-app --no-default-features --dry-run` 冒煙測試與 `cargo-deny`。
 - `deny.toml`：強制授權白名單、拒絕通配符依賴與未知來源、檢查已知資安弱點。
 - `.github/dependabot.yml`：每週自動追蹤 `windows`、`wasmtime`、`wit-bindgen`、`taffy` 與 GitHub Actions 更新。

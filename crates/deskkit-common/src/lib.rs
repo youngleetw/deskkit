@@ -128,6 +128,9 @@ pub mod refresh;
 /// 卡片尺寸在存檔中的寫法：新增的尺寸不讓舊版本讀不了整份檔案。
 pub mod size_wire;
 
+/// 「更新速度」設定。
+pub mod update_rate;
+
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
@@ -3082,6 +3085,10 @@ pub struct ManifestPermissionsSection {
     /// 只影響採集，不擴大權限
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub telemetry_by_mode: BTreeMap<String, Vec<String>>,
+    /// 各 `mode` 在哪些尺寸不顯示某個頻道（`[permissions.telemetry_hidden_at.<mode>]`，
+    /// `頻道 = [尺寸]`）：宿主在這些尺寸不為這張卡片採集它。只影響採集，不擴大也不縮小權限
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub telemetry_hidden_at: BTreeMap<String, BTreeMap<String, Vec<WidgetSize>>>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -3133,6 +3140,9 @@ pub struct ManifestNotificationsSection {
     /// 聲音（`alarm`、`chime`、`silent`）取自哪一個設定
     #[serde(default)]
     pub sound_setting: String,
+    /// 玩全螢幕遊戲時不響（`true`／`false`）取自哪一個設定；沒有填時照常響
+    #[serde(default)]
+    pub games_setting: String,
 }
 
 /// 完整小工具套件 Manifest 結構（對應 `manifest.toml`）。
@@ -3351,7 +3361,11 @@ impl WidgetManifest {
                 "notifications.style = \"alarm\" is only available to official widgets".to_string(),
             ));
         }
-        for key in [&section.snooze_setting, &section.sound_setting] {
+        for key in [
+            &section.snooze_setting,
+            &section.sound_setting,
+            &section.games_setting,
+        ] {
             if !key.is_empty() && !self.config.iter().any(|f| f.key == *key) {
                 return Err(ManifestError::Validation(format!(
                     "[notifications] refers to undeclared config key '{key}'"
@@ -3550,23 +3564,62 @@ impl WidgetManifest {
                 )));
             }
         }
+        for (mode, channels) in &self.permissions.telemetry_hidden_at {
+            if !modes.iter().any(|o| o.value == *mode) {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_hidden_at: '{mode}' is not an option of config 'mode'"
+                )));
+            }
+            for (channel, sizes) in channels {
+                if !self.permissions.telemetry.contains(channel) {
+                    return Err(ManifestError::Validation(format!(
+                        "permissions.telemetry_hidden_at.{mode}: '{channel}' is not declared in permissions.telemetry"
+                    )));
+                }
+                if let Some(size) = sizes.iter().find(|s| !self.widget.sizes.contains(s)) {
+                    return Err(ManifestError::Validation(format!(
+                        "permissions.telemetry_hidden_at.{mode}.\"{channel}\": {size:?} is not in widget.sizes"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
     /// 以目前設定值實際需要採集的遙測頻道（見 [`ManifestPermissionsSection::telemetry_by_mode`]）。
     #[must_use]
     pub fn active_telemetry(&self, values: &BTreeMap<String, String>) -> &[String] {
-        let key = family::registry::MODE_CONFIG_KEY;
-        values
-            .get(key)
-            .or_else(|| {
-                self.config
-                    .iter()
-                    .find(|f| f.key == key)
-                    .map(|f| &f.default)
-            })
+        self.active_mode(values)
             .and_then(|mode| self.permissions.telemetry_by_mode.get(mode))
             .unwrap_or(&self.permissions.telemetry)
+    }
+
+    /// 以目前設定值與卡片尺寸真正會顯示的遙測頻道
+    /// （見 [`ManifestPermissionsSection::telemetry_hidden_at`]）。
+    pub fn shown_telemetry<'a>(
+        &'a self,
+        values: &BTreeMap<String, String>,
+        size: WidgetSize,
+    ) -> impl Iterator<Item = &'a String> + use<'a> {
+        let hidden = self
+            .active_mode(values)
+            .and_then(|mode| self.permissions.telemetry_hidden_at.get(mode));
+        self.active_telemetry(values).iter().filter(move |channel| {
+            !hidden
+                .and_then(|channels| channels.get(*channel))
+                .is_some_and(|sizes| sizes.contains(&size))
+        })
+    }
+
+    /// 目前的 `mode`（還沒有設定時為它的預設值；沒有模式的小工具為 `None`）。
+    fn active_mode<'a>(&'a self, values: &'a BTreeMap<String, String>) -> Option<&'a String> {
+        let key = family::registry::MODE_CONFIG_KEY;
+        values.get(key).or_else(|| {
+            self.config
+                .iter()
+                .find(|f| f.key == key)
+                .map(|f| &f.default)
+        })
     }
 
     /// 檢查此小工具是否宣告了指定的遙測權限。
@@ -3819,6 +3872,31 @@ mod tests {
         assert_eq!(parsed.active_telemetry(&with("all")).len(), 2);
         assert!(manifest("other = []").is_err());
         assert!(manifest("disk = [\"cpu.cores\"]").is_err());
+
+        // 這個尺寸看不到的頻道不採集；其他模式不受影響
+        let hidden = |table: &str| {
+            manifest(&format!(
+                "disk = [\"disk.space\"]\n\n[permissions.telemetry_hidden_at.{table}"
+            ))
+        };
+        let parsed = hidden("all]\n\"cpu.utility\" = [\"small_2x2\"]").expect("valid");
+        let shown = |mode: &str, size| -> Vec<&str> {
+            parsed
+                .shown_telemetry(&with(mode), size)
+                .map(String::as_str)
+                .collect()
+        };
+        assert_eq!(shown("all", WidgetSize::Small2x2), ["disk.space"]);
+        assert_eq!(shown("all", WidgetSize::Large4x4).len(), 2);
+        assert_eq!(shown("disk", WidgetSize::Small2x2), ["disk.space"]);
+        assert!(parsed.has_telemetry_permission("cpu.utility"));
+        for wrong in [
+            "other]\n\"cpu.utility\" = [\"small_2x2\"]",
+            "all]\n\"cpu.cores\" = [\"small_2x2\"]",
+            "all]\n\"cpu.utility\" = [\"large_4x4\"]",
+        ] {
+            assert!(hidden(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
@@ -4330,13 +4408,16 @@ preferred_interval_ms = 1000
                  [permissions]\nnotifications = {permission}\n\
                  [refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\
                  [notifications]\nstyle = \"alarm\"\nactions = [\"snooze\", \"dismiss\"]\n\
-                 sound_setting = \"{setting}\"\n"
+                 {setting}\n"
             ))
         };
         assert!(manifest("com.deskkit.x", true, "").is_ok_and(|m| m.rings_like_an_alarm()));
         assert!(manifest("com.example.x", true, "").is_err());
         assert!(manifest("com.deskkit.x", false, "").is_err());
-        assert!(manifest("com.deskkit.x", true, "missing").is_err());
+        for key in ["snooze_setting", "sound_setting", "games_setting"] {
+            let line = format!("{key} = \"missing\"");
+            assert!(manifest("com.deskkit.x", true, &line).is_err(), "{key}");
+        }
     }
 
     #[test]

@@ -798,6 +798,8 @@ pub struct ThumbImage {
     pub height_px: u32,
     /// 預乘 BGRA 像素；上傳到 GPU 後清空（只保留 GPU 位圖）
     pub pixels: Option<Vec<u8>>,
+    /// 宿主直接給的 GPU 圖：放進快取時移到位圖表
+    pub image: Option<crate::GpuImage>,
     /// 影像四周陰影外擴邊（DIP，已乘上縮圖比例）
     pub outset_dip: f32,
     /// 宿主給的內容版次（見 [`super::ManagerThumbnail::revision`]）
@@ -1540,6 +1542,7 @@ mod tests {
 
     fn ready() -> ThumbState {
         ThumbState::Ready(ThumbImage {
+            image: None,
             width_px: 10,
             height_px: 10,
             pixels: Some(vec![0; 400]),

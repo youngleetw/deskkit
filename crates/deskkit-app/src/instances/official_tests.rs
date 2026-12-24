@@ -462,11 +462,19 @@ fn startup_migrates_before_sweeping_and_keeps_old_files_while_an_update_can_roll
         assert!(world.content(&id("focus")).0.is_some(), "停用的待辦還在");
     };
     launch(&mut layout);
-    assert_eq!(
-        world.content(&id("battery#4")),
-        (None, None),
-        "已移除的才清除"
-    );
+    // 已移除的保留 7 天：開始計算的時間寫進版面檔，滿 7 天後的啟動才清除
+    let battery = id("battery#4");
+    assert!(world.content(&battery).1.is_some());
+    crate::persist::flush_all();
+    let mut saved = load_layout(&layout_path);
+    let since = saved.removed_instances.since_ms.get_mut(&battery).unwrap();
+    assert_eq!(layout.removed_instances.since_ms[&battery], *since);
+    *since -= 7 * 24 * 60 * 60 * 1_000;
+    save_layout_atomic(&layout_path, &saved).unwrap();
+    layout = saved;
+    launch(&mut layout);
+    assert_eq!(world.content(&battery), (None, None), "已移除的才清除");
+    assert!(!layout.removed_instances.since_ms.contains_key(&battery));
     for _ in 0..2 {
         // 舊檔案要等更新確定不會還原才刪除
         launch(&mut layout);

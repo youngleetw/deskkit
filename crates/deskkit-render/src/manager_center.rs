@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
+use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     ColorRgba, ConfigFieldType, ConfigPresentation, ConfigTier, ConsentSummary, CustomCategory,
     HOST_VERSION, ImportedFontEntry, RECOMMENDED_OPEN_SOURCE_FONTS, ThemeMode, WidgetActionDecl,
@@ -97,6 +98,7 @@ pub mod bench;
 pub mod card_tilt;
 mod collate;
 mod colors;
+mod cover;
 mod dropdown;
 mod focus_ring;
 mod folder_field;
@@ -124,6 +126,7 @@ mod tiles;
 mod tone_model;
 mod tone_ui;
 mod uia;
+mod update_rate_ui;
 mod update_ui;
 
 pub use accounts::{
@@ -135,8 +138,8 @@ pub use colors::HighContrastPalette;
 pub use gallery::instance_mode as manager_instance_mode;
 pub use gallery_runtime::manager_thumbnail_requests;
 pub use ia::{
-    MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_TAB_APPEARANCE,
-    MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
+    MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_FOCUS_SCENES,
+    MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
 };
 pub use instances::{
     instance_labels as manager_instance_labels, instance_name as manager_instance_name,
@@ -158,7 +161,7 @@ use colors::colorref_to_rgba;
 use dropdown::{MenuEntry, MenuItem, MenuKind, MenuOwner, MenuPopover};
 use gallery::{SidebarLayout, ThumbCache, ThumbKey, ThumbState};
 use gallery_paint::ThumbWant;
-use ia::{CollapsedGroups, CollapsibleGroup, SYS_NAV_LABELS, initial_tab_for};
+use ia::{CollapsedGroups, CollapsibleGroup, SYS_NAV_LABELS, focus_page, initial_tab_for};
 use keyboard::NavKey;
 use tone_ui::{ToneSliderKind, ToneTarget};
 use uia::{ManagerUia, UiaRequest, WM_APP_MANAGER_UIA};
@@ -251,8 +254,8 @@ const CARD_PAD: f32 = 16.0;
 const ROW_H: f32 = 40.0;
 const ROW_H_CAPTION: f32 = 52.0;
 const INFO_ROW_H: f32 = 36.0;
-/// 捲到「軟體更新」時卡片標題離視窗頂端的距離（DIP）。
-const UPDATE_SCROLL_TOP: f32 = 64.0;
+/// 捲到「軟體更新」或「情境」時群組標題離視窗頂端的距離（DIP）。
+const GROUP_SCROLL_TOP: f32 = 64.0;
 const GROUP_GAP: f32 = 24.0;
 /// 小工具設定頁標題列右端留給「ⓘ」的寬度（按鈕 22 加間距 10）。
 const INFO_BUTTON_RESERVE: f32 = 32.0;
@@ -334,8 +337,10 @@ pub struct ManagerThumbnail {
     pub width_px: u32,
     /// 像素高度（含四周陰影外擴邊）
     pub height_px: u32,
-    /// 緊密排列的預乘 BGRA 像素（長度 = 寬 × 高 × 4）
+    /// 緊密排列的預乘 BGRA 像素（長度 = 寬 × 高 × 4）；有 `image` 時為空
     pub bgra_pixels: Vec<u8>,
+    /// 留在共用繪圖裝置上的圖（只在 [`ManagerThumbnailRequest::on_gpu`] 時）
+    pub image: Option<crate::GpuImage>,
     /// 卡片四周的陰影外擴邊（卡片 DIP，未乘縮圖比例）
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
@@ -382,6 +387,8 @@ pub struct ManagerThumbnailRequest {
     pub deferred: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
+    /// 可以直接給共用繪圖裝置上的圖（[`ManagerThumbnail::image`]），不必回讀像素
+    pub on_gpu: bool,
 }
 
 /// 要在桌面上新增的一個小工具實例（[`ManagerCenterResult::add_instances`]）。
@@ -552,6 +559,8 @@ pub struct ManagerCenterInput {
     pub sonoma_fade: bool,
     /// 「強調色：跟隨系統」（`false` 為固定 DeskKit 藍；`FP-23`）
     pub accent_follows_system: bool,
+    /// 「更新速度」：系統數字多久採集一次
+    pub update_rate: UpdateRate,
     /// 多螢幕拓撲與解析度摘要
     pub topology_summary: String,
     /// 引擎自我健康監控摘要
@@ -665,6 +674,8 @@ pub struct ManagerCenterResult {
     pub sonoma_fade: bool,
     /// 「強調色：跟隨系統」（`false` 為固定 DeskKit 藍；`FP-23`）
     pub accent_follows_system: bool,
+    /// 「更新速度」：系統數字多久採集一次
+    pub update_rate: UpdateRate,
     /// 是否要求依多螢幕重新排列
     pub reset_layout: bool,
     /// 各小工具獨立更新結果（各自寫回獨立設定檔 `configs/<widget-id>.toml`）
@@ -708,6 +719,9 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 管理中心開啟期間的背景桌面影格推進（持續執行拖移落點預覽、磁吸自動歸位、彈簧滑移、懸停與遙測更新）
     DesktopTick,
+    /// 管理中心完全擋住的桌面範圍（螢幕像素：左、上、右、下），在 [`Self::DesktopTick`] 之前更新；
+    /// 視窗在移動、變淡、切到背景或關閉時為 `None`
+    Covers(Option<(i32, i32, i32, i32)>),
     /// 詢問桌面上發生、管理中心要跟上的事（右鍵選單的動作、堆疊變更、卡片要求開啟設定頁）。每個影格在
     /// [`Self::DesktopTick`] 之後詢問，管理中心送出下一次變更前一定已經跟上
     PollDesktopRequest {
@@ -887,7 +901,7 @@ pub struct ManagerDesktopRequest {
     pub removed: Option<String>,
     /// 管理中心的「復原」已經沒有意義（例如同一個實例鍵又被使用）
     pub drop_undo: bool,
-    /// 切到這個小工具的設定頁（實例鍵或 [`MANAGER_FOCUS_APPEARANCE`]）
+    /// 切到這個小工具的設定頁（實例鍵、[`MANAGER_FOCUS_APPEARANCE`] 或 [`MANAGER_FOCUS_SCENES`]）
     pub focus: Option<String>,
     /// 把視窗帶到前景
     pub raise: bool,
@@ -939,6 +953,8 @@ enum HitId {
     ThemeSeg(usize),
     /// 「強調色」分段（0 跟隨系統、1 DeskKit 藍；`FP-23`）
     AccentSeg(usize),
+    /// 「更新速度」分段（順序同 [`UpdateRate::ALL`]）
+    UpdateRateSeg(usize),
     ToggleLocked,
     ToggleHidden,
     ToggleSonomaFade,
@@ -1602,6 +1618,7 @@ struct ManagerUiState {
     sonoma_fade: bool,
     /// 強調色跟隨 Windows（否則固定 DeskKit 藍；`FP-23`）
     accent_follows_system: bool,
+    update_rate: UpdateRate,
     reset_layout: bool,
     topology_summary: String,
     health_summary: String,
@@ -1665,6 +1682,7 @@ struct ManagerUiState {
     sidebar_widget_pill_y: SpringVal,
     theme_seg_x: SpringVal,
     accent_seg_x: SpringVal,
+    rate_seg_x: SpringVal,
     toggle_locked_anim: SpringVal,
     toggle_hidden_anim: SpringVal,
     toggle_sonoma_anim: SpringVal,
@@ -1674,6 +1692,8 @@ struct ManagerUiState {
     update: ManagerUpdateView,
     /// 下一次繪製時捲到「軟體更新」卡片
     scroll_to_updates: bool,
+    /// 下一次繪製時捲到「情境」群組
+    scroll_to_scenes: bool,
     /// 動態鍵值動畫表（涵蓋所有小工具開關、尺寸分段滑塊與各小工具獨立設定開關/分段）
     springs: HashMap<String, SpringVal>,
 
@@ -1719,6 +1739,8 @@ struct ManagerUiState {
     shelf_tilt: card_tilt::ShelfTilt,
     /// 最近一次繪製的內容（局部重畫用）
     frame: retained::FrameNotes,
+    /// 擋住桌面卡片的狀態
+    cover: cover::CoverState,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -1900,6 +1922,9 @@ impl ManagerUiState {
         if ui.follow_page() {
             ui.rebuild_sidebar();
         }
+        if input.initial_widget_id.as_deref() == Some(MANAGER_FOCUS_SCENES) {
+            ui.reveal_scenes();
+        }
         ui
     }
 
@@ -1951,6 +1976,7 @@ impl ManagerUiState {
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
             accent_follows_system: input.accent_follows_system,
+            update_rate: input.update_rate,
             reset_layout: false,
             topology_summary: input.topology_summary.clone(),
             health_summary: input.health_summary.clone(),
@@ -2010,6 +2036,7 @@ impl ManagerUiState {
                 theme_to_seg_index(input.theme_follows_system, input.theme) as f32,
             ),
             accent_seg_x: SpringVal::new(accent_to_seg_index(input.accent_follows_system)),
+            rate_seg_x: SpringVal::new(update_rate_ui::position(input.update_rate)),
             toggle_locked_anim: SpringVal::new(if input.locked { 1.0 } else { 0.0 }),
             toggle_hidden_anim: SpringVal::new(if input.hidden_all { 1.0 } else { 0.0 }),
             toggle_sonoma_anim: SpringVal::new(if input.sonoma_fade { 1.0 } else { 0.0 }),
@@ -2021,6 +2048,7 @@ impl ManagerUiState {
             }),
             update: input.update.clone(),
             scroll_to_updates: false,
+            scroll_to_scenes: false,
             springs,
             hovered: None,
             press: PressTracker::default(),
@@ -2050,6 +2078,7 @@ impl ManagerUiState {
             thumb_progress: gallery_runtime::ThumbProgress::default(),
             shelf_tilt: card_tilt::ShelfTilt::default(),
             frame: retained::FrameNotes::default(),
+            cover: cover::CoverState::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -2151,9 +2180,14 @@ impl ManagerUiState {
     }
 
     /// 放入一張縮圖結果；被取代的舊縮圖連同 GPU 位圖一併釋放。
-    fn store_thumbnail(&mut self, key: ThumbKey, state: ThumbState) {
+    fn store_thumbnail(&mut self, key: ThumbKey, mut state: ThumbState) {
         // 同鍵重新產生（例如裝置重建）時舊位圖也要換掉
         self.thumb_bitmaps.remove(&key);
+        if let ThumbState::Ready(img) = &mut state
+            && let Some(image) = img.image.take()
+        {
+            self.thumb_bitmaps.insert(key.clone(), image.bitmap);
+        }
         for gone in self.thumbs.insert(key, state) {
             self.thumb_bitmaps.remove(&gone);
         }
@@ -2302,6 +2336,8 @@ impl ManagerUiState {
             .set(theme_to_seg_index(self.theme_follows_system, self.preferred_theme) as f32);
         self.accent_seg_x
             .set(accent_to_seg_index(self.accent_follows_system));
+        self.rate_seg_x
+            .set(update_rate_ui::position(self.update_rate));
         self.toggle_locked_anim
             .set(if self.locked { 1.0 } else { 0.0 });
         self.toggle_hidden_anim
@@ -2397,6 +2433,7 @@ impl ManagerUiState {
             &mut self.content_slide_y,
             &mut self.theme_seg_x,
             &mut self.accent_seg_x,
+            &mut self.rate_seg_x,
         ] {
             spring.snap();
         }
@@ -2450,6 +2487,7 @@ impl ManagerUiState {
         }
         active |= self.theme_seg_x.step(dt, 24.0);
         active |= self.accent_seg_x.step(dt, 24.0);
+        active |= self.rate_seg_x.step(dt, 24.0);
         active |= self.toggle_locked_anim.step(dt, toggle_omega);
         active |= self.toggle_hidden_anim.step(dt, toggle_omega);
         active |= self.toggle_sonoma_anim.step(dt, toggle_omega);
@@ -2549,6 +2587,7 @@ impl ManagerUiState {
             hidden_all: self.hidden_all,
             sonoma_fade: self.sonoma_fade,
             accent_follows_system: self.accent_follows_system,
+            update_rate: self.update_rate,
             reset_layout: self.reset_layout,
             widgets: updates,
             triggered_actions: self.triggered_actions.clone(),
@@ -4387,15 +4426,16 @@ impl WindowRuntime<'_, '_> {
             self.refresh_from_host();
         }
         let tab = focus.as_deref().and_then(|key| {
-            if key == MANAGER_FOCUS_APPEARANCE {
-                Some(MANAGER_TAB_APPEARANCE)
-            } else {
+            focus_page(key).or_else(|| {
                 self.row_of(Some(key))
                     .map(|row| row + MANAGER_FIRST_WIDGET_TAB)
-            }
+            })
         });
         if let Some(tab) = tab {
             self.switch_tab(tab);
+        }
+        if focus.as_deref() == Some(MANAGER_FOCUS_SCENES) {
+            self.ui.reveal_scenes();
         }
         (refresh || drop_undo || tab.is_some(), raise)
     }
@@ -4445,6 +4485,7 @@ impl WindowRuntime<'_, '_> {
             };
         }
         // 桌面小工具的拖移落點預覽、磁吸歸位、彈簧動畫與遙測刷新
+        self.report_cover(hwnd);
         let desktop_busy = (self.on_event)(ManagerHostEvent::DesktopTick);
         let (desktop_changed, raise) = self.follow_desktop(hwnd);
         self.poll_shelf_drag(hwnd);
@@ -4646,6 +4687,9 @@ impl WindowRuntime<'_, '_> {
                     self.ui.animating = true;
                     live_changed = true;
                 }
+            }
+            HitId::UpdateRateSeg(idx) => {
+                live_changed = update_rate_ui::choose(&mut self.ui, idx);
             }
             HitId::ThemeSeg(idx) => {
                 if self.ui.system_high_contrast {
@@ -6674,6 +6718,8 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             slot.ticks.end(hwnd);
+            // 退場時會變淡：底下的卡片先補畫
+            runtime.end_cover();
             // 拖移中關閉（Alt+F4、系統匣結束）：先收掉分身並恢復不透明，再播退場動畫
             runtime.cancel_shelf_drag(hwnd, ManagerDragCancel::Closed);
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
@@ -8167,6 +8213,7 @@ unsafe fn paint_manager_window(
     ui.thumb_wants.clear();
     ui.frame.cards.clear();
     ui.frame.list = None;
+    ui.frame.title_bar = false;
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.title_bar_rect = None;
@@ -8600,6 +8647,16 @@ unsafe fn paint_manager_window(
             ctx.PopLayer();
         }
         let content_end = tab_res?;
+        if ui.active_tab != MANAGER_TAB_GALLERY {
+            // 右緣留給捲軸
+            ui.frame.list = Some(D2D_RECT_F {
+                left: SIDEBAR_WIDTH_DIP + 2.0,
+                top: slide_y + TITLE_BAR_H,
+                right: w - 16.0,
+                bottom: h,
+            });
+            ui.frame.title_bar = true;
+        }
         ui.content_extent = content_end - content_top + 8.0 + 22.0;
         let content_bar_top = if ui.list_clip_top > 0.0 {
             ui.list_clip_top + 2.0
@@ -11602,7 +11659,7 @@ unsafe fn paint_tab_packages_and_health(
         if ui.scroll_to_updates {
             // 系統匣「檢查更新…」或點擊更新通知：把這張卡片捲到內容頂端附近
             ui.scroll_to_updates = false;
-            let target = (ui.content_scroll.current + y - UPDATE_SCROLL_TOP).max(0.0);
+            let target = (ui.content_scroll.current + y - GROUP_SCROLL_TOP).max(0.0);
             ui.content_scroll.set(target);
             ui.animating = true;
         }
@@ -11611,6 +11668,8 @@ unsafe fn paint_tab_packages_and_health(
         page.card(y, card_h)?;
         y = update_ui::paint_update_rows(page, ui, y)?;
         y += GROUP_GAP;
+
+        y = update_rate_ui::paint_row(page, ui, y)?;
 
         // 通知、情境、堆疊：可收合群組（漸進式揭露，預設收合；復原提示為浮動膠囊不受收合影響）
         y = notify_ui::paint_notify_group(page, ui, y)?;
@@ -16232,6 +16291,7 @@ mod tests {
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -16699,6 +16759,7 @@ mod tests {
                 hidden_all: false,
                 sonoma_fade: false,
                 accent_follows_system: true,
+                update_rate: UpdateRate::default(),
                 topology_summary: String::new(),
                 health_summary: String::new(),
                 wireless_summary: String::new(),
@@ -16767,6 +16828,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // 一次列出所有欄位的示意資料
     fn renders_dynamic_per_widget_manager_center_offscreen_png() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
         let manifest = WidgetManifest::from_toml_str(
@@ -16811,6 +16873,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: "已偵測 1 個螢幕：主螢幕 2560×1392 @ 100%".to_string(),
             health_summary: "Handles: 256 · GDI: 0 · USER: 14 · 記憶體: 12.0 MiB（健康）"
                 .to_string(),
@@ -16937,6 +17000,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -17074,6 +17138,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -17124,6 +17189,7 @@ default = "true"
                 hidden_all: false,
                 sonoma_fade: false,
                 accent_follows_system: true,
+                update_rate: UpdateRate::default(),
                 topology_summary: String::new(),
                 health_summary: String::new(),
                 wireless_summary: String::new(),
@@ -17230,6 +17296,7 @@ default = "true"
             hidden_all: false,
             sonoma_fade: false,
             accent_follows_system: true,
+            update_rate: UpdateRate::default(),
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -18177,6 +18244,79 @@ label = "重新整理"
     }
 
     /// 離屏畫一幀（命中區、無障礙清單與內容高度和實機相同），不輸出圖檔。
+    /// 系統匣「管理情境…」：剛開啟管理中心，以及管理中心已開著時，都切到「系統」頁、展開「情境」並捲過去。
+    #[test]
+    fn managing_scenes_shows_the_open_group_near_the_top() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let scenes_view = || ManagerScenesView {
+            revision: 1,
+            scenes: (0..6)
+                .map(|i| ManagerSceneRow {
+                    id: format!("s{i}"),
+                    name: format!("情境 {i}"),
+                    widget_count: 1,
+                    active: i == 0,
+                })
+                .collect(),
+            ..ManagerScenesView::default()
+        };
+        // 捲動停下來之後，情境的第一列要在畫面上半部
+        let check = |rt: &mut WindowRuntime<'_, '_>| {
+            for _ in 0..3 {
+                paint_offscreen(&gpu, &mut rt.ui);
+                rt.ui.content_scroll.snap();
+                rt.after_redraw(HWND::default());
+                let _ = rt.poll_scenes(Instant::now());
+            }
+            paint_offscreen(&gpu, &mut rt.ui);
+            assert_eq!(rt.ui.active_tab, MANAGER_TAB_PACKAGES);
+            assert!(!rt.ui.collapsed.collapsed(CollapsibleGroup::Scenes));
+            assert!(!rt.ui.scroll_to_scenes, "只捲一次，之後可以自由捲動");
+            let row = hit_rect(&rt.ui, &HitId::SceneSwitch(0)).expect("scene row");
+            assert!(
+                row.top > 0.0 && row.top < 580.0 / 2.0,
+                "第一個情境在 {}",
+                row.top
+            );
+        };
+
+        let mut input = manager_input_stub();
+        input.initial_widget_id = Some(MANAGER_FOCUS_SCENES.to_string());
+        let opened = ManagerUiState::from_input(&input, false, initial_tab_for(&input));
+        let sent = Cell::new(false);
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            if let ManagerHostEvent::QueryScenes(_, slot) = event {
+                *slot = (!sent.replace(true)).then(&scenes_view);
+            }
+            false
+        };
+        {
+            let slot = stub_slot(&gpu, opened, &mut on_event);
+            check(&mut slot.runtime.borrow_mut());
+        }
+
+        // 已經開著，停在小工具庫
+        let ui = ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_GALLERY);
+        let (sent, asked) = (Cell::new(false), Cell::new(false));
+        let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
+            match event {
+                ManagerHostEvent::QueryScenes(_, slot) => {
+                    *slot = (!sent.replace(true)).then(&scenes_view);
+                }
+                ManagerHostEvent::PollDesktopRequest { request, .. } if !asked.replace(true) => {
+                    request.focus = Some(MANAGER_FOCUS_SCENES.to_string());
+                }
+                _ => {}
+            }
+            false
+        };
+        let slot = stub_slot(&gpu, ui, &mut on_event);
+        let mut rt = slot.runtime.borrow_mut();
+        let _ = rt.poll_scenes(Instant::now());
+        assert_eq!(rt.poll_desktop_request(), (true, false));
+        check(&mut rt);
+    }
+
     pub(super) fn paint_offscreen(gpu: &SharedGpuDevice, ui: &mut ManagerUiState) {
         // SAFETY: 於測試擁有的裝置建立離屏目標並成對呼叫 `BeginDraw`/`EndDraw`。
         unsafe {

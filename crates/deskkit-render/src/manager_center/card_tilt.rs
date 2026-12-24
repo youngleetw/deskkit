@@ -2001,6 +2001,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             width_px: frame.width_px,
             height_px: frame.height_px,
             bgra_pixels: frame.bgra_pixels,
+            image: None,
             outset_dip: THUMB_OUTSET_DIP,
             revision: 1,
             sample: false,

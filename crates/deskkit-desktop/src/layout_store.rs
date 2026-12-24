@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io;
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
+use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, effective_category_id,
     sanitize_categories, sanitize_font_family,
@@ -184,6 +185,13 @@ pub struct PersistedLayout {
     /// 分配新序號時都視為仍在使用。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_instances: Vec<String>,
+    /// 已從桌面移除、設定與資料還保留一段時間的額外實例（`#n`）
+    #[serde(
+        default,
+        skip_serializing_if = "RemovedInstances::is_empty",
+        deserialize_with = "lenient_or_default"
+    )]
+    pub removed_instances: RemovedInstances,
     /// 最近一次「舊套件整併」的編號：與整併日誌相同時，代表這份版面已是整併後的內容
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_migration: Option<String>,
@@ -205,6 +213,40 @@ pub struct PersistedLayout {
     /// 沒有這個欄位或內容看不懂時一律為 `false`。
     #[serde(default, deserialize_with = "only_true")]
     pub phone_link_battery: bool,
+    /// 「更新速度」：系統數字多久採集一次。沒有這個欄位或內容看不懂時為「標準」。
+    #[serde(default, deserialize_with = "known_rate")]
+    pub update_rate: UpdateRate,
+}
+
+/// 看不懂的更新速度為「標準」，不讓整份檔案失敗。
+fn known_rate<'de, D: serde::Deserializer<'de>>(from: D) -> Result<UpdateRate, D::Error> {
+    Ok(deskkit_common::lenient(from)?.unwrap_or_default())
+}
+
+/// 已移除、等著清除資料的額外實例。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedInstances {
+    /// 看過的最晚系統時間（UNIX ms）。系統時間被往回調時以它記錄，之後調回來才不會提早清除
+    #[serde(default)]
+    pub latest_ms: u64,
+    /// 實例鍵 → 從什麼時候開始計算保留期限（UNIX ms）
+    #[serde(default)]
+    pub since_ms: BTreeMap<String, u64>,
+}
+
+impl RemovedInstances {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// 看不懂的內容當成沒有，不讓整份檔案失敗。
+fn lenient_or_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(deskkit_common::lenient(from)?.unwrap_or_default())
 }
 
 /// 只有明確寫著 `true` 才算開啟；其他內容不讓整份檔案失敗。
@@ -239,11 +281,13 @@ impl Default for PersistedLayout {
             widget_font: String::new(),
             widget_fonts: HashMap::new(),
             retained_instances: Vec::new(),
+            removed_instances: RemovedInstances::default(),
             package_migration: None,
             manager_window_dip: None,
             manager_shelf_size: None,
             try_unverified_batteries: false,
             phone_link_battery: false,
+            update_rate: UpdateRate::default(),
         }
     }
 }
@@ -811,6 +855,27 @@ mod tests {
         let saved = serde_json::to_string(&chosen).expect("serialize");
         let round = parse_and_migrate_layout(&saved).expect("round trip");
         assert!(!round.accent_follows_system);
+    }
+
+    #[test]
+    fn update_rate_defaults_to_standard_and_round_trips() {
+        for old in [
+            r#"{"schema_version": 3, "locked": false, "theme": "light"}"#,
+            r#"{"schema_version": 3, "locked": false, "theme": "light", "update_rate": "warp"}"#,
+            r#"{"schema_version": 3, "locked": false, "theme": "light", "update_rate": 5}"#,
+        ] {
+            let parsed = parse_and_migrate_layout(old).expect("parses");
+            assert_eq!(parsed.update_rate, UpdateRate::Standard, "{old}");
+        }
+        for update_rate in UpdateRate::ALL {
+            let chosen = PersistedLayout {
+                update_rate,
+                ..PersistedLayout::default()
+            };
+            let saved = serde_json::to_string(&chosen).expect("serialize");
+            let round = parse_and_migrate_layout(&saved).expect("round trip");
+            assert_eq!(round.update_rate, update_rate);
+        }
     }
 
     #[test]

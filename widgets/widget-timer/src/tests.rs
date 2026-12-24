@@ -324,7 +324,37 @@ fn laps_are_numbered_without_the_word_circle() {
         assert!(shown.iter().any(|t| t == wanted), "{wanted} {shown:?}");
     }
     let shown = texts(&w, WidgetSize::Tall2x4);
+    assert!(shown.iter().any(|t| t == "這一段 00:41"), "{shown:?}");
+    let shown = texts(&w, WidgetSize::Small2x2);
     assert!(shown.iter().any(|t| t == "4 · 00:41"), "{shown:?}");
+}
+
+/// 同一個時間在碼錶卡片上只寫一次；停下來後「這一段」也寫到十分之一秒。
+#[test]
+fn stopwatch_never_writes_the_same_time_twice() {
+    let states = [
+        "1;0;{};49500,88400,130500",
+        "0;172430;0;49500,88400,130500",
+        "1;0;{};",
+        "0;172430;0;",
+        "0;0;0;",
+    ];
+    for state in states {
+        let mut w = widget(STOPWATCH);
+        let raw = format!("v1;{}", state.replace("{}", &NOW.to_string()));
+        assert!(w.stopwatch.restore(&raw));
+        let _ = w.on_wakeup(NOW + 172_000);
+        for size in WidgetSize::ALL {
+            let shown = texts(&w, size);
+            for wanted in ["00:41", "02:52", "共 3 段", "按旗子記下時間"] {
+                let count = shown.iter().filter(|t| t.contains(wanted)).count();
+                assert!(count <= 1, "{size:?} {state} {wanted} {shown:?}");
+            }
+            if state.starts_with("0;172430;0;4") && size == WidgetSize::Medium4x2 {
+                assert!(shown.iter().any(|t| t == "00:41.9"), "{shown:?}");
+            }
+        }
+    }
 }
 
 #[test]

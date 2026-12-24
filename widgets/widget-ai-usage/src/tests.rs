@@ -900,6 +900,35 @@ fn fetch_requests_are_rate_limited_by_the_widget() {
     }
 }
 
+/// 每分鐘醒來一次，同步與每分鐘的重繪和每秒喚醒時相同。
+#[test]
+fn asks_only_for_the_wakeups_it_needs() {
+    let start = NOW_MS / 60_000 * 60_000 + 20_250;
+    let run = |every_second: bool| {
+        let mut w = widget(&codex_only());
+        let (mut now, mut wakes, mut seen) = (start, 0_u32, Vec::new());
+        while now < start + 3_600_000 {
+            let requested = w.last_fetch_request_ms;
+            let dirty = w.on_wakeup(now);
+            wakes += 1;
+            if dirty || w.last_fetch_request_ms != requested {
+                seen.push((now / 1_000, dirty, w.last_fetch_request_ms));
+            }
+            assert!(w.next_wakeup(now) > now);
+            now = if every_second {
+                (now / 1_000 + 1) * 1_000
+            } else {
+                w.next_wakeup(now).min(now + 60_000)
+            };
+        }
+        (wakes, seen)
+    };
+    let ((often, expected), (few, seen)) = (run(true), run(false));
+    assert_eq!(seen, expected);
+    assert!(often >= 3_600);
+    assert!((60..=70).contains(&few), "{few}");
+}
+
 /// 只有卡面上有倒數時才每分鐘重繪。
 #[test]
 fn minute_redraws_need_a_countdown() {
@@ -1267,7 +1296,7 @@ fn refresh_follows_the_host_result() {
 /// 重置前還有多久、週期過了多少、用量快慢與每天可用都由官方數值算出；缺資料時不顯示。
 #[test]
 fn derived_facts_are_plain_arithmetic() {
-    use crate::view::facts::{Pace, allowance, clock, elapsed_pct, pace};
+    use crate::view::facts::{Pace, allowance, average, clock, elapsed_pct, pace};
     let quota = |window, used_pct, left: Option<u64>| data::Quota {
         group: String::new(),
         window,
@@ -1307,6 +1336,12 @@ fn derived_facts_are_plain_arithmetic() {
     }
     let hours = quota(Window::Seconds(5 * HOUR), 50, Some(2 * HOUR));
     assert_eq!(share(&hours).as_deref(), Some("每小時可用 25%"));
+    // 到目前為止的平均與「可用」同單位；時段過了不到一個單位時不寫
+    let used =
+        |q: &crate::data::Quota| average(q, NOW_MS).map(|(name, share)| format!("{name} {share}"));
+    assert_eq!(used(&half(30)).as_deref(), Some("平均每天用 8%"));
+    assert_eq!(used(&hours).as_deref(), Some("平均每小時用 16%"));
+    assert_eq!(used(&quota(week, 5, Some(7 * DAY - HOUR))), None);
     for unknown in [
         quota(week, 5, None),
         quota(Window::Rolling, 5, Some(DAY)),
@@ -1316,6 +1351,7 @@ fn derived_facts_are_plain_arithmetic() {
     ] {
         assert_eq!(elapsed_pct(&unknown, NOW_MS), None);
         assert_eq!(pace(&unknown, NOW_MS), None);
+        assert_eq!(average(&unknown, NOW_MS), None);
     }
     let at = |left| clock(NOW_S + left, NOW_MS, Some(480)).unwrap_or_default();
     assert_eq!(at(HOUR), "今天 18:20");
@@ -1333,6 +1369,9 @@ fn one_service_shows_every_detail_on_large_cards() {
         for name in ["週期已過", "用量", "開始", "重置"] {
             assert_eq!(count(&flat, name), 2, "{size:?} {name}");
         }
+        // 6×4 沒有多餘的空間
+        let roomy = if size == WidgetSize::Large4x4 { 2 } else { 0 };
+        assert_eq!(count(&flat, "已用"), roomy);
         let all = texts(&flat);
         for pair in [["每小時可用", "27%"], ["每天可用", "20%"]] {
             assert!(all.windows(2).any(|w| w == pair), "{size:?}: {all:?}");
@@ -1350,6 +1389,23 @@ fn one_service_shows_every_detail_on_large_cards() {
             }
         }
     }
+}
+
+/// 一個服務有四項額度的 4×4：對照表下方補上平均還能用多少；剛開始的時段不列。
+#[test]
+fn a_service_with_four_quotas_also_shows_what_is_left_per_day() {
+    let week = NOW_S + 27 * HOUR;
+    let hours = NOW_S + 5 * HOUR - 60;
+    let w = widget(&format!(
+        "host_tz_offset_min=480\nai_live_state = v2|ok|{NOW_S}|gemini;ok;Google AI Pro;\
+         Gemini,604800,93,{week};Gemini,18000,0,{hours};\
+         Claude/GPT,604800,85,{week};Claude/GPT,18000,0,{hours}"
+    ));
+    let flat = flat_for(&w, WidgetSize::Large4x4);
+    let all = texts(&flat);
+    let shares: Vec<&String> = all.iter().filter(|t| t.contains("可用")).collect();
+    assert_eq!(shares.len(), 2, "{all:?}");
+    assert!(shares.iter().all(|t| t.ends_with("每天可用")), "{shares:?}");
 }
 
 /// 6×4：最多四個服務時右欄是剩餘最少的一項與由近到遠的重置時間；五個以上時橫排在下方。

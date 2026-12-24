@@ -137,7 +137,7 @@ picture = "battery_value"
 [[config]]
 key = "low_battery_warn"
 label = "低電量提醒（%）"
-description = "低於或等於這個電量時變成紅色，也從這時起通知"
+description = "低於或等於這個電量時變成紅色"
 type = "number"
 default = "15"
 min = 5
@@ -148,7 +148,7 @@ tier = "advanced"
 [[config]]
 key = "low_battery_notify"
 label = "低電量時通知"
-description = "每部裝置用到上面的電量時通知一次，充電後才會再通知。這張卡片收在堆疊後面、沒有顯示時讀不到電量，不會通知"
+description = "每部裝置低於上面的電量時通知一次"
 type = "bool"
 default = "true"
 tier = "advanced"

@@ -23,9 +23,10 @@ use super::{
     UNPLACED_RETRY_INTERVAL, USER_ACTION_ICON_QUERY_TIMEOUT, apply_backdrop_command, card_dialogs,
     crash_recovery, effective_theme, host_lifecycle, invalidate_all_widgets, merge_widget_notes,
     notifications, persist, persist_widget_positions, relayout_widgets_multi_monitor, save_status,
-    scenes, sync_all_widget_exclusions, theme_follows_system, usable_monitors, virtual_desktops,
-    wake_all_widgets,
+    scenes, smart_stack, stack_desktop, sync_all_widget_exclusions, theme_follows_system,
+    usable_monitors, virtual_desktops, wake_all_widgets,
 };
+use crate::smart_stack::DeskBefore;
 use crate::widget_menu_host::ManagerRequest;
 
 /// 不由 [`apply_desk_command`] 處理的指令。
@@ -77,18 +78,24 @@ pub(super) struct DeskTargets<'a> {
     pub held: Option<&'a str>,
 }
 
+/// 只是開啟管理中心某一頁的指令要去哪裡；其他指令為 `None`。
+fn manager_page(cmd: TrayCommand) -> Option<ManagerRequest> {
+    match cmd {
+        TrayCommand::OpenManager => Some(ManagerRequest::Open),
+        TrayCommand::OpenScenes => Some(ManagerRequest::Settings(
+            deskkit_render::MANAGER_FOCUS_SCENES.to_string(),
+        )),
+        _ => None,
+    }
+}
+
 /// 處理一個系統匣指令；需要管理中心時回傳要求。[`handled_elsewhere`] 的指令不做事。
 pub(super) fn apply_desk_command(
     cmd: TrayCommand,
     t: &mut DeskTargets<'_>,
 ) -> Option<ManagerRequest> {
     match cmd {
-        TrayCommand::OpenManager => return Some(ManagerRequest::Open),
-        TrayCommand::OpenScenes => {
-            return Some(ManagerRequest::Settings(
-                deskkit_render::MANAGER_FOCUS_APPEARANCE.to_string(),
-            ));
-        }
+        TrayCommand::OpenManager | TrayCommand::OpenScenes => return manager_page(cmd),
         TrayCommand::ToggleHideAll => toggle_hide_all(t),
         TrayCommand::TogglePeek => toggle_peek(t),
         TrayCommand::ToggleLockLayout => {
@@ -134,6 +141,7 @@ pub(super) fn apply_desk_command(
         | TrayCommand::PowerSuspended
         | TrayCommand::PowerResumed
         | TrayCommand::PowerStatusChanged
+        | TrayCommand::SystemTimeChanged
         | TrayCommand::DevicesChanged => {
             host_lifecycle::apply_lifecycle_command(
                 cmd,
@@ -234,6 +242,19 @@ fn reset_layout(t: &mut DeskTargets<'_>) {
     let d = &mut t.desk;
     *d.monitors = usable_monitors();
     *d.monitor_fp = compute_topology_fingerprint(d.monitors);
+    let before = smart_stack::snapshot_rearrange(
+        DeskBefore {
+            monitor_fp: d.monitor_fp.clone(),
+            cards: stack_desktop::card_spots(d.widgets),
+            placements: d
+                .persisted
+                .monitor_layouts
+                .get(d.monitor_fp.as_str())
+                .cloned()
+                .unwrap_or_default(),
+        },
+        &d.persisted.smart_stacks,
+    );
     *d.desktop_icons = d
         .icon_watcher
         .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
@@ -255,6 +276,7 @@ fn reset_layout(t: &mut DeskTargets<'_>) {
         d.widgets,
         d.monitors,
     );
+    stack_desktop::notify_rearranged(d.widgets, t.stack_ops, before);
 }
 
 /// `explorer.exe` 重新啟動：把卡片掛到新的桌面宿主。
@@ -307,6 +329,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managing_scenes_opens_the_page_that_shows_them() {
+        assert_eq!(
+            manager_page(TrayCommand::OpenScenes),
+            Some(ManagerRequest::Settings(
+                deskkit_render::MANAGER_FOCUS_SCENES.to_string()
+            ))
+        );
+        assert_eq!(
+            manager_page(TrayCommand::OpenManager),
+            Some(ManagerRequest::Open)
+        );
+        assert_eq!(manager_page(TrayCommand::ResetLayout), None);
+    }
+
+    #[test]
     fn only_exits_and_the_managers_own_pages_are_left_in_the_queue() {
         use TrayCommand as T;
         let applied = [
@@ -327,6 +364,7 @@ mod tests {
             T::PowerSuspended,
             T::PowerResumed,
             T::PowerStatusChanged,
+            T::SystemTimeChanged,
             T::DevicesChanged,
             T::SessionEndCanceled,
             T::NotificationClicked(1),
