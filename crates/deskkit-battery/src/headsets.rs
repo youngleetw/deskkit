@@ -42,6 +42,8 @@ pub enum Style {
     Misiom,
     /// Stealth 600 PC Gen 3：Airoha 訊框中的 `CoAP` 讀取
     TurtleBeach,
+    /// 同一個讀取，記號長度為 8
+    TurtleBeachLong,
     IkfPro2,
 }
 
@@ -149,7 +151,8 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
             ];
             ask(link, &request, WINDOW_MS, zhuaudio)?
         }
-        Style::TurtleBeach => return turtle_beach(link),
+        Style::TurtleBeach => return turtle_beach(link, b"DKit"),
+        Style::TurtleBeachLong => return turtle_beach(link, b"DeskKit1"),
         Style::IkfPro2 => ikf_pro_2(link)?,
         Style::Misiom => {
             // 回覆只有百分比，沒有可供比對的編號
@@ -170,7 +173,7 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
 }
 
 /// 0% 視為沒有資料。
-fn known(percent: u8, charging: Option<bool>) -> State {
+pub(crate) fn known(percent: u8, charging: Option<bool>) -> State {
     if percent == 0 {
         return State::of(Reading::unknown_level(charging.filter(|c| *c)));
     }
@@ -178,7 +181,7 @@ fn known(percent: u8, charging: Option<bool>) -> State {
 }
 
 /// 位元 0–6 為百分比，位元 7 為充電中。
-fn flagged(value: u8) -> State {
+pub(crate) fn flagged(value: u8) -> State {
     known(value & 0x7F, Some(value & 0x80 != 0))
 }
 
@@ -235,14 +238,25 @@ fn airoha(link: &mut dyn Link) -> LinkResult<State> {
     Ok(State::Away)
 }
 
-/// 自選的 `CoAP` 記號，用來認出自己的回覆。
-const TOKEN: [u8; 4] = *b"DKit";
-
-fn turtle_beach(link: &mut dyn Link) -> LinkResult<State> {
+/// `token` 是自選的 `CoAP` 記號（4 或 8 個位元組），用來認出自己的回覆。
+fn turtle_beach(link: &mut dyn Link, token: &[u8]) -> LinkResult<State> {
+    let size = u8::try_from(token.len()).unwrap_or(4);
     let mut request = vec![
-        0x06, 0x12, 0x00, 0x05, 0x5A, 0x0E, 0x00, 0x02, 0x99, 0x44, 0x01, 0x00, 0x01,
+        0x06,
+        0x0E + size,
+        0x00,
+        0x05,
+        0x5A,
+        0x0A + size,
+        0x00,
+        0x02,
+        0x99,
+        0x40 | size,
+        0x01,
+        0x00,
+        0x01,
     ];
-    request.extend_from_slice(&TOKEN);
+    request.extend_from_slice(token);
     request.extend_from_slice(b"\xB3GSI");
     link.send(&request)?;
     let mut stream = Vec::new();
@@ -254,7 +268,7 @@ fn turtle_beach(link: &mut dyn Link) -> LinkResult<State> {
         };
         let end = (3 + usize::from(valid)).min(report.len());
         stream.extend_from_slice(report.get(3..end).unwrap_or_default());
-        if let Some(state) = coap_level(&stream) {
+        if let Some(state) = coap_level(&stream, token) {
             return Ok(state);
         }
     }
@@ -262,7 +276,8 @@ fn turtle_beach(link: &mut dyn Link) -> LinkResult<State> {
 }
 
 /// 在位元組流中找出帶著自己記號的 `CoAP` 回覆。
-fn coap_level(stream: &[u8]) -> Option<State> {
+fn coap_level(stream: &[u8], token: &[u8]) -> Option<State> {
+    let body = 4 + token.len();
     let mut at = 0;
     while let Some([0x05, kind, low, high, tail @ ..]) = stream.get(at..) {
         let length = usize::from(u16::from_le_bytes([*low, *high]));
@@ -271,13 +286,13 @@ fn coap_level(stream: &[u8]) -> Option<State> {
         let ([0x02, 0x99, message @ ..], 0x5B | 0x5D) = (content, kind) else {
             continue;
         };
-        if byte(message, 0)? & 0xCF != 0x44
+        if usize::from(byte(message, 0)? & 0xCF) != 0x40 + token.len()
             || !matches!(byte(message, 1)?, 0x40..=0x5F)
-            || message.get(4..8)? != TOKEN
+            || message.get(4..body)? != token
         {
             continue;
         }
-        let options = message.get(8..)?;
+        let options = message.get(body..)?;
         let start = options.iter().position(|b| *b == 0xFF)? + 1;
         return Some(kvp_level(&String::from_utf8_lossy(options.get(start..)?)));
     }
@@ -361,12 +376,17 @@ fn alienware_reply(r: &[u8]) -> Option<State> {
 }
 
 fn plain_55(r: &[u8], states: States) -> Option<State> {
+    if r.starts_with(&[0x55, 0x0A]) {
+        return Some(State::Away);
+    }
     let [0x55, 0x65, percent, state, ..] = *r else {
         return None;
     };
     Some(match (states, state) {
         // 查詢原樣返回，不是答案
-        (States::Aula | States::Xiberia, 0) if percent <= 1 => return None,
+        (_, 0) if percent <= 1 => return None,
+        // 意義因韌體而異：有的代表放電
+        (States::Usual, 0) => known(percent, None),
         (_, 2) => known(percent, Some(false)),
         (States::Usual, 3 | 4) | (States::Aula, 0) => known(percent, Some(true)),
         (States::Usual, 0x0A | 0x1A) => State::Away,
@@ -712,7 +732,10 @@ pub fn entries() -> Vec<Entry> {
         new((0x291D, 0x385D), "MCHOSE", "V9", usual, id55),
         new((0x3837, 0x6045), "MCHOSE", "X9", usual, id55.mi(0)),
         new((0x3837, 0x600A), "MCHOSE", "V9 Turbo+", usual, id55).observed(),
-        new((0x38B1, 0x3412), "iKF", "V11 Pro", usual, vague55).observed(),
+        new((0x38B1, 0x3412), "iKF", "King G", usual, vague55)
+            .observed()
+            // 同時有另一種格式的集合時分不出來
+            .unless(Spot::exact(0xFF00, 0x0001).out(0x02, LEN).answer(0x03, LEN)),
         new(
             (0x38A6, 0x0001),
             "AULA",
@@ -856,7 +879,7 @@ pub fn entries() -> Vec<Entry> {
     }
 
     let quantum = |product, name| {
-        let spot = Spot::page(0xFF13).feat(0x68, None);
+        let spot = Spot::page(0xFF13).feat(0x68, None).feat_too(0x49);
         new((0x0ECB, product), "JBL", name, Style::JblQuantum, spot).observed()
     };
     let siren = |product| {
@@ -1209,7 +1232,7 @@ mod tests {
     fn turtle_beach_reads_json_over_coap() {
         let json = br#"{"KVP":{"240":"85","250":"1"},"OR":"GSI"}"#;
         let mut body = vec![0x02, 0x99, 0x64, 0x45, 0x00, 0x01];
-        body.extend_from_slice(&TOKEN);
+        body.extend_from_slice(b"DKit");
         body.push(0xFF);
         body.extend_from_slice(json);
         let mut stream = vec![0x05, 0x5D, u8::try_from(body.len()).unwrap(), 0x00];
@@ -1230,7 +1253,7 @@ mod tests {
         assert_eq!((reading.percent, reading.charging), (Some(85), Some(true)));
         // 別人的記號與不完整的文字
         stream[12] ^= 1;
-        assert_eq!(coap_level(&stream), None);
+        assert_eq!(coap_level(&stream, b"DKit"), None);
         assert_eq!(kvp_level("{}"), State::Unfit);
         assert_eq!(kvp_level(r#"{"KVP":{"240":130}}"#), State::Silent);
         assert_eq!(kvp_level(r#"{"KVP":{"240":60}}"#), known(60, None));

@@ -13,9 +13,12 @@ mod bluetooth;
 mod gatt;
 mod hid;
 mod names;
+mod phone_link;
 mod radio;
 mod rfcomm;
+mod serial;
 mod system;
+mod usb_battery;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +101,7 @@ struct Published {
 struct Shared {
     cancel: Arc<Cancel>,
     try_unverified: AtomicBool,
+    phone_link: AtomicBool,
     published: Mutex<Published>,
 }
 
@@ -143,6 +147,7 @@ impl WirelessCollector {
                 shared: Arc::new(Shared {
                     cancel: Arc::new(cancel),
                     try_unverified: AtomicBool::new(policy.try_unverified),
+                    phone_link: AtomicBool::new(policy.phone_link),
                     published: Mutex::default(),
                 }),
                 bell: Mutex::new(None),
@@ -154,8 +159,12 @@ impl WirelessCollector {
     /// 變更設定，從下一輪起生效。
     pub fn set_policy(&self, policy: Policy) {
         let Some(inner) = &self.inner else { return };
-        let on = policy.try_unverified;
-        if inner.shared.try_unverified.swap(on, Ordering::AcqRel) != on {
+        let replace = |flag: &AtomicBool, on: bool| flag.swap(on, Ordering::AcqRel) != on;
+        let changed = [
+            replace(&inner.shared.try_unverified, policy.try_unverified),
+            replace(&inner.shared.phone_link, policy.phone_link),
+        ];
+        if changed.contains(&true) {
             // 下一個要求立即開始新的一輪，不受最短間隔限制
             let mut bell = inner.bell.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, at)) = bell.as_mut() {
@@ -198,6 +207,12 @@ impl WirelessCollector {
     }
 }
 
+/// 這筆讀數是不是來自「手機連結」；名稱常含本人姓名，不可寫進報告。
+#[must_use]
+pub fn is_from_phone_link(device: &WirelessDeviceBattery) -> bool {
+    device.source() == phone_link::LABEL
+}
+
 impl Default for WirelessCollector {
     fn default() -> Self {
         Self::new(Policy::default())
@@ -229,6 +244,7 @@ fn work(shared: &Shared, bell: &Receiver<()>) {
         }
         let policy = Policy {
             try_unverified: shared.try_unverified.load(Ordering::Acquire),
+            phone_link: shared.phone_link.load(Ordering::Acquire),
         };
         let devices = round.run(policy, &shared.cancel);
         if shared.cancel.is_set() {
@@ -262,8 +278,16 @@ impl Round {
         let bluetooth = bluetooth::bluetooth_devices();
         let mut seen = bluetooth_sightings(&bluetooth);
         seen.extend(system::xinput_batteries().into_iter().map(xinput_sighting));
+        // 關閉時連檔案是否存在都不看
+        if policy.phone_link {
+            seen.extend(phone_link::phone());
+        }
+        if policy.try_unverified {
+            seen.extend(usb_battery::headset());
+        }
 
-        self.hids.refresh();
+        // 序列埠裝置都屬於未實測的查詢：開關關閉時連列舉都不做
+        self.hids.refresh(policy.try_unverified);
         let known: HashSet<_> = seen.iter().filter_map(|s| s.place).collect();
         let mut host = hid::HidHost {
             list: &self.hids,

@@ -73,7 +73,6 @@ pub fn entries() -> Vec<Entry> {
         ("PMO", "Aurora80", &[], &[0x36B0_3004]),
         ("PMO", "P75", &[], &[0x36B0_302B]),
         ("PMO", "WAVE 75", &[], &[0x36B0_3009]),
-        ("PMO", "無線鍵盤", &[0x36B0_3002], &[]),
     ];
     let set = Spot::exact(0xFF60, 0x0061);
     let make = |style, spot| seen(Keyboard, Odm::Qmk(style), spot);

@@ -1943,7 +1943,11 @@ fn menu_items(ui: &ManagerUiState) -> Vec<A11yItem> {
                 key: menu.item_key(i)?,
                 hit: Some(HitId::MenuItem(i)),
                 role: if choice { Role::Option } else { Role::MenuItem },
-                name: item.label.clone(),
+                name: if item.detail.is_empty() {
+                    item.label.clone()
+                } else {
+                    format!("{}，{}", item.label, item.detail)
+                },
                 help: item.description.clone(),
                 rect,
                 bounds: rect,

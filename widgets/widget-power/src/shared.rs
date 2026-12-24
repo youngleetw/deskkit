@@ -71,6 +71,15 @@ pub struct Part {
 }
 
 impl Part {
+    /// 一個字的名稱：左、右、盒，並排時就分得出來。
+    pub fn short_name(&self) -> &'static str {
+        match self.name {
+            "左耳" => "左",
+            "右耳" => "右",
+            _ => "盒",
+        }
+    }
+
     /// 電量文字；沒有回報時為「--」。
     pub fn text(&self) -> String {
         self.percent
@@ -211,25 +220,25 @@ impl Device {
             self.parts
                 .iter()
                 .flatten()
-                .filter_map(|p| p.percent.map(|percent| (p.name, percent)))
-        };
-        // 左、右、盒：每個名稱都有一個字就分得出來
-        let short = |name: &'static str| match name {
-            "左耳" => "左",
-            "右耳" => "右",
-            _ => "盒",
+                .filter_map(|p| p.percent.map(|percent| (p, percent)))
         };
         let lines = [
-            join(known().map(|(name, p)| format!("{name} {p}%")), " · "),
             join(
-                known().map(|(name, p)| format!("{} {p}%", short(name))),
+                known().map(|(part, p)| format!("{} {p}%", part.name)),
                 " · ",
             ),
             join(
-                known().map(|(name, p)| format!("{} {p}", short(name))),
+                known().map(|(part, p)| format!("{} {p}%", part.short_name())),
                 " · ",
             ),
-            join(known().map(|(name, p)| format!("{}{p}", short(name))), " "),
+            join(
+                known().map(|(part, p)| format!("{} {p}", part.short_name())),
+                " · ",
+            ),
+            join(
+                known().map(|(part, p)| format!("{}{p}", part.short_name())),
+                " ",
+            ),
         ];
         let fits = |line: &String| text_width(line, FONT_SECONDARY_MIN_DIP) <= width_dip;
         let [full, .., tight] = &lines;
@@ -540,6 +549,71 @@ impl PowerData {
         Some(row(4.0, parts.iter().map(cell).collect()))
     }
 
+    /// 一個部位的電量條；沒有回報時是空的。
+    fn part_bar(&self, dev: &Device, part: &Part) -> UiNode {
+        let percent = part.percent.unwrap_or(0);
+        UiNode::ProgressBar {
+            label: String::new(),
+            ratio: f32::from(percent) / 100.0,
+            value_text: String::new(),
+            color: if dev.age_mins.is_some() || part.percent.is_none() {
+                SemanticColor::Tertiary
+            } else if part.charging || percent > 30 {
+                SemanticColor::Success
+            } else if percent <= self.low_battery_warn {
+                SemanticColor::Danger
+            } else {
+                SemanticColor::Warning
+            },
+        }
+    }
+
+    /// 左、右、盒三欄，各為名稱與電量在上、電量條在下；放在清單裡，不寫沒有分開回報的裝置。
+    pub fn part_columns(&self, dev: &Device) -> Option<UiNode> {
+        let cell = |part: &Part| {
+            let name = label(
+                part.short_name(),
+                FONT_SECONDARY_MIN_DIP,
+                400,
+                SemanticColor::Secondary,
+            );
+            let mut top = vec![name, UiNode::Spacer];
+            if part.charging {
+                top.push(bolt(FONT_SECONDARY_MIN_DIP));
+            }
+            let color = self.part_color(dev, part);
+            top.push(part_number(part, FONT_SECONDARY_MIN_DIP, color));
+            column(0.0, vec![row(2.0, top), self.part_bar(dev, part)]).with_flex_share(1.0)
+        };
+        Some(row(12.0, dev.parts.as_ref()?.iter().map(cell).collect()))
+    }
+
+    /// 左耳、右耳、充電盒三列，各為名稱、電量條與電量。
+    pub fn part_lines(&self, dev: &Device) -> Vec<UiNode> {
+        let charging = dev.parts.iter().flatten().any(|part| part.charging);
+        // 有一項在充電時三列一起加寬，電量條才會一樣長
+        let value_dip = if charging { 54.0 } else { 38.0 };
+        let line = |part: &Part| {
+            let color = SemanticColor::Secondary;
+            let name = label(part.name, FONT_BODY_MIN_DIP, 400, color).with_width(42.0);
+            let mut value = vec![UiNode::Spacer];
+            if part.charging {
+                value.push(bolt(FONT_SECONDARY_MIN_DIP));
+            }
+            let color = self.part_color(dev, part);
+            value.push(part_number(part, FONT_BODY_MIN_DIP, color));
+            row(
+                6.0,
+                vec![
+                    name,
+                    self.part_bar(dev, part).with_flex_share(1.0),
+                    row(2.0, value).with_width(value_dip),
+                ],
+            )
+        };
+        dev.parts.iter().flatten().map(line).collect()
+    }
+
     /// 百分比數字；低電量為警示色，舊讀數淡化。
     pub fn percent_node(&self, dev: &Device, size: f32) -> UiNode {
         let color = if self.is_low(dev) {
@@ -769,6 +843,16 @@ pub fn refresh_header(data: &PowerData, title: impl Into<String>, width_dip: f32
 /// `1x2`、`2x1` 的圓環直徑 (DIP)：等於扣掉內距後的寬或高。
 pub const SLIM_RING_DIP: f32 = 52.0;
 
+/// 一項的電量；「--」留下足夠的寬度，字型較寬時也不會被截短。
+fn part_number(part: &Part, size: f32, color: SemanticColor) -> UiNode {
+    let node = number(part.text(), size, color);
+    if part.percent.is_some() {
+        node
+    } else {
+        node.with_width(16.0)
+    }
+}
+
 /// 卡面：一個直欄，並指定剩餘高度如何分給各子節點。
 ///
 /// 圓環沒有固定高度，由所在列分到的高度決定。每個子節點的權重就是設計上要多分到的 DIP，
@@ -867,9 +951,6 @@ impl Card {
     }
 }
 
-/// 找不到指定裝置時的開頭。
-pub const NOT_FOUND: &str = "找不到";
-
 /// 沒有電量可顯示時的說明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -879,6 +960,8 @@ pub struct Notice {
     pub short: &'static [&'static str],
     /// 說明；每段一行，2×2 放不下時省略
     pub details: &'static [&'static str],
+    /// 標題；`None` 為小工具的名稱
+    pub title: Option<String>,
 }
 
 impl Notice {
@@ -888,6 +971,7 @@ impl Notice {
             headline: data.waiting_label().to_string(),
             short: &[],
             details: &[],
+            title: None,
         }
     }
 
@@ -897,6 +981,7 @@ impl Notice {
             headline: "沒有可顯示的裝置".to_string(),
             short: &["沒有可顯", "示的裝置"],
             details: &["連接藍牙或無線裝置", "後會顯示電量"],
+            title: None,
         }
     }
 
@@ -923,7 +1008,11 @@ impl Notice {
         };
         match size {
             WidgetSize::Small2x2 => Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(refresh_header(data, TITLE, size.content_dimensions().0))
+                .fixed(refresh_header(
+                    data,
+                    self.heading(),
+                    size.content_dimensions().0,
+                ))
                 .rings(row(0.0, vec![empty_ring()]), 86.0)
                 .fixed(column(0.0, lines("[center]", FONT_BODY_MIN_DIP))),
             WidgetSize::Narrow1x2 => self.narrow_card(),
@@ -931,18 +1020,26 @@ impl Notice {
             WidgetSize::Tall2x4 => self.tall_card(data),
             WidgetSize::Medium4x2 => beside_ring(
                 empty_ring(),
-                vec![refresh_header(data, TITLE, MEDIUM_INFO_DIP)],
+                vec![refresh_header(data, self.heading(), MEDIUM_INFO_DIP)],
                 lines("", 15.0),
             ),
             // 圓環不隨卡片放大：沒有資料時整組置中
             WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(refresh_header(data, TITLE, size.content_dimensions().0))
+                .fixed(refresh_header(
+                    data,
+                    self.heading(),
+                    size.content_dimensions().0,
+                ))
                 .space(60.0)
                 .rings(row(0.0, vec![empty_ring()]), 96.0)
                 .space(4.0)
                 .fixed(column(2.0, lines("[center]", 15.0)))
                 .space(70.0),
         }
+    }
+
+    fn heading(&self) -> String {
+        self.title.clone().unwrap_or_else(|| TITLE.to_string())
     }
 
     fn narrow_card(&self) -> Card {
@@ -960,10 +1057,10 @@ impl Notice {
     }
 
     fn short_card(&self) -> Card {
-        let lines = match self.headline.strip_prefix(NOT_FOUND) {
-            // 「第 2 台裝置」整段放第二行，不從中間斷開
-            Some(target) => vec![NOT_FOUND.to_string(), target.trim_start().to_string()],
-            None => wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0),
+        let lines = if self.short.is_empty() {
+            wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0)
+        } else {
+            self.short.iter().map(ToString::to_string).collect()
         };
         Card::slim(0.0)
             .space(1.0)
@@ -988,7 +1085,7 @@ impl Notice {
             )
         });
         Card::new(CARD_GAP_TIGHT_DIP)
-            .fixed(refresh_header(data, TITLE, 128.0))
+            .fixed(refresh_header(data, self.heading(), 128.0))
             .space(24.0)
             .rings(row(0.0, vec![empty_ring()]), 128.0)
             .space(8.0)

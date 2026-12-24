@@ -1,29 +1,27 @@
-//! Keychron、Darmoshark、Waizowl、JD 京造、Machenike L7 與相容韌體。
+//! Keychron、Darmoshark M3 V2、JD 京造、Machenike L7 與相容韌體。
 
 use deskkit_common::WirelessDeviceKind::{Keyboard, Mouse};
 
-use super::{
-    Model, Poll, Style as Odm, Talk, flagged, is_cable, level, listen, models, public, seen,
-};
+use super::{Model, Poll, Style as Odm, Talk, flagged, level, listen, models, public, seen};
 use crate::engine::Access;
 use crate::interface::Bus;
-use crate::link::{Link, LinkResult, body, byte, drain, sum, wait_for, word_le};
+use crate::link::{Link, LinkResult, body, byte, word_le};
 use crate::reading::State;
 use crate::registry::{Entry, Place, Scene, Spot, Text, exactly};
 
 /// 產品的格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
-    /// Keychron 鍵盤：feature B3 寫入、輸入 B4 收回
-    Keys,
-    /// 先問連線再問電量
-    Paired,
+    /// 先問連線再問電量；`charging` 為最高位元是否代表充電
+    Paired {
+        charging: bool,
+    },
+    /// 直接問電量
+    Direct {
+        charging: bool,
+    },
     /// Darmoshark M3 V2 8K
     M3V2,
-    /// Waizowl：FF0A 的 64 位元組訊框
-    Waizowl,
-    /// Darmoshark 共用接收器，報告 51
-    Darmoshark,
     MachenikeL7,
     /// Keychron Nape Pro：直接連接，或經由配對三部裝置的接收器
     NapePro {
@@ -36,7 +34,7 @@ pub enum Style {
 impl Style {
     pub const fn access(self) -> Access {
         match self {
-            Self::Darmoshark | Self::MachenikeL7 => Access::FeatureOnly,
+            Self::MachenikeL7 => Access::FeatureOnly,
             Self::Beacon => Access::Standby,
             _ => Access::Converse,
         }
@@ -50,15 +48,8 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
         window: 3 * 150,
     };
     let state = match style {
-        Style::Keys => {
-            drain(link)?;
-            link.set_feature(&[0xB3, 0x06])?;
-            wait_for(link, 3 * 120, |r| {
-                r.starts_with(&[0xB4, 0x06])
-                    .then(|| byte(r, 20).map(|percent| level(percent, None)))?
-            })?
-        }
-        Style::Paired => {
+        Style::Direct { charging } => talk.ask(link, &[0xB3, 0x06], |r| b4_06(r, charging))?,
+        Style::Paired { charging } => {
             let online = talk.ask(link, &[0xB5, 0x03], |r| {
                 r.starts_with(&[0xB6, 0x03]).then(|| byte(r, 7))?
             })?;
@@ -67,41 +58,13 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
                 Some(0) => return Ok(State::Away),
                 Some(_) => link.pause(50)?,
             }
-            let state = talk.ask(link, &[0xB3, 0x06], |r| {
-                r.starts_with(&[0xB4, 0x06])
-                    .then(|| byte(r, 20).map(flagged))?
-            })?;
+            let state = talk.ask(link, &[0xB3, 0x06], |r| b4_06(r, charging))?;
             Some(state.unwrap_or(State::Mute))
         }
         Style::M3V2 => talk.ask(link, &[0xB5, 0x05], |r| {
             r.starts_with(&[0xB6, 0x05])
                 .then(|| byte(r, 20).map(flagged))?
         })?,
-        Style::Waizowl => {
-            let patient = Talk {
-                window: 5 * 220,
-                ..talk
-            };
-            let request = waizowl_request(is_cable(scene));
-            patient.ask(link, &request, |r| waizowl(body(r)))?
-        }
-        Style::Darmoshark => {
-            let poll = Poll {
-                first: 5,
-                gap: 12,
-                reads: 10,
-            };
-            // 只用 06；03 是配對資訊，不需要
-            poll.ask(link, &[0x51, 0x06], |r| {
-                let (link_state, percent, stage) = (byte(r, 10)?, byte(r, 11)?, byte(r, 12)?);
-                r.starts_with(&[0x51, 0x06, 0x01])
-                    .then_some(if link_state & 0x0F == 3 {
-                        State::Away
-                    } else {
-                        level(percent, Some(matches!(stage & 3, 1 | 2)))
-                    })
-            })?
-        }
         Style::MachenikeL7 => {
             let poll = Poll {
                 first: 10,
@@ -135,6 +98,19 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
     Ok(state.unwrap_or(State::Silent))
 }
 
+/// `B4 06`：低 7 位元為百分比；VGN 的最高位元沒有定義，0 代表睡眠。
+pub fn b4_06(r: &[u8], charging: bool) -> Option<State> {
+    if !r.starts_with(&[0xB4, 0x06]) {
+        return None;
+    }
+    let value = byte(r, 20)?;
+    Some(match value & 0x7F {
+        _ if charging => flagged(value),
+        0 => State::Away,
+        percent => level(percent, None),
+    })
+}
+
 /// 接收器的三個配對位置（各為 VID、PID、狀態）：唯一連線中的裝置是不是 Nape Pro。
 /// 電量查詢不能指定位置，因此同時連著別的裝置時不能確定讀到的是誰。
 fn nape_is_there(p: &[u8]) -> Option<bool> {
@@ -146,39 +122,6 @@ fn nape_is_there(p: &[u8]) -> Option<bool> {
     let mut online = slots.iter().filter(|slot| slot[4] == 1);
     let first = online.next();
     Some(online.next().is_none() && first.is_some_and(|slot| slot[..4] == NAPE_PRO))
-}
-
-/// 開頭的 00 加上 64 位元組訊框；最後一個位元組使總和為 A1。
-fn waizowl_request(wired: bool) -> [u8; 65] {
-    let mut request = [0; 65];
-    request[1] = if wired { 0x01 } else { 0x41 };
-    request[3..5].copy_from_slice(&[0x81, 0x01]);
-    request[64] = 0xA1_u8.wrapping_sub(sum(&request));
-    request
-}
-
-fn waizowl(p: &[u8]) -> Option<State> {
-    const VENDORS: [[u8; 2]; 5] = [
-        [0x15, 0x19],
-        [0x34, 0x34],
-        [0x2D, 0x36],
-        [0xDA, 0x0B],
-        [0x8A, 0x24],
-    ];
-    if byte(p, 0)? & 0x3F != 0x01 || byte(p, 3)? != 0x01 || p.len() < 12 {
-        return None;
-    }
-    let names_vendor = VENDORS.iter().any(|vendor| p[6..8] == *vendor);
-    let plausible = (1..=100).contains(&p[11]);
-    let is_new =
-        names_vendor || (p[6] > 100 && p[11] <= 100) || (p[6] == 0 && p[10] <= 3 && plausible);
-    let (stage, percent) = if is_new { (p[10], p[11]) } else { (p[5], p[6]) };
-    Some(match stage {
-        1 => level(percent, Some(true)),
-        2 => level(100, Some(true)),
-        0 | 3 => level(percent, Some(false)),
-        _ => return None,
-    })
 }
 
 /// 用途值 0301–0364 為電量，0381–03E4 為充電中；其他值是一般媒體鍵。
@@ -196,31 +139,18 @@ fn beacon(r: &[u8]) -> Option<State> {
 
 pub fn entries() -> Vec<Entry> {
     const PAIRED: &[Model] = &[
-        ("京東京造", "JZ M5", &[0x362D_D107], &[]),
         ("VGN", "Dragonfly 3 MINI Turbo+", &[0x391D_1A36], &[]),
         ("VGN", "Dragonfly F1 V5 Turbo+", &[0x391D_1A23], &[]),
     ];
-    const KEYS: &[Model] = &[(
-        "Keychron",
-        "無線鍵盤",
-        &[0x3434_D028, 0x3434_D031],
-        &[0x3434_D048],
-    )];
     let set = Spot::exact(0xFFC1, 0x0001)
         .out(0xB5, exactly(64))
         .answer(0xB6, exactly(64));
     let make = |style, spot| seen(Mouse, Odm::Keychron(style), spot);
-    let keys = Spot::vendor()
-        .mi(4)
-        .feat(0xB3, exactly(64))
-        .answer(0xB4, exactly(64));
-    let waizowl = Spot::exact(0xFF0A, 0x0001).both(0x00, exactly(65));
     let nape = |receiver| {
         let raw = Spot::exact(0xFF60, 0x0061).both(0x00, exactly(33));
         make(Style::NapePro { receiver }, raw).held()
     };
     let telink = Spot::exact(0x008C, 0x0001);
-    let darmoshark = telink.mi(1).feat(0x51, exactly(21));
     let l7 = |mi| {
         telink
             .mi(mi)
@@ -237,22 +167,15 @@ pub fn entries() -> Vec<Entry> {
         .over(Bus::Bluetooth)
         .answer(0x0A, exactly(7));
     [
-        models(make(Style::Paired, set.mi(1)), PAIRED),
         models(
-            make(Style::M3V2, set.mi(4)),
+            make(Style::Paired { charging: true }, set.mi(1)),
+            &[("京東京造", "JZ M5", &[0x362D_D107], &[])],
+        ),
+        models(make(Style::Paired { charging: false }, set.mi(1)), PAIRED),
+        // 其他品牌的滑鼠也用這個產品 ID
+        models(
+            make(Style::M3V2, set.mi(4)).text(Text::Has(&["M3"])),
             &[("Darmoshark", "M3 V2", &[0x0BDA_FFE0], &[])],
-        ),
-        models(
-            seen(Keyboard, Odm::Keychron(Style::Keys), keys).held(),
-            KEYS,
-        ),
-        models(
-            make(Style::Waizowl, waizowl),
-            &[("Waizowl", "OGM 8K", &[0x1915_0728], &[])],
-        ),
-        models(
-            make(Style::Darmoshark, darmoshark).text(Text::Maker("Darmoshark")),
-            &[("Darmoshark", "M3 / M3S / N3", &[0x248A_FF30], &[])],
         ),
         models(nape(true), &[("Keychron", "Nape Pro", &[0x3434_D026], &[])]),
         models(
@@ -298,26 +221,6 @@ mod tests {
         let mut asleep = Script::new().expect(&[0xB5, 3], &[&at(64, &[(0, 0xB6), (1, 3)])]);
         assert_eq!(state(read_as(0x362D, 0xD107, &mut asleep)), State::Away);
         assert_eq!(asleep.sent().len(), 1, "睡眠時不問電量");
-
-        // 鍵盤的同一個位元組沒有充電旗標
-        let mut link = Script::new().expect_feature(&[0xB3, 6]).arriving(&battery);
-        assert_eq!(state(read_as(0x3434, 0xD028, &mut link)), State::Unfit);
-    }
-
-    /// 規格範例：兩種排列都是 55%。
-    #[test]
-    fn waizowl_layouts() {
-        assert_eq!(waizowl_request(false)[64], 0xDE);
-        assert_eq!(waizowl_request(true)[64], 0x1E);
-        let old = padded(&[0, 1, 0, 0x81, 1, 0, 0, 0x37], 65);
-        let new = padded(&[0, 1, 0, 0x81, 1, 0, 0, 0x15, 0x19, 0, 0, 1, 0x37], 65);
-        for (reply, charging) in [(old, false), (new, true)] {
-            let mut link = Script::new().expect(&waizowl_request(false), &[&reply]);
-            let reading = only(read_as(0x1915, 0x0728, &mut link));
-            assert_eq!(reading.percent, Some(55));
-            assert_eq!(reading.charging, Some(charging));
-        }
-        assert_eq!(waizowl(&[1, 0, 0x81, 1, 0]), None);
     }
 
     #[test]
@@ -349,17 +252,9 @@ mod tests {
         }
     }
 
-    /// 規格範例：88% 充電、66% 無線。
+    /// 規格範例：66% 無線。
     #[test]
     fn report_51() {
-        let r = at(21, &[(0, 0x51), (1, 6), (2, 1), (11, 0x58), (12, 1)]);
-        let mut link = Script::new()
-            .expect_feature(&[0x51, 6])
-            .fetch(0x51, &[0x51, 3])
-            .fetch(0x51, &r);
-        let reading = only(read_as(0x248A, 0xFF30, &mut link));
-        assert_eq!((reading.percent, reading.charging), (Some(88), Some(true)));
-
         let mut l7 = padded(&[0x51, 6, 0, 0, 0x8A, 0x24, 0x4E, 0xFF, 0, 0, 9, 0x42], 21);
         let mut link = Script::new().expect_feature(&[0x51, 6]).fetch(0x51, &l7);
         assert_eq!(only(read_as(0x248A, 0xFF4C, &mut link)).percent, Some(66));

@@ -2,6 +2,7 @@
 
 use deskkit_common::WirelessDeviceKind::Mouse;
 
+use super::single_more::SC580_SPOT;
 use super::{Model, Poll, Style as Odm, Talk, is_cable, level, models, seen};
 use crate::engine::Access;
 use crate::link::{Link, LinkResult, body, byte, sum};
@@ -182,13 +183,19 @@ pub fn entries() -> Vec<Entry> {
         models(either(ten, vendor, lite), LITE),
         // 與 SC580 共用產品 ID，有 feature 集合的是 SC580
         models(
-            make(Style::Usual { command: 0x30 }, vendor).unless(feature),
+            make(Style::Usual { command: 0x30 }, vendor)
+                .unless(feature)
+                .nor(SC580_SPOT),
             THIRTY,
         ),
         models(make(Style::Aj179, aj179).held(), AJAZZ),
         models(either(Style::Legion, legion(33), legion(32)), LEGION),
-        models(make(Style::Sc580, feature), SC580),
-        models(make(Style::LbM1, feature), LB),
+        models(make(Style::Sc580, feature).unless(SC580_SPOT), SC580),
+        // Fuhlen 滑鼠用同一個 ID，但宣告的是報告 0C
+        models(
+            make(Style::LbM1, feature).unless(Spot::exact(0xFF00, 0x0001).feat(0x0C, exactly(33))),
+            LB,
+        ),
     ]
     .concat()
 }

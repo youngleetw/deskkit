@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deskkit_battery::standard::{self, Field, ReportKind, Snapshot};
-use deskkit_battery::{Access, HidInterface, Host, Link, LinkError, LinkResult, PlaceId, registry};
+use deskkit_battery::{
+    Access, Bus, HidInterface, Host, Link, LinkError, LinkResult, PlaceId, registry,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiEnumDeviceInterfaces,
@@ -27,15 +29,15 @@ use windows::Win32::Foundation::{
     ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects};
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 
 use super::system::{DeviceList, container_of};
-use super::{Cancel, OwnedHandle};
+use super::{Cancel, OwnedHandle, serial};
 use crate::worker::SharedEventGuard;
 
 const IOCTL_GET_FEATURE: u32 = 0x000B_0192;
@@ -56,7 +58,16 @@ const TALK_BUFFERS: u32 = 64;
 const MAX_INTERFACES: u32 = 512;
 
 /// 開啟一個 HID 集合；失敗（獨占、已拔除、沒有權限）為 `None`。
-fn open_path(path: &[u16], access: u32, overlapped: bool) -> Option<OwnedHandle> {
+pub(super) fn open_path(path: &[u16], access: u32, overlapped: bool) -> Option<OwnedHandle> {
+    open_shared(path, access, overlapped, FILE_SHARE_READ | FILE_SHARE_WRITE)
+}
+
+fn open_shared(
+    path: &[u16],
+    access: u32,
+    overlapped: bool,
+    share: FILE_SHARE_MODE,
+) -> Option<OwnedHandle> {
     let flags = if overlapped {
         FILE_FLAG_OVERLAPPED
     } else {
@@ -67,7 +78,7 @@ fn open_path(path: &[u16], access: u32, overlapped: bool) -> Option<OwnedHandle>
         CreateFileW(
             PCWSTR(path.as_ptr()),
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            share,
             None,
             OPEN_EXISTING,
             flags,
@@ -312,11 +323,13 @@ pub(super) struct HidList {
 }
 
 impl HidList {
-    /// 重新列舉。
-    pub(super) fn refresh(&mut self) {
+    /// 重新列舉。`serial_too` 為真時也尋找列出的耳機所用的虛擬序列埠（只看路徑，不開啟）。
+    pub(super) fn refresh(&mut self, serial_too: bool) {
         let mut seen = HashMap::new();
         self.current.clear();
-        for_each_interface(|text, path, place| {
+        // SAFETY: 純查詢，沒有參數。
+        let hid_class = unsafe { HidD_GetHidGuid() };
+        for_each_interface(hid_class, |text, path, place| {
             // 開不起來的集合下一輪再試，不記住失敗
             let found = self
                 .known
@@ -328,6 +341,18 @@ impl HidList {
             }
         });
         self.known = seen;
+        if serial_too {
+            for_each_interface(serial::PORT_CLASS, |text, path, place| {
+                if let Some(mut hid) = registry::serial_port(text) {
+                    hid.place = place();
+                    self.current.push(Arc::new(Collection {
+                        hid,
+                        path: path.to_vec(),
+                        power_flags: Vec::new(),
+                    }));
+                }
+            });
+        }
     }
 
     pub(super) fn interfaces(&self) -> Vec<HidInterface> {
@@ -335,10 +360,11 @@ impl HidList {
     }
 }
 
-/// 依序交出每個 HID 集合的路徑與查詢容器識別的函式。
-fn for_each_interface(mut visit: impl FnMut(&str, &[u16], &dyn Fn() -> Option<PlaceId>)) {
-    // SAFETY: 純查詢，沒有參數。
-    let guid = unsafe { HidD_GetHidGuid() };
+/// 依序交出一類裝置介面的路徑與查詢容器識別的函式。
+pub(super) fn for_each_interface(
+    guid: GUID,
+    mut visit: impl FnMut(&str, &[u16], &dyn Fn() -> Option<PlaceId>),
+) {
     // SAFETY: `guid` 在呼叫期間有效；清單交由 RAII 釋放。
     let list = unsafe {
         SetupDiGetClassDevsW(
@@ -486,6 +512,14 @@ impl Pipe {
         unsafe {
             let _ = ResetEvent(operation.event.raw());
         }
+    }
+
+    /// 獨占開啟序列埠並設定傳輸參數；其他程式正在使用時為 `None`。
+    fn open_serial(path: &[u16]) -> Option<Self> {
+        let access = GENERIC_READ.0 | GENERIC_WRITE.0;
+        let handle = open_shared(path, access, true, FILE_SHARE_MODE(0))?;
+        serial::configure(handle.raw())?;
+        Some(Self { handle })
     }
 
     fn start_read(&self, operation: &mut Operation) -> LinkResult<()> {
@@ -873,9 +907,16 @@ impl Host for HidHost<'_> {
         let mut opened = Vec::with_capacity(members.len());
         for index in members {
             let collection = Arc::clone(self.collection(*index)?);
-            let pipe = Pipe::open(&collection.path, rights)?;
+            let is_serial = collection.hid.bus == Bus::Serial;
+            let pipe = if is_serial {
+                Pipe::open_serial(&collection.path)?
+            } else {
+                Pipe::open(&collection.path, rights)?
+            };
             let read = if buffers > 0 && collection.hid.input_len > 0 {
-                pipe.set_input_buffers(buffers);
+                if !is_serial {
+                    pipe.set_input_buffers(buffers);
+                }
                 let buffer = vec![0; usize::from(collection.hid.input_len)];
                 Some(Operation::new(buffer)?)
             } else {
@@ -1069,10 +1110,10 @@ mod tests {
     fn enumerating_this_computer_is_quick_and_read_only() {
         let mut list = HidList::default();
         let first = Instant::now();
-        list.refresh();
+        list.refresh(true);
         let (first, count) = (first.elapsed(), list.interfaces().len());
         let second = Instant::now();
-        list.refresh();
+        list.refresh(true);
         let second = second.elapsed();
         println!("{count} 個 HID 集合：第一次 {first:?}、第二次 {second:?}");
         assert_eq!(list.interfaces().len(), count);

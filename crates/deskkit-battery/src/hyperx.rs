@@ -21,16 +21,21 @@ pub enum Style {
     Haste,
 }
 
-const WINDOW_MS: u64 = 600;
+pub(crate) const WINDOW_MS: u64 = 600;
 
 /// 問一題，回覆必須以 `start` 開頭，取第 `at` 個位元組。
-fn value(link: &mut dyn Link, request: &[u8], start: &[u8], at: usize) -> LinkResult<Option<u8>> {
+pub(crate) fn value(
+    link: &mut dyn Link,
+    request: &[u8],
+    start: &[u8],
+    at: usize,
+) -> LinkResult<Option<u8>> {
     ask_any_pipe(link, request, WINDOW_MS, |r| {
         r.starts_with(start).then(|| byte(r, at))?
     })
 }
 
-fn level_with(percent: Option<u8>, charging: Option<bool>) -> State {
+pub(crate) fn level_with(percent: Option<u8>, charging: Option<bool>) -> State {
     match percent {
         // 0 代表關機或還沒有數值
         Some(0) | None => State::Away,
@@ -57,18 +62,47 @@ fn cloud_ii(link: &mut dyn Link) -> LinkResult<State> {
     Ok(level_with(level, power.map(|v| v == 1)))
 }
 
+/// Kingston 時期的問法：請求在報告 06，回覆在報告 0B。
+pub(crate) fn cloud_ii_kingston_value(
+    link: &mut dyn Link,
+    what: u8,
+    at: usize,
+) -> LinkResult<Option<u8>> {
+    let request = [
+        0x06, 0x00, 0x02, 0x00, 0x9A, 0x00, 0x00, 0x68, 0x4A, 0x8E, 0x0A, 0x00, 0x00, 0x00, 0xBB,
+        what,
+    ];
+    ask_any_pipe(link, &request, WINDOW_MS, |r| {
+        (byte(r, 0)? == 0x0B && r.get(2..4)? == [0xBB, what]).then(|| byte(r, at))?
+    })
+}
+
+/// 滑鼠剛醒來時先回 FF 開頭的報告，隔 30 毫秒再問；開機後前 6 秒固定回 40%，不採用。
+fn haste_2(link: &mut dyn Link) -> LinkResult<State> {
+    let mut waking = false;
+    for _ in 0..4 {
+        let reply = ask_any_pipe(link, &[0x50, 0x02], WINDOW_MS, |r| match *r {
+            [0x51, 0x02, percent, state, ..] => Some(Some((percent, state))),
+            [0xFF, ..] => Some(None),
+            _ => None,
+        })?;
+        match reply {
+            None => return Ok(State::Silent),
+            Some(None) => waking = true,
+            Some(Some((40, _))) if waking => return Ok(State::Discarded),
+            Some(Some((percent, state))) => return Ok(pulsefire(percent, state)),
+        }
+        link.pause(30)?;
+    }
+    Ok(State::Away)
+}
+
 fn cloud_ii_kingston(link: &mut dyn Link) -> LinkResult<State> {
     let mut query = |what, at| -> LinkResult<Option<u8>> {
         // 公開來源在每次詢問前先讀一次輸入報告 06；內容不使用，失敗也不影響
         let _ = link.get_input(0x06);
         link.pause(100)?;
-        let request = [
-            0x06, 0x00, 0x02, 0x00, 0x9A, 0x00, 0x00, 0x68, 0x4A, 0x8E, 0x0A, 0x00, 0x00, 0x00,
-            0xBB, what,
-        ];
-        ask_any_pipe(link, &request, WINDOW_MS, |r| {
-            (byte(r, 0)? == 0x0B && r.get(2..4)? == [0xBB, what]).then(|| byte(r, at))?
-        })
+        cloud_ii_kingston_value(link, what, at)
     };
     let level = query(0x02, 7)?;
     if matches!(level, None | Some(0)) {
@@ -78,7 +112,7 @@ fn cloud_ii_kingston(link: &mut dyn Link) -> LinkResult<State> {
     Ok(level_with(level, power.map(|v| matches!(v, 1 | 2))))
 }
 
-fn cloud_iii(r: &[u8]) -> Option<State> {
+pub(crate) fn cloud_iii(r: &[u8]) -> Option<State> {
     let [0x66, 0x89, a, b, percent, ..] = *r else {
         return None;
     };
@@ -175,12 +209,7 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
             request[..3].copy_from_slice(&[0x21, 0xFF, 0x05]);
             ask(link, &request, 700, cloud_flight)?
         }
-        Style::Haste2 => ask_any_pipe(link, &[0x50, 0x02], WINDOW_MS, |r| {
-            let [0x51, 0x02, percent, state, ..] = *r else {
-                return None;
-            };
-            Some(pulsefire(percent, state))
-        })?,
+        Style::Haste2 => return haste_2(link),
         Style::Haste => ask_any_pipe(link, &[0x00, 0x51], WINDOW_MS, |r| {
             let [0x51, 0x00, _, _, percent, state, ..] = *body(r) else {
                 return None;
@@ -258,8 +287,6 @@ pub fn entries() -> Vec<Entry> {
             Style::CloudIIIS,
             cloud_3s,
         ),
-        headset(HP, 0x05B7, "Cloud III Wireless", Style::CloudIII, core).observed(),
-        headset(HP, 0x0C9D, "Cloud III Wireless", Style::CloudIII, core).observed(),
         new(
             HP,
             0x0D97,

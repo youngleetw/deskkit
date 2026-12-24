@@ -220,6 +220,13 @@ pub fn entries() -> Vec<Entry> {
             Place::One(spot),
         )
     };
+    let ps = Spot::exact(0xFF01, 0x0020).answer(0xB0, None);
+    // 接收器切到 PlayStation 模式：格式沒有人實測，規格要求預設關閉
+    let playstation = |product, name| headset(product, name, Style::Pulse3d, ps.mi(3)).held();
+    let older = |product, name| Entry {
+        vendor: 0x12BA,
+        ..headset(product, name, Style::Pulse3d, ps)
+    };
     let inzone = |usage| Spot::exact(0xFF04, usage).both(0x02, Some((64, 64)));
     let dualshock = Style::DualShock4 { adapter: false };
     vec![
@@ -236,12 +243,11 @@ pub fn entries() -> Vec<Entry> {
             Style::InzoneHeadset,
             inzone(1).mi(5),
         ),
-        headset(
-            0x0D5E,
-            "PULSE 3D",
-            Style::Pulse3d,
-            Spot::exact(0xFF01, 0x0020).mi(3).answer(0xB0, None),
-        ),
+        headset(0x0D5E, "PULSE 3D", Style::Pulse3d, ps.mi(3)),
+        playstation(0x0E4C, "INZONE H9 / H7"),
+        playstation(0x0EC0, "INZONE H5"),
+        older(0x0035, "Gold 無線耳機"),
+        older(0x0050, "Platinum 無線耳機"),
     ]
 }
 
