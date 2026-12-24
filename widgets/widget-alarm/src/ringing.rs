@@ -4,9 +4,11 @@
 
 use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 
-use crate::list::{View, big_row, large_top, tall_row, tall_top, time_node, wide};
+use crate::list::{
+    LARGE_ROW, View, big_row, coming, large_top, tall_row, tall_top, time_node, wide,
+};
 use crate::model::{Alarm, Ring};
-use crate::place::{Cell, band, cell, cells, centered, key, key_at, note, stack, text};
+use crate::place::{Cell, band, cell, cells, centered, key, key_at, middle, note, stack, text};
 
 use SemanticColor::{Primary, Secondary, Tertiary};
 
@@ -20,6 +22,14 @@ fn snooze(label: &str, x: f32, y: f32, w: f32, h: f32) -> Cell {
 
 fn dismiss(x: f32, y: f32, w: f32, h: f32) -> Cell {
     key_at(x, y, w, key("dismiss", "關閉", ":primary", h))
+}
+
+/// 響鈴時放大的標籤：短的 20 號，長的縮小到放得下；在高度 `h` 裡置中。
+fn big_name(name: &str, w: f32, h: f32) -> Cell {
+    #[allow(clippy::cast_precision_loss)] // 標籤最多十幾個字
+    let chars = name.chars().count().max(1) as f32;
+    let node = text(name, (w / chars).floor().clamp(13.0, 20.0), 600, Primary);
+    cell(0.0, middle(h, &node), w, node)
 }
 
 /// 響鈴畫面；`first` 為這次響鈴的第一個鬧鐘（時間與重複方式取自它）。
@@ -36,11 +46,6 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
     let hero = |size_24h: f32, size_12h: f32| {
         let size = if v.use_24h { size_24h } else { size_12h };
         time_node(clock(), size, 500, Primary)
-    };
-    let detail = if labels.is_empty() {
-        first.repeat_text()
-    } else {
-        format!("{} · {labels}", first.repeat_text())
     };
     let later = format!("稍後 {} 分", v.snooze_minutes);
     let bands = match size {
@@ -98,40 +103,60 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
                         146.0,
                         vec![
                             (2.0, hero(44.0, 36.0)),
-                            (64.0, text(detail, 13.0, 500, Secondary)),
+                            (75.0, text(first.repeat_text(), 13.0, 500, Secondary)),
                         ],
                     ),
-                    snooze(&later, 148.0, 68.0, 74.0, 32.0),
-                    dismiss(230.0, 68.0, 74.0, 32.0),
+                    cell(
+                        148.0,
+                        0.0,
+                        156.0,
+                        stack(
+                            0.0,
+                            vec![
+                                band(68.0, vec![big_name(name, 156.0, 62.0)]),
+                                band(
+                                    32.0,
+                                    vec![
+                                        snooze(&later, 0.0, 0.0, 74.0, 32.0),
+                                        dismiss(82.0, 0.0, 74.0, 32.0),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ),
                 ],
             ),
         ],
         WidgetSize::Tall2x4 => tall(v, hero(34.0, 30.0), name),
         WidgetSize::Large4x4 => large(v, hero(40.0, 34.0), name, first, &later),
         WidgetSize::XLarge6x4 => {
-            let left = vec![
+            let mut left = vec![
                 band(
-                    272.0,
+                    96.0,
                     vec![cells(
                         0.0,
                         140.0,
-                        vec![
-                            (0.0, heading()),
-                            (26.0, hero(44.0, 36.0)),
-                            (89.0, text("現在", 13.0, 500, Primary)),
-                            (110.0, note("響鈴中", Secondary)),
-                            (130.0, note(detail, Tertiary)),
-                        ],
+                        vec![(0.0, heading()), (26.0, hero(44.0, 36.0))],
                     )],
                 ),
+                band(30.0, vec![big_name(name, 140.0, 28.0)]),
                 band(
-                    32.0,
-                    vec![
-                        snooze("稍後", 0.0, 0.0, 66.0, 32.0),
-                        dismiss(74.0, 0.0, 66.0, 32.0),
-                    ],
+                    44.0,
+                    vec![cell(0.0, 2.0, 140.0, note(first.repeat_text(), Secondary))],
                 ),
             ];
+            let coming = coming(v);
+            #[allow(clippy::cast_precision_loss)] // 最多 4 行
+            let spare = 102.0 - 20.0 * coming.len() as f32;
+            left.extend(coming);
+            left.push(band(spare, Vec::new()));
+            left.push(band(
+                32.0,
+                vec![
+                    snooze("稍後", 0.0, 0.0, 66.0, 32.0),
+                    dismiss(74.0, 0.0, 66.0, 32.0),
+                ],
+            ));
             return wide(v, padding, left);
         }
         WidgetSize::Small2x2 => vec![
@@ -191,12 +216,13 @@ fn large(v: &View<'_>, hero: UiNode, name: &str, first: &Alarm, later: &str) -> 
             v,
             alarm,
             Some(first.id),
+            LARGE_ROW,
             [0.0, 76.0, 226.0, 276.0],
             false,
         ));
     }
     #[allow(clippy::cast_precision_loss)] // 最多 4 列
-    bands.push(band(172.0 - 35.0 * shown.len() as f32, Vec::new()));
+    bands.push(band(172.0 - LARGE_ROW * shown.len() as f32, Vec::new()));
     bands.push(band(
         32.0,
         vec![

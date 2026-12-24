@@ -1,4 +1,4 @@
-//! 小工具自己記下的每日紀錄：專注分鐘與番茄數、完成的待辦數。
+//! 小工具自己記下的每日紀錄：完成的待辦數。
 //!
 //! 只記錄小工具運作期間真正發生的事，從空白開始；沒有紀錄的日子就是 0，不推測過去。
 
@@ -16,9 +16,9 @@ const KEEP_DAYS: i64 = 60;
 pub struct Day {
     /// 當地日期（由 UNIX Epoch 起算的天數）
     pub day: i64,
-    /// 專注分鐘數（待辦不使用，為 0）
+    /// 保留的欄位（待辦不使用，為 0）
     pub minutes: u32,
-    /// 完成的番茄或待辦數
+    /// 完成的待辦數
     pub count: u32,
 }
 
@@ -63,7 +63,7 @@ impl DayLog {
         })
     }
 
-    /// 在 `day` 加上一次完成；`minutes` 為這次的專注分鐘數。
+    /// 在 `day` 加上一次完成；`minutes` 目前一律為 0。
     pub fn add(&mut self, day: i64, minutes: u32) {
         let entry = self.entry(day);
         entry.minutes = entry.minutes.saturating_add(minutes);
@@ -182,16 +182,6 @@ pub fn weekday_char(day: i64) -> &'static str {
     NAMES[index % NAMES.len()]
 }
 
-/// 分鐘數的寫法：未滿一小時為「45 分鐘」，其餘為「1 小時 35 分」。
-#[must_use]
-pub fn minutes_text(minutes: u32) -> String {
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} 分鐘"),
-        (h, 0) => format!("{h} 小時"),
-        (h, m) => format!("{h} 小時 {m} 分"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,8 +246,5 @@ mod tests {
         assert_eq!(clock.today(), Some(1));
         assert_eq!(clock.time_text(57_540_000).as_deref(), Some("23:59"));
         assert_eq!(weekday_char(0), "四");
-        assert_eq!(minutes_text(45), "45 分鐘");
-        assert_eq!(minutes_text(120), "2 小時");
-        assert_eq!(minutes_text(95), "1 小時 35 分");
     }
 }

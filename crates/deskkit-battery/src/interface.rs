@@ -11,6 +11,9 @@ pub enum Bus {
     Usb,
     /// 藍牙
     Bluetooth,
+    /// USB 虛擬序列埠：不是 HID，`input_len` 與 `output_len` 為固定的封包長度，
+    /// `output_ids` 為封包可以使用的第一個位元組
+    Serial,
 }
 
 /// 一個 HID 最上層集合。長度包含報告 ID，`0` 代表沒有這個方向的報告。
@@ -81,6 +84,18 @@ impl HidInterface {
             collection: small("&col"),
             bus: if bluetooth { Bus::Bluetooth } else { Bus::Usb },
             ..Self::default()
+        })
+    }
+
+    /// 由序列埠的裝置路徑建立；封包固定為 `size` 位元組，只能以 `first` 開頭。
+    #[must_use]
+    pub fn serial_port(path: &str, size: u16, first: u8) -> Option<Self> {
+        Some(Self {
+            input_len: size,
+            output_len: size,
+            output_ids: vec![first],
+            bus: Bus::Serial,
+            ..Self::from_path(path)?
         })
     }
 

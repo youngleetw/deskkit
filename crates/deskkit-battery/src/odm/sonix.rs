@@ -16,6 +16,8 @@ pub enum Style {
     },
     /// 指令 20
     Command20,
+    /// AULA F99 MAX：兩包 `AA 10`
+    F99Max,
     Neos75,
     Alumix,
 }
@@ -44,6 +46,27 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
                 [0x20, 0x01, 0x00, percent, ..] => Some(level(percent.min(100), None)),
                 _ => None,
             })?
+        }
+        Style::F99Max => {
+            let first = [0x00, 0xAA, 0x10, 0x18, 0x00, 0x00, 0x00, 0x00];
+            let last = [0x00, 0xAA, 0x10, 0x18, 0x18, 0x00, 0x00, 0x01];
+            let info = |r: &[u8]| {
+                let p = body(r);
+                p.starts_with(&[0x55, 0x10]).then(|| {
+                    if p.get(12..16) != Some(&[0x45, 0x0C, 0x0A, 0x80]) {
+                        return Some(State::Unfit);
+                    }
+                    Some(level(byte(p, 25)?, Some(byte(p, 26)? != 0)))
+                })?
+            };
+            let state = talk(4 * 180).ask(link, &first, info)?;
+            if state.is_some() {
+                // 沒有最後一包，鍵盤會停在通訊狀態
+                talk(180).ask(link, &last, |r| {
+                    body(r).starts_with(&[0x55, 0x10]).then_some(())
+                })?;
+            }
+            state
         }
         Style::Neos75 => {
             let request = [0x00, 0x51, 0x16, 0x00, 0x00, 0x00, 0x00, 0xB5, 0x38];

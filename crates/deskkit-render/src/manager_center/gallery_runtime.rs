@@ -32,6 +32,7 @@ use super::a11y::Region;
 use super::gallery::{self, THUMB_OUTSET_DIP, THUMB_SCALE, ThumbImage, ThumbLookup, ThumbState};
 use super::gallery_paint::{self, SEARCH_KEY, ThumbWant};
 use super::keyboard::NavKey;
+use super::retained::Damage;
 use super::search_field::{
     self, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, SearchField, SearchStyle, WM_APP_SEARCH_KEY,
     WM_CTLCOLOREDIT,
@@ -39,11 +40,21 @@ use super::search_field::{
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
     ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll, window_visibility,
+    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
 pub const THUMB_FRAME_BUDGET: Duration = Duration::from_millis(4);
+/// 安靜這麼久之後才開始備好較遠的卡片。
+const AHEAD_QUIET: Duration = Duration::from_millis(400);
+/// 備好一張（或載入一個小工具）之後，隔這麼久再做下一次。
+const AHEAD_GAP: Duration = Duration::from_millis(60);
+/// 還在等讀數的卡片，隔這麼久再問。
+const AHEAD_RETRY: Duration = Duration::from_millis(500);
+/// 較遠的卡片最多問這麼多次。
+const AHEAD_TRIES: u8 = 6;
+/// 視窗看不到或桌面暫停時，隔這麼久再看一次。
+const AHEAD_PAUSED: Duration = Duration::from_secs(5);
 /// 只剩等待宿主第一筆讀數的縮圖時，訊息迴圈的等待時間（毫秒）。
 pub const THUMB_POLL_WAIT_MS: u32 = 50;
 /// 等超過 [`THUMB_POLL_PATIENCE`] 後改用的等待時間（毫秒）。
@@ -127,6 +138,8 @@ pub struct RefreshSchedule {
     budget: ThumbBudget,
     /// 第一張換了內容、還沒重畫到視窗上的時間
     dirty_since: Option<Instant>,
+    /// 換了內容、還沒重畫的卡片
+    changed: Vec<super::ThumbKey>,
     /// 這個時間以前不更新（傾斜或捲動中，或剛畫完一張）
     hold_until: Option<Instant>,
     /// 正在每秒更新（決定訊息迴圈要不要在下一格醒來）
@@ -163,6 +176,7 @@ impl Default for RefreshSchedule {
             cards: std::collections::HashMap::new(),
             budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
             dirty_since: None,
+            changed: Vec::new(),
             hold_until: None,
             active: false,
         }
@@ -261,6 +275,7 @@ impl RefreshSchedule {
     fn clear(&mut self) {
         self.cards.clear();
         self.dirty_since = None;
+        self.changed.clear();
         self.hold_until = None;
         self.active = false;
     }
@@ -294,6 +309,10 @@ pub struct ThumbProgress {
     waiting_since: Option<Instant>,
     /// 看得見的卡片每秒更新
     refresh: RefreshSchedule,
+    /// 安靜時備好較遠的卡片：下一次可以做的時間；沒有要備的為 `None`
+    ahead_at: Option<Instant>,
+    /// 較遠的卡片問過幾次還在等讀數
+    ahead_asked: std::collections::HashMap<super::ThumbKey, u8>,
 }
 
 impl Default for ThumbProgress {
@@ -305,6 +324,8 @@ impl Default for ThumbProgress {
             budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
             waiting_since: None,
             refresh: RefreshSchedule::default(),
+            ahead_at: None,
+            ahead_asked: std::collections::HashMap::new(),
         }
     }
 }
@@ -335,6 +356,17 @@ impl ThumbProgress {
     /// 開始淡入 `key`。
     pub fn start_fade(&mut self, key: super::ThumbKey, now: Instant) {
         self.fades.insert(key, now);
+    }
+
+    /// 取出每秒更新中換了內容、還沒重畫的卡片。
+    pub fn take_changed(&mut self) -> Vec<super::ThumbKey> {
+        self.refresh.dirty_since = None;
+        std::mem::take(&mut self.refresh.changed)
+    }
+
+    /// `key` 是否正在淡入。
+    pub fn is_fading(&self, key: &super::ThumbKey) -> bool {
+        self.fades.contains_key(key)
     }
 
     /// 移除已完成的淡入；還有淡入中的縮圖時回傳 `true`（動畫計時器繼續跑）。
@@ -374,6 +406,8 @@ impl ThumbProgress {
         self.fades.clear();
         self.waiting_since = None;
         self.refresh.clear();
+        self.ahead_at = None;
+        self.ahead_asked.clear();
     }
 }
 
@@ -390,6 +424,8 @@ pub enum ThumbPump {
 
 /// 宿主對一張縮圖的回覆。
 enum ThumbReply {
+    /// 做完一部分：讓出畫格後立刻再問
+    Started,
     /// 還在等讀數
     Pending,
     /// 與已有的內容相同
@@ -466,6 +502,8 @@ pub fn manager_thumbnail_requests(
                         known_revision: None,
                         unchanged: false,
                         result: None,
+                        may_defer: false,
+                        deferred: false,
                         pending: false,
                     })
             })
@@ -916,7 +954,7 @@ impl WindowRuntime<'_, '_> {
         }
         let missing = if !self.ui.thumbnails_outstanding() {
             ThumbPump::Idle
-        } else if window_visibility(hwnd) != WindowVisibility::Shown {
+        } else if self.visibility(hwnd) != WindowVisibility::Shown {
             // 最小化或在其他虛擬桌面：回來時再做
             self.ui.thumb_progress.refresh.active = false;
             return ThumbPump::Idle;
@@ -934,7 +972,79 @@ impl WindowRuntime<'_, '_> {
         if self.pump_refresh(hwnd) == ThumbPump::Busy {
             return ThumbPump::Busy;
         }
+        if missing == ThumbPump::Idle {
+            self.pump_ahead(hwnd);
+        } else {
+            self.ui.thumb_progress.ahead_at = None;
+        }
         missing
+    }
+
+    /// 附近的縮圖都好了、而且沒有動作時，備好較遠的一張（由近到遠，每次一張、中間留空檔）：
+    /// 之後捲動時就不必一邊捲一邊載入小工具。
+    fn pump_ahead(&mut self, hwnd: HWND) {
+        let now = Instant::now();
+        let next = if self.ui.active_tab == MANAGER_TAB_GALLERY {
+            let view = f32::midpoint(self.ui.list_clip_top, self.ui.window_height_dip);
+            let asked = &self.ui.thumb_progress.ahead_asked;
+            let tries = |want: &ThumbWant| asked.get(&want.key).copied().unwrap_or(0);
+            let far = |want: &ThumbWant| (want.center - view).abs();
+            self.ui
+                .thumb_wants
+                .iter()
+                .filter(|w| !self.ui.thumbs.contains(&w.key) && tries(w) < AHEAD_TRIES)
+                .min_by(|a, b| {
+                    let order = tries(a).cmp(&tries(b));
+                    order.then_with(|| far(a).total_cmp(&far(b)))
+                })
+                .map(|w| (w.clone(), tries(w)))
+        } else {
+            None
+        };
+        let Some((want, tries)) = next else {
+            self.ui.thumb_progress.ahead_at = None;
+            return;
+        };
+        let at = *self
+            .ui
+            .thumb_progress
+            .ahead_at
+            .get_or_insert(now + AHEAD_QUIET);
+        if self.ui.animating
+            || search_field::input_pending()
+            || self.ui.thumb_progress.refresh.held(now).is_some()
+        {
+            self.ui.thumb_progress.ahead_at = Some(now + AHEAD_QUIET);
+            return;
+        }
+        if now < at {
+            return;
+        }
+        let shown = self.visibility(hwnd) == WindowVisibility::Shown;
+        if !may_refresh(self.ui.window_active, shown, self.desktop_paused()) {
+            // 看不到或暫停中：稍後再看，不為此頻繁醒來
+            self.ui.thumb_progress.ahead_at = Some(now + AHEAD_PAUSED);
+            return;
+        }
+        match self.render_thumbnail(&want, None, true) {
+            ThumbReply::New(state) => self.ui.store_thumbnail(want.key, state),
+            ThumbReply::Started => {}
+            // 還在等讀數：先問其他的，全部問過一輪後再回來；幾次都沒有就等捲到附近時再問
+            ThumbReply::Pending | ThumbReply::Unchanged => {
+                let asked = &mut self.ui.thumb_progress.ahead_asked;
+                asked.insert(want.key, tries + 1);
+            }
+        }
+        let gap = if tries == 0 { AHEAD_GAP } else { AHEAD_RETRY };
+        self.ui.thumb_progress.ahead_at = Some(Instant::now() + gap);
+    }
+
+    /// 下一次備好較遠的卡片以前要等多久（毫秒）；沒有要備的為 `u32::MAX`。
+    fn ahead_wait_ms(&self) -> u32 {
+        self.ui.thumb_progress.ahead_at.map_or(u32::MAX, |at| {
+            let left = at.saturating_duration_since(Instant::now()).as_millis();
+            u32::try_from(left).unwrap_or(u32::MAX).saturating_add(1)
+        })
     }
 
     /// 桌布或系統透明效果改變時回傳 `true`（要重畫，縮圖隨之換新）。
@@ -952,6 +1062,7 @@ impl WindowRuntime<'_, '_> {
             .refresh
             .wait_ms(unix_ms(), Instant::now())
             .unwrap_or(u32::MAX)
+            .min(self.ahead_wait_ms())
     }
 
     /// 看得見、已有圖而且宿主提供版次的卡片，以及各自的版次。
@@ -988,7 +1099,7 @@ impl WindowRuntime<'_, '_> {
             .collect();
         due.sort_by_key(|(want, _)| refresh.last_slot(&want.key));
         if !due.is_empty() {
-            let shown = window_visibility(hwnd) == WindowVisibility::Shown;
+            let shown = self.visibility(hwnd) == WindowVisibility::Shown;
             if !may_refresh(self.ui.window_active, shown, self.desktop_paused()) {
                 self.ui.thumb_progress.refresh.active = false;
                 return ThumbPump::Idle;
@@ -1008,11 +1119,13 @@ impl WindowRuntime<'_, '_> {
                 return ThumbPump::Busy;
             }
             let began = Instant::now();
-            let reply = self.render_thumbnail(&want, Some(revision));
+            let reply = self.render_thumbnail(&want, Some(revision), false);
             let refresh = &mut self.ui.thumb_progress.refresh;
             refresh.budget.record(began.elapsed());
             match reply {
-                ThumbReply::Pending => refresh.retry_later(want.key, slot, began),
+                ThumbReply::Pending | ThumbReply::Started => {
+                    refresh.retry_later(want.key, slot, began);
+                }
                 // 偶爾更新失敗：維持上一張
                 ThumbReply::Unchanged | ThumbReply::New(ThumbState::Failed(_)) => {
                     refresh.done(want.key, slot);
@@ -1020,6 +1133,7 @@ impl WindowRuntime<'_, '_> {
                 ThumbReply::New(state) => {
                     refresh.done(want.key.clone(), slot);
                     refresh.dirty_since.get_or_insert(began);
+                    refresh.changed.push(want.key.clone());
                     self.ui.store_thumbnail(want.key, state);
                     let left = total - asked - 1;
                     if left > 0 {
@@ -1040,9 +1154,10 @@ impl WindowRuntime<'_, '_> {
     fn redraw_refreshed(&mut self, hwnd: HWND, left: usize) {
         let now = Instant::now();
         if self.ui.thumb_progress.refresh.should_redraw(left, now) {
-            self.ui.thumb_progress.refresh.dirty_since = None;
-            self.ui.last_frame = now;
-            self.redraw(hwnd);
+            if !self.ui.animating {
+                self.ui.last_frame = now;
+            }
+            self.redraw_damage(hwnd, &Damage::Areas(Vec::new()));
         }
     }
 
@@ -1061,6 +1176,7 @@ impl WindowRuntime<'_, '_> {
             .collect();
         let order = gallery::thumb_schedule(&flags);
         let mut produced = 0usize;
+        let mut changed = Vec::new();
         let mut runnable_left = false;
         for (pos, &index) in order.iter().enumerate() {
             let Some(want) = self.ui.thumb_wants.get(index).cloned() else {
@@ -1090,7 +1206,7 @@ impl WindowRuntime<'_, '_> {
                 break;
             }
             let began = Instant::now();
-            match self.render_thumbnail(&want, None) {
+            match self.render_thumbnail(&want, None, !restyle) {
                 ThumbReply::New(state) => {
                     let took = began.elapsed();
                     self.thumb_clock.add_render(took);
@@ -1100,8 +1216,13 @@ impl WindowRuntime<'_, '_> {
                         .thumb_progress
                         .refresh
                         .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
+                    changed.push(want.key.clone());
                     self.store_new_thumbnail(want.key, state);
                     produced += 1;
+                }
+                ThumbReply::Started => {
+                    runnable_left = true;
+                    break;
                 }
                 ThumbReply::Pending | ThumbReply::Unchanged => {
                     self.ui.thumb_progress.pending.insert(want.key);
@@ -1110,8 +1231,9 @@ impl WindowRuntime<'_, '_> {
         }
         self.thumb_clock.add_batch(start.elapsed());
         if produced > 0 {
-            self.ui.last_frame = Instant::now();
-            self.redraw(hwnd);
+            // 還在捲動時不重設 `last_frame`：產生縮圖的時間要算進下一步，捲動才不會變慢
+            let damage = self.ui.thumb_damage(changed.iter());
+            self.redraw_damage(hwnd, &damage);
         }
         if !self.ui.thumbnails_outstanding() {
             self.settle_thumbnails();
@@ -1197,7 +1319,13 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 請宿主產生一張縮圖。`known_revision` 為已有內容的版次：宿主據此略過沒有改變的內容。
-    fn render_thumbnail(&mut self, want: &ThumbWant, known_revision: Option<u64>) -> ThumbReply {
+    /// `may_defer` 時宿主可以先做一部分（[`ThumbReply::Started`]）。
+    fn render_thumbnail(
+        &mut self,
+        want: &ThumbWant,
+        known_revision: Option<u64>,
+        may_defer: bool,
+    ) -> ThumbReply {
         let Some(entry) = self.ui.widgets.get(want.widget) else {
             return ThumbReply::New(ThumbState::Failed("小工具已不存在".to_string()));
         };
@@ -1219,11 +1347,14 @@ impl WindowRuntime<'_, '_> {
             known_revision,
             unchanged: false,
             result: None,
+            may_defer,
+            deferred: false,
             pending: false,
         };
         let _ = (self.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
         match request.result {
             Some(result) => ThumbReply::New(thumb_state_from(result)),
+            None if request.deferred => ThumbReply::Started,
             None if request.pending => ThumbReply::Pending,
             None if request.unchanged => ThumbReply::Unchanged,
             None => ThumbReply::New(ThumbState::Failed(
@@ -1255,6 +1386,12 @@ pub(super) mod tests {
 
     /// 兩個模式的小工具一個（停用），設定裡另有使用者自己的值。
     pub(in crate::manager_center) fn shelf_ui() -> super::super::ManagerUiState {
+        let input = shelf_input();
+        super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY)
+    }
+
+    /// [`shelf_ui`] 的輸入。
+    pub(in crate::manager_center) fn shelf_input() -> super::super::ManagerCenterInput {
         let manifest = deskkit_common::WidgetManifest::from_toml_str(
             r#"
 [widget]
@@ -1297,7 +1434,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             category_id: "system".to_string(),
             font_override: None,
         }];
-        super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY)
+        input
     }
 
     #[test]

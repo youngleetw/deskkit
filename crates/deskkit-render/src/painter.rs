@@ -67,11 +67,14 @@ use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 use ink_looks::{BlockLooks, GAUGE_LABEL_BAND, InkMemory, block_looks, caption_rect};
 
+mod bench_surface;
 mod control_paint;
 mod ink_looks;
 mod motion;
 mod text_layer;
 mod tile_paint;
+
+pub use bench_surface::BenchSurface;
 
 /// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -493,8 +496,11 @@ impl TextMeasurer for DirectWriteMeasurer<'_> {
         tabular_nums: bool,
         max_width: Option<f32>,
     ) -> (f32, f32) {
-        if matches!(content, "[bar]" | "[col]") {
-            // 行程的彩色細直條與直條圖的一根：高度由字級決定；`[col]` 的寬度另由節點指定
+        // 行程的彩色細直條與直條圖的一根：高度由字級決定；`[col]` 的寬度另由節點指定
+        if content == "[col]" {
+            return (3.0, size * 1.25);
+        }
+        if content == "[bar]" {
             return (3.0, (size * 1.25).max(14.0));
         }
         let (icon_opt, raw_text) = split_inline_icon(content);
@@ -2549,7 +2555,9 @@ unsafe fn draw_primitive(
                     style,
                     ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
                 );
-                let plain = style == ButtonStyle::Plain || quiet;
+                // 沒有底色的鍵停用時也沒有底色，按下前後外形一致
+                let no_fill = disabled && crate::icons::is_plain_disabled(icon.as_deref());
+                let plain = style == ButtonStyle::Plain || quiet || no_fill;
                 let checkbox = label.is_empty() && matches!(icon_base, Some("check" | "circle"));
                 let pill_radius = ((pill_rect.bottom - pill_rect.top)
                     .min(pill_rect.right - pill_rect.left))
@@ -2784,6 +2792,8 @@ unsafe fn draw_primitive(
                         pill.rect,
                         if primary {
                             ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                        } else if disabled {
+                            palette.text_tertiary
                         } else {
                             palette.text_primary
                         },

@@ -5,7 +5,7 @@ use deskkit_common::WirelessDeviceKind::{Keyboard, Mouse};
 use super::{Model, Poll, Style as Odm, Talk, flagged, models, public, seen, staged};
 use crate::link::{Link, LinkResult, body, byte, sum, word_le, xor};
 use crate::reading::State;
-use crate::registry::{Entry, Place, Spot, exactly};
+use crate::registry::{Entry, Place, Spot, Text, exactly};
 
 /// 產品的格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,21 +62,21 @@ fn realtek(r: &[u8]) -> Option<State> {
 }
 
 /// 報告 4D 的檢查碼：從第 2 個位元組到資料結尾的互斥或。
-fn frame_4d(r: &[u8], command: u16) -> Option<&[u8]> {
+pub fn frame_4d(r: &[u8], command: u16) -> Option<&[u8]> {
     let end = 8 + usize::from(byte(r, 3)?);
     let fine =
         byte(r, 0)? == 0x4D && word_le(r, 4)? == command && xor(r.get(2..end)?) == byte(r, end)?;
     fine.then(|| r.get(8..end))?
 }
 
-fn request_4d(kind: u8, command: u16, number: u8) -> [u8; 9] {
+pub fn request_4d(kind: u8, command: u16, number: u8) -> [u8; 9] {
     let [low, high] = command.to_le_bytes();
     let mut request = [0x4D, 0x01, kind, 0, low, high, 0, number, 0];
     request[8] = xor(&request[2..8]);
     request
 }
 
-const DEVICE_INFO: u16 = 0x0900;
+pub const DEVICE_INFO: u16 = 0x0900;
 const BATTERY: u16 = 0x0904;
 
 /// 裝置資訊：資料第 10 到 12 個位元組為連線、充電與電量。
@@ -141,7 +141,7 @@ fn keyboard_4d(link: &mut dyn Link) -> LinkResult<Option<State>> {
 }
 
 /// GLW 鍵盤的讀取請求：每次讀 56 個位元組。
-fn glw_request(command: u8, offset: u16) -> [u8; 8] {
+pub fn glw_request(command: u8, offset: u16) -> [u8; 8] {
     const LENGTH: u8 = 0x38;
     let [low, high] = offset.to_le_bytes();
     let check = sum(&[LENGTH, low, high]);
@@ -149,7 +149,7 @@ fn glw_request(command: u8, offset: u16) -> [u8; 8] {
 }
 
 /// 檢查標頭與檢查碼，取出資料。
-fn glw_data(r: &[u8], command: u8, offset: u16) -> Option<&[u8]> {
+pub fn glw_data(r: &[u8], command: u8, offset: u16) -> Option<&[u8]> {
     let p = body(r);
     let end = 8 + usize::from(byte(p, 4)?);
     let fine = p.starts_with(&[0xAA, command])
@@ -208,11 +208,34 @@ fn nuphy(r: &[u8]) -> Option<State> {
 
 pub fn entries() -> Vec<Entry> {
     const REALTEK: &[Model] = &[
-        ("MCHOSE", "無線滑鼠", &[0x0BDA_4762], &[]),
         ("MCHOSE", "L7 Pro", &[0x5253_1020], &[0x5253_00B0]),
         ("MCHOSE", "A7 V2 Pro", &[0x3837_100A], &[0x3837_4018]),
         ("MCHOSE", "A7", &[0x5253_1021], &[]),
     ];
+    const REALTEK_MORE: &[Model] = &[
+        (
+            "MCHOSE",
+            "無線滑鼠",
+            &[
+                0x3837_1001,
+                0x3837_1009,
+                0x3837_100B,
+                0x3837_100C,
+                0x3837_4010,
+                0x3837_4021,
+            ],
+            &[],
+        ),
+        ("MCHOSE", "A7X Ultra", &[0x3837_4011], &[]),
+    ];
+    const V3_MORE: &[Model] = &[
+        ("MCHOSE", "V7 Pro", &[0x3837_101D], &[]),
+        ("MCHOSE", "無線滑鼠", &[0x3837_102C, 0x3837_102D], &[]),
+        ("MCHOSE", "K7 V2 Ultra+", &[], &[0x3837_4028]),
+        ("MCHOSE", "A7 V3 Pro", &[0x3837_4031], &[]),
+    ];
+    // 0BDA 是瑞昱的廠商 ID：還要產品字串相符
+    const A5_ULTRA: Text = Text::OneOf(&["A5 Ultra", "MCHOSE A5 Ultra", "G3 Mouse"]);
     const V3_MICE: &[Model] = &[(
         "MCHOSE",
         "V3 無線滑鼠",
@@ -223,17 +246,9 @@ pub fn entries() -> Vec<Entry> {
         ("MCHOSE", "G87 V3", &[], &[0x3837_2029]),
         ("MCHOSE", "G98 V3", &[], &[0x3837_2025]),
         ("MCHOSE", "K87 V3", &[], &[0x3837_2023]),
-        ("MCHOSE", "V3 無線鍵盤", &[0x3837_1015], &[]),
     ];
-    const GLW_CABLE: &[Model] = &[
-        ("MCHOSE", "G75 / G87 V2", &[], &[0x3837_2021]),
-        ("MCHOSE", "K87S", &[], &[0x3837_200E]),
-        ("MCHOSE", "K99 V3", &[], &[0x3837_2020]),
-    ];
-    const GLW_RADIO: &[Model] = &[
-        ("MCHOSE", "2.4G 無線鍵盤", &[0x3837_3033], &[]),
-        ("Royal Kludge", "R87 Pro V2", &[0x19F5_8F0B], &[]),
-    ];
+    const GLW_CABLE: &[Model] = &[("MCHOSE", "K87S", &[], &[0x3837_200E])];
+    const GLW_RADIO: &[Model] = &[("Royal Kludge", "R87 Pro V2", &[0x19F5_8F0B], &[])];
     let mchose = Odm::McHose;
     let info = Spot::page(0xFF01).feat(0x11, exactly(21));
     let realtek = |slow| public(Mouse, mchose(Style::RealTek { slow }), info);
@@ -253,6 +268,21 @@ pub fn entries() -> Vec<Entry> {
     let vendor = Spot::exact(0xFF31, 0x0074).both(0x00, exactly(65));
     [
         models(realtek(false), REALTEK),
+        models(realtek(false).observed(), REALTEK_MORE),
+        models(
+            realtek(false).text(A5_ULTRA),
+            &[("MCHOSE", "無線滑鼠", &[0x0BDA_4762], &[])],
+        ),
+        models(
+            realtek(false)
+                .observed()
+                .text(Text::OneOf(&["MCHOSE A5 V2 Ultra"])),
+            &[("MCHOSE", "A5 V2 Ultra", &[0x41E4_1101, 0x41E4_1102], &[])],
+        ),
+        models(
+            public(Mouse, mchose(Style::Mouse4d), mice).observed(),
+            V3_MORE,
+        ),
         models(
             realtek(true),
             &[("Metapanda", "M6 8K", &[0x5253_1140], &[])],
@@ -325,13 +355,13 @@ mod tests {
         let ask: &[u8] = &[0x4D, 1, 3, 0, 4, 9, 0, 1, 0x0F];
         let reply = padded(&[0x4D, 1, 3, 2, 4, 9, 0, 1, 1, 0x43, 0x4F], 32);
         let mut link = Script::new().expect(ask, &[&reply]);
-        let reading = only(read_as(0x3837, 0x1015, &mut link));
+        let reading = only(read_as(0x3837, 0x2029, &mut link));
         assert_eq!((reading.percent, reading.charging), (Some(67), Some(true)));
         // 舊的序號不採用
         let mut link = Script::new()
             .expect(ask, &[])
             .expect(&[0x4D, 1, 3, 0, 4, 9, 0, 2, 0x0C], &[&reply]);
-        assert_eq!(state(read_as(0x3837, 0x1015, &mut link)), State::Silent);
+        assert_eq!(state(read_as(0x3837, 0x2029, &mut link)), State::Silent);
     }
 
     /// 規格範例：編號 1 → 區塊 1 → 81% 充電。

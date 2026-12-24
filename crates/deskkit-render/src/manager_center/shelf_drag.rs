@@ -742,6 +742,7 @@ mod tests {
             pending_modal: None,
             thumb_clock: ThumbClock::new(Instant::now()),
             shelf_drag: ShelfDrag::default(),
+            retained: super::super::retained::RetainedFrame::default(),
         };
         runtime.ui.hits.push(HitZone {
             id: card_hit(),

@@ -86,9 +86,9 @@ pub fn needs_sample(
         ("com.deskkit.time", "calendar") => {
             on("show_events") && !wire("calendar_events_state").contains(";ev=")
         }
-        // 待辦內容不帶進預覽（`preview_settings`），所以預覽永遠沒有真實項目
-        // 鬧鐘存在小工具自己的 KV，預覽也讀不到
-        ("com.deskkit.focus", "todo") | ("com.deskkit.alarm", _) => true,
+        // 待辦內容不帶進預覽（`preview_settings`），也讀不到卡片上的計時、紀錄與鬧鐘：
+        // 預覽永遠沒有真實內容
+        ("com.deskkit.focus" | "com.deskkit.timer" | "com.deskkit.alarm", _) => true,
         ("com.deskkit.media", "now-playing") => {
             t.media.as_ref().is_none_or(|m| m.title.trim().is_empty())
         }
@@ -99,15 +99,10 @@ pub fn needs_sample(
             !((on("include_host_battery") && battery()) || (on("show_wireless") && wireless() > 0))
         }
         ("com.deskkit.power", "single-device") => {
-            // 指定了名稱時由小工具說明有沒有找到
-            let named = !wire("device_keyword").trim().is_empty();
-            let slot = |n: usize| wireless() >= n;
+            // 指定的那一部不在時由小工具說明；完全沒有裝置時才用示意內容
             !match wire("target_mode") {
-                "host" if !named => battery(),
-                "slot_1" if !named => slot(1),
-                "slot_2" if !named => slot(2),
-                "slot_3" if !named => slot(3),
-                _ => battery() || slot(1),
+                "host" => battery(),
+                _ => battery() || wireless() > 0,
             }
         }
         ("com.deskkit.system-monitor", "gpu") => {
@@ -174,6 +169,10 @@ impl Sample {
             if let Some(value) = config.get_mut(key) {
                 value.clear();
             }
+        }
+        // 指定的無線裝置不會在示意內容裡
+        if let Some(value) = config.get_mut("target_mode").filter(|v| *v != "host") {
+            value.clear();
         }
         let mut set = |key: &str, value: &str| {
             config.insert(key.to_string(), value.to_string());
@@ -415,9 +414,9 @@ mod tests {
             ),
             (("time", "calendar", "show_events"), &[("false", false)]),
             (("time", "clock", ""), &[("", false)]),
-            (("focus", "todo", ""), &[("", true)]),
+            (("focus", "", ""), &[("", true)]),
             (("alarm", "", ""), &[("", true)]),
-            (("timer", "pomodoro", ""), &[("", false)]),
+            (("timer", "pomodoro", ""), &[("", true)]),
             (
                 ("launcher", "", "item_1"),
                 &[(" ", true), ("GitHub | https://github.com", false)],

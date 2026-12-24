@@ -2,8 +2,8 @@
 
 use deskkit_common::WirelessDeviceKind::Mouse;
 
-use super::{Model, Style as Odm, level, listen, models, public};
-use crate::link::{Link, LinkResult};
+use super::{Model, Style as Odm, level, models, public};
+use crate::link::{Link, LinkResult, latest, wait_for};
 use crate::reading::{Reading, State};
 use crate::registry::{Entry, Scene, Spot, Text, exactly};
 
@@ -17,11 +17,45 @@ pub enum Style {
     G3Cable,
     /// 型號代碼 00、01，電量以十分位回報
     Tenths,
+    /// ARDOR GAMING Fury V2：只有幾個固定的代碼
+    FuryV2,
+}
+
+/// 剛連上的第一份可能是假的 100%：沒有先前的讀數時，要收到兩份相同才採用。
+#[derive(Default)]
+struct Watch {
+    last: Option<State>,
+    repeated: bool,
+}
+
+impl Watch {
+    fn accept(&mut self, r: &[u8], style: Style) -> Option<State> {
+        let state = push(r, style)?;
+        self.repeated = self.last.as_ref() == Some(&state);
+        self.last = Some(state.clone());
+        Some(state)
+    }
+
+    fn doubtful(&self) -> bool {
+        let full = matches!(&self.last, Some(State::Level(r)) if r.percent == Some(100));
+        full && !self.repeated
+    }
 }
 
 pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<State> {
     let window = if style == Style::Usual { 2_300 } else { 4_500 };
-    listen(link, scene, window, |r| push(r, style))
+    let mut watch = Watch::default();
+    let mut state = latest(link, |r| watch.accept(r, style))?;
+    if state.is_none() && scene.fresh {
+        state = wait_for(link, window, |r| watch.accept(r, style))?;
+    }
+    if scene.last.is_none() && watch.doubtful() {
+        state = wait_for(link, window, |r| watch.accept(r, style))?;
+        if watch.doubtful() {
+            state = None;
+        }
+    }
+    Ok(state.unwrap_or(State::Silent))
 }
 
 /// 型號代碼的品牌與名稱；接收器可能換配別的型號，每份報告都重新判斷。
@@ -47,6 +81,14 @@ const fn model(code: u8) -> Option<&'static str> {
         0x95 => "Inphic IN9 Pro",
         0x98 => "Inphic IN10R",
         0x99 => "Inphic INX",
+        0x02 => "Xenta X8 SE",
+        0x06 => "Xenta X8 Plus",
+        0x08 => "Xenta X8 Pro",
+        0x24 => "Xenta V6",
+        0x30 | 0x3D | 0x50 => "Xenta M900 Pro",
+        0xE5 => "Xenta V3 Pro",
+        0x47 => "IO Nova SE",
+        0xB3 => "Press Play Atlas",
         _ => return None,
     })
 }
@@ -58,6 +100,14 @@ fn push(r: &[u8], style: Style) -> Option<State> {
     if style == Style::Tenths {
         return (code <= 1 && mark == 0x40 && (1..=10).contains(&value))
             .then(|| State::of(Reading::percent(value * 10).estimated()));
+    }
+    if style == Style::FuryV2 {
+        let percent = match (code, value) {
+            (0, 0x33) => 50,
+            (0, 0x73) => 75,
+            _ => return None,
+        };
+        return Some(State::of(Reading::percent(percent).estimated()));
     }
     let name = model(code).map(str::to_string);
     let named = |reading: Reading| {
@@ -83,9 +133,9 @@ fn push(r: &[u8], style: Style) -> Option<State> {
     }
     let percent = match (code, value) {
         _ if full => 100,
+        (0x85 | 0xB3, 1..=10) => value * 10,
         // 沒有字串佐證的 00、01 可能是以十分位回報的型號
-        (0x00 | 0x01, _) => return None,
-        (0x85, 1..=10) => value * 10,
+        (0x00 | 0x01 | 0xB3, _) => return None,
         _ => value,
     };
     match level(percent, Some(charging)) {
@@ -111,6 +161,10 @@ pub fn entries() -> Vec<Entry> {
     all.extend(models(make(Style::Slow, spot), RECEIVER));
     let cable = make(Style::G3Cable, spot.mi(2)).text(Text::Product("G3PRO Mouse"));
     all.extend(models(cable, G3));
+    all.extend(models(
+        make(Style::FuryV2, spot).text(Text::Has(&["Fury V2"])),
+        &[("ARDOR GAMING", "Fury V2", &[0x1D57_FA60], &[])],
+    ));
     for name in ["GM3323D", "GM3324D Pro"] {
         let list: &[Model] = &[("", name, &[0x1D57_FA60], &[])];
         all.extend(models(
@@ -146,14 +200,41 @@ mod tests {
                 "Attack Shark X3 Max",
             ),
             ([3, 0x42, 0x40, 2, 0], 100, Some(true), "Inphic IN9"),
+            ([3, 0x3D, 0x40, 1, 0x57], 87, Some(false), "Xenta M900 Pro"),
+            ([3, 0xB3, 0x40, 1, 4], 40, Some(false), "Press Play Atlas"),
         ] {
-            let mut link = Script::new().queued(&report);
+            let mut link = Script::new().queued(&report).queued(&report);
             let reading = only(read_as(0x1D57, 0xFA60, &mut link));
             assert_eq!(reading.percent, Some(percent));
             assert_eq!(reading.charging, charging);
             assert_eq!(reading.name.as_deref(), Some(name));
             assert_eq!(link.sent().len(), 0);
         }
+    }
+
+    #[test]
+    fn a_lone_full_report_after_connecting_is_not_believed() {
+        let full = [3, 0x55, 0x40, 1, 100];
+        let real = [3, 0x55, 0x40, 1, 40];
+        let ask = |mut link: Script| state(read_as(0x1D57, 0xFA60, &mut link));
+        assert_eq!(ask(Script::new().queued(&full)), State::Silent);
+        let State::Level(later) = ask(Script::new().queued(&full).arriving(&real)) else {
+            unreachable!()
+        };
+        assert_eq!(later.percent, Some(40));
+        let State::Level(twice) = ask(Script::new().queued(&full).arriving(&full)) else {
+            unreachable!()
+        };
+        assert_eq!(twice.percent, Some(100));
+    }
+
+    #[test]
+    fn fury_v2_has_known_values_only() {
+        assert_eq!(
+            push(&[3, 0, 0x40, 1, 0x73], Style::FuryV2),
+            Some(State::of(Reading::percent(75).estimated()))
+        );
+        assert_eq!(push(&[3, 0, 0x40, 1, 0x40], Style::FuryV2), None);
     }
 
     #[test]
@@ -179,7 +260,7 @@ mod tests {
         let mut link = Script::new().queued(&[3, 0x0E, 0x40, 3, 50]);
         let reading = only(read_as(0x1D57, 0x212C, &mut link));
         assert_eq!((reading.percent, reading.charging), (None, Some(true)));
-        let gm = crate::testing::entry(0x1D57, 0xFA60, 1);
+        let gm = crate::testing::entry(0x1D57, 0xFA60, 2);
         let mut link = Script::new().queued(&[3, 0, 0x40, 1, 7]);
         let reading = only(read_entry(gm, crate::Bus::Usb, &[], &mut link));
         assert_eq!(reading.percent, Some(70));

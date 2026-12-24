@@ -145,10 +145,15 @@ fn blackshark_2020(report: &[u8]) -> State {
     if millivolts == 0 && percent == 0 {
         return State::Away;
     }
-    State::of(Reading::percent(percent).charging(Some(matches!(state, 0x06 | 0x09))))
+    // 剛插上充電時百分比會跳到約 80：充電中不顯示數字
+    State::of(if matches!(state, 0x06 | 0x09) {
+        Reading::unknown_level(Some(true))
+    } else {
+        Reading::percent(percent).charging(Some(false))
+    })
 }
 
-fn headset_request(id: u8, by: By, what: u8) -> [u8; 64] {
+pub(crate) fn headset_request(id: u8, by: By, what: u8) -> [u8; 64] {
     let mut report = [0; 64];
     report[0] = 0x02;
     report[2] = id;
@@ -366,6 +371,8 @@ pub fn entries() -> Vec<Entry> {
             Place::One(spot),
         )
         .observed()
+        // 每幾秒問一次會讓 2.4 GHz 斷線
+        .rest(5)
     };
     let talk = |number| {
         Spot::exact(0xFF14, 0x0001)
@@ -388,6 +395,7 @@ pub fn entries() -> Vec<Entry> {
     all.extend([
         Entry {
             evidence: deskkit_common::BatteryEvidence::Independent,
+            rest_mins: 0,
             ..headset(
                 0x1014,
                 "BlackShark V2 Pro（PlayStation）",
@@ -400,6 +408,13 @@ pub fn entries() -> Vec<Entry> {
             "BlackShark V2 Pro (2020)",
             Style::BlackShark2020,
             Spot::exact(0xFF00, 0x0001).feat(0xFF, Some((64, 64))),
+        ),
+        // 2022 年款是別的產品 ID，需要切換模式，仍不列入
+        headset(
+            0x0536,
+            "Barracuda X (2021)",
+            Style::BlackShark2020,
+            Spot::exact(0xFF00, 0x0001).mi(3).feat(0xFF, Some((64, 64))),
         ),
         headset(0x0565, "BlackShark V2 HyperSpeed", hyperspeed, talk(3)),
         headset(0x0588, "Kraken Kitty V3 Pro", kitty(By::Radio), talk(5)),
@@ -516,7 +531,13 @@ mod tests {
         ];
         assert_eq!(
             blackshark_2020(&report),
-            State::Level(Reading::percent(85).charging(Some(true)))
+            State::Level(Reading::unknown_level(Some(true)))
+        );
+        let mut playing = report;
+        playing[11] = 0x03;
+        assert_eq!(
+            blackshark_2020(&playing),
+            State::Level(Reading::percent(85).charging(Some(false)))
         );
         let mut off = report;
         off[12..].fill(0);

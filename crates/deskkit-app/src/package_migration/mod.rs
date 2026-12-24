@@ -34,7 +34,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use deskkit_common::atomic_file::sibling_with_suffix;
 use deskkit_common::family::migration::{
-    KeyMigration, LEGACY_MIGRATION_MAP, MigrationPlan, StoredConfig, renamed_legacy,
+    KeyMigration, KeyRule, LEGACY_MIGRATION_MAP, MODE_SPLITS, MigrationPlan, StoredConfig,
+    mode_split, split_source,
 };
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{PackageRegistry, PackageSource};
@@ -68,6 +69,12 @@ const PARTIAL_SUFFIX: &str = ".partial";
 const BACKUP_MANIFEST: &str = "backup-files.json";
 const BACKUP_README: &str = "還原說明.txt";
 const BACKUP_SKIPPED: &str = "未備份的項目.txt";
+/// 小工具資料的檔名，以及待辦內容在資料與設定中的鍵
+const KV_FILE: &str = "kv.json";
+const NOTES_KV_KEY: &str = "notes_v1";
+const NOTES_CONFIG_KEY: &str = "notes_raw";
+/// 番茄鐘搬走後，留在原處的卡片的模式
+const STAYING_MODE: &str = "todo";
 const JOURNAL_DIR: &str = "package-migration";
 pub const JOURNAL_FILE: &str = "package-migration/journal.json";
 const JOURNAL_VERSION: u32 = 1;
@@ -93,6 +100,12 @@ struct Journal {
     owns_backup: bool,
     /// 舊鍵 → 新鍵
     keys: KeyMap,
+    /// 舊鍵留在版面上、只有情境改用新鍵的實例（新鍵是一份副本）
+    #[serde(default)]
+    scenes_only: BTreeSet<String>,
+    /// 搬走之後舊鍵還要留著的實例（藏著待辦，或別的情境仍用到）
+    #[serde(default)]
+    kept: BTreeSet<String>,
     /// 整併前就在新鍵底下的提醒（以前留下的，捨棄）
     #[serde(default)]
     stale: Vec<Reminder>,
@@ -104,6 +117,18 @@ struct Journal {
     created: Vec<FileRecord>,
     /// 之後要刪除的舊檔案
     old: Vec<FileRecord>,
+}
+
+impl Journal {
+    /// 桌面上的實例換鍵對照（不含只有情境換鍵的）：提醒與版面以它為準。
+    fn moved_keys(&self) -> KeyMap {
+        let moved = |(old, _): &(&String, &String)| !self.scenes_only.contains(*old);
+        self.keys
+            .iter()
+            .filter(moved)
+            .map(|(old, new)| (old.clone(), new.clone()))
+            .collect()
+    }
 }
 
 /// 執行條件。
@@ -223,6 +248,17 @@ pub fn held_packages(registry: &PackageRegistry) -> Held {
                     .is_some_and(|pkg| pkg.source == PackageSource::UserInstalled)
         })
         .map(|legacy| legacy.legacy_id.to_string())
+        .chain(
+            MODE_SPLITS
+                .iter()
+                .filter(|split| {
+                    registry.get(split.to_package).is_none()
+                        || registry
+                            .get(split.from_package)
+                            .is_some_and(|pkg| pkg.source == PackageSource::UserInstalled)
+                })
+                .map(|split| split.from_package.to_string()),
+        )
         .collect();
     Held {
         packages,
@@ -240,9 +276,12 @@ pub fn rename_pending_notifications(data_dir: &Path, raw: &str) -> Option<String
         hook: &|_| Ok(()),
     };
     match status_of(&disk, &journal, &layout) {
-        Ok(Status::Committed | Status::Inferred) => {
-            transform::migrate_notifications(raw, &journal.keys, &journal.stale, &journal.held)
-        }
+        Ok(Status::Committed | Status::Inferred) => transform::migrate_notifications(
+            raw,
+            &journal.moved_keys(),
+            &journal.stale,
+            &journal.held,
+        ),
         _ => None,
     }
 }
@@ -352,6 +391,8 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
         backup: backup.rel.clone(),
         owns_backup: backup.fresh,
         keys: work.keys,
+        scenes_only: work.scenes_only,
+        kept: work.kept,
         stale: work.stale,
         held,
         retained: work.layout.retained_instances.clone(),
@@ -522,11 +563,7 @@ fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// 改寫匯入的版面檔中的舊套件（見 [`transform::migrate_imported`]）。`in_use` 為桌面與情境用到的鍵。
 pub fn migrate_imported(content: &mut SceneContent, data_dir: &Path, in_use: &[String]) {
-    if !content
-        .instances
-        .iter()
-        .any(|inst| renamed_legacy(&inst.key).is_some())
-    {
+    if !transform::needs_migration(content) {
         return;
     }
     let mut keys = scan_disk(data_dir).unwrap_or_default().present;
@@ -603,7 +640,7 @@ fn journal_paths_are_safe(journal: &Journal) -> bool {
         && journal
             .keys
             .iter()
-            .all(|(old, new)| renamed_legacy(old).is_some() && InstanceKey::parse(new).is_some())
+            .all(|(old, new)| KeyRule::of_moved(old).is_some() && InstanceKey::parse(new).is_some())
 }
 
 /// 版面用到的所有實例鍵（不含只記了尺寸的）。
@@ -647,7 +684,7 @@ fn status_of(disk: &Disk<'_>, journal: &Journal, layout: &PersistedLayout) -> Re
         && !layout
             .enabled_widgets
             .iter()
-            .any(|key| journal.keys.contains_key(key));
+            .any(|key| journal.keys.contains_key(key) && !journal.scenes_only.contains(key));
     if !looks_migrated {
         return Ok(Status::NotCommitted);
     }
@@ -680,6 +717,8 @@ struct NewFile {
 struct Work {
     id: String,
     keys: KeyMap,
+    scenes_only: BTreeSet<String>,
+    kept: BTreeSet<String>,
     stale: Vec<Reminder>,
     layout: PersistedLayout,
     layout_bytes: Vec<u8>,
@@ -750,7 +789,65 @@ fn scan_disk(root: &Path) -> Result<DiskKeys> {
             }
         }
     }
+    for key in &keys.live {
+        // 讀不到的設定下次啟動再判斷；在那之前照待辦顯示，內容不變
+        if split_config_of(root, key).is_some() {
+            keys.split.insert(key.clone());
+            if has_todos(root, key) {
+                keys.hidden_todos.insert(key.clone());
+            }
+        }
+    }
     Ok(keys)
+}
+
+/// 設定檔目前是要分出去的模式時的內容。
+fn split_config_of(root: &Path, key: &str) -> Option<StoredConfig> {
+    split_source(key)?;
+    match read_stored_config(&root.join(CONFIGS_DIR), key) {
+        Ok(StoredConfigFile::Readable(config)) => {
+            let mode = config.values.get(MODE_CONFIG_KEY).map(String::as_str);
+            mode_split(key, mode).map(|_| config)
+        }
+        _ => None,
+    }
+}
+
+/// 這張卡片存有待辦內容：小工具資料的 `notes_v1`，或更早的設定 `notes_raw`。資料讀不懂時當作有，
+/// 寧可多留一份。
+fn has_todos(root: &Path, key: &str) -> bool {
+    let filled = |text: &str| !text.trim().is_empty();
+    if let Ok(StoredConfigFile::Readable(config)) = read_stored_config(&root.join(CONFIGS_DIR), key)
+    {
+        let notes = config.values.get(NOTES_CONFIG_KEY);
+        if notes.is_some_and(|raw| filled(raw)) {
+            return true;
+        }
+    }
+    let path = root.join(WIDGET_DATA_DIR).join(key).join(KV_FILE);
+    match read_optional(&path) {
+        Ok(None) => false,
+        Ok(Some(raw)) => serde_json::from_slice::<BTreeMap<String, String>>(&raw)
+            .map_or(true, |kv| {
+                kv.get(NOTES_KV_KEY).is_some_and(|raw| filled(raw))
+            }),
+        Err(_) => true,
+    }
+}
+
+/// 留在原處的舊實例改回待辦：否則下次啟動會再被當成要搬走的番茄鐘。
+fn stay_as_todo(disk: &Disk<'_>, key: &str) -> Result<()> {
+    let Some(mut config) = split_config_of(disk.root, key) else {
+        return Ok(());
+    };
+    config
+        .values
+        .insert(MODE_CONFIG_KEY.to_string(), STAYING_MODE.to_string());
+    let bytes = stored_config_bytes(&config)?;
+    for suffix in [".toml.bak", ".toml"] {
+        disk.write(&format!("{CONFIGS_DIR}/{key}{suffix}"), &bytes)?;
+    }
+    Ok(())
 }
 
 /// 目前會被載入的情境檔（主檔優先，其次備份）。
@@ -794,6 +891,42 @@ fn plan_readable(
     };
     waiting.sort_by(|a, b| a.key.cmp(&b.key));
     (plan, files)
+}
+
+/// 換鍵計畫的各種對照（意義見 [`Journal`]）。
+struct KeySets {
+    keys: KeyMap,
+    /// 桌面上的實例（不含只有情境換鍵的）
+    moved: KeyMap,
+    scenes_only: BTreeSet<String>,
+    kept: BTreeSet<String>,
+}
+
+fn key_sets(plan: &MigrationPlan, scenes: &SceneFile, disk: &DiskKeys) -> KeySets {
+    let pairs = |plan: &MigrationPlan| -> KeyMap {
+        plan.entries
+            .iter()
+            .map(|e| (e.old_key.clone(), e.new_key.clone()))
+            .collect()
+    };
+    let (keys, moved) = (pairs(plan), pairs(&plan.for_layout()));
+    let scenes_only = keys
+        .keys()
+        .filter(|key| !moved.contains_key(*key))
+        .cloned()
+        .collect();
+    let staying = transform::scene_keys_staying(scenes);
+    let kept = moved
+        .keys()
+        .filter(|key| disk.hidden_todos.contains(*key) || staying.contains(key.as_str()))
+        .cloned()
+        .collect();
+    KeySets {
+        keys,
+        moved,
+        scenes_only,
+        kept,
+    }
 }
 
 /// 計算整併後的一切內容；沒有舊資料時為 `None`。只讀取，不改動磁碟。
@@ -841,18 +974,19 @@ fn prepare(
             }
         }
     }
-    let keys: KeyMap = plan
-        .entries
-        .iter()
-        .map(|e| (e.old_key.clone(), e.new_key.clone()))
-        .collect();
+    let KeySets {
+        keys,
+        moved,
+        scenes_only,
+        kept,
+    } = key_sets(&plan, &scenes, &keys_on_disk);
     let notifications = read_notifications(root)?;
     let stale = notifications
         .as_deref()
-        .map(|raw| transform::stale_reminders(raw, &keys))
+        .map(|raw| transform::stale_reminders(raw, &moved))
         .unwrap_or_default();
     let notifications_change = notifications
-        .is_some_and(|raw| transform::migrate_notifications(&raw, &keys, &stale, held).is_some());
+        .is_some_and(|raw| transform::migrate_notifications(&raw, &moved, &stale, held).is_some());
     if plan.is_noop()
         && summary.credentials == 0
         && !notifications_change
@@ -868,7 +1002,8 @@ fn prepare(
     }
 
     let id = migration_id(layout, options.now)?;
-    let new_layout = transform::migrate_layout(layout, &plan, held, &id);
+    let new_layout =
+        transform::migrate_layout(layout, &plan, held, &keys_on_disk.hidden_todos, &id);
     let layout_bytes = serialize_layout(&new_layout)
         .context("整併後的版面無法序列化")?
         .into_bytes();
@@ -887,13 +1022,15 @@ fn prepare(
         .map(|e| MovedInstance {
             old_key: e.old_key.clone(),
             new_key: e.new_key.clone(),
-            mode: e.legacy.mode,
+            mode: e.rule.mode(),
             enabled: new_layout.enabled_widgets.contains(&e.new_key),
         })
         .collect();
     Ok(Some(Work {
         id,
         keys,
+        scenes_only,
+        kept,
         stale,
         layout: new_layout,
         layout_bytes,
@@ -968,7 +1105,7 @@ fn collect_instance_files(disk: &Disk<'_>, entry: &KeyMigration, files: &mut Fil
             StoredConfig::default()
         }
     };
-    entry.legacy.migrate_config(&mut config);
+    entry.rule.migrate_config(&mut config);
     let bytes =
         stored_config_bytes(&config).with_context(|| format!("{old_key} 的設定無法寫成新格式"))?;
     // 備份也寫一份：主檔之後損毀時仍有完整的內容可還原
@@ -1009,7 +1146,10 @@ fn collect_instance_files(disk: &Disk<'_>, entry: &KeyMigration, files: &mut Fil
         old.push(FileRecord { rel, sha256 });
     }
     files.created.append(&mut created);
-    files.old.append(&mut old);
+    // 舊鍵仍在桌面上使用的，舊檔案不刪
+    if !entry.scenes_only {
+        files.old.append(&mut old);
+    }
     files.warnings.append(&mut warnings);
     Ok(())
 }
@@ -1374,13 +1514,23 @@ fn finish(disk: &Disk<'_>, journal: &Journal, now: SystemTime) -> Result<()> {
         Box::new(|| finish_scenes(disk, journal, SCENE_FILES[0])),
         Box::new(|| finish_scenes(disk, journal, SCENE_FILES[1])),
         Box::new(|| finish_layout(disk, journal, now)),
+        Box::new(|| {
+            let steps = journal.kept.iter().map(|key| {
+                Box::new(move || stay_as_todo(disk, key)) as Box<dyn FnOnce() -> Result<()>>
+            });
+            run_all(steps)
+        }),
     ])
 }
 
 fn finish_notifications(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
     if let Some(raw) = read_notifications(disk.root)? {
-        let migrated =
-            transform::migrate_notifications(&raw, &journal.keys, &journal.stale, &journal.held);
+        let migrated = transform::migrate_notifications(
+            &raw,
+            &journal.moved_keys(),
+            &journal.stale,
+            &journal.held,
+        );
         if let Some(text) = migrated {
             disk.write(NOTIFICATIONS_FILE, text.as_bytes())?;
         }
@@ -1453,11 +1603,20 @@ fn clean_up(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
         journal.old.iter().map(|f| (f.rel.as_str(), f)).collect();
     let mut errors = Vec::new();
     for (old_key, new_key) in &journal.keys {
+        // 舊鍵所屬的套件還在使用：留著的、之後又放回桌面的，或存有待辦內容的都不刪
+        let stays = split_source(old_key).is_some()
+            && (journal.scenes_only.contains(old_key)
+                || journal.kept.contains(old_key)
+                || used.contains(old_key.as_str())
+                || has_todos(disk.root, old_key));
         let retired = (|| {
             let primary = package_of(new_key) == new_key;
             // 使用者之後明確刪掉的額外實例不補寫
             if primary || used.contains(new_key.as_str()) {
                 restore_missing_copies(disk, journal, old_key, new_key)?;
+            }
+            if stays {
+                return stay_as_todo(disk, old_key);
             }
             for record in journal.old.iter().filter(|r| belongs_to(&r.rel, old_key)) {
                 disk.ensure_backed_up(record, &journal.backup)?;
@@ -1536,8 +1695,8 @@ fn original_of(
             StoredConfigFile::Readable(config) => config,
             _ => StoredConfig::default(),
         };
-        if let Some(legacy) = renamed_legacy(old_key) {
-            legacy.migrate_config(&mut config);
+        if let Some(rule) = KeyRule::of_moved(old_key) {
+            rule.migrate_config(&mut config);
         }
         let bytes = stored_config_bytes(&config)?;
         if sha256_hex(&bytes) == record.sha256 {

@@ -454,7 +454,10 @@ pub(super) fn inks_used(
     used
 }
 
-fn target(gpu: &SharedGpuDevice, packet: &RenderPacket) -> Result<ID2D1Bitmap1, RenderError> {
+pub(super) fn target(
+    gpu: &SharedGpuDevice,
+    packet: &RenderPacket,
+) -> Result<ID2D1Bitmap1, RenderError> {
     let scale = packet.dpi_scale.max(0.5);
     let outset = packet.outset_dip.max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

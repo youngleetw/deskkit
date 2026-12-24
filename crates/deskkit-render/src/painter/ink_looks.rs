@@ -93,6 +93,24 @@ fn inked(p: &DrawPrimitive) -> Box4 {
             }
             out[2] = out[0] + width;
         }
+        // 按鈕只看中間的文字或圖示，外圍是自己的底色
+        PrimitiveKind::Button { label, icon, .. } => {
+            let width = if label.is_empty() {
+                16.0
+            } else {
+                let icon = if icon.is_some() { 20.0 } else { 0.0 };
+                text_width(label, 12.0) + icon
+            }
+            .min(p.width);
+            let height = 16.0_f32.min(p.height);
+            let (x, y) = (p.x + p.width * 0.5, p.y + p.height * 0.5);
+            out = [
+                x - width * 0.5,
+                y - height * 0.5,
+                x + width * 0.5,
+                y + height * 0.5,
+            ];
+        }
         // 圓環的文字只在正中央
         PrimitiveKind::RingGauge { value_text, .. }
         | PrimitiveKind::ArcGauge { value_text, .. }

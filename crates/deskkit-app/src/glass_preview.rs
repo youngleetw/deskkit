@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
 use deskkit_render::{OffscreenRenderer, RenderPacket, SharedGpuDevice, WallpaperBlurCache};
 use deskkit_runtime::ComponentFrameContext;
@@ -31,8 +31,8 @@ type Placed = (
     (f32, f32),
 );
 
-/// 前六張排成一個畫面，其餘排成另外兩個畫面（位置互相重疊，各自疊圖）。
-const CARDS: [Placed; 16] = [
+/// 前六張排成一個畫面，其餘排成其他幾個畫面（位置互相重疊，各自疊圖）。
+const CARDS: [Placed; 26] = [
     (
         "com.deskkit.weather",
         &[],
@@ -129,6 +129,66 @@ const CARDS: [Placed; 16] = [
         WidgetSize::Large4x4,
         (380.0, 440.0),
     ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "timer")],
+        WidgetSize::Medium4x2,
+        (40.0, 592.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "pomodoro")],
+        WidgetSize::Large4x4,
+        (752.0, 224.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "pomodoro")],
+        WidgetSize::Tall2x4,
+        (1104.0, 224.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "stopwatch")],
+        WidgetSize::Large4x4,
+        (400.0, 224.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[("mode", "timer")],
+        WidgetSize::XLarge6x4,
+        (400.0, 440.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[("sample", "empty")],
+        WidgetSize::Large4x4,
+        (40.0, 40.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[("sample", "empty")],
+        WidgetSize::Large4x4,
+        (400.0, 300.0),
+    ),
+    (
+        "com.deskkit.timer",
+        &[],
+        WidgetSize::Large4x4,
+        (760.0, 40.0),
+    ),
+    (
+        "com.deskkit.power",
+        &[],
+        WidgetSize::Large4x4,
+        (760.0, 420.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[("sample", "empty")],
+        WidgetSize::Medium4x2,
+        (400.0, 40.0),
+    ),
 ];
 
 #[allow(clippy::too_many_lines)]
@@ -158,17 +218,21 @@ pub fn run(
     let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
     let mut index = String::new();
     for (n, (id, config, size, (x, y))) in CARDS.iter().enumerate() {
-        let pkg = registry.get(id).with_context(|| format!("沒有 {id}"))?;
+        let Some(pkg) = registry.get(id) else {
+            println!("[GLASS] 沒有 {id}，略過");
+            continue;
+        };
         let (mut sandbox, mut values): (_, BTreeMap<String, String>) =
             crate::load_preview_sandbox(&host, pkg, &defaults)?;
         for (key, value) in *config {
             values.insert((*key).to_string(), (*value).to_string());
         }
         sandbox.on_config_changed(&crate::serialize_config_kv(&values))?;
-        // 鬧鐘用稽核的「七個鬧鐘」：有開有關，重複的日子各不相同
+        // 鬧鐘用稽核的狀態，預設是「七個鬧鐘」：有開有關，重複的日子各不相同
+        let wanted = values.remove("sample").unwrap_or_else(|| "seven".into());
         let alarms = crate::audit_samples::samples_for(id)
             .into_iter()
-            .find(|sample| sample.name == "seven");
+            .find(|sample| sample.name == wanted);
         let now_ms = alarms.as_ref().map_or(DEMO_NOW_MS, |sample| sample.now_ms);
         if let Some(sample) = alarms {
             sample.apply(&mut sandbox, &values)?;

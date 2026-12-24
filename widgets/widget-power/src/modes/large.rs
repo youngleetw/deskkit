@@ -1,6 +1,6 @@
 //! 2×4、4×4 與 6×4 的卡面：主要電量之外，另有走勢、細節與其他裝置各自成區。
 //!
-//! 圓環與大數字不隨卡片放大，多出來的面積用來放更多資訊；沒有資料的區塊整區不畫，由其他區塊使用空間。
+//! 多出來的面積用來放更多資訊；沒有資料的區塊整區不畫，由其他區塊使用空間。
 
 #![forbid(unsafe_code)]
 
@@ -28,14 +28,27 @@ const CELL_DIP: f32 = 40.0;
 const ROOMY_DIP: f32 = 41.0;
 /// 區塊標題的高度 (DIP)。
 const HEADING_DIP: f32 = 19.0;
+/// 右欄其他裝置之間的留白 (DIP)：完整的區塊與兩行的裝置列。
+const BLOCK_GAP_DIP: f32 = 4.0;
+const ROW_GAP_DIP: f32 = 1.5;
 /// 分隔線連同上下留白的高度 (DIP)。
 const RULE_DIP: f32 = 2.0 * RULE_GAP_DIP + 1.0;
 /// 走勢圖連同標題的高度 (DIP)。
 const CHART_DIP: f32 = HEADING_DIP + 44.0;
 /// 標題列連同下方留白之後剩下的高度 (DIP)。
 const BODY_DIP: f32 = 304.0 - 18.0 - CARD_GAP_TIGHT_DIP;
-/// 單一裝置主要電量區的高度 (DIP)：約為卡片的四分之一，不隨卡片放大。
+/// 單一裝置主要電量區的高度 (DIP)：約為卡片的四分之一。
 const HERO_DIP: f32 = 80.0;
+/// 4×4 還沒有走勢時，圓環最大可以用到的高度 (DIP)。
+const HERO_MAX_DIP: f32 = 124.0;
+/// 6×4 單一裝置左欄的圓環 (DIP)；有沒有走勢都一樣大。
+const COLUMN_RING_DIP: f32 = 150.0;
+/// 條列區塊的高度 (DIP)：名稱、電量條與狀態。
+const BLOCK_DIP: f32 = 62.0;
+/// 左、右、盒三欄電量條的高度 (DIP)。
+const PARTS_DIP: f32 = 28.0;
+/// 6×4 左欄清單的寬度 (DIP)。
+const LIST_DIP: f32 = 272.0;
 /// 6×4 分欄的左右間距 (DIP)。
 const COLUMN_GAP_DIP: f32 = 16.0;
 
@@ -310,37 +323,46 @@ fn lines(facts: Vec<Fact>, columns: usize, rows: usize) -> UiNode {
     grid_rows(nodes.collect(), columns, 20.0, 3.0)
 }
 
+/// 一行一項的細節，把 `height_dip` 用到正常的行距為止。
+fn airy_lines(facts: Vec<Fact>, height_dip: f32) -> UiNode {
+    let nodes: Vec<UiNode> = facts.into_iter().map(Fact::line).collect();
+    let count = row_count(nodes.len()).max(1.0);
+    let extra = (height_dip / count - LINE_DIP).clamp(0.0, 7.0);
+    column(3.0 + extra, nodes)
+}
+
 /// 還放得下幾列；至少 0、至多 `count`。
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn rows_in(height_dip: f32, row_dip: f32, count: usize) -> usize {
     ((height_dip / row_dip).max(0.0) as usize).min(count)
 }
 
-/// 主要狀態與一兩行補充；`with_parts` 時耳機各部位的電量也放在這裡。
-fn summary(data: &PowerData, dev: &Device, align_right: bool, with_parts: bool) -> UiNode {
-    let color = if data.is_low(dev) {
+/// 主要狀態的顏色。
+fn state_color(data: &PowerData, dev: &Device) -> SemanticColor {
+    if data.is_low(dev) {
         SemanticColor::Danger
     } else {
         SemanticColor::Primary
-    };
-    let mut texts = vec![label(data.state(dev), 17.0, 600, color)];
-    if let Some(host) = dev.host {
-        texts.extend(
-            host.remaining_mins
-                .filter(|_| !dev.charging)
-                .map(|mins| format!("剩餘 {}", duration_text(mins)))
-                .map(|text| label(text, FONT_BODY_MIN_DIP, 500, SemanticColor::Secondary)),
-        );
-    } else if let Some(parts) = data.parts_row(dev).filter(|_| with_parts) {
-        texts.push(parts);
-    } else {
-        texts.push(label(
-            dev.kind,
-            FONT_BODY_MIN_DIP,
-            500,
-            SemanticColor::Secondary,
-        ));
     }
+}
+
+/// 狀態下方的一行：本機的剩餘時間，其他裝置為類型。
+fn state_note(dev: &Device) -> Option<String> {
+    match dev.host {
+        Some(host) => host
+            .remaining_mins
+            .filter(|_| !dev.charging)
+            .map(|mins| format!("剩餘 {}", duration_text(mins))),
+        None => Some(dev.kind.to_string()),
+    }
+}
+
+/// 主要狀態與一行補充。
+fn summary(data: &PowerData, dev: &Device, align_right: bool) -> UiNode {
+    let mut texts = vec![label(data.state(dev), 17.0, 600, state_color(data, dev))];
+    texts.extend(
+        state_note(dev).map(|text| label(text, FONT_BODY_MIN_DIP, 500, SemanticColor::Secondary)),
+    );
     if align_right {
         texts = texts
             .into_iter()
@@ -353,15 +375,62 @@ fn summary(data: &PowerData, dev: &Device, align_right: bool, with_parts: bool) 
     column(2.0, texts)
 }
 
-/// 圓環與狀態並排。
-fn ring_summary(data: &PowerData, dev: &Device, ring_dip: f32, with_parts: bool) -> UiNode {
+/// 圓環與狀態並排；分開回報的耳機在狀態下方列出各部位。
+fn ring_summary(data: &PowerData, dev: &Device, ring_dip: f32) -> UiNode {
+    let info = if dev.parts.is_none() {
+        summary(data, dev, false)
+    } else if ring_dip > HERO_DIP + 10.0 {
+        let mut info = vec![state_line(data, dev, false)];
+        info.extend(data.part_lines(dev));
+        column(3.0, info)
+    } else {
+        let mut info = vec![state_line(data, dev, false)];
+        info.extend(data.parts_row(dev));
+        column(2.0, info)
+    };
+    let value_size = if ring_dip > HERO_DIP + 10.0 {
+        26.0
+    } else {
+        20.0
+    };
     row(
         16.0,
         vec![
-            big_ring(data, dev, 20.0).with_width(ring_dip),
-            summary(data, dev, false, with_parts).with_flex_share(1.0),
+            big_ring(data, dev, value_size).with_width(ring_dip),
+            info.with_flex_share(1.0),
         ],
     )
+}
+
+/// 一行狀態，充電中帶閃電圖示。
+fn state_line(data: &PowerData, dev: &Device, centered: bool) -> UiNode {
+    let mut children = vec![label(data.state(dev), 17.0, 600, state_color(data, dev))];
+    if dev.charging {
+        children.push(bolt(15.0));
+    }
+    children.push(UiNode::Spacer);
+    if centered {
+        children.insert(0, UiNode::Spacer);
+    }
+    row(4.0, children)
+}
+
+/// 整欄寬的大圓環，狀態在下方置中。
+fn column_hero(card: Card, data: &PowerData, dev: &Device) -> Card {
+    let ring = row(0.0, vec![big_ring(data, dev, 34.0)]);
+    let card = card
+        .rings(ring, COLUMN_RING_DIP)
+        .pad(6.0)
+        .fixed(state_line(data, dev, true));
+    match state_note(dev) {
+        Some(text) => card.fixed(label(
+            format!("[center]{text}"),
+            FONT_BODY_MIN_DIP,
+            500,
+            SemanticColor::Secondary,
+        )),
+        None => card,
+    }
 }
 
 /// 大數字在左、狀態在右，下方為電量條。
@@ -370,7 +439,7 @@ fn number_summary(card: Card, data: &PowerData, dev: &Device) -> Card {
     if dev.charging {
         children.push(bolt(20.0));
     }
-    children.push(summary(data, dev, true, false).with_flex_share(1.0));
+    children.push(summary(data, dev, true).with_flex_share(1.0));
     card.fixed(row(6.0, children)).pad(2.0).fixed(data.bar(dev))
 }
 
@@ -505,44 +574,60 @@ pub fn single_large(data: &PowerData, dev: &Device, style: Style) -> Card {
         // 三個部位已經寫在圓環旁邊
         own.drain(..3);
     }
+    let mut left = BODY_DIP - HERO_DIP;
+    if has_trend {
+        left -= RULE_DIP + CHART_DIP;
+    }
+    let (columns, row_dip) = match style {
+        _ if others.is_empty() => (1, LINE_DIP),
+        Style::Ring => (2, LINE_DIP),
+        Style::Bar => (3, CELL_DIP),
+    };
+    // 其他裝置至少留兩列；只有這一部時細節一行一項，完整列出
+    let reserved = if others.is_empty() {
+        0.0
+    } else {
+        RULE_DIP + HEADING_DIP + lines_dip(others.len().min(2))
+    };
+    let count = own.len().div_ceil(columns);
+    let rows = rows_in(left - RULE_DIP - reserved, row_dip, count).max(1);
+    left -= RULE_DIP + row_count(rows) * row_dip;
+
+    // 還沒有走勢時，剩下的高度由圓環使用
+    let list_dip = if others.is_empty() {
+        RULE_DIP + LINE_DIP
+    } else {
+        RULE_DIP + HEADING_DIP + row_count(others.len()) * ROOMY_DIP
+    };
+    let ring_dip = if has_trend {
+        HERO_DIP
+    } else {
+        (HERO_DIP + left - list_dip - 8.0).clamp(HERO_DIP, HERO_MAX_DIP)
+    };
     let card = Card::new(0.0)
         .fixed(refresh_header(data, dev.name.clone(), 304.0))
         .pad(CARD_GAP_TIGHT_DIP);
     let mut card = match style {
-        Style::Ring => card.rings(ring_summary(data, dev, HERO_DIP, true), HERO_DIP),
+        Style::Ring => {
+            left -= ring_dip - HERO_DIP;
+            card.rings(ring_summary(data, dev, ring_dip), ring_dip)
+        }
         Style::Bar => number_summary(card, data, dev),
     };
-    let mut left = BODY_DIP - HERO_DIP;
     if has_trend {
         card = chart_for(rule(card), data, dev, "");
-        left -= RULE_DIP + CHART_DIP;
     }
+    card = rule(card).fixed(match style {
+        Style::Bar if columns > 1 => cells(own, columns, rows),
+        _ => lines(own, columns, rows),
+    });
     if others.is_empty() {
-        // 只有這一部：細節一行一項，完整列出
-        let count = rows_in(left - RULE_DIP, LINE_DIP, own.len());
-        card = rule(card).fixed(lines(own, 1, count));
         if !has_trend {
             card = rule(card).fixed(trend_hint());
         }
         return card.space(CARD_GAP_TIGHT_DIP);
     }
-    let (columns, row_dip) = match style {
-        Style::Ring => (2, LINE_DIP),
-        Style::Bar => (3, CELL_DIP),
-    };
-    // 其他裝置至少留兩列
-    let reserved = RULE_DIP + HEADING_DIP + lines_dip(others.len().min(2));
-    let rows = rows_in(
-        left - RULE_DIP - reserved,
-        row_dip,
-        own.len().div_ceil(columns),
-    )
-    .max(1);
-    card = rule(card).fixed(match style {
-        Style::Ring => lines(own, columns, rows),
-        Style::Bar => cells(own, columns, rows),
-    });
-    left -= 2.0 * RULE_DIP + row_count(rows) * row_dip + HEADING_DIP;
+    left -= RULE_DIP + HEADING_DIP;
     let (shown, list) = other_rows(data, &others, left, style == Style::Bar);
     rule(card)
         .fixed(others_heading(others.len(), shown))
@@ -603,67 +688,100 @@ fn split(card: Card, left: Card, right: Card, left_dip: f32) -> Card {
     )
 }
 
-/// 左欄為這部裝置的狀態與細節，右欄為走勢與其他裝置。
+/// 左欄為大圓環、狀態與最重要的細節，右欄為走勢、其餘細節與其他裝置。
 fn single_columns(card: Card, data: &PowerData, dev: &Device) -> Card {
+    const LEFT_DIP: f32 = 200.0;
     let others = data.others(dev);
     let has_trend = data.history.trend(&dev.name).is_some();
-    let own = hero_facts(data, dev);
-    let hero = Card::new(0.0).rings(ring_summary(data, dev, HERO_DIP, false), HERO_DIP);
-    if others.len() < 2 && !has_trend {
-        // 內容不足以填滿兩欄：左欄只放電量，細節移到右欄並上下置中
-        let count = own.len();
-        let mut right = Card::new(0.0).space(1.0).fixed(lines(own, 1, count));
-        if !others.is_empty() {
-            right = rule(right).fixed(others_heading(1, 1)).pad(4.0);
-            for other in &others {
-                right = right.fixed(detail_block(data, other));
-            }
-        }
-        let right = rule(right).fixed(trend_hint()).space(1.0);
-        return split(card, hero.space(1.0), right, 216.0);
-    }
-    let rows = rows_in(BODY_DIP - HERO_DIP - RULE_DIP, LINE_DIP, own.len());
-    let mut left = rule(hero).fixed(lines(own, 1, rows)).space(20.0);
-    if !has_trend && rows < 7 {
-        left = left.fixed(trend_hint());
-    }
+    let mut own = hero_facts(data, dev);
+    let left = if others.len() < 2 && own.len() < 6 {
+        // 內容不足以讓兩欄都有細節：全部放在右欄，圓環上下置中（與有沒有走勢無關，之後才不會移動）
+        column_hero(Card::new(0.0).space(43.0), data, dev).space(43.0)
+    } else {
+        let more = own.split_off(own.len().min(3));
+        let left = rule(column_hero(Card::new(0.0), data, dev)).fixed(lines(own, 1, 3));
+        own = more;
+        left
+    };
+    // 右欄只有幾行時上下置中，與圓環對齊
+    let sparse = !has_trend && others.is_empty();
 
-    let mut right = Card::new(0.0);
+    let mut right = if sparse {
+        Card::new(0.0).space(100.0)
+    } else {
+        Card::new(0.0)
+    };
     let mut space = BODY_DIP;
     if has_trend {
         right = chart_for(right, data, dev, "");
         space -= CHART_DIP;
+    } else {
+        space -= RULE_DIP + LINE_DIP;
     }
-    if !others.is_empty() {
+    let others_dip = match others.len() {
+        0 => 0.0,
+        1 => RULE_DIP + HEADING_DIP + BLOCK_DIP,
+        // 至少列出三台；細節比裝置先省略
+        n => RULE_DIP + HEADING_DIP + 4.0 + row_count(n.min(3)) * (ROOMY_DIP + ROW_GAP_DIP),
+    };
+    let rows = rows_in(space - others_dip - RULE_DIP, LINE_DIP, own.len());
+    if rows > 0 {
+        own.truncate(rows);
         if has_trend {
             right = rule(right);
             space -= RULE_DIP;
         }
-        space -= HEADING_DIP;
-        let detailed = row_count(others.len()) * 66.0 <= space;
-        let shown = if detailed {
-            others.len()
-        } else {
-            rows_in(space, ROOMY_DIP, others.len()).max(1)
-        };
+    }
+    space -= lines_dip(rows);
+    let blocks = (!others.is_empty()).then(|| {
+        if has_trend || rows > 0 {
+            space -= RULE_DIP;
+        }
+        space -= HEADING_DIP + 4.0;
+        let (shown, dip, nodes) = other_blocks(data, &others, space);
+        space -= dip;
+        (shown, nodes)
+    });
+    if rows > 0 {
+        // 其他裝置排完之後剩下的高度才用來加大行距
+        right = right.fixed(airy_lines(own, lines_dip(rows) + space.max(0.0)));
+    }
+    if let Some((shown, nodes)) = blocks {
+        if has_trend || rows > 0 {
+            right = rule(right);
+        }
         right = right.fixed(others_heading(others.len(), shown)).pad(4.0);
-        let nodes = if detailed {
-            others
-                .iter()
-                .map(|other| detail_block(data, other))
-                .collect()
-        } else {
-            roomy_rows(data, &others[..shown])
-        };
         for (i, node) in nodes.into_iter().enumerate() {
             if i > 0 {
-                right = right.pad(4.0).space(1.0);
+                right = right.pad(ROW_GAP_DIP).space(1.0);
             }
             right = right.fixed(node);
         }
-        right = right.space(1.0);
     }
-    split(card, left, right, 200.0)
+    if !has_trend {
+        right = rule(right).fixed(trend_hint());
+    }
+    if sparse {
+        right = right.space(100.0);
+    }
+    split(card, left, right, LEFT_DIP)
+}
+
+/// 右欄的其他裝置：列出的台數、用掉的高度與內容。高度越多，每一台寫得越完整。
+fn other_blocks(data: &PowerData, others: &[Device], space: f32) -> (usize, f32, Vec<UiNode>) {
+    let blocks = row_count(others.len()) * (BLOCK_DIP + BLOCK_GAP_DIP);
+    if blocks > space {
+        let row_dip = ROOMY_DIP + ROW_GAP_DIP;
+        let shown = rows_in(space + ROW_GAP_DIP, row_dip, others.len()).max(1);
+        let rows = roomy_rows(data, &others[..shown]);
+        return (shown, row_count(shown) * row_dip, rows);
+    }
+    let with_parts = others.iter().filter(|dev| dev.parts.is_some()).count();
+    let parts = row_count(with_parts) * PARTS_DIP;
+    let split_parts = blocks + parts <= space;
+    let block = |dev| detail_block(data, dev, split_parts, true);
+    let used = if split_parts { blocks + parts } else { blocks };
+    (others.len(), used, others.iter().map(block).collect())
 }
 
 /// 上帶為大數字，中帶為整張寬的走勢與細節，下帶為其他裝置。
@@ -694,6 +812,13 @@ fn single_bands(card: Card, data: &PowerData, dev: &Device) -> Card {
         };
     }
     space -= RULE_DIP + HEADING_DIP;
+    if let ([only], true) = (others.as_slice(), space >= BLOCK_DIP) {
+        let split_parts = space >= BLOCK_DIP + PARTS_DIP;
+        return rule(card)
+            .fixed(others_heading(1, 1))
+            .pad(4.0)
+            .fixed(detail_block(data, only, split_parts, true));
+    }
     if !has_trend && row_count(others.len().div_ceil(2)) * ROOMY_DIP <= space {
         return rule(card)
             .fixed(others_heading(others.len(), others.len()))
@@ -706,7 +831,7 @@ fn single_bands(card: Card, data: &PowerData, dev: &Device) -> Card {
         .pad(3.0)
         .fixed(grid_rows(
             device_lines(data, &others[..shown], false),
-            2,
+            others.len().min(2),
             16.0,
             4.0,
         ))
@@ -739,51 +864,82 @@ fn overview_chart(card: Card, data: &PowerData, devices: &[Device]) -> Card {
     }
 }
 
+/// 裝置的類型；`connection` 時接著寫連線方式。
+fn kind_text(dev: &Device, connection: bool) -> String {
+    match dev.kind {
+        _ if dev.host.is_some() => "筆電".to_string(),
+        kind if connection && !dev.protocol.is_empty() => format!("{kind} · {}", dev.protocol),
+        kind => kind.to_string(),
+    }
+}
+
 /// 台數少時的條列區塊：名稱與電量、電量條、類型與狀態。
-fn detail_block(data: &PowerData, dev: &Device) -> UiNode {
-    let kind = if dev.host.is_some() {
-        "筆電"
-    } else {
-        dev.kind
-    };
-    column(
-        0.0,
-        vec![
-            row(
-                8.0,
-                vec![
-                    icon(dev.icon, 20),
-                    device_name(dev).with_flex_share(1.0),
-                    percent_column(data, dev, 17.0, 76.0),
-                ],
-            ),
-            data.bar(dev),
-            row(
-                8.0,
-                vec![
-                    label(
-                        dev.parts_line(180.0).unwrap_or_else(|| kind.to_string()),
-                        FONT_SECONDARY_MIN_DIP,
-                        400,
-                        SemanticColor::Secondary,
-                    )
+///
+/// `split_parts` 時耳機另有左、右、盒三條電量條，否則寫成一行取代類型。
+fn detail_block(data: &PowerData, dev: &Device, split_parts: bool, connection: bool) -> UiNode {
+    let parts = data.part_columns(dev).filter(|_| split_parts);
+    let note = dev
+        .parts_line(180.0)
+        .filter(|_| parts.is_none())
+        .unwrap_or_else(|| kind_text(dev, connection));
+    let mut block = vec![
+        row(
+            8.0,
+            vec![
+                icon(dev.icon, 20),
+                device_name(dev).with_flex_share(1.0),
+                percent_column(data, dev, 17.0, 76.0),
+            ],
+        ),
+        data.bar(dev),
+        row(
+            8.0,
+            vec![
+                label(note, FONT_SECONDARY_MIN_DIP, 400, SemanticColor::Secondary)
                     .with_flex_share(1.0),
-                    data.status_node(dev, FONT_SECONDARY_MIN_DIP),
-                ],
-            ),
-        ],
-    )
+                data.status_node(dev, FONT_SECONDARY_MIN_DIP),
+            ],
+        ),
+    ];
+    if let Some(parts) = parts {
+        block.push(column(0.0, Vec::new()));
+        block.push(parts);
+    }
+    column(0.0, block)
 }
 
 /// 台數少時的圓環區塊：圓環、名稱與狀態、電量。
 fn ring_block(data: &PowerData, dev: &Device) -> UiNode {
     let info = vec![device_name(dev), data.detail_node(dev, 112.0)];
+    ring_row(data, dev, 52.0, info, 84.0)
+}
+
+/// 6×4 清單的圓環區塊：圓環較大，類型、狀態與左右耳各一行。
+fn tall_ring_block(data: &PowerData, dev: &Device) -> UiNode {
+    let secondary = |text| label(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary);
+    let mut info = vec![
+        device_name(dev),
+        data.status_node(dev, FONT_SECONDARY_MIN_DIP),
+    ];
+    let note = dev.parts_line(LIST_DIP - 72.0 - 72.0 - 24.0);
+    info.push(secondary(note.unwrap_or_else(|| kind_text(dev, false))));
+    ring_row(data, dev, 72.0, info, 72.0)
+}
+
+fn ring_row(
+    data: &PowerData,
+    dev: &Device,
+    ring_dip: f32,
+    info: Vec<UiNode>,
+    percent_dip: f32,
+) -> UiNode {
     row(
         12.0,
         vec![
-            data.ring(dev, &format!("[{}]", dev.icon)).with_width(52.0),
+            data.ring(dev, &format!("[{}]", dev.icon))
+                .with_width(ring_dip),
             column(1.0, info).with_flex_share(1.0),
-            percent_column(data, dev, 20.0, 84.0),
+            percent_column(data, dev, 20.0, percent_dip),
         ],
     )
 }
@@ -801,7 +957,7 @@ pub fn multi_large(data: &PowerData, devices: &[Device], rings: bool) -> Card {
             let block = if rings {
                 ring_block(data, dev)
             } else {
-                detail_block(data, dev)
+                detail_block(data, dev, false, false)
             };
             card.space(1.0).pad(3.0).fixed(block)
         }),
@@ -873,6 +1029,9 @@ fn ring_list(data: &PowerData, devices: &[Device], with_percent: bool) -> Vec<Ui
 /// 裝置電量 6×4 條列：左欄為裝置清單，右欄為本機電池與走勢；沒有本機電池時裝置分欄排列。
 pub fn multi_xlarge_bars(data: &PowerData, devices: &[Device]) -> Card {
     let (name, facts) = overview_facts(data, devices);
+    if devices.len() == 2 {
+        return pair(data, devices, false);
+    }
     if name.is_none() {
         return wireless_only(data, devices, false);
     }
@@ -888,10 +1047,10 @@ pub fn multi_xlarge_bars(data: &PowerData, devices: &[Device]) -> Card {
         left = left.fixed(node).space(1.0);
     }
     let right = host_column(data, shown, name, facts);
-    split(card, left, right, 272.0)
+    split(card, left, right, LIST_DIP)
 }
 
-/// 右欄：本機電池的細節（沒有本機電池時為各狀態的台數），下方為走勢。
+/// 右欄：本機電池的細節（沒有本機電池時為各狀態的台數與連線方式），下方為走勢。
 fn host_column(
     data: &PowerData,
     shown: &[Device],
@@ -907,38 +1066,158 @@ fn host_column(
     }
     facts.truncate(if has_trend { 6 } else { 8 });
     let count = facts.len();
+    let title = name.unwrap_or("摘要");
+    if has_trend {
+        let right = section(Card::new(0.0), title, lines(facts, 1, count));
+        return overview_chart(rule(right), data, shown);
+    }
+    let mut space = BODY_DIP - 2.0 * HEADING_DIP - lines_dip(count) - 2.0 * RULE_DIP;
+    // 沒有走勢時剩下的高度：有本機電池時補上各狀態的台數，否則補上各裝置的連線方式
+    let (extra, extra_dip) = if name.is_some() {
+        (Some(cells(counts(data, shown), 3, 1)), CELL_DIP)
+    } else {
+        let connected: Vec<&Device> = shown.iter().filter(|d| !d.protocol.is_empty()).collect();
+        let body = (!connected.is_empty()).then(|| {
+            let body = connected.iter().map(|dev| connection_line(dev)).collect();
+            let heading = heading("連線方式", None);
+            column(3.0, vec![heading, column(3.0 + 4.0, body)])
+        });
+        (body, HEADING_DIP + row_count(connected.len()) * 28.0)
+    };
+    space -= extra_dip;
     let right = section(
         Card::new(0.0),
-        name.unwrap_or("摘要"),
-        lines(facts, 1, count),
+        title,
+        airy_lines(facts, lines_dip(count) + space.max(0.0)),
     );
-    if has_trend {
-        overview_chart(rule(right), data, shown)
-    } else {
-        right.space(1.0).fixed(trend_hint())
+    let right = match extra {
+        Some(extra) => rule(right).fixed(extra),
+        None => right,
+    };
+    if space < 0.0 {
+        return right;
     }
+    rule(right).fixed(trend_hint())
 }
 
-/// 至多四台的 6×4：左欄每台寫出類型與狀態，右欄為本機電池或摘要。
+/// 一行：裝置名稱與連線方式。
+fn connection_line(dev: &Device) -> UiNode {
+    let name = label(
+        dev.name.clone(),
+        FONT_BODY_MIN_DIP,
+        400,
+        SemanticColor::Secondary,
+    );
+    let value = Fact::new("", dev.protocol.clone()).value(500);
+    row(8.0, vec![name.with_flex_share(1.0), value])
+}
+
+/// 三四台的 6×4：左欄每台寫出類型與狀態，右欄為本機電池或摘要。
 fn list_and_facts(data: &PowerData, devices: &[Device], rings: bool) -> Card {
     let (name, facts) = overview_facts(data, devices);
     let card = Card::new(0.0)
         .fixed(title(data, devices.len(), devices.len()))
         .pad(CARD_GAP_TIGHT_DIP);
-    let left = devices.iter().fold(Card::new(0.0), |left, dev| {
-        let block = if rings {
-            ring_block(data, dev)
+    let mut left = Card::new(0.0);
+    for (i, dev) in devices.iter().enumerate() {
+        if i > 0 {
+            left = left.pad(4.0).space(1.0);
+        }
+        left = left.fixed(if rings {
+            tall_ring_block(data, dev)
         } else {
-            detail_block(data, dev)
-        };
-        left.fixed(block).pad(4.0).space(1.0)
-    });
-    split(card, left, host_column(data, devices, name, facts), 272.0)
+            // 連線方式已經寫在右欄時不重複
+            detail_block(data, dev, devices.len() < 4, name.is_some())
+        });
+    }
+    let right = host_column(data, devices, name, facts);
+    split(card, left, right, LIST_DIP)
+}
+
+/// 兩台的 6×4：左右各一台，電量、走勢與細節各自列完整。
+fn pair(data: &PowerData, devices: &[Device], rings: bool) -> Card {
+    let card = Card::new(0.0)
+        .fixed(title(data, devices.len(), devices.len()))
+        .pad(CARD_GAP_TIGHT_DIP);
+    let has_trend = |dev: &Device| data.history.trend(&dev.name).is_some();
+    // 兩台都還沒有走勢時，最下方留一行說明
+    let hint_dip = if devices.iter().any(has_trend) {
+        0.0
+    } else {
+        LINE_DIP + 12.0
+    };
+    let mut columns = Vec::new();
+    for dev in devices {
+        if !columns.is_empty() {
+            columns.push(UiNode::v_divider());
+        }
+        let column = pair_column(data, dev, rings, BODY_DIP - hint_dip);
+        columns.push(column.into_column().with_flex_share(1.0));
+    }
+    let card = card.grow(row(COLUMN_GAP_DIP, columns), 1_000.0);
+    if hint_dip > 0.0 {
+        card.pad(4.0).fixed(trend_hint())
+    } else {
+        card
+    }
+}
+
+/// [`pair`] 的一欄：名稱、電量與狀態、走勢，下方為放得下的細節。
+fn pair_column(data: &PowerData, dev: &Device, rings: bool, height_dip: f32) -> Card {
+    const RING_DIP: f32 = 84.0;
+    let name = vec![icon(dev.icon, 18), device_name(dev).with_flex_share(1.0)];
+    let card = Card::new(0.0).fixed(row(6.0, name)).pad(4.0);
+    let mut space = height_dip - 24.0 - RULE_DIP;
+    let mut card = if rings {
+        space -= RING_DIP;
+        let ring = big_ring(data, dev, 20.0).with_width(RING_DIP);
+        let info = summary(data, dev, false).with_flex_share(1.0);
+        card.fixed(row(14.0, vec![ring, info]))
+    } else {
+        space -= 54.0;
+        let mut number = vec![data.percent_node(dev, dev.percent_size(34.0, 100.0))];
+        if dev.charging {
+            number.push(bolt(18.0));
+        }
+        let mut states = data.status_lines(dev);
+        if states.len() < 2 {
+            states.push(kind_text(dev, false));
+        }
+        let states = states.into_iter().enumerate().map(|(i, text)| {
+            let color = match i {
+                0 => state_color(data, dev),
+                _ => data.status_color(dev),
+            };
+            let text = label(text, FONT_BODY_MIN_DIP, 500, color);
+            row(0.0, vec![UiNode::Spacer, text])
+        });
+        number.push(column(0.0, states.collect()).with_flex_share(1.0));
+        card.fixed(row(4.0, number)).pad(2.0).fixed(data.bar(dev))
+    };
+    if data.history.trend(&dev.name).is_some() {
+        card = chart_for(card.pad(8.0), data, dev, "");
+        space -= 8.0 + CHART_DIP;
+    }
+    let mut own = hero_facts(data, dev);
+    let mut nodes = data.part_lines(dev);
+    own.drain(..nodes.len());
+    nodes.extend(own.into_iter().map(Fact::line));
+    nodes.truncate(rows_in(space, LINE_DIP, nodes.len()));
+    // 用到正常的行距為止，兩欄的第一行仍然對齊
+    let gap = (space / row_count(nodes.len()).max(1.0) - LINE_DIP).clamp(0.0, 7.0);
+    card.pad(RULE_GAP_DIP)
+        .fixed(UiNode::divider())
+        .pad(RULE_GAP_DIP)
+        .fixed(column(3.0 + gap, nodes))
+        .space(1.0)
 }
 
 /// 裝置電量 6×4 圓環：上帶為圓環與狀態，中帶為走勢，下帶為本機電池；五台以上改為兩列圓環。
 pub fn multi_xlarge_rings(data: &PowerData, devices: &[Device]) -> Card {
     let (name, facts) = overview_facts(data, devices);
+    if devices.len() == 2 {
+        return pair(data, devices, true);
+    }
     if name.is_none() && devices.len() <= 4 {
         return wireless_only(data, devices, true);
     }
@@ -1031,8 +1310,11 @@ fn ring_cell(data: &PowerData, dev: &Device) -> UiNode {
     )
 }
 
-/// 沒有本機電池的 6×4：兩三台各佔一欄並列出細節，四台以上為兩欄；最下方為各狀態的台數。
+/// 沒有本機電池的 6×4：三台各佔一欄並列出細節，四台以上為兩欄；最下方為各狀態的台數。
 fn wireless_only(data: &PowerData, devices: &[Device], rings: bool) -> Card {
+    if devices.len() == 4 && !rings {
+        return list_and_facts(data, devices, rings);
+    }
     let shown = &devices[..devices.len().min(8)];
     let card = Card::new(0.0)
         .fixed(title(data, devices.len(), shown.len()))
@@ -1048,7 +1330,7 @@ fn wireless_only(data: &PowerData, devices: &[Device], rings: bool) -> Card {
                 columns.push(UiNode::v_divider());
             }
             columns.push(
-                device_column(data, dev, rings, shown.len())
+                device_column(data, dev, rings)
                     .into_column()
                     .with_flex_share(1.0),
             );
@@ -1078,9 +1360,8 @@ fn wireless_only(data: &PowerData, devices: &[Device], rings: bool) -> Card {
     rule(card).fixed(cells(counts(data, devices), 3, 1))
 }
 
-/// 一部裝置的整欄：電量、走勢與細節；只在有走勢時使用。
-fn device_column(data: &PowerData, dev: &Device, rings: bool, count: usize) -> Card {
-    let width = if count == 2 { 223.0 } else { 138.0 };
+/// 三台並排時的一欄：電量、走勢與細節；只在有走勢時使用。
+fn device_column(data: &PowerData, dev: &Device, rings: bool) -> Card {
     let name = label(
         dev.name.clone(),
         FONT_BODY_MIN_DIP,
@@ -1096,7 +1377,7 @@ fn device_column(data: &PowerData, dev: &Device, rings: bool, count: usize) -> C
         card.pad(8.0).fixed(row(0.0, vec![ring, UiNode::Spacer]))
     } else {
         card.pad(4.0)
-            .fixed(hero_number(data, dev, dev.percent_size(34.0, width)))
+            .fixed(hero_number(data, dev, dev.percent_size(34.0, 138.0)))
             .fixed(data.bar(dev))
     };
     let facts = wireless_facts(data, dev);

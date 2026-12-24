@@ -1027,6 +1027,12 @@ pub struct ThumbHostStats {
     pub peak_live: usize,
     /// 排版、繪製與回讀的總時間
     pub raster_time: Duration,
+    /// 最久的一次：載入沙盒
+    pub longest_load: Duration,
+    /// 最久的一次：送進資料並取得內容
+    pub longest_content: Duration,
+    /// 最久的一次：排版、繪製與回讀
+    pub longest_raster: Duration,
 }
 
 /// 管理中心一次開啟期間的即時預覽產生器（開啟時建立、關閉時整組釋放）。
@@ -1224,6 +1230,7 @@ impl ThumbnailHost {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // 依序：資料是否就緒、載入、送資料、繪製
     fn render_package(
         &mut self,
         gpu: &SharedGpuDevice,
@@ -1287,14 +1294,24 @@ impl ThumbnailHost {
             !channels.is_empty(),
             now_ms,
         ) && req.allow_sample;
+        let loaded = self.stats.sandbox_loads;
         let Some(index) = self.instance_index(wasm_host, pkg, (mode, sample), now_ms, req)? else {
             req.unchanged = true;
             return Ok(());
         };
+        if req.may_defer && self.stats.sandbox_loads != loaded {
+            // 剛載入：先讓管理中心處理輸入與畫格，下一次再繪製
+            if let Some(instance) = self.live.get_mut(index) {
+                instance.last_used_ms = now_ms;
+            }
+            req.deferred = true;
+            return Ok(());
+        }
         let Some(instance) = self.live.get_mut(index) else {
             return Ok(());
         };
         instance.last_used_ms = now_ms;
+        let began = Instant::now();
         let at_ms = if sample {
             instance.show_sample(&pkg.manifest, &settings, now_ms)
         } else {
@@ -1305,6 +1322,7 @@ impl ThumbnailHost {
         let (nodes, revision) = instance
             .nodes_for(req, backdrop.signature(), at_ms, &mut self.revisions)
             .map_err(RenderFailure::Message)?;
+        self.stats.longest_content = self.stats.longest_content.max(began.elapsed());
         // 卡片投影的模糊依尺寸與深淺各做一次：趁每秒更新先備好另一個主題，切換主題時才不必等
         if let Some(other) = opposite_theme(req).filter(|_| {
             req.known_revision.is_some()
@@ -1325,7 +1343,9 @@ impl ThumbnailHost {
         }
         let began = Instant::now();
         let mut thumb = rasterize(&mut self.offscreen, gpu, req, nodes, &backdrop)?;
-        self.stats.raster_time += began.elapsed();
+        let took = began.elapsed();
+        self.stats.raster_time += took;
+        self.stats.longest_raster = self.stats.longest_raster.max(took);
         thumb.revision = revision;
         thumb.sample = sample;
         self.device_rebuilds = 0;
@@ -1389,7 +1409,10 @@ impl ThumbnailHost {
                 None => return Ok(None),
             }
         }
-        match LiveInstance::load(wasm_host, pkg, mode, sample, &self.defaults_dir) {
+        let began = Instant::now();
+        let loaded = LiveInstance::load(wasm_host, pkg, mode, sample, &self.defaults_dir);
+        self.stats.longest_load = self.stats.longest_load.max(began.elapsed());
+        match loaded {
             Ok(instance) => {
                 self.live.push(instance);
                 self.stats.sandbox_loads += 1;
