@@ -51,7 +51,9 @@ pub const TOAST_JOINED_STACK: &str = "已加入堆疊";
 pub const TOAST_UNSTACKED: &str = "已移出堆疊";
 /// 桌面輕量提示：解散堆疊。
 pub const TOAST_DISSOLVED: &str = "已解散堆疊";
-/// 桌面輕量提示：從桌面移除堆疊成員（`{name}` 為小工具名稱）。
+/// 桌面輕量提示：系統匣「重新排列小工具」完成。
+pub const TOAST_REARRANGED: &str = "已重新排列小工具";
+/// 桌面輕量提示：從桌面移除（`{name}` 為小工具名稱）。
 pub const TOAST_REMOVED_NAMED: &str = "已從桌面移除「{name}」";
 /// 桌面輕量提示的復原按鈕。
 pub const TOAST_UNDO: &str = "復原";
@@ -63,8 +65,10 @@ pub const LABEL_UNDO_STACKED: &str = "復原疊放";
 pub const LABEL_UNDO_UNSTACKED: &str = "復原移出堆疊";
 /// 右鍵選單與系統匣：復原上一個解散堆疊。
 pub const LABEL_UNDO_DISSOLVED: &str = "復原解散堆疊";
-/// 右鍵選單與系統匣：復原上一個從桌面移除堆疊成員。
+/// 右鍵選單與系統匣：復原上一個從桌面移除。
 pub const LABEL_UNDO_REMOVED: &str = "復原移除";
+/// 右鍵選單與系統匣：復原上一次「重新排列小工具」。
+pub const LABEL_UNDO_REARRANGED: &str = "復原重新排列";
 /// 第一次疊成堆疊時附帶的一次性說明（之後不再顯示）。每句一行（`\n`），不從句中斷行。
 pub const TOAST_FIRST_STACK_TIP: &str =
     "將游標停在卡片上並捲動滾輪即可切換小工具。\n按右鍵可移出或解散堆疊。";
@@ -662,6 +666,12 @@ pub const PROMPT_CONFIRM_DEFAULT: &str = "確定";
 pub const ALARM_SNOOZE: &str = "稍後提醒";
 /// 鬧鐘通知上的按鈕：停止響鈴。
 pub const ALARM_DISMISS: &str = "關閉";
+/// 沒有標籤的鬧鐘通知內文。
+pub const ALARM_NO_LABEL: &str = "時間到了";
+/// 遊戲結束後的通知標題（`{count}`）。
+pub const ALARM_HELD_TITLE: &str = "玩遊戲時有 {count} 個鬧鐘沒有響";
+/// 遊戲結束後的通知內文放不下時的結尾（`{count}` = 全部幾個）。
+pub const ALARM_HELD_MORE: &str = "…等 {count} 個";
 
 #[cfg(test)]
 mod tests {

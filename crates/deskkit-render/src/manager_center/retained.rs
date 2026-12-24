@@ -112,8 +112,10 @@ impl CardFrame {
 pub(super) struct FrameNotes {
     /// 展示架上看得見的卡片
     pub cards: Vec<CardFrame>,
-    /// 可以捲動的清單範圍（DIP）；不是小工具庫時為 `None`
+    /// 可以捲動的內容範圍（DIP）：小工具庫頁首以下的清單，或其他頁面固定標題列以下的部分
     pub list: Option<D2D_RECT_F>,
+    /// 內容從固定標題列底下捲過：標題列在離開頂端時才出現，停在頂端附近時整段重畫
+    pub title_bar: bool,
     /// 這一格與上一格都只有清單捲動、縮圖淡入與卡片傾斜在動
     pub list_only: bool,
     /// 上一次推進動畫時沒有其他東西在動
@@ -121,9 +123,11 @@ pub(super) struct FrameNotes {
 }
 
 impl ManagerUiState {
-    /// 清單可以整片平移：沒有任何東西疊在它上面，也沒有進出場動畫。
+    /// 內容可以整片平移：沒有任何東西疊在它上面，也沒有進出場動畫。
     fn list_scrolls_alone(&self) -> bool {
-        self.active_tab == MANAGER_TAB_GALLERY
+        // 其他頁面的頁首有操作訊息（捲動後改成浮動膠囊），輸入框是另外的子視窗
+        (self.active_tab == MANAGER_TAB_GALLERY
+            || (self.status_banner.is_none() && self.inline_edit.is_none()))
             && self.entrance.current >= 1.0
             && self.content_alpha.current >= 0.999
             && self.content_slide_y.current == 0.0
@@ -153,11 +157,8 @@ impl ManagerUiState {
             .collect()
     }
 
-    /// 這些縮圖換了內容要重畫的範圍；不在小工具庫時整個重畫。
+    /// 這些縮圖換了內容要重畫的範圍。
     pub(super) fn thumb_damage<'k>(&self, keys: impl Iterator<Item = &'k ThumbKey>) -> Damage {
-        if self.active_tab != MANAGER_TAB_GALLERY {
-            return Damage::All;
-        }
         let keys: Vec<&ThumbKey> = keys.collect();
         let changed = self.frame.cards.iter().filter(|c| keys.contains(&&c.key));
         Damage::Areas(changed.map(|c| c.reach).collect())
@@ -277,6 +278,7 @@ fn plan_shift(
     (old, new): (f32, f32),
     scale: f32,
     size: (u32, u32),
+    title_bar: bool,
 ) -> Option<Shift> {
     let (w, h) = (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?);
     let moved = (new - old) * scale;
@@ -317,10 +319,15 @@ fn plan_shift(
     #[allow(clippy::cast_precision_loss)]
     let ragged = (list.top * scale - top as f32).abs() > 0.001;
     // 頁首下緣的分隔線在離開頂端時才出現
-    if ragged || (old > 0.5) != (new > 0.5) {
+    let under_bar = title_bar && (old <= 0.5 || new <= 0.5);
+    if ragged || under_bar || (old > 0.5) != (new > 0.5) {
         exposed.push(RECT {
             left: (SIDEBAR_WIDTH_DIP * scale).floor() as i32,
-            top: (((list.top - 1.0) * scale).floor() as i32 - 1).max(0),
+            top: if under_bar {
+                0
+            } else {
+                (((list.top - 1.0) * scale).floor() as i32 - 1).max(0)
+            },
             right: w,
             bottom: top,
         });
@@ -463,7 +470,10 @@ impl Canvas {
                 .frame
                 .list
                 .filter(|_| alone && self.alone)
-                .and_then(|list| plan_shift(&list, (self.scroll, scroll), self.scale, self.size));
+                .and_then(|list| {
+                    let bar = ui.frame.title_bar;
+                    plan_shift(&list, (self.scroll, scroll), self.scale, self.size, bar)
+                });
             let Some(shift) = shift else {
                 return Ok(None);
             };
@@ -598,7 +608,7 @@ mod tests {
 
     #[test]
     fn scrolling_down_moves_the_list_up_and_exposes_the_bottom() {
-        let shift = plan_shift(&LIST, (32.0, 42.0), 1.0, SIZE).expect("shift");
+        let shift = plan_shift(&LIST, (32.0, 42.0), 1.0, SIZE, false).expect("shift");
         assert_eq!(shift.from, rect(240, 90, 800, 598));
         assert_eq!(shift.to, (240, 80));
         assert!(
@@ -611,7 +621,7 @@ mod tests {
 
     #[test]
     fn scrolling_up_exposes_the_top_and_restores_the_bottom_edge() {
-        let shift = plan_shift(&LIST, (42.0, 32.0), 1.0, SIZE).expect("shift");
+        let shift = plan_shift(&LIST, (42.0, 32.0), 1.0, SIZE, false).expect("shift");
         assert_eq!(shift.from, rect(240, 80, 800, 588));
         assert_eq!(shift.to, (240, 90));
         assert!(shift.exposed.contains(&rect(240, 80, 800, 90)));
@@ -620,15 +630,15 @@ mod tests {
 
     #[test]
     fn leaving_the_top_redraws_the_header_line() {
-        let shift = plan_shift(&LIST, (0.0, 4.0), 1.0, SIZE).expect("shift");
+        let shift = plan_shift(&LIST, (0.0, 4.0), 1.0, SIZE, false).expect("shift");
         assert!(shift.exposed.iter().any(|r| r.top < 79 && r.bottom == 80));
     }
 
     #[test]
     fn a_shift_needs_whole_pixels_and_an_overlap() {
-        assert_eq!(plan_shift(&LIST, (0.0, 4.4), 1.0, SIZE), None);
-        assert_eq!(plan_shift(&LIST, (0.0, 600.0), 1.0, SIZE), None);
-        assert!(plan_shift(&LIST, (0.0, 4.8), 1.25, (1025, 750)).is_some());
+        assert_eq!(plan_shift(&LIST, (0.0, 4.4), 1.0, SIZE, false), None);
+        assert_eq!(plan_shift(&LIST, (0.0, 600.0), 1.0, SIZE, false), None);
+        assert!(plan_shift(&LIST, (0.0, 4.8), 1.25, (1025, 750), false).is_some());
     }
 
     #[test]
@@ -678,6 +688,7 @@ mod tests {
                 let (w, h) = (380_u32, 220_u32);
                 let shade = |x: u32, y: u32| u8::try_from((x * 7 + y * 3) % 256).unwrap_or(0);
                 request.result = Some(Ok(ManagerThumbnail {
+                    image: None,
                     width_px: w,
                     height_px: h,
                     bgra_pixels: (0..h)
@@ -693,6 +704,16 @@ mod tests {
         let mut bench = ManagerBench::open(&gpu, &input, MANAGER_TAB_GALLERY, 1.0, &mut on_event)
             .expect("bench");
         test(&mut bench);
+    }
+
+    #[test]
+    fn the_title_bar_is_repainted_only_near_the_top() {
+        let bar_part = |from, to| {
+            let shift = plan_shift(&LIST, (from, to), 1.0, SIZE, true).expect("shift");
+            shift.exposed.iter().any(|r| r.top == 0 && r.left < 300)
+        };
+        assert!(bar_part(0.0, 8.0) && bar_part(8.0, 0.0));
+        assert!(!bar_part(8.0, 16.0));
     }
 
     /// 不操作，直到 16 張都備好。

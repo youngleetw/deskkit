@@ -1007,7 +1007,8 @@ default = ""
         // 重新啟動：讀回版面、清除已移除的實例、載入設定
         let (mut restarted, loaded) = deskkit_desktop::load_layout_checked(&layout_path);
         assert!(loaded);
-        let swept = removal::sweep_removed_instances(&restarted.enabled_widgets, &paths);
+        let in_use = restarted.enabled_widgets.clone();
+        let swept = removal::sweep_removed_instances(&in_use, &mut restarted, &paths, 1);
         assert_eq!(swept, Vec::<String>::new());
         assert!(!crate::forget_removed_instance_looks(
             &mut restarted,
@@ -1055,7 +1056,16 @@ default = ""
             .expect("copy");
         crate::apply_widget_menu_layout_change(&mut persisted, &copy, RemoveFromDesktop);
         assert_eq!(persisted.enabled_widgets, [PACKAGE]);
-        // 移除的額外實例保留到下次啟動（可復原）；啟動時忘掉它的外觀覆寫與檔案
+        // 移除的額外實例連同外觀保留 7 天；到期後啟動時忘掉它的外觀覆寫與檔案
+        let in_use = [PACKAGE.to_string()];
+        let day = 24 * 60 * 60 * 1_000;
+        let config = paths.configs_dir.join(format!("{copy}.toml"));
+        for (at, expected) in [(day, &[][..]), (8 * day, std::slice::from_ref(&copy))] {
+            assert_eq!(persisted.widget_sizes.contains_key(&copy), config.exists());
+            assert!(config.exists());
+            let swept = removal::sweep_removed_instances(&in_use, &mut persisted, &paths, at);
+            assert_eq!(swept, expected);
+        }
         assert!(persisted.widget_fonts.contains_key(&copy));
         assert!(crate::forget_removed_instance_looks(
             &mut persisted,
@@ -1063,8 +1073,7 @@ default = ""
         ));
         assert!(!persisted.widget_sizes.contains_key(&copy));
         assert!(!persisted.widget_fonts.contains_key(&copy));
-        removal::sweep_removed_instances(&persisted.enabled_widgets, &paths);
-        assert!(!paths.configs_dir.join(format!("{copy}.toml")).exists());
+        assert!(!config.exists());
         // 第一個實例只是停用：設定與外觀都保留
         crate::apply_widget_menu_layout_change(&mut persisted, PACKAGE, RemoveFromDesktop);
         assert!(!crate::forget_removed_instance_looks(

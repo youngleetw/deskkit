@@ -82,3 +82,26 @@ fn actions_go_to_the_mode_that_owns_them() {
         }
     }
 }
+
+#[path = "../../shown_telemetry.rs"]
+mod shown_telemetry;
+
+/// 看不到的頻道不該採集：Manifest 列出的尺寸與每一種外觀實際畫出來的一致。
+#[test]
+fn the_manifest_knows_which_sizes_show_each_channel() {
+    let mut looks = vec![format!("mode = volume-mixer\n{DEVICES}")];
+    for style in ["classic", "minimal", "studio"] {
+        for devices in ["", DEVICES] {
+            looks.push(format!(
+                "mode = now-playing\ndisplay_style = {style}\n{devices}"
+            ));
+        }
+    }
+    looks.push("mode = volume-mixer".to_string());
+    let loads = [5, 80].map(|pct| vec![(playing(pct), deskkit_sdk::PerformanceBatch::default())]);
+    shown_telemetry::assert_manifest_matches_the_cards::<MediaWidget>(
+        include_str!("../manifest.toml"),
+        &looks,
+        &loads,
+    );
+}

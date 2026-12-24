@@ -11,6 +11,7 @@ pub mod desktop_icons;
 pub mod dpapi;
 pub mod drop_preview;
 pub mod gallery_drag;
+pub mod game_check;
 pub mod ghost_window;
 pub mod grid;
 pub mod health_monitor;
@@ -56,6 +57,7 @@ pub use gallery_drag::{
     CancelReason, DRAG_THRESHOLD_DIP, DragCommand, DragEnv, DragEvent, DragItem, DropResult,
     DropState, GalleryDrag, GrabPoint, MANAGER_DRAG_OPACITY, exceeds_drag_threshold,
 };
+pub use game_check::GameCheck;
 pub use ghost_window::{GhostPicture, GhostWindow, apply_window_command};
 pub use grid::{GridConfig, RectI32};
 pub use health_monitor::{
@@ -75,9 +77,9 @@ pub use launcher_shell::{
     launch_vetted, resolve_and_vet, wake_thread,
 };
 pub use layout_store::{
-    LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, default_layout_path,
-    load_layout, load_layout_checked, refresh_backups_after_migration, resolve_effective_theme,
-    save_layout_atomic, serialize_layout, write_layout_bytes,
+    LAYOUT_SCHEMA_VERSION, PersistedLayout, RemovedInstances, SmartStackGroup, WidgetPlacement,
+    default_layout_path, load_layout, load_layout_checked, refresh_backups_after_migration,
+    resolve_effective_theme, save_layout_atomic, serialize_layout, write_layout_bytes,
 };
 pub use monitors::{
     MonitorDescriptor, compute_topology_fingerprint, enumerate_monitors, find_monitor_for_rect,

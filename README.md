@@ -6,7 +6,7 @@
 
 **把 macOS 級的原生毛玻璃桌面小工具，帶到 Windows 11。**
 
-極致輕量、零 WebView2、絕不干擾桌面圖示。內建 10 款小工具，開放自由擴充。
+極致輕量、零 WebView2、絕不干擾桌面圖示。內建 13 款小工具，開放自由擴充。
 
 [![Release](https://img.shields.io/github/v/release/youngleetw/deskkit?style=flat-square&color=0A84FF&label=Release)](https://github.com/youngleetw/deskkit/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-22H2%2B%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#快速安裝)
@@ -96,7 +96,7 @@
 
 ## 產品畫面
 
-> 以下圖片是 0.9.0 以前的畫面；小工具合併為 10 款之後的新畫面尚未補上。
+> 以下圖片是 0.9.0 以前的畫面；小工具合併之後的新畫面尚未補上。
 
 ### 桌面
 卡片對齊網格、避開桌面圖示；左側第二列是新的啟動器。
@@ -138,9 +138,9 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/bootstrap.ps1
 
 ---
 
-## 內建 10 款小工具
+## 內建 13 款小工具
 
-尺寸 `2×2`、`4×2`、`4×4`、`6×4`（啟動器沒有 `6×4`），同一小工具可放多個，每個各自選擇要顯示的內容。
+七種尺寸 `1×2`、`2×1`、`2×2`、`4×2`、`2×4`、`4×4`、`6×4`，同一小工具可放多個，每個各自選擇要顯示的內容。
 
 | 小工具 | 可以顯示 |
 | :--- | :--- |
@@ -148,10 +148,12 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/bootstrap.ps1
 | **磁碟與網路** | 磁碟活動 · 儲存空間 · 網路狀態 |
 | **電力與裝置** | 裝置電量 · 單一裝置（藍牙耳機、鍵盤、滑鼠等） |
 | **日期與時間** | 行事曆 · 時鐘與農曆 · 倒數日 · 時間進度 |
+| **鬧鐘** | 最多 8 個鬧鐘，可以直接在卡片上調整 |
 | **待辦** | 待辦清單（清單、雙欄、焦點三種版面） |
 | **計時** | 倒數計時 · 碼錶 · 番茄鐘 |
 | **媒體與音效** | 正在播放 · 音量（可選擇輸出裝置） |
 | **天氣預報** | 目前天氣、24 小時逐時與最多 10 天預報 |
+| **相簿** | 輪流顯示你選的資料夾裡的照片 |
 | **股市資訊** | 台股與美股報價、漲跌幅與走勢 |
 | **AI 使用量** | 各服務的剩餘額度與重置時間（[支援的服務](#ai-使用量支援的服務)） |
 | **啟動器** | 常用的 App、資料夾與網址 |

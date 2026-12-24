@@ -15,8 +15,9 @@ use std::time::Instant;
 
 use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
 use deskkit_desktop::{
-    DropPreviewWindow, OpenWidgetMenu, PersistedLayout, WidgetMenuCommand, WidgetMenuEntry,
-    WidgetMenuPoll, WidgetMenuSpec, build_widget_menu_entries, open_widget_context_menu,
+    DropPreviewWindow, OpenWidgetMenu, PersistedLayout, SmartStackGroup, WidgetMenuCommand,
+    WidgetMenuEntry, WidgetMenuPoll, WidgetMenuSpec, build_widget_menu_entries,
+    open_widget_context_menu,
 };
 use deskkit_render::ManagerDesktopRequest;
 
@@ -64,6 +65,8 @@ struct MenuSession {
     widget_id: String,
     /// 「與…疊成堆疊」的候選，順序同選單
     stack_targets: Vec<String>,
+    /// 「顯示 ▸」的成員，順序同選單
+    stack_members: Vec<String>,
     /// 小工具自己的動作與設定，順序同選單
     own: CardMenu,
     /// 「復原…」對應的操作
@@ -114,6 +117,19 @@ impl WidgetMenuHost {
         let session = self.session.take()?;
         Some((session, choice?))
     }
+}
+
+/// 「顯示 ▸」選的成員。以選單開啟當時的清單為準：開著時有成員移走，後面的序號會往前移。
+/// 選的成員已經不在同一個堆疊裡時為 `None`。
+fn chosen_member(
+    stacks: &[SmartStackGroup],
+    widget_id: &str,
+    listed: &[String],
+    index: u8,
+) -> Option<String> {
+    let target = listed.get(usize::from(index))?;
+    let stack = &stacks[smart_stack::stack_index_of(stacks, widget_id)?];
+    stack.widget_ids.contains(target).then(|| target.clone())
 }
 
 /// 選單開著時桌面照常運作：選好時小工具可能已移除，或版面剛鎖定。
@@ -168,6 +184,23 @@ fn refresh_now(
     }
 }
 
+/// 在桌面上再放一個相同的小工具（設定與內容一起複製）。
+fn duplicate(state: &mut InstalledApplyState<'_>, targets: &MenuTargets<'_>, widget_id: &str) {
+    // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
+    flush_widget_storage(state.widgets);
+    let _ = InstanceAdder {
+        registry: state.registry,
+        paths: targets.removal_paths,
+        reserved: reserved_keys(
+            state.persisted,
+            targets.scenes,
+            targets.data_dir,
+            targets.removal_paths,
+        ),
+    }
+    .duplicate(state.persisted, widget_id);
+}
+
 fn run_command(
     command: WidgetMenuCommand,
     session: MenuSession,
@@ -179,6 +212,7 @@ fn run_command(
     let MenuSession {
         widget_id,
         stack_targets,
+        stack_members,
         own,
         undo_op,
         ..
@@ -215,8 +249,7 @@ fn run_command(
         }
         WidgetMenuCommand::ShowInStack(i) => {
             let stacks = &state.persisted.smart_stacks;
-            let target = smart_stack::stack_index_of(stacks, &widget_id)
-                .and_then(|s| stacks[s].widget_ids.get(usize::from(i)).cloned());
+            let target = chosen_member(stacks, &widget_id, &stack_members, i);
             if let (Some(target), Some(w)) = (
                 target,
                 state.widgets.iter_mut().find(|w| w.id() == widget_id),
@@ -248,21 +281,13 @@ fn run_command(
         | WidgetMenuCommand::RemoveFromDesktop
         | WidgetMenuCommand::Duplicate => {
             let before = state.persisted.enabled_widgets.clone();
+            let mut removed_notice = None;
             if command == WidgetMenuCommand::Duplicate {
-                // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
-                flush_widget_storage(state.widgets);
-                let _ = InstanceAdder {
-                    registry: state.registry,
-                    paths: targets.removal_paths,
-                    reserved: reserved_keys(
-                        state.persisted,
-                        targets.scenes,
-                        targets.data_dir,
-                        targets.removal_paths,
-                    ),
-                }
-                .duplicate(state.persisted, &widget_id);
+                duplicate(state, &targets, &widget_id);
             } else {
+                if command == WidgetMenuCommand::RemoveFromDesktop {
+                    removed_notice = stack_desktop::removal_notice(state, env_, &widget_id);
+                }
                 apply_widget_menu_layout_change(state.persisted, &widget_id, command);
                 // 堆疊整組改尺寸時，不支援這個尺寸的成員不留下無效的尺寸紀錄
                 let registry = &*state.registry;
@@ -278,6 +303,10 @@ fn run_command(
                 preview.hide();
             }
             reload_and_rebuild(ctx, state, env_);
+            // 與堆疊成員相同的提示與復原（管理中心沒開時也有）
+            if let Some(notice) = removed_notice {
+                targets.ops.notify(notice);
+            }
         }
     }
     effect
@@ -314,9 +343,14 @@ fn open_menu(
         idx,
     )?;
     let menu = open_widget_context_menu(w.window.hwnd(), entries, x, y)?;
+    let stacks = &state.persisted.smart_stacks;
+    let stack_members = smart_stack::stack_index_of(stacks, w.id())
+        .map(|i| stacks[i].widget_ids.clone())
+        .unwrap_or_default();
     Some(MenuSession {
         widget_id: w.id().to_string(),
         stack_targets,
+        stack_members,
         own,
         undo_op: undo.map(|e| e.op_id),
         menu,
@@ -577,6 +611,7 @@ mod tests {
             session: Some(MenuSession {
                 widget_id: SECOND.to_string(),
                 stack_targets: Vec::new(),
+                stack_members: Vec::new(),
                 own: CardMenu::default(),
                 undo_op: None,
                 menu: OpenWidgetMenu::resolved(choice),
@@ -597,6 +632,29 @@ mod tests {
         let mut dismissed = host_with(None);
         assert!(dismissed.take_choice().is_none());
         assert!(dismissed.session.is_none());
+    }
+
+    #[test]
+    fn a_stack_member_is_chosen_from_the_list_the_menu_showed() {
+        let ids = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        let listed = ids(&[CLOCK, SECOND, "com.deskkit.weather", "com.deskkit.power"]);
+        let stacks = |keys: &[&str]| {
+            [SmartStackGroup {
+                stack_id: "s".to_string(),
+                widget_ids: ids(keys),
+                active_index: 0,
+                auto_rotate: false,
+            }]
+        };
+        let choose = |stacks: &[SmartStackGroup], i| chosen_member(stacks, SECOND, &listed, i);
+        // 選單開著時第一個成員移走了：第三項仍是天氣，第一項不再適用
+        let now = stacks(&[SECOND, "com.deskkit.weather", "com.deskkit.power"]);
+        assert_eq!(choose(&now, 2).as_deref(), Some("com.deskkit.weather"));
+        assert_eq!(choose(&now, 3).as_deref(), Some("com.deskkit.power"));
+        assert_eq!(choose(&now, 0), None);
+        assert_eq!(choose(&now, 9), None);
+        // 自己移出了堆疊
+        assert_eq!(choose(&stacks(&[CLOCK, "com.deskkit.weather"]), 2), None);
     }
 
     #[test]

@@ -95,9 +95,8 @@ impl TelemetryChannel {
 
     /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
     ///
-    /// 更新速度（wave 7）：音量、CPU 與網路等快速通道降到工作執行緒節拍下限 250ms——COM 快取
-    /// 音量讀取與 PDH 取樣皆便宜，直接消除音量與效能小工具的可感知延遲；逐核心、磁碟 I/O、
-    /// 記憶體摘要與 GPU 總覽 500ms；處理序排行、GPU 與記憶體細項 1000–1500ms（列舉與逐項查詢最貴）。
+    /// 500 ms 以下的頻道跟著使用者選的更新速度（[`crate::pace`]）；GPU 與記憶體細項最快每秒一次，
+    /// 處理序排行與播放中的媒體 1.5 秒（列舉與逐項查詢最貴）。
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
@@ -128,6 +127,12 @@ pub trait TelemetryProvider {
     fn sample_disk(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集系統主輸出音量與靜音狀態，寫入分段 `batch.audio`。
     fn sample_audio(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 音量改變時會主動通知的來源不必每一拍輪詢：回傳現在適合的採集間隔 (ms)，`None` 為預設值。
+    fn audio_interval_ms(&self) -> Option<u64> {
+        None
+    }
+    /// 沒有卡片要音量了：放掉裝置與通知登記。
+    fn release_audio(&mut self) {}
     /// 採集系統開機運行秒數，寫入分段 `batch.system`。
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集無線週邊裝置電量，寫入分段 `batch.wireless_devices`（預設誠實回傳空清單）。
@@ -146,6 +151,11 @@ pub trait TelemetryProvider {
     fn sample_gpu(&mut self, _batch: &mut MaskedTelemetryBatch) {}
     /// 採集 Windows SMTC 正在播放媒體快照，寫入分段 `batch.media`（無播放時回傳 `None`）。
     fn sample_media(&mut self, _batch: &mut MaskedTelemetryBatch) {}
+    /// 剛完成的 [`Self::sample_cpu_cores`] 同一次查詢也有全部處理器的合計時，寫入 `batch.cpu` 並回傳
+    /// `true`；`false` 時改呼叫 [`Self::sample_cpu`]。
+    fn cpu_from_cores(&mut self, _batch: &mut MaskedTelemetryBatch) -> bool {
+        false
+    }
     /// 採集每邏輯處理器使用率與頻率，寫入 `perf.cpu_cores`（不支援時維持 `None`）。
     fn sample_cpu_cores(&mut self, _perf: &mut PerformanceBatch) {}
     /// 採集處理序排行，寫入 `perf.processes`（不支援時維持 `None`）。
@@ -169,6 +179,8 @@ pub struct TelemetryHub<P: TelemetryProvider> {
     suspended: bool,
     /// 最近一次 `tick()` 是否實際採集到任何頻道；工作執行緒據此決定是否通知 UI 執行緒。
     last_tick_sampled: bool,
+    /// 正在兩拍之間補採集（見 [`Self::tick_between`]）
+    between_ticks: bool,
     latest: MaskedTelemetryBatch,
     latest_performance: PerformanceBatch,
 }
@@ -184,6 +196,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             last_sampled_ms: HashMap::new(),
             suspended: false,
             last_tick_sampled: false,
+            between_ticks: false,
             latest: MaskedTelemetryBatch::default(),
             latest_performance: PerformanceBatch::default(),
         }
@@ -230,6 +243,9 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         for &ch in channels {
             self.ref_counts.entry(ch).or_insert(1);
         }
+        if !channels.contains(&TelemetryChannel::AudioVolume) {
+            self.provider.release_audio();
+        }
     }
 
     /// 是否至少訂閱了一個頻道（工作執行緒據此在沒有頻道時停止計時器）。
@@ -261,9 +277,26 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         self.last_sampled_ms.clear();
     }
 
+    /// 清除一個頻道的最近採集時間戳：下一次採集時一定讀取它。
+    pub fn invalidate(&mut self, channel: TelemetryChannel) {
+        self.last_sampled_ms.remove(&channel);
+    }
+
+    /// 兩拍之間的採集（音量通知、新增卡片、強制刷新）：只讀還沒有時間戳的頻道，其餘維持原本的節拍，
+    /// 數字才會等間隔更新。
+    pub fn tick_between(&mut self, timestamp_ms: u64) -> &MaskedTelemetryBatch {
+        self.between_ticks = true;
+        self.tick(timestamp_ms);
+        self.between_ticks = false;
+        &self.latest
+    }
+
     fn channel_due(&self, channel: TelemetryChannel, now_ms: u64) -> bool {
         if !self.is_active(channel) {
             return false;
+        }
+        if self.between_ticks {
+            return !self.last_sampled_ms.contains_key(&channel);
         }
         let min_interval = self
             .min_intervals_ms
@@ -272,7 +305,8 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             .unwrap_or_else(|| channel.default_min_interval_ms());
         match self.last_sampled_ms.get(&channel) {
             None => true,
-            Some(&prev) => now_ms.saturating_sub(prev) >= min_interval,
+            // 系統時間被往回調：上次的時間戳在未來，不等到那個時間才繼續
+            Some(&prev) => now_ms < prev || now_ms - prev >= min_interval,
         }
     }
 
@@ -286,7 +320,17 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         // 都未到期）不再觸發小工具的一輪完整 `on_telemetry`，時間戳去重維持正確
         self.last_tick_sampled = false;
 
-        if self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms) {
+        // 同一份資料只查詢一次：每核心的查詢已含合計，GPU 細項已含摘要，都在採集它們之後整理
+        let cpu_with_cores = self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms)
+            && self.channel_due(TelemetryChannel::CpuCores, timestamp_ms);
+        let gpu_with_detail = self.is_active(TelemetryChannel::GpuEngine)
+            && self.is_active(TelemetryChannel::GpuDetail)
+            && (self.channel_due(TelemetryChannel::GpuDetail, timestamp_ms)
+                || !self
+                    .last_sampled_ms
+                    .contains_key(&TelemetryChannel::GpuEngine));
+
+        if !cpu_with_cores && self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms) {
             self.provider.sample_cpu(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::CpuUtility, timestamp_ms);
@@ -320,6 +364,10 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             self.provider.sample_audio(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::AudioVolume, timestamp_ms);
+            if let Some(interval) = self.provider.audio_interval_ms() {
+                self.min_intervals_ms
+                    .insert(TelemetryChannel::AudioVolume, interval);
+            }
             self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::SystemUptime, timestamp_ms) {
@@ -338,7 +386,9 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         {
             self.last_tick_sampled = true;
         }
-        if self.channel_due(TelemetryChannel::GpuEngine, timestamp_ms) {
+        if !self.is_active(TelemetryChannel::GpuDetail)
+            && self.channel_due(TelemetryChannel::GpuEngine, timestamp_ms)
+        {
             self.provider.sample_gpu(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::GpuEngine, timestamp_ms);
@@ -351,14 +401,34 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             self.last_tick_sampled = true;
         }
         self.tick_performance(timestamp_ms);
+        self.fill_from_shared_queries(cpu_with_cores, gpu_with_detail, timestamp_ms);
         if self.last_tick_sampled {
             self.latest.timestamp_ms = timestamp_ms;
         }
-        if self.is_active(TelemetryChannel::GpuDetail) {
-            align_gpu_utilization(&mut self.latest, &self.latest_performance);
-        }
 
         &self.latest
+    }
+
+    /// 這一拍的每核心與 GPU 細項已經查詢過：由同一次讀數整理出合計與摘要。
+    fn fill_from_shared_queries(&mut self, cpu: bool, gpu: bool, timestamp_ms: u64) {
+        if cpu {
+            if !self.provider.cpu_from_cores(&mut self.latest) {
+                self.provider.sample_cpu(&mut self.latest);
+            }
+            self.last_sampled_ms
+                .insert(TelemetryChannel::CpuUtility, timestamp_ms);
+        }
+        if gpu {
+            // 摘要與細項同一次讀數：兩張卡片不會顯示不同的 GPU 數字
+            self.latest.gpu = self
+                .latest_performance
+                .gpu_detail
+                .as_ref()
+                .and_then(crate::perf_collectors::gpu_summary);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::GpuEngine, timestamp_ms);
+            self.last_tick_sampled = true;
+        }
     }
 
     /// 採集已訂閱且到期之進階效能頻道（無人訂閱的頻道完全不輪詢）。
@@ -404,24 +474,6 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     #[must_use]
     pub fn latest_masked_for(&self, manifest: &WidgetManifest) -> MaskedTelemetryBatch {
         self.latest.mask_for_manifest(manifest)
-    }
-}
-
-/// 兩條 GPU 頻道都在採集時，讓總覽的 GPU 使用率與細項的「最忙引擎」使用率一致。
-///
-/// 總覽（所有顯示卡）與細項（主顯示卡）是兩次不同的效能計數器查詢，數值會差幾個百分點；
-/// 同一時刻兩個小工具顯示不同的 GPU 數字會讓人無所適從，所以以細項為準。
-fn align_gpu_utilization(latest: &mut MaskedTelemetryBatch, perf: &PerformanceBatch) {
-    let busiest = perf.gpu_detail.as_ref().and_then(|detail| {
-        detail
-            .engines
-            .iter()
-            .map(|engine| engine.utilization_pct)
-            .filter(|pct| pct.is_finite())
-            .reduce(f32::max)
-    });
-    if let (Some(gpu), Some(pct)) = (latest.gpu.as_mut(), busiest) {
-        gpu.utilization_pct = pct.clamp(0.0, 100.0);
     }
 }
 
@@ -731,6 +783,24 @@ preferred_interval_ms = 10000
     }
 
     #[test]
+    fn a_clock_set_back_does_not_stop_sampling() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+        hub.subscribe(TelemetryChannel::CpuUtility);
+        hub.subscribe(TelemetryChannel::WirelessDevices);
+        hub.tick(7_200_000);
+        assert_eq!((hub.provider.cpu, hub.provider.wireless), (1, 1));
+
+        // 往回調一小時：下一拍就採集，快照帶著新的時間
+        let back = 3_600_000;
+        assert_eq!(hub.tick(back).timestamp_ms, back);
+        assert!(hub.last_tick_sampled());
+        assert_eq!((hub.provider.cpu, hub.provider.wireless), (2, 2));
+        // 之後照原本的間隔，不會每一拍都重新採集
+        hub.tick(back + 1_000);
+        assert_eq!((hub.provider.cpu, hub.provider.wireless), (3, 2));
+    }
+
+    #[test]
     fn set_channels_replaces_subscriptions_and_keeps_surviving_timestamps() {
         let mut hub = TelemetryHub::new(CountingMockProvider::default());
         hub.subscribe(TelemetryChannel::CpuUtility);
@@ -755,35 +825,99 @@ preferred_interval_ms = 10000
         assert_eq!(hub.active_channels().len(), 0);
     }
 
+    /// 每一份資料一拍只查詢一次：合計取自每核心的查詢，GPU 摘要取自細項。
     #[test]
-    fn gpu_overview_follows_the_busiest_detail_engine() {
-        use deskkit_common::{GpuDetailSnapshot, GpuEngineUsage, GpuSnapshot};
+    fn shared_queries_run_once_and_fill_both_channels() {
+        use deskkit_common::{GpuDetailSnapshot, GpuEngineUsage};
 
-        let mut latest = MaskedTelemetryBatch {
-            gpu: Some(GpuSnapshot {
-                utilization_pct: 29.0,
-                ..GpuSnapshot::default()
-            }),
-            ..MaskedTelemetryBatch::default()
-        };
-        let mut perf = PerformanceBatch::default();
-        align_gpu_utilization(&mut latest, &perf);
-        assert!((latest.gpu.as_ref().map_or(0.0, |g| g.utilization_pct) - 29.0).abs() < 0.01);
+        #[derive(Default)]
+        struct Shared {
+            cpu: usize,
+            cores: usize,
+            gpu: usize,
+            detail: usize,
+            /// 每核心的查詢有沒有合計列
+            has_total: bool,
+        }
+        impl TelemetryProvider for Shared {
+            fn sample_cpu(&mut self, _: &mut MaskedTelemetryBatch) {
+                self.cpu += 1;
+            }
+            fn sample_memory(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_network(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_battery(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_disk(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_audio(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_system(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_gpu(&mut self, _: &mut MaskedTelemetryBatch) {
+                self.gpu += 1;
+            }
+            fn sample_cpu_cores(&mut self, _: &mut PerformanceBatch) {
+                self.cores += 1;
+            }
+            fn cpu_from_cores(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {
+                if self.has_total {
+                    batch.cpu = Some(CpuSnapshot::default());
+                }
+                self.has_total
+            }
+            fn sample_gpu_detail(&mut self, perf: &mut PerformanceBatch) {
+                self.detail += 1;
+                perf.gpu_detail = Some(GpuDetailSnapshot {
+                    adapter_name: "RTX".to_string(),
+                    engines: [("Copy", 4.0), ("3D", 31.0)]
+                        .map(|(kind, utilization_pct)| GpuEngineUsage {
+                            kind: kind.to_string(),
+                            utilization_pct,
+                        })
+                        .to_vec(),
+                    dedicated_used_bytes: 3_000,
+                    dedicated_total_bytes: 8_000,
+                    ..GpuDetailSnapshot::default()
+                });
+            }
+        }
 
-        perf.gpu_detail = Some(GpuDetailSnapshot {
-            engines: vec![
-                GpuEngineUsage {
-                    kind: "Copy".to_string(),
-                    utilization_pct: 4.0,
-                },
-                GpuEngineUsage {
-                    kind: "3D".to_string(),
-                    utilization_pct: 31.0,
-                },
-            ],
-            ..GpuDetailSnapshot::default()
+        let mut hub = TelemetryHub::new(Shared {
+            has_total: true,
+            ..Shared::default()
         });
-        align_gpu_utilization(&mut latest, &perf);
-        assert!((latest.gpu.as_ref().map_or(0.0, |g| g.utilization_pct) - 31.0).abs() < 0.01);
+        hub.set_channels(&[TelemetryChannel::CpuUtility, TelemetryChannel::GpuEngine]);
+        hub.tick(1_000);
+        assert_eq!((hub.provider.cpu, hub.provider.gpu), (1, 1));
+
+        hub.set_channels(&[
+            TelemetryChannel::CpuUtility,
+            TelemetryChannel::CpuCores,
+            TelemetryChannel::GpuEngine,
+            TelemetryChannel::GpuDetail,
+        ]);
+        for second in 2..=5 {
+            hub.tick(second * 1_000);
+        }
+        assert_eq!((hub.provider.cpu, hub.provider.cores), (1, 4));
+        assert_eq!((hub.provider.gpu, hub.provider.detail), (1, 4));
+        assert!(hub.latest().cpu.is_some());
+        // 摘要與細項是同一次讀數
+        let gpu = hub.latest().gpu.clone().expect("gpu");
+        assert!((gpu.utilization_pct - 31.0).abs() < 0.01);
+        assert_eq!((gpu.vram_used_bytes, gpu.vram_total_bytes), (3_000, 8_000));
+        assert_eq!(gpu.adapter_name, "RTX");
+        // 每半秒的節拍：細項維持每秒一次，摘要跟著它，不另外查詢
+        hub.tick(5_500);
+        assert_eq!((hub.provider.gpu, hub.provider.detail), (1, 4));
+
+        // 查詢沒有合計列時改用原本的查詢
+        hub.provider.has_total = false;
+        hub.tick(6_000);
+        assert_eq!((hub.provider.cpu, hub.provider.cores), (2, 6));
+
+        // 細項早已採集，之後才加入摘要的卡片：不必等下一次細項
+        hub.set_channels(&[TelemetryChannel::GpuDetail]);
+        hub.latest.gpu = None;
+        hub.set_channels(&[TelemetryChannel::GpuDetail, TelemetryChannel::GpuEngine]);
+        hub.tick_between(6_000);
+        assert!(hub.last_tick_sampled() && hub.latest().gpu.is_some());
+        assert_eq!((hub.provider.gpu, hub.provider.detail), (1, 5));
     }
 }

@@ -31,6 +31,7 @@ style = "alarm"
 actions = ["snooze", "dismiss"]
 snooze_setting = "snooze_minutes"
 sound_setting = "sound"
+games_setting = "quiet_in_games"
 
 [[config]]
 key = "use_24h"
@@ -77,6 +78,13 @@ label = "提示音（一次）"
 [[config.options]]
 value = "silent"
 label = "不出聲"
+
+[[config]]
+key = "quiet_in_games"
+label = "玩遊戲時不要響"
+description = "只在全螢幕遊戲時有作用；看影片、用瀏覽器或簡報時照常響。"
+type = "bool"
+default = "true"
 
 [[actions]]
 id = "add_alarm"

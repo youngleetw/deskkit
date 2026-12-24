@@ -12,10 +12,11 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deskkit_common::{
-    AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot, GpuSnapshot,
+    AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot,
     MaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot, PerformanceBatch, SystemSnapshot,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -24,10 +25,6 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory1,
-};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -44,9 +41,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
-    PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows::Win32::System::Power::{
     BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION, BatteryInformation, GUID_DEVICE_BATTERY,
@@ -57,11 +53,12 @@ use windows::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::GetActiveProcessorCount;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 use crate::WirelessCollector;
 use crate::hub::TelemetryProvider;
-use crate::perf_collectors::PerformanceCollectors;
+use crate::perf_collectors::{Lazy, PerformanceCollectors, RATE_BASELINE};
+use crate::volume_watch::{VolumeSignal, WatchedEndpoint};
 
 /// `ALL_PROCESSOR_GROUPS` Win32 常數 (`0xFFFF`)。
 const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
@@ -157,6 +154,7 @@ impl PdhCpuQuery {
 
             // PDH 差值型計數器需先預採一次基線
             let _ = PdhCollectQueryData(query);
+            std::thread::sleep(RATE_BASELINE);
 
             Some(Self {
                 query,
@@ -220,187 +218,6 @@ impl Drop for PdhCpuQuery {
             }
             self.query = PDH_HQUERY::default();
         }
-    }
-}
-
-/// RAII 封裝的 Windows PDH GPU 引擎使用率查詢器（`\GPU Engine(*)\Utilization Percentage`）。
-///
-/// 與 Windows 工作管理員相同：將各行程之同類引擎（`engtype_3D`、`engtype_Copy`、`engtype_VideoDecode`、`engtype_Compute` 等）
-/// 依實體顯卡＋引擎類型分桶加總後取最大值，忠實反映當下 GPU 總體負載且無須管理員權限。
-struct PdhGpuQuery {
-    query: PDH_HQUERY,
-    engine_counter: PDH_HCOUNTER,
-    primed: bool,
-}
-
-impl PdhGpuQuery {
-    fn try_open() -> Option<Self> {
-        let mut query = PDH_HQUERY::default();
-        let mut engine_counter = PDH_HCOUNTER::default();
-        // SAFETY: 傳入合法指標與靜態寬字串；失敗時立即關閉 `query`。
-        unsafe {
-            if PdhOpenQueryW(PCWSTR::null(), 0, &raw mut query) != 0 {
-                return None;
-            }
-            let status = PdhAddEnglishCounterW(
-                query,
-                w!(r"\GPU Engine(*)\Utilization Percentage"),
-                0,
-                &raw mut engine_counter,
-            );
-            if status != 0 {
-                let _ = PdhCloseQuery(query);
-                return None;
-            }
-            let _ = PdhCollectQueryData(query);
-            Some(Self {
-                query,
-                engine_counter,
-                primed: true,
-            })
-        }
-    }
-
-    fn sample_utilization_pct(&mut self) -> Option<f32> {
-        if !self.primed {
-            return None;
-        }
-        // SAFETY: `self.query` 與 `self.engine_counter` 在 `Drop` 前維持有效；以兩階段呼叫配置足夠緩衝區讀取陣列。
-        unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
-            let mut buf_size: u32 = 0;
-            let mut item_count: u32 = 0;
-            let first = PdhGetFormattedCounterArrayW(
-                self.engine_counter,
-                PDH_FMT_DOUBLE,
-                &raw mut buf_size,
-                &raw mut item_count,
-                None,
-            );
-            // 讀不到任何引擎實例是「未知」，不是閒置的 0%
-            if first != PDH_MORE_DATA || buf_size == 0 {
-                return None;
-            }
-            let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
-            let slots = (buf_size as usize).div_ceil(item_size) + 1;
-            let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> =
-                vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); slots];
-            let second = PdhGetFormattedCounterArrayW(
-                self.engine_counter,
-                PDH_FMT_DOUBLE,
-                &raw mut buf_size,
-                &raw mut item_count,
-                Some(buf.as_mut_ptr()),
-            );
-            if second != 0 {
-                return None;
-            }
-            let valid_count = (item_count as usize).min(buf.len());
-            let mut buckets: HashMap<String, f64> = HashMap::new();
-            let mut readable = false;
-            for item in &buf[..valid_count] {
-                if item.FmtValue.CStatus != 0 {
-                    continue;
-                }
-                let val = item.FmtValue.Anonymous.doubleValue;
-                if !val.is_finite() {
-                    continue;
-                }
-                readable = true;
-                if val <= 0.0 {
-                    continue;
-                }
-                let inst = item.szName.to_string().unwrap_or_default();
-                let key = gpu_engine_bucket_key(&inst);
-                *buckets.entry(key).or_insert(0.0) += val;
-            }
-            if !readable {
-                return None;
-            }
-            let peak = buckets
-                .into_values()
-                .fold(0.0_f64, f64::max)
-                .clamp(0.0, 100.0);
-            #[allow(clippy::cast_possible_truncation)]
-            Some(peak as f32)
-        }
-    }
-}
-
-impl Drop for PdhGpuQuery {
-    fn drop(&mut self) {
-        if !self.query.is_invalid() {
-            // SAFETY: 釋放由 `PdhOpenQueryW` 建立之 GPU 查詢控制代碼。
-            unsafe {
-                let _ = PdhCloseQuery(self.query);
-            }
-            self.query = PDH_HQUERY::default();
-        }
-    }
-}
-
-/// 由 PDH `GPU Engine` 實例名稱萃取 `(phys_X, engtype_Y)` 分桶鍵值（例：`phys_0|3D`）。
-fn gpu_engine_bucket_key(instance_name: &str) -> String {
-    let phys = instance_name.find("phys_").map_or("0", |p| {
-        let rest = &instance_name[p + 5..];
-        rest.split('_').next().unwrap_or("0")
-    });
-    let eng_type = instance_name
-        .find("engtype_")
-        .map_or("3D", |p| &instance_name[p + 8..]);
-    format!("{phys}|{eng_type}")
-}
-
-/// 透過原生 DXGI 查詢主要實體顯示卡之友善名稱與即時 VRAM 用量（免管理員權限，自動排除軟體渲染器）。
-fn query_primary_gpu_vram() -> Option<(String, u64, u64)> {
-    // SAFETY: 標準只讀 DXGI 1.4 介面查詢，僅列舉本機顯示卡並查詢 VRAM 統計。
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best: Option<(String, u64, u64)> = None;
-        let mut idx = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(idx) {
-            idx += 1;
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
-            };
-            #[allow(clippy::cast_sign_loss)]
-            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
-                continue;
-            }
-            let total_dedicated = desc.DedicatedVideoMemory as u64;
-            let name = decode_utf16_null_terminated(&desc.Description)
-                .trim()
-                .to_string();
-            let (used_bytes, total_bytes) = if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
-                let mut mem_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                if adapter3
-                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &raw mut mem_info)
-                    .is_ok()
-                {
-                    let total = if total_dedicated > 0 {
-                        total_dedicated
-                    } else {
-                        mem_info.Budget
-                    };
-                    (mem_info.CurrentUsage, total)
-                } else {
-                    (0, 0)
-                }
-            } else {
-                // 用量讀不到時總量也回報 0（未知），不寫成「已用 0」
-                (0, 0)
-            };
-
-            let replace = best
-                .as_ref()
-                .is_none_or(|(_, _, prev_total)| total_bytes > *prev_total);
-            if replace {
-                best = Some((clean_gpu_adapter_name(&name), used_bytes, total_bytes));
-            }
-        }
-        best
     }
 }
 
@@ -707,8 +524,8 @@ fn query_hardware_battery_health() -> BatteryHealthData {
 
 /// Windows 實體系統遙測提供者（100% 標準使用者免提權）。
 pub struct WindowsTelemetryProvider {
-    cpu_query: Option<PdhCpuQuery>,
-    gpu_query: Option<PdhGpuQuery>,
+    /// 合計使用率；有卡片顯示每個核心時改用 `performance` 的同一次查詢，不開啟這一個
+    cpu_query: Lazy<PdhCpuQuery>,
     logical_cores: u16,
     net_baseline: NetworkBaseline,
     battery_health_cache: Option<(Instant, BatteryHealthData)>,
@@ -716,7 +533,9 @@ pub struct WindowsTelemetryProvider {
     /// 已經寫入批次的無線電量結果編號
     wireless_seen: u64,
     audio_enumerator: Option<IMMDeviceEnumerator>,
-    audio_endpoint: Option<IAudioEndpointVolume>,
+    audio_endpoint: Option<WatchedEndpoint<IAudioEndpointVolume>>,
+    /// 音量改變時的通知；`None` 時每一拍讀取
+    volume_signal: Option<Arc<VolumeSignal>>,
     /// 快取 `audio_endpoint` 時的 [`crate::audio_mixer::default_output_generation`]
     audio_generation: u64,
     /// 進階效能採集器（各頻道第一次被取樣時才開啟查詢，無人訂閱時零成本）
@@ -748,8 +567,7 @@ impl WindowsTelemetryProvider {
             (u16::try_from(count).unwrap_or(1), enumerator)
         };
         Self {
-            cpu_query: PdhCpuQuery::try_open(),
-            gpu_query: PdhGpuQuery::try_open(),
+            cpu_query: Lazy::Untried,
             logical_cores,
             net_baseline: NetworkBaseline::default(),
             battery_health_cache: None,
@@ -757,16 +575,28 @@ impl WindowsTelemetryProvider {
             wireless_seen: 0,
             audio_enumerator,
             audio_endpoint: None,
+            volume_signal: None,
             audio_generation: 0,
             performance: PerformanceCollectors::new(logical_cores),
         }
+    }
+
+    /// 主輸出音量在 DeskKit 以外改變時以 `signal` 通知。
+    #[must_use]
+    pub(crate) fn notify_volume(mut self, signal: Arc<VolumeSignal>) -> Self {
+        self.volume_signal = Some(signal);
+        self
     }
 }
 
 impl TelemetryProvider for WindowsTelemetryProvider {
     fn sample_cpu(&mut self, batch: &mut MaskedTelemetryBatch) {
         // PDH 查詢或取樣失敗時不捏造 0 值快照，讓消費端如實顯示「無法使用」。
-        if let Some((util, freq_mhz)) = self.cpu_query.as_mut().and_then(PdhCpuQuery::sample) {
+        if let Some((util, freq_mhz)) = self
+            .cpu_query
+            .get_or_init(PdhCpuQuery::try_open)
+            .and_then(PdhCpuQuery::sample)
+        {
             batch.cpu = Some(CpuSnapshot {
                 total_utility_pct: util,
                 frequency_mhz: freq_mhz,
@@ -1009,7 +839,7 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             self.audio_endpoint = None;
         }
         // 優先複用已快取的 `IAudioEndpointVolume`（零 COM 重建與零 Handle 震盪）；僅在換過裝置或讀取失敗時重建
-        if let Some(ref ep) = self.audio_endpoint {
+        if let Some(ep) = self.audio_endpoint.as_ref().map(WatchedEndpoint::endpoint) {
             // SAFETY: `ep` 為有效快取之 Core Audio COM 介面。
             if let Some(audio) = unsafe { read_endpoint_audio_snapshot(ep) } {
                 batch.audio = Some(audio);
@@ -1029,12 +859,30 @@ impl TelemetryProvider for WindowsTelemetryProvider {
                 .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok())
         };
         if let Some(ep) = acquired {
+            // 先登記再讀取：兩者之間的改變也會收到通知
+            let ep = WatchedEndpoint::new(ep, self.volume_signal.as_ref());
             // SAFETY: `ep` 剛成功啟用。
-            if let Some(audio) = unsafe { read_endpoint_audio_snapshot(&ep) } {
+            if let Some(audio) = unsafe { read_endpoint_audio_snapshot(ep.endpoint()) } {
                 batch.audio = Some(audio);
             }
             self.audio_endpoint = Some(ep);
         }
+    }
+
+    fn audio_interval_ms(&self) -> Option<u64> {
+        /// 有通知時仍偶爾讀一次：音訊服務重新啟動後舊的裝置不再通知。
+        const CATCH_UP_MS: u64 = 5_000;
+        let notifies = self
+            .audio_endpoint
+            .as_ref()
+            .is_some_and(WatchedEndpoint::notifies);
+        notifies.then_some(CATCH_UP_MS).or(Some(
+            crate::hub::TelemetryChannel::AudioVolume.default_min_interval_ms(),
+        ))
+    }
+
+    fn release_audio(&mut self) {
+        self.audio_endpoint = None;
     }
 
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch) {
@@ -1058,28 +906,23 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 
     fn sample_gpu(&mut self, batch: &mut MaskedTelemetryBatch) {
-        let util_pct = self
-            .gpu_query
-            .as_mut()
-            .and_then(PdhGpuQuery::sample_utilization_pct);
-        let vram_info = query_primary_gpu_vram();
-        // 使用率無法取得時不捏造 0%（`GpuSnapshot` 無「未知」語意），VRAM 資料一并不上報。
-        let Some(util_pct) = util_pct else {
-            batch.gpu = None;
-            return;
-        };
-        let (adapter_name, vram_used_bytes, vram_total_bytes) =
-            vram_info.unwrap_or_else(|| ("GPU".to_string(), 0, 0));
-        batch.gpu = Some(GpuSnapshot {
-            utilization_pct: util_pct.clamp(0.0, 100.0),
-            vram_used_bytes,
-            vram_total_bytes,
-            adapter_name,
-        });
+        batch.gpu = self.performance.sample_gpu_summary();
     }
 
     fn sample_media(&mut self, batch: &mut MaskedTelemetryBatch) {
         batch.media = crate::media_smtc::sample_current_media();
+    }
+
+    fn cpu_from_cores(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {
+        let Some((total_utility_pct, frequency_mhz)) = self.performance.cpu_total() else {
+            return false;
+        };
+        batch.cpu = Some(CpuSnapshot {
+            total_utility_pct,
+            frequency_mhz,
+            logical_cores: self.logical_cores,
+        });
+        true
     }
 
     fn sample_cpu_cores(&mut self, perf: &mut PerformanceBatch) {

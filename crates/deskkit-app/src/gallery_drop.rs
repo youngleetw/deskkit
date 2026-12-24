@@ -458,6 +458,7 @@ impl GalleryDrop {
             may_defer: false,
             deferred: false,
             pending: false,
+            on_gpu: false,
         })
     }
 
@@ -982,6 +983,7 @@ mod tests {
             width_px: 4,
             height_px: 4,
             bgra_pixels: vec![0; 64],
+            image: None,
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             revision,
             sample: false,

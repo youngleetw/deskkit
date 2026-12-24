@@ -790,6 +790,13 @@ impl WidgetAnimator {
         &self.scratch
     }
 
+    /// 下一次 [`Self::advance`] 直接落在新的數值與走勢圖，不從目前的畫面變過去（卡片剛才看不到）。
+    pub fn settle_values(&mut self) {
+        self.ratios.clear();
+        self.counters.clear();
+        self.charts.clear();
+    }
+
     /// 更新所有儀表與進度條的目標比例，並推進全部彈簧一步。
     ///
     /// 回傳 `true` 表示至少有一個儀表仍在移動，繪製時應改用 [`Self::animated_nodes`]；

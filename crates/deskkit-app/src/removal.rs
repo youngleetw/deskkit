@@ -13,11 +13,17 @@ use deskkit_common::package::{
     finalize_staged_removal, pending_staged_removals, restore_staged_removal,
 };
 use deskkit_common::trust::remove_local_trust;
+use deskkit_desktop::PersistedLayout;
 use deskkit_render::UNDO_REMOVAL_WINDOW;
 use deskkit_runtime::sanitize_widget_dir_name;
 
 /// 宿主真正刪除前多等的時間：管理中心的「復原」按鈕消失後才刪，避免邊界時序。
 const FINALIZE_MARGIN: Duration = Duration::from_secs(2);
+
+/// 從桌面移除的額外實例，設定與資料保留多久。
+const REMOVED_DATA_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// 「看過的最晚時間」每前進這麼多才更新一次，不讓每次存檔的內容都不同。
+const LATEST_TIME_STEP_MS: u64 = 60 * 60 * 1_000;
 
 /// 一筆等待真正刪除（或復原）的移除。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,15 +182,64 @@ pub fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
     }
 }
 
-/// 清除已移除（不在啟用清單中）的額外實例留下的設定檔與資料夾（`FP-30`：移除後可在管理中心
-/// 「復原」，所以等到下次啟動才清除）。回傳清除的實例鍵。
-pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<String> {
-    let mut stale = extra_instance_keys_on_disk(paths);
-    stale.retain(|key| !enabled.contains(key));
-    for key in &stale {
-        purge_instance_data(key, paths);
+/// 啟動時清除已從桌面移除滿 7 天的額外實例（`FP-30`）留下的設定檔與資料夾；`in_use` 為仍有人使用的
+/// 實例鍵。還沒滿的（記在 `persisted.removed_instances`）連同外觀與位置一起保留。回傳清除的實例鍵。
+///
+/// 期限從移除後第一次啟動算起，所以不會少於 7 天：移除當下可能還有情境在使用它，那時記下的時間不能
+/// 作準。沒有紀錄的（舊版移除的、紀錄遺失的）也從這次啟動算起，不會立刻清除。
+pub fn sweep_removed_instances(
+    in_use: &[String],
+    persisted: &mut PersistedLayout,
+    paths: &RemovalPaths,
+    now_ms: u64,
+) -> Vec<String> {
+    let mut unused = extra_instance_keys_on_disk(paths);
+    unused.extend(extra_instance_keys_in_layout(persisted));
+    unused.retain(|key| !in_use.contains(key));
+    let removed = &mut persisted.removed_instances;
+    removed.latest_ms = removed.latest_ms.max(now_ms);
+    let start = removed.latest_ms;
+    removed.since_ms.retain(|key, _| unused.contains(key));
+    let mut expired = Vec::new();
+    for key in unused {
+        let since = *removed.since_ms.entry(key.clone()).or_insert(start);
+        // 系統時間比紀錄還早（被往回調）時算 0
+        if now_ms.saturating_sub(since) >= REMOVED_DATA_RETENTION_MS {
+            removed.since_ms.remove(&key);
+            purge_instance_data(&key, paths);
+            expired.push(key);
+        }
     }
-    stale.into_iter().collect()
+    expired
+}
+
+/// 版面改變時呼叫：回到桌面的實例不再計算保留期限（之後再移除時重新算起），並記下看過的最晚時間。
+pub fn note_enabled_instances(persisted: &mut PersistedLayout, now_ms: u64) {
+    let enabled = &persisted.enabled_widgets;
+    let removed = &mut persisted.removed_instances;
+    removed.since_ms.retain(|key, _| !enabled.contains(key));
+    if now_ms >= removed.latest_ms.saturating_add(LATEST_TIME_STEP_MS) {
+        removed.latest_ms = now_ms;
+    }
+}
+
+/// 版面中記有尺寸、外觀或位置的額外實例（不一定有設定檔）。
+fn extra_instance_keys_in_layout(persisted: &PersistedLayout) -> Vec<String> {
+    let placed = persisted
+        .monitor_layouts
+        .values()
+        .flatten()
+        .map(|p| &p.stem);
+    persisted
+        .widget_sizes
+        .keys()
+        .chain(persisted.widget_tones.keys())
+        .chain(persisted.widget_fonts.keys())
+        .chain(persisted.dormant_placements.keys())
+        .chain(placed)
+        .filter(|key| deskkit_common::InstanceKey::parse(key).is_some_and(|k| !k.is_primary()))
+        .cloned()
+        .collect()
 }
 
 /// 掃描磁碟，列出留有設定檔或資料夾的額外實例鍵（`#2` 起；不含各套件的第一個實例）。
@@ -321,9 +376,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sweeping_removes_only_disabled_extra_instances() {
-        let root = std::env::temp_dir().join(format!("deskkit-sweep-test-{}", std::process::id()));
+    const DAY: u64 = 24 * 60 * 60 * 1_000;
+
+    fn sweep_fixture(name: &str) -> (PathBuf, RemovalPaths) {
+        let root =
+            std::env::temp_dir().join(format!("deskkit-sweep-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let paths = paths_in(&root);
         fs::create_dir_all(&paths.configs_dir).expect("configs");
@@ -338,22 +395,86 @@ mod tests {
             fs::write(paths.configs_dir.join(name), "x").expect("write");
         }
         fs::create_dir_all(paths.data_root.join("com.example.a#3")).expect("data");
-        let enabled = vec!["com.example.a#2".to_string()];
+        (root, paths)
+    }
+
+    #[test]
+    fn removed_copies_keep_their_data_for_seven_days() {
+        let (root, paths) = sweep_fixture("days");
+        let in_use = vec!["com.example.a#2".to_string()];
+        let mut layout = PersistedLayout::default();
+        let start = 1_000 * DAY;
+        // 移除後第一次啟動沒有紀錄：從現在算起，什麼都不刪
+        for day in [0, 1, 6] {
+            let swept = sweep_removed_instances(&in_use, &mut layout, &paths, start + day * DAY);
+            assert_eq!(swept, Vec::<String>::new(), "第 {day} 天");
+            assert!(paths.configs_dir.join("com.example.a#3.toml").exists());
+            assert!(paths.data_root.join("com.example.a#3").exists());
+        }
+        assert_eq!(layout.removed_instances.since_ms.len(), 2);
         assert_eq!(
-            sweep_removed_instances(&enabled, &paths),
+            sweep_removed_instances(&in_use, &mut layout, &paths, start + 7 * DAY),
             vec!["com.example.a#3".to_string(), "com.toml.kit#2".to_string()]
         );
-        assert!(
-            !paths
-                .configs_dir
-                .join("com.toml.kit#2.toml.corrupt-17")
-                .exists()
-        );
-        assert!(paths.configs_dir.join("com.example.a.toml").exists());
-        assert!(paths.configs_dir.join("com.example.a#2.toml").exists());
-        assert!(!paths.configs_dir.join("com.example.a#3.toml").exists());
-        assert!(!paths.configs_dir.join("com.example.a#3.toml.bak").exists());
+        assert!(layout.removed_instances.since_ms.is_empty());
+        for (name, kept) in [
+            ("com.toml.kit#2.toml.corrupt-17", false),
+            ("com.example.a.toml", true),
+            ("com.example.a#2.toml", true),
+            ("com.example.a#3.toml", false),
+            ("com.example.a#3.toml.bak", false),
+        ] {
+            assert_eq!(paths.configs_dir.join(name).exists(), kept, "{name}");
+        }
         assert!(!paths.data_root.join("com.example.a#3").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clock_set_back_never_shortens_the_seven_days() {
+        let (root, paths) = sweep_fixture("clock");
+        let start = 1_000 * DAY;
+        let sweep_at = |layout: &mut PersistedLayout, at: u64| {
+            sweep_removed_instances(&[], layout, &paths, at).len()
+        };
+        // 記錄之後時間往回調 30 天，再調回來：仍從原本的時間算起
+        let mut layout = PersistedLayout::default();
+        assert_eq!(sweep_at(&mut layout, start), 0);
+        assert_eq!(sweep_at(&mut layout, start - 30 * DAY), 0);
+        assert_eq!(sweep_at(&mut layout, start + DAY), 0);
+        // 時間往回調之後才第一次看到：以看過的最晚時間記錄，調回來時不會被當成已過 30 天
+        let mut layout = PersistedLayout::default();
+        note_enabled_instances(&mut layout, start);
+        assert_eq!(sweep_at(&mut layout, start - 30 * DAY), 0);
+        assert_eq!(sweep_at(&mut layout, start + DAY), 0);
+        assert!(paths.configs_dir.join("com.example.a#3.toml").exists());
+        assert_eq!(sweep_at(&mut layout, start + 7 * DAY), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_that_was_used_again_starts_over() {
+        let (root, paths) = sweep_fixture("again");
+        let key = "com.example.a#3".to_string();
+        let mut layout = PersistedLayout::default();
+        let start = 1_000 * DAY;
+        let in_use = vec!["com.example.a#2".to_string(), "com.toml.kit#2".to_string()];
+        sweep_removed_instances(&in_use, &mut layout, &paths, start);
+        assert!(layout.removed_instances.since_ms.contains_key(&key));
+        // 第 6 天放回桌面又移除，中間沒有重新啟動
+        layout.enabled_widgets.push(key.clone());
+        note_enabled_instances(&mut layout, start + 6 * DAY);
+        layout.enabled_widgets.clear();
+        note_enabled_instances(&mut layout, start + 6 * DAY);
+        assert!(
+            sweep_removed_instances(&in_use, &mut layout, &paths, start + 8 * DAY).is_empty(),
+            "距離移除只有兩天"
+        );
+        // 情境還在使用的不計算
+        let mut with_scene = in_use.clone();
+        with_scene.push(key.clone());
+        sweep_removed_instances(&with_scene, &mut layout, &paths, start + 9 * DAY);
+        assert!(layout.removed_instances.since_ms.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
