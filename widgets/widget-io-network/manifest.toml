@@ -4,7 +4,7 @@ name = "磁碟與網路"
 version = "0.1.0"
 min_host_version = "0.10.0"
 wit_version = "0.6.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "磁碟讀寫速率、儲存空間，以及網路上傳與下載速度"
 author = "DeskKit Official"
@@ -184,9 +184,9 @@ description = "在 MB/s 與 Mbps 之間切換"
 [[actions]]
 id = "next_drive"
 visible_when = { key = "mode", equals = "disk-space" }
-label = "切換 2×2 卡片的磁碟"
+label = "切換小卡片的磁碟"
 button_label = "切換"
-description = "2×2 儲存空間卡片有多個磁碟時，換到下一個"
+description = "1×2、2×1 與 2×2 的儲存空間卡片有多個磁碟時，換到下一個"
 
 [[actions]]
 id = "copy_ip"

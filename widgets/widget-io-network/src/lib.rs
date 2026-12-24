@@ -6,7 +6,9 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 mod modes;
+mod parts;
 mod shared;
+mod usage_log;
 
 use deskkit_sdk::{
     ConfigMemory, FlatNodeKind, FlatUiNode, FrameContext, MaskedTelemetryBatch, PerformanceBatch,

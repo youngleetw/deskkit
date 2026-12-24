@@ -79,17 +79,21 @@ impl Rate {
     /// 位元組速率：以 1024 進位，沿用 Windows 的 `KB/s`／`MB/s`／`GB/s` 標示。
     pub fn bytes(bytes_per_sec: u64) -> Self {
         #[allow(clippy::cast_precision_loss)]
-        Self::three_digits(bytes_per_sec as f64, 1024.0, ["KB/s", "MB/s", "GB/s"])
+        Self::three_digits(bytes_per_sec as f64, 1024.0, &["KB/s", "MB/s", "GB/s"])
     }
 
     /// 位元速率：以 1000 進位的 `Kbps`／`Mbps`／`Gbps`。
     pub fn bits(bytes_per_sec: u64) -> Self {
         #[allow(clippy::cast_precision_loss)]
-        Self::three_digits(bytes_per_sec as f64 * 8.0, 1000.0, ["Kbps", "Mbps", "Gbps"])
+        Self::three_digits(
+            bytes_per_sec as f64 * 8.0,
+            1000.0,
+            &["Kbps", "Mbps", "Gbps"],
+        )
     }
 
     /// 三位有效數字：小於 10 兩位小數、小於 100 一位小數、其餘整數；達 1000 進下一級單位。
-    fn three_digits(value: f64, base: f64, units: [&'static str; 3]) -> Self {
+    fn three_digits(value: f64, base: f64, units: &[&'static str]) -> Self {
         let mut scaled = value / base;
         let mut idx = 0;
         while idx + 1 < units.len() && scaled >= 999.5 {
@@ -137,15 +141,206 @@ fn visible_secs(size: WidgetSize) -> usize {
     }
 }
 
+/// 較長的走勢每 20 秒一格，共 15 分鐘；點數與即時走勢的最寬版面相同。
+const SPAN_MS: u64 = 20_000;
+const SPANS_LEN: usize = 45;
+/// 累積 3 分鐘才顯示較長的統計：只有一兩點的走勢看不出東西。
+const MIN_SPANS: usize = 9;
+/// 兩筆之間超過這個時間（睡眠、全螢幕暫停）就不計入累計，因為不知道中間的流量。
+const MAX_GAP_MS: u64 = 5_000;
+
+/// 20 秒內兩個方向的平均與最高速率。
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    average: [f32; 2],
+    peak: [f32; 2],
+}
+
+/// 開始顯示以來的統計：平均、最高、累計，以及過去 15 分鐘的走勢。
+#[derive(Debug, Default)]
+pub struct Session {
+    last_ms: Option<u64>,
+    /// 有資料的時間
+    elapsed_ms: u64,
+    /// 累計位元組；以速率乘以時間得出
+    total: [f64; 2],
+    peak: [u64; 2],
+    now: [u64; 2],
+    /// 已經過完的每 20 秒
+    spans: VecDeque<Span>,
+    /// 目前這一格的最高速率
+    span_peak: [u64; 2],
+    /// 目前這一格開始時的 `elapsed_ms` 與 `total`
+    span_start: (u64, [f64; 2]),
+    /// 上次的記錄時間與累計文字
+    told: (u64, [String; 2]),
+}
+
+impl Session {
+    /// 記錄一筆；累計或記錄時間的文字改變時回傳 `true`。
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn record(&mut self, timestamp_ms: u64, inbound: u64, outbound: u64) -> bool {
+        self.now = [inbound, outbound];
+        for (lane, rate) in self.now.into_iter().enumerate() {
+            self.peak[lane] = self.peak[lane].max(rate);
+            self.span_peak[lane] = self.span_peak[lane].max(rate);
+        }
+        let step = self
+            .last_ms
+            .replace(timestamp_ms)
+            .map_or(0, |last| timestamp_ms.saturating_sub(last));
+        if step == 0 {
+            return false;
+        }
+        if step > MAX_GAP_MS {
+            // 走勢圖的時間軸是連續的：中斷之後從頭累積
+            self.spans.clear();
+            self.span_start = (self.elapsed_ms, self.total);
+            self.span_peak = self.now;
+            return false;
+        }
+        self.elapsed_ms += step;
+        for (total, rate) in self.total.iter_mut().zip(self.now) {
+            *total += rate as f64 * step as f64 / 1_000.0;
+        }
+        let (since_ms, since) = self.span_start;
+        let span = self.elapsed_ms - since_ms;
+        if span >= SPAN_MS {
+            if self.spans.len() == SPANS_LEN {
+                self.spans.pop_front();
+            }
+            let average = |i: usize| ((self.total[i] - since[i]) * 1_000.0 / span as f64) as f32;
+            self.spans.push_back(Span {
+                average: [average(0), average(1)],
+                peak: self.span_peak.map(|rate| rate as f32),
+            });
+            self.span_start = (self.elapsed_ms, self.total);
+            self.span_peak = self.now;
+        }
+        let told = (
+            self.elapsed_ms / 60_000,
+            [self.total_text(0), self.total_text(1)],
+        );
+        let changed = self.told != told;
+        self.told = told;
+        changed
+    }
+
+    /// 開始顯示以來的最高速率。
+    pub const fn peak(&self, lane: usize) -> u64 {
+        self.peak[lane]
+    }
+
+    /// 開始顯示以來的平均速率。
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn average(&self, lane: usize) -> u64 {
+        if self.elapsed_ms == 0 {
+            self.now[lane]
+        } else {
+            (self.total[lane] * 1_000.0 / self.elapsed_ms as f64).round() as u64
+        }
+    }
+
+    /// 開始顯示以來的累計「1.20 GB」。
+    pub fn total_text(&self, lane: usize) -> String {
+        amount(self.total[lane])
+    }
+
+    /// 兩個方向合計。
+    pub fn sum_text(&self) -> String {
+        amount(self.total[0] + self.total[1])
+    }
+
+    /// 「記錄 1 小時 12 分」：平均、最高與累計涵蓋的時間。
+    pub fn span_text(&self) -> String {
+        match self.elapsed_ms / 60_000 {
+            0 => "記錄不到 1 分鐘".to_string(),
+            minutes @ 1..60 => format!("記錄 {minutes} 分鐘"),
+            minutes if minutes < 24 * 60 => {
+                format!("記錄 {} 小時 {} 分", minutes / 60, minutes % 60)
+            }
+            minutes => format!("記錄 {} 天 {} 小時", minutes / 1_440, minutes % 1_440 / 60),
+        }
+    }
+
+    /// 過去 15 分鐘每 20 秒的最高速率，最後一點是還沒過完的這一格；
+    /// 因此不會低於旁邊 45 秒走勢的峰值。累積不到 3 分鐘時為 `None`。
+    #[allow(clippy::cast_precision_loss)]
+    fn long_peaks(&self, lane: usize) -> Option<Vec<f32>> {
+        if self.spans.len() < MIN_SPANS {
+            return None;
+        }
+        let past = self.spans.iter().map(|span| span.peak[lane]);
+        let skip = (self.spans.len() + 1).saturating_sub(SPANS_LEN);
+        let now = self.span_peak[lane] as f32;
+        Some(past.skip(skip).chain([now]).collect())
+    }
+
+    /// 過去 15 分鐘的走勢與其中的最高值；累積不到 3 分鐘時為 `None`。
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn long_chart(&self) -> Option<(UiNode, u64)> {
+        let lanes = [self.long_peaks(0)?, self.long_peaks(1)?];
+        let top = lanes.iter().flatten().copied().fold(0.0, f32::max);
+        let [points, secondary] = lanes.map(|rates| {
+            let mut line = vec![NO_SAMPLE; SPANS_LEN.saturating_sub(rates.len())];
+            line.extend(rates);
+            line
+        });
+        let chart = UiNode::Sparkline {
+            points,
+            secondary: Some(secondary),
+            auto_scale: true,
+            color: SemanticColor::Accent,
+        }
+        .with_grid_lines(3);
+        Some((chart, top.round() as u64))
+    }
+
+    /// 過去 15 分鐘一個方向的（最高、平均）；累積不到 3 分鐘時為 `None`。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn long_stats(&self, lane: usize) -> Option<(u64, u64)> {
+        let top = self.long_peaks(lane)?.into_iter().fold(0.0, f32::max);
+        let sum: f32 = self.spans.iter().map(|span| span.average[lane]).sum();
+        let average = sum / self.spans.len() as f32;
+        Some((top.round() as u64, average.round() as u64))
+    }
+}
+
+/// 傳輸量「1.20 GB」：以 1024 進位，三位有效數字。
+fn amount(bytes: f64) -> String {
+    let rate = Rate::three_digits(bytes, 1024.0, &["KB", "MB", "GB", "TB"]);
+    format!("{} {}", rate.number, rate.unit)
+}
+
+/// 走勢圖的一格：該秒內的最高值。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Slot {
+    inbound: f32,
+    outbound: f32,
+    /// 忙碌程度 (0–1)；沒有讀數時為 `None`
+    level: Option<f32>,
+}
+
 /// 兩個方向最近的速率歷史：每秒一格，與批次到達的頻率無關。
 #[derive(Debug)]
 pub struct FlowHistory {
-    /// 每格為（讀取／下載、寫入／上傳）在該秒內的最高速率
-    slots: VecDeque<(f32, f32)>,
+    slots: VecDeque<Slot>,
     /// 最後一格的時間（Unix 秒）
     last_sec: u64,
     /// 目前的版面顯示最近幾秒；峰值也只計這幾秒
     visible: Cell<usize>,
+    /// 目前的版面有累計與記錄時間：這些文字改變時也要重繪
+    detailed: Cell<bool>,
+    /// 開始顯示以來的統計
+    pub session: Session,
 }
 
 impl Default for FlowHistory {
@@ -154,26 +349,46 @@ impl Default for FlowHistory {
             slots: VecDeque::new(),
             last_sec: 0,
             visible: Cell::new(HISTORY_LEN),
+            detailed: Cell::new(false),
+            session: Session::default(),
         }
     }
 }
 
 impl FlowHistory {
-    /// 記錄一筆速率；走勢圖形狀因此改變時回傳 `true`。
+    /// 記錄一筆速率；走勢圖形狀或統計文字因此改變時回傳 `true`。
     ///
     /// 遙測速率是自上次採樣以來的平均值，所以中間缺漏的秒數以這一筆補上；
     /// 缺漏達整個視窗時重新開始。
     #[allow(clippy::cast_precision_loss)]
-    pub fn record(&mut self, timestamp_ms: u64, inbound: u64, outbound: u64) -> bool {
+    pub fn record(
+        &mut self,
+        timestamp_ms: u64,
+        inbound: u64,
+        outbound: u64,
+        level: Option<f32>,
+    ) -> bool {
+        let told = self.session.record(timestamp_ms, inbound, outbound) && self.detailed.get();
         let sec = timestamp_ms / 1000;
-        let value = (inbound as f32, outbound as f32);
+        let value = Slot {
+            inbound: inbound as f32,
+            outbound: outbound as f32,
+            level,
+        };
         let elapsed = sec.saturating_sub(self.last_sec);
         if elapsed >= HISTORY_LEN as u64 || self.last_sec > sec + CLOCK_STEP_TOLERANCE_SECS {
             self.slots.clear();
         } else if elapsed == 0 {
             if let Some(slot) = self.slots.back_mut() {
-                let raised = (slot.0.max(value.0), slot.1.max(value.1));
-                return std::mem::replace(slot, raised) != raised;
+                let raised = Slot {
+                    inbound: slot.inbound.max(value.inbound),
+                    outbound: slot.outbound.max(value.outbound),
+                    level: match (slot.level, level) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
+                };
+                return std::mem::replace(slot, raised) != raised || told;
             }
         }
         let was_flat = self.looks_flat();
@@ -185,12 +400,13 @@ impl FlowHistory {
             self.slots.push_back(value);
         }
         self.last_sec = sec;
-        !(was_flat && self.looks_flat())
+        !(was_flat && self.looks_flat()) || told
     }
 
     /// 清空歷史。
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.session = Session::default();
     }
 
     /// 已涵蓋的秒數。
@@ -202,6 +418,13 @@ impl FlowHistory {
     /// 開始產生這個尺寸的版面。
     pub fn begin_frame(&self, size: WidgetSize) {
         self.visible.set(visible_secs(size));
+        self.detailed.set(matches!(
+            size,
+            WidgetSize::Tall2x4
+                | WidgetSize::Medium4x2
+                | WidgetSize::Large4x4
+                | WidgetSize::XLarge6x4
+        ));
     }
 
     /// 走勢圖與峰值涵蓋的秒數。
@@ -210,7 +433,7 @@ impl FlowHistory {
     }
 
     /// 畫面上的格子（由舊到新）。
-    fn shown(&self) -> impl Iterator<Item = &(f32, f32)> {
+    fn shown(&self) -> impl Iterator<Item = &Slot> {
         let hidden = self.slots.len().saturating_sub(self.visible.get());
         self.slots.iter().skip(hidden)
     }
@@ -226,7 +449,7 @@ impl FlowHistory {
 
     /// 固定點數的一條線：還沒發生的時間在前面補 [`NO_SAMPLE`]，新的資料由右邊滑進來。
     /// 補的點不列入 [`Self::peak`]；沒有任何讀數時為空（只畫格線）。
-    fn line(&self, pick: impl Fn(&(f32, f32)) -> f32) -> Vec<f32> {
+    fn line(&self, pick: impl Fn(&Slot) -> f32) -> Vec<f32> {
         if self.slots.is_empty() {
             return Vec::new();
         }
@@ -237,8 +460,9 @@ impl FlowHistory {
     }
 
     fn max(&self) -> f32 {
-        self.shown()
-            .fold(0.0_f32, |acc, slot| acc.max(slot.0).max(slot.1))
+        self.shown().fold(0.0_f32, |acc, slot| {
+            acc.max(slot.inbound).max(slot.outbound)
+        })
     }
 
     /// 畫面上這段期間兩個方向的最大速率，也就是走勢圖頂端代表的速率；尚無資料時為 `None`。
@@ -247,22 +471,73 @@ impl FlowHistory {
         (!self.slots.is_empty()).then(|| self.max().round() as u64)
     }
 
+    /// 一個方向在畫面上這段期間的最大速率。
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn lane_peak(&self, lane: usize) -> Option<u64> {
+        self.shown()
+            .map(|slot| [slot.inbound, slot.outbound][lane.min(1)])
+            .reduce(f32::max)
+            .map(|peak| peak.round() as u64)
+    }
+
+    /// 一個方向在畫面上這段期間的平均速率。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn lane_average(&self, lane: usize) -> Option<u64> {
+        let count = self.shown().count();
+        let sum: f32 = self
+            .shown()
+            .map(|slot| [slot.inbound, slot.outbound][lane.min(1)])
+            .sum();
+        (count > 0).then(|| (sum / count as f32).round() as u64)
+    }
+
     /// 雙線走勢圖：主線為讀取／下載，次線為寫入／上傳。
     pub fn chart(&self) -> UiNode {
         UiNode::Sparkline {
-            points: self.line(|slot| slot.0),
-            secondary: Some(self.line(|slot| slot.1)),
+            points: self.line(|slot| slot.inbound),
+            secondary: Some(self.line(|slot| slot.outbound)),
             auto_scale: true,
             color: SemanticColor::Accent,
         }
         .with_grid_lines(3)
     }
 
+    /// 忙碌程度的走勢圖，縱軸固定為 0–100%；從來沒有讀數時為 `None`。
+    pub fn level_chart(&self, color: SemanticColor) -> Option<UiNode> {
+        self.shown().find_map(|slot| slot.level)?;
+        let mut last = NO_SAMPLE;
+        let mut points = self.line(|_| NO_SAMPLE);
+        let start = points.len() - self.shown().count();
+        for (point, slot) in points.iter_mut().skip(start).zip(self.shown()) {
+            // 中途沒有回報的一格沿用上一次的讀數
+            last = slot.level.unwrap_or(last);
+            *point = last;
+        }
+        Some(
+            UiNode::Sparkline {
+                points,
+                secondary: None,
+                auto_scale: false,
+                color,
+            }
+            .with_grid_lines(3),
+        )
+    }
+
+    /// 畫面上這段期間的最高忙碌程度 (0–1)。
+    pub fn level_peak(&self) -> Option<f32> {
+        self.shown().filter_map(|slot| slot.level).reduce(f32::max)
+    }
+
     /// 兩張分開的走勢圖（讀取／下載在前），共用同一刻度，較小的一方不會看起來同樣達到峰值。
     pub fn lane_charts(&self) -> [UiNode; 2] {
         // 頂端保留 15% 留白，與引擎自動縮放一致
         let top = (self.max() * 1.15).max(0.001);
-        let lane = |pick: fn(&(f32, f32)) -> f32, color| {
+        let lane = |pick: fn(&Slot) -> f32, color| {
             UiNode::Sparkline {
                 points: self.line(|slot| (pick(slot) / top).clamp(0.0, 1.0)),
                 secondary: None,
@@ -273,8 +548,8 @@ impl FlowHistory {
             .with_grid_lines(if self.slots.is_empty() { 3 } else { 0 })
         };
         [
-            lane(|slot| slot.0, SemanticColor::Accent),
-            lane(|slot| slot.1, SemanticColor::Success),
+            lane(|slot| slot.inbound, SemanticColor::Accent),
+            lane(|slot| slot.outbound, SemanticColor::Success),
         ]
     }
 }
@@ -343,9 +618,9 @@ pub fn row(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
-/// 標題列：左為標題，右為選填的標註。
+/// 標題列：左為標題，右為選填的標註；標題太長時由標題省略，標註保持完整。
 pub fn header(title_node: UiNode, trailing: Option<UiNode>) -> UiNode {
-    let mut children = vec![title_node, UiNode::Spacer];
+    let mut children = vec![column(0.0, vec![title_node]).with_flex_share(1.0)];
     children.extend(trailing);
     row(CARD_GAP_COMPACT_DIP, children)
 }
@@ -369,41 +644,21 @@ pub fn detail_row(label: &str, value: impl Into<String>) -> UiNode {
     )
 }
 
-/// 等寬統計格：標籤在上、數值在下；`trailing` 為兩行文字右側的按鈕，不影響數值與其他格對齊。
-pub fn stat_cell(
-    label: &str,
-    value: impl Into<String>,
-    size: f32,
-    trailing: Option<UiNode>,
-) -> UiNode {
-    let value = UiNode::Text {
-        content: value.into(),
-        size,
-        weight: 600,
-        color: SemanticColor::Primary,
-        tabular_nums: true,
-        ellipsis: false,
-    };
-    let mut line = vec![column(2.0, vec![secondary(label), value])];
-    line.extend(trailing);
-    line.push(UiNode::Spacer);
-    row(4.0, line).with_flex_share(1.0)
-}
-
 /// 大數字與單位：單位約 0.45 倍字級，貼齊數字基線。
 ///
-/// 橫列只能垂直置中，因此在單位上方墊一個空白文字把它推到基線；小字級時落差不明顯，省略。
+/// 橫列只能垂直置中，因此在單位上方墊一段留白，把它推到數字的基線。
 pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
     let unit_size = (size * 0.45).round().max(FONT_SECONDARY_MIN_DIP);
-    let unit_node = colored(unit, unit_size, SemanticColor::Secondary);
-    let unit_slot = if size >= 28.0 {
-        column(
-            0.0,
-            vec![UiNode::caption("", size * 0.346, false), unit_node],
-        )
-    } else {
-        unit_node
+    // 基線約在行中央下方 0.35 倍字級：置中後兩者的落差要以兩倍的留白補上
+    let lift = UiNode::VStack {
+        gap: 0.0,
+        padding: 0.35 * (size - unit_size),
+        children: Vec::new(),
     };
+    let unit_slot = column(
+        0.0,
+        vec![lift, colored(unit, unit_size, SemanticColor::Secondary)],
+    );
     let number_node = UiNode::Text {
         content: number.to_string(),
         size,
@@ -421,7 +676,7 @@ pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
 }
 
 /// 方向箭頭；沒有資料時為三級灰。
-fn arrow(flow: Flow, rate: &Rate) -> UiNode {
+pub fn arrow(flow: Flow, rate: &Rate) -> UiNode {
     UiNode::Text {
         content: flow.icon.to_string(),
         size: FONT_SECONDARY_MIN_DIP,
@@ -481,4 +736,44 @@ pub fn side_and_main(width: f32, gap: f32, side: Vec<UiNode>, main: Vec<UiNode>)
     )
     // 在直欄中只影響高度分配：讓這一列取得標題以外的全部高度
     .with_flex_share(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 累計、平均與最高只算有資料的時間；中斷的時間不補。
+    #[test]
+    fn session_counts_only_the_time_with_data() {
+        let mut session = Session::default();
+        for second in 0..=10 {
+            session.record(second * 1_000, 1_000, 100);
+        }
+        // 中斷一小時後恢復
+        session.record(3_610_000, 4_000, 0);
+        assert_eq!(session.elapsed_ms, 10_000);
+        assert_eq!(session.peak(0), 4_000);
+        assert_eq!([session.average(0), session.average(1)], [1_000, 100]);
+    }
+
+    /// 累積滿 3 分鐘才有較長的走勢；點數固定，前面沒有資料的部分留白。
+    #[test]
+    fn long_chart_waits_for_three_minutes() {
+        let mut session = Session::default();
+        for second in 0..175 {
+            session.record(second * 1_000, 500, 5);
+        }
+        assert!(session.long_chart().is_none() && session.long_stats(0).is_none());
+        for second in 175..=1_200 {
+            session.record(second * 1_000, 500, 5);
+        }
+        assert_eq!(session.spans.len(), SPANS_LEN);
+        assert_eq!(session.long_stats(0), Some((500, 500)));
+        // 短暫的高峰立刻算進最高值，不會低於 45 秒走勢的峰值
+        session.record(1_201_000, 9_000, 5);
+        assert_eq!(session.long_stats(0), Some((9_000, 500)));
+        let (chart, top) = session.long_chart().expect("long enough");
+        assert_eq!(top, 9_000);
+        assert_eq!(crate::test_support::charts(&chart)[0].len(), SPANS_LEN);
+    }
 }

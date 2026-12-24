@@ -3,12 +3,38 @@
 use deskkit_sdk::{FlatNodeKind, FlatUiNode, UiNode, WidgetSize};
 
 /// 全部尺寸。
-pub const SIZES: [WidgetSize; 4] = [
-    WidgetSize::Small2x2,
-    WidgetSize::Medium4x2,
-    WidgetSize::Large4x4,
-    WidgetSize::XLarge6x4,
-];
+pub const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
+
+/// 有標題列的尺寸（不含 1×2、2×1）。
+pub fn titled_sizes() -> impl Iterator<Item = WidgetSize> {
+    SIZES.into_iter().filter(|size| !size.is_slim())
+}
+
+/// 是否為 4×4 或 6×4。
+pub fn is_large(size: WidgetSize) -> bool {
+    matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4)
+}
+
+/// 卡面上所有文字（含圓環與進度條）接成一串：1×2 會把一句話分成幾行。
+pub fn joined(node: &UiNode) -> String {
+    collect(node, |kind| match kind {
+        FlatNodeKind::Text { content, .. } => Some(content),
+        FlatNodeKind::RingGauge {
+            label, value_text, ..
+        }
+        | FlatNodeKind::ProgressBar {
+            label, value_text, ..
+        } => Some(label + &value_text),
+        _ => None,
+    })
+    .concat()
+    .replace("[center]", "")
+}
+
+/// 節點總數。
+pub fn node_count(node: &UiNode) -> usize {
+    node.to_flat_nodes().len()
+}
 
 fn collect<T>(node: &UiNode, pick: impl Fn(FlatNodeKind) -> Option<T>) -> Vec<T> {
     node.to_flat_nodes()
@@ -101,7 +127,9 @@ pub fn chart_widths(flat: &[FlatUiNode], card_width: f32) -> Result<Vec<f32>, St
             let mut free = width - parent.style.gap * (columns.len() - 1) as f32;
             let mut shares = 0.0;
             for column in &columns {
-                if let Some(fixed) = column.style.width_dip {
+                if matches!(column.kind, FlatNodeKind::Divider { .. }) {
+                    free -= 1.0;
+                } else if let Some(fixed) = column.style.width_dip {
                     free -= fixed;
                 } else if column.style.flex_basis_zero && column.style.flex_grow > 0.0 {
                     shares += column.style.flex_grow;

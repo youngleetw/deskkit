@@ -16,7 +16,7 @@
 | 小工具 | 套件 ID | 支援尺寸 | 顯示內容（`mode`） | 對應的規格與舊套件 | 實機確認 |
 | :--- | :--- | :--- | :--- | :--- | :---: |
 | **系統監測** | `com.deskkit.system-monitor` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 系統總覽 `overview`<br>處理器 `cpu`<br>記憶體 `memory`<br>顯示卡 `gpu`<br>程式排行 `processes` | `BW-01` system-usage<br>`BW-18` cpu-cores<br>`BW-23` memory<br>`BW-21` gpu-monitor<br>`BW-19` top-processes | `[ ]` 尚未實測 |
-| **磁碟與網路** | `com.deskkit.io-network` | `2×2`, `4×2`, `4×4`, `6×4` | 磁碟活動 `disk-io`<br>儲存空間 `disk-space`<br>網路狀態 `network` | `BW-20` disk-activity<br>`BW-03` storage<br>`BW-02` network-status | `[ ]` 尚未實測 |
+| **磁碟與網路** | `com.deskkit.io-network` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 磁碟活動 `disk-io`<br>儲存空間 `disk-space`<br>網路狀態 `network` | `BW-20` disk-activity<br>`BW-03` storage<br>`BW-02` network-status | `[ ]` 尚未實測 |
 | **電力與裝置** | `com.deskkit.power` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 裝置電量 `multi-device`<br>單一裝置 `single-device` | `BW-04a`／`BW-04b` battery<br>device-battery | `[ ]` 尚未實測 |
 | **日期與時間** | `com.deskkit.time` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 行事曆 `calendar`<br>時鐘 `clock`<br>倒數日 `countdown`<br>時間進度 `progress` | `BW-11` calendar<br>`BW-05` clock<br>`BW-24` countdown<br>`BW-25` time-progress | `[ ]` 尚未實測 |
 | **專注與待辦** | `com.deskkit.focus` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 待辦 `todo`<br>番茄鐘 `pomodoro` | `BW-08` notes-todo<br>`BW-09` pomodoro | `[ ]` 尚未實測 |
