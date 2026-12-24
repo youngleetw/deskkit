@@ -12792,9 +12792,15 @@ fn render_dirty_widgets(
         } else {
             w.animator.moving_nodes()
         };
+        w.surface
+            .set_roaming(w.window.is_dragging() || w.glide.is_some());
         let prims = w
             .surface
             .draw_frame(gpu, resources, &packet, wallpaper, moving)?;
+        // 顏色還沒跟上目前的位置：下一次照樣檢查，停下來時一定會補上
+        if w.surface.is_behind() {
+            w.last_paint_origin = None;
+        }
         draw_us_out.push(u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0));
         // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
         let painted = w.surface.last_draw() != deskkit_render::Drawn::Nothing;

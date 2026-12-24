@@ -498,7 +498,8 @@ fn check(
     verdict("數字動畫", (diff, pair.differing), tally);
     let diff = pair.step(&mut resources, &content(&wide), tally)?;
     verdict("動畫後換文字", (diff, pair.differing), tally);
-    // 拖移之後停下來
+    // 拖移中顏色可以晚一點跟上，停下來一定要準確
+    pair.partial.set_roaming(true);
     for step in 0..6 {
         let look = Look {
             origin: (240 + step * 97, 160 + step * 61),
@@ -510,6 +511,7 @@ fn check(
         // 對照的那一張走同一條路，字色的記憶才相同；途中的差別不算
         pair.compare(&mut resources, &packet)?;
     }
+    pair.partial.set_roaming(false);
     let parked = Look {
         origin: (725, 465),
         ..base

@@ -8,6 +8,7 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -35,6 +36,9 @@ pub(super) const PAD: f32 = 3.0;
 const BLUR_REACH: f32 = 3.0;
 /// 動畫中圓環與長條的末端移動不到這麼多像素時，看不出差別。
 const VISIBLE_STEP_PX: f32 = 0.5;
+/// 拖移中的透明卡片只有顏色隨桌布微調時，最多隔這麼久重畫一次；換字色一律立刻重畫。
+const TINT_HOLD: Duration = Duration::from_millis(120);
+
 /// 這一格畫了什麼。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Drawn {
@@ -221,6 +225,7 @@ struct Painted {
     look: Rc<FrameLook>,
     /// 這個範圍（DIP）是動畫中分開畫的，陰影還不精確：下一次一定要重畫
     rough: Option<D2D_RECT_F>,
+    at: Instant,
 }
 
 /// 與上一次相比要畫多少。
@@ -296,6 +301,26 @@ impl Painted {
             Some(_) if !frame.scene.calm() || frame.photos.0.is_some() => Change::Whole,
             Some(area) => Change::Area(area),
         }
+    }
+
+    /// 卡片只是移到桌布的另一處，字色都沒有換。
+    fn only_tint(&self, frame: &Frame, primitives: &[DrawPrimitive], look: &FrameLook) -> bool {
+        let still_there = Frame {
+            origin: self.frame.origin,
+            wallpaper: self.frame.wallpaper.clone(),
+            ..frame.clone()
+        };
+        self.rough.is_none()
+            && self.frame == still_there
+            && self.look.follows_nothing()
+            && look.follows_nothing()
+            && self.look.card.ink == look.card.ink
+            && self.primitives.len() == primitives.len()
+            && (0..primitives.len()).all(|at| {
+                let dark =
+                    |look: &FrameLook| (look.of(at).map(|l| l.1), look.caption(at).map(|l| l.1));
+                identical(&self.primitives[at], &primitives[at]) && dark(&self.look) == dark(look)
+            })
     }
 }
 
@@ -587,18 +612,31 @@ pub(super) struct CardFrames {
     /// 數值或走勢圖動畫中才有：卡片不動的部分
     still: Option<Box<Still>>,
     painted: Option<Painted>,
+    /// 拖移或滑移中
+    roaming: bool,
+    /// 顏色還沒跟上目前的位置
+    behind: bool,
     last: Drawn,
 }
 
 impl CardFrames {
     /// 不沿用畫面上的內容：下一格整張重畫。字色的記憶保留。
     pub(super) fn forget(&mut self) {
+        self.behind = false;
         self.still = None;
         self.painted = None;
     }
 
+    pub(super) const fn roam(&mut self, roaming: bool) {
+        self.roaming = roaming;
+    }
+
     pub(super) const fn last(&self) -> Drawn {
         self.last
+    }
+
+    pub(super) const fn is_behind(&self) -> bool {
+        self.behind
     }
 
     /// 排版並畫出這一格需要的部分；參數與 [`super::WidgetSurface::draw_frame`] 相同。
@@ -701,7 +739,9 @@ impl CardFrames {
                 primitives: primitives.to_vec(),
                 look: still.look(),
                 rough,
+                at: Instant::now(),
             });
+            self.behind = false;
             // 動畫結束：不保留位圖
             self.still = (!moving.is_empty()).then_some(still);
             return Ok(region.map_or(Drawn::Whole, |(rect, _)| Drawn::Part(rect)));
@@ -721,13 +761,25 @@ impl CardFrames {
             Change::Nothing => {
                 // 完全透明的卡片移動後長得一樣：只更新位置
                 self.painted = before.map(|b| Painted { frame, look, ..b });
+                self.behind = false;
                 return Ok(Drawn::Nothing);
             }
             Change::Area(area) => {
                 region = to_pixels(area, packet, surface)
                     .filter(|(rect, _)| !most_of_card(rect, packet));
             }
-            Change::Whole => {}
+            Change::Whole => {
+                if let Some(before) = before.filter(|b| {
+                    self.roaming
+                        && !sharp
+                        && b.at.elapsed() < TINT_HOLD
+                        && b.only_tint(&frame, primitives, &look)
+                }) {
+                    self.painted = Some(before);
+                    self.behind = true;
+                    return Ok(Drawn::Nothing);
+                }
+            }
         }
 
         // 陰影會散開：附近的文字也要在場，範圍內的像素才與整張重畫相同
@@ -763,7 +815,9 @@ impl CardFrames {
             primitives: primitives.to_vec(),
             look,
             rough: None,
+            at: Instant::now(),
         });
+        self.behind = false;
         Ok(region.map_or(Drawn::Whole, |(rect, _)| Drawn::Part(rect)))
     }
 }

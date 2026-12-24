@@ -858,6 +858,17 @@ impl WidgetSurface {
         self.frames.last()
     }
 
+    /// 拖移或滑移中：透明卡片只有顏色隨桌布微調時，不必每一格都重畫。
+    pub fn set_roaming(&mut self, roaming: bool) {
+        self.frames.roam(roaming);
+    }
+
+    /// 顏色還沒跟上目前的位置，下一次仍要呼叫 [`Self::draw_frame`]。
+    #[must_use]
+    pub const fn is_behind(&self) -> bool {
+        self.frames.is_behind()
+    }
+
     /// 繪製一幀桌面輕量提示（`FP-69`；**不呼叫 `Commit()`**）。表面尺寸應為提示本體加上
     /// 四周 [`crate::toast::SHADOW_OUTSET`]。
     ///

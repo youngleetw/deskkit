@@ -157,6 +157,7 @@ impl Bench<'_> {
             let mut card = self.card(size, glass_pct);
             self.play(&mut card, tree, (100, 100))?;
             let _ = card.surface.pixels()?;
+            card.surface.set_roaming(true);
             let before = PerfProcessSample::capture();
             let (frames, mut drawn) = (120, 0);
             for at in 0..frames {

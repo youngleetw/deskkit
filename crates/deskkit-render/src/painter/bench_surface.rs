@@ -114,6 +114,11 @@ impl BenchSurface {
         Ok(self.frames.last())
     }
 
+    /// 與 [`super::WidgetSurface::set_roaming`] 相同。
+    pub const fn set_roaming(&mut self, roaming: bool) {
+        self.frames.roam(roaming);
+    }
+
     /// 下一格整張重畫；字色的記憶保留，用來得到對照的畫面。
     pub fn forget(&mut self) {
         self.frames.forget();
