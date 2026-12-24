@@ -26,13 +26,25 @@ pub const MANAGER_FIRST_WIDGET_TAB: usize = 3;
 /// `ManagerCenterInput::initial_widget_id` 的特殊值：開啟時直接切到「外觀」頁。
 pub const MANAGER_FOCUS_APPEARANCE: &str = "@appearance";
 
+/// `ManagerCenterInput::initial_widget_id` 的特殊值：切到「系統」頁，展開「情境」群組並捲到那裡。
+pub const MANAGER_FOCUS_SCENES: &str = "@scenes";
+
+/// 特殊值對應的主要頁面；不是特殊值（小工具的實例鍵）時為 `None`。
+pub(super) fn focus_page(focus: &str) -> Option<usize> {
+    match focus {
+        MANAGER_FOCUS_APPEARANCE => Some(MANAGER_TAB_APPEARANCE),
+        MANAGER_FOCUS_SCENES => Some(MANAGER_TAB_PACKAGES),
+        _ => None,
+    }
+}
+
 /// 側邊欄三個主要頁面（也是頁面標題），索引即分頁編號。
 pub const SYS_NAV_LABELS: [&str; MANAGER_FIRST_WIDGET_TAB] = ["小工具", "外觀", "系統"];
 
 /// 開啟時的分頁：指定了小工具且存在時切到它的設定頁，否則為小工具庫（歡迎說明也在那裡）。
 pub(super) fn initial_tab_for(input: &ManagerCenterInput) -> usize {
-    if input.initial_widget_id.as_deref() == Some(MANAGER_FOCUS_APPEARANCE) {
-        return MANAGER_TAB_APPEARANCE;
+    if let Some(tab) = input.initial_widget_id.as_deref().and_then(focus_page) {
+        return tab;
     }
     input
         .initial_widget_id

@@ -77,18 +77,24 @@ pub(super) struct DeskTargets<'a> {
     pub held: Option<&'a str>,
 }
 
+/// 只是開啟管理中心某一頁的指令要去哪裡；其他指令為 `None`。
+fn manager_page(cmd: TrayCommand) -> Option<ManagerRequest> {
+    match cmd {
+        TrayCommand::OpenManager => Some(ManagerRequest::Open),
+        TrayCommand::OpenScenes => Some(ManagerRequest::Settings(
+            deskkit_render::MANAGER_FOCUS_SCENES.to_string(),
+        )),
+        _ => None,
+    }
+}
+
 /// 處理一個系統匣指令；需要管理中心時回傳要求。[`handled_elsewhere`] 的指令不做事。
 pub(super) fn apply_desk_command(
     cmd: TrayCommand,
     t: &mut DeskTargets<'_>,
 ) -> Option<ManagerRequest> {
     match cmd {
-        TrayCommand::OpenManager => return Some(ManagerRequest::Open),
-        TrayCommand::OpenScenes => {
-            return Some(ManagerRequest::Settings(
-                deskkit_render::MANAGER_FOCUS_APPEARANCE.to_string(),
-            ));
-        }
+        TrayCommand::OpenManager | TrayCommand::OpenScenes => return manager_page(cmd),
         TrayCommand::ToggleHideAll => toggle_hide_all(t),
         TrayCommand::TogglePeek => toggle_peek(t),
         TrayCommand::ToggleLockLayout => {
@@ -306,6 +312,21 @@ pub(super) fn sync_tray_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managing_scenes_opens_the_page_that_shows_them() {
+        assert_eq!(
+            manager_page(TrayCommand::OpenScenes),
+            Some(ManagerRequest::Settings(
+                deskkit_render::MANAGER_FOCUS_SCENES.to_string()
+            ))
+        );
+        assert_eq!(
+            manager_page(TrayCommand::OpenManager),
+            Some(ManagerRequest::Open)
+        );
+        assert_eq!(manager_page(TrayCommand::ResetLayout), None);
+    }
 
     #[test]
     fn only_exits_and_the_managers_own_pages_are_left_in_the_queue() {
