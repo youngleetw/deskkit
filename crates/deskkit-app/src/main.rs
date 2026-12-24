@@ -5295,6 +5295,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         if let Some(th) = thumb_host.take() {
                             let stats = th.stats();
                             drop(th);
+                            wasm_host.release_preview_components();
                             sync_telemetry_worker(&worker, &widgets);
                             tracing::info!(
                                 rendered = stats.rendered,
@@ -6751,6 +6752,9 @@ fn log_thumbnail_stats(
         sandbox_renders = counts.rendered,
         unchanged = counts.unchanged,
         sandbox_loads = counts.sandbox_loads,
+        longest_load_ms = counts.longest_load.as_millis(),
+        longest_content_ms = counts.longest_content.as_millis(),
+        longest_raster_ms = counts.longest_raster.as_millis(),
         gpu_bitmaps = stats.gpu_bitmaps,
         gpu_kib = stats.gpu_bytes / 1024,
         cached = stats.cached,

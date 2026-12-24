@@ -429,18 +429,15 @@ impl Canvas {
             right: i32::try_from(self.size.0).unwrap_or(i32::MAX),
             bottom: i32::try_from(self.size.1).unwrap_or(i32::MAX),
         };
-        let changed = match areas {
-            Some((areas, shifted)) => {
-                for area in &areas {
-                    self.paint_area(gpu, ui, material, Some(area))?;
-                }
-                areas.into_iter().chain(shifted).reduce(join)
+        let changed = if let Some((areas, shifted)) = areas {
+            for area in &areas {
+                self.paint_area(gpu, ui, material, Some(area))?;
             }
-            None => {
-                self.paint_area(gpu, ui, material, None)?;
-                self.shifted = false;
-                Some(window)
-            }
+            areas.into_iter().chain(shifted).reduce(join)
+        } else {
+            self.paint_area(gpu, ui, material, None)?;
+            self.shifted = false;
+            Some(window)
         };
         self.whole = true;
         self.scroll = scroll;
@@ -570,5 +567,170 @@ impl Canvas {
             painted?;
             ended.map_err(|e| classify_dx_error("EndDraw(manager canvas)", &e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::bench::{ManagerBench, ManagerBenchAct};
+    use super::super::gallery_runtime::tests::shelf_input;
+    use super::super::{ManagerHostEvent, ManagerThumbnail};
+    use super::*;
+
+    const LIST: D2D_RECT_F = D2D_RECT_F {
+        left: 240.0,
+        top: 80.0,
+        right: 800.0,
+        bottom: 600.0,
+    };
+    const SIZE: (u32, u32) = (820, 600);
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn scrolling_down_moves_the_list_up_and_exposes_the_bottom() {
+        let shift = plan_shift(&LIST, (32.0, 42.0), 1.0, SIZE).expect("shift");
+        assert_eq!(shift.from, rect(240, 90, 800, 598));
+        assert_eq!(shift.to, (240, 80));
+        assert!(
+            shift.exposed.contains(&rect(240, 588, 800, 600)),
+            "露出的一條與底緣細線"
+        );
+        assert!(shift.exposed.contains(&rect(800, 79, 820, 600)), "捲軸");
+        assert_eq!(shift.exposed.len(), 2);
+    }
+
+    #[test]
+    fn scrolling_up_exposes_the_top_and_restores_the_bottom_edge() {
+        let shift = plan_shift(&LIST, (42.0, 32.0), 1.0, SIZE).expect("shift");
+        assert_eq!(shift.from, rect(240, 80, 800, 588));
+        assert_eq!(shift.to, (240, 90));
+        assert!(shift.exposed.contains(&rect(240, 80, 800, 90)));
+        assert!(shift.exposed.contains(&rect(240, 598, 800, 600)));
+    }
+
+    #[test]
+    fn leaving_the_top_redraws_the_header_line() {
+        let shift = plan_shift(&LIST, (0.0, 4.0), 1.0, SIZE).expect("shift");
+        assert!(shift.exposed.iter().any(|r| r.top < 79 && r.bottom == 80));
+    }
+
+    #[test]
+    fn a_shift_needs_whole_pixels_and_an_overlap() {
+        assert_eq!(plan_shift(&LIST, (0.0, 4.4), 1.0, SIZE), None);
+        assert_eq!(plan_shift(&LIST, (0.0, 600.0), 1.0, SIZE), None);
+        assert!(plan_shift(&LIST, (0.0, 4.8), 1.25, (1025, 750)).is_some());
+    }
+
+    #[test]
+    fn the_list_moves_by_whole_pixels_and_rests_where_it_should() {
+        assert!((shown_scroll(10.3, 32.0, 1.0) - 10.0).abs() < f32::EPSILON);
+        assert!((shown_scroll(10.3, 32.0, 1.25) - 10.4).abs() < 0.000_1);
+        assert!((shown_scroll(10.3, 10.3, 1.0) - 10.3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn overlapping_areas_are_painted_once() {
+        let mut areas = Vec::new();
+        for area in [
+            rect(0, 0, 10, 10),
+            rect(20, 0, 30, 10),
+            rect(5, 5, 25, 8),
+            rect(40, 0, 50, 10),
+        ] {
+            add_area(&mut areas, area);
+        }
+        assert_eq!(areas, [rect(0, 0, 30, 10), rect(40, 0, 50, 10)]);
+    }
+
+    #[test]
+    fn a_full_repaint_absorbs_everything_else() {
+        let part = || Damage::Areas(vec![LIST]);
+        assert_eq!(part().and(Damage::All, true), Damage::All);
+        assert_eq!(part().and(Damage::All, false), part());
+        assert_eq!(part().and(part(), true), Damage::Areas(vec![LIST, LIST]));
+    }
+
+    /// 有 16 張卡片的小工具庫；縮圖是固定的漸層。
+    fn with_shelf(test: impl FnOnce(&mut ManagerBench<'_, '_>)) {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut input = shelf_input();
+        let first = input.widgets.first().cloned().expect("widget");
+        input.widgets = (0..8)
+            .map(|i| {
+                let mut entry = first.clone();
+                entry.manifest.widget.id = format!("com.example.monitor{i}");
+                entry.instance_key.clone_from(&entry.manifest.widget.id);
+                entry
+            })
+            .collect();
+        let mut on_event = |event: ManagerHostEvent<'_>| {
+            if let ManagerHostEvent::RenderThumbnail(request) = event {
+                let (w, h) = (380_u32, 220_u32);
+                let shade = |x: u32, y: u32| u8::try_from((x * 7 + y * 3) % 256).unwrap_or(0);
+                request.result = Some(Ok(ManagerThumbnail {
+                    width_px: w,
+                    height_px: h,
+                    bgra_pixels: (0..h)
+                        .flat_map(|y| (0..w).flat_map(move |x| [shade(x, y), 90, 40, 255]))
+                        .collect(),
+                    outset_dip: request.outset_dip,
+                    revision: 0,
+                    sample: false,
+                }));
+            }
+            false
+        };
+        let mut bench = ManagerBench::open(&gpu, &input, MANAGER_TAB_GALLERY, 1.0, &mut on_event)
+            .expect("bench");
+        test(&mut bench);
+    }
+
+    /// 不操作，直到 16 張都備好。
+    fn prepare_all(bench: &mut ManagerBench<'_, '_>) -> bool {
+        (0..60).any(|_| {
+            let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(100));
+            bench.thumbnails() == 16
+        })
+    }
+
+    #[test]
+    fn partial_repaints_show_what_a_full_repaint_would() {
+        with_shelf(|bench| {
+            // 淡入的不透明度依時間改變，兩次繪製本來就不同：等全部備好、淡入結束再比
+            assert!(prepare_all(bench));
+            let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(400));
+            for act in [
+                ManagerBenchAct::Scroll,
+                ManagerBenchAct::Hover,
+                ManagerBenchAct::Idle,
+            ] {
+                for _ in 0..8 {
+                    let _ = bench.run(act, Duration::from_millis(60));
+                    let drift = bench.drift().expect("pixels");
+                    // 縮圖的縮小濾鏡在不同裁切下可能有個位數的捨入差
+                    assert!(drift.worst <= 4, "{act:?}：{drift:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_quiet_library_prepares_the_far_cards_too() {
+        with_shelf(|bench| {
+            let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(300));
+            let near = bench.thumbnails();
+            assert!(near < 16, "較遠的先不做：{near}");
+            assert!(prepare_all(bench), "只備好 {} 張", bench.thumbnails());
+        });
     }
 }

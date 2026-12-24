@@ -337,6 +337,7 @@ pub struct ManagerThumbnail {
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的要求與回覆旗標
 #[derive(Debug, Clone)]
 pub struct ManagerThumbnailRequest {
     /// 套件 ID
@@ -367,6 +368,10 @@ pub struct ManagerThumbnailRequest {
     pub unchanged: bool,
     /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
+    /// 可以分次做：宿主載入小工具之後先設 `deferred` 返回，下一次才繪製（每次佔用 UI 執行緒較短）
+    pub may_defer: bool,
+    /// 宿主已做完一部分：`result` 留空，管理中心處理完輸入與畫格後立刻再問
+    pub deferred: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
 }
@@ -14632,13 +14637,12 @@ unsafe fn draw_ui_text_in(
         width: (rect.right - rect.left).max(1.0).to_bits(),
         height: (rect.bottom - rect.top).max(1.0).to_bits(),
     };
-    let layout = match text_cache::layout(&key) {
-        Some(layout) => layout,
-        None => {
-            let layout = create_ui_layout(dwrite, text, style, &rect)?;
-            text_cache::keep_layout(key, layout.clone());
-            layout
-        }
+    let layout = if let Some(layout) = text_cache::layout(&key) {
+        layout
+    } else {
+        let layout = create_ui_layout(dwrite, text, style, &rect)?;
+        text_cache::keep_layout(key, layout.clone());
+        layout
     };
     // SAFETY: `ctx` 位於有效的繪製區間（呼叫端保證）；排版物件由快取與這裡共同持有。
     unsafe {

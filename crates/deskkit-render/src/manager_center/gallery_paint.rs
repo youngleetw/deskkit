@@ -85,6 +85,8 @@ pub struct ThumbWant {
     pub mode: Option<String>,
     /// 相對於捲動視窗的位置（看得見的先做、較遠的不做）
     pub priority: gallery::ThumbPriority,
+    /// 卡片中央在視窗中的高度（DIP；由近到遠備好較遠的卡片）
+    pub center: f32,
 }
 
 /// 高對比系統色攤平成數列（外觀摘要用）。
@@ -1385,6 +1387,7 @@ unsafe fn paint_cell_labels(
             size,
             mode: mode.clone(),
             priority: gallery::thumb_priority(top, bottom, list_clip, ui.window_height_dip),
+            center: f32::midpoint(top, bottom),
         });
     }
     let open = HitId::ShelfOpen(w, mode.clone());
@@ -1813,6 +1816,7 @@ pub unsafe fn paint_detail_preview(
                 size: entry.selected_size,
                 mode: None,
                 priority: gallery::ThumbPriority::Visible,
+                center: f32::midpoint(card.top, card.bottom),
             });
             draw_thumbnail(page, ui, &key, card, scale, None)?;
         }

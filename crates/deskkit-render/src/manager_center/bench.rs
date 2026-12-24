@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    DispatchMessageW, KillTimer, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    QS_ALLINPUT, SetTimer, WM_TIMER,
 };
 
 use super::retained::Damage;
@@ -33,8 +34,8 @@ use crate::RenderError;
 use crate::composition_host::copy_pixels;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 
-/// `SetTimer` 的 8 ms 在預設時鐘解析度下實際觸發的間隔。
-const TIMER_TICK: Duration = Duration::from_micros(15_600);
+/// 動畫計時器的間隔（毫秒；與視窗的相同）。
+const TIMER_MS: u32 = 8;
 /// 滾輪每一格之間的時間。
 const WHEEL_GAP: Duration = Duration::from_millis(60);
 /// 滑鼠移動之間的時間。
@@ -315,10 +316,10 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
         self.take_frames();
         let mut report = ManagerBenchReport::default();
         let mut next_input = start;
-        let mut next_timer: Option<Instant> = None;
+        let mut timer = Timer(0);
         while start.elapsed() < length {
             let turn = Instant::now();
-            drain_messages();
+            let ticked = drain_messages();
             if act != ManagerBenchAct::Idle && turn >= next_input {
                 next_input = turn
                     + match act {
@@ -328,15 +329,13 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
                 self.input(act);
             }
             if self.runtime.ui.animating {
-                let due = *next_timer.get_or_insert(turn + TIMER_TICK);
-                if Instant::now() >= due {
-                    // 與 `WM_TIMER` 相同：錯過的不補
-                    next_timer = Some(Instant::now() + TIMER_TICK);
+                timer.start();
+                if ticked {
                     self.runtime.ui.step_animations(Instant::now());
                     self.runtime.redraw_step(hwnd);
                 }
             } else {
-                next_timer = None;
+                timer.stop();
             }
             let frame = self.runtime.pump_frame(hwnd);
             report.ticks += 1;
@@ -345,9 +344,6 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
             let mut wait = Duration::from_millis(u64::from(frame.wait_ms.min(1_000)));
             if act != ManagerBenchAct::Idle {
                 wait = wait.min(next_input.saturating_duration_since(now));
-            }
-            if let Some(due) = next_timer {
-                wait = wait.min(due.saturating_duration_since(now));
             }
             wait = wait.min((start + length).saturating_duration_since(now));
             wait_for_messages(wait);
@@ -407,14 +403,44 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1_000.0
 }
 
-fn drain_messages() {
+/// 執行緒計時器（沒有視窗），觸發方式與視窗的動畫計時器相同。
+struct Timer(usize);
+
+impl Timer {
+    fn start(&mut self) {
+        if self.0 == 0 {
+            // SAFETY: 不指定視窗與回呼：到期時把 `WM_TIMER` 放進本執行緒的佇列。
+            self.0 = unsafe { SetTimer(None, 0, TIMER_MS, None) };
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: 停掉自己建立的計時器。
+            let _ = unsafe { KillTimer(None, self.0) };
+            self.0 = 0;
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 處理佇列中的訊息；回傳動畫計時器是否到期。
+fn drain_messages() -> bool {
     let mut msg = MSG::default();
+    let mut ticked = false;
     // SAFETY: `msg` 在呼叫期間有效；只取出本執行緒的訊息。
     unsafe {
         while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            ticked |= msg.hwnd.is_invalid() && msg.message == WM_TIMER;
             DispatchMessageW(&raw const msg);
         }
     }
+    ticked
 }
 
 fn wait_for_messages(wait: Duration) {

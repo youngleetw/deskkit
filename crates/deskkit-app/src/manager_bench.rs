@@ -3,6 +3,8 @@
 //! 真正的影格迴圈、縮圖排程與繪製（[`ManagerBench`]）、真實的遙測與沙盒，加上 [`DESK`] 張桌面卡片
 //! （含走勢圖動畫），只是都畫到離屏位圖。情境：
 //! - `manager-scroll`：一開啟就捲動（縮圖都還沒做），接著在做好之後再捲一次；
+//! - `manager-soon`：開啟後停 4 秒才捲動；
+//! - `manager-pixels`：比較局部重畫與整個重畫的像素；
 //! - `manager-idle`：小工具庫，不操作；`manager-page`：一個小工具的設定頁，不操作；
 //! - `manager-hover`：滑鼠在卡片上移動。
 //!
@@ -357,6 +359,7 @@ impl Bench<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // 一段情境的宿主回呼與量測
     fn scenario(&self, name: &str, kind: &str) -> Result<()> {
         let desk = RefCell::new(self.desk());
         let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
@@ -407,6 +410,15 @@ impl Bench<'_> {
                         sync_channels(&worker, &desk.borrow());
                     }
                     let took = began.elapsed();
+                    if took > Duration::from_millis(25) {
+                        println!(
+                            "[BENCH-MANAGER]     {} ms：{} {:?} {:?}",
+                            took.as_millis(),
+                            request.widget_id,
+                            request.mode,
+                            request.size
+                        );
+                    }
                     let mut spent = spent.borrow_mut();
                     spent.calls += 1;
                     spent.drawn += usize::from(matches!(request.result, Some(Ok(_))));
@@ -455,6 +467,11 @@ impl Bench<'_> {
         if kind == "manager-scroll" {
             measure("冷", &mut manager, ManagerBenchAct::Scroll);
         }
+        if kind == "manager-soon" {
+            let _ = manager.run(ManagerBenchAct::Idle, Duration::from_secs(4));
+            measure("開啟 4 秒後", &mut manager, ManagerBenchAct::Scroll);
+            return Ok(());
+        }
         let start = Instant::now();
         while !manager.settled() && start.elapsed() < SETTLE {
             let _ = manager.run(ManagerBenchAct::Idle, Duration::from_millis(250));
@@ -475,10 +492,14 @@ impl Bench<'_> {
             _ => anyhow::bail!("不認得的量測情境「{name}」"),
         };
         measure("暖", &mut manager, act);
+        let stats = thumbs.borrow().stats();
         println!(
-            "[BENCH-MANAGER]   縮圖 {} 張、沙盒載入 {} 次",
+            "[BENCH-MANAGER]   縮圖 {} 張、沙盒載入 {} 次；最久：載入 {} ms、內容 {} ms、繪製 {} ms",
             manager.thumbnails(),
-            thumbs.borrow().stats().sandbox_loads
+            stats.sandbox_loads,
+            stats.longest_load.as_millis(),
+            stats.longest_content.as_millis(),
+            stats.longest_raster.as_millis(),
         );
         Ok(())
     }
