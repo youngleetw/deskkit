@@ -1362,6 +1362,23 @@ fn one_service_shows_every_detail_on_large_cards() {
     }
 }
 
+/// 一個服務有四項額度的 4×4：對照表下方補上平均還能用多少；剛開始的時段不列。
+#[test]
+fn a_service_with_four_quotas_also_shows_what_is_left_per_day() {
+    let week = NOW_S + 27 * HOUR;
+    let hours = NOW_S + 5 * HOUR - 60;
+    let w = widget(&format!(
+        "host_tz_offset_min=480\nai_live_state = v2|ok|{NOW_S}|gemini;ok;Google AI Pro;\
+         Gemini,604800,93,{week};Gemini,18000,0,{hours};\
+         Claude/GPT,604800,85,{week};Claude/GPT,18000,0,{hours}"
+    ));
+    let flat = flat_for(&w, WidgetSize::Large4x4);
+    let all = texts(&flat);
+    let shares: Vec<&String> = all.iter().filter(|t| t.contains("可用")).collect();
+    assert_eq!(shares.len(), 2, "{all:?}");
+    assert!(shares.iter().all(|t| t.ends_with("每天可用")), "{shares:?}");
+}
+
 /// 6×4：最多四個服務時右欄是剩餘最少的一項與由近到遠的重置時間；五個以上時橫排在下方。
 #[test]
 fn wide_card_adds_the_tightest_quota_and_the_next_resets() {

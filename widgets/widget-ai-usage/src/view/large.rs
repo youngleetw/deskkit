@@ -687,10 +687,12 @@ impl<'a> View<'a> {
         (separated(parts), column.hidden)
     }
 
-    /// 每項額度平均還能用多少，一項一列；`left` 的高度放不下全部時不列。
+    /// 每項額度平均還能用多少，一項一列；剛開始的時段還看不出來，不列。`left` 的高度放不下
+    /// 全部時整段不列。
     fn allowances(&self, quotas: &[Quota], left: f32) -> Option<UiNode> {
         let rows: Vec<UiNode> = quotas
             .iter()
+            .filter(|quota| facts::pace(quota, self.now_ms) != Some(facts::Pace::New))
             .filter_map(|quota| {
                 let (name, share) = facts::allowance(quota, self.now_ms)?;
                 let name = format!("{} {name}", quota_label(quota));
