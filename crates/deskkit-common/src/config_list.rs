@@ -353,6 +353,7 @@ mod tests {
             ("item_4", " "),
             ("item_9", "C:\\Users"),
             ("item_16", "run.bat"),
+            ("item_31", "https://example.org"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -360,7 +361,12 @@ mod tests {
         let items = read_items(field, spec, &values);
         assert_eq!(
             items,
-            ["工作 | https://example.com", "C:\\Users", "run.bat"]
+            [
+                "工作 | https://example.com",
+                "C:\\Users",
+                "run.bat",
+                "https://example.org"
+            ]
         );
         assert_eq!(stored_item_error(spec.item, &items[0]), None);
         assert!(stored_item_error(spec.item, &items[2]).is_some());

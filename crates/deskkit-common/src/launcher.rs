@@ -29,8 +29,9 @@ use crate::ui_copy;
 
 /// 啟動器小工具的 ID。
 pub const LAUNCHER_WIDGET_ID: &str = "com.deskkit.launcher";
-/// 最多可釘選的項目數（`4×4` 的 4 欄 × 4 列）。
-pub const MAX_LAUNCHER_ITEMS: usize = 16;
+/// 最多可釘選的項目數（`6×4` 的 8 欄 × 4 列）。0.10.0 以前是 16 個：舊版會略過
+/// `item_17` 以後的設定，不影響前面的項目。
+pub const MAX_LAUNCHER_ITEMS: usize = 32;
 /// 目標字串的長度上限（字元）。
 pub const MAX_TARGET_CHARS: usize = 2_048;
 /// 自訂名稱的長度上限（字元）；更長的部分捨去。
@@ -1370,14 +1371,15 @@ mod tests {
         assert_eq!(item_key(3), "item_3");
         assert_eq!(slot_of_key("item_3"), Some(3));
         assert_eq!(slot_of_key("item_16"), Some(16));
-        for bad in ["item_0", "item_17", "item_03", "item_", "items_1", "item_x"] {
+        assert_eq!(slot_of_key("item_32"), Some(32));
+        for bad in ["item_0", "item_33", "item_03", "item_", "items_1", "item_x"] {
             assert_eq!(slot_of_key(bad), None, "{bad}");
         }
         assert_eq!(open_action_path(5), "launcher/open?slot=5");
         assert_eq!(slot_of_open_action("launcher/open?slot=5"), Some(5));
         for bad in [
             "launcher/open?slot=0",
-            "launcher/open?slot=17",
+            "launcher/open?slot=33",
             "launcher/open?slot=+1",
             "launcher/open?slot=1&x=C:\\a.exe",
             "launcher/open?slot=",
@@ -1387,7 +1389,7 @@ mod tests {
         }
         assert_eq!(open_tile_action(7), "open:7");
         assert_eq!(slot_of_open_tile("open:7"), Some(7));
-        for bad in ["open:", "open:0", "open:17", "open:1x", "add", "more"] {
+        for bad in ["open:", "open:0", "open:33", "open:1x", "add", "more"] {
             assert_eq!(slot_of_open_tile(bad), None, "{bad}");
         }
     }
