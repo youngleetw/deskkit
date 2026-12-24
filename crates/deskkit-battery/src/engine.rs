@@ -31,6 +31,9 @@ pub enum Access {
 pub struct Policy {
     /// 「嘗試讀取未實測的裝置」：允許沒有公開資料佐證或標為未測試的查詢。預設關閉。
     pub try_unverified: bool,
+    /// 讀取「手機連結」留在這台電腦上的檔案，取得手機名稱與電量。預設關閉，與上一項無關；
+    /// 引擎本身不使用，由收發端處理。
+    pub phone_link: bool,
 }
 
 /// 引擎需要的作業系統功能。
@@ -864,6 +867,7 @@ mod tests {
         let mut host = Fake::default();
         let policy = Policy {
             try_unverified: true,
+            phone_link: false,
         };
         for opened in [1, 1, 2] {
             engine.round(
@@ -920,6 +924,7 @@ mod tests {
         assert_eq!(host.opened.len(), 0);
         let policy = Policy {
             try_unverified: true,
+            phone_link: false,
         };
         let known = HashSet::new();
         Engine::new().round(std::slice::from_ref(&hid), &known, policy, &mut host);
@@ -1106,6 +1111,7 @@ mod tests {
     fn only_awake_devices_that_do_not_answer_are_given_up() {
         let policy = Policy {
             try_unverified: true,
+            phone_link: false,
         };
         let known = HashSet::new();
         // 一整天沒有回應：間隔拉長到 30 分鐘，但一直再試；醒來後照常讀到
@@ -1172,6 +1178,7 @@ mod tests {
         };
         let all = Policy {
             try_unverified: true,
+            phone_link: false,
         };
         assert_eq!(
             plan(std::slice::from_ref(&either), &HashSet::new(), all).len(),
@@ -1182,10 +1189,7 @@ mod tests {
             feature_len: 0,
             ..either
         };
-        assert_eq!(
-            plan(&[usual], &HashSet::new(), all)[0].entry.brand,
-            "Pulsar"
-        );
+        assert_eq!(plan(&[usual], &HashSet::new(), all)[0].entry.name, "");
     }
 
     #[test]
@@ -1201,6 +1205,7 @@ mod tests {
         let known = HashSet::new();
         let on = Policy {
             try_unverified: true,
+            phone_link: false,
         };
         assert_eq!(plan(&[zen(1)], &known, Policy::default()).len(), 0);
         assert_eq!(plan(&[zen(1)], &known, on).len(), 1);
@@ -1247,8 +1252,8 @@ mod tests {
         let (mut engine, mut host) = (Engine::new(), Fake::default());
         let hids = [keyboard];
         let mut reply = vec![0; 20];
-        reply[..7].copy_from_slice(&[0x13, 0x4A, 1, 0, 2, 0x3B, 0x10]);
-        reply[19] = 0xAB;
+        reply[..7].copy_from_slice(&[0x13, 0x4A, 1, 0, 2, 0x3B, 0x00]);
+        reply[19] = 0x9B;
         host.reply(&reply);
         for _ in 0..120 {
             let seen = round(&mut engine, &hids, &mut host);

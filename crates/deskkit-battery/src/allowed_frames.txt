@@ -5,12 +5,14 @@ Astro(Legacy) Radio: O 02 54 | O 02 7C
 Astro(New) Radio: O 02 0C 03 00 06 0C
 Asus(CetraOpen) Radio: O CC 12 11 | O CC 12 12
 Asus(CetraSpeedNova) Radio: O CC 12 07 | O CC 12 08
+Asus(Headset) Cable: O CC 12 07 | O CC 12 08
 Asus(Headset) Radio: O CC 12 07 | O CC 12 08
 Asus(Keyboard { id: 0, gauge: Falchion }) Cable: O 00 12 01
 Asus(Keyboard { id: 0, gauge: Falchion }) Radio: O 00 12 01
 Asus(Keyboard { id: 0, gauge: Usual }) Cable: O 00 12 01
 Asus(Keyboard { id: 0, gauge: Usual }) Radio: O 00 12 01
 Asus(Keyboard { id: 2, gauge: Omni }) Radio: O 02 12 01
+Asus(Keyboard { id: 2, gauge: Usual }) Radio: O 02 12 01
 Asus(Mouse { id: 0, level: Percent }) Cable: O 00 12 07
 Asus(Mouse { id: 0, level: Percent }) Radio: O 00 12 07
 Asus(Mouse { id: 0, level: Steps }) Cable: O 00 12 07
@@ -20,11 +22,13 @@ Asus(Mouse { id: 3, level: Percent }) Radio: O 03 12 07
 Asus(StrixGo) Cable: F FF 08 00 FD 04 12 F1 03 52 01 | G FF
 Asus(StrixGo) Radio: F FF 08 00 FD 04 12 F1 03 52 01 | G FF
 Asus(TufH3) Radio: F FF 07 00 FD 04 0C F1 02 01 | G FF
-Centurion(Style { prefix: [80, 35], bridged: false }) Cable: O 50 23 03 00 .. 0A | O 50 23 05 00 00 0A 01 04
-Centurion(Style { prefix: [80, 35], bridged: true }) Radio: O 50 23 05 00 00 0A 00 03 | O 50 23 08 00 .. 1A 00 03 00 .. 0A | O 50 23 0A 00 .. 1A 00 05 00 00 0A 01 04
-Centurion(Style { prefix: [81], bridged: true }) Radio: O 51 05 00 00 0A 00 03 | O 51 08 00 .. 1A 00 03 00 .. 0A | O 51 0A 00 .. 1A 00 05 00 00 0A 01 04
+Centurion(Style { prefix: [80, 35], bridged: false, tens: false }) Cable: O 50 23 03 00 .. 0A | O 50 23 05 00 00 0A 01 04
+Centurion(Style { prefix: [80, 35], bridged: true, tens: false }) Radio: O 50 23 05 00 00 0A 00 03 | O 50 23 08 00 .. 1A 00 03 00 .. 0A | O 50 23 08 00 .. 1A 00 03 00 04 0A | O 50 23 0A 00 .. 1A 00 05 00 00 0A 01 04
+Centurion(Style { prefix: [80, 35], bridged: true, tens: true }) Radio: O 50 23 05 00 00 0A 00 03 | O 50 23 08 00 .. 1A 00 03 00 .. 0A | O 50 23 08 00 .. 1A 00 03 00 04 0A | O 50 23 0A 00 .. 1A 00 05 00 00 0A 01 04
+Centurion(Style { prefix: [81], bridged: true, tens: false }) Radio: O 51 05 00 00 0A 00 03 | O 51 08 00 .. 1A 00 03 00 .. 0A | O 51 08 00 .. 1A 00 03 00 04 0A | O 51 0A 00 .. 1A 00 05 00 00 0A 01 04
 Corsair(Headset { target: 9, wake: false }) Radio: O 02 09 02 0F | O 02 09 02 10
 Corsair(Headset { target: 9, wake: true }) Radio: O 02 08 02 12 | O 02 08 02 13 | O 02 09 02 0F | O 02 09 02 12
+Corsair(Mapped) Radio: O 00 08 02 36 | O 00 09 02 0F | O 00 09 02 10 | O 00 0A 02 0F | O 00 0A 02 10
 Corsair(Older) Cable: O 00 0E 50
 Corsair(Older) Radio: O 00 0E 50
 Corsair(Peripheral { first: 8, count: 1 }) Cable: O 00 08 02 0F
@@ -56,10 +60,22 @@ Headset(Plain55(Xiberia)) Radio: O 55 65 01
 Headset(Roccat) Radio: O 00 8A 07 06 01
 Headset(Roseselsa) Radio: O FF 01 02 FA 0C 08 AA
 Headset(TurtleBeach) Radio: I 07 | O 06 12 00 05 5A 0E 00 02 99 44 01 00 01 44 4B 69 74 B3 47 53 49
+Headset(TurtleBeachLong) Cable: I 07 | O 06 16 00 05 5A 12 00 02 99 48 01 00 01 44 65 73 6B 4B 69 74 31 B3 47 53 49
+Headset(TurtleBeachLong) Radio: I 07 | O 06 16 00 05 5A 12 00 02 99 48 01 00 01 44 65 73 6B 4B 69 74 31 B3 47 53 49
 Headset(VgnSiren) Cable: O 02 0B 01
 Headset(VgnSiren) Radio: O 02 0B 01
 Headset(Xiberia) Radio: O 55 10 01
 Headset(ZhuAudio) Radio: O CD EE 80 00 06 00 FF 01 02 FE 07 AA
+HeadsetMore(DarkProject) Radio: O 55 65 01
+HeadsetMore(Fractal) Cable: O 02 11 21 | O 02 F1 21
+HeadsetMore(Fractal) Radio: O 02 11 21 | O 02 F1 21
+HeadsetMore(G321) Radio: F 24 2B
+HeadsetMore(G735) Radio: O F2 01 05 1E FA 82 40 CE 00 00 00 20 00 00 00 00 01 0B | O F2 01 05 1E FA 82 40 CE 00 00 00 20 00 00 00 00 02 0B | O F2 01 05 1E FA 82 40 CE 00 00 00 20 00*5 0B 01 04
+HeadsetMore(IkfKing) Radio: O 02 55 80 00 06 00 FF 01 02 FA 0C AA
+HeadsetMore(JblNew) Cable: F 88 00 DD 01 00 01 00 02 00 0D
+HeadsetMore(JblNew) Radio: F 88 00 DD 01 00 01 00 02 00 0D
+HeadsetMore(Maono) Radio: O C4 09 00 00 04 42 00 ED FE
+HeadsetMore(PulseExplore) Radio: G 82 | G A0 | G B0
 Hidpp(Direct) Cable: O 11 FF .. 0A | O 11 FF .. 1A | O 11 FF .. 2A | O 11 FF 00 0A 00 03 | O 11 FF 00 0A 00 05 | O 11 FF 00 0A 10 | O 11 FF 00 0A 10 01 | O 11 FF 00 0A 10 04 | O 11 FF 00 1A 00 00 5A
 Hidpp(Direct) Radio: O 11 00 00 1A 00 00 5A | O 11 FF .. 0A | O 11 FF .. 1A | O 11 FF .. 2A | O 11 FF 00 0A 00 03 | O 11 FF 00 0A 00 05 | O 11 FF 00 0A 10 | O 11 FF 00 0A 10 01 | O 11 FF 00 0A 10 04 | O 11 FF 00 1A 00 00 5A
 Hidpp(Headset(Common)) Radio: O 11 FF .. 0A | O 11 FF .. 1A | O 11 FF .. 2A | O 11 FF 00 0A 00 03 | O 11 FF 00 0A 00 05 | O 11 FF 00 0A 10 | O 11 FF 00 0A 10 01 | O 11 FF 00 0A 10 04 | O 11 FF 00 0A 1F 20
@@ -78,6 +94,11 @@ HyperX(CloudIIKingston) Radio: I 06 | O 06 00 02 00 9A 00 00 68 4A 8E 0A 00 00 0
 HyperX(Haste) Cable: O 00 51
 HyperX(Haste) Radio: O 00 51
 HyperX(Haste2) Radio: O 50 02
+HyperXMore(CloudFlightS) Radio: O 06 00 02 00 9A 00 00 68 4A 8E 0A 00 00 00 BB 02 | O 06 00 02 00 9A 00 00 68 4A 8E 0A 00 00 00 BB 03
+HyperXMore(CloudIII) Radio: O 66 82 | O 66 89 | O 66 8A
+HyperXMore(Dart) Radio: O 00 51
+HyperXMore(Stinger2) Radio: O 06 FF BB 01 | O 06 FF BB 02 | O 06 FF BB 03
+HyperXMore(StingerCore) Radio: F FF 07 00 FD 04 00 00 02 82 03 05 29 0F 00 00 03 68 10 | F FF 07 00 FD 04 0C F1 02 01 04 F0 0C | G FF
 Odm(Atk(Holtek)) Cable: F 00 82
 Odm(Atk(Holtek)) Radio: F 00 82
 Odm(Atk(MouseInfo)) Cable: O 0B 13
@@ -110,7 +131,8 @@ Odm(B5(Hp)) Radio: O B5 01 | O B5 05 00 60
 Odm(B5(M9)) Radio: O B5 01 | O B5 05 58 04 | O B5 20
 Odm(Bytech(Long)) Cable: O 00 87 00 00 01 00*58 77
 Odm(Bytech(Long)) Radio: O 00 87 00 00 01 00*58 77
-Odm(Bytech(Short)) Radio: O 13 4A 01 00*16 5E
+Odm(Bytech(Short { blank_sum: false })) Radio: O 13 4A 01 00*16 5E
+Odm(Bytech(Short { blank_sum: true })) Radio: O 13 4A 01 00*16 5E
 Odm(Cherry(Keys)) Cable: O 04 72 00 1A 03 00 00 55
 Odm(Cherry(Keys)) Radio: O 04 72 00 1A 03 00 00 55
 Odm(Cherry(M50)) Radio: O A0 02
@@ -133,6 +155,7 @@ Odm(Dareu(Split { seen_working: true })) Cable: F 08 04 00*14 49
 Odm(Dareu(Split { seen_working: true })) Radio: F 08 04 00*14 49
 Odm(Darmoshark(Nordic(M3Pro))) Radio: O 00 41 00 81 01 00*59 DE
 Odm(Darmoshark(Nordic(M3ProWired))) Cable: O 00 01 00 81 01 00*59 1E
+Odm(Darmoshark(Nordic(NoPower))) Radio: O 00 41 00 81 01 00*59 DE
 Odm(Darmoshark(Nordic(Shared))) Radio: O 00 41 00 81 01 00*59 DE
 Odm(Darmoshark(Nordic(Usual))) Radio: O 00 41 00 81 01 00*59 DE
 Odm(Darmoshark(Telink { mouse: 65298 })) Radio: F 51 06 | G 51
@@ -151,8 +174,6 @@ Odm(Extreme(King)) Radio: O 20 11 00 28 01 00 01 00 08
 Odm(Extreme(Machenike { status_first: false })) Radio: O A0 02 | O A0 50
 Odm(Extreme(Machenike { status_first: true })) Cable: O A0 02 | O A0 50
 Odm(Extreme(Machenike { status_first: true })) Radio: O A0 02 | O A0 50
-Odm(Frame55(A5)) Cable: F 09 0C 09 01 01 00 01 | G 09
-Odm(Frame55(A5)) Radio: F 09 09 07 00 01 00 01 | F 09 0C 09 01 01 00 01 | G 09
 Odm(Frame55(F1Se)) Cable: O 00 55 30
 Odm(Frame55(F1Se)) Radio: O 00 55 30 | O 00 55 ED
 Odm(Frame55(McHose)) Cable: O 00 55 30 A5 0B 2E 01 01 01
@@ -164,23 +185,42 @@ Odm(Frame55(X23Se)) Cable: O 00 55 30 A5 2E 2E
 Odm(Frame55(X23Se)) Radio: O 00 55 30 A5 2E 2E
 Odm(Frame55(X23SeF0)) Cable: O F0 30 A5 0B 2E 01 01 01
 Odm(Frame55(X23SeF0)) Radio: O F0 30 A5 0B 2E 01 01 01
-Odm(Keychron(Keys)) Cable: F B3 06
-Odm(Keychron(Keys)) Radio: F B3 06
+Odm(KeyboardMore(GlwFirst)) Cable: O 00 55 05 00 38 38
+Odm(KeyboardMore(GlwFirst)) Radio: O 00 55 05 00 38 38
+Odm(KeyboardMore(IChip)) Radio: O 0A 05
+Odm(KeyboardMore(Iqunix)) Radio: O 04 00 00 1A
+Odm(KeyboardMore(McHoseV3)) Radio: O 4D 01 01 00 00 09 00 00 08
+Odm(KeyboardMore(Power1A)) Cable: O 04 .. 00 1A
+Odm(KeyboardMore(Power1A)) Radio: O 04 .. 00 1A
+Odm(KeyboardMore(Wh80)) Radio: O 00 55 05 00 76 36 40
+Odm(Keychron(Direct { charging: false })) Radio: O B3 06
+Odm(Keychron(Direct { charging: true })) Cable: O B3 06
 Odm(Keychron(M3V2)) Radio: O B5 05
 Odm(Keychron(MachenikeL7)) Cable: F 51 06 | G 51
 Odm(Keychron(MachenikeL7)) Radio: F 51 06 | G 51
 Odm(Keychron(NapePro { receiver: false })) Cable: O 00 A7 31
 Odm(Keychron(NapePro { receiver: true })) Radio: O 00 A7 31 | O 00 B2
-Odm(Keychron(Paired)) Radio: O B3 06 | O B5 03
+Odm(Keychron(Paired { charging: false })) Radio: O B5 03
+Odm(Keychron(Paired { charging: true })) Radio: O B3 06 | O B5 03
+Odm(KeychronMouse(FourK)) Cable: O 00 01 00 81 01 00*59 1E
+Odm(KeychronMouse(FourK)) Radio: O 00 01 00 81 01 00*59 1E | O 00 41 00 81 01 00*59 DE
+Odm(KeychronMouse(Report51)) Cable: F 51 06 | G 51
+Odm(KeychronMouse(Report51)) Radio: F 51 06 | G 51
+Odm(KeychronMouse(Slots)) Radio: O B3 06 | O B5 03
 Odm(McHose(Glw)) Cable: O 00 55 04 00 38 38
 Odm(McHose(Glw)) Radio: O 00 55 04 00 38 38 | O 00 55 05 00 78 38 40
 Odm(McHose(Keyboard4d)) Cable: O 4D 01 03 00 00 09 00 04 0E | O 4D 01 03 00 00 09 00 05 0F | O 4D 01 03 00 04 09 00 01 0F | O 4D 01 03 00 04 09 00 02 0C | O 4D 01 03 00 04 09 00 03 0D
-Odm(McHose(Keyboard4d)) Radio: O 4D 01 03 00 00 09 00 04 0E | O 4D 01 03 00 00 09 00 05 0F | O 4D 01 03 00 04 09 00 01 0F | O 4D 01 03 00 04 09 00 02 0C | O 4D 01 03 00 04 09 00 03 0D
+Odm(McHose(Mouse4d)) Cable: O 4D 01 01 00 00 09 00 00 08
 Odm(McHose(Mouse4d)) Radio: O 4D 01 01 00 00 09 00 00 08
 Odm(McHose(NuPhy)) Cable: O 00 55 05 00 21 01 20
 Odm(McHose(RealTek { slow: false })) Cable: F 11 F9 FF*19 | G 11
 Odm(McHose(RealTek { slow: false })) Radio: F 11 F9 FF*19 | G 11
 Odm(McHose(RealTek { slow: true })) Radio: F 11 F9 FF*19 | G 11
+Odm(NearLink(Aj200)) Radio: O 0B 13
+Odm(NearLink(Hecate)) Cable: O A0 02
+Odm(NearLink(Hecate)) Radio: O A0 02
+Odm(NearLink(Items)) Radio: O A0 02
+Odm(NearLink(Report06)) Radio: O 06 05
 Odm(Nordic(Chaos)) Cable: O 02 11 01
 Odm(Nordic(Chaos)) Radio: O 02 11 02
 Odm(Nordic(Feature { sprime: false })) Cable: F 05 15 00 00 01 | G 05
@@ -209,13 +249,22 @@ Odm(RongYuan(B75)) Radio: F 00 F7 | G 00
 Odm(RongYuan(Receiver { prefers_new: false })) Cable: F 00 F7 00*6 08 | G 00
 Odm(RongYuan(Receiver { prefers_new: false })) Radio: F 00 F7 00*6 08 | G 00
 Odm(RongYuan(Receiver { prefers_new: true })) Radio: F 00 F7 00*6 08 | G 00
-Odm(RongYuan(Royalaxe)) Radio: F 00 83 00*6 7C | G 00
+Odm(RongYuan(Royalaxe)) Radio: F 00 83 00*6 7C | F 00 FB | G 00
 Odm(Scyrox) Cable: O 08 2E 00*61 36
 Odm(Scyrox) Radio: O 08 2E 00*61 36
 Odm(Semico(A98)) Radio: F 00 10 04 07 80 | G 00
 Odm(Semico(Ml7)) Radio: O 00 2B AA 55 CC 33 03 04 | O 00 2B AA 55 CC 33 03 BC
 Odm(Semico(Usual)) Cable: O 00 AA 55 CC 33 0E
 Odm(Semico(Usual)) Radio: O 00 AA 55 CC 33 0E
+Odm(SharedMouse(BeiYing)) Radio: F 03 22 50 00 02 4F 81 | G 03
+Odm(SharedMouse(Piao)) Cable: F 03 20 50 00 00 4F 81 | G 03
+Odm(SharedMouse(Piao)) Radio: F 03 20 50 00 00 4F 81 | G 03
+Odm(SharedMouse(Power1A)) Radio: O 04 .. 00 1A 02
+Odm(SharedMouse(Report05)) Radio: F 05 80 | F 05 90 | G 05
+Odm(SharedMouse(Report0C)) Cable: F 0C 01 20 00 .. | G 0C
+Odm(SharedMouse(Report0C)) Radio: F 0C 01 20 00 .. | G 0C
+Odm(SharedMouse(Telink51)) Radio: F 51 06 | G 51
+Odm(SharedMouse(Tenths)) Radio: F 08 04 00*14 49
 Odm(Single(Aj159)) Radio: O 06 05
 Odm(Single(AlienwareKeyboard)) Radio: F 00 0E A1
 Odm(Single(AulaKunlun)) Radio: O 0B 81 | O 0B A0 | O 0B D0
@@ -250,6 +299,22 @@ Odm(Single(Nzxt)) Radio: O 4E 02 81 00 B0
 Odm(Single(RedragonM690)) Radio: F 05 80 | F 05 90 | G 05
 Odm(Single(Vaxee)) Cable: F 0E A5 0B 01 01 | F 0E A5 10 01 01 | G 0E
 Odm(Single(Vaxee)) Radio: F 0E A5 0B 01 01 | F 0E A5 10 01 01 | G 0E
+Odm(SingleMore(Fnatic)) Radio: O 00 0C
+Odm(SingleMore(GameBooster { mark: 0, first: 80 })) Cable: F 06 00 00 81 .. 00 00 00 03 | G 06
+Odm(SingleMore(GameBooster { mark: 0, first: 80 })) Radio: F 06 00 00 81 .. 00 00 00 03 | G 06
+Odm(SingleMore(GameBooster { mark: 16, first: 310 })) Cable: F 06 00 10 81 .. 00 00 00 03 | G 06
+Odm(SingleMore(GameBooster { mark: 16, first: 310 })) Radio: F 06 00 10 81 .. 00 00 00 03 | G 06
+Odm(SingleMore(KoneAir)) Cable: F 06 00 44 07 | G 06
+Odm(SingleMore(KoneAir)) Radio: F 06 00 00 04 | F 06 00 00 05 | F 06 01 44 07 | G 06
+Odm(SingleMore(KoneProAir)) Cable: O 00 90 0A
+Odm(SingleMore(KoneProAir)) Radio: O 00 90 0A
+Odm(SingleMore(Mg6)) Cable: O 00 01 01 02 01
+Odm(SingleMore(Mg6)) Radio: O 00 01 01 02 01
+Odm(SingleMore(MiPro)) Radio: O 00 00 16
+Odm(SingleMore(Motospeed)) Radio: O B5 06
+Odm(SingleMore(Sc580)) Cable: O 00 30 00 01
+Odm(SingleMore(Sc580)) Radio: O 00 30 00 01
+Odm(SingleMore(StarlightX)) Radio: O 01 02 A4 | O 01 02 A5 | O 01 02 A6
 Odm(Sinowealth(Glorious)) Cable: F 00 00 00 02 02 00 83 | G 00
 Odm(Sinowealth(Glorious)) Radio: F 00 00 00 02 02 00 83 | G 00
 Odm(Sinowealth(WlMouse)) Cable: F 00 00 00 02 02 00 83 | G 00
@@ -257,6 +322,7 @@ Odm(Sinowealth(WlMouse)) Radio: F 00 00 00 02 02 00 83 | G 00
 Odm(Sonix(Alumix)) Radio: O 07 05 01 01 0A 07 8B
 Odm(Sonix(Command20)) Cable: O 00 20 01 00*29 21
 Odm(Sonix(Command20)) Radio: O 00 20 01 00*29 21
+Odm(Sonix(F99Max)) Radio: O 00 AA 10 18 | O 00 AA 10 18 18 00 00 01
 Odm(Sonix(Info { length: 24 })) Radio: O 00 AA 10 18 00 00 00 01
 Odm(Sonix(Info { length: 48 })) Cable: O 00 AA 10 30 00 00 00 01
 Odm(Sonix(Info { length: 48 })) Radio: O 00 AA 10 30 00 00 00 01
@@ -279,7 +345,7 @@ Odm(Zowie(Cw)) Radio: O 00 A5 03
 Odm(Zowie(Receiver)) Radio: O 08 B4 15
 Odm(Zowie(Wired)) Cable: O 08 B4 15
 Pad(BeitongPlain) Radio: O 02 15
-Pad(BeitongScrambled) Radio: O 02 AD 08*62
+Pad(BeitongScrambled) Radio: O 02 AD
 Pad(EightBitDoReceiver) Radio: O 81 04 21 01 00 00 06
 Pad(FlydigiNew { id: 0, tenths: false }) Radio: O 00 5A A5 01 02
 Pad(FlydigiNew { id: 0, tenths: true }) Radio: O 00 5A A5 01 02
@@ -297,6 +363,12 @@ Pad(Retro108) Radio: O 52 06
 Pad(Retro87) Cable: O 81 04 0B
 Pad(Retro87) Radio: O 81 04 0A | O 81 04 0B
 Pad(Shield) Radio: O 04 07 | O 04 3A
+PadMore(BeitongPatient) Cable: O 02 AD
+PadMore(BeitongPatient) Radio: O 02 AD
+PadMore(GameSir20) Radio: O 00 20 00 04 24
+PadMore(GameSirFlagged) Cable: O 00 01 01
+PadMore(GameSirFlagged) Radio: O 00 01 01
+PadMore(Mojhon) Radio: O 00 A5 04 04 AD
 Razer(BlackShark2020) Radio: F FF 0A 00 FD 04 12 F1 02 05 | G FF
 Razer(Frame { id: 159, by: Radio }) Radio: F 00 00 9F 00 00 00 02 07 80 00*80 85 | F 00 00 9F 00 00 00 02 07 84 00*80 81 | G 00
 Razer(Frame { id: 255, by: Cable }) Cable: F 00 00 FF 00 00 00 02 07 80 00*80 85 | G 00
@@ -308,10 +380,17 @@ Razer(Frame { id: 63, by: Radio }) Radio: F 00 00 3F 00 00 00 02 07 80 00*80 85 
 Razer(HeadsetFrame { id: 96, counting: false, by: Cable }) Cable: O 02 00 60 00 00 00 04 00 00 00 21 00*51 47
 Razer(HeadsetFrame { id: 96, counting: false, by: Radio }) Radio: O 02 00 60 00 00 00 04 00 00 80 21 00*51 C7 | O 02 00 60 00 00 00 04 00 00 80 2A 00*51 CC
 Razer(HeadsetFrame { id: 97, counting: true, by: Radio }) Radio: O 02 00 .. 00 00 00 04 00 00 80 21 00*51 .. | O 02 00 .. 00 00 00 04 00 00 80 2A 00*51 ..
+RazerMore(Checked(Cable)) Cable: O 02 00 60 00 00 00 04 00 00 00 21 00*51 47
+RazerMore(Checked(Radio)) Radio: O 02 00 60 00 00 00 04 00 00 80 21 00*51 C7 | O 02 00 60 00 00 00 04 00 00 80 2A 00*51 CC
+RazerMore(Feature07) Cable: F 07 00 41 00 00 00 02 07 80 00*53 85 | G 07
+RazerMore(Feature07) Radio: F 07 00 41 00 00 00 02 07 80 00*53 85 | F 07 00 42 00 00 00 02 07 84 00*53 81 | G 07
+RazerMore(Nari) Radio: F FF 0A 00 FD 04 12 F1 02 05 | G FF
 Sony(InzoneBuds) Radio: O 02 0C 01 00 FC 08 96 C3 41 04 01 01 00 A0 | O 02 0C 01 00 FC 08 96 C3 41 04 01 02 00 A1
 Sony(InzoneHeadset) Radio: O 02 0C 01 00 FC 08 96 C3 41 04 01 01 00 A0 | O 02 0C 01 00 FC 08 96 C3 41 04 01 02 00 A1
 SteelSeries(Aerox(Cable)) Cable: O 00 92
 SteelSeries(Aerox(Radio)) Radio: O 00 D2
+SteelSeries(AeroxGen2(Cable)) Cable: O 00 92
+SteelSeries(AeroxGen2(Radio)) Radio: O 00 D2
 SteelSeries(Apex) Radio: O 00 BC | O 00 D2
 SteelSeries(Arctis1) Radio: O 06 12
 SteelSeries(Arctis7 { link_first: false }) Radio: O 06 18
@@ -328,3 +407,4 @@ SteelSeries(NovaOmni) Radio: O 01 B0
 SteelSeries(NovaPro) Radio: O 06 B0
 SteelSeries(Rival) Cable: O 00 AA 01
 SteelSeries(Rival) Radio: O 00 AA 01
+SteelSeries(RivalPro) Radio: O 00 92

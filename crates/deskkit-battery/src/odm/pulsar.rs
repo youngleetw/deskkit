@@ -283,7 +283,7 @@ mod tests {
                 .iter()
                 .filter(|e| (e.vendor, e.product) == (vendor, product))
                 .collect();
-            assert!(!all.is_empty());
+            assert_ne!(all.len(), 0);
             for entry in all {
                 match entry.protocol {
                     Protocol::Odm(Odm::Pulsar(Style::Sonix)) => assert!(entry.needs_opt_in()),

@@ -4,6 +4,7 @@
 
 use deskkit_common::WirelessDeviceKind::Mouse;
 
+use super::shared_mice::ff0a;
 use super::{Model, Style as Odm, Talk, aurora, level, models, seen};
 use crate::engine::Access;
 use crate::interface::Bus;
@@ -29,6 +30,8 @@ pub enum Kind {
     M3ProWired,
     /// M3S Pro 與 M3 Pro Max 共用，由回覆分辨
     Shared,
+    /// 其他品牌：回覆有兩種排列，沒有充電資訊
+    NoPower,
 }
 
 impl Style {
@@ -47,8 +50,8 @@ const fn frame(target: u8, check: u8) -> [u8; 65] {
     request
 }
 
-const RADIO: [u8; 65] = frame(0x41, 0xDE);
-const WIRED: [u8; 65] = frame(0x01, 0x1E);
+pub const RADIO: [u8; 65] = frame(0x41, 0xDE);
+pub const WIRED: [u8; 65] = frame(0x01, 0x1E);
 
 pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
     match style {
@@ -71,6 +74,9 @@ pub fn read(style: Style, link: &mut dyn Link) -> LinkResult<State> {
 }
 
 fn nordic(p: &[u8], kind: Kind) -> Option<State> {
+    if kind == Kind::NoPower {
+        return ff0a(p);
+    }
     let wired = kind == Kind::M3ProWired;
     let [
         target,

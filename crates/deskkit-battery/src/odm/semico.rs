@@ -37,11 +37,12 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
             let request = [0x00, 0xAA, 0x55, 0xCC, 0x33, 0x0E];
             once(6 * 600).ask(link, &request, |r| {
                 let p = body(r).strip_prefix(&[0xAA, 0x55, 0xCC, 0x33, 0x0E])?;
-                let (percent, mode, charging) = (byte(p, 0)?, byte(p, 1)?, byte(p, 2)?);
+                let (percent, mode) = (byte(p, 0)?, byte(p, 1)?);
                 Some(if mode == 0 {
                     State::Away
                 } else {
-                    level(percent, Some(charging != 0 || mode == 3))
+                    // 下一欄在沒有充電的裝置上也會是 1，不能當作充電
+                    level(percent, None)
                 })
             })?
         }
@@ -167,7 +168,7 @@ mod tests {
         let mut reply = padded(&head, 65);
         let mut link = Script::new().expect(ask, &[&reply]);
         let reading = only(read_as(0x1A2C, 0x7FFF, &mut link));
-        assert_eq!((reading.percent, reading.charging), (Some(87), Some(false)));
+        assert_eq!((reading.percent, reading.charging), (Some(87), None));
         reply[7] = 0;
         let mut link = Script::new().expect(ask, &[&reply]);
         assert_eq!(state(read_as(0x1A2C, 0x7FFF, &mut link)), State::Away);

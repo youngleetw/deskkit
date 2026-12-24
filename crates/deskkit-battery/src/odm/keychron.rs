@@ -5,17 +5,21 @@ use deskkit_common::WirelessDeviceKind::{Keyboard, Mouse};
 use super::{Model, Poll, Style as Odm, Talk, flagged, level, listen, models, public, seen};
 use crate::engine::Access;
 use crate::interface::Bus;
-use crate::link::{Link, LinkResult, body, byte, drain, wait_for, word_le};
+use crate::link::{Link, LinkResult, body, byte, word_le};
 use crate::reading::State;
 use crate::registry::{Entry, Place, Scene, Spot, Text, exactly};
 
 /// 產品的格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
-    /// Keychron 鍵盤：feature B3 寫入、輸入 B4 收回
-    Keys,
-    /// 先問連線再問電量
-    Paired,
+    /// 先問連線再問電量；`charging` 為最高位元是否代表充電
+    Paired {
+        charging: bool,
+    },
+    /// 直接問電量
+    Direct {
+        charging: bool,
+    },
     /// Darmoshark M3 V2 8K
     M3V2,
     MachenikeL7,
@@ -44,15 +48,8 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
         window: 3 * 150,
     };
     let state = match style {
-        Style::Keys => {
-            drain(link)?;
-            link.set_feature(&[0xB3, 0x06])?;
-            wait_for(link, 3 * 120, |r| {
-                r.starts_with(&[0xB4, 0x06])
-                    .then(|| byte(r, 20).map(|percent| level(percent, None)))?
-            })?
-        }
-        Style::Paired => {
+        Style::Direct { charging } => talk.ask(link, &[0xB3, 0x06], |r| b4_06(r, charging))?,
+        Style::Paired { charging } => {
             let online = talk.ask(link, &[0xB5, 0x03], |r| {
                 r.starts_with(&[0xB6, 0x03]).then(|| byte(r, 7))?
             })?;
@@ -61,10 +58,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
                 Some(0) => return Ok(State::Away),
                 Some(_) => link.pause(50)?,
             }
-            let state = talk.ask(link, &[0xB3, 0x06], |r| {
-                r.starts_with(&[0xB4, 0x06])
-                    .then(|| byte(r, 20).map(flagged))?
-            })?;
+            let state = talk.ask(link, &[0xB3, 0x06], |r| b4_06(r, charging))?;
             Some(state.unwrap_or(State::Mute))
         }
         Style::M3V2 => talk.ask(link, &[0xB5, 0x05], |r| {
@@ -104,6 +98,19 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
     Ok(state.unwrap_or(State::Silent))
 }
 
+/// `B4 06`：低 7 位元為百分比；VGN 的最高位元沒有定義，0 代表睡眠。
+pub fn b4_06(r: &[u8], charging: bool) -> Option<State> {
+    if !r.starts_with(&[0xB4, 0x06]) {
+        return None;
+    }
+    let value = byte(r, 20)?;
+    Some(match value & 0x7F {
+        _ if charging => flagged(value),
+        0 => State::Away,
+        percent => level(percent, None),
+    })
+}
+
 /// 接收器的三個配對位置（各為 VID、PID、狀態）：唯一連線中的裝置是不是 Nape Pro。
 /// 電量查詢不能指定位置，因此同時連著別的裝置時不能確定讀到的是誰。
 fn nape_is_there(p: &[u8]) -> Option<bool> {
@@ -132,24 +139,13 @@ fn beacon(r: &[u8]) -> Option<State> {
 
 pub fn entries() -> Vec<Entry> {
     const PAIRED: &[Model] = &[
-        ("京東京造", "JZ M5", &[0x362D_D107], &[]),
         ("VGN", "Dragonfly 3 MINI Turbo+", &[0x391D_1A36], &[]),
         ("VGN", "Dragonfly F1 V5 Turbo+", &[0x391D_1A23], &[]),
     ];
-    const KEYS: &[Model] = &[(
-        "Keychron",
-        "無線鍵盤",
-        &[0x3434_D028, 0x3434_D031],
-        &[0x3434_D048],
-    )];
     let set = Spot::exact(0xFFC1, 0x0001)
         .out(0xB5, exactly(64))
         .answer(0xB6, exactly(64));
     let make = |style, spot| seen(Mouse, Odm::Keychron(style), spot);
-    let keys = Spot::vendor()
-        .mi(4)
-        .feat(0xB3, exactly(64))
-        .answer(0xB4, exactly(64));
     let nape = |receiver| {
         let raw = Spot::exact(0xFF60, 0x0061).both(0x00, exactly(33));
         make(Style::NapePro { receiver }, raw).held()
@@ -171,14 +167,15 @@ pub fn entries() -> Vec<Entry> {
         .over(Bus::Bluetooth)
         .answer(0x0A, exactly(7));
     [
-        models(make(Style::Paired, set.mi(1)), PAIRED),
         models(
-            make(Style::M3V2, set.mi(4)),
-            &[("Darmoshark", "M3 V2", &[0x0BDA_FFE0], &[])],
+            make(Style::Paired { charging: true }, set.mi(1)),
+            &[("京東京造", "JZ M5", &[0x362D_D107], &[])],
         ),
+        models(make(Style::Paired { charging: false }, set.mi(1)), PAIRED),
+        // 其他品牌的滑鼠也用這個產品 ID
         models(
-            seen(Keyboard, Odm::Keychron(Style::Keys), keys).held(),
-            KEYS,
+            make(Style::M3V2, set.mi(4)).text(Text::Has(&["M3"])),
+            &[("Darmoshark", "M3 V2", &[0x0BDA_FFE0], &[])],
         ),
         models(nape(true), &[("Keychron", "Nape Pro", &[0x3434_D026], &[])]),
         models(
@@ -224,10 +221,6 @@ mod tests {
         let mut asleep = Script::new().expect(&[0xB5, 3], &[&at(64, &[(0, 0xB6), (1, 3)])]);
         assert_eq!(state(read_as(0x362D, 0xD107, &mut asleep)), State::Away);
         assert_eq!(asleep.sent().len(), 1, "睡眠時不問電量");
-
-        // 鍵盤的同一個位元組沒有充電旗標
-        let mut link = Script::new().expect_feature(&[0xB3, 6]).arriving(&battery);
-        assert_eq!(state(read_as(0x3434, 0xD028, &mut link)), State::Unfit);
     }
 
     #[test]

@@ -168,11 +168,11 @@ impl Probe {
                 let len = [8, 17, 20, 32, 33, 64, 65][self.random() as usize % 7];
                 let mut r = self.last.clone();
                 r.resize(len, 0);
-                for at in 0..len {
+                for (at, value) in r.iter_mut().enumerate() {
                     let roll = self.random();
                     let common = [0, 1, 2, 3, 50, 0xA1][roll as usize % 6];
                     if roll >> 8 & 3 == 0 || (at >= self.last.len() && roll >> 8 & 1 == 0) {
-                        r[at] = common;
+                        *value = common;
                     }
                 }
                 r

@@ -191,6 +191,7 @@ pub struct Sighting {
 }
 
 /// `value` 佔 `full` 的百分比，四捨五入並限制在 0–100。
+#[must_use]
 pub fn share(value: u32, full: u32) -> u8 {
     if full == 0 {
         return 0;

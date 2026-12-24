@@ -87,7 +87,7 @@ const POLL: Poll = Poll {
 };
 
 /// 是不是 `slot` 對這個指令完成後的回覆；是的話取出資料。
-fn data<'a>(r: &'a [u8], slot: u8, command: [u8; 2]) -> Option<&'a [u8]> {
+fn data(r: &[u8], slot: u8, command: [u8; 2]) -> Option<&[u8]> {
     let [0x0A, done, _, category, code, _, _, ref data @ ..] = *r else {
         return None;
     };
@@ -196,7 +196,7 @@ pub fn entries() -> Vec<Entry> {
             &[0x260D_1108, 0x260D_1219, 0x260D_1227, 0x260D_1288],
             &[],
         ),
-        ("DAREU", "Zenith Pro", &[0x260D_1114], &[0x260D_1143]),
+        ("Zenith", "Pro", &[0x260D_1114], &[0x260D_1143]),
         ("DAREU", "A950G", &[0x260D_1118], &[]),
         ("DAREU", "AE7", &[0x260D_1257], &[]),
         ("DAREU", "AE6 V2", &[0x260D_1261], &[]),

@@ -75,11 +75,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
             };
             talk.ask(link, &request(LEVEL), battery)?
         }
-        Style::Feature => {
-            drain(link)?;
-            link.set_feature(&request(LEVEL))?;
-            wait_for(link, 6 * 150, battery)?
-        }
+        Style::Feature => by_feature(link, battery)?,
         Style::Atk8k => return atk_8k(link, is_cable(scene)),
         Style::Zebronics => {
             let report = link.get_feature(0x06)?;
@@ -90,6 +86,24 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
         }
     };
     Ok(state.unwrap_or(State::Silent))
+}
+
+/// feature 報告寫入、輸入報告收回；最多等 1.8 秒，重試一次。
+pub fn by_feature(
+    link: &mut dyn Link,
+    mut accept: impl FnMut(&[u8]) -> Option<State>,
+) -> LinkResult<Option<State>> {
+    for attempt in 0..2 {
+        if attempt > 0 {
+            link.pause(200)?;
+        }
+        drain(link)?;
+        link.set_feature(&request(LEVEL))?;
+        if let Some(state) = wait_for(link, 1_800, &mut accept)? {
+            return Ok(Some(state));
+        }
+    }
+    Ok(None)
 }
 
 fn atk_8k(link: &mut dyn Link, wired: bool) -> LinkResult<State> {
@@ -148,7 +162,8 @@ pub fn entries() -> Vec<Entry> {
         ("HECATE", "G5M ULTRA", &[0x35BB_D017], &[0x35BB_D016]),
         ("HECATE", "無線滑鼠", &[], &[0x35BB_D3FA, 0x35BB_D3FD]),
         ("Kysona", "Chimera V2", &[0x3554_F512], &[]),
-        ("Pulsar", "X2 / Xlite", &[0x25A7_FA7C], &[0x25A7_FA7B]),
+        // Pulsar、AJAZZ、Fantech 等多款共用
+        ("", "", &[0x25A7_FA7C], &[0x25A7_FA7B]),
         (
             "Scyrox",
             "無線滑鼠",
@@ -163,7 +178,8 @@ pub fn entries() -> Vec<Entry> {
         ("G-Wolves", "Lycan", &[0x33E4_3854], &[0x33E4_4719]),
         ("Hitscan", "Hyperlight", &[0x3770_0300], &[]),
         ("Kysona", "M600", &[0x3554_F57C], &[0x3554_F57D]),
-        ("Kysona", "M600 V2", &[0x3554_F5D5], &[]),
+        // Kysona 與 Redragon 共用
+        ("", "", &[0x3554_F5D5], &[]),
         (
             "LAMZU",
             "Atlantis / Maya / Thorn",
@@ -188,10 +204,8 @@ pub fn entries() -> Vec<Entry> {
         ("VXE", "MAD R Major Plus", &[0x373B_1040], &[0x373B_104C]),
         ("Zaopin", "Z2 Mini", &[0x3554_F524], &[0x3554_F526]),
     ];
-    const FEATURE: &[Model] = &[
-        ("AJAZZ", "AJ199", &[0x25A7_FA7C], &[0x25A7_FA7B]),
-        ("Endgame Gear", "XM2we", &[0x3367_1961], &[]),
-    ];
+    const FEATURE: &[Model] = &[("", "", &[0x25A7_FA7C], &[0x25A7_FA7B])];
+    const XM2WE: &[Model] = &[("Endgame Gear", "XM2we", &[0x3367_1961], &[])];
     let ff02 = Spot::exact(0xFF02, 0x0002);
     let frame = |spot: Spot| spot.both(0x08, exactly(17));
     let make = |style, spot| seen(Mouse, Odm::Compx(style), spot);
@@ -214,7 +228,13 @@ pub fn entries() -> Vec<Entry> {
         ),
         ..make(Style::Feature, ask)
     };
-    all.extend(models(pair(ff02, Spot::vendor()), FEATURE));
+    let feature = pair(ff02, Spot::vendor());
+    all.extend(models(feature, FEATURE));
+    let known = Entry {
+        place: feature.place,
+        ..public(Mouse, Odm::Compx(Style::Feature), ff02)
+    };
+    all.extend(models(known.untested(), XM2WE));
 
     let eight_k = make(Style::Atk8k, first.mi(1).feat_len(0));
     all.extend(models(eight_k, &[("ATK", "8K M", &[0x373B_1303], &[])]));

@@ -17,8 +17,11 @@ mod darmoshark;
 mod evision;
 mod extreme;
 mod frame55;
+mod keyboards_more;
 mod keychron;
+mod keychron_mice;
 mod mchose;
+mod nearlink;
 mod nordic;
 mod pixart;
 mod pulsar;
@@ -27,7 +30,9 @@ mod rapoo;
 mod rongyuan;
 mod scyrox;
 mod semico;
+mod shared_mice;
 mod single;
+mod single_more;
 mod sinowealth;
 mod sonix;
 mod telink;
@@ -59,8 +64,11 @@ pub enum Style {
     Evision(evision::Style),
     Extreme(extreme::Style),
     Frame55(frame55::Style),
+    KeyboardMore(keyboards_more::Style),
     Keychron(keychron::Style),
+    KeychronMouse(keychron_mice::Style),
     McHose(mchose::Style),
+    NearLink(nearlink::Style),
     Nordic(nordic::Style),
     PixArt(pixart::Style),
     Pulsar(pulsar::Style),
@@ -69,7 +77,9 @@ pub enum Style {
     RongYuan(rongyuan::Style),
     Scyrox,
     Semico(semico::Style),
+    SharedMouse(shared_mice::Style),
     Single(single::Style),
+    SingleMore(single_more::Style),
     Sinowealth(sinowealth::Style),
     Sonix(sonix::Style),
     Telink(telink::Style),
@@ -87,7 +97,9 @@ impl Style {
             | Self::Cherry(_)
             | Self::Evision(_)
             | Self::Extreme(_)
+            | Self::KeyboardMore(_)
             | Self::McHose(_)
+            | Self::NearLink(_)
             | Self::Qmk(_)
             | Self::Scyrox
             | Self::Sonix(_)
@@ -100,12 +112,15 @@ impl Style {
             Self::Darmoshark(style) => style.access(),
             Self::Frame55(style) => style.access(),
             Self::Keychron(style) => style.access(),
+            Self::KeychronMouse(style) => style.access(),
             Self::Nordic(style) => style.access(),
             Self::PixArt(style) => style.access(),
             Self::Pulsar(style) => style.access(),
             Self::Rapoo(style) => style.access(),
             Self::Semico(style) => style.access(),
+            Self::SharedMouse(style) => style.access(),
             Self::Single(style) => style.access(),
+            Self::SingleMore(style) => style.access(),
             Self::Sinowealth(style) => style.access(),
             Self::Telink(style) => style.access(),
         }
@@ -118,6 +133,7 @@ impl Style {
             Self::Zowie(_)
                 | Self::Pulsar(pulsar::Style::Sonix | pulsar::Style::SonixEvents)
                 | Self::Sinowealth(sinowealth::Style::GloriousPush)
+                | Self::Single(single::Style::Bloody)
         )
     }
 
@@ -158,8 +174,11 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<
         Style::Evision(style) => evision::read(style, link),
         Style::Extreme(style) => extreme::read(style, link),
         Style::Frame55(style) => frame55::read(style, link, scene),
+        Style::KeyboardMore(style) => keyboards_more::read(style, link),
         Style::Keychron(style) => keychron::read(style, link, scene),
+        Style::KeychronMouse(style) => keychron_mice::read(style, link, scene),
         Style::McHose(style) => mchose::read(style, link),
+        Style::NearLink(style) => nearlink::read(style, link, scene),
         Style::Nordic(style) => nordic::read(style, link, scene),
         Style::PixArt(style) => pixart::read(style, link, scene),
         Style::Pulsar(style) => pulsar::read(style, link, scene),
@@ -167,7 +186,9 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<
         Style::Rapoo(style) => rapoo::read(style, link, scene),
         Style::Scyrox => scyrox::read(link, scene),
         Style::Semico(style) => semico::read(style, link, scene),
+        Style::SharedMouse(style) => shared_mice::read(style, link),
         Style::Single(style) => single::read(style, link, scene),
+        Style::SingleMore(style) => single_more::read(style, link, scene),
         Style::Sinowealth(style) => sinowealth::read(style, link),
         Style::Sonix(style) => sonix::read(style, link),
         Style::Telink(style) => telink::read(style, link, scene),
@@ -205,6 +226,11 @@ pub fn entries() -> Vec<Entry> {
         dareu::entries(),
         cherry::entries(),
         darmoshark::entries(),
+        shared_mice::entries(),
+        single_more::entries(),
+        keyboards_more::entries(),
+        keychron_mice::entries(),
+        nearlink::entries(),
         atk_keyboard::entries(),
         atk_headset::entries(),
     ]
@@ -406,7 +432,10 @@ mod tests {
         };
         for ids in held {
             assert!(find(ids).count() > 0, "{ids:08X} 應該列入");
-            assert!(find(ids).all(Entry::needs_opt_in), "{ids:08X}");
+            // 04F3 另有只聽不問的集合
+            let listens = Protocol::Odm(Style::SingleMore(single_more::Style::Push04));
+            let mut asked = find(ids).filter(|e| e.protocol != listens);
+            assert!(asked.all(Entry::needs_opt_in), "{ids:08X}");
         }
         let excluded: [u32; 39] = [
             0x3654_6901,

@@ -64,17 +64,17 @@ fn answer(r: &[u8]) -> Option<(bool, u8)> {
 fn wlmouse(link: &mut dyn Link) -> LinkResult<State> {
     for _ in 0..2 {
         link.set_feature(&ASK)?;
-        let mut stale = false;
+        let mut foreign = false;
         for _ in 0..6 {
             link.pause(60)?;
             match wl_reply(&link.get_feature(0)?) {
                 Reply::Done(state) => return Ok(state),
-                Reply::Stale => stale = true,
-                Reply::Waking | Reply::Pending => stale = false,
+                Reply::Stale => foreign = true,
+                Reply::Waking | Reply::Pending => foreign = false,
             }
         }
         // 只有一直讀到別人的回覆時才重送；沒有回應代表滑鼠睡著或關機
-        if !stale {
+        if !foreign {
             break;
         }
     }
@@ -323,7 +323,7 @@ mod tests {
             entry(0x258A, 0x2022, 0).locate(&hids.iter().enumerate().collect::<Vec<_>>())
         };
         let good = set(0xFFA0, 1, 2, 65);
-        assert_eq!(find(&[good.clone()]), Some(vec![0]));
+        assert_eq!(find(std::slice::from_ref(&good)), Some(vec![0]));
         assert_eq!(find(&[set(0xFFFF, 0, 2, 65)]), Some(vec![0]));
         assert_eq!(find(&[good, set(0xFFFF, 0, 2, 65)]), None);
         for bad in [

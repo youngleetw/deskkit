@@ -96,12 +96,9 @@ pub fn entries() -> Vec<Entry> {
     const LAMZU: &[Model] = &[
         ("LAMZU", "INCA 8K", &[0x37B0_0010], &[0x37B0_0009]),
         ("LAMZU", "Maya Champion", &[0x37B0_0015], &[0x37B0_0011]),
-        (
-            "LAMZU",
-            "Paro",
-            &[0x37B0_000D, 0x37B0_0001, 0x37B0_0007, 0x37B0_000E],
-            &[],
-        ),
+        ("LAMZU", "Paro", &[0x37B0_000D, 0x37B0_000E], &[0x37B0_0007]),
+        // 多款共用的 8K 接收器
+        ("LAMZU", "無線滑鼠", &[0x37B0_0001], &[]),
     ];
     const AKITSU: &[Model] = &[
         ("Arbiter Studio", "Akitsu", &[0x373E_000A], &[0x373E_0009]),
@@ -137,7 +134,8 @@ pub fn entries() -> Vec<Entry> {
     let x7s = feature(Spot::exact(0xFFA0, 0x0002));
     [
         models(known(bare), PUBLIC),
-        models(known(settings), LAMZU),
+        // 同一個產品 ID 可能是韌體更新模式：集合必須完全相同
+        models(known(bare).untested(), LAMZU),
         models(make(Style::Akitsu, bare), AKITSU),
         models(targeted(200), LUNA),
         models(targeted(100), OYREIN),

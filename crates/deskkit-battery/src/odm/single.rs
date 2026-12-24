@@ -110,8 +110,19 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Stat
             });
         }
         Style::CoolerMaster => TALK.ask(link, &[0x46, 0x81], |r| {
-            (r.starts_with(&[0x47, 0x81]))
-                .then(|| Some(level(byte(r, 10)?, Some(byte(r, 11)? != 0))))?
+            if !r.starts_with(&[0x47, 0x81]) {
+                return None;
+            }
+            let mut state = level(byte(r, 10)?, Some(byte(r, 11)? != 0));
+            let name = match byte(r, 2)? {
+                0x50 => Some("Cooler Master MM712"),
+                0x70 => Some("Cooler Master MM731"),
+                _ => None,
+            };
+            if let State::Level(reading) = &mut state {
+                reading.name = name.map(str::to_string);
+            }
+            Some(state)
         })?,
         Style::DeluxM800 => delux(link, 50, 1)?,
         Style::LegionPro => delux(link, 100, 0)?,
@@ -460,6 +471,38 @@ pub fn entries() -> Vec<Entry> {
         ("VAXEE", "XE V2", &[], &[0x3057_1012]),
         ("VAXEE", "NP-01S Ergo", &[], &[0x3057_1013]),
     ];
+    // 滑鼠只在電量或接線狀態改變時送出；接收器由多款滑鼠共用
+    const BLOODY: &[Model] = &[
+        (
+            "Bloody",
+            "無線滑鼠",
+            &[0x1956_3031, 0x1956_3064, 0x1956_3088, 0x1956_2088],
+            &[0x1956_3165, 0x1956_3172],
+        ),
+        ("Bloody", "R72 Ultra", &[], &[0x1956_3065, 0x1956_3046]),
+        ("Bloody", "R72 Pro", &[], &[0x1956_3066, 0x1956_3047]),
+        ("Bloody", "R72A2 Ultra", &[], &[0x1956_3154]),
+        ("Bloody", "R73 Ultra", &[], &[0x1956_3067]),
+        ("Bloody", "R73 Pro", &[], &[0x1956_3068]),
+        ("Bloody", "R73 Duo", &[], &[0x1956_3050, 0x1956_3051]),
+        ("Bloody", "R73-61F", &[], &[0x1956_2149, 0x1956_2150]),
+        (
+            "Bloody",
+            "R7x Duo3",
+            &[],
+            &[0x1956_3078, 0x1956_3079, 0x1956_3080, 0x1956_3081],
+        ),
+        (
+            "Bloody",
+            "R7x Ultra3 / Pro3",
+            &[],
+            &[0x1956_3082, 0x1956_3083, 0x1956_3084, 0x1956_3085],
+        ),
+        ("Bloody", "R76", &[], &[0x1956_3115, 0x1956_3116]),
+        ("Bloody", "R76 Duo3", &[], &[0x1956_3117, 0x1956_3118]),
+        ("Bloody", "R77 Ultra3", &[], &[0x1956_3139]),
+        ("Bloody", "R7x +60E", &[], &[0x1956_1149, 0x1956_1150]),
+    ];
     const CROCIRIS: &[Model] = &[
         ("CROCIRIS", "X7", &[0x36F9_AA20], &[0x36F9_AA10]),
         ("CROCIRIS", "X7 Pro Max", &[], &[0x36F9_AA23]),
@@ -480,6 +523,15 @@ pub fn entries() -> Vec<Entry> {
     );
     let vaxee = any(0xFF05, 0x0001).feat(0x0E, exactly(64));
     all.extend(models(known(Style::Vaxee, vaxee), VAXEE));
+    all.extend(models(
+        make(Style::Vaxee, vaxee),
+        &[(
+            "VAXEE",
+            "無線滑鼠",
+            &[0x3057_2002],
+            &[0x3057_1014, 0x3057_1015],
+        )],
+    ));
     all.extend(models(
         make(Style::Crociris, plain(any(0xFF0A, 0x0001))),
         CROCIRIS,
@@ -518,6 +570,7 @@ pub fn entries() -> Vec<Entry> {
     let elecom = any(0x000C, 0x0001)
         .over(Bus::Bluetooth)
         .answer(0x03, exactly(8));
+    all.extend(models(known(Style::Bloody, bloody), BLOODY));
     all.extend(
         [
             one(
@@ -558,12 +611,12 @@ pub fn entries() -> Vec<Entry> {
             one(
                 make(Style::CoolerMaster, cooler),
                 "Cooler Master",
-                "MM712 / MM731",
+                "無線滑鼠",
                 &[0x2516_01B7],
                 &[0x2516_0169, 0x2516_0167],
             ),
             one(
-                make(Style::DeluxM800, delux),
+                make(Style::DeluxM800, delux).text(Text::Without("Sora")),
                 "Delux",
                 "M800 Pro",
                 &[0x248A_5B2F],
