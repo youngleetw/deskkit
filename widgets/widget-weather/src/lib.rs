@@ -875,7 +875,7 @@ impl WeatherData {
     /// 當地已經換日、還沒收到新資料時，去掉過去的日子；不必去掉時為 `None`。
     ///
     /// 宿主只有第一天寫「今天」，其餘附日期：後面某一天的日期就是今天時，由那一天開始。
-    fn from_today(&self, now_ms: u64) -> Option<Self> {
+    fn without_past_days(&self, now_ms: u64) -> Option<Self> {
         let today = local_today(now_ms, self.hours.as_ref()?.utc_offset_min())?;
         let is_today = |day: &DayForecast| label_epoch_day(&day.label, today) == Some(today);
         let past = self.daily.iter().skip(1).position(is_today)? + 1;
@@ -1351,7 +1351,7 @@ impl Widget for WeatherWidget {
         let Some(data) = &self.data else {
             return self.render_empty(ctx.size);
         };
-        let fresh = data.from_today(ctx.timestamp_ms);
+        let fresh = data.without_past_days(ctx.timestamp_ms);
         let data = fresh.as_ref().unwrap_or(data);
         match ctx.size {
             WidgetSize::Narrow1x2 => self.render_narrow(data),
@@ -1907,7 +1907,7 @@ mod tests {
         let fresh = w
             .data
             .as_ref()
-            .and_then(|d| d.from_today(saturday * 60_000));
+            .and_then(|d| d.without_past_days(saturday * 60_000));
         let fresh = fresh.expect("past days are dropped");
         assert_eq!((fresh.today_high_c, fresh.today_low_c), (Some(8), Some(0)));
         assert_eq!(fresh.daily[0].sun, Some((431, 991)));
