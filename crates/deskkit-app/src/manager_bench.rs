@@ -10,7 +10,8 @@
 //! - `manager-pagescroll`：捲動設定頁；`manager-hover`：滑鼠在卡片上移動，接著停住。
 //!
 //! 名稱後面接數字為桌面與預覽的玻璃濃度（例如 `manager-scroll80`；預設 0），
-//! 再加 `-alone` 表示桌面上沒有卡片，只量管理中心自己（例如 `manager-idle-alone`）。`--seconds` 為每一段的長度。
+//! 再加 `-alone` 表示桌面上沒有卡片，只量管理中心自己（例如 `manager-idle-alone`），
+//! 加 `-behind` 表示卡片全部被管理中心擋住。`--seconds` 為每一段的長度。
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +34,7 @@ use deskkit_telemetry::{TelemetryChannel, TelemetryWorker, TelemetryWorkerConfig
 use crate::live_thumbs::{
     DesktopState, LiveFeed, MAX_LIVE_SANDBOXES, ThumbnailHost, preview_channels,
 };
+use crate::manager_cover::{Behind, Paint};
 use crate::{CliOptions, current_unix_ms, load_package_sandbox, new_wasm_host, next_wakeup_due};
 
 /// 桌面上的卡片：套件、模式、尺寸。
@@ -73,6 +75,7 @@ struct DeskCard {
     surface: BenchSurface,
     wake_ms: u64,
     dirty: bool,
+    behind: Behind,
 }
 
 struct Desk {
@@ -82,6 +85,8 @@ struct Desk {
     last_ts: u64,
     draws: usize,
     draw_time: Duration,
+    /// 全部被管理中心擋住
+    behind: bool,
 }
 
 impl Desk {
@@ -112,9 +117,16 @@ impl Desk {
             }
             let _ = card.sandbox.take_host_actions();
             let now = Instant::now();
+            card.behind
+                .set(self.behind && !card.animator.wants_vsync(), now);
             let step = card.animator.step_due(now);
             if !card.dirty && !step {
                 continue;
+            }
+            match card.behind.paint(now) {
+                Paint::Later => continue,
+                Paint::Settled => card.animator.settle_values(),
+                Paint::Normal => {}
             }
             let (width_dip, height_dip) = card.size.dip_dimensions();
             if std::mem::take(&mut card.dirty) {
@@ -178,6 +190,7 @@ impl Desk {
         let animation = self
             .cards
             .iter()
+            .filter(|c| !c.behind.hidden())
             .filter_map(|c| c.animator.next_step())
             .map(|at| at.saturating_duration_since(now).as_millis())
             .min();
@@ -250,9 +263,9 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
         .split(',')
     {
         let name = name.trim();
-        let (spec, alone) = name
-            .strip_suffix("-alone")
-            .map_or((name, false), |spec| (spec, true));
+        let alone = name.ends_with("-alone");
+        let behind = name.ends_with("-behind");
+        let spec = name.trim_end_matches("-alone").trim_end_matches("-behind");
         let kind = spec.trim_end_matches(|c: char| c.is_ascii_digit());
         let glass: u8 = spec[kind.len()..].parse().unwrap_or(0);
         let bench = Bench {
@@ -267,6 +280,7 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
             },
             length,
             alone,
+            behind,
         };
         bench.scenario(name, kind)?;
     }
@@ -283,6 +297,8 @@ struct Bench<'a> {
     length: Duration,
     /// 桌面上沒有卡片：只量管理中心自己
     alone: bool,
+    /// 卡片全部被管理中心擋住
+    behind: bool,
 }
 
 /// 縮圖宿主這一段花的時間。
@@ -330,6 +346,7 @@ impl Bench<'_> {
                     surface: BenchSurface::default(),
                     wake_ms: 0,
                     dirty: true,
+                    behind: Behind::default(),
                 })
             })
             .collect();
@@ -340,6 +357,7 @@ impl Bench<'_> {
             last_ts: 0,
             draws: 0,
             draw_time: Duration::ZERO,
+            behind: self.behind,
         }
     }
 
@@ -376,7 +394,7 @@ impl Bench<'_> {
             tolerable_delay_ms: 50,
             channels: desk.borrow().channels(),
             notify_ui_thread: true,
-            wireless: Default::default(),
+            wireless: deskkit_telemetry::WirelessPolicy::default(),
         });
         let thumbs = RefCell::new(ThumbnailHost::new(
             self.gpu,

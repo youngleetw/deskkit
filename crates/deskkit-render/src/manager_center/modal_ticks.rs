@@ -139,7 +139,10 @@ impl<'a, 'b> ManagerWindowSlot<'a, 'b> {
                     runtime.dialog_frame(started),
                 ),
                 ModalLoop::Window => {
+                    // 視窗正在移動或縮放：底下的卡片隨時會露出來
+                    runtime.ui.cover.held = true;
                     let frame = runtime.pump_frame(hwnd);
+                    runtime.ui.cover.held = false;
                     let gap = next_gap(frame.wait_ms, started.elapsed());
                     (frame, gap)
                 }
@@ -185,6 +188,7 @@ impl<'a, 'b> ManagerWindowSlot<'a, 'b> {
 impl WindowRuntime<'_, '_> {
     /// 對話框期間的一格：只推進桌面。回傳下一格之前要等多久。
     fn dialog_frame(&mut self, started: Instant) -> Duration {
+        self.end_cover();
         if (self.on_event)(ManagerHostEvent::DesktopTick) {
             next_gap(BUSY_PACE_MS, started.elapsed())
         } else if self.desktop_paused() {

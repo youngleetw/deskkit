@@ -97,6 +97,7 @@ pub mod bench;
 pub mod card_tilt;
 mod collate;
 mod colors;
+mod cover;
 mod dropdown;
 mod focus_ring;
 mod font_ui;
@@ -710,6 +711,9 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 管理中心開啟期間的背景桌面影格推進（持續執行拖移落點預覽、磁吸自動歸位、彈簧滑移、懸停與遙測更新）
     DesktopTick,
+    /// 管理中心完全擋住的桌面範圍（螢幕像素：左、上、右、下），在 [`Self::DesktopTick`] 之前更新；
+    /// 視窗在移動、變淡、切到背景或關閉時為 `None`
+    Covers(Option<(i32, i32, i32, i32)>),
     /// 詢問桌面上發生、管理中心要跟上的事（右鍵選單的動作、堆疊變更、卡片要求開啟設定頁）。每個影格在
     /// [`Self::DesktopTick`] 之後詢問，管理中心送出下一次變更前一定已經跟上
     PollDesktopRequest {
@@ -1708,6 +1712,8 @@ struct ManagerUiState {
     shelf_tilt: card_tilt::ShelfTilt,
     /// 最近一次繪製的內容（局部重畫用）
     frame: retained::FrameNotes,
+    /// 擋住桌面卡片的狀態
+    cover: cover::CoverState,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -2038,6 +2044,7 @@ impl ManagerUiState {
             thumb_progress: gallery_runtime::ThumbProgress::default(),
             shelf_tilt: card_tilt::ShelfTilt::default(),
             frame: retained::FrameNotes::default(),
+            cover: cover::CoverState::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -4435,6 +4442,7 @@ impl WindowRuntime<'_, '_> {
             };
         }
         // 桌面小工具的拖移落點預覽、磁吸歸位、彈簧動畫與遙測刷新
+        self.report_cover(hwnd);
         let desktop_busy = (self.on_event)(ManagerHostEvent::DesktopTick);
         let (desktop_changed, raise) = self.follow_desktop(hwnd);
         self.poll_shelf_drag(hwnd);
@@ -6644,6 +6652,8 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             slot.ticks.end(hwnd);
+            // 退場時會變淡：底下的卡片先補畫
+            runtime.end_cover();
             // 拖移中關閉（Alt+F4、系統匣結束）：先收掉分身並恢復不透明，再播退場動畫
             runtime.cancel_shelf_drag(hwnd, ManagerDragCancel::Closed);
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
