@@ -564,13 +564,9 @@ fn overview_uses_one_naming_style() {
         for size in SIZES {
             let shown = texts(&flat(&widget, size));
             assert!(
-                !shown.iter().map(|t| t.replace("邏輯處理器", "")).any(|t| [
-                    "處理器",
-                    "顯示卡",
-                    "記憶體"
-                ]
-                .iter()
-                .any(|n| t.contains(n))),
+                !shown
+                    .iter()
+                    .any(|t| ["處理器", "顯示卡", "記憶體"].iter().any(|n| t.contains(n))),
                 "{look} {size:?}: {shown:?}"
             );
         }

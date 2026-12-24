@@ -152,7 +152,7 @@ picture = "ring_details"
 
 [[config.options]]
 value = "cores"
-label = "各邏輯處理器"
+label = "各邏輯核心"
 picture = "bar_grid"
 
 [[config]]

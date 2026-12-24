@@ -13,8 +13,11 @@ use crate::ranking::{
 use crate::shared::{
     Blank, Fact, LABEL_SIZE, bar, caption, card, centered, display_bytes, empty_card, fact_rows,
     fact_tiles, fixed_column, flex_column, format_bytes, format_pair, hero, meter, note, ratio_of,
-    row, section_card, section_column, slim_card, split_card, spread, stack, text, title,
+    row, section_card, slim_card, split_card, spread, stack, text, title,
 };
+
+/// 系統已承諾給應用程式的記憶體。
+const COMMITTED: &str = "已配置記憶體";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -177,7 +180,7 @@ impl Processes {
             } else {
                 format_bytes(m.committed_bytes)
             };
-            ("已配置記憶體", value)
+            (COMMITTED, value)
         }));
         facts
     }
@@ -328,7 +331,7 @@ impl Processes {
             totals.truncate(2);
         }
         for fact in &mut totals {
-            if fact.0 == "已配置記憶體" {
+            if fact.0 == COMMITTED {
                 fact.0 = "已配置";
             }
         }
@@ -418,28 +421,30 @@ impl Processes {
             vec![list(SortBy::Cpu), UiNode::v_divider(), list(SortBy::Memory)],
         );
         let mut blocks = vec![lists];
-        let mut bottom: Vec<UiNode> = Vec::with_capacity(2);
-        let totals = self.totals(true);
-        if !totals.is_empty() {
-            bottom.push(fact_tiles(totals, 3));
-        }
-        if let Some(m) = self
+        let mut totals = self.totals(true);
+        let commit = self
             .memory_detail
             .as_ref()
-            .filter(|_| self.style == Style::Bars)
-        {
+            .filter(|_| self.style == Style::Bars);
+        if let Some(m) = commit {
+            // 橫條風格把已配置的記憶體畫成一條，名稱與數值就在橫條上方
+            totals.retain(|(label, _)| *label != COMMITTED);
             let ratio = ratio_of(m.committed_bytes, m.commit_limit_bytes);
-            bottom.push(bar(
-                ratio,
-                if ratio >= 0.9 {
-                    SemanticColor::Danger
-                } else {
-                    SemanticColor::Accent
-                },
-            ));
-        }
-        if !bottom.is_empty() {
-            blocks.push(section_column(vec![stack(4.0, bottom)]));
+            let color = if ratio >= 0.9 {
+                SemanticColor::Danger
+            } else {
+                SemanticColor::Accent
+            };
+            let value = format_pair(m.committed_bytes, m.commit_limit_bytes);
+            let mut bottom = Vec::with_capacity(2);
+            if !totals.is_empty() {
+                bottom.push(fact_tiles(totals, 2).with_flex_share(1.0));
+            }
+            bottom.push(meter(COMMITTED, value, ratio, color, LABEL_SIZE).with_flex_share(1.0));
+            // 與上方兩份排行的欄寬對齊
+            blocks.push(row(33.0, bottom));
+        } else if !totals.is_empty() {
+            blocks.push(fact_tiles(totals, 3));
         }
         section_card(blocks)
     }

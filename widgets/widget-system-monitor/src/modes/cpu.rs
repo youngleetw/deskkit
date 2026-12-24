@@ -1,4 +1,4 @@
-//! 處理器核心：整體負載、時脈、溫度與每個邏輯處理器的負載。
+//! 處理器核心：整體負載、時脈、溫度與每個邏輯核心的負載。
 //!
 //! 沒有溫度感測器或逐核心資料時，對應的列與區塊整個不出現，空間讓給走勢圖。
 
@@ -228,7 +228,7 @@ impl Cpu {
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
-    /// 最忙碌的邏輯處理器（1 起算的編號與負載）。
+    /// 最忙碌的邏輯核心（1 起算的編號與負載）。
     fn busiest_core(&self) -> Option<(usize, f32)> {
         self.cores_drawn.set(true);
         self.cores
@@ -294,7 +294,7 @@ impl Cpu {
             ("時脈", clock(self.frequency_mhz)),
             ("溫度", self.temperature_text()),
             ("最忙", self.busiest_text()),
-            ("邏輯處理器", count),
+            ("邏輯核心", count),
         ]
         .into_iter()
         .filter_map(|(label, value)| value.map(|v| stat_row(label, v, size)))
@@ -322,7 +322,7 @@ impl Cpu {
         equal_rows(bars, columns, 8.0)
     }
 
-    /// 每條橫條代表幾個邏輯處理器（格數不夠時相鄰的取平均）。
+    /// 每條橫條代表幾個邏輯核心（格數不夠時相鄰的取平均）。
     fn grid_group(&self, cells: usize) -> usize {
         self.cores.len().div_ceil(cells).max(1)
     }
@@ -401,7 +401,7 @@ impl Cpu {
         }
         facts.extend(self.busiest_text().map(|v| ("最忙", v)));
         if !self.cores.is_empty() {
-            facts.push(("邏輯處理器", self.cores.len().to_string()));
+            facts.push(("邏輯核心", self.cores.len().to_string()));
         }
         if let Some((processes, threads)) = self.ranking.counts() {
             facts.push(("處理序", processes));
@@ -623,7 +623,7 @@ impl Cpu {
         let blocks = match style {
             Style::Trend => {
                 facts.retain(|(label, _)| {
-                    !matches!(*label, "峰值" | "最忙" | "邏輯處理器" | "執行緒")
+                    !matches!(*label, "峰值" | "最忙" | "邏輯核心" | "執行緒")
                 });
                 facts.truncate(3);
                 let mut blocks = vec![
@@ -636,7 +636,7 @@ impl Cpu {
             }
             Style::Ring => {
                 // 最忙核心與核心數寫在核心區塊
-                facts.retain(|(label, _)| !matches!(*label, "最忙" | "邏輯處理器"));
+                facts.retain(|(label, _)| !matches!(*label, "最忙" | "邏輯核心"));
                 facts.truncate(5);
                 let mut blocks = vec![stack(
                     8.0,
@@ -779,11 +779,11 @@ impl Cpu {
     }
 }
 
-/// 核心區塊的說明：幾個邏輯處理器；相鄰的合併成一條時一併寫明。
+/// 核心區塊的說明：幾個邏輯核心；相鄰的合併成一條時一併寫明。
 fn section_label(cores: usize, group: usize) -> UiNode {
     caption(if group > 1 {
-        format!("{cores} 個邏輯處理器 · {group} 個一條")
+        format!("{cores} 個邏輯核心 · {group} 個一條")
     } else {
-        format!("{cores} 個邏輯處理器")
+        format!("{cores} 個邏輯核心")
     })
 }
