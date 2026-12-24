@@ -363,8 +363,7 @@ impl Bench<'_> {
     fn scenario(&self, name: &str, kind: &str) -> Result<()> {
         let desk = RefCell::new(self.desk());
         let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
-            period_ms: 250,
-            tolerable_delay_ms: 50,
+            rate: deskkit_common::update_rate::UpdateRate::default(),
             channels: desk.borrow().channels(),
             notify_ui_thread: true,
             wireless: Default::default(),

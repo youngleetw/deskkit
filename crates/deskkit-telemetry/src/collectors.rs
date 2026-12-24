@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deskkit_common::{
@@ -62,6 +63,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::WirelessCollector;
 use crate::hub::TelemetryProvider;
 use crate::perf_collectors::PerformanceCollectors;
+use crate::volume_watch::{VolumeSignal, WatchedEndpoint};
 
 /// `ALL_PROCESSOR_GROUPS` Win32 常數 (`0xFFFF`)。
 const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
@@ -716,7 +718,9 @@ pub struct WindowsTelemetryProvider {
     /// 已經寫入批次的無線電量結果編號
     wireless_seen: u64,
     audio_enumerator: Option<IMMDeviceEnumerator>,
-    audio_endpoint: Option<IAudioEndpointVolume>,
+    audio_endpoint: Option<WatchedEndpoint<IAudioEndpointVolume>>,
+    /// 音量改變時的通知；`None` 時每一拍讀取
+    volume_signal: Option<Arc<VolumeSignal>>,
     /// 快取 `audio_endpoint` 時的 [`crate::audio_mixer::default_output_generation`]
     audio_generation: u64,
     /// 進階效能採集器（各頻道第一次被取樣時才開啟查詢，無人訂閱時零成本）
@@ -757,9 +761,17 @@ impl WindowsTelemetryProvider {
             wireless_seen: 0,
             audio_enumerator,
             audio_endpoint: None,
+            volume_signal: None,
             audio_generation: 0,
             performance: PerformanceCollectors::new(logical_cores),
         }
+    }
+
+    /// 主輸出音量在 DeskKit 以外改變時以 `signal` 通知。
+    #[must_use]
+    pub(crate) fn notify_volume(mut self, signal: Arc<VolumeSignal>) -> Self {
+        self.volume_signal = Some(signal);
+        self
     }
 }
 
@@ -1009,7 +1021,7 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             self.audio_endpoint = None;
         }
         // 優先複用已快取的 `IAudioEndpointVolume`（零 COM 重建與零 Handle 震盪）；僅在換過裝置或讀取失敗時重建
-        if let Some(ref ep) = self.audio_endpoint {
+        if let Some(ep) = self.audio_endpoint.as_ref().map(WatchedEndpoint::endpoint) {
             // SAFETY: `ep` 為有效快取之 Core Audio COM 介面。
             if let Some(audio) = unsafe { read_endpoint_audio_snapshot(ep) } {
                 batch.audio = Some(audio);
@@ -1029,12 +1041,30 @@ impl TelemetryProvider for WindowsTelemetryProvider {
                 .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok())
         };
         if let Some(ep) = acquired {
+            // 先登記再讀取：兩者之間的改變也會收到通知
+            let ep = WatchedEndpoint::new(ep, self.volume_signal.as_ref());
             // SAFETY: `ep` 剛成功啟用。
-            if let Some(audio) = unsafe { read_endpoint_audio_snapshot(&ep) } {
+            if let Some(audio) = unsafe { read_endpoint_audio_snapshot(ep.endpoint()) } {
                 batch.audio = Some(audio);
             }
             self.audio_endpoint = Some(ep);
         }
+    }
+
+    fn audio_interval_ms(&self) -> Option<u64> {
+        /// 有通知時仍偶爾讀一次：音訊服務重新啟動後舊的裝置不再通知。
+        const CATCH_UP_MS: u64 = 5_000;
+        let notifies = self
+            .audio_endpoint
+            .as_ref()
+            .is_some_and(WatchedEndpoint::notifies);
+        notifies.then_some(CATCH_UP_MS).or(Some(
+            crate::hub::TelemetryChannel::AudioVolume.default_min_interval_ms(),
+        ))
+    }
+
+    fn release_audio(&mut self) {
+        self.audio_endpoint = None;
     }
 
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch) {

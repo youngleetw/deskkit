@@ -203,8 +203,7 @@ struct Bench<'a> {
 impl Bench<'_> {
     fn run(&self, requests: Vec<ManagerThumbnailRequest>, out_dir: &Path) {
         let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
-            period_ms: 250,
-            tolerable_delay_ms: 50,
+            rate: deskkit_common::update_rate::UpdateRate::default(),
             channels: Vec::new(),
             notify_ui_thread: false,
             ..TelemetryWorkerConfig::default()

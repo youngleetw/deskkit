@@ -95,9 +95,8 @@ impl TelemetryChannel {
 
     /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
     ///
-    /// 更新速度（wave 7）：音量、CPU 與網路等快速通道降到工作執行緒節拍下限 250ms——COM 快取
-    /// 音量讀取與 PDH 取樣皆便宜，直接消除音量與效能小工具的可感知延遲；逐核心、磁碟 I/O、
-    /// 記憶體摘要與 GPU 總覽 500ms；處理序排行、GPU 與記憶體細項 1000–1500ms（列舉與逐項查詢最貴）。
+    /// 500 ms 以下的頻道跟著使用者選的更新速度（[`crate::pace`]）；GPU 與記憶體細項最快每秒一次，
+    /// 處理序排行與播放中的媒體 1.5 秒（列舉與逐項查詢最貴）。
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
@@ -128,6 +127,12 @@ pub trait TelemetryProvider {
     fn sample_disk(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集系統主輸出音量與靜音狀態，寫入分段 `batch.audio`。
     fn sample_audio(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 音量改變時會主動通知的來源不必每一拍輪詢：回傳現在適合的採集間隔 (ms)，`None` 為預設值。
+    fn audio_interval_ms(&self) -> Option<u64> {
+        None
+    }
+    /// 沒有卡片要音量了：放掉裝置與通知登記。
+    fn release_audio(&mut self) {}
     /// 採集系統開機運行秒數，寫入分段 `batch.system`。
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集無線週邊裝置電量，寫入分段 `batch.wireless_devices`（預設誠實回傳空清單）。
@@ -169,6 +174,8 @@ pub struct TelemetryHub<P: TelemetryProvider> {
     suspended: bool,
     /// 最近一次 `tick()` 是否實際採集到任何頻道；工作執行緒據此決定是否通知 UI 執行緒。
     last_tick_sampled: bool,
+    /// 正在兩拍之間補採集（見 [`Self::tick_between`]）
+    between_ticks: bool,
     latest: MaskedTelemetryBatch,
     latest_performance: PerformanceBatch,
 }
@@ -184,6 +191,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             last_sampled_ms: HashMap::new(),
             suspended: false,
             last_tick_sampled: false,
+            between_ticks: false,
             latest: MaskedTelemetryBatch::default(),
             latest_performance: PerformanceBatch::default(),
         }
@@ -230,6 +238,9 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         for &ch in channels {
             self.ref_counts.entry(ch).or_insert(1);
         }
+        if !channels.contains(&TelemetryChannel::AudioVolume) {
+            self.provider.release_audio();
+        }
     }
 
     /// 是否至少訂閱了一個頻道（工作執行緒據此在沒有頻道時停止計時器）。
@@ -261,9 +272,26 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         self.last_sampled_ms.clear();
     }
 
+    /// 清除一個頻道的最近採集時間戳：下一次採集時一定讀取它。
+    pub fn invalidate(&mut self, channel: TelemetryChannel) {
+        self.last_sampled_ms.remove(&channel);
+    }
+
+    /// 兩拍之間的採集（音量通知、新增卡片、強制刷新）：只讀還沒有時間戳的頻道，其餘維持原本的節拍，
+    /// 數字才會等間隔更新。
+    pub fn tick_between(&mut self, timestamp_ms: u64) -> &MaskedTelemetryBatch {
+        self.between_ticks = true;
+        self.tick(timestamp_ms);
+        self.between_ticks = false;
+        &self.latest
+    }
+
     fn channel_due(&self, channel: TelemetryChannel, now_ms: u64) -> bool {
         if !self.is_active(channel) {
             return false;
+        }
+        if self.between_ticks {
+            return !self.last_sampled_ms.contains_key(&channel);
         }
         let min_interval = self
             .min_intervals_ms
@@ -320,6 +348,10 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             self.provider.sample_audio(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::AudioVolume, timestamp_ms);
+            if let Some(interval) = self.provider.audio_interval_ms() {
+                self.min_intervals_ms
+                    .insert(TelemetryChannel::AudioVolume, interval);
+            }
             self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::SystemUptime, timestamp_ms) {

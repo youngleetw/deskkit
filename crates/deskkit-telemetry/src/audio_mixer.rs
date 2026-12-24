@@ -226,24 +226,26 @@ pub fn control_audio_device(
             .or_else(|| enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok())?;
 
         let endpoint: IAudioEndpointVolume = target_dev.Activate(CLSCTX_ALL, None).ok()?;
+        // 讓音量通知分得出這是 DeskKit 自己的調整
+        let context = &raw const crate::volume_watch::OWN_CHANGE;
         match cmd {
             AudioControlCommand::ToggleMute => {
                 let current_muted = endpoint.GetMute().ok()?.as_bool();
-                let _ = endpoint.SetMute(!current_muted, std::ptr::null());
+                let _ = endpoint.SetMute(!current_muted, context);
             }
             AudioControlCommand::AdjustVolumePercent(delta) => {
                 let current = endpoint.GetMasterVolumeLevelScalar().ok()?;
                 let next = (current + f32::from(delta) / 100.0).clamp(0.0, 1.0);
-                let _ = endpoint.SetMasterVolumeLevelScalar(next, std::ptr::null());
+                let _ = endpoint.SetMasterVolumeLevelScalar(next, context);
                 if delta > 0 {
-                    let _ = endpoint.SetMute(false, std::ptr::null());
+                    let _ = endpoint.SetMute(false, context);
                 }
             }
             AudioControlCommand::SetVolumePercent(pct) => {
                 let next = (f32::from(pct.min(100)) / 100.0).clamp(0.0, 1.0);
-                let _ = endpoint.SetMasterVolumeLevelScalar(next, std::ptr::null());
+                let _ = endpoint.SetMasterVolumeLevelScalar(next, context);
                 if pct > 0 {
-                    let _ = endpoint.SetMute(false, std::ptr::null());
+                    let _ = endpoint.SetMute(false, context);
                 }
             }
         }
