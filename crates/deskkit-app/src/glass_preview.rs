@@ -31,7 +31,8 @@ type Placed = (
     (f32, f32),
 );
 
-const CARDS: [Placed; 6] = [
+/// 前六張排成一個畫面，其餘排成另外兩個畫面（位置互相重疊，各自疊圖）。
+const CARDS: [Placed; 16] = [
     (
         "com.deskkit.weather",
         &[],
@@ -67,6 +68,66 @@ const CARDS: [Placed; 6] = [
         &[],
         WidgetSize::Medium4x2,
         (40.0, 408.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[],
+        WidgetSize::XLarge6x4,
+        (40.0, 40.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[],
+        WidgetSize::Large4x4,
+        (576.0, 40.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[],
+        WidgetSize::Medium4x2,
+        (928.0, 40.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[],
+        WidgetSize::Tall2x4,
+        (928.0, 216.0),
+    ),
+    (
+        "com.deskkit.io-network",
+        &[],
+        WidgetSize::Large4x4,
+        (40.0, 400.0),
+    ),
+    (
+        "com.deskkit.power",
+        &[],
+        WidgetSize::Medium4x2,
+        (400.0, 400.0),
+    ),
+    (
+        "com.deskkit.media",
+        &[],
+        WidgetSize::Medium4x2,
+        (400.0, 576.0),
+    ),
+    (
+        "com.deskkit.alarm",
+        &[],
+        WidgetSize::XLarge6x4,
+        (720.0, 440.0),
+    ),
+    (
+        "com.deskkit.system-monitor",
+        &[("mode", "overview")],
+        WidgetSize::Large4x4,
+        (40.0, 440.0),
+    ),
+    (
+        "com.deskkit.stocks",
+        &[],
+        WidgetSize::Large4x4,
+        (380.0, 440.0),
     ),
 ];
 
@@ -104,15 +165,24 @@ pub fn run(
             values.insert((*key).to_string(), (*value).to_string());
         }
         sandbox.on_config_changed(&crate::serialize_config_kv(&values))?;
-        feed_preview_samples(
-            &mut sandbox,
-            pkg,
-            &thumbnails::demo_telemetry_batch(DEMO_NOW_MS),
-            &thumbnails::demo_performance_batch(),
-            DEMO_NOW_MS,
-            &values,
-            false,
-        );
+        // 鬧鐘用稽核的「七個鬧鐘」：有開有關，重複的日子各不相同
+        let alarms = crate::audit_samples::samples_for(id)
+            .into_iter()
+            .find(|sample| sample.name == "seven");
+        let now_ms = alarms.as_ref().map_or(DEMO_NOW_MS, |sample| sample.now_ms);
+        if let Some(sample) = alarms {
+            sample.apply(&mut sandbox, &values)?;
+        } else {
+            feed_preview_samples(
+                &mut sandbox,
+                pkg,
+                &thumbnails::demo_telemetry_batch(DEMO_NOW_MS),
+                &thumbnails::demo_performance_batch(),
+                DEMO_NOW_MS,
+                &values,
+                false,
+            );
+        }
         let (width_dip, height_dip) = size.dip_dimensions();
         for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
             let (nodes, _) = sandbox.on_render(ComponentFrameContext {
@@ -122,7 +192,7 @@ pub fn run(
                 dpi_scale: SCALE,
                 theme,
                 accent_rgba: 0x0A84_FFFF,
-                timestamp_ms: DEMO_NOW_MS,
+                timestamp_ms: now_ms,
             })?;
             for glass_pct in [0, 7, 13, 20, 40, 60, 70, 80, 100] {
                 #[allow(clippy::cast_possible_truncation)]

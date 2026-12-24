@@ -16,7 +16,7 @@ pub(crate) mod icons_metrics;
 pub(crate) mod icons_services;
 pub(crate) mod icons_time;
 pub(crate) mod icons_weather;
-mod ink_blocks;
+mod ink_rows;
 pub mod layout;
 pub mod manager_center;
 mod option_art;
