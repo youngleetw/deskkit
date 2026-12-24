@@ -275,6 +275,7 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
             ],
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
+        "com.deskkit.album" => vec![album_wire("ok;1;24;0;2024-10-03;0")],
         "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
         "com.deskkit.timer" => vec![timer_wires(now_ms)],
@@ -1353,8 +1354,27 @@ fn alarm() -> Vec<AuditSample> {
     ]
 }
 
+/// 相簿的宿主狀態：`狀態;第幾張;總數;暫停;日期;略過數`。
+fn album_wire(state: &str) -> String {
+    format!("album_state = v1;{state}")
+}
+
 fn album() -> Vec<AuditSample> {
-    Vec::new()
+    [
+        ("no-folder", "none;0;0;0;;0"),
+        ("scanning", "scanning;0;0;0;;0"),
+        ("scanning-long", "scanning_long;0;0;0;;0"),
+        ("empty", "empty;0;0;0;;0"),
+        ("missing", "missing;0;0;0;;0"),
+        ("denied", "denied;0;0;0;;0"),
+        ("unreadable", "unreadable;0;0;0;;12"),
+        ("paused", "ok;5000;5000;1;2024-12-31;0"),
+        ("missing-with-photos", "missing;5;24;0;2024-10-03;0"),
+        ("one-photo", "ok;1;1;0;2024-10-03;0"),
+    ]
+    .into_iter()
+    .map(|(name, state)| AuditSample::new(name, &[]).push(album_wire(state)))
+    .collect()
 }
 
 fn timer() -> Vec<AuditSample> {
@@ -1499,7 +1519,7 @@ mod tests {
     use crate::style_matrix::style_cases;
 
     /// 有示意狀態的套件（套件 ID 去掉前綴，同時是 `widgets/widget-*` 的資料夾名稱）。
-    const PACKAGES: [&str; 10] = [
+    const PACKAGES: [&str; 11] = [
         "ai-usage",
         "stocks",
         "weather",
@@ -1509,6 +1529,7 @@ mod tests {
         "time",
         "focus",
         "media",
+        "album",
         "alarm",
     ];
 
