@@ -94,6 +94,29 @@ pub fn allowance(quota: &Quota, now_ms: u64) -> Option<(&'static str, String)> {
     Some((name, share))
 }
 
+/// 到目前為止平均用掉多少（例：「平均每天用」與 `8%`），單位與 [`allowance`] 相同，可以直接比較；
+/// 時段過了不到一個單位時為 `None`。
+pub fn average(quota: &Quota, now_ms: u64) -> Option<(&'static str, String)> {
+    elapsed_pct(quota, now_ms)?;
+    let Window::Seconds(length) = quota.window else {
+        return None;
+    };
+    let left = quota.reset_s?.checked_sub(now_ms / 1_000)?;
+    let gone = length.checked_sub(left)?;
+    let (unit, name) = if left >= 86_400 {
+        (86_400, "平均每天用")
+    } else {
+        (3_600, "平均每小時用")
+    };
+    let used = u64::from(quota.used_pct.min(100));
+    let share = (gone >= unit).then(|| used * unit / gone)?;
+    Some(if share == 0 && used > 0 {
+        (name, "不到 1%".to_string())
+    } else {
+        (name, format!("{share}%"))
+    })
+}
+
 /// 本機時刻：`今天 12:35`、`明天 09:00`、`12/27 22:29`。
 pub fn clock(at_s: u64, now_ms: u64, tz_offset_min: Option<i32>) -> Option<String> {
     let tz = tz_offset_min?;

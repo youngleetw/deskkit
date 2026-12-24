@@ -425,6 +425,8 @@ impl<'a> View<'a> {
         let quotas = &section.usage.quotas;
         // 6×4 只有一項額度：名稱與數值不要隔著整張卡片，事實分成左右兩半
         let wide = width > LARGE_WIDTH && quotas.len() == 1;
+        // 4×4 還沒有走勢圖時空間有餘：多寫平均用量與另一種口徑
+        let roomy = width <= LARGE_WIDTH && charts.is_none();
         let halves = |mut left: Vec<UiNode>, at: usize| {
             let right = left.split_off(at.min(left.len()));
             let half = |rows| vstack(3.0, rows).with_flex_share(1.0);
@@ -465,6 +467,16 @@ impl<'a> View<'a> {
             rows.extend(pace.map(|p| fact("用量", p.word().to_string(), p.color())));
             let share = facts::allowance(quota, self.now_ms);
             rows.extend(share.map(|(name, share)| fact(name, share, primary)));
+            if roomy {
+                let used = facts::average(quota, self.now_ms);
+                rows.extend(used.map(|(name, share)| fact(name, share, primary)));
+                let used = quota.used_pct.min(100);
+                let (name, pct) = match self.mode {
+                    MetricMode::Remaining => ("已用", used),
+                    MetricMode::Used => ("剩餘", 100 - used),
+                };
+                rows.push(fact(name, format!("{pct}%"), primary));
+            }
             if wide {
                 rows = vec![halves(rows, 1)];
             }
@@ -661,15 +673,32 @@ impl<'a> View<'a> {
             .iter()
             .map(|b| self.block(b, column.scale, shares, true, Spacing::Top, false))
             .collect();
-        parts.extend(self.pace_table(
-            std::slice::from_ref(section),
-            rows,
-            clock,
-            false,
-            width > LARGE_WIDTH,
-        ));
+        let wide = width > LARGE_WIDTH;
+        let table = self.pace_table(std::slice::from_ref(section), rows, clock, false, wide);
+        if table.is_some() && !wide {
+            // 對照表沒有「可用」欄：還有空間時另外列出
+            let left = left - count(rows.min(quotas.len())) * (FACT_ROW + 3.0) - SEPARATOR;
+            parts.extend(table);
+            parts.extend(self.allowances(quotas, left));
+        } else {
+            parts.extend(table);
+        }
         parts.extend(charts);
         (separated(parts), column.hidden)
+    }
+
+    /// 每項額度平均還能用多少，一項一列；`left` 的高度放不下全部時不列。
+    fn allowances(&self, quotas: &[Quota], left: f32) -> Option<UiNode> {
+        let rows: Vec<UiNode> = quotas
+            .iter()
+            .filter_map(|quota| {
+                let (name, share) = facts::allowance(quota, self.now_ms)?;
+                let name = format!("{} {name}", quota_label(quota));
+                Some(fact(&name, share, SemanticColor::Primary))
+            })
+            .collect();
+        let fits = !rows.is_empty() && count(rows.len()) * (FACT_ROW + 1.0) <= left;
+        fits.then(|| vstack(1.0, rows))
     }
 
     /// `left` 的高度放得下幾列對照表；少於兩列時不放。
