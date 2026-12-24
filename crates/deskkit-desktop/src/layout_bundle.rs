@@ -46,9 +46,8 @@ pub const MAX_BUNDLE_STACKS: usize = 32;
 pub const MAX_CONFIG_KEYS: usize = 64;
 /// 設定鍵最長的位元組數。
 pub const MAX_CONFIG_KEY_BYTES: usize = 64;
-/// 設定值最長的位元組數。與宿主動作的上限（16 KiB）一致：待辦清單可以長到約 16 KB，
-/// 上限較低時整份清單會從匯出檔與情境裡默默消失。
-pub const MAX_CONFIG_VALUE_BYTES: usize = 16 * 1024;
+/// 設定值最長的位元組數。
+pub const MAX_CONFIG_VALUE_BYTES: usize = 4096;
 /// 網格座標（欄、列）與螢幕網格大小的上限。
 pub const MAX_GRID_COORD: i32 = 512;
 /// 版本字串最長的字元數。

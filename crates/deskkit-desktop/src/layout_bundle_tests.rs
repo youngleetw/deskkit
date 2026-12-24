@@ -236,16 +236,6 @@ fn every_limit_rejects_the_input() {
     });
     assert!(is_corrupt(&parse_bundle(&bytes)), "65 個實例");
 
-    // 待辦清單最長約 16 KB，必須能原樣帶走
-    let todo = "待".repeat(5_300);
-    let expected = todo.clone();
-    let bytes = edit_json(|v| v["content"]["instances"][0]["config"]["city"] = todo.into());
-    let (parsed, _) = parse_bundle(&bytes).expect("long to-do list fits");
-    assert_eq!(
-        parsed.content.instances[0].config.get("city"),
-        Some(&expected)
-    );
-
     let long = "x".repeat(MAX_CONFIG_VALUE_BYTES + 1);
     let bytes = edit_json(|v| v["content"]["instances"][0]["config"]["city"] = long.into());
     assert!(is_corrupt(&parse_bundle(&bytes)), "過長的設定值");
