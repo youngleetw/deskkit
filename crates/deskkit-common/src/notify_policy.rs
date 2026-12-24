@@ -43,6 +43,12 @@ pub const MAX_SCHEDULE_AHEAD_MS: u64 = 400 * 86_400_000;
 /// 晚了超過這段時間才送出的排程（睡眠、關機後補發）視為「補發」：同一個小工具只補發最新的一則。
 pub const LATE_GRACE_MS: u64 = 60_000;
 
+/// 帶有這個開頭的排程 id 由同一個小工具的所有副本共用：最早到期的那一則送出後，
+/// 其他副本的同一則不再送出（例如兩張行事曆卡片提醒同一場會議）。
+pub const SHARED_ID_PREFIX: &str = "shared:";
+/// 記住送出過的共用 id 多久。
+const SHARED_MEMORY_MS: u64 = 3 * DAY_MS;
+
 /// 每個小工具連發上限。
 pub const BURST: u32 = 3;
 /// 回補一則所需的時間（最快的番茄鐘平均每 7.5 分鐘一則，需低於這個速度才不會被擋）。
@@ -481,6 +487,12 @@ impl ScheduledNotification {
     pub fn widget_id(&self) -> &str {
         crate::package_of(&self.instance_key)
     }
+
+    /// 所有副本共用的鍵；不是共用 id 時為 `None`。
+    fn shared_key(&self) -> Option<String> {
+        (!self.alarm && self.id.starts_with(SHARED_ID_PREFIX))
+            .then(|| format!("{}|{}", self.widget_id(), self.id))
+    }
 }
 
 /// [`NotifySchedule::take_due`] 的結果。
@@ -675,6 +687,9 @@ pub struct NotifyStore {
     /// 各實例最近的鬧鐘結果（舊的在前，最多 [`MAX_NOTIFY_EVENTS`] 筆）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, Vec<NotifyEvent>>,
+    /// 已送出的共用排程（`套件 ID|id` → 送出時間；見 [`SHARED_ID_PREFIX`]）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shared_sent: BTreeMap<String, u64>,
 }
 
 impl Default for NotifyStore {
@@ -685,6 +700,7 @@ impl Default for NotifyStore {
             per_widget: BTreeMap::new(),
             scheduled: Vec::new(),
             events: BTreeMap::new(),
+            shared_sent: BTreeMap::new(),
         }
     }
 }
@@ -701,6 +717,23 @@ pub enum StoreLoad {
 }
 
 impl NotifyStore {
+    /// 同一個小工具的其他副本是否已經送過這一則（不是共用 id 時一律為 `false`）。
+    #[must_use]
+    pub fn already_sent(&self, entry: &ScheduledNotification) -> bool {
+        entry
+            .shared_key()
+            .is_some_and(|key| self.shared_sent.contains_key(&key))
+    }
+
+    /// 記下送出的共用排程；太久以前的一併清掉。
+    pub fn mark_sent(&mut self, entry: &ScheduledNotification, now_ms: u64) {
+        self.shared_sent
+            .retain(|_, at| now_ms.abs_diff(*at) < SHARED_MEMORY_MS);
+        if let Some(key) = entry.shared_key() {
+            self.shared_sent.insert(key, now_ms);
+        }
+    }
+
     /// 記下一筆結果。序號以時間為底、一定比上一筆大：檔案遺失後重新起算，小工具仍認得是新的。
     pub fn record(
         &mut self,

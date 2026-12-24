@@ -8876,6 +8876,8 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         (TIME, false, None, page, 330.0, dark, "cities_dark"),
         (TIME, false, Some(typed("", "")), page, 330.0, light, "cities_add_light"),
         (TIME, false, Some(typed("", "")), page, 330.0, dark, "cities_add_dark"),
+        (TIME, false, None, page, 560.0, light, "event_reminder_light"),
+        (TIME, false, None, page, 560.0, dark, "event_reminder_dark"),
     ];
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (id, pinned, list, window, scroll, theme, name) in rows {
@@ -8888,7 +8890,8 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             input.system_high_contrast = true;
             input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
         }
-        if id == TIME {
+        let reminder = name.starts_with("event_reminder");
+        if id == TIME && !reminder {
             let values = &mut input.widgets[idx].config_values;
             values.insert("mode".to_string(), "clock".to_string());
             values.insert("clock_display_style".to_string(), "world_clock".to_string());
@@ -8923,6 +8926,7 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             window_size_dip: Some(window),
             content_scroll: scroll,
             list,
+            open_dropdown: (reminder && theme == dark).then(|| "event_reminder".to_string()),
             ..ManagerPreviewOverlay::default()
         };
         let tab = MANAGER_FIRST_WIDGET_TAB + idx;

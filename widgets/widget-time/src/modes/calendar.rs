@@ -4,6 +4,7 @@
 //! （宿主表示這個版本不能登入時為「未連結行事曆」），也不請宿主同步。
 
 mod large;
+pub(crate) mod reminders;
 
 use deskkit_sdk::time::{
     LocalDateTime, civil_from_days, config_pairs, days_from_civil, days_in_month,
@@ -13,6 +14,7 @@ use deskkit_sdk::{
     FONT_SECONDARY_MIN_DIP, Refresh, SemanticColor, UiNode, WidgetSize, refresh,
 };
 
+use self::reminders::EventReminders;
 use crate::almanac::moment_tiny;
 use crate::events::{AccountState, EventRow, EventsState, SyncStatus, fit, wrap};
 use crate::lunar::{format_lunar_date, format_lunar_short, lunar_from_epoch_day};
@@ -144,6 +146,8 @@ pub(crate) struct Calendar {
     last_epoch_day: Option<i64>,
     /// 卡片上的「立即更新」
     refresh: Refresh,
+    /// 行程開始前的提醒
+    reminders: EventReminders,
     /// 上次喚醒時行程區的可見狀態
     visible_signature: (usize, bool, Option<Status>),
 }
@@ -194,6 +198,7 @@ impl Default for Calendar {
             last_sync_ms: 0,
             last_epoch_day: None,
             refresh: Refresh::new("sync_calendar", REFRESH_GAP_MS),
+            reminders: EventReminders::default(),
             visible_signature: (0, false, None),
         }
     }
@@ -224,13 +229,14 @@ impl Calendar {
     /// 套用設定；回傳是否需要請宿主同步行程。
     pub(crate) fn configure(&mut self, config: &str) -> bool {
         let config = self.memory.changed_only(config, ACTION_MIRRORED_KEYS);
-        let was_showing = self.show_events;
+        let was_needed = self.needs_events();
         let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
         let (mut source_seen, mut linked) = (false, false);
         for (key, value) in config_pairs(&config) {
             match key {
                 "start_monday" => self.start_monday = is_on(value),
                 "calendar_show_lunar" => self.show_lunar = is_on(value),
+                "event_reminder" => self.reminders.set_lead(value),
                 "show_events" => self.show_events = is_on(value),
                 "calendar_display_style" => {
                     self.style = match value {
@@ -273,7 +279,17 @@ impl Calendar {
             }
         }
         // 移除最後一個來源時也同步一次，讓宿主清掉它保存的舊行程；從未連結則完全不打擾宿主
-        self.show_events && (was_linked || self.has_source) && (changed || !was_showing)
+        self.needs_events() && (was_linked || self.has_source) && (changed || !was_needed)
+    }
+
+    /// 行程要顯示在卡片上，或要用來提醒。
+    const fn needs_events(&self) -> bool {
+        self.show_events || self.reminders.is_on()
+    }
+
+    /// 載入時：宿主還保存著哪些行程提醒。
+    pub(crate) fn restore_reminders(&mut self, raw: &str) {
+        self.reminders.restore(raw);
     }
 
     fn apply_events(&mut self, wire: &str) {
@@ -305,9 +321,9 @@ impl Calendar {
         self.refresh.next_wakeup()
     }
 
-    /// 是否到了定期重新同步的時間（隱藏行程或沒有來源時永遠不需要）。
+    /// 是否到了定期重新同步的時間（不顯示行程也不提醒，或沒有來源時永遠不需要）。
     pub(crate) const fn sync_due(&mut self, now_ms: u64) -> bool {
-        if !self.show_events || !self.has_source {
+        if !self.needs_events() || !self.has_source {
             return false;
         }
         if self.last_sync_ms == 0 {
@@ -320,6 +336,7 @@ impl Calendar {
 
     /// 只有跨日、行程結束或狀態訊息出現／過期時才需要重繪。
     pub(crate) fn wakeup(&mut self, env: Env) -> bool {
+        self.reminders.sync(&self.events, env);
         let today = Today::at(env);
         let signature = (
             self.upcoming(&today).len(),

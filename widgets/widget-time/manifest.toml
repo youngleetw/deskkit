@@ -19,7 +19,7 @@ network_http = []
 filesystem = "none"
 host_actions = ["calendar.sync", "calendar.accounts"]
 notifications = true
-notifications_usage = "倒數日：目標日當天早上 9 點提醒你"
+notifications_usage = "倒數日當天早上 9 點，或行程開始前提醒你"
 
 [refresh]
 mode = "on_wakeup"
@@ -92,6 +92,32 @@ type = "bool"
 default = "true"
 group = "行程"
 visible_when = { key = "mode", equals = "calendar" }
+
+[[config]]
+key = "event_reminder"
+label = "行程開始前提醒"
+description = "通知會顯示行程名稱，和別人共用螢幕時請留意。全天行程不提醒；改期或取消要等卡片下一次更新（每 15 分鐘；收在堆疊後面時等它再顯示）才會跟著改"
+type = "choice"
+default = "off"
+presentation = "dropdown"
+group = "行程"
+visible_when = { key = "mode", equals = "calendar" }
+
+[[config.options]]
+value = "off"
+label = "關閉"
+
+[[config.options]]
+value = "5"
+label = "5 分鐘前"
+
+[[config.options]]
+value = "10"
+label = "10 分鐘前"
+
+[[config.options]]
+value = "30"
+label = "30 分鐘前"
 
 [[config]]
 key = "ics_url"

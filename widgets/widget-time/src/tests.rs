@@ -76,6 +76,7 @@ fn each_mode_shows_only_its_own_settings() {
             "calendar_display_style",
             "calendar_show_lunar",
             "show_events",
+            "event_reminder",
             "ics_url",
             "google_client_id",
             "google_client_secret",
@@ -259,12 +260,12 @@ fn leaving_countdown_cancels_its_reminder() {
 fn mode_changed_while_unloaded_clears_the_saved_reminder_once() {
     let _ = take_notify_calls();
     let mut w = TimeWidget::default();
-    w.apply_config("mode = clock", true, || Some("1\n\nsignature".to_string()));
+    w.apply_config("mode = clock", true, |_| Some("1\n\nsignature".to_string()));
     let _ = w.on_wakeup(TS);
     let _ = w.on_wakeup(TS + 1_000);
     assert_eq!(take_notify_calls(), [NotifyCall::CancelAll]);
     let mut clean = TimeWidget::default();
-    clean.apply_config("mode = clock", true, || Some(String::new()));
+    clean.apply_config("mode = clock", true, |_| Some(String::new()));
     let _ = clean.on_wakeup(TS);
     assert_eq!(take_notify_calls(), []);
 }
@@ -671,6 +672,27 @@ fn compact_month_drops_its_title_only_for_six_week_months() {
         assert!(has(&shown, "[center] 31"), "{size:?}: {shown:?}");
     }
     assert!(has(&texts(&w, WidgetSize::Large4x4), "一月"));
+}
+
+// ---- 行程提醒 ----
+
+/// 不在卡片上顯示行程時仍可提醒；切到別的模式就清掉宿主保存的提醒。
+#[test]
+fn event_reminders_follow_the_mode() {
+    use deskkit_sdk::notify_stub::pending_notification_ids;
+    let mut w = with_events("event_reminder = 10\nshow_events = false");
+    assert!(w.on_wakeup(TS + 60_000) || !w.on_wakeup(TS + 60_000));
+    // 今天 14:00 與明天 10:00；全天行程不提醒
+    assert_eq!(pending_notification_ids().len(), 2);
+    assert!(!has(&texts(&w, WidgetSize::Large4x4), "設計評審"));
+    push(&mut w, "mode = clock");
+    let _ = w.on_wakeup(TS + 120_000);
+    assert!(pending_notification_ids().is_empty());
+    // 沒有打開時完全不預約
+    let _ = take_notify_calls();
+    let mut quiet = with_events("");
+    let _ = quiet.on_wakeup(TS + 60_000);
+    assert_eq!(take_notify_calls(), []);
 }
 
 // ---- 立即更新 ----

@@ -312,6 +312,11 @@ impl EventsState {
         Some(state)
     }
 
+    /// 全部行程（依宿主排序）。
+    pub(crate) fn rows(&self) -> &[EventRow] {
+        &self.rows
+    }
+
     /// 某日是否有行程（用於月曆小圓點）。
     pub(crate) fn has_mark(&self, day: i64) -> bool {
         usize::try_from(day - self.marks_base)
