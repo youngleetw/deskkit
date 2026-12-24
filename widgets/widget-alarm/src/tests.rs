@@ -611,15 +611,14 @@ fn suggestions_add_one_alarm_and_open_it() {
         let keys = buttons(&w, size);
         let offers: Vec<&String> = keys.keys().filter(|k| k.starts_with("suggest:")).collect();
         assert_eq!(offers.len(), count, "{size:?}");
-        assert!(w.book.alarms().is_empty());
+        assert_eq!(w.book.alarms(), []);
         for offer in offers {
             let mut w = widget("");
             assert!(w.on_action(offer));
             // 連按兩下只新增一個
             let _ = w.on_action(offer);
-            let [alarm] = w.book.alarms() else {
-                panic!("{size:?} {offer}: {:?}", w.book.alarms());
-            };
+            assert_eq!(w.book.alarms().len(), 1, "{size:?} {offer}");
+            let alarm = &w.book.alarms()[0];
             assert!(alarm.on && alarm.days != 0);
             assert_eq!(w.editing, Some(alarm.id));
             assert!(buttons(&w, size).contains_key("done"));
@@ -631,7 +630,7 @@ fn suggestions_add_one_alarm_and_open_it() {
 
 #[test]
 fn rows_leave_room_between_them() {
-    assert!(list::LARGE_ROW - 35.0 >= 5.0 && list::WIDE_ROW - 35.0 >= 5.0);
+    const { assert!(list::LARGE_ROW >= 40.0 && list::WIDE_ROW >= 40.0) };
     let off = text_of(&staged(&EIGHT.replace(";1;", ";0;")), WidgetSize::XLarge6x4);
     assert!(off.contains("沒有其他鬧鐘要響"));
     let editing = text_of(&staged(&format!("{EIGHT}@edit=2")), WidgetSize::XLarge6x4);

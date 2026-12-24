@@ -244,6 +244,7 @@ fn switch(alarm: &Alarm, action: &str, height: f32) -> UiNode {
 }
 
 /// 「＋」：新增鬧鐘；已滿時變淡。
+#[must_use]
 pub fn add_key(book: &Book, height: f32) -> UiNode {
     let icon = enabled("plus", book.alarms().len() < MAX_ALARMS);
     key("add", "", &icon, height)
@@ -254,8 +255,7 @@ pub fn add_key(book: &Book, height: f32) -> UiNode {
 pub fn rows_of(size: WidgetSize) -> usize {
     match size {
         WidgetSize::Medium4x2 => 3,
-        WidgetSize::Tall2x4 => 4,
-        WidgetSize::Large4x4 => 4,
+        WidgetSize::Tall2x4 | WidgetSize::Large4x4 => 4,
         WidgetSize::XLarge6x4 => 6,
         _ => 0,
     }
