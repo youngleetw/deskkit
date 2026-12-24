@@ -7,6 +7,8 @@
 
 mod large;
 
+use std::fmt::Write as _;
+
 use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext,
     SemanticColor, UiNode, Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
@@ -15,13 +17,16 @@ use deskkit_sdk::{
 
 use crate::history::{Clock, DayLog};
 use crate::shared::{
-    PACKAGE_ID, card_title, centered, centered_text, column, flatten, row, split_config, wrap_two,
+    PACKAGE_ID, card_title, centered, centered_text, column, flatten, row, shown_text,
+    split_config, wrap_two,
 };
 
 /// 本機待辦在隔離 KV 中的鍵名（沿用舊待辦便條）。
 pub const NOTES_KV_KEY: &str = "notes_v1";
 /// 每天完成數在隔離 KV 中的鍵名。
 pub const LOG_KV_KEY: &str = "todo_history";
+/// 今天記過完成的項目在隔離 KV 中的鍵名。
+pub const COUNTED_KV_KEY: &str = "todo_counted";
 /// 已連結雲端帳號時，兩次背景同步的最短間隔。
 const SYNC_INTERVAL_MS: u64 = 60_000;
 
@@ -30,10 +35,14 @@ const MAX_LOCAL_ITEMS: usize = 100;
 /// 整份本機清單的長度上限（位元組）：宿主拒收超過 16 KiB 的儲存動作（含動作名稱），
 /// 沒存進設定的變更會在下次啟動時被舊內容蓋掉。
 const MAX_LIST_BYTES: usize = 16_000;
-/// 「清單已滿」說明在卡片上停留的時間（毫秒）。
+/// 新的一項最多幾個字；已經存著的長項目照常保留。
+const MAX_ITEM_CHARS: usize = 500;
+/// 拒絕新增的說明在卡片上停留的時間（毫秒）。
 const FULL_NOTICE_MS: u64 = 120_000;
-/// 拒絕新增時的說明。
+/// 清單已滿而拒絕新增時的說明。
 const FULL_NOTICE: &str = "清單已滿，這一項沒有加入";
+/// 文字過長而拒絕新增時的說明。
+const LONG_NOTICE: &str = "超過 500 字，沒有加入";
 
 /// 標題列「+」鈕（卡面唯一的新增入口）的動作識別碼。
 const ADD_ACTION: &str = "prompt_add";
@@ -74,6 +83,15 @@ const STATE_KEY: &str = "todo_state";
 const LAYOUT_KEY: &str = "todo_layout";
 /// 宿主回寫帳號連結狀態的設定鍵。
 const ACCOUNT_KEY: &str = "todo_account_state";
+
+/// 拒絕新增的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// 清單已滿
+    Full,
+    /// 這一項超過 [`MAX_ITEM_CHARS`]
+    TooLong,
+}
 
 /// 帳號狀態訊息的顯示期限（秒），與行事曆小工具的 `MESSAGE_TTL_SECS` 一致。
 const ACCOUNT_MESSAGE_TTL_SECS: i64 = 150;
@@ -240,14 +258,14 @@ pub struct TodoMode {
     cloud: CloudSync,
     /// 最近一次喚醒的時間戳（毫秒，宿主時鐘）；帳號訊息 TTL 以此為準。
     last_timestamp_ms: u64,
-    /// 因清單已滿而拒絕新增的時間
-    refused_at_ms: Option<u64>,
+    /// 拒絕新增的時間與原因
+    refused: Option<(u64, Refusal)>,
     /// 目前時間與本機時區
     clock: Clock,
     /// 每天完成的待辦數
     log: DayLog,
-    /// 今天記過完成的項目（日期、項目）：改回未完成時才知道要不要從今天扣掉
-    counted: Vec<(i64, String)>,
+    /// 今天記過完成的項目（日期、項目的雜湊）：改回未完成時才知道要不要從今天扣掉
+    counted: Vec<(i64, u64)>,
     /// 最近一次要求雲端同步的時間（毫秒）；尚未要求過時為 `None`。
     last_sync_ms: Option<u64>,
 }
@@ -261,7 +279,7 @@ impl Default for TodoMode {
             accounts: AccountLinks::default(),
             cloud: CloudSync::default(),
             last_timestamp_ms: 0,
-            refused_at_ms: None,
+            refused: None,
             clock: Clock::default(),
             log: DayLog::default(),
             counted: Vec::new(),
@@ -339,7 +357,7 @@ impl TodoMode {
                     let changes = Self::cloud_changes(&self.cloud.tasks, &self.items, &next.tasks);
                     self.cloud = next;
                     for (key, done) in changes {
-                        self.record_done(key, done);
+                        self.record_done(&key, done);
                     }
                 }
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
@@ -492,7 +510,7 @@ impl TodoMode {
     /// 單列待辦：圓形勾選圖示鈕 + 純文字（已完成項目以次要色呈現）。
     fn item_row(idx: usize, item: &TodoItem, size: f32) -> UiNode {
         let text = UiNode::Text {
-            content: item.text.clone(),
+            content: shown_text(&item.text).into(),
             size,
             weight: if item.done { 400 } else { 500 },
             color: if item.done {
@@ -629,8 +647,10 @@ impl TodoMode {
 
     /// 需要使用者知道的雲端訊息：同步結果、帳號狀態或同步失敗。
     fn cloud_message(&self) -> Option<&str> {
-        if self.refused_at_ms.is_some() {
-            return Some(FULL_NOTICE);
+        match self.refused {
+            Some((_, Refusal::Full)) => return Some(FULL_NOTICE),
+            Some((_, Refusal::TooLong)) => return Some(LONG_NOTICE),
+            None => {}
         }
         self.cloud
             .message
@@ -679,8 +699,11 @@ impl TodoMode {
     /// 1×2 與 2×1 的雲端異常短句：完整說明寫在較大的尺寸。
     fn slim_alert(&self) -> Option<&'static str> {
         let accounts = &self.accounts;
-        if self.refused_at_ms.is_some() {
-            Some("清單已滿")
+        if let Some((_, reason)) = self.refused {
+            Some(match reason {
+                Refusal::Full => "清單已滿",
+                Refusal::TooLong => "文字太長",
+            })
         } else if matches!(self.cloud.status, SyncStatus::Err | SyncStatus::Partial) {
             Some("同步失敗")
         } else if [accounts.google, accounts.microsoft, accounts.apple]
@@ -740,11 +763,11 @@ impl TodoMode {
     }
 
     /// 記下或取消今天的一次完成；還不知道現在時間時不記，前幾天完成的項目改回未完成也不影響今天。
-    fn record_done(&mut self, key: String, done: bool) {
+    fn record_done(&mut self, key: &str, done: bool) {
         let Some(today) = self.clock.today() else {
             return;
         };
-        let entry = (today, key);
+        let entry = (today, fingerprint(key));
         if done {
             self.counted.retain(|(day, _)| *day == today);
             self.counted.push(entry);
@@ -756,6 +779,30 @@ impl TodoMode {
             return;
         }
         let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
+        let _ = host_kv_set(COUNTED_KV_KEY, &self.counted_wire());
+    }
+
+    /// 今天記過完成的項目：`v1;<天>:<雜湊>;…`。
+    fn counted_wire(&self) -> String {
+        self.counted
+            .iter()
+            .fold("v1".to_string(), |mut out, (day, hash)| {
+                let _ = write!(out, ";{day}:{hash:x}");
+                out
+            })
+    }
+
+    /// 讀回記過完成的項目：重新啟動後改回未完成再勾選，不會重複計算。
+    fn restore_counted(&mut self, raw: &str) {
+        self.counted = raw
+            .strip_prefix("v1;")
+            .into_iter()
+            .flat_map(|rest| rest.split(';'))
+            .filter_map(|entry| {
+                let (day, hash) = entry.split_once(':')?;
+                Some((day.parse().ok()?, u64::from_str_radix(hash, 16).ok()?))
+            })
+            .collect();
     }
 
     /// 雲端項目在別的地方完成或改回未完成：比較同步前後同一個項目的狀態。
@@ -816,6 +863,9 @@ impl Widget for TodoMode {
         if let Some(saved) = host_kv_get(LOG_KV_KEY) {
             self.log = DayLog::from_wire(&saved);
         }
+        if let Some(saved) = host_kv_get(COUNTED_KV_KEY) {
+            self.restore_counted(&saved);
+        }
         self.apply_config(config);
         Ok(())
     }
@@ -832,19 +882,17 @@ impl Widget for TodoMode {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
-        let had_message = self.fresh_account_message().is_some() || self.refused_at_ms.is_some();
+        let had_message = self.fresh_account_message().is_some() || self.refused.is_some();
         self.last_timestamp_ms = timestamp_ms;
         let new_day = self.clock.tick(timestamp_ms);
         if self.sync_due(timestamp_ms) {
             let _ = host_open_uri("deskkit-action://todo/sync");
         }
-        self.refused_at_ms = self
-            .refused_at_ms
-            .filter(|at| timestamp_ms.saturating_sub(*at) < FULL_NOTICE_MS);
+        self.refused = self
+            .refused
+            .filter(|(at, _)| timestamp_ms.saturating_sub(*at) < FULL_NOTICE_MS);
         // 訊息到期時重繪一次，換回一般的同步狀態
-        new_day
-            || had_message
-                != (self.fresh_account_message().is_some() || self.refused_at_ms.is_some())
+        new_day || had_message != (self.fresh_account_message().is_some() || self.refused.is_some())
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -874,12 +922,16 @@ impl Widget for TodoMode {
             // 待辦以一行一項保存，貼上的多行文字合成一行
             let text = payload.map(|raw| raw.lines().map(str::trim).collect::<Vec<_>>().join(" "));
             if let Some(text) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                // 滿了就拒絕新的一項並在卡片上說明，絕不擠掉既有的項目
-                if !self.has_room_for(text) {
-                    self.refused_at_ms = Some(self.last_timestamp_ms);
+                // 太長或滿了就拒絕新的一項並在卡片上說明，不截短內容，也不擠掉既有的項目
+                let refusal = if text.chars().nth(MAX_ITEM_CHARS).is_some() {
+                    Some(Refusal::TooLong)
+                } else {
+                    (!self.has_room_for(text)).then_some(Refusal::Full)
+                };
+                self.refused = refusal.map(|reason| (self.last_timestamp_ms, reason));
+                if refusal.is_some() {
                     return true;
                 }
-                self.refused_at_ms = None;
                 self.items.insert(
                     0,
                     TodoItem {
@@ -905,7 +957,7 @@ impl Widget for TodoMode {
             let before = self.items.len();
             self.items.retain(|it| !it.done);
             if self.items.len() != before {
-                self.refused_at_ms = None;
+                self.refused = None;
                 self.persist();
                 return true;
             }
@@ -931,7 +983,7 @@ impl Widget for TodoMode {
                         // 本機項目：持久化到宿主 KV
                         self.persist();
                     }
-                    self.record_done(key, done);
+                    self.record_done(&key, done);
                     return true;
                 }
             }
@@ -1123,7 +1175,7 @@ impl TodoMode {
         if focus {
             // 圓環較高：有異常訊息時下一項只留一行
             if alert.is_some() {
-                lines = vec![item.text.clone()];
+                lines = vec![shown_text(&item.text).into()];
             }
             children.extend(alert);
             children.push(UiNode::Spacer);
@@ -1154,7 +1206,7 @@ impl TodoMode {
         };
         if self.style == NotesStyle::FocusTop {
             let mut lines = if alert.is_some() {
-                vec![item.text.clone()]
+                vec![shown_text(&item.text).into()]
             } else {
                 wrap_two(&item.text, COMPACT_TEXT_SIZE, SHORT_TEXT_WIDTH)
             }
@@ -1224,6 +1276,13 @@ impl TodoMode {
 /// 雲端項目的識別字串：帳號與項目代號。
 fn cloud_key(src: TodoSource, handle: &str) -> String {
     format!("{}~{handle}", src.wire_char())
+}
+
+/// 識別字串的雜湊（FNV-1a）：長標題不必整段存進 KV。
+fn fingerprint(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 impl TodoItem {

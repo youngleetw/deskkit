@@ -786,10 +786,73 @@ fn room_counts_local_items_only_and_returns_after_clearing() {
 #[test]
 fn long_items_are_refused_before_the_host_rejects_the_save() {
     let mut w = TodoMode::default();
-    let long = "字".repeat(1_000);
+    let long = "字".repeat(MAX_ITEM_CHARS);
     while w.on_action_with_payload("add_item", Some(&long)) && w.cloud_message().is_none() {}
     assert_eq!(w.cloud_message(), Some(FULL_NOTICE));
     let saved = w.serialize_items();
-    assert_eq!(saved.lines().count(), 5);
+    assert_eq!(saved.lines().count(), 10);
     assert!("deskkit-action://notes/save\n".len() + saved.len() <= 16 * 1024);
+}
+
+/// 新的一項超過 500 字時拒絕並說明，不截短；剛好 500 字可以加入。
+#[test]
+fn an_overlong_new_item_is_refused_with_its_own_note() {
+    let mut w = with_items(2);
+    let before = w.serialize_items();
+    assert!(w.on_action_with_payload("add_note", Some(&"字".repeat(MAX_ITEM_CHARS + 1))));
+    assert_eq!(w.serialize_items(), before);
+    assert_eq!(w.cloud_message(), Some(LONG_NOTICE));
+    assert_eq!(w.slim_alert(), Some("文字太長"));
+    assert!(w.on_action_with_payload("add_note", Some(&"字".repeat(MAX_ITEM_CHARS))));
+    assert_eq!(w.cloud_message(), None);
+    assert_eq!(w.len(), 3);
+}
+
+/// 舊版存下的超長項目：每個尺寸都畫得出來（宿主單一字串上限 4 KiB），可以勾選、刪除，保存的內容不變。
+#[test]
+fn stored_overlong_items_still_work_and_are_never_shortened() {
+    let huge = "a".repeat(16_000);
+    let many = (0..100).map(|i| format!("[ ] {i:03}{}", "字".repeat(52)));
+    let many = many.collect::<Vec<_>>().join("\n");
+    for (stored, items) in [(format!("[ ] {huge}"), 1), (many, 100)] {
+        for style in STYLES {
+            let mut w = TodoMode::default();
+            w.restore_items(&stored);
+            w.style = style;
+            assert_eq!(w.len(), items);
+            for size in SIZES {
+                let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+                let all = texts(&w.on_render_flat(&ctx));
+                assert!(all.iter().all(|(t, _)| t.len() < 4 * 1024), "{size:?}");
+                assert!(all.iter().map(|(t, _)| t.len()).sum::<usize>() < 64 * 1024);
+            }
+            assert_eq!(w.serialize_items(), stored);
+            assert!(w.on_action("toggle:0"));
+            assert_eq!(w.serialize_items(), stored.replacen("[ ]", "[x]", 1));
+            assert!(w.on_action("clear_done"));
+            assert_eq!(w.len(), items - 1);
+        }
+    }
+}
+
+/// 重新啟動後把今天勾掉的項目改回未完成再勾選：今天完成的數量不會增加。
+#[test]
+fn rechecking_after_a_restart_does_not_inflate_today() {
+    let mut w = with_items(3);
+    w.clock.tick(NOW_MS);
+    assert!(w.on_action("toggle:0"));
+    let today = w.clock.today().unwrap_or_default();
+    let mut again = TodoMode::default();
+    again.restore_items(&w.serialize_items());
+    again.log = DayLog::from_wire(&w.log.to_wire());
+    again.restore_counted(&w.counted_wire());
+    again.clock.tick(NOW_MS + 60_000);
+    for _ in 0..3 {
+        assert!(again.on_action("toggle:0"));
+        assert_eq!(again.log.on(today).count, 0);
+        assert!(again.on_action("toggle:0"));
+        assert_eq!(again.log.on(today).count, 1);
+    }
+    again.restore_counted("garbage");
+    assert_eq!(again.counted, []);
 }

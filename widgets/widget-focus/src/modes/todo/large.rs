@@ -10,7 +10,7 @@ use crate::history::Day;
 use crate::sections::{
     chart_height, facts, heading, label, ratio, space, stack, value, week_columns,
 };
-use crate::shared::{column, row, wrap_two};
+use crate::shared::{column, row, shown_text, wrap_point, wrap_two};
 use deskkit_sdk::{FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
 /// 標題列以下可用的高度 (DIP)。
@@ -258,8 +258,16 @@ impl TodoMode {
             (500, SemanticColor::Primary)
         };
         let (size, height, lines) = match shape {
-            RowShape::Dense => (COMPACT_TEXT_SIZE, DENSE_ROW, vec![item.text.clone()]),
-            RowShape::Roomy => (ROOMY_TEXT_SIZE, ROOMY_ROW, vec![item.text.clone()]),
+            RowShape::Dense => (
+                COMPACT_TEXT_SIZE,
+                DENSE_ROW,
+                vec![shown_text(&item.text).into()],
+            ),
+            RowShape::Roomy => (
+                ROOMY_TEXT_SIZE,
+                ROOMY_ROW,
+                vec![shown_text(&item.text).into()],
+            ),
             RowShape::Wrap(width) => (
                 COMPACT_TEXT_SIZE,
                 DENSE_ROW,
@@ -299,7 +307,7 @@ impl TodoMode {
             (tag, width - TEXT_INDENT - if tag { 62.0 } else { 0.0 })
         };
         let fits = |entry: &Entry<'_>, size: f32| {
-            wrap_two(&entry.1.text, size, layout(entry).1).len() == 1
+            wrap_point(&entry.1.text, size, layout(entry).1).is_none()
         };
         let entries = || blocks.iter().flat_map(|b| &b.entries);
         let long = entries()
@@ -629,8 +637,8 @@ impl TodoMode {
 
     /// [`Self::next_item`] 的高度上限。
     fn next_height((_, item): Entry<'_>, width: f32) -> f32 {
-        let lines = wrap_two(&item.text, ROOMY_TEXT_SIZE, width - TEXT_INDENT).len();
-        let text = if lines > 1 { 40.0 } else { 24.0 };
+        let wrapped = wrap_point(&item.text, ROOMY_TEXT_SIZE, width - TEXT_INDENT).is_some();
+        let text = if wrapped { 40.0 } else { 24.0 };
         HEADING + 2.0 + text + if item.cloud.is_some() { 16.0 } else { 0.0 }
     }
 

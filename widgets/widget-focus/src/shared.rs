@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use deskkit_sdk::time::HOST_TZ_CONFIG_KEY;
 use deskkit_sdk::{FlatNodeKind, FlatUiNode, SemanticColor, UiNode};
 
@@ -189,59 +191,84 @@ pub fn centered_text(
     }
 }
 
-/// 估算文字寬度 (DIP)：全形 1 em，半形依字母大小估計，略寬於實際。
-fn text_width(text: &str, size: f32) -> f32 {
-    let ems: f32 = text
-        .chars()
-        .map(|c| match c {
-            _ if u32::from(c) >= 0x2E80 => 1.0,
-            'M' | 'W' | 'm' | 'w' => 0.9,
-            'A'..='Z' => 0.7,
-            ' ' | '-' | '.' | '\'' | 'i' | 'l' => 0.35,
-            _ => 0.58,
-        })
-        .sum();
-    ems * size
+/// 一個字的估計寬度 (em)：全形 1 em，半形依字母大小估計，略寬於實際。
+fn em_width(c: char) -> f32 {
+    match c {
+        _ if u32::from(c) >= 0x2E80 => 1.0,
+        'M' | 'W' | 'm' | 'w' => 0.9,
+        'A'..='Z' => 0.7,
+        ' ' | '-' | '.' | '\'' | 'i' | 'l' => 0.35,
+        _ => 0.58,
+    }
+}
+
+/// 一項最多交給宿主幾個字：比最寬的兩行還長，其餘本來就看不到。
+/// 宿主拒收超過 4 KiB 的單一字串，舊的長項目原樣送出會讓整張卡片畫不出來。
+const MAX_SHOWN_CHARS: usize = 300;
+
+/// 畫面上的項目文字；過長時截短並加上省略號，保存的內容不變。
+#[must_use]
+pub fn shown_text(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(MAX_SHOWN_CHARS) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// 要排成兩行時第二行的起點；一行放得下或沒有可以換行的地方時為 `None`。
+///
+/// 量到超過 `width_dip` 就停，運算量只與欄寬有關，與文字長度無關。
+#[must_use]
+pub fn wrap_point(text: &str, size: f32, width_dip: f32) -> Option<usize> {
+    let wide = |c: char| u32::from(c) >= 0x2E80;
+    // 句讀與右括號不放到行首，左括號不留在行尾
+    let closing = |c: char| "）」』】〉》、，。：；！？)]".contains(c);
+    let opening = |c: char| "（「『【〈《([".contains(c);
+    // 第一行的寬度不計行尾的空白
+    let (mut ems, mut trimmed) = (0.0_f32, 0.0_f32);
+    let mut limit = None;
+    for (at, c) in text.char_indices() {
+        if trimmed * size > width_dip {
+            break;
+        }
+        limit = Some((at, c));
+        ems += em_width(c);
+        if !c.is_whitespace() {
+            trimmed = ems;
+        }
+    }
+    if ems * size <= width_dip {
+        return None;
+    }
+    // 由放得下的最遠處往回找第一個可以換行的地方
+    let (end, mut after) = limit?;
+    for (at, before) in text[..end].char_indices().rev() {
+        let boundary = after == ' ' || before == ' ' || wide(before) || wide(after);
+        if boundary && !closing(after) && !opening(before) {
+            return Some(at + before.len_utf8());
+        }
+        after = before;
+    }
+    None
 }
 
 /// 把一項待辦排進 `width_dip`，至多兩行：第一行盡量排滿，中日韓文字可在任意字之間換行，
 /// 英文只在空白處換行；第二行放不下的部分由引擎省略。
 #[must_use]
 pub fn wrap_two(text: &str, size: f32, width_dip: f32) -> Vec<String> {
-    if text_width(text, size) <= width_dip {
-        return vec![text.to_string()];
+    let text = shown_text(text);
+    match wrap_point(&text, size, width_dip) {
+        Some(at) => vec![
+            text[..at].trim_end().to_string(),
+            text[at..].trim_start().to_string(),
+        ],
+        None => vec![text.into_owned()],
     }
-    let wide = |c: char| u32::from(c) >= 0x2E80;
-    // 句讀與右括號不放到行首，左括號不留在行尾
-    let closing = |c: char| "）」』】〉》、，。：；！？)]".contains(c);
-    let opening = |c: char| "（「『【〈《([".contains(c);
-    let mut best = None;
-    let mut before = ' ';
-    for (at, c) in text.char_indices() {
-        let boundary = at > 0 && (c == ' ' || before == ' ' || wide(before) || wide(c));
-        if boundary
-            && !closing(c)
-            && !opening(before)
-            && text_width(text[..at].trim_end(), size) <= width_dip
-        {
-            best = Some(at);
-        }
-        before = c;
-    }
-    best.map_or_else(
-        || vec![text.to_string()],
-        |at| {
-            vec![
-                text[..at].trim_end().to_string(),
-                text[at..].trim_start().to_string(),
-            ]
-        },
-    )
 }
 
 #[cfg(test)]
 mod wrap_tests {
-    use super::wrap_two;
+    use super::{MAX_SHOWN_CHARS, em_width, shown_text, wrap_point, wrap_two};
 
     #[test]
     fn long_titles_wrap_at_sensible_places() {
@@ -255,5 +282,65 @@ mod wrap_tests {
             wrap_two("Supercalifragilistic", 13.0, 52.0),
             ["Supercalifragilistic"]
         );
+    }
+
+    /// 換行位置與逐一量測每個前綴的定義相同（舊的寫法，運算量與長度平方成正比）。
+    fn slow_wrap(text: &str, size: f32, width: f32) -> Option<usize> {
+        let measure = |t: &str| t.chars().map(em_width).sum::<f32>() * size;
+        if measure(text) <= width {
+            return None;
+        }
+        let wide = |c: char| u32::from(c) >= 0x2E80;
+        let mut best = None;
+        let mut before = ' ';
+        for (at, c) in text.char_indices() {
+            if at > 0
+                && (c == ' ' || before == ' ' || wide(before) || wide(c))
+                && !"）」』】〉》、，。：；！？)]".contains(c)
+                && !"（「『【〈《([".contains(before)
+                && measure(text[..at].trim_end()) <= width
+            {
+                best = Some(at);
+            }
+            before = c;
+        }
+        best
+    }
+
+    #[test]
+    fn wrap_points_match_the_full_measurement() {
+        let samples = [
+            "預約牙醫回診（下午三點）",
+            "買全脂奶、蛋，還有麵包",
+            "Call mum back about the 週末 trip",
+            "a  b   c    d     e      f",
+            "全形　空白　　也算 (x) [y]",
+            "Supercalifragilistic",
+            "",
+        ];
+        for text in samples {
+            for width in 0..40_u8 {
+                let width = f32::from(width) * 7.0;
+                for size in [13.0, 15.0] {
+                    assert_eq!(
+                        wrap_point(text, size, width),
+                        slow_wrap(text, size, width),
+                        "{text} {width}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn very_long_titles_are_shortened_only_on_screen() {
+        let long = "字".repeat(5_000);
+        let shown = shown_text(&long);
+        assert_eq!(shown.chars().count(), MAX_SHOWN_CHARS + 1);
+        assert!(shown.ends_with('…'));
+        let lines = wrap_two(&long, 13.0, 52.0);
+        assert_eq!(lines[0].chars().count(), 4);
+        assert!(lines.iter().all(|line| line.len() < 4 * 1024));
+        assert_eq!(shown_text("買牛奶"), "買牛奶");
     }
 }
