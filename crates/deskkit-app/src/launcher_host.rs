@@ -29,10 +29,10 @@ use deskkit_common::launcher::{
 use deskkit_common::package::{PackageSource, default_user_packages_dir, serialize_config_kv};
 use deskkit_common::ui_copy;
 use deskkit_desktop::{
-    LaunchPolicy, LaunchValidator, current_thread_id, icon_pixels, launch_vetted, resolve_and_vet,
-    wake_thread,
+    LaunchPolicy, VettedLaunch, current_thread_id, icon_pixels, launch_vetted,
+    pick_launch_target_dialog, resolve_and_vet, wake_thread,
 };
-use deskkit_render::{FrameDiffCache, TileImage, TileImages};
+use deskkit_render::{FrameDiffCache, LauncherSheet, TileImage, TileImages};
 
 use crate::ActiveWidget;
 
@@ -205,20 +205,20 @@ fn free_slot_or_notice(widget: &ActiveWidget) -> Option<usize> {
     slot
 }
 
-/// 開啟輸入框新增一個項目（輸入框在自己的執行緒上，見 [`crate::card_dialogs`]）：在背景以完整檢查驗證，
-/// 不通過時在輸入框內說明原因，通過後由 [`add_vetted_item`] 寫入。
+/// 開啟輸入框新增一個項目（輸入框在自己的執行緒上，見 [`crate::card_dialogs`]）：在背景完整檢查並取得圖示，
+/// 不通過時在輸入框內說明原因，通過後由 [`add_vetted_item`] 寫入。已滿時照樣開啟，由輸入框說明。
 fn add_item(widget: &ActiveWidget, configs_dir: &Path) {
-    if free_slot_or_notice(widget).is_none() {
-        return;
-    }
     let policy = launch_policy(widget, configs_dir);
-    let validator: LaunchValidator = Arc::new(move |text: String| {
-        let text = text.trim().to_string();
-        resolve_and_vet(&text, &policy)
-            .map(|_| text)
-            .map_err(|err| err.message_zh().to_string())
-    });
-    crate::card_dialogs::request_launch_target(widget, validator);
+    let sheet = LauncherSheet {
+        full: first_free_slot(&widget.config_values).is_none(),
+        inspect: Arc::new(move |text| {
+            resolve_and_vet(text, &policy)
+                .map(|item| icon_of(&item))
+                .map_err(|err| err.message_zh().to_string())
+        }),
+        pick: Arc::new(pick_launch_target_dialog),
+    };
+    crate::card_dialogs::request_launch_target(widget, sheet);
 }
 
 /// 把通過驗證的文字寫入第一個空的項目並標記為使用者輸入。輸入框開著時可能已經填滿，所以重新找空位。
@@ -263,15 +263,19 @@ fn fingerprint(items: &[(usize, &str)]) -> u64 {
     hasher.finish()
 }
 
+/// 通過檢查的項目的系統圖示；網址與郵件沒有。
+fn icon_of(item: &VettedLaunch) -> Option<TileImage> {
+    let pixels = icon_pixels(&item.icon_source()?, ICON_PX)?;
+    TileImage::new(pixels.width, pixels.height, pixels.bgra)
+}
+
 /// 取得每個項目的系統圖示（會讀取檔案系統與捷徑，請在背景執行緒呼叫）。通不過檢查、網址、郵件
 /// 與取不到圖示的項目沒有圖示。鍵為圖示磚的動作識別碼（`open:N`）。
 pub fn load_icons<S: AsRef<str>>(items: &[(usize, S)], policy: &LaunchPolicy) -> TileImages {
     items
         .iter()
         .filter_map(|(slot, raw)| {
-            let source = resolve_and_vet(raw.as_ref(), policy).ok()?.icon_source()?;
-            let pixels = icon_pixels(&source, ICON_PX)?;
-            let image = TileImage::new(pixels.width, pixels.height, pixels.bgra)?;
+            let image = icon_of(&resolve_and_vet(raw.as_ref(), policy).ok()?)?;
             Some((launcher::open_tile_action(*slot), image))
         })
         .collect()

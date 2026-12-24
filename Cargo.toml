@@ -4,6 +4,7 @@ members = [
     "crates/deskkit-common",
     "crates/deskkit-desktop",
     "crates/deskkit-render",
+    "crates/deskkit-battery",
     "crates/deskkit-telemetry",
     "crates/deskkit-connect",
     "crates/deskkit-runtime",
@@ -18,7 +19,10 @@ members = [
     "widgets/widget-io-network",
     "widgets/widget-power",
     "widgets/widget-time",
+    "widgets/widget-alarm",
     "widgets/widget-focus",
+    "widgets/widget-timer",
+    "widgets/widget-album",
     "widgets/widget-media",
 ]
 
@@ -72,11 +76,16 @@ windows-numerics = "0.2"
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
     "Data_Xml_Dom",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
     "Foundation",
+    "Foundation_Collections",
     "Foundation_Numerics",
     "Graphics",
     "Graphics_DirectX",
     "Media_Control",
+    "Storage_Streams",
     "System",
     "UI",
     "UI_Composition",
@@ -85,7 +94,10 @@ windows = { version = "0.61", features = [
     "UI_ViewManagement",
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",
+    "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -134,6 +146,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
@@ -149,6 +162,7 @@ wit-bindgen = "0.64"
 deskkit-common = { path = "crates/deskkit-common" }
 deskkit-desktop = { path = "crates/deskkit-desktop" }
 deskkit-render = { path = "crates/deskkit-render" }
+deskkit-battery = { path = "crates/deskkit-battery" }
 deskkit-telemetry = { path = "crates/deskkit-telemetry" }
 deskkit-connect = { path = "crates/deskkit-connect" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }

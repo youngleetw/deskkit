@@ -7,9 +7,8 @@ pub mod collectors;
 pub mod hub;
 pub mod media_smtc;
 mod perf_collectors;
-mod rapoo_battery;
 pub mod weather_client;
-pub mod wireless_battery;
+pub mod wireless;
 pub mod worker;
 
 pub use audio_mixer::{
@@ -19,9 +18,11 @@ pub use audio_mixer::{
     watch_audio_devices,
 };
 pub use collectors::{AudioControlCommand, WindowsTelemetryProvider, control_master_audio};
+/// 使用者對無線電量採集的選擇。
+pub use deskkit_battery::Policy as WirelessPolicy;
 pub use deskkit_common::RingBuffer;
 pub use hub::{TelemetryChannel, TelemetryHub, TelemetryProvider};
 pub use media_smtc::{MediaControlCommand, control_media_playback};
 pub use weather_client::{DailyForecastItem, WeatherLiveState, fetch_live_weather_state};
-pub use wireless_battery::collect_wireless_batteries;
+pub use wireless::{WirelessCollector, last_wireless_batteries};
 pub use worker::{TelemetryWorker, TelemetryWorkerConfig, WM_APP_TELEMETRY};

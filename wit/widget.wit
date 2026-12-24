@@ -300,6 +300,12 @@ interface telemetry {
         other,
     }
 
+    /// 左耳、右耳或充電盒的電量；裝置沒有回報的項目為 none
+    record battery-part {
+        percent: option<u8>,
+        charging: option<bool>,
+    }
+
     record wireless-device-battery {
         name: string,
         kind: wireless-device-kind,
@@ -308,6 +314,16 @@ interface telemetry {
         charging: bool,
         /// 協定來源；結尾 ";step" 表示固定刻度（顯示「約 N%」），";level" 表示只有低／中／高
         protocol: string,
+        /// 左耳；不分左右耳的裝置為 none
+        left: option<battery-part>,
+        /// 右耳
+        right: option<battery-part>,
+        /// 充電盒
+        case: option<battery-part>,
+        /// 裝置睡眠或沒有回應時沿用的舊讀數，是在幾秒前讀到的；目前的讀數為 none
+        age-secs: option<u64>,
+        /// 來源沒有說明是否充電中（此時 charging 為 false，不代表沒有在充電）
+        charging-unknown: bool,
     }
 
     record gpu-snapshot {

@@ -1,7 +1,7 @@
 //! 由桌面卡片與系統匣開啟的文字輸入框：開啟、等待輸入與套用結果。主迴圈與管理中心開啟時的
 //! `DesktopTick` 共用。
 //!
-//! 輸入框在自己的執行緒上顯示（[`deskkit_desktop::text_dialog`]），桌面照常更新，所以送出時桌面可能已經改變：
+//! 輸入框在自己的執行緒上顯示（[`deskkit_render::open_sheet`]），桌面照常更新，所以送出時桌面可能已經改變：
 //!
 //! - 小工具已移除：輸入框跟著關閉，內容不套用；
 //! - 小工具在堆疊中被換走：先換回它，掛載後才套用；
@@ -14,14 +14,14 @@
 use std::path::Path;
 use std::sync::{Mutex, PoisonError, mpsc};
 
+use deskkit_common::{ThemeMode, WidgetActionDecl, WidgetManifest};
 use deskkit_connect::LiveUpdate;
-use deskkit_desktop::text_dialog::{
-    OpenTextDialog, TextDialogKind, TextDialogPoll, open_text_dialog,
-};
-use deskkit_desktop::{LaunchValidator, PersistedLayout, is_system_light_theme};
+use deskkit_desktop::PersistedLayout;
+use deskkit_render::{LauncherSheet, OpenSheet, SheetPoll, SheetRequest, open_sheet};
 
 use super::{
-    ActiveWidget, StackRequest, dispatch_host_actions, launcher_host, scenes, smart_stack,
+    ActiveWidget, ManagerActionTrigger, StackRequest, dispatch_host_actions,
+    dispatch_manager_actions, launcher_host, scenes, smart_stack,
 };
 
 /// 輸入的文字要交給誰。
@@ -31,6 +31,8 @@ pub(super) enum DialogTarget {
     Note(String),
     /// 啟動器的新增項目（實例鍵）
     Launcher(String),
+    /// 小工具自己的動作（實例鍵, 動作 ID）：文字以 `on_action(id, Some(文字))` 送回
+    Action(String, String),
     /// 把目前桌面存成情境的名稱
     SceneName,
 }
@@ -38,7 +40,7 @@ pub(super) enum DialogTarget {
 impl DialogTarget {
     fn widget(&self) -> Option<&str> {
         match self {
-            Self::Note(key) | Self::Launcher(key) => Some(key),
+            Self::Note(key) | Self::Launcher(key) | Self::Action(key, _) => Some(key),
             Self::SceneName => None,
         }
     }
@@ -53,32 +55,81 @@ impl DialogTarget {
 /// 點擊卡片時登記的要求。
 struct DialogRequest {
     target: DialogTarget,
-    kind: TextDialogKind,
+    /// 置中在這張卡片上（`HWND` 數值）
+    card: isize,
+    sheet: SheetRequest,
 }
 
 static REQUEST: Mutex<Option<DialogRequest>> = Mutex::new(None);
 
-fn request(target: DialogTarget, kind: TextDialogKind) {
-    *REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = Some(DialogRequest { target, kind });
+/// 主題在開啟時才填上（[`CardDialogs::poll`]）。
+fn request(target: DialogTarget, widget: &ActiveWidget, sheet: SheetRequest) {
+    let card = widget.window.hwnd().0 as isize;
+    *REQUEST.lock().unwrap_or_else(PoisonError::into_inner) = Some(DialogRequest {
+        target,
+        card,
+        sheet,
+    });
     // 主迴圈可能沒有其他期限：確保下一輪立即開始
     deskkit_desktop::runtime_loop::wake_ui_thread();
 }
 
+/// 在自己的執行緒上顯示；關閉時喚醒主迴圈。
+fn show(sheet: SheetRequest, card: isize) -> Option<OpenSheet> {
+    open_sheet(sheet, card, deskkit_desktop::runtime_loop::wake_ui_thread)
+}
+
 /// 便條卡片上的「+」。
 pub(super) fn request_note(widget: &ActiveWidget) {
-    let card = widget.window.hwnd().0 as isize;
-    request(
-        DialogTarget::Note(widget.id().to_string()),
-        TextDialogKind::Note { card },
-    );
+    let target = DialogTarget::Note(widget.id().to_string());
+    request(target, widget, SheetRequest::todo(ThemeMode::Dark));
 }
 
 /// 啟動器卡片上的「+」。
-pub(super) fn request_launch_target(widget: &ActiveWidget, validator: LaunchValidator) {
+pub(super) fn request_launch_target(widget: &ActiveWidget, launcher: LauncherSheet) {
+    let target = DialogTarget::Launcher(widget.id().to_string());
     request(
-        DialogTarget::Launcher(widget.id().to_string()),
-        TextDialogKind::LaunchTarget { validator },
+        target,
+        widget,
+        SheetRequest::launcher(launcher, ThemeMode::Dark),
     );
+}
+
+/// 小工具的動作要先輸入文字（右鍵選單，或小工具以 `card/prompt` 要求）。標題、提示字、按鈕與檢查方式
+/// 取自 manifest。
+pub(super) fn request_action(widget: &ActiveWidget, action: &WidgetActionDecl, initial: String) {
+    let target = DialogTarget::Action(widget.id().to_string(), action.id.clone());
+    request(
+        target,
+        widget,
+        SheetRequest::action(action, initial, ThemeMode::Dark),
+    );
+}
+
+/// 小工具在卡片上請宿主開輸入框（`card/prompt`）；不是這個動作時回傳 `false`。
+///
+/// 只能在 `execute_host_actions` 完成權限與觸發條件（使用者點擊）檢查後呼叫。
+pub(super) fn handle_prompt(widget: &ActiveWidget, action_path: &str) -> bool {
+    let Some(prompt) = deskkit_common::host_actions::parse_card_prompt(action_path) else {
+        return false;
+    };
+    if let Some(action) = prompt_action(&widget.pkg.manifest, &prompt.action) {
+        request_action(widget, action, prompt.initial);
+    } else {
+        tracing::warn!(
+            widget_id = widget.id(),
+            "card/prompt 指定的動作不存在，或沒有宣告 prompt_text"
+        );
+    }
+    true
+}
+
+/// manifest 中可以帶文字的動作。
+fn prompt_action<'a>(manifest: &'a WidgetManifest, id: &str) -> Option<&'a WidgetActionDecl> {
+    manifest
+        .actions
+        .iter()
+        .find(|a| a.prompt_text && a.id == id)
 }
 
 /// 已送出、等小工具掛載的文字。
@@ -97,6 +148,8 @@ pub(super) struct DialogTargets<'a> {
     pub scenes: &'a mut scenes::SceneHost,
     pub configs_dir: &'a Path,
     pub weather_tx: &'a mpsc::Sender<LiveUpdate>,
+    /// DeskKit 目前的主題
+    pub theme: ThemeMode,
 }
 
 /// 套用之後呼叫端要接著做的事。
@@ -110,47 +163,40 @@ pub(super) struct DialogEffect {
 /// 目前開著的輸入框（最多一個），以及還沒套用的內容。
 #[derive(Default)]
 pub(super) struct CardDialogs {
-    session: Option<(DialogTarget, OpenTextDialog)>,
+    session: Option<(DialogTarget, OpenSheet)>,
     answers: Vec<Answer>,
 }
 
 impl CardDialogs {
-    /// 「將目前桌面儲存為情境…」。
-    pub(super) fn ask_scene_name(&mut self, default_name: String, dark: bool) {
-        self.open(
-            DialogTarget::SceneName,
-            |kind| open_text_dialog(kind, dark),
-            TextDialogKind::Text {
-                title: deskkit_common::ui_copy::SCENE_NAME_PROMPT_TITLE.to_string(),
-                initial: default_name,
-                confirm: deskkit_common::ui_copy::SCENE_NAME_CONFIRM.to_string(),
-            },
-        );
+    /// 「將目前桌面儲存為情境…」；`taken` 為已有的情境名稱。
+    pub(super) fn ask_scene_name(
+        &mut self,
+        default_name: String,
+        taken: &[&str],
+        theme: ThemeMode,
+    ) {
+        let sheet = SheetRequest::scene_name(default_name, taken, theme);
+        self.open(DialogTarget::SceneName, || show(sheet, 0));
     }
 
-    fn open(
-        &mut self,
-        target: DialogTarget,
-        show: impl FnOnce(TextDialogKind) -> Option<OpenTextDialog>,
-        kind: TextDialogKind,
-    ) {
+    fn open(&mut self, target: DialogTarget, show: impl FnOnce() -> Option<OpenSheet>) {
         if let Some((_, open)) = &self.session {
             open.focus();
             return;
         }
-        self.session = show(kind).map(|dialog| (target, dialog));
+        self.session = show().map(|dialog| (target, dialog));
     }
 
     /// 對象已移除的不再等；輸入框關閉時收下文字。
     fn collect(&mut self, persisted: &PersistedLayout) {
-        // 移除 `OpenTextDialog` 即關閉視窗
+        // 移除 `OpenSheet` 即關閉視窗
         self.session
             .take_if(|(target, _)| !target.exists(persisted));
         self.answers.retain(|a| a.target.exists(persisted));
         let Some((_, dialog)) = &self.session else {
             return;
         };
-        let TextDialogPoll::Closed(text) = dialog.poll() else {
+        let SheetPoll::Closed(text) = dialog.poll() else {
             return;
         };
         if let (Some((target, _)), Some(text)) = (self.session.take(), text) {
@@ -186,9 +232,15 @@ impl CardDialogs {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(DialogRequest { target, kind }) = requested {
-            let dark = !is_system_light_theme();
-            self.open(target, |kind| open_text_dialog(kind, dark), kind);
+        if let Some(DialogRequest {
+            target,
+            card,
+            mut sheet,
+        }) = requested
+        {
+            // 跟 DeskKit 的主題，不是 Windows 的
+            sheet.theme = t.theme;
+            self.open(target, || show(sheet, card));
         }
         self.collect(t.persisted);
         let (ready, wanted) = self.take_ready(|key| t.widgets.iter().any(|w| w.id() == key));
@@ -206,6 +258,20 @@ impl CardDialogs {
                         effect.refresh_telemetry |= add_note(w, &text, t.configs_dir, t.weather_tx);
                         effect.config_changed = true;
                     }
+                }
+                DialogTarget::Action(widget_id, action_id) => {
+                    let trigger = ManagerActionTrigger {
+                        widget_id,
+                        action_id,
+                        payload: Some(text),
+                    };
+                    effect.refresh_telemetry |= dispatch_manager_actions(
+                        t.widgets,
+                        &[trigger],
+                        t.configs_dir,
+                        Some(t.weather_tx),
+                    );
+                    effect.config_changed = true;
                 }
                 DialogTarget::Launcher(key) => {
                     if let Some(w) = t.widgets.iter_mut().find(|w| w.id() == key) {
@@ -272,15 +338,11 @@ mod tests {
         target: DialogTarget,
     ) -> Option<mpsc::Sender<Option<String>>> {
         let mut sender = None;
-        dialogs.open(
-            target,
-            |_| {
-                let (tx, dialog) = OpenTextDialog::scripted();
-                sender = Some(tx);
-                Some(dialog)
-            },
-            TextDialogKind::Note { card: 0 },
-        );
+        dialogs.open(target, || {
+            let (tx, dialog) = OpenSheet::scripted();
+            sender = Some(tx);
+            Some(dialog)
+        });
         sender
     }
 
@@ -355,6 +417,42 @@ mod tests {
         // 只要求一次，不會每一輪都催堆疊
         assert_eq!(dialogs.take_ready(|_| false).1, Vec::<String>::new());
         assert_eq!(dialogs.take_ready(|key| key == NOTE).0.len(), 1);
+    }
+
+    #[test]
+    fn only_actions_that_take_text_can_be_prompted_for() {
+        let manifest = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.example.prompt"
+name = "P"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+[permissions]
+host_actions = ["card.prompt"]
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+[[actions]]
+id = "set_time"
+label = "設定時間…"
+prompt_text = true
+[[actions]]
+id = "reset"
+label = "重設"
+"#,
+        )
+        .expect("valid");
+        assert!(prompt_action(&manifest, "set_time").is_some());
+        assert!(prompt_action(&manifest, "reset").is_none());
+        assert!(prompt_action(&manifest, "missing").is_none());
+
+        // 結果跟著實例走：卡片移除後不套用
+        let target = DialogTarget::Action(NOTE.to_string(), "set_time".to_string());
+        assert!(target.exists(&desk(&[NOTE])));
+        assert!(!target.exists(&desk(&[])));
     }
 
     #[test]

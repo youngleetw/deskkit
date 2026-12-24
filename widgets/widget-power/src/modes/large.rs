@@ -15,7 +15,7 @@ use super::multi_device::{
 use super::single_device::{Style, big_ring, hero_number, wrapped_title};
 use crate::history::{LastCharge, Trend};
 use crate::shared::{
-    Card, Device, PowerData, bolt, column, duration_text, icon, label, refresh_header, row,
+    Card, Device, Part, PowerData, bolt, column, duration_text, icon, label, refresh_header, row,
 };
 
 /// 分隔線上下的固定留白 (DIP)。
@@ -47,6 +47,8 @@ struct Fact {
     name: &'static str,
     value: String,
     color: SemanticColor,
+    /// 內容旁邊的充電圖示
+    charging: bool,
 }
 
 impl Fact {
@@ -55,19 +57,26 @@ impl Fact {
             name,
             value: value.into(),
             color: SemanticColor::Primary,
+            charging: false,
         }
+    }
+
+    /// 內容文字。
+    fn value(&self, weight: u16) -> UiNode {
+        label(self.value.clone(), FONT_BODY_MIN_DIP, weight, self.color)
     }
 
     /// 一行：左為名稱、右為內容。
     fn line(self) -> UiNode {
-        row(
-            8.0,
-            vec![
-                label(self.name, FONT_BODY_MIN_DIP, 400, SemanticColor::Secondary),
-                UiNode::Spacer,
-                label(self.value, FONT_BODY_MIN_DIP, 500, self.color),
-            ],
-        )
+        let mut children = vec![
+            label(self.name, FONT_BODY_MIN_DIP, 400, SemanticColor::Secondary),
+            UiNode::Spacer,
+        ];
+        if self.charging {
+            children.push(bolt(FONT_SECONDARY_MIN_DIP));
+        }
+        children.push(self.value(500));
+        row(if self.charging { 4.0 } else { 8.0 }, children)
     }
 
     /// 一格：上為名稱、下為內容。
@@ -81,7 +90,12 @@ impl Fact {
                     400,
                     SemanticColor::Secondary,
                 ),
-                label(self.value, FONT_BODY_MIN_DIP, 600, self.color),
+                if self.charging {
+                    let icon = bolt(FONT_SECONDARY_MIN_DIP);
+                    row(2.0, vec![self.value(600), icon, UiNode::Spacer])
+                } else {
+                    self.value(600)
+                },
             ],
         )
     }
@@ -151,10 +165,23 @@ fn host_facts(data: &PowerData, dev: &Device) -> Vec<Fact> {
     facts
 }
 
-/// 無線裝置的細節。
+/// 耳機的左耳、右耳與充電盒；沒有回報的寫「--」，位置不變。
+fn part_facts(data: &PowerData, dev: &Device) -> Vec<Fact> {
+    let fact = |part: &Part| {
+        let mut fact = Fact::new(part.name, part.text());
+        fact.charging = part.charging;
+        fact.color = data.part_color(dev, part);
+        fact
+    };
+    dev.parts.iter().flatten().map(fact).collect()
+}
+
+/// 無線裝置的細節；分開回報的耳機先列各部位，不必再寫類型。
 fn wireless_facts(data: &PowerData, dev: &Device) -> Vec<Fact> {
-    let mut facts = Vec::with_capacity(5);
-    facts.push(Fact::new(KIND, dev.kind));
+    let mut facts = part_facts(data, dev);
+    if facts.is_empty() {
+        facts.push(Fact::new(KIND, dev.kind));
+    }
     if !dev.protocol.is_empty() {
         facts.push(Fact::new("連線方式", dev.protocol.clone()));
     }
@@ -189,6 +216,8 @@ fn counts(data: &PowerData, devices: &[Device]) -> Vec<Fact> {
     let low = devices.iter().filter(|dev| data.is_low(dev)).count();
     let charging = devices.iter().filter(|dev| dev.charging).count();
     let rest = devices.len() - low - charging;
+    // 有舊讀數或來源沒說是否在充電時，不能說其餘的都在使用電池
+    let certain = devices.iter().all(|dev| dev.charging || dev.on_battery());
     let mut low = Fact::new("電量偏低", format!("{low} 台"));
     if devices.iter().any(|dev| data.is_low(dev)) {
         low.color = SemanticColor::Danger;
@@ -196,7 +225,10 @@ fn counts(data: &PowerData, devices: &[Device]) -> Vec<Fact> {
     vec![
         low,
         Fact::new("充電中", format!("{charging} 台")),
-        Fact::new("使用電池", format!("{rest} 台")),
+        Fact::new(
+            if certain { "使用電池" } else { "其他" },
+            format!("{rest} 台"),
+        ),
     ]
 }
 
@@ -284,8 +316,8 @@ fn rows_in(height_dip: f32, row_dip: f32, count: usize) -> usize {
     ((height_dip / row_dip).max(0.0) as usize).min(count)
 }
 
-/// 主要狀態與一兩行補充。
-fn summary(data: &PowerData, dev: &Device, align_right: bool) -> UiNode {
+/// 主要狀態與一兩行補充；`with_parts` 時耳機各部位的電量也放在這裡。
+fn summary(data: &PowerData, dev: &Device, align_right: bool, with_parts: bool) -> UiNode {
     let color = if data.is_low(dev) {
         SemanticColor::Danger
     } else {
@@ -299,6 +331,8 @@ fn summary(data: &PowerData, dev: &Device, align_right: bool) -> UiNode {
                 .map(|mins| format!("剩餘 {}", duration_text(mins)))
                 .map(|text| label(text, FONT_BODY_MIN_DIP, 500, SemanticColor::Secondary)),
         );
+    } else if let Some(parts) = data.parts_row(dev).filter(|_| with_parts) {
+        texts.push(parts);
     } else {
         texts.push(label(
             dev.kind,
@@ -320,12 +354,12 @@ fn summary(data: &PowerData, dev: &Device, align_right: bool) -> UiNode {
 }
 
 /// 圓環與狀態並排。
-fn ring_summary(data: &PowerData, dev: &Device, ring_dip: f32) -> UiNode {
+fn ring_summary(data: &PowerData, dev: &Device, ring_dip: f32, with_parts: bool) -> UiNode {
     row(
         16.0,
         vec![
             big_ring(data, dev, 20.0).with_width(ring_dip),
-            summary(data, dev, false).with_flex_share(1.0),
+            summary(data, dev, false, with_parts).with_flex_share(1.0),
         ],
     )
 }
@@ -336,7 +370,7 @@ fn number_summary(card: Card, data: &PowerData, dev: &Device) -> Card {
     if dev.charging {
         children.push(bolt(20.0));
     }
-    children.push(summary(data, dev, true).with_flex_share(1.0));
+    children.push(summary(data, dev, true, false).with_flex_share(1.0));
     card.fixed(row(6.0, children)).pad(2.0).fixed(data.bar(dev))
 }
 
@@ -354,7 +388,7 @@ fn device_lines(data: &PowerData, devices: &[Device], status: bool) -> Vec<UiNod
                 vec![
                     icon(dev.icon, 18),
                     device_name(dev).with_flex_share(1.0),
-                    data.status_node(dev, FONT_SECONDARY_MIN_DIP),
+                    data.detail_node(dev, 120.0),
                     trailing(
                         data.percent_node(dev, FONT_BODY_MIN_DIP),
                         level_width(devices, 36.0),
@@ -426,7 +460,8 @@ pub fn single_tall(data: &PowerData, dev: &Device, style: Style) -> Card {
                 .filter(|_| !dev.charging)
                 .map(|mins| Fact::new("剩餘", duration_text(mins))),
         ),
-        None => own.push(Fact::new(KIND, dev.kind)),
+        None if dev.parts.is_none() => own.push(Fact::new(KIND, dev.kind)),
+        None => {}
     }
     // 「類型」已經在上面
     own.extend(
@@ -434,10 +469,12 @@ pub fn single_tall(data: &PowerData, dev: &Device, style: Style) -> Card {
             .into_iter()
             .filter(|fact| fact.name != KIND),
     );
+    // 分開回報的耳機先留位置給左耳、右耳與充電盒，其他裝置放得下幾台就幾台
+    let reserved = if dev.parts.is_some() { 1 } else { 3 };
     let list_dip = if others.is_empty() {
         0.0
     } else {
-        RULE_DIP + HEADING_DIP + lines_dip(others.len().min(3))
+        RULE_DIP + HEADING_DIP + lines_dip(others.len().min(reserved))
     };
     let trend = others.is_empty() && data.history.trend(&dev.name).is_some();
     let chart_dip = if trend { RULE_DIP + CHART_DIP } else { 0.0 };
@@ -463,12 +500,16 @@ pub fn single_tall(data: &PowerData, dev: &Device, style: Style) -> Card {
 pub fn single_large(data: &PowerData, dev: &Device, style: Style) -> Card {
     let others = data.others(dev);
     let has_trend = data.history.trend(&dev.name).is_some();
-    let own = hero_facts(data, dev);
+    let mut own = hero_facts(data, dev);
+    if style == Style::Ring && dev.parts.is_some() {
+        // 三個部位已經寫在圓環旁邊
+        own.drain(..3);
+    }
     let card = Card::new(0.0)
         .fixed(refresh_header(data, dev.name.clone(), 304.0))
         .pad(CARD_GAP_TIGHT_DIP);
     let mut card = match style {
-        Style::Ring => card.rings(ring_summary(data, dev, HERO_DIP), HERO_DIP),
+        Style::Ring => card.rings(ring_summary(data, dev, HERO_DIP, true), HERO_DIP),
         Style::Bar => number_summary(card, data, dev),
     };
     let mut left = BODY_DIP - HERO_DIP;
@@ -567,7 +608,7 @@ fn single_columns(card: Card, data: &PowerData, dev: &Device) -> Card {
     let others = data.others(dev);
     let has_trend = data.history.trend(&dev.name).is_some();
     let own = hero_facts(data, dev);
-    let hero = Card::new(0.0).rings(ring_summary(data, dev, HERO_DIP), HERO_DIP);
+    let hero = Card::new(0.0).rings(ring_summary(data, dev, HERO_DIP, false), HERO_DIP);
     if others.len() < 2 && !has_trend {
         // 內容不足以填滿兩欄：左欄只放電量，細節移到右欄並上下置中
         let count = own.len();
@@ -720,8 +761,13 @@ fn detail_block(data: &PowerData, dev: &Device) -> UiNode {
             row(
                 8.0,
                 vec![
-                    label(kind, FONT_SECONDARY_MIN_DIP, 400, SemanticColor::Secondary),
-                    UiNode::Spacer,
+                    label(
+                        dev.parts_line(180.0).unwrap_or_else(|| kind.to_string()),
+                        FONT_SECONDARY_MIN_DIP,
+                        400,
+                        SemanticColor::Secondary,
+                    )
+                    .with_flex_share(1.0),
                     data.status_node(dev, FONT_SECONDARY_MIN_DIP),
                 ],
             ),
@@ -731,10 +777,7 @@ fn detail_block(data: &PowerData, dev: &Device) -> UiNode {
 
 /// 台數少時的圓環區塊：圓環、名稱與狀態、電量。
 fn ring_block(data: &PowerData, dev: &Device) -> UiNode {
-    let info = vec![
-        device_name(dev),
-        data.status_node(dev, FONT_SECONDARY_MIN_DIP),
-    ];
+    let info = vec![device_name(dev), data.detail_node(dev, 112.0)];
     row(
         12.0,
         vec![
@@ -795,8 +838,8 @@ pub fn multi_large(data: &PowerData, devices: &[Device], rings: bool) -> Card {
         4 if !rings => 2,
         _ => 1,
     };
-    // 六台時高度只剩一行：改為名稱與內容同一行
-    let facts = if shown.len() > 5 && name.is_some() {
+    // 六台時高度只剩一行：改為名稱與內容同一行，只留最重要的兩項
+    let facts = if shown.len() > 5 {
         lines(facts, 2, 1)
     } else {
         cells(facts, 3, rows)
@@ -820,7 +863,7 @@ fn ring_list(data: &PowerData, devices: &[Device], with_percent: bool) -> Vec<Ui
                 vec![
                     icon(dev.icon, 18),
                     device_name(dev).with_flex_share(1.0),
-                    data.status_node(dev, FONT_SECONDARY_MIN_DIP),
+                    data.detail_node(dev, 140.0),
                 ],
             )
         })
@@ -959,7 +1002,8 @@ pub fn multi_xlarge_rings(data: &PowerData, devices: &[Device]) -> Card {
 fn ring_cell(data: &PowerData, dev: &Device) -> UiNode {
     let status = data
         .low_remaining(dev)
-        .unwrap_or_else(|| data.state(dev).to_string());
+        .or_else(|| dev.parts_line(111.0).filter(|_| dev.age_mins.is_none()))
+        .unwrap_or_else(|| data.state(dev));
     column(
         0.0,
         vec![

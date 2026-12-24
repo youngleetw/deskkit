@@ -35,6 +35,7 @@ const ICON_SIDE: f32 = 22.0;
 const ICONS: &[&str] = &[
     "activity",
     "battery",
+    "bell",
     "calendar",
     "checklist",
     "clock",
@@ -46,12 +47,15 @@ const ICONS: &[&str] = &[
     "gpu",
     "hourglass",
     "music",
+    "photo",
     "processes",
     "progress",
     "ram",
     "speaker",
     "stocks",
     "stopwatch",
+    "timer",
+    "tomato",
     "wifi",
 ];
 

@@ -113,6 +113,8 @@ mod notify_ui;
 mod retained;
 mod scene_ui;
 mod search_field;
+mod shared_fields;
+mod sheet;
 mod shelf_drag;
 mod stack_ui;
 mod text_cache;
@@ -138,6 +140,10 @@ pub use instances::{
     instance_labels as manager_instance_labels, instance_name as manager_instance_name,
 };
 pub use list_field::ManagerPreviewList;
+pub use sheet::{
+    LauncherSheet, OpenSheet, SheetCheck, SheetPoll, SheetRequest, TargetInspect, TargetPicker,
+    open_sheet,
+};
 pub use shelf_drag::{ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView};
 pub use update_ui::{
     ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress,
@@ -682,6 +688,8 @@ pub struct ManagerCenterResult {
     pub shelf_size: WidgetSize,
     /// 「堆疊」群組的變更（`FP-70`；一次性，宿主依序排入堆疊操作佇列）
     pub stack_edits: Vec<ManagerStackEdit>,
+    /// 列在小工具設定頁的全域設定（鍵以 [`SHARED_FIELD_PREFIX`] 開頭）
+    pub shared_settings: BTreeMap<String, String>,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -880,27 +888,10 @@ pub struct ManagerDesktopRequest {
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
 pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(20);
 
-/// 原生文字輸入對話框請求（支援預填文字、自訂按鈕文案、DPI 感知與深色標題列）。
-#[derive(Debug, Clone, Copy)]
-pub struct TextPromptRequest<'a> {
-    /// 父視窗代碼（供對話框置中對齊；0 表示依螢幕置中）
-    pub owner_hwnd: isize,
-    /// 視窗標題
-    pub title: &'a str,
-    /// 預填內容（重新命名或編輯既有設定時自動全選）
-    pub initial_text: &'a str,
-    /// 確認按鈕文字（例如 `"新增 (Enter)"` 或 `"儲存 (Enter)"`）
-    pub confirm_label: &'a str,
-    /// 是否套用深色視窗標題列
-    pub dark_mode: bool,
-}
-
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
 ///
-/// 原生模態檔案／資料夾／文字挑選器皆與 `on_event` 分離，使管理中心得以於 `WndProc` 外執行並在期間維持桌面小工具運作。
+/// 原生模態檔案／資料夾挑選器皆與 `on_event` 分離，使管理中心得以於 `WndProc` 外執行並在期間維持桌面小工具運作。
 pub struct ManagerHostCallbacks<'a> {
-    /// 彈出原生中文 IME 文字輸入框（帶入標題、預填文字、確認按鈕文案與主題，回傳使用者輸入字串）
-    pub prompt_text: &'a mut dyn FnMut(&TextPromptRequest<'_>) -> Option<String>,
     /// 彈出原生 Windows 資料夾選擇器以挑選小工具套件目錄（帶入父視窗代碼確保模態鎖定）
     pub pick_package_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows 檔案選擇器以挑選 `.dkwidget` 單檔套件（`FP-33`；帶入父視窗代碼）
@@ -922,6 +913,7 @@ pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
     ManagerSceneRow, ManagerScenesView,
 };
+pub use shared_fields::SHARED_FIELD_PREFIX;
 pub use stack_ui::{
     ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
     ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
@@ -1452,7 +1444,12 @@ fn third_party_icon(widget_id: &str) -> &'static str {
         ("network", "wifi"),
         ("notes", "checklist"),
         ("todo", "checklist"),
-        ("pomodoro", "stopwatch"),
+        ("pomodoro", "tomato"),
+        ("alarm", "bell"),
+        ("timer", "timer"),
+        ("stopwatch", "stopwatch"),
+        ("album", "photo"),
+        ("photo", "photo"),
         ("audio", "speaker"),
         ("storage", "drive"),
         ("disk", "drive"),
@@ -1529,7 +1526,7 @@ enum PendingModal {
     },
     ActionPrompt {
         w_idx: usize,
-        action: WidgetActionDecl,
+        action: Box<WidgetActionDecl>,
     },
     /// 清單設定：選擇檔案或資料夾填入「目標」
     PickListTarget {
@@ -2510,7 +2507,8 @@ impl ManagerUiState {
 
     fn to_result(&self) -> ManagerCenterResult {
         // 允許全部停用：桌面上不顯示任何小工具是合法狀態（管理中心顯示空狀態說明）
-        let updates: Vec<ManagerWidgetUpdate> = self
+        let mut shared_settings = BTreeMap::new();
+        let mut updates: Vec<ManagerWidgetUpdate> = self
             .widgets
             .iter()
             .map(|w| ManagerWidgetUpdate {
@@ -2524,7 +2522,11 @@ impl ManagerUiState {
                 font_override: w.font_override.clone(),
             })
             .collect();
+        for update in &mut updates {
+            shared_fields::take(&mut update.config_values, &mut shared_settings);
+        }
         ManagerCenterResult {
+            shared_settings,
             theme: self.preferred_theme,
             theme_follows_system: self.theme_follows_system,
             locked: self.locked,
@@ -4406,15 +4408,20 @@ impl WindowRuntime<'_, '_> {
             .map(|w| w.instance_key.clone())
     }
 
+    /// 系統匣「結束」、`--quit` 或登出／關機等著管理中心關閉。
+    fn exit_requested(&mut self) -> bool {
+        let mut pending = false;
+        let _ = (self.on_event)(ManagerHostEvent::ExitPending(&mut pending));
+        pending
+    }
+
     /// 管理中心開著時的一個影格：推進桌面小工具，再處理宿主送來的狀態、預覽與背景工作。
     /// `show_manager_center` 的迴圈與系統巢狀迴圈（移動、縮放、視窗選單）共用。
     fn pump_frame(&mut self, hwnd: HWND) -> FrameOutcome {
         // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
-        let mut exit_pending = false;
-        let _ = (self.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
-        if exit_pending {
+        if self.exit_requested() {
             return FrameOutcome {
-                exit_pending,
+                exit_pending: true,
                 ..FrameOutcome::default()
             };
         }
@@ -4789,10 +4796,14 @@ impl WindowRuntime<'_, '_> {
                     entry.card_changed_settings.retain(|k| *k != key);
                     entry
                         .config_values
-                        .insert(key, if cur { "false" } else { "true" }.to_string());
-                    self.ui
-                        .config_dirty_widgets
-                        .insert(entry.instance_key.clone());
+                        .insert(key.clone(), if cur { "false" } else { "true" }.to_string());
+                    if shared_fields::is_shared(&key) {
+                        shared_fields::spread(&mut self.ui.widgets, w_idx, &key);
+                    } else {
+                        self.ui
+                            .config_dirty_widgets
+                            .insert(entry.instance_key.clone());
+                    }
                     self.ui.animating = true;
                     live_changed = true;
                 }
@@ -4868,8 +4879,10 @@ impl WindowRuntime<'_, '_> {
                 if let Some(entry) = self.ui.widgets.get(w_idx) {
                     if let Some(act) = entry.manifest.actions.get(a_idx).cloned() {
                         if act.prompt_text {
-                            self.pending_modal =
-                                Some(PendingModal::ActionPrompt { w_idx, action: act });
+                            self.pending_modal = Some(PendingModal::ActionPrompt {
+                                w_idx,
+                                action: Box::new(act),
+                            });
                             return;
                         }
                         let widget_id = entry.instance_key.clone();
@@ -6147,7 +6160,6 @@ pub fn show_manager_center(
     register_manager_class();
 
     let ManagerHostCallbacks {
-        prompt_text,
         pick_package_folder,
         pick_package_file,
         pick_font_file,
@@ -6489,15 +6501,22 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     PendingModal::AddCategory { assign_widget } => {
-                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
-                        let req = TextPromptRequest {
-                            owner_hwnd: hwnd.0 as isize,
-                            title: "新增小工具類別（最多 16 字）",
-                            initial_text: "",
-                            confirm_label: "新增 (Enter)",
-                            dark_mode,
+                        let request = {
+                            let rt = slot.runtime.borrow();
+                            let existing = rt.ui.custom_categories.clone();
+                            sheet::SheetRequest::category(
+                                "新增類別",
+                                "新增",
+                                String::new(),
+                                move |name| {
+                                    add_custom_category(&mut existing.clone(), name)
+                                        .err()
+                                        .map(|err| err.to_string())
+                                },
+                                rt.ui.theme,
+                            )
                         };
-                        let raw = prompt_text(&req);
+                        let raw = sheet::show_sheet(gpu, hwnd, request);
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
                         };
@@ -6511,22 +6530,23 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     PendingModal::RenameCategory { cat_id } => {
-                        let (current_name, dark_mode) = {
+                        let request = {
                             let rt = slot.runtime.borrow();
-                            (
-                                resolve_category_descriptor(&cat_id, &rt.ui.custom_categories).name,
-                                !matches!(rt.ui.theme, ThemeMode::Light),
+                            let existing = rt.ui.custom_categories.clone();
+                            let id = cat_id.clone();
+                            sheet::SheetRequest::category(
+                                "重新命名類別",
+                                "儲存",
+                                resolve_category_descriptor(&cat_id, &existing).name,
+                                move |name| {
+                                    rename_custom_category(&mut existing.clone(), &id, name)
+                                        .err()
+                                        .map(|err| err.to_string())
+                                },
+                                rt.ui.theme,
                             )
                         };
-                        let title = format!("重新命名類別「{current_name}」（最多 16 字）");
-                        let req = TextPromptRequest {
-                            owner_hwnd: hwnd.0 as isize,
-                            title: &title,
-                            initial_text: &current_name,
-                            confirm_label: "儲存 (Enter)",
-                            dark_mode,
-                        };
-                        let raw = prompt_text(&req);
+                        let raw = sheet::show_sheet(gpu, hwnd, request);
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
                         };
@@ -6539,20 +6559,9 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     PendingModal::ActionPrompt { action, .. } => {
-                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
-                        let title = if action.prompt_title.is_empty() {
-                            action.label.as_str()
-                        } else {
-                            action.prompt_title.as_str()
-                        };
-                        let req = TextPromptRequest {
-                            owner_hwnd: hwnd.0 as isize,
-                            title,
-                            initial_text: "",
-                            confirm_label: "送出 (Enter)",
-                            dark_mode,
-                        };
-                        let entered = prompt_text(&req);
+                        let theme = slot.runtime.borrow().ui.theme;
+                        let request = sheet::SheetRequest::action(&action, String::new(), theme);
+                        let entered = sheet::show_sheet(gpu, hwnd, request);
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
                             break;
                         };
@@ -6575,11 +6584,19 @@ pub fn show_manager_center(
                         rt.redraw(hwnd);
                     }
                     modal @ (PendingModal::AddScene { .. } | PendingModal::PickLayout { .. }) => {
-                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
+                        let (theme, scenes) = {
+                            let rt = slot.runtime.borrow();
+                            (rt.ui.theme, rt.ui.scenes.view.scenes.clone())
+                        };
                         let result = scene_ui::run_scene_modal(
                             modal,
-                            (hwnd.0 as isize, dark_mode),
-                            &mut *prompt_text,
+                            hwnd.0 as isize,
+                            &mut |name| {
+                                let taken: Vec<&str> =
+                                    scenes.iter().map(|s| s.name.as_str()).collect();
+                                let request = sheet::SheetRequest::scene_name(name, &taken, theme);
+                                sheet::show_sheet(gpu, hwnd, request)
+                            },
                             &mut *pick_layout_file,
                         );
                         let Some(mut rt) = slot.after_dialog(hwnd) else {
@@ -18187,6 +18204,25 @@ label = "重新整理"
         rt.ui.widgets[0].config_values.get(key).map(String::as_str)
     }
 
+    /// 全域設定：同款小工具的各頁一起改變，不寫進小工具自己的設定。
+    #[test]
+    fn shared_fields_follow_on_every_page_and_leave_the_widget_settings() {
+        const KEY: &str = "host:test";
+        let mut ui = form_ui(&[(KEY, "false"), ("mode", "clock")]);
+        let mut second = form_entry(&[(KEY, "false")]);
+        second.instance_key.push_str("#2");
+        ui.widgets.push(second);
+        ui.widgets[1]
+            .config_values
+            .insert(KEY.to_string(), "true".to_string());
+        shared_fields::spread(&mut ui.widgets, 1, KEY);
+        let result = ui.to_result();
+        assert_eq!(result.shared_settings[KEY], "true");
+        assert_eq!(ui.widgets[0].config_values[KEY], "true");
+        assert_eq!(result.widgets[0].config_values.len(), 1);
+        assert!(result.widgets[1].config_values.is_empty());
+    }
+
     #[test]
     fn status_text_never_reaches_the_info_button() {
         let mut ui = form_ui(&[]);
@@ -18457,6 +18493,14 @@ label = "重新整理"
     fn official_manifests_use_known_pictures_and_one_line_descriptions() {
         for (name, text) in [
             (
+                "alarm",
+                include_str!("../../../widgets/widget-alarm/manifest.toml"),
+            ),
+            (
+                "album",
+                include_str!("../../../widgets/widget-album/manifest.toml"),
+            ),
+            (
                 "focus",
                 include_str!("../../../widgets/widget-focus/manifest.toml"),
             ),
@@ -18483,6 +18527,10 @@ label = "重新整理"
             (
                 "time",
                 include_str!("../../../widgets/widget-time/manifest.toml"),
+            ),
+            (
+                "timer",
+                include_str!("../../../widgets/widget-timer/manifest.toml"),
             ),
             (
                 "weather",

@@ -1,0 +1,24 @@
+[widget]
+id = "com.deskkit.album"
+name = "相簿"
+version = "0.1.0"
+min_host_version = "0.10.0"
+wit_version = "0.6.0"
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
+default_size = "small_2x2"
+description = "輪流顯示資料夾裡的照片，只在這台電腦上讀取"
+author = "DeskKit Official"
+accent_color = "#38BDF8"
+category = "life"
+family = "album"
+variant = "album"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+local_time = true

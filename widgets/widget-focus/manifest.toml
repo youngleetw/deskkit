@@ -1,12 +1,12 @@
 [widget]
 id = "com.deskkit.focus"
-name = "專注與待辦"
+name = "待辦"
 version = "0.1.0"
 min_host_version = "0.10.0"
 wit_version = "0.6.0"
 sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "待辦清單與專注倒數，點一下就完成"
+description = "待辦清單，點一下就完成"
 author = "DeskKit Official"
 accent_color = "#FFD60A"
 category = "focus"
@@ -18,30 +18,11 @@ telemetry = []
 network_http = []
 filesystem = "none"
 host_actions = ["notes.storage", "todo.sync", "todo.accounts", "todo.write"]
-notifications = true
-notifications_usage = "專注或休息結束時提醒你"
 
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 1000
 local_time = true
-
-[[config]]
-key = "mode"
-label = "顯示內容"
-type = "choice"
-default = "todo"
-presentation = "tiles"
-
-[[config.options]]
-value = "todo"
-label = "待辦"
-picture = "icon:checklist"
-
-[[config.options]]
-value = "pomodoro"
-label = "番茄鐘"
-picture = "icon:stopwatch"
 
 [[config]]
 key = "todo_layout"
@@ -50,7 +31,6 @@ description = "兩格寬以內放不下雙欄，會以一欄顯示"
 type = "choice"
 default = "checklist"
 presentation = "tiles"
-visible_when = { key = "mode", equals = "todo" }
 
 [[config.options]]
 value = "checklist"
@@ -68,60 +48,6 @@ label = "焦點"
 picture = "todo_focus"
 
 [[config]]
-key = "display_style"
-label = "顯示風格"
-type = "choice"
-default = "ring_focus"
-presentation = "tiles"
-visible_when = { key = "mode", equals = "pomodoro" }
-
-[[config.options]]
-value = "ring_focus"
-label = "圓環"
-picture = "timer_ring"
-
-[[config.options]]
-value = "bar_minimal"
-label = "大數字"
-picture = "timer_value"
-
-[[config.options]]
-value = "dashboard"
-label = "專注控制台"
-legacy = true
-
-[[config]]
-key = "phase"
-label = "目前階段"
-description = "切換後重新倒數"
-type = "choice"
-default = "work"
-presentation = "dropdown"
-visible_when = { key = "mode", equals = "pomodoro" }
-
-[[config.options]]
-value = "work"
-label = "專注"
-
-[[config.options]]
-value = "short_break"
-label = "短休息 5 分鐘"
-
-[[config.options]]
-value = "long_break"
-label = "長休息 15 分鐘"
-
-[[config]]
-key = "work_minutes"
-label = "專注時間（分鐘）"
-type = "number"
-default = "25"
-min = 10
-max = 60
-step = 5
-visible_when = { key = "mode", equals = "pomodoro" }
-
-[[config]]
 key = "google_client_id"
 label = "Google 用戶端 ID"
 description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
@@ -130,7 +56,6 @@ default = ""
 tier = "internal"
 presentation = "account_source"
 group = "Google"
-visible_when = { key = "mode", equals = "todo" }
 
 [[config]]
 key = "google_client_secret"
@@ -141,7 +66,6 @@ default = ""
 tier = "internal"
 presentation = "account_source"
 group = "Google"
-visible_when = { key = "mode", equals = "todo" }
 
 [[config]]
 key = "ms_client_id"
@@ -152,7 +76,6 @@ default = ""
 tier = "internal"
 presentation = "account_source"
 group = "Microsoft"
-visible_when = { key = "mode", equals = "todo" }
 
 [[config]]
 key = "apple_id"
@@ -163,7 +86,6 @@ default = ""
 tier = "internal"
 presentation = "account_source"
 group = "iCloud"
-visible_when = { key = "mode", equals = "todo" }
 
 [[config]]
 key = "apple_app_password"
@@ -174,7 +96,6 @@ default = ""
 tier = "internal"
 presentation = "account_source"
 group = "iCloud"
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "add_note"
@@ -183,15 +104,17 @@ button_label = "新增"
 description = "輸入一則新的待辦事項"
 prompt_text = true
 prompt_title = "新增待辦事項"
+prompt_placeholder = "要做什麼？"
+prompt_confirm = "新增"
+menu = true
 primary = true
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "clear_done"
 label = "清除已完成項目"
 button_label = "清除"
 description = "移除所有已打勾的項目"
-visible_when = { key = "mode", equals = "todo" }
+menu = true
 
 [[actions]]
 id = "cycle_style"
@@ -199,7 +122,6 @@ mirrors_setting = "todo_layout"
 label = "切換版面（清單／雙欄／焦點）"
 button_label = "切換"
 description = "在清單、雙欄（兩格寬以內為一欄）與焦點（只看未完成）之間切換"
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "sync_todo"
@@ -207,54 +129,33 @@ label = "立即同步雲端待辦"
 button_label = "立即同步"
 description = "重新取得已連結帳號（Google 工作、Microsoft To Do、iCloud 提醒事項）的待辦項目"
 primary = true
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "connect_google"
 label = "連結 Google 工作"
 button_label = "連結帳號"
 description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Google 工作"
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "disconnect_google"
 label = "中斷 Google 工作連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Google 登入授權"
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "connect_microsoft"
 label = "連結 Microsoft To Do"
 button_label = "連結帳號"
 description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Microsoft To Do 清單"
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "disconnect_microsoft"
 label = "中斷 Microsoft To Do 連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Microsoft 登入授權"
-visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "disconnect_apple"
 label = "中斷 iCloud 提醒事項連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 iCloud 帳密"
-visible_when = { key = "mode", equals = "todo" }
-
-[[actions]]
-id = "switch_phase"
-mirrors_setting = "phase"
-label = "切換專注／休息階段"
-button_label = "切換"
-description = "在專注、短休息與長休息之間循環切換"
-visible_when = { key = "mode", equals = "pomodoro" }
-
-[[actions]]
-id = "reset"
-label = "重置番茄鐘計時"
-button_label = "重置"
-description = "停止計時，回到這個階段的完整時間"
-visible_when = { key = "mode", equals = "pomodoro" }

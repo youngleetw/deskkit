@@ -131,8 +131,16 @@ pub trait TelemetryProvider {
     /// 採集系統開機運行秒數，寫入分段 `batch.system`。
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集無線週邊裝置電量，寫入分段 `batch.wireless_devices`（預設誠實回傳空清單）。
+    ///
+    /// 可以只啟動背景採集，結果之後由 [`Self::poll_wireless_devices`] 取回。
     fn sample_wireless_devices(&mut self, batch: &mut MaskedTelemetryBatch) {
         batch.wireless_devices = Some(Vec::new());
+    }
+    /// 取回背景中完成的無線電量；有新結果並寫入 `batch.wireless_devices` 時回傳 `true`。
+    ///
+    /// 每一拍都會呼叫，實作不得詢問裝置或等待。
+    fn poll_wireless_devices(&mut self, _batch: &mut MaskedTelemetryBatch) -> bool {
+        false
     }
     /// 採集 GPU 引擎使用率與 VRAM 摘要，寫入分段 `batch.gpu`（不支援時回傳 `None`）。
     fn sample_gpu(&mut self, _batch: &mut MaskedTelemetryBatch) {}
@@ -325,6 +333,10 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             self.last_sampled_ms
                 .insert(TelemetryChannel::WirelessDevices, timestamp_ms);
             self.last_tick_sampled = true;
+        } else if self.is_active(TelemetryChannel::WirelessDevices)
+            && self.provider.poll_wireless_devices(&mut self.latest)
+        {
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::GpuEngine, timestamp_ms) {
             self.provider.sample_gpu(&mut self.latest);
@@ -512,6 +524,7 @@ mod tests {
                 percent: 76,
                 charging: false,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             }]);
         }
 
@@ -639,6 +652,45 @@ preferred_interval_ms = 1000
         assert!(!hub.is_active(TelemetryChannel::CpuUtility));
         hub.tick(30_000);
         assert_eq!(hub.provider.cpu, 2);
+    }
+
+    /// 無線電量在背景完成：到達的那一拍就交給小工具，不等下一個 60 秒。
+    #[test]
+    fn background_wireless_results_arrive_between_samples() {
+        #[derive(Default)]
+        struct Background {
+            requests: usize,
+            ready: bool,
+        }
+        impl TelemetryProvider for Background {
+            fn sample_cpu(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_memory(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_network(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_battery(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_disk(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_audio(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_system(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_wireless_devices(&mut self, _: &mut MaskedTelemetryBatch) {
+                self.requests += 1;
+            }
+            fn poll_wireless_devices(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {
+                let ready = std::mem::take(&mut self.ready);
+                if ready {
+                    batch.wireless_devices = Some(Vec::new());
+                }
+                ready
+            }
+        }
+        let mut hub = TelemetryHub::new(Background::default());
+        hub.subscribe(TelemetryChannel::WirelessDevices);
+        assert!(hub.tick(1_000).wireless_devices.is_none());
+        hub.tick(1_250);
+        assert!(!hub.last_tick_sampled(), "還沒有結果時不通知");
+        hub.provider.ready = true;
+        assert!(hub.tick(1_500).wireless_devices.is_some());
+        assert!(hub.last_tick_sampled());
+        assert_eq!(hub.latest().timestamp_ms, 1_500);
+        assert_eq!(hub.provider.requests, 1);
     }
 
     #[test]

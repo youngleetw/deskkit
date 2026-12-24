@@ -119,6 +119,11 @@ pub mod refresh;
 /// 卡片尺寸在存檔中的寫法：新增的尺寸不讓舊版本讀不了整份檔案。
 pub mod size_wire;
 
+/// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
+pub mod time_text;
+/// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
+pub mod wireless_details;
+
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
 
@@ -165,6 +170,7 @@ pub use design::{
     concentric_radius, snap_to_4px,
 };
 pub use host_actions::{HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission};
+pub use wireless_details::{BatteryEvidence, BatteryPart, BatteryPartKind, WirelessBatteryDetails};
 
 /// 宿主（`DeskKit` 主程式）版本，與工作區 `[workspace.package] version` 一致；
 /// 用於比對 Manifest 的 `min_host_version`。
@@ -2193,6 +2199,9 @@ pub struct WirelessDeviceBattery {
     /// 偵測協定來源（如 `"Bluetooth"`、`"XInput"`、`"HID++"`），電量不是實測百分比時附有
     /// `;step` 或 `;level`，見 [`Self::precision`] 與 [`Self::source`]
     pub protocol: String,
+    /// 左右耳與充電盒、過時的讀數等細項；沒有細項時為 `None`。查證程度只供宿主使用，不傳給小工具
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<WirelessBatteryDetails>,
 }
 
 /// 無線裝置電量的精確程度。
@@ -2752,6 +2761,10 @@ pub struct WidgetConfigField {
     /// `presentation = "list"` 的細節；省略時為最多 12 個文字標籤（見 [`config_list`]）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<config_list::ConfigListSpec>,
+    /// 為 `true` 時在卡片的右鍵選單列成子選單（目前的值打勾，選了就等同在管理中心修改）；
+    /// 只限 `choice`，最多列出 [`MAX_MENU_SETTINGS`] 個
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu: bool,
 }
 
 impl WidgetConfigField {
@@ -2862,7 +2875,60 @@ pub struct WidgetActionDecl {
     /// 列出「立即更新」（條件與 `visible_when` 相同），宿主以 [`refresh::RESULT_KEY`] 送回結果
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh: bool,
+    /// 為 `true` 時列在卡片的右鍵選單（依宣告順序，最多同時列出 [`MAX_MENU_ACTIONS`] 個，遵守
+    /// `visible_when`）；帶 `prompt_text` 的動作先開輸入框
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu: bool,
+    /// 輸入框空白時的提示字（僅 `prompt_text == true` 時使用）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt_placeholder: String,
+    /// 輸入框的確認按鈕，最多 [`MAX_ACTION_BUTTON_LABEL_CHARS`] 字；省略時為「確定」
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt_confirm: String,
+    /// 輸入框怎麼檢查輸入的文字
+    #[serde(default, skip_serializing_if = "PromptKind::is_text")]
+    pub prompt_kind: PromptKind,
 }
+
+/// 輸入框檢查文字的方式（`[[actions]] prompt_kind`）；小工具以 [`time_text`] 的同一個函式解析結果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptKind {
+    /// 任何非空白的文字
+    #[default]
+    Text,
+    /// 時間長度（[`time_text::parse_duration`]）
+    Duration,
+    /// 時刻與標籤（[`time_text::parse_clock`]）
+    Clock,
+}
+
+impl PromptKind {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` 需要參照
+    fn is_text(&self) -> bool {
+        *self == Self::Text
+    }
+
+    /// 檢查輸入的文字；`None` 表示可以送出，否則為要顯示的說明。空白文字由輸入框自己擋下。
+    #[must_use]
+    pub fn problem(self, text: &str) -> Option<&'static str> {
+        match self {
+            Self::Text => None,
+            Self::Duration => time_text::parse_duration(text).err(),
+            Self::Clock => time_text::parse_clock(text).err(),
+        }
+    }
+}
+
+/// 對話框視窗的類別名稱（`deskkit-render` 註冊，`deskkit-desktop` 判斷前景視窗時要認得它）。
+pub const SHEET_WINDOW_CLASS_NAME: &str = "DeskKitSheetWindowClass";
+
+/// 右鍵選單最多同時列出的小工具動作數。
+pub const MAX_MENU_ACTIONS: usize = 6;
+/// 右鍵選單最多列出的設定子選單數。
+pub const MAX_MENU_SETTINGS: usize = 2;
+/// 輸入框標題與提示字的長度上限（字元）：對話框寬度固定。
+const MAX_PROMPT_TEXT_CHARS: usize = 40;
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
 const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
@@ -2878,6 +2944,28 @@ impl WidgetActionDecl {
             DEFAULT_ACTION_BUTTON_LABEL
         } else {
             label
+        }
+    }
+
+    /// 輸入框的標題：`prompt_title`，省略時為動作的 `label`（去掉結尾的「…」）。
+    #[must_use]
+    pub fn prompt_heading(&self) -> &str {
+        let title = self.prompt_title.trim();
+        if title.is_empty() {
+            self.label.trim().trim_end_matches('…')
+        } else {
+            title
+        }
+    }
+
+    /// 輸入框的確認按鈕文字。
+    #[must_use]
+    pub fn effective_prompt_confirm(&self) -> &str {
+        let confirm = self.prompt_confirm.trim();
+        if confirm.is_empty() {
+            ui_copy::PROMPT_CONFIRM_DEFAULT
+        } else {
+            confirm
         }
     }
 
@@ -2982,6 +3070,44 @@ pub struct ManifestRefreshSection {
     pub local_time: bool,
 }
 
+/// 通知的呈現方式（`[notifications] style`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStyle {
+    /// 一般通知
+    #[default]
+    Standard,
+    /// 鬧鐘：留在畫面上、鈴聲持續到使用者處理，結果回報給小工具
+    Alarm,
+}
+
+/// 鬧鐘通知上的按鈕（`[notifications] actions`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmButton {
+    /// 稍後提醒：宿主把同一個排程往後延
+    Snooze,
+    /// 關閉
+    Dismiss,
+}
+
+/// `manifest.toml` `[notifications]` 區段（選用；沒有這一段時都是一般通知）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManifestNotificationsSection {
+    /// 呈現方式；`alarm` 只開放給官方小工具
+    #[serde(default)]
+    pub style: NotificationStyle,
+    /// 通知上的按鈕
+    #[serde(default)]
+    pub actions: Vec<AlarmButton>,
+    /// 稍後提醒的分鐘數取自哪一個設定
+    #[serde(default)]
+    pub snooze_setting: String,
+    /// 聲音（`alarm`、`chime`、`silent`）取自哪一個設定
+    #[serde(default)]
+    pub sound_setting: String,
+}
+
 /// 完整小工具套件 Manifest 結構（對應 `manifest.toml`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidgetManifest {
@@ -2998,6 +3124,9 @@ pub struct WidgetManifest {
     /// 該小工具專屬的管理中心快捷動作（`[[actions]]`）
     #[serde(default)]
     pub actions: Vec<WidgetActionDecl>,
+    /// 通知的呈現方式（`[notifications]`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<ManifestNotificationsSection>,
 }
 
 impl ManifestPermissionsSection {
@@ -3142,6 +3271,12 @@ impl WidgetManifest {
                 )));
             }
             field.check_presentation()?;
+            if field.menu && field.field_type != ConfigFieldType::Choice {
+                return Err(ManifestError::Validation(format!(
+                    "config field '{}' has menu = true but only type \"choice\" can be listed in the card menu",
+                    field.key
+                )));
+            }
             config_list::check_declaration(field, &self.config)?;
             if !field.group.is_empty() {
                 check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
@@ -3150,6 +3285,7 @@ impl WidgetManifest {
         #[cfg(not(target_arch = "wasm32"))]
         widget_config::check_config_visibility(&self.config)?;
         self.check_telemetry_by_mode()?;
+        self.check_notifications()?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(
@@ -3159,12 +3295,68 @@ impl WidgetManifest {
         if !family.is_empty() {
             family::migration::check_manifest_family(self).map_err(ManifestError::Validation)?;
         }
+        self.check_actions()
+    }
+
+    /// 是否以鬧鐘的方式響（宿主回報結果、不受連發限制）。
+    #[must_use]
+    pub fn rings_like_an_alarm(&self) -> bool {
+        self.notifications
+            .as_ref()
+            .is_some_and(|n| n.style == NotificationStyle::Alarm)
+    }
+
+    /// 檢查 `[notifications]`：需要通知權限、鬧鐘只開放給官方小工具、引用的設定要存在。
+    fn check_notifications(&self) -> Result<(), ManifestError> {
+        let Some(section) = &self.notifications else {
+            return Ok(());
+        };
+        if !self.permissions.notifications {
+            return Err(ManifestError::Validation(
+                "[notifications] requires permissions.notifications = true".to_string(),
+            ));
+        }
+        if section.style == NotificationStyle::Alarm
+            && !self.widget.id.starts_with(consent::OFFICIAL_ID_PREFIX)
+        {
+            return Err(ManifestError::Validation(
+                "notifications.style = \"alarm\" is only available to official widgets".to_string(),
+            ));
+        }
+        for key in [&section.snooze_setting, &section.sound_setting] {
+            if !key.is_empty() && !self.config.iter().any(|f| f.key == *key) {
+                return Err(ManifestError::Validation(format!(
+                    "[notifications] refers to undeclared config key '{key}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 檢查 `[[actions]]`：文字長度、顯示條件與引用的設定。
+    fn check_actions(&self) -> Result<(), ManifestError> {
         for action in &self.actions {
             check_display_text(
                 "actions.button_label",
                 &action.button_label,
                 MAX_ACTION_BUTTON_LABEL_CHARS,
             )?;
+            check_display_text(
+                "actions.prompt_confirm",
+                &action.prompt_confirm,
+                MAX_ACTION_BUTTON_LABEL_CHARS,
+            )?;
+            check_display_text(
+                "actions.prompt_placeholder",
+                &action.prompt_placeholder,
+                MAX_PROMPT_TEXT_CHARS,
+            )?;
+            if action.menu && action.label.trim().is_empty() {
+                return Err(ManifestError::Validation(format!(
+                    "action '{}' has menu = true but no label",
+                    action.id
+                )));
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(cond) = &action.visible_when {
                 widget_config::check_visibility_condition(
@@ -3200,6 +3392,41 @@ impl WidgetManifest {
                     )
             })
             .map(|action| action.id.as_str())
+    }
+
+    /// 右鍵選單要列出的動作：`menu = true` 且 `visible_when` 成立，依宣告順序，最多
+    /// [`MAX_MENU_ACTIONS`] 個。`refresh` 動作已經是選單上的「立即更新」，不重複列出。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn menu_actions(&self, values: &BTreeMap<String, String>) -> Vec<&WidgetActionDecl> {
+        self.actions
+            .iter()
+            .filter(|a| {
+                a.menu
+                    && !a.refresh
+                    && widget_config::is_condition_met(
+                        &self.config,
+                        values,
+                        a.visible_when.as_ref(),
+                    )
+            })
+            .take(MAX_MENU_ACTIONS)
+            .collect()
+    }
+
+    /// 右鍵選單要列成子選單的設定：`menu = true` 的 `choice` 且目前可見，最多 [`MAX_MENU_SETTINGS`] 個。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn menu_settings(&self, values: &BTreeMap<String, String>) -> Vec<&WidgetConfigField> {
+        self.config
+            .iter()
+            .filter(|f| {
+                f.menu
+                    && f.field_type == ConfigFieldType::Choice
+                    && widget_config::is_config_field_visible(&self.config, values, f)
+            })
+            .take(MAX_MENU_SETTINGS)
+            .collect()
     }
 
     /// 小工具宣告的 WIT 介面版本（省略時為 [`LEGACY_WIT_VERSION`]）。
@@ -3521,7 +3748,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 10);
+        assert_eq!(checked, 13);
     }
 
     #[test]
@@ -3667,6 +3894,7 @@ preferred_interval_ms = 1000
                 percent: 82,
                 charging: false,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             }]),
             gpu: Some(GpuSnapshot {
                 utilization_pct: 33.0,
@@ -3704,6 +3932,7 @@ preferred_interval_ms = 1000
             name: "手把".to_string(),
             percent: 70,
             protocol: "XInput".to_string(),
+            details: None,
             ..WirelessDeviceBattery::default()
         };
         // 沒有標記的舊資料一律是精確百分比
@@ -3741,6 +3970,7 @@ preferred_interval_ms = 1000
                 percent: 82,
                 charging: false,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             }]),
             ..MaskedTelemetryBatch::default()
         };
@@ -4039,6 +4269,24 @@ preferred_interval_ms = 1000
     }
 
     #[test]
+    fn only_official_widgets_can_ring_like_an_alarm() {
+        let manifest = |id: &str, permission: bool, setting: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"{id}\"\nname = \"A\"\nversion = \"1.0.0\"\n\
+                 min_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\
+                 [permissions]\nnotifications = {permission}\n\
+                 [refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\
+                 [notifications]\nstyle = \"alarm\"\nactions = [\"snooze\", \"dismiss\"]\n\
+                 sound_setting = \"{setting}\"\n"
+            ))
+        };
+        assert!(manifest("com.deskkit.x", true, "").is_ok_and(|m| m.rings_like_an_alarm()));
+        assert!(manifest("com.example.x", true, "").is_err());
+        assert!(manifest("com.deskkit.x", false, "").is_err());
+        assert!(manifest("com.deskkit.x", true, "missing").is_err());
+    }
+
+    #[test]
     fn sanitized_style_keeps_valid_values_and_clears_bad_ones() {
         let valid = StyleProps {
             gap: 12.0,
@@ -4230,5 +4478,90 @@ preferred_interval_ms = 1000
         format!(
             "[widget]\nid = \"com.example.n\"\nname = \"N\"\nversion = \"0.1.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\n{permissions}\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
         )
+    }
+
+    #[test]
+    fn menu_and_prompt_fields_are_optional_and_checked() {
+        let head = r#"
+[widget]
+id = "com.example.menu"
+name = "M"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+[permissions]
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#;
+        let mode = r#"
+[[config]]
+key = "mode"
+label = "模式"
+type = "choice"
+default = "a"
+menu = true
+[[config.options]]
+value = "a"
+label = "A"
+[[config.options]]
+value = "b"
+label = "B"
+"#;
+        let action = |id: &str, extra: &str| {
+            format!("[[actions]]\nid = \"{id}\"\nlabel = \"{id}…\"\n{extra}\n")
+        };
+        let raw = [
+            head.to_string(),
+            mode.to_string(),
+            action("plain", ""),
+            action("again", "menu = true\nrefresh = true"),
+            action("only_b", "menu = true\nvisible_when = { key = \"mode\", equals = \"b\" }"),
+            action(
+                "set",
+                "menu = true\nprompt_text = true\nprompt_kind = \"duration\"\nprompt_confirm = \"設定\"",
+            ),
+        ]
+        .concat();
+        let manifest = WidgetManifest::from_toml_str(&raw).expect("valid");
+        let ids = |mode: &str| -> Vec<String> {
+            let values = BTreeMap::from([("mode".to_string(), mode.to_string())]);
+            let actions = manifest.menu_actions(&values);
+            actions.iter().map(|a| a.id.clone()).collect()
+        };
+        assert_eq!(ids("a"), ["set"]);
+        assert_eq!(ids("b"), ["only_b", "set"]);
+        assert_eq!(manifest.menu_settings(&BTreeMap::new()).len(), 1);
+        let set = &manifest.actions[3];
+        assert_eq!(set.prompt_heading(), "set");
+        assert_eq!(set.effective_prompt_confirm(), "設定");
+        assert_eq!(set.prompt_kind.problem("3:30"), None);
+        assert_eq!(set.prompt_kind.problem("x"), Some(time_text::DURATION_HELP));
+        // 沒宣告的動作不受影響，也不會寫回多餘的欄位
+        let plain = &manifest.actions[0];
+        assert!(!plain.menu && plain.prompt_kind == PromptKind::Text);
+        assert_eq!(
+            plain.effective_prompt_confirm(),
+            ui_copy::PROMPT_CONFIRM_DEFAULT
+        );
+
+        // 同時列出的有上限
+        let many: String = (0..9)
+            .map(|i| action(&format!("a{i}"), "menu = true"))
+            .collect();
+        let many = WidgetManifest::from_toml_str(&format!("{head}{many}")).expect("valid");
+        assert_eq!(many.menu_actions(&BTreeMap::new()).len(), MAX_MENU_ACTIONS);
+
+        for bad in [
+            "[[config]]\nkey = \"t\"\nlabel = \"T\"\ntype = \"text\"\nmenu = true\n".to_string(),
+            action("x", "prompt_confirm = \"一二三四五六七\""),
+            action("x", "prompt_kind = \"number\""),
+        ] {
+            assert!(
+                WidgetManifest::from_toml_str(&format!("{head}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

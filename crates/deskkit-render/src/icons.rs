@@ -31,6 +31,8 @@ pub enum ButtonStyle {
     Standard,
     /// `:primary`：強調色實心膠囊、白色圖示與文字（主要動作）
     Primary,
+    /// `:danger`：與 `:primary` 相同但用警示紅（再按一次就刪除）
+    Danger,
     /// `:plain`：只有圖示，平時不畫底色（次要的媒體控制等）
     Plain,
     /// `:quiet`：與 `:plain` 相同但更安靜：14 DIP 的淡色圖示，滑鼠移上去才變清楚（更新按鈕）
@@ -39,7 +41,7 @@ pub enum ButtonStyle {
     Busy,
     /// `:done`：剛完成，短暫顯示勾號後回到 `:quiet`
     Done,
-    /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）
+    /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）；`:plain` 的鍵寫 `:plain:disabled`，不畫底色
     Disabled,
 }
 
@@ -56,6 +58,8 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     };
     let (base, style) = if let Some(base) = name.strip_suffix(":primary") {
         (base, ButtonStyle::Primary)
+    } else if let Some(base) = name.strip_suffix(":danger") {
+        (base, ButtonStyle::Danger)
     } else if let Some(base) = name.strip_suffix(":plain") {
         (base, ButtonStyle::Plain)
     } else if let Some(base) = name.strip_suffix(":quiet") {
@@ -65,11 +69,20 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     } else if let Some(base) = name.strip_suffix(":done") {
         (base, ButtonStyle::Done)
     } else if let Some(base) = name.strip_suffix(":disabled") {
-        (base, ButtonStyle::Disabled)
+        (
+            base.strip_suffix(":plain").unwrap_or(base),
+            ButtonStyle::Disabled,
+        )
     } else {
         (name, ButtonStyle::Standard)
     };
     ((!base.is_empty()).then_some(base), style)
+}
+
+/// 停用的 `:plain` 鍵（`:plain:disabled`）：只把圖示變淡，不畫底色。
+#[must_use]
+pub(crate) fn is_plain_disabled(icon: Option<&str>) -> bool {
+    icon.is_some_and(|name| name.ends_with(":plain:disabled"))
 }
 
 /// 解析行內圖示前綴（如 `"[mouse] MX Master 3S"` -> `(Some("mouse"), "MX Master 3S")`）。
@@ -2218,12 +2231,20 @@ mod tests {
         );
         assert_eq!(button_style(Some(":primary")), (None, ButtonStyle::Primary));
         assert_eq!(
+            button_style(Some("refresh:plain:disabled")),
+            (Some("refresh"), ButtonStyle::Disabled)
+        );
+        assert_eq!(
             button_style(Some("vol_up:disabled")),
             (Some("vol_up"), ButtonStyle::Disabled)
         );
         assert_eq!(
             button_style(Some("next:plain")),
             (Some("next"), ButtonStyle::Plain)
+        );
+        assert_eq!(
+            button_style(Some("trash:danger")),
+            (Some("trash"), ButtonStyle::Danger)
         );
         for (icon, style) in [
             ("refresh:quiet", ButtonStyle::Quiet),

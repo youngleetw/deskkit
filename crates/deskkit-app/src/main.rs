@@ -18,6 +18,7 @@ mod backdrop_sync;
 mod background;
 mod callback_timing;
 mod card_dialogs;
+mod card_menu;
 mod crash_recovery;
 mod desktop_toast;
 mod diagnostics;
@@ -41,6 +42,7 @@ mod removal;
 mod sample_previews;
 mod save_status;
 mod scenes;
+mod shared_settings;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
@@ -124,8 +126,8 @@ use deskkit_runtime::{
 };
 use deskkit_telemetry::{
     AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
-    TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, control_audio_device,
-    control_master_audio, control_media_playback, current_output_devices,
+    TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, WirelessPolicy,
+    control_audio_device, control_master_audio, control_media_playback, current_output_devices,
     enumerate_audio_output_devices, fetch_live_weather_state, request_output_switch,
     serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
     watch_audio_devices,
@@ -1617,7 +1619,9 @@ fn apply_widget_menu_layout_change(
         | WidgetMenuCommand::ShowInStack(_)
         | WidgetMenuCommand::DissolveStack
         | WidgetMenuCommand::StackWith(_)
-        | WidgetMenuCommand::UndoStackOp => {}
+        | WidgetMenuCommand::UndoStackOp
+        | WidgetMenuCommand::Action(_)
+        | WidgetMenuCommand::SetOption(..) => {}
     }
 }
 
@@ -2350,6 +2354,9 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     };
     // 先確立本機時區，之後載入的每個小工具在 on_init 就能拿到正確的當地時間
     let _ = set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes());
+    let _ = deskkit_runtime::set_host_next_utc_change(deskkit_connect::next_utc_offset_change(
+        current_unix_ms(),
+    ));
     let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
     let registry = PackageRegistry::discover(&search_dirs);
 
@@ -2606,7 +2613,10 @@ fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
 }
 
 /// 啟動整個工作階段共用的背景遙測執行緒（之後只以 [`sync_telemetry_worker`] 就地調整）。
-fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWorker {
+fn spawn_telemetry_worker_for_widgets(
+    widgets: &[ActiveWidget],
+    try_unverified: bool,
+) -> TelemetryWorker {
     TelemetryWorker::spawn(TelemetryWorkerConfig {
         // 更新速度（wave 7）：250ms 為工作執行緒合併計時器下限（`.max(250)`），4Hz 空拍
         // 仍由各頻道最小採集間隔閘門擋住——沒有快速頻道時採集成本趨近於零
@@ -2615,6 +2625,7 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
+        wireless: WirelessPolicy { try_unverified },
     })
 }
 
@@ -3061,7 +3072,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
 
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
-    let mut worker = spawn_telemetry_worker_for_widgets(&widgets);
+    let mut worker =
+        spawn_telemetry_worker_for_widgets(&widgets, persisted.try_unverified_batteries);
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();
@@ -3377,12 +3389,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
 
         // 時區或日光節約變動時，重新推送設定給需要本機時間的小工具
-        // 任何喚醒時最多每秒比對一次（兩個無配置的系統呼叫），另有每 15 分鐘的期限；暫停中不比對
-        if !(hidden_all || session_locked || power_suspended)
-            && last_tz_check.elapsed() >= Duration::from_secs(1)
-        {
+        // 任何喚醒時最多每秒比對一次（兩個無配置的系統呼叫），另有每 15 分鐘的期限；暫停中沒有期限，
+        // 但被其他事情喚醒時照樣比對：看不到卡片時鬧鐘仍要在正確的時間響
+        if last_tz_check.elapsed() >= Duration::from_secs(1) {
             last_tz_check = Instant::now();
-            if set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes()) {
+            if notifier.sync_time_zone(&persisted, &registry) {
                 for w in widgets
                     .iter_mut()
                     .filter(|w| w.pkg.manifest.refresh.local_time)
@@ -3488,6 +3499,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             configs_dir: &configs_dir,
             tray: tray.as_mut(),
         });
+        notifier.push_alarm_results(&mut notifications::AlarmTargets {
+            now_ms: current_unix_ms(),
+            widgets: &mut widgets,
+            persisted: &persisted,
+            registry: &registry,
+            wasm_host: &wasm_host,
+            configs_dir: &configs_dir,
+        });
         // 卡片、啟動器或通知要求開啟設定頁
         if let Some(page) = widget_menu_host::poll_settings_requests(
             &mut widgets,
@@ -3508,6 +3527,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             scenes: &mut scenes,
             configs_dir: &configs_dir,
             weather_tx: &weather_tx,
+            theme: active_theme,
         });
         if dialog_effect.refresh_telemetry {
             worker.trigger_refresh();
@@ -3640,15 +3660,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         // 小工具庫的即時預覽：管理中心開啟期間與桌面共用引擎的暫時性沙盒（關閉時整組釋放）
                         let mut thumb_host: Option<live_thumbs::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
-                        let mut prompt_cb = |req: &deskkit_render::TextPromptRequest<'_>| {
-                            deskkit_desktop::actions::show_text_input_dialog(
-                                req.owner_hwnd,
-                                req.title,
-                                req.initial_text,
-                                req.confirm_label,
-                                req.dark_mode,
-                            )
-                        };
                         let mut folder_cb = pick_package_folder_dialog_owned;
                         let mut package_file_cb = pick_package_file_dialog;
                         let mut font_file_cb = pick_font_file_dialog;
@@ -3740,6 +3751,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
                                     });
+                                    notifier.push_alarm_results(&mut notifications::AlarmTargets {
+                                        now_ms: current_unix_ms(),
+                                        widgets: &mut widgets,
+                                        persisted: &persisted,
+                                        registry: &registry,
+                                        wasm_host: &wasm_host,
+                                        configs_dir: &configs_dir,
+                                    });
                                     // 卡片與系統匣的文字輸入框（與主迴圈共用）
                                     let dialog_effect =
                                         card_dialogs.poll(&mut card_dialogs::DialogTargets {
@@ -3748,6 +3767,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             scenes: &mut scenes,
                                             configs_dir: &configs_dir,
                                             weather_tx: &weather_tx,
+                                            theme: active_theme,
                                         });
                                     if dialog_effect.config_changed {
                                         manager_link.refresh();
@@ -3819,6 +3839,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     if let Some(request) = menu_effect.manager {
                                         manager_link.request(request);
+                                    }
+                                    if menu_effect.config_changed {
+                                        manager_link.refresh();
                                     }
                                     if let Some(removed) = menu_effect.removed {
                                         manager_link.removed(removed.key());
@@ -4967,6 +4990,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted.manager_window_dip = Some([w, h]);
                                     }
                                     persisted.manager_shelf_size = Some(res.shelf_size);
+                                    shared_settings::apply(
+                                        &res.shared_settings,
+                                        &mut persisted,
+                                        &worker,
+                                    );
                                     persisted
                                         .custom_categories
                                         .clone_from(&res.custom_categories);
@@ -5242,7 +5270,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
                         let mut layout_file_cb = scenes::pick_layout_file;
                         let callbacks = ManagerHostCallbacks {
-                            prompt_text: &mut prompt_cb,
                             pick_package_folder: &mut folder_cb,
                             pick_package_file: &mut package_file_cb,
                             pick_font_file: &mut font_file_cb,
@@ -6579,7 +6606,7 @@ fn manager_entry_for(
                 .find(|(k, ..)| *k == key)
                 .map(|(_, position, total)| in_stack_note(position, total))
         });
-    ManagerWidgetEntry {
+    let mut entry = ManagerWidgetEntry {
         manifest: pkg.manifest.clone(),
         instance_key: key.to_string(),
         instance_index: index,
@@ -6604,7 +6631,9 @@ fn manager_entry_for(
             .effective_category_for(pkg.id(), &pkg.manifest.widget.category)
             .to_string(),
         font_override: env.persisted.widget_fonts.get(key).cloned(),
-    }
+    };
+    shared_settings::add_to(&mut entry, env.persisted);
+    entry
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7187,7 +7216,9 @@ fn execute_host_actions(
                             continue;
                         }
                     }
-                    if launcher_host::handle(widget, action_path, configs_dir) {
+                    if launcher_host::handle(widget, action_path, configs_dir)
+                        || card_dialogs::handle_prompt(widget, action_path)
+                    {
                         continue;
                     }
                     if handle_audio_host_action(widget, action_path) {
@@ -7232,7 +7263,7 @@ fn execute_host_actions(
                         // 下一批遙測就是結果，由小工具自己判斷完成
                         "devices/refresh" => needs_telemetry_refresh = true,
                         "devices/copy-report" => {
-                            let devs = deskkit_telemetry::collect_wireless_batteries();
+                            let devs = deskkit_telemetry::last_wireless_batteries();
                             let report = if devs.is_empty() {
                                 "DeskKit Wireless Device Report: 未偵測到回報電量的無線裝置"
                                     .to_string()
@@ -7397,7 +7428,7 @@ fn run_live_benchmark(
     }
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
 
-    let worker = spawn_telemetry_worker_for_widgets(&widgets);
+    let worker = spawn_telemetry_worker_for_widgets(&widgets, false);
     // 等待背景遙測執行緒完成首拍熱身（PDH / COM / 藍牙裝置列舉初始化），再開始量測穩態待機 CPU 與 Handle 穩定度
     let warmup_end = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < warmup_end {
@@ -7723,7 +7754,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
 
         // 番茄鐘專注結束後的卡片（`FP-34`）
-        if pkg.id() == "com.deskkit.focus" {
+        if pkg.id() == "com.deskkit.timer" {
             notifications::render_pomodoro_finished_preview(
                 &gpu,
                 &mut offscreen,
@@ -7869,27 +7900,31 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         .all()
         .into_iter()
         .enumerate()
-        .map(|(idx, pkg)| ManagerWidgetEntry {
-            manifest: pkg.manifest.clone(),
-            instance_key: pkg.id().to_string(),
-            instance_index: 1,
-            source: pkg.source,
-            enabled: idx % 3 == 0,
-            selected_size: pkg.manifest.widget.default_size,
-            config_values: load_widget_config_dpapi(configs_dir, &pkg.manifest, pkg.id()),
-            status_note: None,
-            load_failed: false,
-            safe_mode_paused: false,
-            card_changed_settings: Vec::new(),
-            content_tag: package_content_tag(pkg),
-            tone_override: None,
-            category_id: deskkit_common::default_category_for(
-                pkg.id(),
-                &pkg.manifest.widget.category,
-                &[],
-            )
-            .to_string(),
-            font_override: None,
+        .map(|(idx, pkg)| {
+            let mut entry = ManagerWidgetEntry {
+                manifest: pkg.manifest.clone(),
+                instance_key: pkg.id().to_string(),
+                instance_index: 1,
+                source: pkg.source,
+                enabled: idx % 3 == 0,
+                selected_size: pkg.manifest.widget.default_size,
+                config_values: load_widget_config_dpapi(configs_dir, &pkg.manifest, pkg.id()),
+                status_note: None,
+                load_failed: false,
+                safe_mode_paused: false,
+                card_changed_settings: Vec::new(),
+                content_tag: package_content_tag(pkg),
+                tone_override: None,
+                category_id: deskkit_common::default_category_for(
+                    pkg.id(),
+                    &pkg.manifest.widget.category,
+                    &[],
+                )
+                .to_string(),
+                font_override: None,
+            };
+            shared_settings::add_to(&mut entry, &PersistedLayout::default());
+            entry
         })
         .collect();
     ManagerCenterInput {
@@ -9740,7 +9775,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         (
             "opened_740",
-            opened("focus", Some("pomodoro"), in_window(740.0, 1000.0)),
+            opened("timer", Some("pomodoro"), in_window(740.0, 1000.0)),
         ),
         (
             "opened_1600",
@@ -10630,6 +10665,7 @@ fn feed_preview_samples(
                 percent: 78,
                 charging: false,
                 protocol: "HID++".to_string(),
+                details: None,
             },
             WirelessDeviceBattery {
                 name: "Keychron K3 Pro".to_string(),
@@ -10637,13 +10673,15 @@ fn feed_preview_samples(
                 percent: 54,
                 charging: true,
                 protocol: "Bluetooth".to_string(),
+                details: None,
             },
             WirelessDeviceBattery {
                 name: "AirPods Pro".to_string(),
                 kind: WirelessDeviceKind::Headset,
-                percent: 12,
+                percent: 64,
                 charging: false,
                 protocol: "BLE".to_string(),
+                details: Some(thumbnails::demo_earbuds()),
             },
         ]);
     }

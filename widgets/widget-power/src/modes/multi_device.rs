@@ -321,27 +321,27 @@ fn tall_bars(data: &PowerData, devices: &[Device]) -> Card {
     };
     let blocks = shown.iter().map(|dev| {
         // 電量偏低的本機寫還能用多久，紅色已經表示偏低
-        let status = data
-            .low_remaining(dev)
-            .unwrap_or_else(|| data.state(dev).to_string());
-        column(
-            0.0,
-            vec![
-                row(
-                    6.0,
-                    vec![icon(dev.icon, 18), device_name(dev).with_flex_share(1.0)],
-                ),
-                row(
-                    4.0,
-                    vec![
-                        data.percent_node(dev, dev.percent_size(number_size, 76.0)),
-                        UiNode::Spacer,
-                        label(status, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev)),
-                    ],
-                ),
-                data.bar(dev),
-            ],
-        )
+        let status = data.low_remaining(dev).unwrap_or_else(|| data.state(dev));
+        let mut block = vec![
+            row(
+                6.0,
+                vec![icon(dev.icon, 18), device_name(dev).with_flex_share(1.0)],
+            ),
+            row(
+                4.0,
+                vec![
+                    data.percent_node(dev, dev.percent_size(number_size, 76.0)),
+                    UiNode::Spacer,
+                    label(status, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev)),
+                ],
+            ),
+            data.bar(dev),
+        ];
+        block.extend(
+            dev.parts_line(128.0)
+                .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
+        );
+        column(0.0, block)
     });
     stacked_blocks(
         Card::new(0.0).fixed(title(data, devices.len(), shown.len())),
@@ -407,9 +407,9 @@ fn tall_ring_grid(data: &PowerData, shown: &[Device], card: Card) -> Card {
     card.space(8.0).fixed(column(2.0, names.collect()))
 }
 
-/// 窄欄裡的一行說明：裝置名稱；電量偏低的本機改寫還能用多久，圖示已經看得出是這台電腦。
+/// 窄欄裡的一行說明：裝置名稱；電量偏低的本機改寫還能用多久，舊讀數改寫時間，圖示已經看得出是哪一種。
 fn brief(data: &PowerData, dev: &Device) -> (String, SemanticColor) {
-    data.low_remaining(dev).map_or_else(
+    data.notice(dev).map_or_else(
         || (dev.name.clone(), SemanticColor::Secondary),
         |text| (text, data.status_color(dev)),
     )
@@ -420,11 +420,18 @@ fn small_list(data: &PowerData, devices: &[Device]) -> Card {
     let shown = &devices[..devices.len().min(2)];
     let names: Vec<Vec<String>> = shown
         .iter()
-        .map(|d| wrap_name_anywhere(&d.name, FONT_SECONDARY_MIN_DIP, 128.0))
+        .map(|d| {
+            if d.age_mins.is_some() {
+                // 下一行要寫時間，名稱只有一行
+                vec![d.name.clone()]
+            } else {
+                wrap_name_anywhere(&d.name, FONT_SECONDARY_MIN_DIP, 128.0)
+            }
+        })
         .collect();
     // 兩台的名稱（或名稱加剩餘時間）都要兩行時，百分比縮小一級才放得下
     let two_lines =
-        |(dev, name): (&Device, &Vec<String>)| name.len() > 1 || data.low_remaining(dev).is_some();
+        |(dev, name): (&Device, &Vec<String>)| name.len() > 1 || data.notice(dev).is_some();
     let percent_size = if shown.iter().zip(&names).all(two_lines) {
         15.0
     } else {
@@ -446,7 +453,7 @@ fn small_list(data: &PowerData, devices: &[Device]) -> Card {
                 .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
         );
         lines.extend(
-            data.low_remaining(dev)
+            data.notice(dev)
                 .map(|text| label(text, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev))),
         );
         card = card.space(1.0).fixed(column(0.0, lines));
@@ -497,20 +504,32 @@ pub(super) fn medium_row(data: &PowerData, dev: &Device, level_dip: f32) -> UiNo
         vec![
             icon(dev.icon, 18),
             label(name, FONT_BODY_MIN_DIP, 500, SemanticColor::Primary).with_flex_share(1.0),
-            data.bar(dev).with_width(44.0),
+            // 舊讀數以時間取代電量條：名稱很長時也看得到
+            dev.age_text().map_or_else(
+                || data.bar(dev).with_width(44.0),
+                |age| label(age, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev)),
+            ),
             percent_column(data, dev, FONT_BODY_MIN_DIP, level_dip),
         ],
     )
 }
 
+/// 兩行清單列的狀態欄最多多寬 (DIP)。
+const ROOMY_STATUS_DIP: f32 = 160.0;
+
 /// 每台兩行的清單列；狀態欄各列等寬，電量條才會一樣長。
 pub(super) fn roomy_rows(data: &PowerData, devices: &[Device]) -> Vec<UiNode> {
     let status_dip = devices
         .iter()
-        .map(|dev| text_width(&data.status(dev), FONT_SECONDARY_MIN_DIP))
+        .map(|dev| {
+            let parts = dev.parts_line(ROOMY_STATUS_DIP);
+            let parts = parts.filter(|_| dev.age_mins.is_none());
+            let text = parts.unwrap_or_else(|| data.status(dev));
+            text_width(&text, FONT_SECONDARY_MIN_DIP)
+        })
         .fold(0.0, f32::max)
         .ceil()
-        .clamp(48.0, 160.0);
+        .clamp(48.0, ROOMY_STATUS_DIP);
     devices
         .iter()
         .map(|dev| roomy_row(data, dev, status_dip + 4.0))
@@ -519,7 +538,7 @@ pub(super) fn roomy_rows(data: &PowerData, devices: &[Device]) -> Vec<UiNode> {
 
 /// 兩行：名稱與百分比、電量條與狀態。
 fn roomy_row(data: &PowerData, dev: &Device, status_dip: f32) -> UiNode {
-    let status = data.status_node(dev, FONT_SECONDARY_MIN_DIP);
+    let status = data.detail_node(dev, ROOMY_STATUS_DIP);
     let first = row(
         8.0,
         vec![
@@ -563,7 +582,7 @@ fn stacked_blocks(card: Card, blocks: Vec<UiNode>) -> Card {
 
 /// 6×4 兩欄清單的一格：名稱、狀態與百分比、電量條。
 pub(super) fn compact_block(data: &PowerData, dev: &Device) -> UiNode {
-    let status = data.status_node(dev, FONT_SECONDARY_MIN_DIP);
+    let status = data.detail_node(dev, 150.0);
     column(
         0.0,
         vec![
@@ -601,6 +620,10 @@ pub(super) fn tile(data: &PowerData, dev: &Device) -> UiNode {
             .collect();
     }
     info.extend(status);
+    info.extend(
+        dev.parts_line(116.0)
+            .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
+    );
     column(
         0.0,
         vec![row(

@@ -197,6 +197,15 @@ pub struct PersistedLayout {
         deserialize_with = "deskkit_common::lenient"
     )]
     pub manager_shelf_size: Option<WidgetSize>,
+    /// 「嘗試讀取未實測的裝置」：允許向沒有公開資料佐證或沒有實測過的無線裝置詢問電量。
+    /// 沒有這個欄位或內容看不懂時一律為 `false`；目前只能直接改設定檔，下次啟動生效。
+    #[serde(default, deserialize_with = "only_true")]
+    pub try_unverified_batteries: bool,
+}
+
+/// 只有明確寫著 `true` 才算開啟；其他內容不讓整份檔案失敗。
+fn only_true<'de, D: serde::Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
+    Ok(deskkit_common::lenient(from)?.unwrap_or(false))
 }
 
 impl Default for PersistedLayout {
@@ -229,6 +238,7 @@ impl Default for PersistedLayout {
             package_migration: None,
             manager_window_dip: None,
             manager_shelf_size: None,
+            try_unverified_batteries: false,
         }
     }
 }
@@ -592,6 +602,34 @@ mod tests {
             parse_and_migrate_layout(&serde_json::to_string(&value).expect("json")).expect("parse");
         assert!(reloaded.locked);
         assert_eq!(reloaded.notes, vec!["保留".to_string()]);
+    }
+
+    #[test]
+    fn unverified_batteries_stay_off_unless_the_file_says_true() {
+        let read = |field: Option<serde_json::Value>| {
+            let mut value = serde_json::to_value(PersistedLayout {
+                locked: true,
+                ..PersistedLayout::default()
+            })
+            .expect("json");
+            let map = value.as_object_mut().expect("object");
+            map.remove("try_unverified_batteries");
+            map.extend(field.map(|v| ("try_unverified_batteries".to_string(), v)));
+            let parsed = parse_and_migrate_layout(&value.to_string()).expect("parse");
+            assert!(parsed.locked, "其餘設定照常讀取");
+            parsed
+        };
+        assert!(!read(None).try_unverified_batteries);
+        for odd in ["\"true\"", "1", "null", "{}", "false"] {
+            let odd = serde_json::from_str(odd).expect("json");
+            assert!(!read(Some(odd)).try_unverified_batteries);
+        }
+        let on = read(Some(true.into()));
+        assert!(on.try_unverified_batteries);
+        let raw = serde_json::to_string(&on).expect("json");
+        assert_eq!(parse_and_migrate_layout(&raw), Some(on));
+        // 結構版本不變：舊版不認得這個欄位時略過（見 `unknown_fields_from_a_newer_build_are_ignored`）
+        assert!(raw.contains("\"schema_version\":3"));
     }
 
     #[test]

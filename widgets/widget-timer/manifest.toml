@@ -1,0 +1,222 @@
+[widget]
+id = "com.deskkit.timer"
+name = "計時"
+version = "0.1.0"
+min_host_version = "0.10.0"
+wit_version = "0.6.0"
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "倒數計時、碼錶與番茄鐘，時間直接在卡片上調"
+author = "DeskKit Official"
+accent_color = "#FF9F0A"
+category = "focus"
+family = "timer"
+variant = "timer"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+notifications = true
+notifications_usage = "倒數或階段結束時提醒你"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+local_time = true
+
+[[config]]
+key = "mode"
+label = "顯示內容"
+type = "choice"
+default = "timer"
+presentation = "tiles"
+menu = true
+
+[[config.options]]
+value = "timer"
+label = "倒數計時"
+picture = "icon:timer"
+
+[[config.options]]
+value = "stopwatch"
+label = "碼錶"
+picture = "icon:stopwatch"
+
+[[config.options]]
+value = "pomodoro"
+label = "番茄鐘"
+picture = "icon:tomato"
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+type = "choice"
+default = "ring_focus"
+presentation = "tiles"
+visible_when = { key = "mode", any_of = ["timer", "pomodoro"] }
+
+[[config.options]]
+value = "ring_focus"
+label = "圓環"
+picture = "timer_ring"
+
+[[config.options]]
+value = "bar_minimal"
+label = "大數字"
+picture = "timer_value"
+
+[[config.options]]
+value = "dashboard"
+label = "專注控制台"
+legacy = true
+
+[[config]]
+key = "presets"
+label = "常用時間（分鐘）"
+description = "用逗號分開，最多 6 個"
+type = "text"
+default = "5,10,15,25,45,60"
+visible_when = { key = "mode", equals = "timer" }
+
+[[config]]
+key = "work_minutes"
+label = "專注（分鐘）"
+type = "number"
+default = "25"
+min = 5
+max = 90
+step = 5
+visible_when = { key = "mode", equals = "pomodoro" }
+
+[[config]]
+key = "short_break_minutes"
+label = "短休息（分鐘）"
+type = "number"
+default = "5"
+min = 1
+max = 30
+step = 1
+visible_when = { key = "mode", equals = "pomodoro" }
+
+[[config]]
+key = "long_break_minutes"
+label = "長休息（分鐘）"
+type = "number"
+default = "15"
+min = 5
+max = 60
+step = 5
+visible_when = { key = "mode", equals = "pomodoro" }
+
+[[config]]
+key = "notify"
+label = "結束時通知"
+type = "bool"
+default = "true"
+visible_when = { key = "mode", any_of = ["timer", "pomodoro"] }
+
+[[config]]
+key = "phase"
+label = "目前階段"
+description = "切換後重新倒數"
+type = "choice"
+default = "work"
+presentation = "dropdown"
+tier = "advanced"
+visible_when = { key = "mode", equals = "pomodoro" }
+
+[[config.options]]
+value = "work"
+label = "專注"
+
+[[config.options]]
+value = "short_break"
+label = "短休息"
+
+[[config.options]]
+value = "long_break"
+label = "長休息"
+
+# 右鍵選單的項目（`menu = true`），依這裡的順序列出
+[[actions]]
+id = "start_pause"
+label = "開始／暫停"
+description = "開始計時；計時中則暫停"
+card_only = true
+menu = true
+
+[[actions]]
+id = "reset"
+label = "重設"
+button_label = "重設"
+description = "停止計時，回到開始前的時間"
+menu = true
+
+[[actions]]
+id = "lap"
+label = "記下時間"
+description = "碼錶計時中，記下目前的時間"
+card_only = true
+menu = true
+visible_when = { key = "mode", equals = "stopwatch" }
+
+[[actions]]
+id = "switch_phase"
+mirrors_setting = "phase"
+label = "跳到下一個階段"
+button_label = "切換"
+description = "在專注、短休息與長休息之間依序切換"
+menu = true
+visible_when = { key = "mode", equals = "pomodoro" }
+
+[[actions]]
+id = "set_time"
+label = "設定時間…"
+button_label = "設定"
+description = "輸入 25、3:30 或 1:30:00，可以精確到秒"
+menu = true
+prompt_text = true
+prompt_title = "設定時間"
+prompt_placeholder = "例如 25、3:30 或 1:30:00"
+prompt_confirm = "設定"
+prompt_kind = "duration"
+visible_when = { key = "mode", equals = "timer" }
+
+# 卡片上的「−」「＋」：待命時改的是這個階段的長度，管理中心會提示已在卡片上改過
+
+[[actions]]
+id = "work_less"
+mirrors_setting = "work_minutes"
+label = "縮短專注時間"
+card_only = true
+
+[[actions]]
+id = "work_more"
+mirrors_setting = "work_minutes"
+label = "加長專注時間"
+card_only = true
+
+[[actions]]
+id = "short_less"
+mirrors_setting = "short_break_minutes"
+label = "縮短短休息時間"
+card_only = true
+
+[[actions]]
+id = "short_more"
+mirrors_setting = "short_break_minutes"
+label = "加長短休息時間"
+card_only = true
+
+[[actions]]
+id = "long_less"
+mirrors_setting = "long_break_minutes"
+label = "縮短長休息時間"
+card_only = true
+
+[[actions]]
+id = "long_more"
+mirrors_setting = "long_break_minutes"
+label = "加長長休息時間"
+card_only = true

@@ -17,7 +17,12 @@ pub mod wit_guest;
 
 pub use config_memory::ConfigMemory;
 pub use data_wait::{DataWait, NO_DATA_TEXT, UPDATING_TEXT};
-pub use deskkit_common::notify_policy::{ClickAction, Notification, NotifyError, Urgency};
+/// 開啟輸入框的 `deskkit-action://card/prompt` URI（需要 `card.prompt` 權限）。
+pub use deskkit_common::host_actions::card_prompt_uri;
+pub use deskkit_common::notify_policy::{
+    ClickAction, NOTIFY_EVENTS_CONFIG_KEY, Notification, NotifyError, NotifyEvent, NotifyOutcome,
+    Urgency, parse_events as parse_notify_events,
+};
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
@@ -26,7 +31,9 @@ pub use deskkit_common::{
     SystemSnapshot, ThemeMode, UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
     WirelessDeviceKind,
 };
-pub use deskkit_common::{BatteryPrecision, UNKNOWN_PCT, known_pct};
+pub use deskkit_common::{
+    BatteryPart, BatteryPartKind, BatteryPrecision, UNKNOWN_PCT, WirelessBatteryDetails, known_pct,
+};
 /// 字級下限、卡片內距與間距常數（單位 DIP）。
 pub use deskkit_common::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_COMPACT_DIP,
@@ -38,7 +45,7 @@ pub use deskkit_common::{
     GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
     ThermalZone,
 };
-pub use deskkit_common::{ai_providers, launcher, tile_icon};
+pub use deskkit_common::{ai_providers, launcher, tile_icon, time_text};
 pub use refresh::Refresh;
 
 /// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。

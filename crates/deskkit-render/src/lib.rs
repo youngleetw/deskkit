@@ -14,6 +14,7 @@ pub(crate) mod icons;
 pub(crate) mod icons_actions;
 pub(crate) mod icons_metrics;
 pub(crate) mod icons_services;
+pub(crate) mod icons_time;
 pub(crate) mod icons_weather;
 mod ink_blocks;
 pub mod layout;
@@ -43,25 +44,25 @@ pub use manager_center::bench::{
     ManagerBench, ManagerBenchAct, ManagerBenchDrift, ManagerBenchReport,
 };
 pub use manager_center::{
-    AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE,
-    MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
-    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
-    ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult, ManagerConsentView,
-    ManagerDesktopRequest, ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView,
-    ManagerHostCallbacks, ManagerHostEvent, ManagerImportChoice, ManagerImportPrompt,
-    ManagerInstanceAdd, ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView,
-    ManagerPreviewAccounts, ManagerPreviewFocus, ManagerPreviewList, ManagerPreviewOverlay,
-    ManagerPreviewSection, ManagerPreviewThumbnail, ManagerRecoveryNotice, ManagerSceneCommand,
-    ManagerSceneMessage, ManagerSceneRow, ManagerScenesView, ManagerStackEdit, ManagerStackMember,
-    ManagerStackNotice, ManagerStackNoticeKind, ManagerStackUndo, ManagerStackView,
-    ManagerStacksUpdate, ManagerTaskStatus, ManagerTextScaleLayout, ManagerThumbnail,
-    ManagerThumbnailRequest, ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity,
-    ManagerUpdateCommand, ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView,
-    ManagerWidgetEntry, ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW,
-    manager_instance_labels, manager_instance_mode, manager_instance_name,
-    manager_text_scale_layout, manager_thumbnail_requests, render_manager_preview_png_with,
-    show_manager_center,
+    AutostartView, HighContrastPalette, LauncherSheet, MANAGER_FIRST_WIDGET_TAB,
+    MANAGER_FOCUS_APPEARANCE, MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
+    MANAGER_WINDOW_CLASS_NAME, ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice,
+    ManagerAccountOffers, ManagerAccountPage, ManagerAccountState, ManagerAccountStatus,
+    ManagerAccountsView, ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult,
+    ManagerConsentView, ManagerDesktopRequest, ManagerDragCancel, ManagerDragInput,
+    ManagerDragStart, ManagerDragView, ManagerHostCallbacks, ManagerHostEvent, ManagerImportChoice,
+    ManagerImportPrompt, ManagerInstanceAdd, ManagerNotifyRow, ManagerNotifySystem,
+    ManagerNotifyView, ManagerPreviewAccounts, ManagerPreviewFocus, ManagerPreviewList,
+    ManagerPreviewOverlay, ManagerPreviewSection, ManagerPreviewThumbnail, ManagerRecoveryNotice,
+    ManagerSceneCommand, ManagerSceneMessage, ManagerSceneRow, ManagerScenesView, ManagerStackEdit,
+    ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind, ManagerStackUndo,
+    ManagerStackView, ManagerStacksUpdate, ManagerTaskStatus, ManagerTextScaleLayout,
+    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, ManagerUpdateAction,
+    ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress, ManagerUpdateTone,
+    ManagerUpdateView, ManagerWidgetEntry, ManagerWidgetUpdate, OpenSheet, SHARED_FIELD_PREFIX,
+    SheetPoll, SheetRequest, UNDO_REMOVAL_WINDOW, manager_instance_labels, manager_instance_mode,
+    manager_instance_name, manager_text_scale_layout, manager_thumbnail_requests, open_sheet,
+    render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{
     BenchSurface, OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface,

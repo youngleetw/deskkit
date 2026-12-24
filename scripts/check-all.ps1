@@ -46,7 +46,7 @@ if (-not $LayoutAuditOnly) {
         cargo test --workspace
     }
 
-    Invoke-Checked "[4/5] 檢查 SDK 與全部 10 個官方小工具之 WASM 目標相容性..." {
+    Invoke-Checked "[4/5] 檢查 SDK 與全部 13 個官方小工具之 WASM 目標相容性..." {
         cargo check `
             -p deskkit-common `
             -p deskkit-sdk `
@@ -58,7 +58,10 @@ if (-not $LayoutAuditOnly) {
             -p widget-io-network `
             -p widget-power `
             -p widget-time `
+            -p widget-alarm `
             -p widget-focus `
+            -p widget-timer `
+            -p widget-album `
             -p widget-media `
             --target wasm32-unknown-unknown
     }
@@ -73,7 +76,7 @@ if ($SkipLayoutAudit) {
 $auditIds = @(
     "com.deskkit.system-monitor", "com.deskkit.io-network", "com.deskkit.power", "com.deskkit.time",
     "com.deskkit.focus", "com.deskkit.media", "com.deskkit.weather", "com.deskkit.stocks",
-    "com.deskkit.ai-usage", "com.deskkit.launcher"
+    "com.deskkit.ai-usage", "com.deskkit.launcher", "com.deskkit.alarm", "com.deskkit.timer", "com.deskkit.album"
 )
 $packagesDir = Join-Path $targetDir "packages"
 $missing = @($auditIds | Where-Object { -not (Test-Path (Join-Path $packagesDir "$_\widget.cwasm")) })

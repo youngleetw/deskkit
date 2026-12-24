@@ -27,6 +27,7 @@ use super::{
     instance_count_of, persist, reload_and_rebuild, reserved_keys, save_status, scenes,
     smart_stack, stack_desktop, stack_ops, stack_with,
 };
+use crate::card_menu::{self, CardMenu};
 use crate::instances::{RemovedInstance, desktop_name};
 use crate::stack_ops::QueuedStackOp;
 
@@ -45,6 +46,8 @@ pub(super) struct MenuEffect {
     pub manager: Option<ManagerRequest>,
     /// 剛從桌面移除的小工具（管理中心開著時提供「復原」）
     pub removed: Option<RemovedInstance>,
+    /// 小工具的設定改變了：開著的管理中心要重新索取
+    pub config_changed: bool,
 }
 
 /// 除了桌面狀態以外，選單動作會用到的東西。
@@ -61,6 +64,8 @@ struct MenuSession {
     widget_id: String,
     /// 「與…疊成堆疊」的候選，順序同選單
     stack_targets: Vec<String>,
+    /// 小工具自己的動作與設定，順序同選單
+    own: CardMenu,
     /// 「復原…」對應的操作
     undo_op: Option<u64>,
     menu: OpenWidgetMenu,
@@ -174,12 +179,25 @@ fn run_command(
     let MenuSession {
         widget_id,
         stack_targets,
+        own,
         undo_op,
         ..
     } = session;
     let mut effect = MenuEffect::default();
     match command {
         WidgetMenuCommand::Refresh => refresh_now(widget_id, ctx, state, env_),
+        WidgetMenuCommand::Action(i) => {
+            if let Some(action) = own.actions.get(usize::from(i)) {
+                card_menu::run_action(&widget_id, action, ctx, state, env_);
+                effect.config_changed = true;
+            }
+        }
+        WidgetMenuCommand::SetOption(i, k) => {
+            if let Some((key, value)) = own.option(i, k) {
+                effect.config_changed =
+                    card_menu::set_option(&widget_id, key, value, ctx, state, env_);
+            }
+        }
         WidgetMenuCommand::OpenManager => effect.manager = Some(ManagerRequest::Open),
         WidgetMenuCommand::Configure => effect.manager = Some(ManagerRequest::Settings(widget_id)),
         WidgetMenuCommand::ToggleAutoRotate => {
@@ -284,6 +302,7 @@ fn open_menu(
             .iter()
             .any(|k| k == w.id()),
     );
+    let own = CardMenu::of(&w.pkg.manifest, &w.config_values);
     let (entries, stack_targets) = menu_entries(
         state.widgets,
         state.registry,
@@ -291,18 +310,21 @@ fn open_menu(
         configs_dir,
         locked,
         undo_label,
+        &own,
         idx,
     )?;
     let menu = open_widget_context_menu(w.window.hwnd(), entries, x, y)?;
     Some(MenuSession {
         widget_id: w.id().to_string(),
         stack_targets,
+        own,
         undo_op: undo.map(|e| e.op_id),
         menu,
     })
 }
 
 /// 第 `idx` 張卡片的選單項目，以及「與…疊成堆疊」的候選（實例鍵）。
+#[allow(clippy::too_many_arguments)]
 fn menu_entries(
     widgets: &[ActiveWidget],
     registry: &PackageRegistry,
@@ -310,6 +332,7 @@ fn menu_entries(
     configs_dir: &Path,
     locked: bool,
     undo_label: Option<&str>,
+    own: &CardMenu,
     idx: usize,
 ) -> Option<(Vec<WidgetMenuEntry>, Vec<String>)> {
     let w = widgets.get(idx)?;
@@ -358,6 +381,8 @@ fn menu_entries(
     let entries = build_widget_menu_entries(&WidgetMenuSpec {
         widget_name: &name,
         can_refresh: w.pkg.manifest.refresh_action(&w.config_values).is_some(),
+        actions: &own.labels,
+        settings: &own.settings,
         sizes: &widget.sizes,
         current: w.size,
         can_rearrange: !locked,
@@ -552,6 +577,7 @@ mod tests {
             session: Some(MenuSession {
                 widget_id: SECOND.to_string(),
                 stack_targets: Vec::new(),
+                own: CardMenu::default(),
                 undo_op: None,
                 menu: OpenWidgetMenu::resolved(choice),
             }),
@@ -578,6 +604,8 @@ mod tests {
         use WidgetMenuCommand as C;
         let all = [
             C::Resize(WidgetSize::Small2x2),
+            C::Action(0),
+            C::SetOption(0, 0),
             C::Configure,
             C::Duplicate,
             C::RemoveFromDesktop,
@@ -605,6 +633,8 @@ mod tests {
         assert_eq!(
             allowed,
             [
+                C::Action(0),
+                C::SetOption(0, 0),
                 C::Configure,
                 C::Duplicate,
                 C::RemoveFromDesktop,

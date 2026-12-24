@@ -437,7 +437,7 @@ impl RemovedInstance {
 }
 
 /// [`preview_desktop`] 依序放的小工具 `(套件, 模式, 尺寸)`。
-const PREVIEW_ROWS: [(&str, &str, WidgetSize); 23] = [
+const PREVIEW_ROWS: [(&str, &str, WidgetSize); 25] = [
     ("system-monitor", "memory", WidgetSize::Medium4x2),
     ("system-monitor", "gpu", WidgetSize::Medium4x2),
     ("weather", "", WidgetSize::Medium4x2),
@@ -450,7 +450,9 @@ const PREVIEW_ROWS: [(&str, &str, WidgetSize); 23] = [
     ("time", "clock", WidgetSize::Small2x2),
     ("time", "clock", WidgetSize::Medium4x2),
     ("focus", "todo", WidgetSize::Large4x4),
-    ("focus", "pomodoro", WidgetSize::Small2x2),
+    ("timer", "pomodoro", WidgetSize::Small2x2),
+    ("alarm", "", WidgetSize::Medium4x2),
+    ("album", "", WidgetSize::Small2x2),
     ("media", "now-playing", WidgetSize::Medium4x2),
     ("stocks", "", WidgetSize::Large4x4),
     ("system-monitor", "processes", WidgetSize::Medium4x2),

@@ -371,6 +371,16 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 各快照的欄位定義在 `crates/deskkit-common/src/lib.rs`，SDK 已全部重新匯出（`deskkit_sdk::CpuSnapshot` 等）。
 需要保留歷史值畫走勢圖時，可以用 `deskkit_sdk::RingBuffer`。
 
+`wireless_devices` 的每一部裝置除了代表電量 `percent` 與 `charging`，還有選填的細節（0.6 起）。
+沒有回報的項目不會補數字，以這些方法讀取：
+
+| 方法 | WIT 欄位 | 內容 |
+| :--- | :--- | :--- |
+| `part(BatteryPartKind::Left)`、`Right`、`Case` | `left`、`right`、`case` | 左耳、右耳、充電盒各自的電量與是否充電中；整項或其中一個值都可能是 `None` |
+| `age_secs(batch.timestamp_ms)` | `age-secs` | 裝置睡眠或沒有回應時沿用的舊讀數是幾秒前讀到的；目前的讀數為 `None`。請標明時間，不要當成現在的電量 |
+| `charging_unknown()` | `charging-unknown` | `true` 表示來源沒有說明是否充電中，此時 `charging` 為 `false` 但不代表沒有在充電 |
+| `level_text()`、`precision()` | `protocol` 的結尾 | 實測百分比、固定刻度（「約 N%」）或只有低／中／高 |
+
 未知的頻道名稱會讓 `wgt verify` 失敗。
 
 ## 6. 宿主功能
@@ -420,6 +430,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
 | `calendar.accounts` | `calendar/connect`、`calendar/disconnect` | 點擊 | 登入或登出行事曆帳號（憑證依小工具隔離） |
+| `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
@@ -498,6 +509,10 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 `days_in_month`、`weekday_from_days`（0 = 週一）、`parse_date("YYYY-MM-DD")`、`LocalDateTime::day_of_year`、
 `seconds_of_day`。
 
+鬧鐘（`[notifications] style = "alarm"`）只開放給官方小工具：通知會留在畫面上並持續響鈴，宿主把每次的結果以
+`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面，另附下一次時差變動 `host_tz_next=<UNIX ms>;<之後的分鐘數>`。
+其他小工具宣告這個樣式時，manifest 驗證會失敗。
+
 ## 8. `manifest.toml` 完整欄位
 
 ```toml
@@ -565,7 +580,14 @@ mirrors_setting = ""                  # 選填：這個動作只是在卡片上�
 description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
-prompt_title = ""
+prompt_title = ""                     # 輸入框標題；省略時用 label
+prompt_placeholder = ""               # 輸入框空白時的提示字
+prompt_confirm = ""                   # 確認按鈕（最多 6 字；省略時為「確定」）
+prompt_kind = "text"                  # 送出前的檢查：text、duration（25、3:30、1:30:00）、clock（7:30 起床）；
+                                      # 小工具用 deskkit_sdk::time_text 的同一個函式解析
+menu = false                          # true 時列在卡片的右鍵選單（同時最多 6 個，遵守 visible_when）；
+                                      # 帶 prompt_text 的先開輸入框。[[config]] 的 choice 也能寫 menu = true，
+                                      # 會列成子選單、目前的值打勾（最多 2 個）
 refresh = false                       # true 表示這個動作是「立即更新」，右鍵選單也會列出，見第 6 節「立即更新」
 card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
@@ -600,7 +622,7 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
-| 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:wifi` |
+| 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
 只能用在 `type = "text"`，細節寫在 `list`：
@@ -691,7 +713,7 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 4. `match ctx.size` 補上新的尺寸 `Narrow1x2`、`Short2x1`、`Tall2x4`。沒有列在 `sizes` 的尺寸不會收到，可以與最接近的尺寸共用版面。
 5. 重新執行 `wgt build`，再以 `--dry-run` 與 `--audit-layout` 檢查每個尺寸。
 
-0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，以及分類用的語意色 `Coral` 與 `Teal`。
+0.6 新增：固定與限制欄寬（見第 4 節「寬度」），三種卡片尺寸 `1x2`、`2x1`、`2x4`，分類用的語意色 `Coral` 與 `Teal`，以及無線裝置的左右耳、充電盒、舊讀數時間與充電未知（見第 5 節 `wireless_devices`）。
 
 安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
 以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。按鈕為左「取消」、右「安裝」，預設按鈕是「取消」（Enter 與 Esc 都是取消），

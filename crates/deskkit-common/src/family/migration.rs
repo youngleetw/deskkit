@@ -1,4 +1,4 @@
-//! 舊 22 套件 → 新 10 套件的無損遷移：[`LEGACY_MIGRATION_MAP`] 對照表與純函數遷移計畫。
+//! 舊 22 套件 → 新套件的無損遷移：[`LEGACY_MIGRATION_MAP`] 對照表與純函數遷移計畫。
 //!
 //! # 契約
 //! - **版面與設定一起遷移**：[`migrate_instances`] 同時改寫實例鍵與該實例的設定（寫入
@@ -9,6 +9,10 @@
 //! - **冪等**：輸出再遷移一次不會有任何變動。
 //! - ID 未改變的套件（`weather`／`stocks`／`ai-usage`／`launcher`）、第三方套件與無法解析的鍵
 //!   一律原樣保留，不重新編號、不加設定。
+//!
+//! # 從仍在使用的套件分出去的模式
+//! [`MODE_SPLITS`] 是另一張表：只搬目前設為該模式的實例（呼叫端以 `splits` 指明），來源套件繼續使用，
+//! 其餘實例與以套件 ID 記錄的資料都不受影響。
 //!
 //! # 停用中的實例：[`MigrationPlan::retained`]
 //! 宿主啟動時會刪除「不在啟用清單中的 `#n`」的設定、資料與外觀。舊套件的主實例停用時沒有後綴，
@@ -111,6 +115,146 @@ impl LegacyPackage {
             .values
             .insert(MODE_CONFIG_KEY.to_string(), self.mode.to_string());
     }
+}
+
+/// 從仍在使用的套件分出去的一個模式：目前設為 `when_mode` 的實例搬到新套件，其餘留在原處。
+///
+/// 與 [`LEGACY_MIGRATION_MAP`] 分開：來源套件沒有被取代，以套件 ID 記錄的資料（類別、通知開關、
+/// 移除清單）是**複製**而不是搬移，帳號憑證不動。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeSplit {
+    /// 來源套件 ID（仍在使用）
+    pub from_package: &'static str,
+    /// 要搬走的模式
+    pub when_mode: &'static str,
+    /// 新套件 ID
+    pub to_package: &'static str,
+    /// 在新套件中的模式
+    pub new_mode: &'static str,
+    /// 來源套件的預設尺寸（用途同 [`LegacyPackage::legacy_size`]）
+    pub legacy_size: WidgetSize,
+    /// 新套件沒有的設定鍵：不帶走
+    pub dropped_keys: &'static [&'static str],
+}
+
+impl ModeSplit {
+    /// 把來源套件的一份設定改寫成新套件的格式。可重複呼叫。
+    pub fn migrate_config(&self, config: &mut StoredConfig) {
+        for key in self.dropped_keys {
+            config.values.remove(*key);
+            config.user_set.remove(*key);
+        }
+        config
+            .values
+            .insert(MODE_CONFIG_KEY.to_string(), self.new_mode.to_string());
+    }
+}
+
+/// 分出去的模式：番茄鐘由「專注與待辦」搬到「計時」。
+pub const MODE_SPLITS: &[ModeSplit] = &[ModeSplit {
+    from_package: "com.deskkit.focus",
+    when_mode: "pomodoro",
+    to_package: "com.deskkit.timer",
+    new_mode: "pomodoro",
+    legacy_size: WidgetSize::Medium4x2,
+    dropped_keys: &[
+        "todo_layout",
+        "google_client_id",
+        "google_client_secret",
+        "ms_client_id",
+        "apple_id",
+        "apple_app_password",
+        "notes_raw",
+        "todo_state",
+        "todo_account_state",
+    ],
+}];
+
+/// 這個實例所屬的套件有模式分出去時的規則（不論實例目前是哪一個模式）；不合法的鍵回傳 `None`。
+#[must_use]
+pub fn split_source(key: &str) -> Option<&'static ModeSplit> {
+    InstanceKey::parse(key)?;
+    let package = package_of(key);
+    MODE_SPLITS
+        .iter()
+        .find(|split| split.from_package == package)
+}
+
+/// 目前模式為 `mode` 的實例要搬到哪裡；沒有記錄模式的實例是來源套件的第一個模式，不搬。
+#[must_use]
+pub fn mode_split(key: &str, mode: Option<&str>) -> Option<&'static ModeSplit> {
+    split_source(key).filter(|split| mode == Some(split.when_mode))
+}
+
+/// 一個實例換鍵的依據。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRule {
+    /// 舊套件整併
+    Legacy(&'static LegacyPackage),
+    /// 模式分出去成為新套件
+    Split(&'static ModeSplit),
+}
+
+impl KeyRule {
+    /// `key` 已確定要換鍵（在計畫或日誌裡）時的依據。
+    #[must_use]
+    pub fn of_moved(key: &str) -> Option<Self> {
+        renamed_legacy(key)
+            .map(Self::Legacy)
+            .or_else(|| split_source(key).map(Self::Split))
+    }
+
+    /// 設定為 `mode` 的實例是否要換鍵。
+    #[must_use]
+    pub fn for_mode(key: &str, mode: Option<&str>) -> Option<Self> {
+        renamed_legacy(key)
+            .map(Self::Legacy)
+            .or_else(|| mode_split(key, mode).map(Self::Split))
+    }
+
+    /// 新套件 ID。
+    #[must_use]
+    pub const fn package_id(self) -> &'static str {
+        match self {
+            Self::Legacy(legacy) => legacy.package_id,
+            Self::Split(split) => split.to_package,
+        }
+    }
+
+    /// 新套件中的模式。
+    #[must_use]
+    pub const fn mode(self) -> &'static str {
+        match self {
+            Self::Legacy(legacy) => legacy.mode,
+            Self::Split(split) => split.new_mode,
+        }
+    }
+
+    /// 沒有記錄尺寸的實例原本顯示的尺寸。
+    #[must_use]
+    pub const fn legacy_size(self) -> WidgetSize {
+        match self {
+            Self::Legacy(legacy) => legacy.legacy_size,
+            Self::Split(split) => split.legacy_size,
+        }
+    }
+
+    /// 把設定改寫成新套件的格式。
+    pub fn migrate_config(self, config: &mut StoredConfig) {
+        match self {
+            Self::Legacy(legacy) => legacy.migrate_config(config),
+            Self::Split(split) => split.migrate_config(config),
+        }
+    }
+}
+
+/// 分出去的模式的一個實例要怎麼處理（由宿主依設定與情境的內容判斷）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitScope {
+    /// 桌面上的就是要搬走的模式：整個實例搬到新鍵
+    Moved,
+    /// 桌面上的留在原處，只有情境裡用到要搬走的模式：情境改用新鍵，資料複製一份
+    ScenesOnly,
 }
 
 /// 一份設定檔的內容（磁碟上的原始值，機密可維持加密）。
@@ -261,7 +405,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     LegacyPackage {
         legacy_id: "com.deskkit.pomodoro",
         legacy_size: WidgetSize::Medium4x2,
-        package_id: "com.deskkit.focus",
+        package_id: "com.deskkit.timer",
         mode: "pomodoro",
         legacy_variant: "pomodoro",
         renamed_keys: &[],
@@ -357,8 +501,10 @@ pub struct KeyMigration {
     pub old_key: String,
     /// 新實例鍵
     pub new_key: String,
-    /// 舊套件的對照（以 [`LegacyPackage::migrate_config`] 改寫這個實例的設定）
-    pub legacy: &'static LegacyPackage,
+    /// 換鍵的依據（以 [`KeyRule::migrate_config`] 改寫這個實例的設定）
+    pub rule: KeyRule,
+    /// 舊鍵留在版面上、只有情境改用新鍵（見 [`SplitScope::ScenesOnly`]）
+    pub scenes_only: bool,
 }
 
 /// 遷移計畫：哪些實例鍵要換成什麼（不含未變動的鍵）。
@@ -388,6 +534,13 @@ impl MigrationPlan {
         self.entries.iter().find(|entry| entry.old_key == key)
     }
 
+    /// 只含版面也要換鍵的項目（不含只有情境換鍵的）。
+    pub fn for_layout(&self) -> Self {
+        let mut plan = self.clone();
+        plan.entries.retain(|entry| !entry.scenes_only);
+        plan
+    }
+
     /// 遷移後的實例鍵；不需變動的鍵原樣回傳。
     #[must_use]
     pub fn new_key<'a>(&'a self, key: &'a str) -> &'a str {
@@ -400,7 +553,14 @@ impl MigrationPlan {
 /// `enabled` 為啟用清單（順序決定誰優先取得無後綴的鍵）；`others` 為其餘仍有版面或設定資料的
 /// 實例鍵（停用中、情境使用中…），順序不影響結果。**所有**仍在使用的鍵都必須傳入，
 /// 計畫才能保證不與它們衝突。
-pub fn plan_instance_migration(enabled: &[String], others: &[String]) -> MigrationPlan {
+///
+/// `splits` 為要依 [`MODE_SPLITS`] 處理的實例；它們的舊鍵仍然佔位（來源套件還在使用，不可在這次分給
+/// 別的實例）。
+pub fn plan_instance_migration(
+    enabled: &[String],
+    others: &[String],
+    splits: &BTreeMap<String, SplitScope>,
+) -> MigrationPlan {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut ordered: Vec<&str> = enabled
         .iter()
@@ -434,29 +594,46 @@ pub fn plan_instance_migration(enabled: &[String], others: &[String]) -> Migrati
             }
         }
     }
-    for key in &ordered {
-        let Some(legacy) = renamed_legacy(key) else {
-            continue;
+    let scope_of = |key: &str| splits.get(key).filter(|_| split_source(key).is_some());
+    // 只有情境用到的副本最後分配：桌面上的優先取得無後綴的鍵
+    let copies = |key: &&&str| scope_of(key) == Some(&SplitScope::ScenesOnly);
+    let (last, first): (Vec<&&str>, Vec<&&str>) = ordered.iter().partition(copies);
+    for key in first.into_iter().chain(last) {
+        let scope = scope_of(key);
+        let rule = match (renamed_legacy(key), scope) {
+            (Some(legacy), _) => KeyRule::Legacy(legacy),
+            (None, Some(_)) => match split_source(key) {
+                Some(split) => KeyRule::Split(split),
+                None => continue,
+            },
+            (None, None) => continue,
         };
-        let taken = used.entry(legacy.package_id).or_default();
+        let package_id = rule.package_id();
+        let taken = used.entry(package_id).or_default();
         let index = if taken.contains(&1) {
             next_free_index(taken.iter().copied())
         } else {
             Some(1)
         };
-        let Some(new_key) = index.and_then(|n| InstanceKey::new(legacy.package_id, n)) else {
+        let Some(new_key) = index.and_then(|n| InstanceKey::new(package_id, n)) else {
             plan.unallocated.push((*key).to_string());
             continue;
         };
         taken.insert(new_key.index());
+        let scenes_only = scope == Some(&SplitScope::ScenesOnly);
         // 停用的舊主實例原本不會被清除；停用的舊 `#n` 則是已移除、等待清除的實例
-        if !new_key.is_primary() && package_of(key) == *key && !enabled.iter().any(|e| e == key) {
+        if !new_key.is_primary()
+            && !scenes_only
+            && package_of(key) == *key
+            && !enabled.iter().any(|e| e == key)
+        {
             plan.retained.push(new_key.to_string());
         }
         plan.entries.push(KeyMigration {
             old_key: (*key).to_string(),
             new_key: new_key.to_string(),
-            legacy,
+            rule,
+            scenes_only,
         });
     }
     plan
@@ -502,14 +679,25 @@ pub fn migrate_instances<L>(
             .map(|item| item.instance_key.clone())
             .collect()
     };
-    let plan = plan_instance_migration(&keys(true), &keys(false));
+    let splits = instances
+        .iter()
+        .filter(|item| {
+            let mode = item
+                .config
+                .as_ref()
+                .and_then(|c| c.values.get(MODE_CONFIG_KEY));
+            mode_split(&item.instance_key, mode.map(String::as_str)).is_some()
+        })
+        .map(|item| (item.instance_key.clone(), SplitScope::Moved))
+        .collect();
+    let plan = plan_instance_migration(&keys(true), &keys(false), &splits);
     let migrated = instances
         .into_iter()
         .map(|mut item| {
             if let Some(entry) = plan.entry(&item.instance_key) {
                 item.instance_key.clone_from(&entry.new_key);
                 entry
-                    .legacy
+                    .rule
                     .migrate_config(item.config.get_or_insert_default());
             }
             item
@@ -600,6 +788,21 @@ pub fn migrate_package_notifications(
     out
 }
 
+/// 有實例依 [`MODE_SPLITS`] 搬走時，把來源套件的設定（類別、通知開關…）複製給新套件；
+/// 新套件已有設定時沿用，來源套件的不動。`moved` 為搬走的舊實例鍵。
+pub fn copy_split_records<'k, T: Clone>(
+    by_package: &mut BTreeMap<String, T>,
+    moved: impl IntoIterator<Item = &'k str>,
+) {
+    for split in moved.into_iter().filter_map(split_source) {
+        if let Some(value) = by_package.get(split.from_package).cloned() {
+            by_package
+                .entry(split.to_package.to_string())
+                .or_insert(value);
+        }
+    }
+}
+
 /// 去掉已改名的舊套件，其餘項目原樣保留。
 fn without_renamed<T: Clone>(by_package: &BTreeMap<String, T>) -> BTreeMap<String, T> {
     by_package
@@ -640,7 +843,7 @@ pub fn resolve_instance_key(key: &str) -> Option<(&'static WidgetFamily, &'stati
 /// 規則：
 /// - 兩者皆空＝未宣告（向後相容），直接通過；
 /// - 僅宣告其一 → 錯誤（必須成對出現；[`WidgetManifest::validate`] 亦會先擋下）；
-/// - 家族 ID 必須是 10 個官方家族之一或後備家族 `other`；
+/// - 家族 ID 必須是官方家族之一或後備家族 `other`；
 /// - 官方套件的家族必須與註冊表一致，款式必須是該套件的模式之一；
 ///   尚未退役的舊套件則必須宣告它原本的款式（零漂移）；
 /// - 第三方套件（非內建）可歸入 `other`，款式 ID 為任意合法 ID 字串
@@ -659,17 +862,22 @@ pub fn check_manifest_family(manifest: &WidgetManifest) -> Result<(), String> {
     }
     if family_id != FAMILY_OTHER.id && family_by_id(family_id).is_none() {
         return Err(format!(
-            "未知的家族 ID '{family_id}'：必須是 10 個官方家族之一，或後備家族 '{}'",
+            "未知的家族 ID '{family_id}'：必須是官方家族之一，或後備家族 '{}'",
             FAMILY_OTHER.id
         ));
     }
     let package_id = manifest.widget.id.as_str();
     if let Some((family, _)) = family_of_package(package_id) {
         let mut allowed: Vec<&str> = modes_of_package(package_id).map(|mode| mode.id).collect();
+        let mut families = vec![family.id];
         if let Some(legacy) = legacy_package(package_id) {
             allowed.push(legacy.legacy_variant);
+            // 番茄鐘的舊套件宣告的是當時的家族「專注與待辦」
+            if legacy.mode == "pomodoro" {
+                families.push("focus-tasks");
+            }
         }
-        if family_id != family.id || !allowed.contains(&variant_id) {
+        if !families.contains(&family_id) || !allowed.contains(&variant_id) {
             return Err(format!(
                 "內建套件 '{package_id}' 宣告的家族／款式（{family_id}/{variant_id}）與註冊表（{}/{}）不一致",
                 family.id,
@@ -817,10 +1025,16 @@ mod tests {
             }
             checked.insert(id.to_string());
             let find = |key: &str| manifest.config.iter().find(|f| f.key == key);
-            let mode = find(MODE_CONFIG_KEY).expect("mode field");
-            let declared: Vec<&str> = mode.options.iter().map(|o| o.value.as_str()).collect();
             let expected: Vec<&str> = modes_of_package(id).map(|m| m.id).collect();
-            assert_eq!(declared, expected, "{id} modes");
+            match find(MODE_CONFIG_KEY) {
+                Some(mode) => {
+                    let declared: Vec<&str> =
+                        mode.options.iter().map(|o| o.value.as_str()).collect();
+                    assert_eq!(declared, expected, "{id} modes");
+                }
+                // 只有一種內容的套件不必讓使用者選
+                None => assert_eq!(expected.len(), 1, "{id} modes"),
+            }
             for legacy in members {
                 for old in legacy_manifest_fields(legacy.legacy_id) {
                     let key = legacy.new_config_key(&old.key);
@@ -854,7 +1068,7 @@ mod tests {
             .filter(|f| renamed_members(f.package_id).next().is_some())
             .map(|f| f.package_id.to_string())
             .collect();
-        assert_eq!(expected.len(), 6);
+        assert_eq!(expected.len(), 7);
         assert_eq!(checked, expected);
     }
 
@@ -958,7 +1172,7 @@ mod tests {
             let new = if launch == 1 {
                 plan.retained.clone()
             } else {
-                let again = plan_instance_migration(&enabled, &retained);
+                let again = plan_instance_migration(&enabled, &retained, &BTreeMap::new());
                 assert!(again.is_noop());
                 again.retained
             };
@@ -978,7 +1192,8 @@ mod tests {
 
     #[test]
     fn 停用中的實例取得主鍵時不需要保留清單() {
-        let plan = plan_instance_migration(&[], &strings(&["com.deskkit.calendar"]));
+        let plan =
+            plan_instance_migration(&[], &strings(&["com.deskkit.calendar"]), &BTreeMap::new());
         assert_eq!(plan.entries[0].new_key, "com.deskkit.time");
         assert_eq!(plan.retained.len(), 0);
     }
@@ -1033,16 +1248,17 @@ mod tests {
         ]);
         let after = migrate_package_notifications(&before);
         let expected = owned(&[
-            ("com.deskkit.focus", false),
+            ("com.deskkit.timer", false),
+            ("com.deskkit.focus", true),
             ("com.deskkit.time", true),
             ("com.other.x", false),
         ]);
         assert_eq!(after, expected);
         assert_eq!(migrate_package_notifications(&after), after);
         // 整合套件已有的開關不被取代
-        let decided = owned(&[("com.deskkit.focus", true), ("com.deskkit.pomodoro", false)]);
+        let decided = owned(&[("com.deskkit.timer", true), ("com.deskkit.pomodoro", false)]);
         assert_eq!(
-            migrate_package_notifications(&decided).get("com.deskkit.focus"),
+            migrate_package_notifications(&decided).get("com.deskkit.timer"),
             Some(&true)
         );
     }
@@ -1113,7 +1329,7 @@ mod tests {
             ("com.deskkit.countdown", "com.deskkit.time", "countdown"),
             ("com.deskkit.time-progress", "com.deskkit.time", "progress"),
             ("com.deskkit.notes-todo", "com.deskkit.focus", "todo"),
-            ("com.deskkit.pomodoro", "com.deskkit.focus", "pomodoro"),
+            ("com.deskkit.pomodoro", "com.deskkit.timer", "pomodoro"),
             (
                 "com.deskkit.media-player",
                 "com.deskkit.media",
@@ -1136,9 +1352,12 @@ mod tests {
             let variant = variant_by_id(mode).expect("模式必存在於註冊表");
             assert_eq!(variant.package_id, package_id, "{legacy_id}");
         }
-        // 每個模式恰好有一個來源
+        // 除了這幾個沒有舊套件的新模式，每個模式恰好有一個來源
+        let new_modes = ["alarm", "timer", "stopwatch", "album"];
         let modes: BTreeSet<&str> = LEGACY_MIGRATION_MAP.iter().map(|l| l.mode).collect();
-        assert_eq!(modes.len(), VARIANTS.len());
+        assert_eq!(modes.len(), expected.len());
+        assert!(new_modes.iter().all(|mode| !modes.contains(mode)));
+        assert_eq!(modes.len() + new_modes.len(), VARIANTS.len());
     }
 
     #[test]
@@ -1242,8 +1461,11 @@ mod tests {
         ]);
         let mut backward = forward.clone();
         backward.reverse();
-        let plan = plan_instance_migration(&enabled, &forward);
-        assert_eq!(plan, plan_instance_migration(&enabled, &backward));
+        let plan = plan_instance_migration(&enabled, &forward, &BTreeMap::new());
+        assert_eq!(
+            plan,
+            plan_instance_migration(&enabled, &backward, &BTreeMap::new())
+        );
         let news: Vec<(&str, &str)> = plan
             .entries
             .iter()
@@ -1293,7 +1515,7 @@ mod tests {
             .map(|key| key.to_string())
             .collect();
         enabled.push("com.deskkit.battery".to_string());
-        let plan = plan_instance_migration(&enabled, &[]);
+        let plan = plan_instance_migration(&enabled, &[], &BTreeMap::new());
         assert!(plan.is_noop());
         assert_eq!(plan.unallocated, strings(&["com.deskkit.battery"]));
     }
@@ -1332,6 +1554,7 @@ mod tests {
                 preferred_interval_ms: 1000,
                 local_time: false,
             },
+            notifications: None,
             config: Vec::new(),
             actions: Vec::new(),
         }
@@ -1487,7 +1710,7 @@ mod tests {
 
     #[test]
     fn 向後相容_家族清單完整性() {
-        // FAMILIES 的 10 個 ID 皆可通过 family_by_id 找回（注册表自洽）
+        // FAMILIES 的每個 ID 皆可通过 family_by_id 找回（注册表自洽）
         for family in FAMILIES {
             assert_eq!(
                 family_by_id(family.id).map(|found| found.id),
