@@ -38,7 +38,7 @@
 | `BW-02` | **網路狀態（網速 / 介面 / 延遲）** | `com.deskkit.network-status` | **P0** | Phase 0–1 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-03` | **磁碟儲存與讀寫 I/O** | `com.deskkit.storage` | **P0** | Phase 1 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-04a` | **本機電池與電源狀態** | `com.deskkit.battery` | **P0** | Phase 1 | `2×2`, `4×2` | 否 | `[ ]` |
-| `BW-04b` | **無線週邊裝置電量（HID++ / 2.4G / 藍牙 / 控制器）** | `com.deskkit.wireless-batteries` | **P1** | Phase 2 | `2×2`, `4×2` | 否 | `[x]` |
+| `BW-04b` | **無線週邊裝置電量（HID++ / 2.4G / 藍牙 / 控制器）** | `com.deskkit.wireless-batteries` | **P1** | Phase 2 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-05` | **時鐘 / 世界時鐘** | `com.deskkit.clock` | **P0** | Phase 1 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-06` | **媒體正在播放（Now Playing）** | `com.deskkit.media-player` | **P1** | Phase 2 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-07` | **天氣（即時 & 預報）** | `com.deskkit.weather` | **P1** | Phase 2 | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 否 | `[ ]` |
@@ -110,6 +110,7 @@
     - **採集與省電策略**：於獨立 `TelemetryWorker` 背景執行緒每 **60 秒**低頻輪詢，並於系統喚醒（`WM_POWERBROADCAST`）或 USB/藍牙裝置熱插拔（`WM_DEVICECHANGE`）時即時刷新；未提供電池報告的私有接收器誠實標示「不支援」絕不估算造假。
     - **macOS 簡約視覺呈現**：2×2 / 4×2 圓環清單顯示各裝置電量百分比，低電量（`<= 15%`）切 `Danger` 紅框警示、充電中顯示 `⚡` 圖示，裝置篩選與隱藏清單收容於系統匣管理中心。
 - **確認項目**：`[x]` 已將 `Wireless-Device-Battery-Monitor` 規格納入 `BW-04b` 未來開發規劃
+- **實際支援範圍（2026-12-24 檢查程式碼）**：已接上的來源只有藍牙（Windows 提供的單一電量）、XInput 手把（四段）、標準 HID 電池頁（`0x85`）與雷柏 2.4G。Logitech HID++、Razer、SteelSeries、Corsair、HyperX、DualSense 只有封包解碼與單元測試，**沒有送出查詢**，2.4G 連線時讀不到；AirPods／Beats 的左右耳與充電盒（BLE 廣播）尚未實作。
 
 ---
 
