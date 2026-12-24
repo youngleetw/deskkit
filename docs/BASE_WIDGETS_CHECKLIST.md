@@ -115,6 +115,8 @@
   - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT／V30 系列滑鼠（第一代的 `BB` 與第二代的 `07` 報告）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
   - 預設關閉（「嘗試讀取未實測的裝置」；在「電力與裝置」的設定頁，適用於所有裝置電量小工具，切換後立即生效；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、較舊的 Flydigi（04B4:2412）、Keychron Nape Pro、雷柏 MT760／MT760 NL／VT7 ULTRA NL、VT3SE 系列、V500 Pro 鍵盤，與只有型號清單的雷柏機種。
   - 雷柏 VT9 Pro 接收器（24AE:185A）**只聽不問**：公開專案記載反覆以控制管道讀取輸入報告會讓同系列滑鼠卡死，所以對 185A、1200、4400、1231、4431、1601 不送任何查詢，也不讀 feature 或標準電量欄位，開關打開也一樣（`ListenOnly` 與測試 `nothing_can_be_sent_to_the_listening_series`）。只以唯讀方式開啟 `FF00:0002`、輸入長度剛好 7 的集合，首次最多聽 5 秒，收不到就維持沒有讀數；記錄檔在狀態改變時各寫一行（讀到／沒有收到報告／收到但不能採用），不含報告內容。實機尚未驗證。
+  - 第二輪新增（全部尚未實機驗證）：ZOWIE、WLMouse、Glorious、Pulsar 的 Sonix 接收器、達爾優、CHERRY、ATK／VXE／VGN、ATK N9 耳機（虛擬序列埠，獨占開啟，被占用就略過）、Darmoshark、WAIZOWL。Glorious 第二代無線（093A）只聽不問、預設開啟；其餘查詢都在上面的開關之後。ZOWIE 只送兩個固定的讀取請求；Pulsar 5402 等接收器絕不送 Compx 請求，前一個請求沒有答案之前不送第二個。
+  - 能送出的報告以允許清單限制：`crates/deskkit-battery/src/allowed_frames.txt` 逐協定列出，測試以多種回覆推動每一部列出的裝置並逐一核對；另有測試確認整份對照表沒有一個集合會同時被當成兩種產品來問。
   - 沒有回應的處理：睡眠、關機或沒有回應的裝置不會停用，間隔由 1 分鐘逐步拉長到 30 分鐘；答非所問，或顯示醒著卻沒有電量，連續 3 次才停用到重新插拔。
   - 系統來源：藍牙電量屬性、XInput（四段）、標準 HID 電量欄位（usage page 06、0D、85）。
   - 不支援：需要切換接收器模式的 Razer Barracuda／BlackShark V3 等、需要獨占序列埠的 INZONE H7／H9、必須即時逐段確認的 Bytech「Wireless 8K」接收器，以及多款產品共用識別碼又沒有名稱可分辨的裝置。
