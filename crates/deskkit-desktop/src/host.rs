@@ -131,6 +131,14 @@ pub fn client_area_animations_enabled() -> bool {
     !ok || enabled.as_bool()
 }
 
+/// 目前的工作階段是否為遠端桌面（畫面要經過網路傳送，裝飾動態應省略）。
+#[must_use]
+pub fn is_remote_session() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    // SAFETY: `GetSystemMetrics` 沒有指標參數，只讀取系統狀態。
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
 thread_local! {
     /// 讀取系統偏好用的 `UISettings`（每個執行緒建立一次重複使用，不在每次通知時重建 WinRT 物件）
     static UI_SETTINGS: Option<windows::UI::ViewManagement::UISettings> =

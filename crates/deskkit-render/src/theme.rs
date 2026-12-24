@@ -69,6 +69,15 @@ const HUES_TINTED: HueSet = [
     rgb(0.700, 0.700, 0.710),
 ];
 
+/// 漲跌、狀態文字的顏色：桌布讓顏色看不清楚時，數字改用一般字色，只有 ▲▼ 留著顏色。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusInk {
+    /// 整段文字
+    pub figure: ColorRgba,
+    /// 開頭的 ▲▼
+    pub glyph: ColorRgba,
+}
+
 /// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ThemePalette {
@@ -125,6 +134,8 @@ pub(crate) struct ThemePalette {
     pub clear: f32,
     /// 走勢圖輔助線；`None` 時由分隔線推算
     pub chart_grid: Option<ColorRgba>,
+    /// 通透卡片上成功、警告、危險文字的顏色；`None` 時由 [`Self::resolve_text_semantic`] 推算
+    pub status: Option<[StatusInk; 3]>,
     /// 小圓鈕等浮起元件底下的影子顏色（不透明度由各元件決定）
     pub shade: ColorRgba,
 }
@@ -138,6 +149,7 @@ impl ThemePalette {
 
     /// 依主題模式與選配桌布主色調（供 `ThemeMode::Tinted` 動態取色）產出調色盤。
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub(crate) const fn for_mode_with_tint(
         mode: ThemeMode,
         wallpaper_tint: Option<ColorRgba>,
@@ -173,6 +185,7 @@ impl ThemePalette {
                 high_contrast: false,
                 clear: 0.0,
                 chart_grid: None,
+                status: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             },
             ThemeMode::Dark => Self {
@@ -208,6 +221,7 @@ impl ThemePalette {
                 high_contrast: false,
                 clear: 0.0,
                 chart_grid: None,
+                status: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             },
             ThemeMode::Tinted => {
@@ -243,6 +257,7 @@ impl ThemePalette {
                     high_contrast: false,
                     clear: 0.0,
                     chart_grid: None,
+                    status: None,
                     shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
                 }
             }
@@ -293,6 +308,7 @@ impl ThemePalette {
             high_contrast: true,
             clear: 0.0,
             chart_grid: None,
+            status: None,
             shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
         }
     }
@@ -316,6 +332,17 @@ impl ThemePalette {
         }
     }
 
+    /// 通透卡片上這個顏色的文字怎麼畫；其他卡片與顏色為 `None`。
+    pub(crate) fn status_ink(self, semantic: SemanticColor) -> Option<StatusInk> {
+        let at = match semantic {
+            SemanticColor::Success => 0,
+            SemanticColor::Warning => 1,
+            SemanticColor::Danger => 2,
+            _ => return None,
+        };
+        self.status.map(|all| all[at])
+    }
+
     /// 語意色用於「文字」時的實際色彩。
     ///
     /// 淺色卡面上，系統綠／橘／紅當小字只有約 2.2:1 的對比，比照 Apple 的無障礙版本
@@ -323,6 +350,9 @@ impl ThemePalette {
     /// 深色卡面、高對比與文字為淺色的著色卡面不變。
     #[must_use]
     pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
+        if let Some(status) = self.status_ink(semantic) {
+            return status.figure;
+        }
         let base = self.resolve_semantic(semantic);
         if self.high_contrast || !self.has_dark_ink() {
             return base;
@@ -696,6 +726,12 @@ impl ThemePalette {
                 self.surface_bg_fallback.b,
                 self.surface_bg_fallback.a * (1.0 - 0.14 * t),
             ),
+            status: self.status.map(|all| {
+                all.map(|ink| StatusInk {
+                    figure: fade_to(ink.figure, 0.85, !dark_ink),
+                    glyph: fade_to(ink.glyph, 0.85, !dark_ink),
+                })
+            }),
             text_primary: fade_to(self.text_primary, 0.78, !dark_ink),
             text_secondary: faded_text(self.text_secondary, 0.72, secondary_floor),
             text_tertiary: faded_text(self.text_tertiary, 0.68, DARK_TEXT_TERTIARY_MIN_ALPHA),

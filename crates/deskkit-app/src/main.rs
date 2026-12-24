@@ -5968,6 +5968,10 @@ fn step_desktop_widgets_frame(
         if let Some(ref bat) = snap.battery {
             worker.set_power_saver_mode(bat.battery_saver);
         }
+        deskkit_common::system_prefs::set_plain_motion(
+            snap.battery.as_ref().is_some_and(|b| b.battery_saver)
+                || deskkit_desktop::is_remote_session(),
+        );
         Some(snap)
     } else {
         None
@@ -12507,7 +12511,7 @@ fn merge_dormant_placements(
     merged
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_dirty_widgets(
     gpu: &SharedGpuDevice,
     resources: &mut PaintResourceCache,
@@ -12522,7 +12526,7 @@ fn render_dirty_widgets(
     let now = Instant::now();
 
     for w in widgets.iter_mut() {
-        let was_animating = w.animator.is_animating();
+        let step_due = w.animator.step_due(now);
         let rect = w.window.screen_rect();
         // 卡片位置改變（拖移／彈簧滑移）時重新裁切自模糊桌布，玻璃底圖隨卡片即時流動
         let glass_moved = wallpaper.is_some()
@@ -12537,7 +12541,7 @@ fn render_dirty_widgets(
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        let gpu_only = was_animating || glass_moved || tone_changed || font_changed;
+        let gpu_only = step_due || glass_moved || tone_changed || font_changed;
         if !w.dirty && !gpu_only {
             continue;
         }
@@ -12617,7 +12621,15 @@ fn render_dirty_widgets(
         };
 
         let draw_started = Instant::now();
-        let prims = w.surface.draw_frame(gpu, resources, &packet, wallpaper)?;
+        // 懸停、進場等互動動畫每一幀都改變整張卡片，分開畫沒有好處
+        let moving = if show_outgoing || w.animator.wants_vsync() {
+            &[]
+        } else {
+            w.animator.moving_nodes()
+        };
+        let prims = w
+            .surface
+            .draw_frame(gpu, resources, &packet, wallpaper, moving)?;
         draw_us_out.push(u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0));
         // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
         w.window

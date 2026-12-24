@@ -67,7 +67,7 @@ pub use health_monitor::{
 };
 pub use host::{
     DesktopShellHandles, attach_parent_console, client_area_animations_enabled,
-    enable_per_monitor_dpi_v2, is_standalone_console, is_system_high_contrast,
+    enable_per_monitor_dpi_v2, is_remote_session, is_standalone_console, is_system_high_contrast,
     locate_desktop_shell, primary_monitor_work_area, query_windows_build_number, read_system_prefs,
     refresh_system_prefs,
 };

@@ -7,6 +7,8 @@
 //!   重複的幾列排成的同一欄一起決定，不會一列白一列黑（[`column_ink`]）；
 //! - **文字陰影**：白字與深墨字各合併成一層再投影（[`TextShadow`]，由 `painter::text_layer` 繪製），
 //!   顏色取自桌布平均色並壓暗，不用純黑，也不逐字疊加；
+//! - **漲跌與狀態**：依文字後方的桌布選鮮明的亮色版或深色版，不往白色調淡；兩種都不清楚時數字改用一般字色，
+//!   只有 ▲▼ 留著顏色（[`status_picks`]）；
 //! - **圖形**：軌道、外框、格線、色塊都是半透明的單色（[`Tokens`]），沒有陰影與深色底。
 //!
 //! 玻璃濃度 0–20（透明到整片毛玻璃）之間，陰影、外框、控制項與字重依 `clear_factor` 連續變化；
@@ -14,9 +16,9 @@
 
 #![forbid(unsafe_code)]
 
-use deskkit_common::{ColorRgba, ThemeMode, WidgetToneConfig};
+use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
 
-use crate::theme::{ThemePalette, mix_rgb, wcag_contrast_ratio};
+use crate::theme::{StatusInk, ThemePalette, mix_rgb, wcag_contrast_ratio};
 
 /// 平均亮度超過這個值就改用深墨字。
 const FLIP_LUMA: f32 = 0.58;
@@ -46,6 +48,32 @@ const MAX_TOWARD_DARK: f32 = 0.60;
 const LEAST_COLOUR_CONTRAST: f32 = 2.0;
 /// 有意義的顏色對桌布平均色至少要有的對比；再高就得調得很淡，認不出原本的顏色。
 const MIN_COLOUR_CONTRAST: f32 = 3.4;
+
+/// 成功、警告、危險的亮色版（深底用）、深色版（淺底用）與更深的一版（中等亮度的底用）。
+const STATUS: [[ColorRgba; 3]; 3] = [
+    [
+        rgb(0x30, 0xD1, 0x58),
+        rgb(0x24, 0x8A, 0x3D),
+        rgb(0x17, 0x5E, 0x2A),
+    ],
+    [
+        rgb(0xFF, 0x9F, 0x0A),
+        rgb(0x9E, 0x5A, 0x00),
+        rgb(0x78, 0x43, 0x00),
+    ],
+    [
+        rgb(0xFF, 0x45, 0x3A),
+        rgb(0xD7, 0x00, 0x15),
+        rgb(0xA5, 0x00, 0x12),
+    ],
+];
+/// 狀態文字的對比低於第一個值時數字改用一般字色；低於第二個值時連 ▲▼ 也認不出顏色。
+const STATUS_ENOUGH: (f32, f32) = (2.9, 1.45);
+
+#[allow(clippy::cast_lossless)]
+const fn rgb(r: u8, g: u8, b: u8) -> ColorRgba {
+    ColorRgba::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+}
 
 /// 深墨字的顏色 `rgb(12, 18, 32)`。
 const DARK_INK: ColorRgba = ColorRgba::new(12.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0, 1.0);
@@ -243,16 +271,28 @@ pub(crate) fn card_ink(
 pub(crate) struct Seen {
     light: f32,
     dark: f32,
+    /// 加到最濃時的對比（白字、深墨字）；選字色看這個，因為不夠清楚的一定會加濃
+    firmed: [f32; 2],
 }
 
 impl Seen {
     fn with(self, dark_ink: bool) -> f32 {
-        if dark_ink { self.dark } else { self.light }
+        self.firmed[usize::from(dark_ink)]
+    }
+
+    /// 兩段文字中較差的對比。
+    pub(crate) fn worse(self, other: Self) -> Self {
+        Self {
+            light: self.light.min(other.light),
+            dark: self.dark.min(other.dark),
+            firmed: std::array::from_fn(|at| self.firmed[at].min(other.firmed[at])),
+        }
     }
 
     /// 次要文字要加濃多少（`0.0..=1.0`）：桌布雜亂或中等亮度時，兩種字色都不夠清楚。
     pub(crate) fn firm(self, dark_ink: bool) -> f32 {
-        ((FIRM.0 - self.with(dark_ink)) / (FIRM.0 - FIRM.1)).clamp(0.0, 1.0)
+        let plain = if dark_ink { self.dark } else { self.light };
+        ((FIRM.0 - plain) / (FIRM.0 - FIRM.1)).clamp(0.0, 1.0)
     }
 }
 
@@ -263,17 +303,21 @@ pub(crate) fn seen(
     behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
 ) -> Option<Seen> {
     let (mut light, mut dark, mut weight) = (0.0_f32, 0.0_f32, 0.0_f32);
+    let mut firmed = [0.0_f32; 2];
     let tint = tint_alpha(toned, tone);
     behind(&mut |cell, area| {
         let under = mix_rgb(cell, toned.surface_bg, tint);
-        let score = |t: &Tokens| {
-            let shown = mix_rgb(under, t.ink, t.text_secondary);
+        let score = |t: &Tokens, alpha: f32| {
+            let shown = mix_rgb(under, t.ink, alpha);
             wcag_contrast_ratio(shown, under)
                 .clamp(1.0, ENOUGH)
                 .powi(-4)
         };
-        light += score(&ON_DARK) * area;
-        dark += score(&ON_LIGHT) * area;
+        light += score(&ON_DARK, ON_DARK.text_secondary) * area;
+        dark += score(&ON_LIGHT, ON_LIGHT.text_secondary) * area;
+        for (sum, t) in firmed.iter_mut().zip([&ON_DARK, &ON_LIGHT]) {
+            *sum += score(t, t.text_primary) * area;
+        }
         weight += area;
     });
     // `mean(1 / 對比⁴)`：看不清楚的那一小段影響最大，整列文字才不會有一端消失
@@ -281,7 +325,110 @@ pub(crate) fn seen(
     (weight > 0.0).then(|| Seen {
         light: contrast(light),
         dark: contrast(dark),
+        firmed: firmed.map(contrast),
     })
+}
+
+/// 一段狀態文字用 [`STATUS`] 三個版本的對比，偏重最差的部分。
+pub(crate) type StatusSeen = [f32; 3];
+
+/// 量一段狀態文字；`status` 為 0 成功、1 警告、2 危險。
+pub(crate) fn status_seen(
+    toned: &ThemePalette,
+    tone: WidgetToneConfig,
+    status: usize,
+    behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
+) -> Option<StatusSeen> {
+    let (mut sums, mut weight) = ([0.0_f32; 3], 0.0_f32);
+    let tint = tint_alpha(toned, tone);
+    behind(&mut |cell, area| {
+        let under = mix_rgb(cell, toned.surface_bg, tint);
+        for (sum, color) in sums.iter_mut().zip(STATUS[status]) {
+            *sum += wcag_contrast_ratio(color, under)
+                .clamp(1.0, ENOUGH)
+                .powi(-4)
+                * area;
+        }
+        weight += area;
+    });
+    (weight > 0.0).then(|| sums.map(|sum| (weight / sum).sqrt().sqrt()))
+}
+
+/// 一組內容裡某種狀態色的畫法。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StatusPick {
+    /// [`STATUS`] 的哪一版
+    version: usize,
+    /// 整段文字都有顏色
+    figure: bool,
+    /// 至少 ▲▼ 有顏色
+    glyph: bool,
+}
+
+/// 同一欄的狀態文字各用哪種顏色：與字色同樣深淺的優先，其次是另一種。
+///
+/// 一欄裡只要有一段看不清楚，整欄的數字都用一般字色，不會有的有顏色、有的沒有；▲▼ 各自決定。
+pub(crate) fn status_picks(column: &[(bool, StatusSeen)]) -> Vec<StatusPick> {
+    let best = |(dark_ink, seen): &(bool, StatusSeen)| {
+        let order: [usize; 3] = if *dark_ink { [1, 2, 0] } else { [0, 1, 2] };
+        let enough = order.into_iter().find(|v| seen[*v] >= STATUS_ENOUGH.0);
+        enough.unwrap_or_else(|| {
+            order
+                .into_iter()
+                .reduce(|a, b| if seen[b] > seen[a] { b } else { a })
+                .unwrap_or(0)
+        })
+    };
+    let figure = column
+        .iter()
+        .all(|entry| entry.1[best(entry)] >= STATUS_ENOUGH.0);
+    column
+        .iter()
+        .map(|entry| {
+            let at = best(entry);
+            StatusPick {
+                version: at,
+                figure,
+                glyph: entry.1[at] >= STATUS_ENOUGH.1,
+            }
+        })
+        .collect()
+}
+
+/// 並排的幾個標籤各用哪種字色：共用的一種對每一個都清楚才共用，否則各自選。
+pub(crate) fn sibling_ink(
+    card: bool,
+    siblings: &[Option<Seen>],
+    held: Option<&[bool]>,
+) -> Vec<bool> {
+    let worst = |dark: bool| {
+        siblings
+            .iter()
+            .flatten()
+            .map(|s| s.with(dark))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let keep = |dark: bool| {
+        let kept = held.is_some_and(|h| h.iter().all(|h| *h == dark));
+        worst(dark) >= COLUMN_ENOUGH * if kept { 1.0 / BLOCK_KEEP } else { 1.0 }
+    };
+    if let Some(shared) = [card, !card].into_iter().find(|dark| keep(*dark)) {
+        return vec![shared; siblings.len()];
+    }
+    siblings
+        .iter()
+        .enumerate()
+        .map(|(at, seen)| {
+            let now = held.and_then(|h| h.get(at)).copied().unwrap_or(card);
+            seen.map_or(card, |s| {
+                if s.with(!now) > s.with(now) * SPLIT_GAIN {
+                    !now
+                } else {
+                    now
+                }
+            })
+        })
+        .collect()
 }
 
 /// 同一欄由上到下的幾組內容各用哪種字色（`true` 為深墨字）；只有一組時就是單獨決定。
@@ -314,7 +461,19 @@ pub(crate) fn column_ink(
     }
     let other = vec![!card; column.len()];
     let one = best.0.max(worst(&other));
-    let score = value(&other, BLOCK_GAIN, BLOCK_KEEP);
+    // 原本的字色已經看不清楚時，只要好一些就換
+    let gain = if best.0 < COLUMN_ENOUGH {
+        SPLIT_GAIN
+    } else {
+        BLOCK_GAIN
+    };
+    // 已經換過的留一段餘裕，兩種字色差不多時不會來回換
+    let keep = if best.0 < COLUMN_ENOUGH * BLOCK_GAIN {
+        SPLIT_GAIN * BLOCK_KEEP / BLOCK_GAIN
+    } else {
+        BLOCK_KEEP
+    };
+    let score = value(&other, gain, keep);
     if score > best.0 {
         best = (score, other);
     }
@@ -343,8 +502,29 @@ pub(crate) fn apply(
     average: Option<ColorRgba>,
 ) -> (ThemePalette, Option<TextShadow>) {
     card_ink(toned, tone, average, None).map_or((*toned, None), |dark_ink| {
-        apply_ink(toned, mode, tone, average, average, (dark_ink, 0.0))
+        let status = std::array::from_fn(|at| {
+            let under = average.unwrap_or(UNKNOWN);
+            let seen = status_seen(toned, tone, at, |visit| visit(under, 1.0))?;
+            status_picks(&[(dark_ink, seen)]).first().copied()
+        });
+        let choice = Choice {
+            dark: dark_ink,
+            firm: 0.0,
+            status,
+        };
+        apply_ink(toned, mode, tone, average, average, &choice)
     })
+}
+
+/// 一組內容已經決定的字色。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Choice {
+    /// 深墨字
+    pub dark: bool,
+    /// 次要文字加濃的程度
+    pub firm: f32,
+    /// 成功、警告、危險的畫法；沒有用到的為 `None`
+    pub status: [Option<StatusPick>; 3],
 }
 
 /// 同 [`apply`]，字色與次要文字的加濃已經由 [`card_ink`] 或 [`column_ink`] 決定；`local` 為這一組內容後方的平均色，
@@ -355,8 +535,9 @@ pub(crate) fn apply_ink(
     tone: WidgetToneConfig,
     average: Option<ColorRgba>,
     local: Option<ColorRgba>,
-    (dark_ink, firm): (bool, f32),
+    choice: &Choice,
 ) -> (ThemePalette, Option<TextShadow>) {
+    let (dark_ink, firm) = (choice.dark, choice.firm);
     let clear = tone.clear_factor();
     let thin = 1.0 - tone.frost_factor();
     let average = average.unwrap_or(UNKNOWN);
@@ -422,15 +603,43 @@ pub(crate) fn apply_ink(
 
     // 狀態色調到看得清楚；品牌色（coral、teal、purple、hues）只依字色換成深淺版本，不調淡，才認得出是哪一家
     let vivid = |c: ColorRgba| mix_rgb(c, legible(c, tokens.ink, under), blend);
-    for slot in [
-        &mut out.accent,
-        &mut out.success,
-        &mut out.warning,
-        &mut out.danger,
-        &mut out.water,
-    ] {
+    for slot in [&mut out.accent, &mut out.water] {
         *slot = vivid(*slot);
     }
+    let semantics = [
+        SemanticColor::Success,
+        SemanticColor::Warning,
+        SemanticColor::Danger,
+    ];
+    let before = semantics.map(|s| out.resolve_text_semantic(s));
+    let inks: [(ColorRgba, StatusInk); 3] = std::array::from_fn(|at| {
+        let pick = choice.status[at].unwrap_or(StatusPick {
+            version: usize::from(dark_ink),
+            figure: true,
+            glyph: true,
+        });
+        let color = STATUS[at][pick.version.min(2)];
+        let shown = |colored: bool| {
+            toward(
+                before[at],
+                if colored { color } else { out.text_primary },
+                blend,
+            )
+        };
+        let ink = StatusInk {
+            figure: shown(pick.figure),
+            glyph: shown(pick.glyph || pick.figure),
+        };
+        (color, ink)
+    });
+    // 圖形（走勢線、圓環）沒有字可以代替，一律保留顏色
+    for (slot, (color, _)) in [&mut out.success, &mut out.warning, &mut out.danger]
+        .into_iter()
+        .zip(&inks)
+    {
+        *slot = mix_rgb(*slot, *color, blend);
+    }
+    out.status = Some(inks.map(|(_, ink)| ink));
     (out, text_shadow(dark_ink, shade, clear))
 }
 
@@ -518,7 +727,6 @@ pub(crate) fn clear_cjk_weight(heavier: Heavier, weight: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskkit_common::SemanticColor;
 
     fn gray(v: f32) -> ColorRgba {
         ColorRgba::new(v, v, v, 1.0)
@@ -657,12 +865,24 @@ mod tests {
     }
 
     #[test]
-    fn meaningful_colours_keep_their_hue_on_every_wallpaper() {
+    fn meaningful_colours_keep_their_hue_or_leave_it_to_the_glyph() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             for v in [0.0, 0.2, 0.4, 0.55, 0.62, 0.8, 1.0] {
                 let (p, _) = at(mode, 0, gray(v));
-                let red = p.resolve_text_semantic(SemanticColor::Danger);
-                let green = p.resolve_text_semantic(SemanticColor::Success);
+                for (semantic, line) in [
+                    (SemanticColor::Danger, p.danger),
+                    (SemanticColor::Success, p.success),
+                ] {
+                    let ink = p.status_ink(semantic).expect("status ink");
+                    let contrast =
+                        |c: ColorRgba| wcag_contrast_ratio(mix_rgb(gray(v), c, c.a), gray(v));
+                    assert!(contrast(ink.figure) >= 2.9, "{mode:?} {v} {ink:?}");
+                    let near = |a: ColorRgba, b: ColorRgba| {
+                        (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs() < 0.01
+                    };
+                    assert!(near(ink.figure, p.text_primary) || near(ink.figure, line));
+                }
+                let (red, green) = (p.danger, p.success);
                 assert!(
                     red.r > red.g + 0.2 && red.r > red.b + 0.2,
                     "{mode:?} {v} {red:?}"
@@ -673,6 +893,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 漲跌在一欄裡一致：看不清楚時數字一起改用一般字色，▲▼ 還看得出來的留著顏色。
+    #[test]
+    fn change_figures_never_wash_out() {
+        let picks = status_picks(&[(false, [4.0, 2.0, 1.4]), (false, [5.0, 1.4, 1.1])]);
+        assert!(picks.iter().all(|p| p.figure && p.glyph && p.version == 0));
+        // 亮色版不清楚、深色版清楚：改用深色版
+        let picks = status_picks(&[(true, [1.4, 2.2, 3.6])]);
+        assert!(picks[0].version == 2 && picks[0].figure);
+        let picks = status_picks(&[
+            (false, [4.0, 2.0, 1.4]),
+            (false, [2.2, 1.6, 1.2]),
+            (false, [1.2, 1.3, 1.4]),
+        ]);
+        assert!(picks.iter().all(|p| !p.figure));
+        assert_eq!(
+            [picks[0], picks[1], picks[2]].map(|p| p.glyph),
+            [true, true, false]
+        );
+    }
+
+    /// 並排的標籤只有在共用的字色對每一個都清楚時才共用。
+    #[test]
+    fn sibling_labels_share_an_ink_only_when_every_one_is_readable() {
+        let see = |light: f32, dark: f32| {
+            Some(Seen {
+                light,
+                dark,
+                firmed: [light, dark],
+            })
+        };
+        assert_eq!(
+            sibling_ink(true, &[see(1.5, 5.0), see(1.8, 3.2)], None),
+            [true, true]
+        );
+        assert_eq!(
+            sibling_ink(true, &[see(4.0, 1.6), see(1.5, 5.0), None], None),
+            [false, true, true]
+        );
+        assert_eq!(
+            sibling_ink(true, &[see(4.0, 2.0), see(3.5, 4.0)], None),
+            [false, false]
+        );
     }
 
     #[test]

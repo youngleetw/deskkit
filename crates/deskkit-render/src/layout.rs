@@ -292,9 +292,17 @@ struct LayoutMemoEntry {
     leaf_nodes: Vec<usize>,
 }
 
-/// 判斷兩個節點是否「排版等價」：除儀表／進度條的 `ratio` 與時鐘時間分量外完全相同。
+/// 兩段文字只有數字不同，位數也相同：等寬數字的寬度一樣。
+fn same_digits(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(a, b)| a == b || (a.is_ascii_digit() && b.is_ascii_digit()))
+}
+
+/// 判斷兩個節點是否「排版等價」：只差在不影響任何節點位置與尺寸的內容。
 ///
-/// `ratio` 只影響弧線與填色長度、時鐘分量只影響指針角度，皆不影響任何節點的位置或尺寸。
+/// 儀表的比例與中央數值、進度條的比例、時鐘的時間、走勢圖的資料，以及等寬數字之中的數字。
 fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
     if a.id != b.id || a.parent != b.parent || a.style != b.style {
         return false;
@@ -303,7 +311,6 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
         (
             FlatNodeKind::RingGauge {
                 label: la,
-                value_text: va,
                 color: ca,
                 value_font_size: fa,
                 stroke_width: sa,
@@ -311,7 +318,6 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
             },
             FlatNodeKind::RingGauge {
                 label: lb,
-                value_text: vb,
                 color: cb,
                 value_font_size: fb,
                 stroke_width: sb,
@@ -321,7 +327,6 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
         | (
             FlatNodeKind::ArcGauge {
                 label: la,
-                value_text: va,
                 color: ca,
                 value_font_size: fa,
                 stroke_width: sa,
@@ -329,13 +334,44 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
             },
             FlatNodeKind::ArcGauge {
                 label: lb,
-                value_text: vb,
                 color: cb,
                 value_font_size: fb,
                 stroke_width: sb,
                 ..
             },
-        ) => la == lb && va == vb && ca == cb && fa == fb && sa == sb,
+        ) => la == lb && ca == cb && fa == fb && sa == sb,
+        (
+            FlatNodeKind::Sparkline {
+                color: ca,
+                grid_lines: ga,
+                ..
+            },
+            FlatNodeKind::Sparkline {
+                color: cb,
+                grid_lines: gb,
+                ..
+            },
+        ) => ca == cb && ga == gb,
+        (
+            FlatNodeKind::Text {
+                content: ta,
+                size: sa,
+                weight: wa,
+                color: ca,
+                tabular_nums: true,
+                ellipsis: ea,
+            },
+            FlatNodeKind::Text {
+                content: tb,
+                size: sb,
+                weight: wb,
+                color: cb,
+                tabular_nums: true,
+                ellipsis: eb,
+            },
+        ) => {
+            sa.to_bits() == sb.to_bits() && wa == wb && ca == cb && ea == eb && same_digits(ta, tb)
+        }
         (
             FlatNodeKind::ProgressBar {
                 label: la,
@@ -390,8 +426,8 @@ pub(crate) fn leaf_node_order(nodes: &[FlatUiNode]) -> Vec<usize> {
     out
 }
 
-/// 把節點目前的儀表比例與時鐘時間回填到快取的原語複本。
-fn patch_gauge_ratios(
+/// 把節點目前的內容（見 [`layout_equivalent`]）回填到快取的原語複本。
+fn patch_live_content(
     primitives: &mut [DrawPrimitive],
     leaf_nodes: &[usize],
     nodes: &[FlatUiNode],
@@ -402,11 +438,50 @@ fn patch_gauge_ratios(
         };
         match (&mut prim.kind, &node.kind) {
             (
-                PrimitiveKind::RingGauge { ratio, .. },
-                FlatNodeKind::RingGauge { ratio: live, .. },
+                PrimitiveKind::RingGauge {
+                    ratio, value_text, ..
+                },
+                FlatNodeKind::RingGauge {
+                    ratio: live,
+                    value_text: text,
+                    ..
+                },
             )
-            | (PrimitiveKind::ArcGauge { ratio, .. }, FlatNodeKind::ArcGauge { ratio: live, .. })
             | (
+                PrimitiveKind::ArcGauge {
+                    ratio, value_text, ..
+                },
+                FlatNodeKind::ArcGauge {
+                    ratio: live,
+                    value_text: text,
+                    ..
+                },
+            ) => {
+                *ratio = live.clamp(0.0, 1.0);
+                value_text.clone_from(text);
+            }
+            (PrimitiveKind::Text { content, .. }, FlatNodeKind::Text { content: live, .. }) => {
+                content.clone_from(live);
+            }
+            (
+                PrimitiveKind::Sparkline {
+                    primary,
+                    secondary,
+                    auto_scale,
+                    ..
+                },
+                FlatNodeKind::Sparkline {
+                    primary: first,
+                    secondary: second,
+                    auto_scale: live,
+                    ..
+                },
+            ) => {
+                primary.clone_from(first);
+                secondary.clone_from(second);
+                *auto_scale = *live;
+            }
+            (
                 PrimitiveKind::ProgressBar { ratio, .. },
                 FlatNodeKind::ProgressBar { ratio: live, .. },
             )
@@ -486,7 +561,7 @@ impl LayoutEngine {
                     .all(|(cached, live)| layout_equivalent(cached, live))
         }) {
             let mut primitives = hit.primitives.clone();
-            patch_gauge_ratios(&mut primitives, &hit.leaf_nodes, nodes);
+            patch_live_content(&mut primitives, &hit.leaf_nodes, nodes);
             return Ok(primitives);
         }
         let primitives = self.compute_flat_uncached(nodes, width_dip, height_dip, measurer)?;
@@ -2170,19 +2245,74 @@ mod tests {
                 .expect("layout succeeds")
         );
 
-        // 顯示文字改變才是真正的版面變動，必須重新排版
+        // 圓環中央的數值不影響版面；標籤改變才重新排版
         let before = measurer.0.get();
         let mut changed = tree(0.37, 0.55).to_flat_nodes();
         for node in &mut changed {
             if let FlatNodeKind::RingGauge { value_text, .. } = &mut node.kind {
-                *value_text = "43%".to_string();
+                *value_text = "100%".to_string();
             }
         }
+        let live = engine
+            .compute_flat(&changed, 336.0, 336.0, &measurer)
+            .expect("layout succeeds");
+        assert_eq!(measurer.0.get(), before);
+        assert_eq!(
+            live,
+            engine
+                .compute_flat_uncached(&changed, 336.0, 336.0, &measurer)
+                .expect("layout succeeds")
+        );
+        for node in &mut changed {
+            if let FlatNodeKind::ProgressBar { label, .. } = &mut node.kind {
+                *label = "資料磁碟".to_string();
+            }
+        }
+        let before = measurer.0.get();
         let _ = engine
             .compute_flat(&changed, 336.0, 336.0, &measurer)
             .expect("layout succeeds");
         assert!(measurer.0.get() > before);
         assert_eq!(engine.memo.len(), 2);
+    }
+
+    #[test]
+    fn counting_numbers_and_sliding_charts_reuse_the_layout() {
+        let card = |value: &str, tabular: bool, points: &[f32]| {
+            UiNode::VStack {
+                gap: 6.0,
+                padding: 12.0,
+                children: vec![
+                    UiNode::text(value, 24.0, tabular),
+                    UiNode::Sparkline {
+                        points: points.to_vec(),
+                        secondary: None,
+                        auto_scale: false,
+                        color: SemanticColor::Accent,
+                    },
+                ],
+            }
+            .to_flat_nodes()
+        };
+        let measurer = CountingMeasurer(std::cell::Cell::new(0));
+        let mut engine = LayoutEngine::new();
+        let mut layout = |nodes: &[FlatUiNode]| {
+            let before = measurer.0.get();
+            let live = engine
+                .compute_flat(nodes, 336.0, 160.0, &measurer)
+                .expect("layout succeeds");
+            let remeasured = measurer.0.get() > before;
+            let fresh = LayoutEngine::new()
+                .compute_flat_uncached(nodes, 336.0, 160.0, &measurer)
+                .expect("layout succeeds");
+            assert_eq!(live, fresh);
+            remeasured
+        };
+        assert!(layout(&card("45%", true, &[0.1; 30])));
+        assert!(!layout(&card("78%", true, &[0.2; 120])), "只換數字與資料");
+        assert!(layout(&card("100%", true, &[0.2; 30])), "位數不同");
+        assert!(layout(&card("45%", false, &[0.1; 30])));
+        assert!(layout(&card("71%", false, &[0.1; 30])), "不等寬的數字");
     }
 
     #[test]
