@@ -324,9 +324,12 @@ impl TodoMode {
             wrap_point(&entry.1.text, size, layout(entry).1).is_none()
         };
         let entries = || blocks.iter().flat_map(|b| &b.entries);
-        let long = entries()
-            .filter(|entry| !fits(entry, COMPACT_TEXT_SIZE))
-            .count();
+        // 只在全部放得下時才量：一百項長標題逐項量測會用掉大半的沙盒額度
+        let long = || {
+            entries()
+                .filter(|entry| !fits(entry, COMPACT_TEXT_SIZE))
+                .count()
+        };
         let count = entries().count();
         #[allow(clippy::cast_precision_loss)]
         let needs = |rows: usize, extra: f32| rows as f32 * extra <= spare;
@@ -334,7 +337,7 @@ impl TodoMode {
         let roomy = complete
             && needs(count, ROOMY_ROW - DENSE_ROW)
             && entries().all(|entry| fits(entry, ROOMY_TEXT_SIZE));
-        let wrap = complete && needs(long, DENSE_ROW_WRAPPED - DENSE_ROW);
+        let wrap = complete && needs(long(), DENSE_ROW_WRAPPED - DENSE_ROW);
         let mut children = Vec::new();
         for (index, block) in blocks.into_iter().enumerate() {
             if index > 0 {
