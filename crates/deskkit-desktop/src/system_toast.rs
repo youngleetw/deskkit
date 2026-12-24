@@ -6,7 +6,7 @@
 //!   只登記在登錄檔的 AUMID 即可顯示通知，`Activated` 事件在 `WinRT` 的執行緒上觸發）。
 //! - **不阻塞 UI 執行緒**：建立 `ToastNotifier`（首次約 120 ms）、清除舊通知、讀取設定與送出都在
 //!   專屬的背景執行緒進行；UI 執行緒只把要求放進通道。點擊以 [`WM_APP_TOAST_ACTIVATED`]
-//!   執行緒訊息喚醒主迴圈，結果由 [`SystemToast::take_activations`] 取出。
+//!   執行緒訊息喚醒主迴圈，結果由 [`SystemToast::take_replies`] 取出。
 //! - **XML 以 DOM 建構**（`XmlDocument`），小工具給的文字不會被當成標記解讀。
 //! - 沒有 COM 啟動器：程式結束後通知中心裡的舊通知點了沒有作用，因此啟動時先清除本程式的舊通知。
 //!
@@ -24,7 +24,8 @@ use std::thread::JoinHandle;
 use windows::Data::Xml::Dom::{XmlDocument, XmlElement};
 use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{
-    NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
+    NotificationSetting, ToastActivatedEventArgs, ToastDismissalReason, ToastDismissedEventArgs,
+    ToastNotification, ToastNotificationManager, ToastNotifier,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -44,6 +45,55 @@ pub(crate) const WM_APP_TOAST_ACTIVATED: u32 = WM_APP + 0x103;
 /// 1601-01-01（`DateTime` 起點）到 1970-01-01 的 100 奈秒數。
 const UNIX_EPOCH_AS_FILETIME: i64 = 116_444_736_000_000_000;
 
+/// 鬧鐘通知的聲音。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlarmSound {
+    /// Windows 內建的鬧鈴，重複到通知被處理為止
+    #[default]
+    Loop,
+    /// 一般通知的提示音，響一次
+    Chime,
+    /// 不出聲
+    Silent,
+}
+
+/// 鬧鐘通知：留在畫面上直到使用者處理，最多兩個按鈕。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastAlarm {
+    /// 「稍後提醒」的文字；`None` = 沒有這個按鈕
+    pub snooze: Option<String>,
+    /// 「關閉」的文字；`None` = 沒有這個按鈕
+    pub dismiss: Option<String>,
+    /// 聲音
+    pub sound: AlarmSound,
+}
+
+/// 使用者（或 Windows）對通知做了什麼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastReply {
+    /// 點了通知本身
+    Open,
+    /// 按了「稍後提醒」
+    Snooze,
+    /// 按了「關閉」，或把鬧鐘通知滑掉
+    Dismiss,
+    /// 鬧鐘通知被 Windows 收掉，使用者沒有處理
+    TimedOut,
+}
+
+/// 「稍後提醒」與「關閉」按鈕的參數（`<token>;<動詞>`）。
+const SNOOZE_VERB: &str = "snooze";
+const DISMISS_VERB: &str = "dismiss";
+
+/// 從啟動參數判斷按了哪裡；沒有動詞的是通知本身。
+fn reply_from_arguments(arguments: &str) -> ToastReply {
+    match arguments.split_once(';') {
+        Some((_, SNOOZE_VERB)) => ToastReply::Snooze,
+        Some((_, DISMISS_VERB)) => ToastReply::Dismiss,
+        _ => ToastReply::Open,
+    }
+}
+
 /// 一則要送出的系統通知（內容已由呼叫端清理）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastRequest {
@@ -61,6 +111,8 @@ pub struct ToastRequest {
     pub expires_at_ms: u64,
     /// 同一個標籤的新通知取代舊的（每個小工具實例在通知中心最多留一則；最多 64 字元）
     pub tag: String,
+    /// 鬧鐘；`None` = 一般通知
+    pub alarm: Option<ToastAlarm>,
 }
 
 /// Windows 對 DeskKit 通知的設定（`ToastNotifier.Setting`）。
@@ -87,12 +139,14 @@ pub enum ToastAvailability {
 
 enum Command {
     Show(ToastRequest),
+    /// 收掉這個標籤還在畫面上（或通知中心裡）的通知，並停止鈴聲
+    Hide(String),
     RefreshSetting,
 }
 
 /// 背景執行緒與 UI 執行緒共用的狀態。
 struct Shared {
-    activations: Mutex<Vec<u64>>,
+    replies: Mutex<Vec<(u64, ToastReply)>>,
     failures: Mutex<Vec<u64>>,
     setting: AtomicU8,
     availability: AtomicU8,
@@ -112,9 +166,9 @@ impl Shared {
         }
     }
 
-    fn push(list: &Mutex<Vec<u64>>, token: u64) {
+    fn push<T>(list: &Mutex<Vec<T>>, item: T) {
         if let Ok(mut guard) = list.lock() {
-            guard.push(token);
+            guard.push(item);
         }
     }
 }
@@ -140,7 +194,7 @@ impl SystemToast {
         // SAFETY: 查詢目前執行緒 ID，無副作用。
         let ui_thread_id = unsafe { GetCurrentThreadId() };
         let shared = Arc::new(Shared {
-            activations: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
             failures: Mutex::new(Vec::new()),
             setting: AtomicU8::new(setting_code(ToastSetting::Unknown)),
             availability: AtomicU8::new(availability_code(ToastAvailability::Starting)),
@@ -179,6 +233,13 @@ impl SystemToast {
                 .is_some_and(|tx| tx.send(Command::Show(request)).is_ok())
     }
 
+    /// 收掉一個標籤的通知（鬧鐘在卡片上被處理了，或響太久沒有回應）。
+    pub fn hide(&self, tag: String) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Command::Hide(tag));
+        }
+    }
+
     /// 請背景執行緒重新讀取 Windows 的通知設定（開啟管理中心時）。
     pub fn refresh_setting(&self) {
         if let Some(tx) = &self.tx {
@@ -198,11 +259,11 @@ impl SystemToast {
         setting_from(self.shared.setting.load(Ordering::Acquire))
     }
 
-    /// 取出使用者點擊過的通知識別碼。
+    /// 取出使用者對通知的回應：(識別碼, 做了什麼)。
     #[must_use]
-    pub fn take_activations(&self) -> Vec<u64> {
+    pub fn take_replies(&self) -> Vec<(u64, ToastReply)> {
         self.shared
-            .activations
+            .replies
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
@@ -285,6 +346,16 @@ fn register_aumid(display_name: &str, icon: Option<&PathBuf>) {
     }
 }
 
+/// 通知中心裡的群組名稱。
+const TOAST_GROUP: &str = "widgets";
+
+/// 還可能收到事件的通知。
+struct LiveToast {
+    toast: ToastNotification,
+    expires_at_ms: u64,
+    alarm: bool,
+}
+
 /// 背景執行緒本體：初始化後依序處理要求，通道關閉時結束。
 fn worker(shared: &Arc<Shared>, rx: &Receiver<Command>, icon: Option<&PathBuf>) {
     // SAFETY: 本執行緒自己的 WinRT 初始化，與結尾的 `RoUninitialize` 成對。
@@ -313,16 +384,21 @@ fn worker(shared: &Arc<Shared>, rx: &Receiver<Command>, icon: Option<&PathBuf>) 
         }
     }
     // 通知中心裡每個標籤（實例）最新的一則：保留通知物件，點擊事件才會觸發；逾時的放掉
-    let mut live: HashMap<String, (ToastNotification, u64)> = HashMap::new();
+    let mut live: HashMap<String, LiveToast> = HashMap::new();
     while let Ok(cmd) = rx.recv() {
         match (cmd, notifier.as_ref()) {
             (Command::Show(req), Ok(n)) => {
                 let token = req.token;
                 let now_ms = unix_now_ms();
-                live.retain(|_, (_, expires)| *expires > now_ms);
+                live.retain(|_, t| t.expires_at_ms > now_ms);
                 match show_toast(shared, n, &req) {
                     Ok(toast) => {
-                        live.insert(req.tag.clone(), (toast, req.expires_at_ms));
+                        let shown = LiveToast {
+                            toast,
+                            expires_at_ms: req.expires_at_ms,
+                            alarm: req.alarm.is_some(),
+                        };
+                        live.insert(req.tag.clone(), shown);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "送出 Windows 通知失敗，改用系統匣通知");
@@ -337,8 +413,27 @@ fn worker(shared: &Arc<Shared>, rx: &Receiver<Command>, icon: Option<&PathBuf>) 
                 Shared::push(&shared.failures, req.token);
                 shared.wake_ui();
             }
+            (Command::Hide(tag), Ok(n)) => {
+                if let Some(shown) = live.remove(&tag) {
+                    let _ = n.Hide(&shown.toast);
+                }
+                // 已經收進通知中心的也一併移除
+                if let Ok(history) = ToastNotificationManager::History() {
+                    let _ = history.RemoveGroupedTagWithId(
+                        &HSTRING::from(tag.as_str()),
+                        &HSTRING::from(TOAST_GROUP),
+                        &aumid,
+                    );
+                }
+            }
             (Command::RefreshSetting, Ok(n)) => store_setting(shared, n),
-            (Command::RefreshSetting, Err(_)) => {}
+            (Command::RefreshSetting | Command::Hide(_), Err(_)) => {}
+        }
+    }
+    // 程式結束後鬧鐘的按鈕沒有作用、鈴聲也沒有人能停：全部收掉
+    if let Ok(n) = &notifier {
+        for shown in live.values().filter(|t| t.alarm) {
+            let _ = n.Hide(&shown.toast);
         }
     }
     drop(live);
@@ -411,9 +506,44 @@ fn build_toast_xml(req: &ToastRequest) -> windows::core::Result<XmlDocument> {
         binding.AppendChild(&text_element(&doc, &req.body, None)?)?;
     }
     binding.AppendChild(&text_element(&doc, &req.attribution, Some("attribution"))?)?;
-    if req.passive {
+    if let Some(alarm) = &req.alarm {
+        toast.SetAttribute(&HSTRING::from("scenario"), &HSTRING::from("alarm"))?;
+        let actions = doc.CreateElement(&HSTRING::from("actions"))?;
+        for (label, verb) in [(&alarm.snooze, SNOOZE_VERB), (&alarm.dismiss, DISMISS_VERB)] {
+            let Some(label) = label else { continue };
+            let button = doc.CreateElement(&HSTRING::from("action"))?;
+            for (name, value) in [
+                ("content", label.clone()),
+                ("arguments", format!("{};{verb}", req.token)),
+                ("activationType", "foreground".to_string()),
+            ] {
+                button.SetAttribute(&HSTRING::from(name), &HSTRING::from(value))?;
+            }
+            actions.AppendChild(&button)?;
+        }
+        toast.AppendChild(&actions)?;
+    }
+    let sound: &[(&str, &str)] = match &req.alarm {
+        Some(alarm) => match alarm.sound {
+            AlarmSound::Loop => &[
+                ("src", "ms-winsoundevent:Notification.Looping.Alarm"),
+                ("loop", "true"),
+            ],
+            // `scenario="alarm"` 沒有指定聲音時會自己重複播放鬧鈴：明確指定只響一次的提示音
+            AlarmSound::Chime => &[
+                ("src", "ms-winsoundevent:Notification.Default"),
+                ("loop", "false"),
+            ],
+            AlarmSound::Silent => &[("silent", "true")],
+        },
+        None if req.passive => &[("silent", "true")],
+        None => &[],
+    };
+    if !sound.is_empty() {
         let audio = doc.CreateElement(&HSTRING::from("audio"))?;
-        audio.SetAttribute(&HSTRING::from("silent"), &HSTRING::from("true"))?;
+        for (name, value) in sound {
+            audio.SetAttribute(&HSTRING::from(*name), &HSTRING::from(*value))?;
+        }
         toast.AppendChild(&audio)?;
     }
     Ok(doc)
@@ -428,7 +558,7 @@ fn show_toast(
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     // 同一實例的新通知取代通知中心裡的舊通知（舊的已沒有點擊目標）
     toast.SetTag(&HSTRING::from(req.tag.as_str()))?;
-    toast.SetGroup(&HSTRING::from("widgets"))?;
+    toast.SetGroup(&HSTRING::from(TOAST_GROUP))?;
     let expires: IReference<DateTime> =
         PropertyValue::CreateDateTime(datetime_from_unix_ms(req.expires_at_ms))?.cast()?;
     toast.SetExpirationTime(&expires)?;
@@ -438,13 +568,37 @@ fn show_toast(
     let token = req.token;
     let on_click = Arc::clone(shared);
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-        move |_, _| {
+        move |_, args| {
             // WinRT 的執行緒：只記錄並喚醒 UI 執行緒，不碰任何視窗
-            Shared::push(&on_click.activations, token);
+            let arguments = args
+                .as_ref()
+                .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
+                .and_then(|a| a.Arguments().ok())
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            Shared::push(&on_click.replies, (token, reply_from_arguments(&arguments)));
             on_click.wake_ui();
             Ok(())
         },
     ))?;
+    if req.alarm.is_some() {
+        let on_close = Arc::clone(shared);
+        toast.Dismissed(&TypedEventHandler::<
+            ToastNotification,
+            ToastDismissedEventArgs,
+        >::new(move |_, args| {
+            let reason = args.as_ref().and_then(|a| a.Reason().ok());
+            let reply = match reason {
+                // 由 DeskKit 自己收掉的：已經知道結果
+                Some(ToastDismissalReason::ApplicationHidden) => return Ok(()),
+                Some(ToastDismissalReason::TimedOut) => ToastReply::TimedOut,
+                _ => ToastReply::Dismiss,
+            };
+            Shared::push(&on_close.replies, (token, reply));
+            on_close.wake_ui();
+            Ok(())
+        }))?;
+    }
     notifier.Show(&toast)?;
     Ok(toast)
 }
@@ -452,6 +606,65 @@ fn show_toast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(alarm: Option<ToastAlarm>) -> ToastRequest {
+        ToastRequest {
+            token: 7,
+            title: "鬧鐘 07:30".to_string(),
+            body: "<起床>".to_string(),
+            attribution: "DeskKit · 鬧鐘".to_string(),
+            passive: false,
+            expires_at_ms: 1,
+            tag: "t".to_string(),
+            alarm,
+        }
+    }
+
+    fn alarm(sound: AlarmSound) -> Option<ToastAlarm> {
+        Some(ToastAlarm {
+            snooze: Some("稍後提醒".to_string()),
+            dismiss: Some("關閉".to_string()),
+            sound,
+        })
+    }
+
+    /// 只建立內容、不送出。
+    fn xml(req: &ToastRequest) -> String {
+        build_toast_xml(req)
+            .and_then(|doc| doc.GetXml())
+            .map(|xml| xml.to_string())
+            .expect("xml")
+    }
+
+    #[test]
+    fn alarm_toasts_stay_ring_and_offer_two_buttons() {
+        let ringing = xml(&request(alarm(AlarmSound::Loop)));
+        for part in [
+            "scenario=\"alarm\"",
+            "Notification.Looping.Alarm",
+            "loop=\"true\"",
+            "content=\"稍後提醒\"",
+            "arguments=\"7;snooze\"",
+            "content=\"關閉\"",
+            "arguments=\"7;dismiss\"",
+            "&lt;起床&gt;",
+        ] {
+            assert!(ringing.contains(part), "{part}: {ringing}");
+        }
+        let chime = xml(&request(alarm(AlarmSound::Chime)));
+        assert!(chime.contains("Notification.Default") && !chime.contains("Looping"));
+        assert!(xml(&request(alarm(AlarmSound::Silent))).contains("silent=\"true\""));
+        let plain = xml(&request(None));
+        assert!(!plain.contains("scenario") && !plain.contains("<audio"));
+    }
+
+    #[test]
+    fn replies_are_read_from_the_button_arguments() {
+        assert_eq!(reply_from_arguments("7;snooze"), ToastReply::Snooze);
+        assert_eq!(reply_from_arguments("7;dismiss"), ToastReply::Dismiss);
+        assert_eq!(reply_from_arguments("7"), ToastReply::Open);
+        assert_eq!(reply_from_arguments(""), ToastReply::Open);
+    }
 
     #[test]
     fn unix_ms_converts_to_winrt_datetime_ticks() {
