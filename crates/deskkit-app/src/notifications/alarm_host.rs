@@ -8,17 +8,24 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use deskkit_common::notify_policy::{
-    ALARM_RING_MS, LATE_GRACE_MS, NotifyOutcome, ScheduledNotification,
+    ALARM_RING_MS, ClickAction, LATE_GRACE_MS, MAX_BODY_CHARS, Notification, NotifyOutcome,
+    ScheduledNotification, Urgency, sanitize_text,
 };
 use deskkit_common::{AlarmButton, ui_copy};
 use deskkit_desktop::system_toast::{AlarmSound, ToastAlarm, ToastReply};
 use deskkit_runtime::WasmComponentHost;
 
-use super::{Delivered, Notifier, NotifyCenter};
+use super::{Delivered, Notifier, NotifyCenter, Outgoing};
 use crate::{ActiveWidget, PackageRegistry, PersistedLayout, load_package_sandbox};
 
 /// 設定讀不到或不合理時的稍後提醒分鐘數。
 const DEFAULT_SNOOZE_MINUTES: u64 = 10;
+/// 有鬧鐘被遊戲留住時，多久看一次遊戲結束了沒有（與全螢幕時的喚醒間隔相同）。
+const GAME_CHECK_MS: u64 = 500;
+/// 遊戲結束後的通知在通知中心留多久。
+const HELD_NOTICE_SECS: u32 = 12 * 3_600;
+/// 遊戲結束後的通知最多列出幾個鬧鐘。
+const HELD_LISTED: usize = 3;
 
 /// 一個正在響的鬧鐘。
 #[derive(Debug, Clone)]
@@ -40,6 +47,10 @@ pub(super) struct AlarmDesk {
     changed: BTreeSet<String>,
     /// 剛開始響的實例（卡片輕輕提示一次）
     rung: BTreeSet<String>,
+    /// 玩遊戲時到期、沒有響的鬧鐘：遊戲結束後用一則通知說明
+    held: Vec<ScheduledNotification>,
+    /// 上次查詢遊戲的時間
+    game_checked_ms: u64,
 }
 
 impl NotifyCenter {
@@ -58,6 +69,74 @@ impl NotifyCenter {
     pub(super) fn alarm_dropped(&mut self, entry: &ScheduledNotification, now_ms: u64) {
         tracing::info!(instance = %entry.instance_key, "鬧鐘沒有響：逾時、超出上限或通知已關閉");
         self.record(entry, NotifyOutcome::Dropped, entry.at_ms, now_ms);
+    }
+
+    /// 玩全螢幕遊戲時到期的鬧鐘不響，遊戲結束後用一則無聲的通知說明（不補響）。
+    ///
+    /// 沒有響的結果立刻記下並存檔：之後結束 `DeskKit`、睡眠或當機，卡片上都有標示。
+    /// `playing` 只在有鬧鐘到期、或有鬧鐘被留住時才會呼叫，每次最多一次。
+    pub(super) fn hold_during_games(
+        &mut self,
+        quiet: impl Fn(&str) -> bool,
+        playing: impl FnOnce() -> bool,
+        now_ms: u64,
+    ) {
+        let (due, others): (Vec<Outgoing>, Vec<Outgoing>) = std::mem::take(&mut self.outbox)
+            .into_iter()
+            .partition(|o| o.alarm.is_some() && quiet(&o.instance_key));
+        self.outbox = others;
+        let waited = now_ms.abs_diff(self.alarms.game_checked_ms) >= GAME_CHECK_MS;
+        if due.is_empty() && (self.alarms.held.is_empty() || !waited) {
+            return;
+        }
+        self.alarms.game_checked_ms = now_ms;
+        if !playing() {
+            self.outbox.extend(due);
+            self.explain_held();
+            return;
+        }
+        for entry in due.into_iter().filter_map(|o| o.alarm) {
+            tracing::info!(instance = %entry.instance_key, "鬧鐘沒有響：正在玩全螢幕遊戲");
+            self.record(&entry, NotifyOutcome::InGame, entry.at_ms, now_ms);
+            self.alarms.held.push(entry);
+        }
+    }
+
+    /// 遊戲結束了：被留住的鬧鐘合成一則通知。
+    fn explain_held(&mut self) {
+        let mut held = std::mem::take(&mut self.alarms.held);
+        held.retain(|entry| self.store.allows(entry.widget_id()));
+        let Some(first) = held.first() else {
+            return;
+        };
+        let count = held.len().to_string();
+        let mut lines: Vec<String> = held
+            .iter()
+            .take(HELD_LISTED)
+            .map(|entry| {
+                let n = &entry.notification;
+                if n.body.is_empty() || n.body == ui_copy::ALARM_NO_LABEL {
+                    n.title.clone()
+                } else {
+                    format!("{} {}", n.title, n.body)
+                }
+            })
+            .collect();
+        if held.len() > HELD_LISTED {
+            lines.push(ui_copy::ALARM_HELD_MORE.replace("{count}", &count));
+        }
+        self.outbox.push(Outgoing {
+            instance_key: first.instance_key.clone(),
+            notification: Notification {
+                title: ui_copy::ALARM_HELD_TITLE.replace("{count}", &count),
+                body: sanitize_text(&lines.join("；"), MAX_BODY_CHARS),
+                urgency: Urgency::Normal,
+                on_click: ClickAction::RevealWidget,
+                expires_after_secs: Some(HELD_NOTICE_SECS),
+            },
+            alarm: None,
+            silent: true,
+        });
     }
 
     /// 鬧鐘的通知已經送出。
@@ -186,6 +265,7 @@ impl NotifyCenter {
         });
         self.alarms.changed.retain(|key| keep(key));
         self.alarms.rung.retain(|key| keep(key));
+        self.alarms.held.retain(|entry| keep(&entry.instance_key));
     }
 
     /// 上次結束時還在響的：補記為沒有回應。
@@ -198,14 +278,19 @@ impl NotifyCenter {
     }
 
     pub(super) fn has_alarm_state(&self) -> bool {
-        !(self.store.events.is_empty() && self.alarms.ringing.is_empty())
+        !(self.store.events.is_empty()
+            && self.alarms.ringing.is_empty()
+            && self.alarms.held.is_empty())
     }
 
     pub(super) fn alarm_wake_ms(&self) -> Option<u64> {
         if !(self.alarms.hide.is_empty() && self.alarms.changed.is_empty()) {
             return Some(0);
         }
-        self.alarms.ringing.iter().map(|r| r.until_ms).min()
+        let held = (!self.alarms.held.is_empty())
+            .then(|| self.alarms.game_checked_ms.saturating_add(GAME_CHECK_MS));
+        let ringing = self.alarms.ringing.iter().map(|r| r.until_ms);
+        ringing.chain(held).min()
     }
 }
 
@@ -242,6 +327,16 @@ impl Notifier {
             .manifest;
         let key = pick(manifest.notifications.as_ref()?);
         crate::load_widget_config_dpapi(configs_dir, manifest, instance_key).remove(key)
+    }
+
+    /// 這個鬧鐘是否設定成玩遊戲時不響；讀不到設定時照常響。
+    pub(super) fn quiet_in_games(
+        registry: &PackageRegistry,
+        configs_dir: &Path,
+        instance_key: &str,
+    ) -> bool {
+        Self::alarm_setting(registry, configs_dir, instance_key, |n| &n.games_setting)
+            .is_some_and(|value| value.trim() == "true")
     }
 
     /// 鬧鐘通知的按鈕與聲音。
@@ -428,10 +523,12 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deskkit_common::notify_policy::{ClickAction, Notification, NotifyStore, Urgency};
+    use deskkit_common::notify_policy::NotifyStore;
 
     const KEY: &str = "com.deskkit.alarm";
     const T0: u64 = 1_800_000_000_000;
+    /// 超過合併寫檔的等待時間。
+    const SAVE_WAIT: u64 = 10_000;
 
     fn alarm(id: &str, at_ms: u64) -> ScheduledNotification {
         ScheduledNotification {
@@ -545,6 +642,149 @@ mod tests {
             c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
             ring(&mut c, T0 + late_ms, 1);
             assert_eq!(outcomes(&c), [("a".to_string(), expected, T0)], "{late_ms}");
+        }
+    }
+
+    /// 到期時正在玩遊戲（替身）：回傳真的會響的數量。
+    fn ring_with(c: &mut NotifyCenter, now_ms: u64, quiet: bool, playing: bool) -> usize {
+        c.poll(now_ms);
+        c.hold_during_games(|_| quiet, || playing, now_ms);
+        c.outbox.iter().filter(|o| o.alarm.is_some()).count()
+    }
+
+    #[test]
+    fn two_alarms_during_a_game_give_one_silent_notice_afterwards() {
+        let mut c = center();
+        c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+        let mut second = alarm("b", T0 + 60_000);
+        second.notification.title = "鬧鐘 07:31".to_string();
+        second.notification.body = ui_copy::ALARM_NO_LABEL.to_string();
+        c.schedule_entry(second, T0 - 1).expect("schedule");
+        for at in [T0, T0 + 60_000] {
+            assert_eq!(ring_with(&mut c, at, true, true), 0);
+            assert_eq!(c.outbox, [], "遊戲上面沒有通知");
+        }
+        let kinds: Vec<_> = outcomes(&c).iter().map(|e| e.1).collect();
+        assert_eq!(kinds, [NotifyOutcome::InGame, NotifyOutcome::InGame]);
+        // 還在玩：什麼都不送；結束後只有一則，不出聲也不補響
+        c.hold_during_games(|_| true, || true, T0 + 120_000);
+        assert_eq!(c.outbox, []);
+        c.hold_during_games(|_| true, || false, T0 + 121_000);
+        let out = c.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].silent && out[0].alarm.is_none());
+        assert_eq!(out[0].notification.title, "玩遊戲時有 2 個鬧鐘沒有響");
+        assert_eq!(out[0].notification.body, "鬧鐘 07:30 起床；鬧鐘 07:31");
+        c.hold_during_games(|_| true, || false, T0 + 122_000);
+        assert_eq!(c.outbox, [], "只說一次");
+        assert!(c.schedule.is_empty());
+    }
+
+    #[test]
+    fn many_held_alarms_are_summed_up() {
+        let mut c = center();
+        for i in 0..5 {
+            let entry = alarm(&format!("a{i}"), T0);
+            c.schedule_entry(entry, T0 - 1).expect("schedule");
+        }
+        ring_with(&mut c, T0, true, true);
+        let held = c.alarms.held.len();
+        c.hold_during_games(|_| true, || false, T0 + 1_000);
+        let out = c.take_outbox();
+        assert!(held > HELD_LISTED, "{held}");
+        assert!(
+            out[0]
+                .notification
+                .body
+                .ends_with(&format!("；…等 {held} 個"))
+        );
+    }
+
+    #[test]
+    fn without_a_game_or_with_the_switch_off_the_alarm_rings() {
+        for (quiet, playing) in [(true, false), (false, true), (false, false)] {
+            let mut c = center();
+            c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+            assert_eq!(ring_with(&mut c, T0, quiet, playing), 1);
+            assert!(c.alarms.held.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_snoozed_alarm_is_held_back_too() {
+        let mut c = center();
+        c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+        ring(&mut c, T0, 1);
+        c.answer(1, ToastReply::Snooze, 10, T0 + 5_000);
+        let again = T0 + 605_000;
+        assert_eq!(ring_with(&mut c, again, true, true), 0);
+        let last = outcomes(&c).pop().map(|e| (e.1, e.2));
+        assert_eq!(last, Some((NotifyOutcome::InGame, again)));
+    }
+
+    #[test]
+    fn a_game_that_starts_while_an_alarm_rings_does_not_stop_it() {
+        let mut c = center();
+        c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+        ring(&mut c, T0, 1);
+        c.hold_during_games(|_| true, || true, T0 + 1_000);
+        assert_eq!(c.alarms.ringing.len(), 1);
+        assert!(c.alarms.hide.is_empty() && c.alarms.held.is_empty());
+    }
+
+    #[test]
+    fn a_restart_while_held_back_keeps_the_mark_and_does_not_ring() {
+        let mut c = center();
+        c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+        ring_with(&mut c, T0, true, true);
+        let raw = c.take_save(T0).expect("saved at once").to_json();
+        let start = T0 + 60_000;
+        let mut next = NotifyCenter::new(NotifyStore::from_json(&raw), start);
+        next.recover_interrupted(start);
+        assert_eq!(ring(&mut next, start + 5_000, 1), 0);
+        assert_eq!(outcomes(&next), [("a".into(), NotifyOutcome::InGame, T0)]);
+    }
+
+    #[test]
+    fn games_are_only_looked_for_when_an_alarm_needs_it() {
+        let calls = std::cell::Cell::new(0);
+        let ask = |playing: bool| {
+            calls.set(calls.get() + 1);
+            playing
+        };
+        let mut c = center();
+        c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+        let _ = c.take_save(T0 + SAVE_WAIT);
+        assert_eq!(c.next_wake_ms(), Some(T0), "只等鬧鐘本身");
+        c.hold_during_games(|_| true, || ask(true), T0 - 1);
+        assert_eq!(calls.get(), 0);
+        c.poll(T0);
+        c.hold_during_games(|_| true, || ask(true), T0);
+        assert_eq!(calls.get(), 1);
+        c.alarms.changed.clear();
+        let _ = c.take_save(T0);
+        assert_eq!(c.next_wake_ms(), Some(T0 + GAME_CHECK_MS));
+        c.hold_during_games(|_| true, || ask(true), T0 + 100);
+        assert_eq!(calls.get(), 1, "還沒到下一次查詢");
+        c.hold_during_games(|_| true, || ask(false), T0 + GAME_CHECK_MS);
+        assert_eq!(calls.get(), 2);
+        c.take_outbox();
+        assert_eq!(c.next_wake_ms(), None, "結束後不再醒來");
+    }
+
+    #[test]
+    fn a_removed_card_or_muted_widget_gets_no_notice() {
+        for removed in [true, false] {
+            let mut c = center();
+            c.schedule_entry(alarm("a", T0), T0 - 1).expect("schedule");
+            ring_with(&mut c, T0, true, true);
+            if removed {
+                c.retain_alarms(|_| false, T0);
+            } else {
+                c.set_enabled(None, false);
+            }
+            c.hold_during_games(|_| true, || false, T0 + 1_000);
+            assert_eq!(c.outbox, []);
         }
     }
 
