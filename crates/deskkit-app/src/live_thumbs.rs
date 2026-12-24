@@ -551,7 +551,8 @@ enum LocalAnswer {
         busy: bool,
     },
     Calendar(Option<String>),
-    Audio(String),
+    /// 讀不到時為 `None`
+    Audio(Option<String>),
 }
 
 /// 一種本機狀態的查詢進度。
@@ -627,7 +628,8 @@ impl LocalProbe {
                     &mut self.calendar
                 }
                 LocalAnswer::Audio(devices) => {
-                    local.audio_devices = Some(devices);
+                    // 讀不到時保留上一次的清單
+                    local.audio_devices = devices.or(local.audio_devices.take());
                     &mut self.audio
                 }
             };
@@ -672,9 +674,11 @@ fn read_local(data_dir: &Path, query: LocalQuery) -> LocalAnswer {
         LocalQuery::Calendar => LocalAnswer::Calendar(
             deskkit_connect::accounts::linked_state(CALENDAR_ID, data_dir).map(|(_, wire)| wire),
         ),
-        LocalQuery::Audio => LocalAnswer::Audio(deskkit_telemetry::serialize_audio_devices_state(
-            &deskkit_telemetry::enumerate_audio_output_devices(),
-        )),
+        LocalQuery::Audio => LocalAnswer::Audio(
+            deskkit_telemetry::enumerate_audio_output_devices()
+                .ok()
+                .map(|devices| deskkit_telemetry::serialize_audio_devices_state(&devices)),
+        ),
     }
 }
 
@@ -1482,7 +1486,7 @@ mod tests {
                     busy: true,
                 },
                 LocalQuery::Calendar => LocalAnswer::Calendar(None),
-                LocalQuery::Audio => LocalAnswer::Audio("1|喇叭".to_string()),
+                LocalQuery::Audio => LocalAnswer::Audio(Some("1|喇叭".to_string())),
             }
         });
         let mut local = LocalState::default();

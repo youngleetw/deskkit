@@ -159,6 +159,29 @@ fn a_failed_switch_goes_back_and_says_so_briefly() {
     }
 }
 
+/// 選擇標示為使用中的裝置也會請宿主確認（Windows 可能只換了一半）；失敗時同樣說明。
+#[test]
+fn choosing_the_active_device_still_asks_the_host() {
+    let device = |id: &str, is_default| MixerDevice {
+        id: id.to_string(),
+        name: id.to_string(),
+        kind: crate::shared::DeviceKind::Speaker,
+        volume_pct: 50,
+        muted: false,
+        is_default,
+    };
+    let mut devices = [device(A, true), device(B, false)];
+    let mut picker = OutputPicker::default();
+    let choose = format!("{SET_DEVICE}{A}");
+    assert_eq!(picker.on_action(&choose, &mut devices), Some(false));
+    assert_eq!(picker.requested, Some(false));
+    picker.on_devices(&devices, false);
+    assert!(!picker.failed() && picker.requested.is_none());
+    assert_eq!(picker.on_action(&choose, &mut devices), Some(false));
+    picker.on_devices(&devices, true);
+    assert!(picker.failed());
+}
+
 /// 沒有要求過切換時，失敗標記不顯示任何說明（例如另一種顯示內容送出的切換）。
 #[test]
 fn a_failure_mark_without_a_request_is_ignored() {

@@ -13,9 +13,10 @@ pub mod wireless_battery;
 pub mod worker;
 
 pub use audio_mixer::{
-    AudioOutputDevice, OutputEndpoints, OutputKind, SystemOutputs, control_audio_device,
-    enumerate_audio_output_devices, serialize_audio_devices_state, switch_output,
-    take_audio_devices_changed, watch_audio_devices,
+    AudioOutputDevice, OutputKind, OutputsUnavailable, SwitchReport, control_audio_device,
+    current_output_devices, enumerate_audio_output_devices, request_output_switch,
+    serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
+    watch_audio_devices,
 };
 pub use collectors::{AudioControlCommand, WindowsTelemetryProvider, control_master_audio};
 pub use deskkit_common::RingBuffer;

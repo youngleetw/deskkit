@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
@@ -22,12 +22,19 @@ use windows::Win32::System::Com::StructuredStorage::{
     PropVariantToStringAlloc, PropVariantToUInt32,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+    CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     STGM_READ,
 };
 use windows::core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, implement};
 
 use crate::collectors::AudioControlCommand;
+
+mod output_sync;
+pub use output_sync::{
+    OutputEndpoints, SwitchOutcome, SwitchReport, current_output_devices, request_output_switch,
+    switch_output, take_audio_devices_changed, take_switch_report,
+};
 
 /// `PKEY_Device_FriendlyName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 14)。
 static PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -92,6 +99,18 @@ pub struct AudioOutputDevice {
     pub kind: OutputKind,
 }
 
+/// 讀不到輸出裝置（例如音訊服務正在重新啟動），與「沒有輸出裝置」不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputsUnavailable;
+
+impl std::fmt::Display for OutputsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("讀不到音訊輸出裝置")
+    }
+}
+
+impl std::error::Error for OutputsUnavailable {}
+
 /// 精簡清理 Windows 音訊裝置名稱（移除過長重複括號，同時保留型號辨識度）。
 #[must_use]
 pub fn clean_audio_device_name(raw: &str) -> String {
@@ -123,29 +142,30 @@ pub fn serialize_audio_devices_state(devices: &[AudioOutputDevice]) -> String {
 }
 
 /// 列舉本機所有啟用中 (`DEVICE_STATE_ACTIVE`) 之音訊輸出端點與其即時音量／靜音狀態。
-#[must_use]
-pub fn enumerate_audio_output_devices() -> Vec<AudioOutputDevice> {
+///
+/// # Errors
+/// 音訊服務沒有回應時回傳 [`OutputsUnavailable`]；沒有裝置則是空清單。
+pub fn enumerate_audio_output_devices() -> Result<Vec<AudioOutputDevice>, OutputsUnavailable> {
     // SAFETY: 標準 Core Audio COM 唯讀枚舉；若執行緒已初始化其他公寓模式安全沿用。
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(enumerator) =
-            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return Vec::new();
-        };
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|_| OutputsUnavailable)?;
 
-        let default_id = enumerator
+        let default_id = match enumerator
             .GetDefaultAudioEndpoint(eRender, eMultimedia)
             .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
-            .ok()
-            .and_then(|dev| read_device_id(&dev));
+        {
+            Ok(dev) => read_device_id(&dev),
+            Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => None,
+            Err(_) => return Err(OutputsUnavailable),
+        };
 
-        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
-            return Vec::new();
-        };
-        let Ok(count) = collection.GetCount() else {
-            return Vec::new();
-        };
+        let count = enumerator
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .and_then(|collection| Ok((collection.GetCount()?, collection)));
+        let (count, collection) = count.map_err(|_| OutputsUnavailable)?;
 
         let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(32));
         for idx in 0..count.min(32) {
@@ -157,10 +177,20 @@ pub fn enumerate_audio_output_devices() -> Vec<AudioOutputDevice> {
             }
         }
 
+        if all_unreadable(count, out.len()) {
+            return Err(OutputsUnavailable);
+        }
+
         // 只依名稱排序：改用另一個裝置時只有勾號移動，各列的位置不變
         out.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
-        out
+        Ok(out)
     }
+}
+
+/// Windows 列出了裝置但一個都讀不到：音訊服務沒有回應，不是沒有裝置。
+/// 只有部分讀不到時（例如剛拔除）照常使用其餘的裝置。
+const fn all_unreadable(listed: u32, readable: usize) -> bool {
+    listed > 0 && readable == 0
 }
 
 /// 控制指定輸出裝置（若 `device_id` 為 `None` 或找不到則控制系統預設輸出裝置）的音量或靜音狀態。
@@ -221,27 +251,23 @@ pub fn control_audio_device(
     }
 }
 
-/// 切換輸出裝置時一起改變的角色：一般音效與多媒體。
-///
-/// Windows 把「通訊」的預設裝置當成另一個設定（音效設定的「設為預設通訊裝置」），從音量快顯選擇
-/// 輸出裝置不應該連通話用的耳機也換掉，因此不動 `eCommunications`。
-const SWITCH_ROLES: [ERole; 2] = [eConsole, eMultimedia];
-
-/// 列舉與切換輸出裝置；測試以假的實作取代，不碰真實裝置。
-pub trait OutputEndpoints {
-    /// 目前啟用中的輸出裝置。
-    fn devices(&mut self) -> Vec<AudioOutputDevice>;
-    /// 把 `id` 設為 `role` 的預設裝置；回傳 Windows 是否接受。
-    fn set_default(&mut self, id: &str, role: ERole) -> bool;
-}
-
 /// Windows 的實際裝置。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemOutputs;
 
 impl OutputEndpoints for SystemOutputs {
-    fn devices(&mut self) -> Vec<AudioOutputDevice> {
+    fn devices(&mut self) -> Result<Vec<AudioOutputDevice>, OutputsUnavailable> {
         enumerate_audio_output_devices()
+    }
+
+    fn default_id(&mut self, role: ERole) -> Option<String> {
+        // SAFETY: 標準 Core Audio COM 唯讀查詢；介面都在本函式內釋放。
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            read_device_id(&enumerator.GetDefaultAudioEndpoint(eRender, role).ok()?)
+        }
     }
 
     fn set_default(&mut self, id: &str, role: ERole) -> bool {
@@ -250,28 +276,6 @@ impl OutputEndpoints for SystemOutputs {
         DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel);
         accepted
     }
-}
-
-/// 改用輸出裝置 `id`；回傳（切換後重新列舉的裝置, 是否成功）。
-///
-/// 只接受目前清單裡有的代碼。Windows 接受請求後還要讀回來確認預設裝置真的換了才算成功。
-pub fn switch_output(
-    outputs: &mut dyn OutputEndpoints,
-    id: &str,
-) -> (Vec<AudioOutputDevice>, bool) {
-    let before = outputs.devices();
-    match before.iter().find(|d| d.id == id) {
-        None => return (before, false),
-        Some(device) if device.is_default => return (before, true),
-        Some(_) => {}
-    }
-    let mut accepted = true;
-    for role in SWITCH_ROLES {
-        accepted &= outputs.set_default(id, role);
-    }
-    let after = outputs.devices();
-    let switched = accepted && after.iter().any(|d| d.is_default && d.id == id);
-    (after, switched)
 }
 
 /// 預設輸出裝置改變過幾次；背景取樣據此放掉快取的舊裝置。
@@ -286,12 +290,6 @@ pub(crate) fn default_output_generation() -> u64 {
     DEFAULT_GENERATION.load(Ordering::Acquire)
 }
 
-/// 取走「裝置改變過」的記號。
-#[must_use]
-pub fn take_audio_devices_changed() -> bool {
-    DEVICES_CHANGED.swap(false, Ordering::AcqRel)
-}
-
 /// 留下記號並叫醒宿主；一次插拔會連續收到好幾則通知，宿主處理之前只叫醒一次。
 fn note_devices_changed() {
     DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -302,14 +300,28 @@ fn note_devices_changed() {
     }
 }
 
+/// 已向 Windows 登記裝置通知（或正在登記）。
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
 /// 裝置加入、移除、停用、改名或預設裝置改變時留下記號（[`take_audio_devices_changed`]）並呼叫 `wake`。
 ///
-/// 第一次呼叫時向 Windows 登記一次，之後重複呼叫沒有作用；登記失敗時下次再試。
+/// 第一次呼叫時向 Windows 登記一次，之後重複呼叫沒有作用；登記失敗時在背景重試幾次。
 pub fn watch_audio_devices(wake: fn()) {
-    static WATCHING: AtomicBool = AtomicBool::new(false);
     let _ = WAKE_HOST.set(wake);
+    if !register_once() {
+        output_sync::start_recovery();
+    }
+}
+
+/// 還沒有登記到裝置通知。
+fn registration_missing() -> bool {
+    !WATCHING.load(Ordering::Acquire)
+}
+
+/// 還沒登記時登記一次；回傳是否已登記。
+fn register_once() -> bool {
     if WATCHING.swap(true, Ordering::AcqRel) {
-        return;
+        return true;
     }
     // SAFETY: 標準 Core Audio COM 登記。列舉器與回呼物件刻意留到程序結束、不取消登記：
     // 回呼只碰靜態的原子變數與一個不擷取狀態的函式，任何時候被呼叫都安全。
@@ -326,6 +338,44 @@ pub fn watch_audio_devices(wake: fn()) {
     };
     if registered.is_err() {
         WATCHING.store(false, Ordering::Release);
+    }
+    registered.is_ok()
+}
+
+/// 在用完即結束的執行緒（見 [`WorkerApartment`]）上登記；回傳是否已登記。
+fn register_from_worker() -> bool {
+    if !registration_missing() {
+        return true;
+    }
+    // SAFETY: 不傳入指標。登記的物件留到程序結束，它所在的多執行緒公寓也要在這個執行緒結束後繼續存在，
+    // 因此成功時刻意不歸還這次使用；失敗時以下方的 `CoDecrementMTAUsage` 歸還。
+    let Ok(usage) = (unsafe { CoIncrementMTAUsage() }) else {
+        return false;
+    };
+    let registered = register_once();
+    if !registered {
+        // SAFETY: `usage` 來自上方成功的 `CoIncrementMTAUsage`，只歸還這一次。
+        let _ = unsafe { CoDecrementMTAUsage(usage) };
+    }
+    registered
+}
+
+/// 背景執行緒上的多執行緒 COM 公寓，離開時歸還。
+struct WorkerApartment(bool);
+
+impl WorkerApartment {
+    fn enter() -> Self {
+        // SAFETY: 在剛建立、還沒有使用 COM 的執行緒上初始化；成功時由 `Drop` 在同一個執行緒歸還。
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for WorkerApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: 對應 `enter` 中成功的初始化；此時這個執行緒上的 COM 介面都已釋放。
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -494,112 +544,6 @@ unsafe fn read_audio_device_info(
 mod tests {
     use super::*;
 
-    /// 假的裝置：記下每一次切換，不碰 Windows。
-    struct Fake {
-        devices: Vec<AudioOutputDevice>,
-        /// 接受切換的角色
-        accepts: Vec<ERole>,
-        /// 接受之後預設裝置是否真的改變
-        applies: bool,
-        calls: Vec<(String, ERole)>,
-    }
-
-    impl OutputEndpoints for Fake {
-        fn devices(&mut self) -> Vec<AudioOutputDevice> {
-            self.devices.clone()
-        }
-
-        fn set_default(&mut self, id: &str, role: ERole) -> bool {
-            self.calls.push((id.to_string(), role));
-            let accepted = self.accepts.contains(&role);
-            if accepted && self.applies && role == eMultimedia {
-                for d in &mut self.devices {
-                    d.is_default = d.id == id;
-                }
-            }
-            accepted
-        }
-    }
-
-    const SPEAKER: &str = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
-    const HEADSET: &str = "{0.0.0.00000000}.{66666666-7777-8888-9999-000000000000}";
-
-    fn fake() -> Fake {
-        let device = |id: &str, is_default| AudioOutputDevice {
-            id: id.to_string(),
-            name: id.to_string(),
-            volume_pct: 50,
-            muted: false,
-            is_default,
-            kind: OutputKind::Other,
-        };
-        Fake {
-            devices: vec![device(SPEAKER, true), device(HEADSET, false)],
-            accepts: vec![eConsole, eMultimedia],
-            applies: true,
-            calls: Vec::new(),
-        }
-    }
-
-    fn default_id(devices: &[AudioOutputDevice]) -> Option<&str> {
-        devices.iter().find(|d| d.is_default).map(|d| d.id.as_str())
-    }
-
-    #[test]
-    fn switching_sets_console_and_multimedia_but_not_communications() {
-        let mut outputs = fake();
-        let (devices, switched) = switch_output(&mut outputs, HEADSET);
-        assert!(switched);
-        assert_eq!(default_id(&devices), Some(HEADSET));
-        assert_eq!(
-            outputs.calls,
-            [
-                (HEADSET.to_string(), eConsole),
-                (HEADSET.to_string(), eMultimedia)
-            ]
-        );
-        // 已經在使用：不必再請 Windows 切換
-        let (_, switched) = switch_output(&mut outputs, HEADSET);
-        assert!(switched);
-        assert_eq!(outputs.calls.len(), 2);
-    }
-
-    /// 只有目前清單裡完全相同的代碼會交給 Windows。
-    #[test]
-    fn only_ids_from_the_current_list_reach_windows() {
-        for id in [
-            "",
-            " ",
-            "{0.0.0.00000000}",
-            "{0.0.0.00000000}.{66666666-7777-8888-9999-000000000000} ",
-            "{0.0.1.00000000}.{66666666-7777-8888-9999-000000000000}",
-            "../../etc",
-        ] {
-            let mut outputs = fake();
-            let (devices, switched) = switch_output(&mut outputs, id);
-            assert!(!switched, "{id:?}");
-            assert_eq!(default_id(&devices), Some(SPEAKER));
-            assert_eq!(outputs.calls, []);
-        }
-    }
-
-    #[test]
-    fn a_refused_or_ignored_switch_is_reported_as_failed() {
-        for (accepts, applies) in [
-            (vec![], true),
-            (vec![eConsole], true),
-            (vec![eMultimedia], true),
-            (vec![eConsole, eMultimedia], false),
-        ] {
-            let mut outputs = Fake {
-                accepts,
-                applies,
-                ..fake()
-            };
-            assert!(!switch_output(&mut outputs, HEADSET).1);
-        }
-    }
-
     /// 一次插拔的多則通知只叫醒宿主一次，處理後才會再叫醒。
     #[test]
     fn a_burst_of_device_events_wakes_the_host_once() {
@@ -619,6 +563,14 @@ mod tests {
         note_devices_changed();
         assert_eq!(WAKES.load(Ordering::Acquire), 2);
         assert!(take_audio_devices_changed());
+    }
+
+    /// 「一個都讀不到」是錯誤，「沒有裝置」與「部分讀不到」不是。
+    #[test]
+    fn unreadable_devices_are_not_an_empty_list() {
+        assert!(all_unreadable(2, 0));
+        assert!(!all_unreadable(0, 0));
+        assert!(!all_unreadable(2, 1));
     }
 
     #[test]

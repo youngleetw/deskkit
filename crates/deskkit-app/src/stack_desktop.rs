@@ -600,7 +600,7 @@ pub(super) fn push_audio_to_parked(
 ) {
     for p in &mut w.stack.parked {
         if p.pkg.manifest.has_telemetry_permission("audio.volume") {
-            let kv = super::audio_devices_push(&mut p.config_values, devices, false);
+            let kv = super::audio_devices_push(&mut p.config_values, Some(devices), false);
             let _ = p.sandbox.on_config_changed(&kv);
         }
     }

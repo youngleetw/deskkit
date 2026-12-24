@@ -110,14 +110,20 @@ impl OutputPicker {
         self.clear_failure();
         let from_list = std::mem::take(&mut self.open);
         if active {
+            // 卡片上已經是它：仍請宿主確認，Windows 只換了一半時才修得回來；沒有要改時宿主不做事
+            self.request(id, from_list);
             return from_list;
         }
         for device in devices.iter_mut() {
             device.is_default = device.id == id;
         }
+        self.request(id, from_list);
+        true
+    }
+
+    fn request(&mut self, id: &str, from_list: bool) {
         self.requested = Some(from_list);
         let _ = host_open_uri(&format!("deskkit-action://audio/set-default?{id}"));
-        true
     }
 
     /// 收到宿主的裝置清單：失敗時（勾號已隨清單回到原來的裝置）回到選擇的地方並說明。
