@@ -295,7 +295,7 @@ impl<'a> View<'a> {
     }
 
     /// 用量與時間對照表：一項額度一列，欄寬固定、靠右對齊。
-    /// `clock` 時寫重置時刻（旁邊沒有時間表），否則寫百分比；`icons` 時標出服務；`wide` 時多一欄平均可用。
+    /// `clock` 時寫重置時刻（旁邊沒有時間表），否則寫百分比；`icons` 時標出服務；`wide` 時多一欄每天或每小時可用。
     fn pace_table(
         &self,
         sections: &[Section<'_>],
@@ -323,7 +323,7 @@ impl<'a> View<'a> {
         } else {
             self.mode.word_long()
         };
-        let titles = [first, "時間已過", "用量", "平均可用"];
+        let titles = [first, "週期已過", "用量", "可用"];
         let head = titles
             .into_iter()
             .zip(widths)
@@ -362,7 +362,9 @@ impl<'a> View<'a> {
                 column_right(strong(pace.word(), FACT, pace.color()), widths[2]),
             ]);
             if wide {
-                let share = facts::allowance(quota, self.now_ms).unwrap_or_default();
+                let share = facts::allowance(quota, self.now_ms)
+                    .map(|(name, share)| format!("{} {share}", name.trim_end_matches("可用")))
+                    .unwrap_or_default();
                 row.push(column_right(
                     strong(share, FACT, SemanticColor::Primary),
                     widths[3],
@@ -373,7 +375,7 @@ impl<'a> View<'a> {
         Some(vstack(3.0, rows))
     }
 
-    /// 一項額度的全部細節：百分比、進度條、倒數，再加上重置時刻、時間進度、速度與平均可用。
+    /// 一項額度的全部細節：百分比、進度條、倒數，再加上重置時刻、週期進度、用量快慢與每天或每小時可用。
     /// `max_facts` 是最多幾列事實。
     pub(super) fn detail(&self, section: &Section<'_>, quota: &Quota, max_facts: usize) -> UiNode {
         const SCALE: Scale = Scale::LARGE;
@@ -392,7 +394,7 @@ impl<'a> View<'a> {
             primary,
         );
         push(
-            "時間已過",
+            "週期已過",
             facts::elapsed_pct(quota, self.now_ms).map(|pct| format!("{pct}%")),
             primary,
         );
@@ -401,7 +403,9 @@ impl<'a> View<'a> {
             pace.map(|p| p.word().to_string()),
             pace.map_or(primary, facts::Pace::color),
         );
-        push("平均可用", facts::allowance(quota, self.now_ms), primary);
+        if let Some((name, share)) = facts::allowance(quota, self.now_ms) {
+            push(name, Some(share), primary);
+        }
         push("開始", self.started(quota), primary);
         facts.truncate(max_facts);
         let mut children = vec![cell];
@@ -453,14 +457,14 @@ impl<'a> View<'a> {
             let mut rows = vec![vstack(
                 0.0,
                 vec![
-                    fact("時間已過", format!("{elapsed}%"), primary),
+                    fact("週期已過", format!("{elapsed}%"), primary),
                     Self::bar(elapsed, gray),
                 ],
             )];
             let pace = facts::pace(quota, self.now_ms);
             rows.extend(pace.map(|p| fact("用量", p.word().to_string(), p.color())));
             let share = facts::allowance(quota, self.now_ms);
-            rows.extend(share.map(|share| fact("平均可用", share, primary)));
+            rows.extend(share.map(|(name, share)| fact(name, share, primary)));
             if wide {
                 rows = vec![halves(rows, 1)];
             }
@@ -564,12 +568,12 @@ impl<'a> View<'a> {
             let pace = facts::pace(quota, self.now_ms);
             let pace = pace.map(|p| fact("用量", p.word().to_string(), p.color()));
             let share = facts::allowance(quota, self.now_ms);
-            let share = share.map(|share| fact("平均可用", share, primary));
+            let share = share.map(|(name, share)| fact(name, share, primary));
             let started = self.started(quota).map(|at| fact("開始", at, primary));
             let reset = facts::reset_clock(quota, self.now_ms, self.tz_offset_min)
                 .map(|at| fact("重置", at, primary));
             let passed = elapsed.map(|elapsed| {
-                let line = fact("時間已過", format!("{elapsed}%"), primary);
+                let line = fact("週期已過", format!("{elapsed}%"), primary);
                 let track = Self::bar(elapsed, SemanticColor::Secondary);
                 vstack(0.0, vec![line, track])
             });

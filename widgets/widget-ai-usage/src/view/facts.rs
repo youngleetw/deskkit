@@ -75,22 +75,23 @@ pub fn pace(quota: &Quota, now_ms: u64) -> Option<Pace> {
     })
 }
 
-/// 剩下的額度平均分到重置之前（例：`每天 20%`、`每小時 27%`）；不足一個單位時為 `None`。
-pub fn allowance(quota: &Quota, now_ms: u64) -> Option<String> {
+/// 剩下的額度平均分到重置之前（例：「每天可用」與 `20%`、「每小時可用」與 `27%`）；不足一個單位時為 `None`。
+pub fn allowance(quota: &Quota, now_ms: u64) -> Option<(&'static str, String)> {
     let left = quota.reset_s?.checked_sub(now_ms / 1_000)?;
     let (unit, name) = if left >= 86_400 {
-        (86_400, "每天")
+        (86_400, "每天可用")
     } else if left >= 3_600 {
-        (3_600, "每小時")
+        (3_600, "每小時可用")
     } else {
         return None;
     };
     let share = u64::from(100 - quota.used_pct.min(100)) * unit / left;
-    Some(if share == 0 && quota.used_pct < 100 {
-        format!("{name}不到 1%")
+    let share = if share == 0 && quota.used_pct < 100 {
+        "不到 1%".to_string()
     } else {
-        format!("{name} {share}%")
-    })
+        format!("{share}%")
+    };
+    Some((name, share))
 }
 
 /// 本機時刻：`今天 12:35`、`明天 09:00`、`12/27 22:29`。
