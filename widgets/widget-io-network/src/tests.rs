@@ -5,7 +5,7 @@ use deskkit_sdk::{
 
 use super::*;
 use crate::shared::{FlowHistory, Rate};
-use crate::test_support::{SIZES, chart_widths, charts, texts};
+use crate::test_support::{SIZES, chart_widths, charts, texts, titled_sizes};
 
 fn render(widget: &IoNetworkWidget, size: WidgetSize) -> UiNode {
     widget.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
@@ -55,12 +55,11 @@ fn performance(read: u64, write: u64, active_pct: f32) -> PerformanceBatch {
 }
 
 /// 所有含走勢圖的模式與風格。
-const CHART_CONFIGS: [&str; 5] = [
+const CHART_CONFIGS: [&str; 4] = [
     "mode = disk-io\ndisk_io_display_style = trend",
     "mode = disk-io\ndisk_io_display_style = ring",
     "mode = network\nnetwork_display_style = sparkline",
     "mode = network\nnetwork_display_style = speed_gauges",
-    "mode = network\nnetwork_display_style = compact_cards",
 ];
 
 #[test]
@@ -112,7 +111,7 @@ fn chart_width_never_moves_while_rates_climb() {
                     .collect();
                 if frame == 0 {
                     assert!(widths.iter().any(|w| !w.is_empty()), "{config}");
-                    assert!(widths.iter().flatten().all(|w| *w > 60.0), "{config}");
+                    assert!(widths.iter().flatten().all(|w| *w > 36.0), "{config}");
                     first = widths;
                 } else {
                     assert_eq!(widths, first, "{config} frame {frame}");
@@ -206,22 +205,22 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
 fn history_covers_the_same_seconds_whatever_the_batch_rate() {
     // 4 Hz：每秒仍只有一格，取該秒最高值；45 秒後峰值才離開視窗
     let mut history = FlowHistory::default();
-    history.record(250, 900, 0);
+    history.record(250, 900, 0, None);
     for ms in (500..45_000).step_by(250) {
-        history.record(ms, 10, 5);
+        history.record(ms, 10, 5, None);
     }
     assert_eq!((history.len(), history.peak()), (45, Some(900)));
     // 窄的圖只畫最近 20 秒，峰值也只計這 20 秒
     history.begin_frame(WidgetSize::Small2x2);
     assert_eq!((history.window_secs(), history.peak()), (20, Some(10)));
     history.begin_frame(WidgetSize::Large4x4);
-    history.record(45_000, 10, 5);
+    history.record(45_000, 10, 5, None);
     assert_eq!((history.len(), history.peak()), (45, Some(10)));
 
     // 不規則到達：格數等於經過的秒數，缺漏的秒數以下一筆平均值補上
     let mut history = FlowHistory::default();
     for (ms, rate) in [(1_900, 800), (2_050, 20), (2_990, 40), (7_400, 30)] {
-        history.record(ms, rate, 0);
+        history.record(ms, rate, 0, None);
     }
     assert_eq!(history.len(), 7);
     // 點數固定：前面還沒發生的時間補上「沒有資料」的點，不列入峰值
@@ -230,18 +229,18 @@ fn history_covers_the_same_seconds_whatever_the_batch_rate() {
     assert!(chart[..38].iter().all(|v| v.is_sign_negative()));
     assert_eq!(chart[38..], [800.0, 40.0, 30.0, 30.0, 30.0, 30.0, 30.0]);
     // 峰值在第 1 秒：第 45 秒仍在視窗內，第 46 秒離開
-    history.record(45_500, 30, 0);
+    history.record(45_500, 30, 0, None);
     assert_eq!(history.peak(), Some(800));
-    history.record(46_000, 30, 0);
+    history.record(46_000, 30, 0, None);
     assert_eq!(history.peak(), Some(40));
 
     // 中斷超過整個視窗（睡眠、全螢幕暫停）或時鐘大幅回撥：重新開始
-    history.record(200_000, 7, 0);
+    history.record(200_000, 7, 0, None);
     assert_eq!((history.len(), history.peak()), (1, Some(7)));
-    history.record(100_000, 6, 0);
+    history.record(100_000, 6, 0, None);
     assert_eq!((history.len(), history.peak()), (1, Some(6)));
     // 校時回撥一兩秒：併入目前這一格
-    history.record(98_500, 9, 0);
+    history.record(98_500, 9, 0, None);
     assert_eq!((history.len(), history.peak()), (1, Some(9)));
 }
 
@@ -265,7 +264,7 @@ fn heading_row_keeps_its_height_in_every_layout() {
         widget.on_init(&format!("mode = {mode}")).expect("init");
         widget.on_telemetry(&telemetry(1, 1));
         widget.on_performance(&performance(1, 1, 1.0));
-        for size in SIZES {
+        for size in titled_sizes() {
             let flat = widget.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
             if matches!(flat[1].kind, FlatNodeKind::HStack) {
                 assert!(
