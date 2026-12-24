@@ -539,9 +539,9 @@ fn ai_usage() -> Vec<AuditSample> {
         "gemini",
         "Google AI Pro",
         &[
-            ("Gemini", AI_WEEK, 93, Some(6 * day + 23 * hour)),
+            ("Gemini", AI_WEEK, 93, Some(day + 3 * hour)),
             ("Gemini", AI_5H, 0, Some(4 * hour + 59 * 60)),
-            ("Claude/GPT", AI_WEEK, 85, Some(6 * day + 23 * hour)),
+            ("Claude/GPT", AI_WEEK, 85, Some(day + 3 * hour)),
             ("Claude/GPT", AI_5H, 0, Some(4 * hour + 59 * 60)),
         ],
     );
