@@ -27,8 +27,8 @@ use crate::photo::PhotoSet;
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket, StackIndicator, TileImages};
 
-/// 改變的範圍超過卡片的這個比例時整張重畫；動畫以外的變化目前一律整張重畫。
-const MOST_OF_CARD: f32 = 0.0;
+/// 改變的範圍超過卡片的這個比例時整張重畫：省下的不多，少一條路徑。
+const MOST_OF_CARD: f32 = 0.6;
 /// 反鋸齒與線寬最多超出計算範圍多少（DIP）。
 pub(super) const PAD: f32 = 3.0;
 /// 模糊的陰影最遠到標準差的幾倍。
@@ -780,7 +780,7 @@ fn most_of_card(rect: &RECT, packet: &RenderPacket) -> bool {
 mod tests {
     use deskkit_common::{SemanticColor, ThemeMode, UiNode, WidgetToneConfig};
 
-    use super::super::BenchSurface;
+    use super::super::{BenchSurface, OffscreenFrame};
     use super::*;
 
     const SIZE: (f32, f32) = (340.0, 160.0);
@@ -794,6 +794,11 @@ mod tests {
             ..WidgetToneConfig::default()
         };
         packet
+    }
+
+    fn differs(a: &OffscreenFrame, b: &OffscreenFrame) -> u8 {
+        let pairs = a.bgra_pixels.iter().zip(&b.bgra_pixels);
+        pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
     }
 
     fn card(value: &str, note: &str, ratio: f32) -> UiNode {
@@ -811,6 +816,49 @@ mod tests {
                 },
                 UiNode::text(note, 11.0, false),
             ],
+        }
+    }
+
+    #[test]
+    fn a_changed_value_repaints_only_its_area_and_matches_a_whole_repaint() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for (scale, glass) in [(1.0, 80), (1.25, 0), (1.5, 80), (1.5, 0)] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let (mut partial, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+            let mut parts = 0;
+            for (value, note, ratio) in [
+                ("7%", "共 32 GB", 0.2),
+                ("100 %", "共 32 GB", 0.2),
+                ("7%", "共 32 GB", 0.2),
+                ("7%", "", 0.2),
+                ("7%", "共 32 GB", 0.9),
+                ("7%", "共 32 GB", 0.9),
+            ] {
+                let packet = packet(scale, glass, &card(value, note, ratio));
+                let drawn = partial
+                    .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                    .expect("partial");
+                parts += usize::from(matches!(drawn, Drawn::Part(_)));
+                whole.forget();
+                whole
+                    .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                    .expect("whole");
+                let (a, b) = (partial.pixels().expect("a"), whole.pixels().expect("b"));
+                // 透明的卡片上模糊的陰影只算一部分時，8 位元進位最多差一階
+                let worst = differs(&a, &b);
+                assert!(
+                    worst <= u8::from(glass == 0),
+                    "縮放 {scale} 玻璃 {glass}：{value} {note} 差 {worst}"
+                );
+            }
+            assert!(
+                parts >= 3 || glass == 0,
+                "縮放 {scale} 玻璃 {glass}：只有 {parts} 次局部重畫"
+            );
+            // 最後一次內容完全相同：不必畫
+            let same = packet(scale, glass, &card("7%", "共 32 GB", 0.9));
+            let drawn = partial.draw_frame(&gpu, &mut resources, &same, None, &[]);
+            assert_eq!(drawn.expect("same"), Drawn::Nothing);
         }
     }
 

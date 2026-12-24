@@ -19,6 +19,7 @@ mod backdrop_sync;
 mod background;
 mod callback_timing;
 mod card_bench;
+mod card_check;
 mod card_dialogs;
 mod card_menu;
 mod crash_recovery;

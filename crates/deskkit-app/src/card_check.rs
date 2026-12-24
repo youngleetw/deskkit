@@ -1,0 +1,523 @@
+//! `--bench-thumbnails --bench-scenario card-check`：逐像素核對桌面卡片的局部重畫。
+//!
+//! 每個套件的每種樣式與尺寸都走過同一串變化（數值變長再變短、文字消失再出現、換圖示、懸停、按下、頁碼、
+//! 換堆疊成員、換深淺色、移動、換掉繪圖裝置、數字動畫）。同一串內容畫在兩張沒有視窗的卡片上：
+//! 一張照桌面的方式只畫需要的部分（更新的範圍先塗滿雜色，漏畫就看得出來），另一張每次都整張重畫；
+//! 兩張必須逐像素相同，只容許 8 位元進位的一階之差。
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
+use deskkit_common::{
+    CARD_SHADOW_OUTSET_DIP, FlatNodeKind, FlatUiNode, ThemeMode, WidgetSize, WidgetToneConfig,
+};
+use deskkit_render::photo::PhotoSet;
+use deskkit_render::stack_dots::DotSide;
+use deskkit_render::{
+    BenchSurface, ButtonVisualState, Drawn, GAUGE_STEP, PaintResourceCache, RenderPacket,
+    SharedGpuDevice, StackIndicator, StackVisual, WallpaperBlurCache, WidgetAnimator,
+};
+
+use crate::style_matrix::{StyleCase, style_cases};
+use crate::thumbnails::{DEMO_NOW_MS, demo_performance_batch, demo_telemetry_batch};
+use crate::{
+    CliOptions, album_host, audit_configs_dir, audit_samples, drift_probe_telemetry,
+    feed_preview_samples, load_preview_sandbox, new_wasm_host, render_all_sizes,
+};
+
+/// 名稱、深淺色、玻璃刻度。
+const LOOKS: [(&str, ThemeMode, u8); 4] = [
+    ("深色毛玻璃", ThemeMode::Dark, 80),
+    ("淺色毛玻璃", ThemeMode::Light, 80),
+    ("深色透明", ThemeMode::Dark, 0),
+    ("淺色透明", ThemeMode::Light, 0),
+];
+const SCALES: [f32; 3] = [1.0, 1.25, 1.5];
+/// 換掉繪圖裝置之後畫的那一步。
+const NEW_DEVICE: &str = "換掉繪圖裝置";
+
+/// 一步之後卡片該有的樣子。
+#[derive(Clone)]
+struct Look<'a> {
+    nodes: &'a [FlatUiNode],
+    buttons: Vec<ButtonVisualState>,
+    stack: StackVisual,
+    theme: ThemeMode,
+    glass_pct: u8,
+    origin: (i32, i32),
+}
+
+#[derive(Default)]
+struct Tally {
+    cards: usize,
+    nothing: usize,
+    part: usize,
+    whole: usize,
+    failures: usize,
+    /// 差一階（8 位元進位）的步數
+    rounded: usize,
+    /// 其中一步最多幾個像素
+    pixels: usize,
+    worst: u8,
+}
+
+/// 同一張卡片的兩種畫法。
+struct Pair<'a> {
+    gpu: &'a SharedGpuDevice,
+    wallpaper: Option<&'a WallpaperBlurCache>,
+    size: WidgetSize,
+    dpi_scale: f32,
+    photos: Option<Arc<PhotoSet>>,
+    /// 上一次比較時不同的像素數
+    differing: usize,
+    partial: BenchSurface,
+    whole: BenchSurface,
+}
+
+impl<'a> Pair<'a> {
+    fn new(
+        gpu: &'a SharedGpuDevice,
+        wallpaper: Option<&'a WallpaperBlurCache>,
+        size: WidgetSize,
+        dpi_scale: f32,
+    ) -> Self {
+        Self {
+            gpu,
+            wallpaper,
+            size,
+            dpi_scale,
+            photos: None,
+            differing: 0,
+            partial: BenchSurface::scribbling(),
+            whole: BenchSurface::default(),
+        }
+    }
+
+    fn packet<'n>(&self, look: &Look<'n>) -> RenderPacket<'n> {
+        let (width_dip, height_dip) = self.size.dip_dimensions();
+        RenderPacket {
+            width_dip,
+            height_dip,
+            dpi_scale: self.dpi_scale,
+            theme: look.theme,
+            screen_origin_px: look.origin,
+            nodes: look.nodes.into(),
+            opacity: 1.0,
+            sonoma_fade: 0.0,
+            stack: look.stack,
+            scale: 1.0,
+            outset_dip: CARD_SHADOW_OUTSET_DIP,
+            lift: 0.0,
+            button_states: look.buttons.clone(),
+            high_contrast: None,
+            tone: WidgetToneConfig {
+                glass_pct: look.glass_pct,
+                ..WidgetToneConfig::default()
+            },
+            font_family: None,
+            tile_images: None,
+            photos: self.photos.clone(),
+            card_hover: 0.0,
+        }
+    }
+
+    /// 兩張各畫一格；回傳最大的像素差。
+    fn step(
+        &mut self,
+        resources: &mut PaintResourceCache,
+        look: &Look<'_>,
+        tally: &mut Tally,
+    ) -> Result<u8> {
+        let packet = self.packet(look);
+        let drawn = self
+            .partial
+            .draw_frame(self.gpu, resources, &packet, self.wallpaper, &[])?;
+        match drawn {
+            Drawn::Nothing => tally.nothing += 1,
+            Drawn::Part(_) => tally.part += 1,
+            Drawn::Whole => tally.whole += 1,
+        }
+        self.compare(resources, &packet)
+    }
+
+    fn compare(&mut self, resources: &mut PaintResourceCache, packet: &RenderPacket) -> Result<u8> {
+        self.whole.forget();
+        self.whole
+            .draw_frame(self.gpu, resources, packet, self.wallpaper, &[])?;
+        let (a, b) = (self.partial.pixels()?, self.whole.pixels()?);
+        if a.bgra_pixels.len() != b.bgra_pixels.len() {
+            bail!("兩張卡片的尺寸不同");
+        }
+        self.differing = 0;
+        if a.bgra_pixels == b.bgra_pixels {
+            return Ok(0);
+        }
+        let mut worst = 0;
+        for (a, b) in a
+            .bgra_pixels
+            .chunks_exact(4)
+            .zip(b.bgra_pixels.chunks_exact(4))
+        {
+            let diff = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+            self.differing += usize::from(a != b);
+            worst = worst.max(diff.unwrap_or(0));
+        }
+        Ok(worst)
+    }
+
+    /// 數值由 `from` 播到 `to`，停下來之後比較。
+    fn play(
+        &mut self,
+        resources: &mut PaintResourceCache,
+        from: &Look<'_>,
+        to: &Look<'_>,
+        tally: &mut Tally,
+    ) -> Result<u8> {
+        let mut animator = WidgetAnimator::new_with_entrance(false);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        let _ = animator.advance(from.nodes, now);
+        for _ in 0..200 {
+            now += GAUGE_STEP;
+            let moved = animator.advance(to.nodes, now);
+            let nodes = if moved {
+                animator.animated_nodes()
+            } else {
+                to.nodes
+            };
+            let packet = self.packet(&Look {
+                nodes,
+                ..to.clone()
+            });
+            let moving = animator.moving_nodes();
+            let drawn =
+                self.partial
+                    .draw_frame(self.gpu, resources, &packet, self.wallpaper, moving)?;
+            tally.nothing += usize::from(drawn == Drawn::Nothing);
+            if !animator.is_animating() {
+                break;
+            }
+        }
+        self.compare(resources, &self.packet(to))
+    }
+}
+
+/// 同一種排版下，一處文字變短、清空或換掉圖示。
+fn edited(nodes: &[FlatUiNode], edit: fn(&mut FlatNodeKind) -> bool) -> Vec<FlatUiNode> {
+    let mut nodes = nodes.to_vec();
+    let wanted: Vec<usize> = (0..nodes.len())
+        .filter(|at| edit(&mut nodes[*at].kind.clone()))
+        .collect();
+    if let Some(at) = wanted.get(wanted.len() / 2) {
+        edit(&mut nodes[*at].kind);
+    }
+    nodes
+}
+
+fn set_text(kind: &mut FlatNodeKind, text: &str) -> bool {
+    match kind {
+        FlatNodeKind::Text { content, .. } if !content.is_empty() => {
+            *content = text.to_string();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn new_icon(kind: &mut FlatNodeKind) -> bool {
+    match kind {
+        FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("icon:") => {
+            *asset_id = "icon:bell:warning".to_string();
+            true
+        }
+        FlatNodeKind::Button {
+            icon: Some(icon), ..
+        } if !icon.starts_with(deskkit_common::tile_icon::TILE_ICON_PREFIX) => {
+            *icon = "bell".to_string();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn actions(nodes: &[FlatUiNode]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::Button { action_id, .. } | FlatNodeKind::Slider { action_id, .. } => {
+                Some(action_id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 執行 `--bench-scenario card-check`。
+///
+/// # Errors
+/// 套件無法載入、繪製失敗，或任何一步的像素不同時回傳錯誤。
+pub fn run(
+    opts: &CliOptions,
+    registry: &PackageRegistry,
+    gpu: &SharedGpuDevice,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<()> {
+    let host = new_wasm_host(opts, None)?;
+    let configs = audit_configs_dir();
+    let mut total = Tally::default();
+    for pkg in registry.all() {
+        let mut tally = Tally::default();
+        let (_, defaults) = load_preview_sandbox(&host, pkg, &configs)?;
+        let cases = style_cases(&pkg.manifest, &defaults);
+        for (nth, case) in cases.iter().filter(|c| !c.is_toggle).enumerate() {
+            // 每一種狀態用新的沙盒：上一組內容不影響下一組
+            let trees = |stage: Stage| -> Result<Vec<Vec<FlatUiNode>>> {
+                let (mut sandbox, _) = load_preview_sandbox(&host, pkg, &configs)?;
+                contents(&mut sandbox, pkg, case, stage)
+            };
+            let (idle, busy) = (trees(Stage::Short)?, trees(Stage::Long)?);
+            let sizes = pkg.manifest.widget.sizes.iter().zip(&idle).zip(&busy);
+            for (at, ((size, short), long)) in sizes.enumerate() {
+                for (place, look) in LOOKS.into_iter().enumerate() {
+                    for (step, scale) in SCALES.into_iter().enumerate() {
+                        // 第一種樣式走過全部外觀與縮放比，其他樣式的每個尺寸輪流看其中一種
+                        let turn = place * SCALES.len() + step;
+                        if nth > 0 && (nth + at) % (LOOKS.len() * SCALES.len()) != turn {
+                            continue;
+                        }
+                        let name = format!(
+                            "{} [{}] {size:?} {} {:.0}%",
+                            pkg.id(),
+                            case.name,
+                            look.0,
+                            scale * 100.0
+                        );
+                        let pair = Pair::new(gpu, wallpaper, *size, scale);
+                        check(pair, (look.1, look.2), short, long, &name, &mut tally)?;
+                    }
+                }
+            }
+        }
+        println!(
+            "[CHECK] {} {}：{} 張卡片；不必畫 {}、只畫一部分 {}、整張 {}；差一階 {} 步（最多 {} 個像素）；不同 {}（最大差 {}）",
+            pkg.id(),
+            pkg.manifest.widget.name,
+            tally.cards,
+            tally.nothing,
+            tally.part,
+            tally.whole,
+            tally.rounded,
+            tally.pixels,
+            tally.failures,
+            tally.worst
+        );
+        total.cards += tally.cards;
+        total.failures += tally.failures;
+        total.worst = total.worst.max(tally.worst);
+    }
+    println!(
+        "[CHECK] 合計 {} 張卡片，不同 {}，最大差 {}",
+        total.cards, total.failures, total.worst
+    );
+    if total.failures > 0 || total.cards == 0 {
+        bail!("局部重畫與整張重畫不同：{} 處", total.failures);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Short,
+    Long,
+}
+
+fn contents(
+    sandbox: &mut deskkit_runtime::SandboxedComponentWidget,
+    pkg: &InstalledWidgetPackage,
+    case: &StyleCase,
+    stage: Stage,
+) -> Result<Vec<Vec<FlatUiNode>>> {
+    let (batch, perf) = (demo_telemetry_batch(DEMO_NOW_MS), demo_performance_batch());
+    sandbox.on_config_changed(&serialize_config_kv(&case.config))?;
+    feed_preview_samples(
+        sandbox,
+        pkg,
+        &batch,
+        &perf,
+        DEMO_NOW_MS,
+        &case.config,
+        false,
+    );
+    let long = stage == Stage::Long;
+    if pkg.id() == "com.deskkit.stocks" {
+        let wire = audit_samples::quotes_with_price_length(audit_samples::DEMO_QUOTES, long);
+        sandbox.on_config_changed(&wire)?;
+    }
+    let (batch, perf) = drift_probe_telemetry(&batch, &perf, long);
+    sandbox.on_telemetry_with_performance(&batch, &perf)?;
+    // 長的一組晚 77 秒：時鐘、倒數與走勢都往前走
+    let now = DEMO_NOW_MS + if long { 77_000 } else { 0 };
+    sandbox.on_wakeup(now)?;
+    render_all_sizes(sandbox, pkg, now)
+}
+
+/// 一張卡片走過全部變化。
+#[allow(clippy::too_many_lines)]
+fn check(
+    mut pair: Pair<'_>,
+    (theme, glass_pct): (ThemeMode, u8),
+    short: &[FlatUiNode],
+    long: &[FlatUiNode],
+    name: &str,
+    tally: &mut Tally,
+) -> Result<()> {
+    let calm = StackVisual::default();
+    let base = Look {
+        nodes: short,
+        buttons: Vec::new(),
+        stack: calm,
+        theme,
+        glass_pct,
+        origin: (240, 160),
+    };
+    let grown = Look {
+        nodes: long,
+        ..base.clone()
+    };
+    let gone = edited(short, |k| set_text(k, ""));
+    let brief = edited(short, |k| set_text(k, "7"));
+    let wide = edited(short, |k| set_text(k, "888,888.88 gjpqy"));
+    let icon = edited(short, new_icon);
+    let content = |nodes| Look {
+        nodes,
+        ..base.clone()
+    };
+    let ids = actions(short);
+    let touched = |hover: f32, press: f32| Look {
+        buttons: ids
+            .get(ids.len() / 2)
+            .map(|id| ButtonVisualState {
+                action_id: id.clone(),
+                hover,
+                press,
+                spin: None,
+                check: 0.0,
+            })
+            .into_iter()
+            .collect(),
+        ..base.clone()
+    };
+    let dots = |position: f32, alpha: f32| Look {
+        stack: StackVisual {
+            indicator: Some(StackIndicator {
+                position,
+                total: 3,
+                alpha,
+                side: DotSide::Right,
+            }),
+            ..calm
+        },
+        ..base.clone()
+    };
+    let sliding = Look {
+        stack: StackVisual {
+            content_offset_dip: 9.0,
+            content_alpha: 0.4,
+            ..calm
+        },
+        ..base.clone()
+    };
+    let flipped = Look {
+        theme: match theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        },
+        nodes: long,
+        ..base.clone()
+    };
+    let moved = Look {
+        origin: (903, 611),
+        ..base.clone()
+    };
+    let steps: Vec<(&str, Look<'_>)> = vec![
+        ("第一次畫", base.clone()),
+        ("內容不變", base.clone()),
+        ("數值變長", grown.clone()),
+        ("數值變短", base.clone()),
+        ("文字變短", content(&brief)),
+        ("文字變長", content(&wide)),
+        ("文字消失", content(&gone)),
+        ("文字出現", base.clone()),
+        ("換圖示", content(&icon)),
+        ("換回圖示", base.clone()),
+        ("懸停", touched(0.5, 0.0)),
+        ("完全懸停", touched(1.0, 0.0)),
+        ("按下", touched(1.0, 1.0)),
+        ("離開", base.clone()),
+        ("頁碼淡入", dots(0.0, 0.5)),
+        ("換頁", dots(1.4, 1.0)),
+        ("換成員", sliding),
+        ("頁碼消失", base.clone()),
+        ("換深淺色", flipped),
+        ("換回深淺色", base.clone()),
+        ("移動", moved),
+        ("移回", base.clone()),
+        (NEW_DEVICE, base.clone()),
+        ("換裝置後數值變長", grown.clone()),
+    ];
+    tally.cards += 1;
+    let photos = album_host::sample_photos(short);
+    pair.photos.clone_from(&photos);
+    let mut resources = PaintResourceCache::new(pair.gpu);
+    let verdict = |step: &str, (diff, pixels): (u8, usize), tally: &mut Tally| {
+        tally.worst = tally.worst.max(diff);
+        // 縮放的桌布與模糊的陰影只算一部分時，少數像素的 8 位元進位會差一階
+        if diff == 1 {
+            tally.rounded += 1;
+            tally.pixels = tally.pixels.max(pixels);
+        }
+        if diff > 1 {
+            tally.failures += 1;
+            println!("[CHECK] 不同 {name}：{step}，最大差 {diff}（{pixels} 個像素）");
+        }
+    };
+    for (step, look) in &steps {
+        if *step == NEW_DEVICE {
+            resources = PaintResourceCache::new(pair.gpu);
+            pair = Pair::new(pair.gpu, pair.wallpaper, pair.size, pair.dpi_scale);
+            pair.photos.clone_from(&photos);
+        }
+        let diff = pair.step(&mut resources, look, tally)?;
+        verdict(step, (diff, pair.differing), tally);
+    }
+    // 數字動畫停下來之後，以及動畫後立刻換內容
+    let diff = pair.play(&mut resources, &grown, &base, tally)?;
+    verdict("數字動畫", (diff, pair.differing), tally);
+    let diff = pair.step(&mut resources, &content(&wide), tally)?;
+    verdict("動畫後換文字", (diff, pair.differing), tally);
+    // 拖移之後停下來
+    for step in 0..6 {
+        let look = Look {
+            origin: (240 + step * 97, 160 + step * 61),
+            ..base.clone()
+        };
+        let packet = pair.packet(&look);
+        pair.partial
+            .draw_frame(pair.gpu, &mut resources, &packet, pair.wallpaper, &[])?;
+        // 對照的那一張走同一條路，字色的記憶才相同；途中的差別不算
+        pair.compare(&mut resources, &packet)?;
+    }
+    let parked = Look {
+        origin: (725, 465),
+        ..base
+    };
+    let packet = pair.packet(&parked);
+    pair.partial
+        .draw_frame(pair.gpu, &mut resources, &packet, pair.wallpaper, &[])?;
+    let diff = pair.step(&mut resources, &parked, tally)?;
+    verdict("拖移停下", (diff, pair.differing), tally);
+    Ok(())
+}
