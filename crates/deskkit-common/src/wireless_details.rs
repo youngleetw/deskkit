@@ -1,11 +1,13 @@
 //! 無線裝置電量的細項：左右耳與充電盒、讀數是否已經過時，以及讀取方式的查證程度。
 //!
-//! 全部是選填：舊資料與舊的小工具元件看不到這些欄位，仍以
+//! 全部是選填：沒有這些資訊的裝置以
 //! [`WirelessDeviceBattery::percent`](crate::WirelessDeviceBattery::percent) 作為主要數值。
 
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+
+use crate::WirelessDeviceBattery;
 
 /// 分開回報電量的部位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,4 +62,26 @@ pub struct WirelessBatteryDetails {
     /// 讀取方式的查證程度
     #[serde(default)]
     pub evidence: BatteryEvidence,
+}
+
+impl WirelessDeviceBattery {
+    /// 指定部位的電量；裝置沒有分開回報時為 `None`。
+    #[must_use]
+    pub fn part(&self, kind: BatteryPartKind) -> Option<BatteryPart> {
+        let parts = &self.details.as_ref()?.parts;
+        parts.iter().find(|part| part.kind == kind).copied()
+    }
+
+    /// 沿用的舊讀數是幾秒前讀到的；目前的讀數為 `None`。
+    #[must_use]
+    pub fn age_secs(&self, now_unix_ms: u64) -> Option<u64> {
+        let since = self.details.as_ref()?.old_since_ms?;
+        Some(now_unix_ms.saturating_sub(since) / 1_000)
+    }
+
+    /// 來源沒有說明是否充電中。
+    #[must_use]
+    pub fn charging_unknown(&self) -> bool {
+        self.details.as_ref().is_some_and(|d| d.charging_unknown)
+    }
 }

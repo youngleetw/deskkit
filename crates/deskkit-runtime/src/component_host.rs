@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
-    AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, Hue, JustifyMode,
+    AlignMode, BatteryPartKind, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, Hue, JustifyMode,
     MaskedTelemetryBatch, PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps,
     ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceKind,
 };
@@ -1874,13 +1874,7 @@ fn to_wit_batch(
         wireless_devices: batch.wireless_devices.as_ref().map(|devices| {
             devices
                 .iter()
-                .map(|d| wit_telemetry::WirelessDeviceBattery {
-                    name: d.name.clone(),
-                    kind: to_wit_wireless_kind(d.kind),
-                    percent: d.percent,
-                    charging: d.charging,
-                    protocol: d.protocol.clone(),
-                })
+                .map(|d| to_wit_wireless(d, batch.timestamp_ms))
                 .collect()
         }),
         gpu: batch.gpu.as_ref().map(|g| wit_telemetry::GpuSnapshot {
@@ -1972,6 +1966,31 @@ fn to_wit_batch(
                 })
                 .collect()
         }),
+    }
+}
+
+fn to_wit_wireless(
+    d: &deskkit_common::WirelessDeviceBattery,
+    now_unix_ms: u64,
+) -> wit_telemetry::WirelessDeviceBattery {
+    let part = |kind| {
+        d.part(kind).map(|part| wit_telemetry::BatteryPart {
+            percent: part.percent,
+            charging: part.charging,
+        })
+    };
+    // 分不出是哪一耳的讀數不寫成左耳或右耳，只用在主要電量
+    wit_telemetry::WirelessDeviceBattery {
+        name: d.name.clone(),
+        kind: to_wit_wireless_kind(d.kind),
+        percent: d.percent,
+        charging: d.charging,
+        protocol: d.protocol.clone(),
+        left: part(BatteryPartKind::Left),
+        right: part(BatteryPartKind::Right),
+        case: part(BatteryPartKind::Case),
+        age_secs: d.age_secs(now_unix_ms),
+        charging_unknown: d.charging_unknown(),
     }
 }
 

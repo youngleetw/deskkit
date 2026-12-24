@@ -26,7 +26,9 @@ pub use deskkit_common::{
     SystemSnapshot, ThemeMode, UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
     WirelessDeviceKind,
 };
-pub use deskkit_common::{BatteryPrecision, UNKNOWN_PCT, known_pct};
+pub use deskkit_common::{
+    BatteryPart, BatteryPartKind, BatteryPrecision, UNKNOWN_PCT, WirelessBatteryDetails, known_pct,
+};
 /// 字級下限、卡片內距與間距常數（單位 DIP）。
 pub use deskkit_common::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_COMPACT_DIP,

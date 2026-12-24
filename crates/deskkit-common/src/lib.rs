@@ -2197,7 +2197,7 @@ pub struct WirelessDeviceBattery {
     /// 偵測協定來源（如 `"Bluetooth"`、`"XInput"`、`"HID++"`），電量不是實測百分比時附有
     /// `;step` 或 `;level`，見 [`Self::precision`] 與 [`Self::source`]
     pub protocol: String,
-    /// 左右耳與充電盒、過時的讀數等細項；沒有細項時為 `None`（WIT 元件目前收不到這個欄位）
+    /// 左右耳與充電盒、過時的讀數等細項；沒有細項時為 `None`。查證程度只供宿主使用，不傳給小工具
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<WirelessBatteryDetails>,
 }
