@@ -121,10 +121,12 @@ pub(crate) struct ThemePalette {
     pub water: ColorRgba,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
-    /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
-    pub text_shadow_alpha: f32,
-    /// 透明玻璃上有意義的顏色（漲跌、降雨機率）當文字時的實際色彩；`None` 依語意色
-    pub text_override: Option<ColorRgba>,
+    /// 透明玻璃的程度（`1.0` 完全透明；毛玻璃、不透明與高對比為 `0.0`），見 [`crate::glass`]
+    pub clear: f32,
+    /// 走勢圖輔助線；`None` 時由分隔線推算
+    pub chart_grid: Option<ColorRgba>,
+    /// 小圓鈕等浮起元件底下的影子顏色（不透明度由各元件決定）
+    pub shade: ColorRgba,
 }
 
 impl ThemePalette {
@@ -169,8 +171,9 @@ impl ThemePalette {
                 hues: HUES_LIGHT,
                 water: ColorRgba::new(0.0, 0.40, 0.80, 1.0),
                 high_contrast: false,
-                text_shadow_alpha: 0.0,
-                text_override: None,
+                clear: 0.0,
+                chart_grid: None,
+                shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             },
             ThemeMode::Dark => Self {
                 // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
@@ -203,8 +206,9 @@ impl ThemePalette {
                 hues: HUES_DARK,
                 water: ColorRgba::new(0.36, 0.69, 1.0, 1.0),
                 high_contrast: false,
-                text_shadow_alpha: 0.0,
-                text_override: None,
+                clear: 0.0,
+                chart_grid: None,
+                shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -237,8 +241,9 @@ impl ThemePalette {
                     hues: HUES_TINTED,
                     water: ColorRgba::new(0.74, 0.88, 1.0, 0.94),
                     high_contrast: false,
-                    text_shadow_alpha: 0.0,
-                    text_override: None,
+                    clear: 0.0,
+                    chart_grid: None,
+                    shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
                 }
             }
             // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
@@ -286,8 +291,9 @@ impl ThemePalette {
             hues: [sys.highlight; Hue::ALL.len()],
             water: sys.highlight,
             high_contrast: true,
-            text_shadow_alpha: 0.0,
-            text_override: None,
+            clear: 0.0,
+            chart_grid: None,
+            shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
         }
     }
 
@@ -317,9 +323,6 @@ impl ThemePalette {
     /// 深色卡面、高對比與文字為淺色的著色卡面不變。
     #[must_use]
     pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
-        if let Some(color) = self.text_override {
-            return color;
-        }
         let base = self.resolve_semantic(semantic);
         if self.high_contrast || !self.has_dark_ink() {
             return base;
@@ -380,13 +383,11 @@ impl ThemePalette {
                 (out.surface_bg_fallback.a * (0.28 + 0.72 * frost)).clamp(0.26, 1.0);
             out.shadow_alpha *= 0.45 + 0.55 * frost;
 
-            // 極通透時邊框略為加深以保住輪廓（仍是四周均勻的低對比髮絲線），次要文字更清楚，
-            // 文字加上柔和微陰影
+            // 極通透時邊框略為加深以保住輪廓（仍是四周均勻的低對比髮絲線），次要文字更清楚
             let thin = tone.thin_factor();
             if thin > 0.001 {
                 out.surface_border.a = (out.surface_border.a + thin * 0.04).min(MAX_BORDER_ALPHA);
                 out.text_secondary.a = out.text_secondary.a.max(0.76 + 0.12 * thin);
-                out.text_shadow_alpha = thin * 0.24;
             }
         }
         let solid = tone.solid_factor();
@@ -439,11 +440,6 @@ impl ThemePalette {
             button_pressed_bg: alt.button_pressed_bg,
             gauge_track: alt.gauge_track,
             surface_border: alt.surface_border,
-            text_shadow_alpha: if alt.has_dark_ink() {
-                0.0
-            } else {
-                self.text_shadow_alpha
-            },
             ..self
         }
     }
@@ -590,7 +586,6 @@ impl ThemePalette {
                     ColorRgba::new(0.18, 0.44, 0.88, 1.0),
                     strength * 0.35,
                 );
-                self.text_shadow_alpha *= 1.0 - strength;
             }
             ThemeMode::Dark | ThemeMode::Tinted => {
                 // 與其他色票一致：著色強度 0%→100% 單調連續混合至純白霧玻璃，不透明度仍由 opacity 滑桿獨立控制
@@ -636,7 +631,6 @@ impl ThemePalette {
                     self.teal = ColorRgba::new(0.04, 0.48, 0.40, 1.0);
                     self.hues = HUES_DARK_INK;
                     self.water = ColorRgba::new(0.0, 0.38, 0.76, 1.0);
-                    self.text_shadow_alpha = 0.0;
                 } else {
                     self.text_primary = white_ink;
                     self.text_secondary = ColorRgba::new(0.92, 0.94, 0.98, 0.86);
@@ -884,7 +878,7 @@ mod tests {
         let a100 = at_opacity(100);
         assert!(a18 < a35 && a35 < a55 && a55 < a75 && a75 < a100);
 
-        // 動態全玻璃（<= 52%）略為加深髮絲邊框、次要文字補亮與柔和微陰影保護，高對比模式固定停用
+        // 動態全玻璃（<= 52%）略為加深髮絲邊框、次要文字補亮，高對比模式固定停用
         let liquid = ThemePalette::for_mode(ThemeMode::Dark).apply_widget_tone(
             ThemeMode::Dark,
             WidgetToneConfig {
@@ -893,7 +887,6 @@ mod tests {
             },
         );
         assert!(liquid.surface_bg.a < 0.25);
-        assert!(liquid.text_shadow_alpha > 0.15 && liquid.text_shadow_alpha <= 0.28);
         assert!(liquid.text_secondary.a >= 0.80);
         assert!(liquid.surface_border.a > ThemePalette::for_mode(ThemeMode::Dark).surface_border.a);
 
@@ -922,7 +915,6 @@ mod tests {
             );
         assert!(frost_liquid_light_bg.text_primary.r < 0.2);
         assert!(frost_liquid_light_bg.text_secondary.a >= 0.84);
-        assert!(frost_liquid_light_bg.text_shadow_alpha <= 0.001);
 
         let frost_liquid_dark_bg = ThemePalette::for_mode(ThemeMode::Dark)
             .apply_widget_tone_with_backdrop(

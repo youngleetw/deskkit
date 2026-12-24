@@ -506,13 +506,8 @@ pub fn ring(label: &str, pct: f32, value_text: String, color: SemanticColor) -> 
 /// 固定 0–100% 刻度的走勢圖：低使用率就貼近圖底，不依峰值放大。
 #[must_use]
 pub fn chart(history: &History, color: SemanticColor, grid_lines: u8) -> UiNode {
-    let mut points = history.points();
-    // 只有第一筆讀數時畫成水平線，而不是角落的一顆圓點
-    if let [only] = points[..] {
-        points.push(only);
-    }
     UiNode::Sparkline {
-        points,
+        points: history.points(),
         secondary: None,
         auto_scale: false,
         color,
@@ -529,7 +524,7 @@ pub fn trend_block(
     grid_lines: u8,
 ) -> UiNode {
     // 還沒有任何讀數時沒有涵蓋時間與峰值可寫，只保留說明列的高度
-    let (span, peak) = if history.points().is_empty() {
+    let (span, peak) = if history.is_empty() {
         (" ".to_string(), " ".to_string())
     } else {
         (

@@ -50,6 +50,11 @@ pub trait TextMeasurer {
         tabular_nums: bool,
         max_width: Option<f32>,
     ) -> (f32, f32);
+
+    /// 會影響量測結果的設定；不同時不可共用排版快取。
+    fn variant(&self) -> u8 {
+        0
+    }
 }
 
 /// 無 COM 依賴的估算文字量測器（用於純邏輯單元測試與無 GPU 環境）。
@@ -277,6 +282,8 @@ const LAYOUT_MEMO_CAPACITY: usize = 24;
 
 /// 單筆排版快取：輸入（尺寸與節點）與對應輸出。
 struct LayoutMemoEntry {
+    /// 量測方式（[`TextMeasurer::variant`]）
+    variant: u8,
     width_dip: f32,
     height_dip: f32,
     nodes: Vec<FlatUiNode>,
@@ -361,7 +368,7 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
 }
 
 /// 依排版走訪順序（深度優先、兄弟依陣列順序）列出會產生原語的節點索引。
-fn leaf_node_order(nodes: &[FlatUiNode]) -> Vec<usize> {
+pub(crate) fn leaf_node_order(nodes: &[FlatUiNode]) -> Vec<usize> {
     fn visit(nodes: &[FlatUiNode], idx: usize, out: &mut Vec<usize>) {
         let node = &nodes[idx];
         match node.kind {
@@ -468,7 +475,8 @@ impl LayoutEngine {
         measurer: &dyn TextMeasurer,
     ) -> Result<Vec<DrawPrimitive>, RenderError> {
         if let Some(hit) = self.memo.iter().find(|entry| {
-            entry.width_dip.to_bits() == width_dip.to_bits()
+            entry.variant == measurer.variant()
+                && entry.width_dip.to_bits() == width_dip.to_bits()
                 && entry.height_dip.to_bits() == height_dip.to_bits()
                 && entry.nodes.len() == nodes.len()
                 && entry
@@ -488,6 +496,7 @@ impl LayoutEngine {
             return Ok(primitives);
         }
         let entry = LayoutMemoEntry {
+            variant: measurer.variant(),
             width_dip,
             height_dip,
             nodes: nodes.to_vec(),
@@ -2060,6 +2069,42 @@ mod tests {
             self.0.set(self.0.get() + 1);
             ApproxTextMeasurer.measure_text(content, size, weight, tabular_nums, max_width)
         }
+    }
+
+    /// 玻璃濃度改變字重後，同樣的內容要重新排版，不可沿用舊的寬度。
+    #[test]
+    fn layouts_are_not_shared_between_text_weights() {
+        struct Wide(u8);
+        impl TextMeasurer for Wide {
+            fn measure_text(&self, _: &str, _: f32, _: u16, _: bool, _: Option<f32>) -> (f32, f32) {
+                (40.0 + f32::from(self.0), 16.0)
+            }
+
+            fn variant(&self) -> u8 {
+                self.0
+            }
+        }
+        let nodes = UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Text {
+                content: "2,110".into(),
+                size: 13.0,
+                weight: 400,
+                color: SemanticColor::Primary,
+                tabular_nums: false,
+                ellipsis: false,
+            }],
+        }
+        .to_flat_nodes();
+        let mut engine = LayoutEngine::default();
+        let mut width = |variant| {
+            engine
+                .compute_flat(&nodes, 160.0, 160.0, &Wide(variant))
+                .expect("layout")[0]
+                .width
+        };
+        assert_eq!([width(0), width(4), width(0)], [40.0, 44.0, 40.0]);
     }
 
     #[test]

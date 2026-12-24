@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use deskkit_common::{FlatNodeKind, FlatUiNode};
 
 use crate::ButtonVisualState;
+use crate::chart_motion::ChartMotion;
 use crate::icons::{ButtonStyle, button_style};
 
 /// 系統是否要求減少動態（讀 [`deskkit_common::system_prefs`] 的單一快取，宿主在
@@ -194,6 +195,8 @@ pub struct WidgetAnimator {
     ratios: HashMap<u32, SmoothScalar>,
     /// 大型數值文字（百分比、溫度、速率、股價、計時等，對應 `FP-165`）的滾動彈簧：數值變動時平滑滾動
     counters: HashMap<u32, NumericSpring>,
+    /// 即時走勢圖的平移（見 [`ChartMotion`]）
+    charts: HashMap<u32, ChartMotion>,
     buttons: HashMap<String, ButtonSprings>,
     /// 更新中與剛完成的按鈕（以 `action_id` 為鍵；平時是空的）
     busy: HashMap<String, BusyPhase>,
@@ -213,6 +216,8 @@ pub struct WidgetAnimator {
     overrides: Vec<(usize, f32)>,
     /// 本幀需要回填的滾動數值文字：`(節點索引, 格式化後的即時文字)`
     count_overrides: Vec<(usize, String)>,
+    /// 本幀平移中的走勢圖：`(節點索引, 主、次線)`
+    chart_overrides: Vec<(usize, [Vec<f32>; 2])>,
     /// Smart Stack（`FP-31`）：拖移中的卡片正對準這張卡片（往下沉、變淡，表示「放開就疊上來」）
     stack_target: SmoothScalar,
     /// 拖移中的卡片顯示「放開以疊成堆疊」提示膠囊
@@ -275,6 +280,7 @@ impl WidgetAnimator {
         Self {
             ratios: HashMap::with_capacity(8),
             counters: HashMap::new(),
+            charts: HashMap::new(),
             buttons: HashMap::with_capacity(4),
             busy: HashMap::new(),
             entrance,
@@ -289,6 +295,7 @@ impl WidgetAnimator {
             scratch: Vec::new(),
             overrides: Vec::new(),
             count_overrides: Vec::new(),
+            chart_overrides: Vec::new(),
             stack_target: SmoothScalar::new(0.0),
             drop_hint: SmoothScalar::new(0.0),
             indicator_alpha: SmoothScalar::new(0.0),
@@ -767,12 +774,32 @@ impl WidgetAnimator {
         let entrance_live = now >= self.entrance_start;
         self.overrides.clear();
         self.count_overrides.clear();
+        self.chart_overrides.clear();
         let others_animating = still_animating;
         // 轉動與勾號用儀表的步進頻率就夠順，不必鎖定垂直同步
         still_animating |= self.advance_busy(nodes, now);
         let mut gauge_count = 0usize;
         let mut counter_count = 0usize;
+        let mut chart_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
+            if let FlatNodeKind::Sparkline {
+                primary,
+                secondary,
+                auto_scale,
+                ..
+            } = &node.kind
+            {
+                chart_count += 1;
+                let secondary = secondary.as_deref().unwrap_or_default();
+                let chart = self.charts.entry(node.id).or_default();
+                let animate = entrance_live && !reduce_motion();
+                chart.update(*auto_scale, primary, secondary, now, animate);
+                if let Some(frame) = chart.frame(now) {
+                    self.chart_overrides.push((idx, frame));
+                    still_animating = true;
+                }
+                continue;
+            }
             if let FlatNodeKind::Text { content, size, .. } = &node.kind {
                 if let Some(shown) = parse_hero_number(content, *size) {
                     counter_count += 1;
@@ -857,6 +884,13 @@ impl WidgetAnimator {
 
         let overridden = self.fill_scratch(nodes);
         self.prune_springs(nodes, gauge_count, counter_count);
+        if self.charts.len() > chart_count {
+            self.charts.retain(|id, _| {
+                nodes
+                    .iter()
+                    .any(|n| n.id == *id && matches!(n.kind, FlatNodeKind::Sparkline { .. }))
+            });
+        }
         self.active = still_animating;
         self.gauges_only = still_animating && !others_animating;
         overridden
@@ -865,7 +899,9 @@ impl WidgetAnimator {
     /// 把本幀的儀表比例與滾動中的百分比文字回填到節點複本；回傳是否需要改用複本繪製。
     fn fill_scratch(&mut self, nodes: &[FlatUiNode]) -> bool {
         // 只有儀表仍在移動時才需要節點複本；`clone_into` 重用既有字串與陣列配置
-        let overridden = !self.overrides.is_empty() || !self.count_overrides.is_empty();
+        let overridden = !self.overrides.is_empty()
+            || !self.count_overrides.is_empty()
+            || !self.chart_overrides.is_empty();
         if overridden {
             nodes.clone_into(&mut self.scratch);
             for (idx, formatted) in &self.count_overrides {
@@ -890,6 +926,22 @@ impl WidgetAnimator {
                 ) = self.scratch.get_mut(idx).map(|node| &mut node.kind)
                 {
                     *ratio = current;
+                }
+            }
+            for (idx, [first, second]) in self.chart_overrides.drain(..) {
+                if let Some(FlatNodeKind::Sparkline {
+                    primary,
+                    secondary,
+                    auto_scale,
+                    ..
+                }) = self.scratch.get_mut(idx).map(|node| &mut node.kind)
+                {
+                    *primary = first;
+                    if let Some(line) = secondary {
+                        *line = second;
+                    }
+                    // 動畫中的值已經除以漸變的刻度
+                    *auto_scale = false;
                 }
             }
         }

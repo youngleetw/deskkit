@@ -22,7 +22,7 @@ pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
     GRID_MARGIN_DIP, GpuSnapshot, Hue, JustifyMode, MaskedTelemetryBatch, MediaSnapshot,
-    MemorySnapshot, NetworkSnapshot, NodeWidth, RingBuffer, SemanticColor, StyleProps,
+    MemorySnapshot, NO_SAMPLE, NetworkSnapshot, NodeWidth, RingBuffer, SemanticColor, StyleProps,
     SystemSnapshot, ThemeMode, UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
     WirelessDeviceKind,
 };

@@ -245,7 +245,10 @@ impl Network {
                 FONT_CAPTION_MIN_DIP,
                 SemanticColor::Danger,
             )),
-            Some(_) => self.history.peak().map(|peak| peak_note(&self.rate(peak))),
+            Some(_) => self
+                .history
+                .peak()
+                .map(|peak| peak_note(&self.rate(peak), self.history.window_secs())),
         };
         let mut children = vec![title(self.name()), UiNode::Spacer];
         children.extend(extra);
@@ -390,6 +393,7 @@ impl Network {
 
     /// 依尺寸與風格產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
+        self.history.begin_frame(size);
         let children = match size {
             WidgetSize::Small2x2
             | WidgetSize::Narrow1x2
@@ -664,7 +668,7 @@ mod tests {
         mode.on_telemetry(&batch(true, 4_000_000, 1_000_000));
         let list = charts(&mode.render(WidgetSize::Medium4x2));
         assert_eq!(list.len(), 2);
-        assert!((list[0][0] / list[1][0] - 4.0).abs() < 0.001);
+        assert!((list[0][29] / list[1][29] - 4.0).abs() < 0.001);
     }
 
     #[test]
@@ -677,13 +681,17 @@ mod tests {
         };
         assert!(send(1_000, true, 0));
         assert!(!send(1_250, true, 0));
+        // 還沒畫滿時每秒多一格；畫滿而且一直是 0 時不重繪
         assert!(send(2_000, true, 0));
-        assert!(!send(3_000, true, 0));
-        assert!(send(3_250, true, 5_000));
+        for second in 3..46 {
+            send(second * 1_000, true, 0);
+        }
+        assert!(!send(46_000, true, 0));
+        assert!(send(46_250, true, 5_000));
         // 有起伏的走勢每秒推進一格
-        assert!(send(4_000, true, 5_000));
-        assert!(!send(4_250, true, 5_000));
-        assert!(send(4_500, false, 0));
+        assert!(send(47_000, true, 5_000));
+        assert!(!send(47_250, true, 5_000));
+        assert!(send(47_500, false, 0));
     }
 
     /// 正式採集器從不提供延遲：每個版面都要有內容，而且不出現空的延遲欄。

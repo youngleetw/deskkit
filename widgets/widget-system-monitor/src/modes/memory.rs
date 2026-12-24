@@ -1,6 +1,6 @@
 //! 記憶體：使用率、可用量、已配置量與系統快取。
 //!
-//! 焦點永遠是使用率；走勢最長 30 分鐘，從第一筆資料就開始畫，說明列寫明實際涵蓋的時間。
+//! 焦點永遠是使用率；走勢在 `4×2` 為 5 分鐘、大尺寸為 30 分鐘，從第一筆資料就開始畫，說明列寫明實際涵蓋的時間。
 
 use deskkit_sdk::{
     MaskedTelemetryBatch, MemoryDetailSnapshot, MemorySnapshot, PerformanceBatch, SemanticColor,
@@ -32,7 +32,10 @@ pub struct Memory {
     high_threshold: f32,
     latest: Option<MemorySnapshot>,
     detail: Option<MemoryDetailSnapshot>,
+    /// 小尺寸的走勢
     history: History,
+    /// 大尺寸的走勢
+    long_history: History,
 }
 
 impl Default for Memory {
@@ -42,7 +45,8 @@ impl Default for Memory {
             high_threshold: 85.0,
             latest: None,
             detail: None,
-            history: History::half_hour(),
+            history: History::minutes(),
+            long_history: History::half_hour(),
         }
     }
 }
@@ -86,7 +90,8 @@ impl Memory {
             available_bytes: display_bytes(memory.available_bytes),
             ..memory.clone()
         };
-        let scrolled = self.history.record(batch.timestamp_ms, next.used_pct);
+        let scrolled = self.history.record(batch.timestamp_ms, next.used_pct)
+            | self.long_history.record(batch.timestamp_ms, next.used_pct);
         let changed = self.latest.as_ref() != Some(&next);
         self.latest = Some(next);
         changed || scrolled
@@ -115,8 +120,8 @@ impl Memory {
         }
     }
 
-    fn trend(&self, m: &MemorySnapshot) -> UiNode {
-        trend_block("", &self.history, self.levels().color(m.used_pct), 3)
+    fn trend(&self, m: &MemorySnapshot, history: &History) -> UiNode {
+        trend_block("", history, self.levels().color(m.used_pct), 3)
     }
 
     fn focus(&self, m: &MemorySnapshot, size: f32) -> UiNode {
@@ -190,7 +195,8 @@ impl Memory {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
-        self.history.begin_frame();
+        self.history.begin_frame(size);
+        self.long_history.begin_frame(size);
         let Some(m) = &self.latest else {
             let names = &["可用", COMMIT_LABEL, "快取"];
             let blank = match self.style {
@@ -289,7 +295,7 @@ impl Memory {
                     18.0,
                     vec![
                         fixed_column(100.0, 2.0, left),
-                        flex_column(0.0, vec![self.trend(m)]),
+                        flex_column(0.0, vec![self.trend(m, &self.history)]),
                     ],
                 )
             }
@@ -329,7 +335,7 @@ impl Memory {
                 if self.style == Style::Bar {
                     children.push(self.usage_bar(m));
                 }
-                children.push(self.trend(m));
+                children.push(self.trend(m, &self.long_history));
             }
         }
         children.push(UiNode::divider());
@@ -340,7 +346,7 @@ impl Memory {
     /// 6×4：左欄為使用率與明細，右欄整欄留給走勢；圓環較高，明細改排在走勢下方。
     fn render_wide(&self, m: &MemorySnapshot) -> UiNode {
         let mut left = vec![title(HEADING)];
-        let mut right = vec![self.trend(m)];
+        let mut right = vec![self.trend(m, &self.long_history)];
         let details = stack(11.0, self.detailed_stats(m, 13.0));
         if self.style == Style::Ring {
             left.push(self.ring(m, true).with_value_font_size(38.0));

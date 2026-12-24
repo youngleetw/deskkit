@@ -221,7 +221,7 @@ impl Cpu {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
-        self.history.begin_frame();
+        self.history.begin_frame(size);
         let Some(pct) = self.total_pct() else {
             let names = &["時脈", "溫度", "最忙"];
             let blank = if self.style == Style::Ring {

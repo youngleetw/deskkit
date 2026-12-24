@@ -1,177 +1,370 @@
-//! 通透的卡片（透明玻璃與淡的毛玻璃）怎麼保持可讀。
+//! 通透卡片（透明玻璃與淡的毛玻璃）的渲染規範，集中在這裡；小工具不必也不能自己處理。
 //!
-//! 桌布直接透出來時，文字的底色就是桌布。這裡依後方桌布的明暗範圍決定：
+//! 桌布直接透出來時沒有底色可用，卡片也不加底色或模糊，改由以下幾點維持可讀：
 //!
-//! - 整張卡片用白字還是黑字；
-//! - 每一列文字與圖形需要多深的光暈（只加到剛好足夠，桌布夠單純時完全不加）；
-//! - 有意義的顏色（漲跌、降雨機率、各廠商的顏色）不改色，改由底下的襯底或光暈提供對比。
+//! - **極性**：卡片依後方桌布平均色的亮度 [`luma`] 與 [`FLIP_LUMA`] 選白字或深墨字（[`card_ink`]）；
+//!   卡片裡的每一組內容（`ink_blocks`）再看自己後方的桌布，另一種字色明顯清楚得多時才換；
+//!   重複的幾列排成的同一欄一起決定，不會一列白一列黑（[`column_ink`]）；
+//! - **文字陰影**：白字與深墨字各合併成一層再投影（[`TextShadow`]，由 `painter::text_layer` 繪製），
+//!   顏色取自桌布平均色並壓暗，不用純黑，也不逐字疊加；
+//! - **圖形**：軌道、外框、格線、色塊都是半透明的單色（[`Tokens`]），沒有陰影與深色底。
+//!
+//! 玻璃濃度 0–20（透明到整片毛玻璃）之間，陰影、外框、控制項與字重依 `clear_factor` 連續變化；
+//! 20–80 之間只有字色與軌道逐漸回到主題原本的樣子，80 以上完全不變。
 
 #![forbid(unsafe_code)]
 
 use deskkit_common::{ColorRgba, ThemeMode, WidgetToneConfig};
 
-use crate::backdrop::BackdropRange;
 use crate::theme::{ThemePalette, mix_rgb, wcag_contrast_ratio};
 
-/// 文字的目標對比（一般文字 4.5:1，另留兩成給取樣誤差與光暈邊緣）。
-const MIN_TEXT: f32 = 4.5 * 1.2;
-/// 圖形的目標對比（3:1，另留一成）。
-const MIN_GRAPHIC: f32 = 3.0 * 1.1;
-/// 光暈與襯底不透明度的上限。
-const MAX_SCRIM: f32 = 0.90;
-/// 銳利的桌布比統計值更亮或更暗的餘裕（明暗落差的比例）。
-const DETAIL_MARGIN: f32 = 0.35;
-/// 通透卡片上文字的不透明度：主、次、第三層。
-const INK_ALPHA: [f32; 3] = [0.96, 0.90, 0.82];
+/// 平均亮度超過這個值就改用深墨字。
+const FLIP_LUMA: f32 = 0.58;
+/// 已經選了一種字色後，亮度要越過門檻這麼多才換：拖移與桌布投影片切換時不會來回閃。
+const FLIP_HOLD: f32 = 0.025;
+/// 一組內容改用另一種字色時，對比（偏重最差的部分）至少要好上這個倍數。
+const BLOCK_GAIN: f32 = 1.35;
+/// 已經換過的一組，好處低於這個倍數才換回來。
+const BLOCK_KEEP: f32 = 1.12;
+/// 同一欄用同一種字色時，最差的一組至少要有的對比；兩種字色都做不到才在中間換一次。
+const COLUMN_ENOUGH: f32 = 3.0;
+/// 兩種字色都不夠清楚時，在中間換一次要好上的倍數；門檻較低，因為單用一種已經看不清楚。
+const SPLIT_GAIN: f32 = 1.12;
+/// 對比高於這個值就夠清楚了，再高也不多算。
+const ENOUGH: f32 = 6.0;
+/// 次要文字的對比（偏重最差的部分）低於第一個值時開始加濃，到第二個值與主要文字一樣濃。
+const FIRM: (f32, f32) = (4.6, 3.2);
+/// 白字下文字陰影的明度（HSL）：桌布平均色壓低到這裡。
+const SHADOW_LIGHTNESS: f32 = 0.18;
+/// 平均色本來就幾乎全黑時的明度下限（不使用純黑）。
+const SHADOW_MIN_LIGHTNESS: f32 = 0.05;
+/// 有意義的顏色為了看得清楚，最多往白字、深墨字靠這麼多。往白色靠很快就變成粉紅、薄荷綠，
+/// 所以上限低得多；漲跌另有 ▲▼ 可以分辨。
+const MAX_TOWARD_LIGHT: f32 = 0.42;
+const MAX_TOWARD_DARK: f32 = 0.60;
+/// 靠到上限後對比仍低於這個值就等於看不見：繼續往字色靠到剛好達到，最多到 [`MAX_TOWARD_DARK`]。
+const LEAST_COLOUR_CONTRAST: f32 = 2.0;
+/// 有意義的顏色對桌布平均色至少要有的對比；再高就得調得很淡，認不出原本的顏色。
+const MIN_COLOUR_CONTRAST: f32 = 3.4;
 
-/// 卡片底色疊在桌布上之後的樣子（文字與圖形的底）。
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GlassSurface {
-    /// 模糊桌布的不透明度
-    blur: f32,
-    /// 卡片底色的灰階與不透明度
-    tint: (f32, f32),
-    /// 字色：`1.0` 白、`0.0` 黑
-    ink: f32,
+/// 深墨字的顏色 `rgb(12, 18, 32)`。
+const DARK_INK: ColorRgba = ColorRgba::new(12.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0, 1.0);
+/// 不知道桌布是什麼顏色時的假設。
+const UNKNOWN: ColorRgba = ColorRgba::new(0.5, 0.5, 0.5, 1.0);
+const WHITE: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
+
+/// 一種極性的全部參數；除了 `ink` 都是疊在 `ink` 顏色上的不透明度。
+struct Tokens {
+    ink: ColorRgba,
+    text_primary: f32,
+    /// 次要與第三層文字
+    text_secondary: f32,
+    /// 卡片外框（1 DIP，內縮 0.5 DIP）
+    border: f32,
+    /// 進度條與圓環的軌道
+    track: f32,
+    /// 分隔線
+    separator: f32,
+    /// 走勢圖的輔助線
+    grid: f32,
+    /// 按鈕底色：靜止、懸停、按下
+    button: [f32; 3],
+    /// 按鈕細邊
+    button_border: f32,
 }
 
-/// 灰階。
-const fn gray(v: f32) -> ColorRgba {
-    ColorRgba::new(v, v, v, 1.0)
+/// 深色與中等桌布上的白字。
+const ON_DARK: Tokens = Tokens {
+    ink: WHITE,
+    text_primary: 0.96,
+    text_secondary: 0.82,
+    border: 0.22,
+    track: 0.24,
+    separator: 0.20,
+    grid: 0.12,
+    button: [0.10, 0.18, 0.26],
+    button_border: 0.22,
+};
+
+/// 淺色桌布上的深墨字。
+const ON_LIGHT: Tokens = Tokens {
+    ink: DARK_INK,
+    text_primary: 0.90,
+    text_secondary: 0.68,
+    border: 0.14,
+    track: 0.17,
+    separator: 0.14,
+    grid: 0.12,
+    button: [0.08, 0.14, 0.22],
+    button_border: 0.14,
+};
+
+/// 語意色塊的底色與細邊不透明度（全透明時）。
+const PLATE: (f32, f32) = (0.10, 0.40);
+/// 一般卡片上語意色塊的底色不透明度（沒有細邊）。
+const FROSTED_PLATE: f32 = 0.16;
+/// 全透明時軌道比填色細的比例。
+const TRACK_SLIM: f32 = 0.20;
+
+/// 文字陰影的一層。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShadowLayer {
+    /// 往下偏移（DIP）
+    pub dy: f32,
+    /// 模糊標準差（DIP）
+    pub sigma: f32,
+    pub color: ColorRgba,
 }
 
-/// 與這個顏色相對亮度相同的灰階。
-fn gray_of(c: ColorRgba) -> f32 {
-    let y = deskkit_common::system_prefs::relative_luminance(c);
-    if y <= 0.003_130_8 {
-        y * 12.92
+/// 整張卡片的文字共用的陰影：白字為貼近字緣的接觸層與散開的空氣層，深墨字只有一層微弱的亮光。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextShadow {
+    pub contact: ShadowLayer,
+    pub air: Option<ShadowLayer>,
+}
+
+/// 亮度 `Y = 0.2126 R + 0.7152 G + 0.0722 B`，直接用 sRGB 編碼值計算（不換算成線性光）：
+/// 中灰（128）約為 0.5，與眼睛看到的明暗相符，門檻也以此為準。
+pub(crate) fn luma(c: ColorRgba) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+const fn with_alpha(c: ColorRgba, a: f32) -> ColorRgba {
+    ColorRgba { a, ..c }
+}
+
+/// `slot` 往 `target` 靠 `t`，顏色與不透明度一起變。
+fn toward(slot: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
+    // 原本完全透明的顏色沒有色相可言：直接換色，只淡入
+    let rgb = if slot.a <= 0.001 {
+        target
     } else {
-        1.055 * y.powf(1.0 / 2.4) - 0.055
+        mix_rgb(slot, target, t)
+    };
+    with_alpha(rgb, lerp(slot.a, target.a, t))
+}
+
+/// 桌布平均色壓暗成陰影色；色相不變，也不會比桌布亮。
+fn shade_of(average: ColorRgba) -> ColorRgba {
+    let hi = average.r.max(average.g).max(average.b);
+    let lo = average.r.min(average.g).min(average.b);
+    let lightness = f32::midpoint(hi, lo);
+    let scale = (SHADOW_LIGHTNESS / lightness.max(0.001)).min(1.0);
+    let lift = (SHADOW_MIN_LIGHTNESS - lightness).max(0.0);
+    ColorRgba::new(
+        average.r * scale + lift,
+        average.g * scale + lift,
+        average.b * scale + lift,
+        1.0,
+    )
+}
+
+fn text_shadow(dark_ink: bool, shade: ColorRgba, clear: f32) -> Option<TextShadow> {
+    if clear <= 0.001 {
+        return None;
+    }
+    let layer = |dy: f32, sigma: f32, color: ColorRgba, alpha: f32| ShadowLayer {
+        dy,
+        sigma,
+        color: with_alpha(color, alpha * clear),
+    };
+    Some(if dark_ink {
+        TextShadow {
+            contact: layer(1.0, 0.8, WHITE, 0.45),
+            air: None,
+        }
+    } else {
+        TextShadow {
+            contact: layer(1.0, 0.8, shade, 0.34),
+            air: Some(layer(2.0, 14.0, shade, 0.18)),
+        }
+    })
+}
+
+/// 有意義的顏色（漲跌、強調色）在 `under` 上看不清楚時往字色靠，色相保留。
+///
+fn legible(color: ColorRgba, ink: ColorRgba, under: ColorRgba) -> ColorRgba {
+    let most = if luma(ink) > 0.5 {
+        MAX_TOWARD_LIGHT
+    } else {
+        MAX_TOWARD_DARK
+    };
+    let at = |t: f32| mix_rgb(color, ink, t);
+    let first = |from: f32, to: f32, enough: f32| {
+        (0..=8_u8)
+            .map(|step| at(lerp(from, to, f32::from(step) / 8.0)))
+            .find(|c| wcag_contrast_ratio(*c, under) >= enough)
+    };
+    first(0.0, most, MIN_COLOUR_CONTRAST)
+        .or_else(|| first(most, MAX_TOWARD_DARK, LEAST_COLOUR_CONTRAST))
+        .unwrap_or_else(|| at(MAX_TOWARD_DARK))
+}
+
+/// 卡片底色在這種濃度下的不透明度。
+fn tint_alpha(toned: &ThemePalette, tone: WidgetToneConfig) -> f32 {
+    toned.surface_bg.a * (1.0 - tone.clear_factor())
+}
+
+/// 整張卡片要不要用深墨字；`held` 為上一次的結果。不使用這裡的配色時為 `None`。
+pub(crate) fn card_ink(
+    toned: &ThemePalette,
+    tone: WidgetToneConfig,
+    average: Option<ColorRgba>,
+    held: Option<bool>,
+) -> Option<bool> {
+    let clear = tone.clear_factor();
+    let thin = 1.0 - tone.frost_factor();
+    if toned.high_contrast || thin <= 0.001 || (average.is_none() && clear <= 0.001) {
+        return None;
+    }
+    // 文字真正的底：桌布疊上卡片底色
+    let under = mix_rgb(
+        average.unwrap_or(UNKNOWN),
+        toned.surface_bg,
+        tint_alpha(toned, tone),
+    );
+    // 越接近主題預設越傾向維持主題原本的字色，全透明到毛玻璃之間則完全依亮度決定
+    let lean = 0.3 * (1.0 - thin);
+    let lean = if toned.has_dark_ink() { -lean } else { lean };
+    let stay = match held {
+        Some(true) => -FLIP_HOLD,
+        Some(false) => FLIP_HOLD,
+        None => 0.0,
+    };
+    Some(luma(under) > FLIP_LUMA + lean + stay)
+}
+
+/// 一組內容的次要文字在白字、深墨字下的對比，偏重最差的部分。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seen {
+    light: f32,
+    dark: f32,
+}
+
+impl Seen {
+    fn with(self, dark_ink: bool) -> f32 {
+        if dark_ink { self.dark } else { self.light }
+    }
+
+    /// 次要文字要加濃多少（`0.0..=1.0`）：桌布雜亂或中等亮度時，兩種字色都不夠清楚。
+    pub(crate) fn firm(self, dark_ink: bool) -> f32 {
+        ((FIRM.0 - self.with(dark_ink)) / (FIRM.0 - FIRM.1)).clamp(0.0, 1.0)
     }
 }
 
-/// `color` 疊在 `lo..=hi` 灰階底色上最差的對比；底色範圍涵蓋顏色本身的亮度時為 1。
-fn worst_contrast(color: ColorRgba, (lo, hi): (f32, f32)) -> f32 {
-    let on = |back: f32| mix_rgb(gray(back), color, color.a);
-    let (at_lo, at_hi) = (on(lo), on(hi));
-    if gray_of(at_lo) > lo && gray_of(at_hi) < hi {
-        return 1.0;
-    }
-    wcag_contrast_ratio(at_lo, gray(lo)).min(wcag_contrast_ratio(at_hi, gray(hi)))
-}
-
-impl GlassSurface {
-    /// 桌布的明暗範圍經過模糊與卡片底色之後。
-    fn behind(self, range: BackdropRange) -> (f32, f32) {
-        let soft = range.softened(self.blur);
-        // 統計取自縮小的桌布，細線與亮點會被平均掉：越雜亂的地方留越多餘裕，單純的地方不留
-        let margin = (soft.hi - soft.lo) * DETAIL_MARGIN * (1.0 - self.blur);
-        let soft = BackdropRange {
-            lo: (soft.lo - margin).max(0.0),
-            hi: (soft.hi + margin).min(1.0),
-            ..soft
+/// 量一組內容；`behind` 逐一傳入它後方的桌布小格與面積。後方沒有桌布時為 `None`。
+pub(crate) fn seen(
+    toned: &ThemePalette,
+    tone: WidgetToneConfig,
+    behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
+) -> Option<Seen> {
+    let (mut light, mut dark, mut weight) = (0.0_f32, 0.0_f32, 0.0_f32);
+    let tint = tint_alpha(toned, tone);
+    behind(&mut |cell, area| {
+        let under = mix_rgb(cell, toned.surface_bg, tint);
+        let score = |t: &Tokens| {
+            let shown = mix_rgb(under, t.ink, t.text_secondary);
+            wcag_contrast_ratio(shown, under)
+                .clamp(1.0, ENOUGH)
+                .powi(-4)
         };
-        let tint = |v: f32| v + (self.tint.0 - v) * self.tint.1;
-        (tint(soft.lo), tint(soft.hi))
-    }
+        light += score(&ON_DARK) * area;
+        dark += score(&ON_LIGHT) * area;
+        weight += area;
+    });
+    // `mean(1 / 對比⁴)`：看不清楚的那一小段影響最大，整列文字才不會有一端消失
+    let contrast = |sum: f32| (weight / sum).sqrt().sqrt();
+    (weight > 0.0).then(|| Seen {
+        light: contrast(light),
+        dark: contrast(dark),
+    })
+}
 
-    /// 襯底的顏色（與字色相反）。
-    pub(crate) const fn scrim_color(self, alpha: f32) -> ColorRgba {
-        let v = 1.0 - self.ink;
-        ColorRgba::new(v, v, v, alpha)
+/// 同一欄由上到下的幾組內容各用哪種字色（`true` 為深墨字）；只有一組時就是單獨決定。
+///
+/// 整欄用同一種，以其中最差的一組比較；差不多時跟著卡片。兩種都不夠清楚時才換色，而且只換一次。
+/// `held` 為上一次的結果，已經換過的要明顯變差才換回來。
+pub(crate) fn column_ink(
+    tone: WidgetToneConfig,
+    card: bool,
+    column: &[Option<Seen>],
+    held: Option<&[bool]>,
+) -> Vec<bool> {
+    let worst = |inks: &[bool]| {
+        column
+            .iter()
+            .zip(inks)
+            .filter_map(|(seen, ink)| seen.map(|s| s.with(*ink)))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let own = vec![card; column.len()];
+    // 越接近主題預設，卡片底色已經夠清楚，越不需要換
+    let settle = (2.0 * tone.frost_factor()).exp();
+    let value = |inks: &[bool], gain: f32, keep: f32| {
+        let needed = if held == Some(inks) { keep } else { gain };
+        worst(inks) / (needed * settle)
+    };
+    let mut best = (worst(&own), own);
+    if !best.0.is_finite() {
+        return best.1;
     }
-
-    /// 在 `range` 上要讓 `color` 達到 `min` 對比，需要多深的襯底。
-    fn needed(self, color: ColorRgba, range: BackdropRange, min: f32) -> f32 {
-        let (lo, hi) = self.behind(range);
-        let base = 1.0 - self.ink;
-        for step in 0..=45_u8 {
-            let a = f32::from(step) * 0.02;
-            let under = |v: f32| v + (base - v) * a;
-            if worst_contrast(color, (under(lo), under(hi))) >= min {
-                return a;
+    let other = vec![!card; column.len()];
+    let one = best.0.max(worst(&other));
+    let score = value(&other, BLOCK_GAIN, BLOCK_KEEP);
+    if score > best.0 {
+        best = (score, other);
+    }
+    let split_before = held.is_some_and(|h| h.windows(2).any(|w| w[0] != w[1]));
+    if one < COLUMN_ENOUGH * if split_before { BLOCK_KEEP } else { 1.0 } {
+        for at in 1..column.len() {
+            for top in [card, !card] {
+                let inks: Vec<bool> = (0..column.len()).map(|i| (i < at) == top).collect();
+                let score = value(&inks, SPLIT_GAIN, 1.0);
+                if score > best.0 {
+                    best = (score, inks);
+                }
             }
         }
-        MAX_SCRIM
     }
-
-    /// 文字需要的襯底深度。
-    pub(crate) fn text_scrim(self, color: ColorRgba, range: BackdropRange) -> f32 {
-        self.needed(color, range, MIN_TEXT)
-    }
-
-    /// 圖形（進度條、圓環、折線）需要的光暈深度。
-    pub(crate) fn graphic_scrim(self, color: ColorRgba, range: BackdropRange) -> f32 {
-        self.needed(color, range, MIN_GRAPHIC)
-    }
-
-    /// 襯底已經是 `scrim` 時文字的顏色：保留色相，只在仍不足時往字色靠一點。
-    pub(crate) fn text_color(
-        self,
-        color: ColorRgba,
-        range: BackdropRange,
-        scrim: f32,
-    ) -> ColorRgba {
-        let (lo, hi) = self.behind(range);
-        let under = |v: f32| v + (1.0 - self.ink - v) * scrim;
-        let back = (under(lo), under(hi));
-        (0..=20_u8)
-            .map(|step| ColorRgba {
-                a: color.a,
-                ..mix_rgb(color, gray(self.ink), f32::from(step) * 0.05)
-            })
-            .find(|c| worst_contrast(*c, back) >= MIN_TEXT)
-            .unwrap_or(ColorRgba {
-                a: color.a,
-                ..gray(self.ink)
-            })
-    }
+    best.1
 }
 
-/// 替通透的卡片選字色並畫出玻璃的邊。`range` 為整張卡片後方的明暗範圍（`None` 為沒有桌布圖片）。
+/// 替通透的卡片換上這裡的配色，整張同一種字色。`average` 為卡片後方桌布的平均色（`None` 為沒有桌布圖片）。
 ///
 /// 主題預設與更不透明的卡片原樣傳回；高對比也不使用玻璃。
 pub(crate) fn apply(
     toned: &ThemePalette,
     mode: ThemeMode,
     tone: WidgetToneConfig,
-    range: Option<BackdropRange>,
-) -> (ThemePalette, Option<GlassSurface>) {
+    average: Option<ColorRgba>,
+) -> (ThemePalette, Option<TextShadow>) {
+    card_ink(toned, tone, average, None).map_or((*toned, None), |dark_ink| {
+        apply_ink(toned, mode, tone, average, average, (dark_ink, 0.0))
+    })
+}
+
+/// 同 [`apply`]，字色與次要文字的加濃已經由 [`card_ink`] 或 [`column_ink`] 決定；`local` 為這一組內容後方的平均色，
+/// 有意義的顏色依它調整明暗，陰影則依整張卡片的 `average`。
+pub(crate) fn apply_ink(
+    toned: &ThemePalette,
+    mode: ThemeMode,
+    tone: WidgetToneConfig,
+    average: Option<ColorRgba>,
+    local: Option<ColorRgba>,
+    (dark_ink, firm): (bool, f32),
+) -> (ThemePalette, Option<TextShadow>) {
     let clear = tone.clear_factor();
     let thin = 1.0 - tone.frost_factor();
-    if toned.high_contrast || thin <= 0.001 || (range.is_none() && clear <= 0.001) {
-        return (*toned, None);
-    }
-    let range = range.unwrap_or(BackdropRange::UNKNOWN);
-    let tint_alpha = toned.surface_bg.a * (1.0 - clear);
-    let surface = |ink: f32| GlassSurface {
-        blur: 1.0 - clear,
-        tint: (gray_of(toned.surface_bg), tint_alpha),
-        ink,
-    };
-    // 兩種字色各自需要多少襯底：最不利處加上平均處，選較省的；差不多時（越接近主題預設越寬）維持主題原本的字色
-    let cost = |ink: f32| {
-        let glass = surface(ink);
-        let color = ColorRgba {
-            a: INK_ALPHA[1],
-            ..gray(ink)
-        };
-        let flat = BackdropRange {
-            lo: range.mean,
-            hi: range.mean,
-            soft: (range.mean, range.mean),
-            ..range
-        };
-        glass.text_scrim(color, range) + glass.text_scrim(color, flat)
-    };
-    let (white, black) = (cost(1.0), cost(0.0));
+    let average = average.unwrap_or(UNKNOWN);
+    let tint_alpha = tint_alpha(toned, tone);
+    let under = mix_rgb(local.unwrap_or(average), toned.surface_bg, tint_alpha);
     let own_dark = toned.has_dark_ink();
-    let dark_ink = if (white - black).abs() < 0.06 + 0.3 * (1.0 - thin) {
-        own_dark
-    } else {
-        black < white
-    };
-    let ink = if dark_ink { 0.0 } else { 1.0 };
+    let tokens = if dark_ink { &ON_LIGHT } else { &ON_DARK };
+
     let mut out = *toned;
     if dark_ink != own_dark {
         out = ThemePalette {
@@ -196,55 +389,142 @@ pub(crate) fn apply(
     }
     out.surface_bg.a = tint_alpha;
     out.surface_bg_fallback.a *= 1.0 - clear;
-    out.text_shadow_alpha = 0.0;
-    // 靠近主題預設時逐漸回到原本的次要文字濃度，滑桿拉過去才不會突然變色
+
+    let ink = |alpha: f32| with_alpha(tokens.ink, alpha);
+    // 離開主題預設後很快換成這裡的字色，中途不會突然變色
     let blend = (thin * 4.0).min(1.0);
-    let toward = |from: f32, to: f32| from + (to - from) * blend;
-    for (slot, alpha) in [
-        &mut out.text_primary,
-        &mut out.text_secondary,
-        &mut out.text_tertiary,
-    ]
-    .into_iter()
-    .zip(INK_ALPHA)
-    {
-        *slot = ColorRgba {
-            a: toward(slot.a, alpha).max(slot.a),
-            ..mix_rgb(*slot, gray(ink), blend)
-        };
-    }
-    let track = toward(out.gauge_track.a, 0.26).max(out.gauge_track.a);
-    out.gauge_track.a = track;
-    // 玻璃的邊：內白外黑兩條均勻的細線，亮、暗桌布上都看得見；依使用者選的邊框強度，「無」就不畫
+    out.text_primary = toward(out.text_primary, ink(tokens.text_primary), blend);
+    let secondary = ink(lerp(tokens.text_secondary, tokens.text_primary, firm));
+    out.text_secondary = toward(out.text_secondary, secondary, blend);
+    out.text_tertiary = toward(out.text_tertiary, secondary, blend);
+    out.gauge_track = toward(out.gauge_track, ink(tokens.track), blend);
+
+    // 只屬於透明玻璃的部分：隨著毛玻璃出現淡出
+    out.clear = clear;
+    out.separator = toward(out.separator, ink(tokens.separator), clear);
+    let [rest, hover, pressed] = tokens.button;
+    out.button_bg = toward(out.button_bg, ink(rest), clear);
+    out.button_hover_bg = toward(out.button_hover_bg, ink(hover), clear);
+    out.button_pressed_bg = toward(out.button_pressed_bg, ink(pressed), clear);
+    out.button_border = toward(out.button_border, ink(tokens.button_border), clear);
+    out.chart_grid = Some(ink(tokens.grid));
+    let shade = shade_of(average);
+    out.shade = toward(out.shade, shade, clear);
+    // 外框只剩一條內縮 0.5 DIP 的細線，外圍沒有投影；依使用者選的邊框強度，「無」就不畫
     let rim = tone.border.alpha_factor();
-    let edge = |from: f32, to: f32| from + (to * rim - from) * clear;
-    if clear > 0.001 {
-        out.surface_border = ColorRgba {
-            a: edge(out.surface_border.a, 0.34),
-            ..mix_rgb(out.surface_border, gray(1.0), clear)
-        };
-        out.surface_edge_shadow = ColorRgba {
-            a: edge(out.surface_edge_shadow.a, 0.22),
-            ..mix_rgb(out.surface_edge_shadow, gray(0.0), clear)
-        };
+    out.surface_edge_shadow = toward(
+        out.surface_edge_shadow,
+        ink((tokens.border * rim).min(1.0)),
+        clear,
+    );
+    out.surface_border.a *= 1.0 - clear;
+    out.shadow_alpha *= 1.0 - clear;
+
+    // 狀態色調到看得清楚；品牌色（coral、teal、purple、hues）只依字色換成深淺版本，不調淡，才認得出是哪一家
+    let vivid = |c: ColorRgba| mix_rgb(c, legible(c, tokens.ink, under), blend);
+    for slot in [
+        &mut out.accent,
+        &mut out.success,
+        &mut out.warning,
+        &mut out.danger,
+        &mut out.water,
+    ] {
+        *slot = vivid(*slot);
     }
-    (out, Some(surface(ink)))
+    (out, text_shadow(dark_ink, shade, clear))
+}
+
+/// 語意色塊（圖示底、狀態標籤）的底色與細邊；沒有細邊時為 `None`。
+pub(crate) fn plate(palette: &ThemePalette, color: ColorRgba) -> (ColorRgba, Option<ColorRgba>) {
+    let clear = palette.clear;
+    (
+        with_alpha(color, lerp(FROSTED_PLATE, PLATE.0, clear)),
+        (clear > 0.001 && !palette.high_contrast).then(|| with_alpha(color, PLATE.1 * clear)),
+    )
+}
+
+/// 軌道（進度條、圓環）的粗細：透明時比填色略細。
+pub(crate) fn track_width(palette: &ThemePalette, width: f32) -> f32 {
+    width * (1.0 - TRACK_SLIM * palette.clear)
+}
+
+/// 走勢圖主、次線的粗細（DIP）。
+pub(crate) fn chart_stroke(palette: &ThemePalette, primary: bool) -> f32 {
+    if primary {
+        lerp(1.75, 2.0, palette.clear)
+    } else {
+        lerp(1.4, 1.8, palette.clear)
+    }
+}
+
+/// 沒有卡片底色時加重字重的程度，`0`（不加）到 [`HEAVIER_FULL`]。
+///
+/// 量測與繪製必須用同一個值，否則文字會超出版面算好的寬度。
+pub(crate) type Heavier = u8;
+/// 完全透明時的程度。
+pub(crate) const HEAVIER_FULL: Heavier = 4;
+
+/// 這種玻璃濃度要加重多少；高對比與不透明時為 `0`。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn heavier(theme: ThemeMode, tone: WidgetToneConfig) -> Heavier {
+    if matches!(theme, ThemeMode::HighContrast) {
+        return 0;
+    }
+    (tone.clear_factor() * f32::from(HEAVIER_FULL)).round() as Heavier
+}
+
+/// 會變動的數值（`58%`、`1.76 GB/s`、`2,110.00`、`12:30`）：數字與符號佔多數，且沒有中文。
+fn is_figure(content: &str) -> bool {
+    let (mut figures, mut others) = (0_u32, 0_u32);
+    for c in content.chars().filter(|c| !c.is_whitespace()) {
+        if !c.is_ascii() && !matches!(c, '°' | '−' | '–' | '℃' | '▲' | '▼') {
+            return false;
+        }
+        if c.is_ascii_alphabetic() {
+            others += 1;
+        } else {
+            figures += 1;
+        }
+    }
+    figures >= others && content.chars().any(|c| c.is_ascii_digit())
+}
+
+/// 透明卡片的字重與等寬數字：加重一級，標籤最多到 Medium（500）、數值最多到 Semibold（600），
+/// 原本更重的不變；數值一律使用等寬數字。
+pub(crate) fn clear_type(
+    heavier: Heavier,
+    content: &str,
+    weight: u16,
+    tabular_nums: bool,
+) -> (u16, bool) {
+    if heavier == 0 {
+        return (weight, tabular_nums);
+    }
+    let figure = is_figure(content);
+    let cap = if figure { 600 } else { 500 };
+    let step = 100 * u16::from(heavier.min(HEAVIER_FULL)) / u16::from(HEAVIER_FULL);
+    ((weight + step).min(cap).max(weight), tabular_nums || figure)
+}
+
+/// 傳給中文字重校正的字重：一般卡片會把中文再減半級，透明卡片上則維持真正的 Medium。
+pub(crate) fn clear_cjk_weight(heavier: Heavier, weight: u16) -> u16 {
+    if heavier >= HEAVIER_FULL / 2 && (480..600).contains(&weight) {
+        600
+    } else {
+        weight
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deskkit_common::SemanticColor;
 
-    fn range(lo: f32, hi: f32) -> BackdropRange {
-        BackdropRange {
-            lo,
-            mean: f32::midpoint(lo, hi),
-            hi,
-            soft: (lo, hi),
-        }
+    fn gray(v: f32) -> ColorRgba {
+        ColorRgba::new(v, v, v, 1.0)
     }
 
-    fn at(mode: ThemeMode, glass_pct: u8, behind: BackdropRange) -> (ThemePalette, GlassSurface) {
+    fn at(mode: ThemeMode, glass_pct: u8, behind: ColorRgba) -> (ThemePalette, Option<TextShadow>) {
         let tone = WidgetToneConfig {
             glass_pct,
             ..WidgetToneConfig::default()
@@ -252,89 +532,192 @@ mod tests {
         let toned = ThemePalette::for_mode(mode).apply_widget_tone_with_backdrop(
             mode,
             tone,
-            Some(behind.mean),
+            Some(luma(behind)),
         );
-        let (palette, glass) = apply(&toned, mode, tone, Some(behind));
-        (palette, glass.expect("glass"))
+        apply(&toned, mode, tone, Some(behind))
     }
 
-    /// 深色、亮色、雜亂與中灰的桌布。
-    fn walls() -> [BackdropRange; 5] {
-        [
-            range(0.0, 0.15),
-            range(0.85, 1.0),
-            range(0.0, 1.0),
-            range(0.3, 0.7),
-            range(0.5, 0.5),
-        ]
+    const MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted];
+
+    #[test]
+    fn the_average_behind_the_card_picks_one_polarity() {
+        for mode in MODES {
+            for (v, dark) in [
+                (0.0, false),
+                (0.3, false),
+                (0.57, false),
+                (0.59, true),
+                (1.0, true),
+            ] {
+                let (palette, _) = at(mode, 0, gray(v));
+                assert_eq!(palette.has_dark_ink(), dark, "{mode:?} {v}");
+            }
+        }
+        // 亮度依 0.2126／0.7152／0.0722 加權：純綠算亮、純藍算暗
+        assert!(
+            at(ThemeMode::Dark, 0, ColorRgba::new(0.0, 1.0, 0.0, 1.0))
+                .0
+                .has_dark_ink()
+        );
+        assert!(
+            !at(ThemeMode::Light, 0, ColorRgba::new(0.0, 0.0, 1.0, 1.0))
+                .0
+                .has_dark_ink()
+        );
     }
 
     #[test]
-    fn text_reaches_its_contrast_at_every_step_over_every_wallpaper() {
-        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
-            for glass_pct in [0, 5, 10, 15, 20, 30, 45, 60, 65] {
-                for wall in walls() {
-                    let (palette, glass) = at(mode, glass_pct, wall);
-                    for ink in [
-                        palette.text_primary,
-                        palette.text_secondary,
-                        palette.text_tertiary,
-                    ] {
-                        let scrim = glass.text_scrim(ink, wall);
-                        let (lo, hi) = glass.behind(wall);
-                        let under = |v: f32| v + (1.0 - glass.ink - v) * scrim;
-                        let got = worst_contrast(ink, (under(lo), under(hi)));
-                        assert!(got >= 4.5, "{mode:?} {glass_pct} {wall:?} {got}");
-                    }
-                }
-            }
+    fn clear_cards_use_exactly_the_specified_inks_and_lines() {
+        let same = |c: ColorRgba, rgb: ColorRgba, a: f32| {
+            (c.r - rgb.r).abs() < 0.002
+                && (c.g - rgb.g).abs() < 0.002
+                && (c.b - rgb.b).abs() < 0.002
+                && (c.a - a).abs() < 0.002
+        };
+        for mode in MODES {
+            let (p, _) = at(mode, 0, gray(0.2));
+            assert!(
+                same(p.text_secondary, WHITE, 0.82),
+                "{:?}",
+                p.text_secondary
+            );
+            assert!(same(p.surface_edge_shadow, WHITE, 0.22));
+            assert!((0.20..=0.28).contains(&p.gauge_track.a));
+            assert!((0.20..=0.28).contains(&p.separator.a));
+            let (p, _) = at(mode, 0, gray(0.9));
+            assert!(same(p.text_primary, DARK_INK, 0.90), "{:?}", p.text_primary);
+            assert!(same(p.text_secondary, DARK_INK, 0.68));
+            assert!(same(p.surface_edge_shadow, DARK_INK, 0.14));
+            assert!((0.14..=0.20).contains(&p.gauge_track.a));
+            // 沒有底色、沒有外圍投影，也沒有第二條邊線
+            assert!(p.surface_bg.a + p.shadow_alpha + p.surface_border.a < 0.001);
         }
     }
 
     #[test]
-    fn coloured_text_keeps_its_hue_and_its_contrast() {
+    fn the_shadow_takes_the_hue_of_the_wallpaper_and_is_never_black_or_brighter() {
+        let blue = ColorRgba::new(0.30, 0.45, 0.80, 1.0);
+        let shadow = at(ThemeMode::Dark, 0, blue).1.expect("shadow");
+        let c = shadow.contact.color;
+        let lightness = f32::midpoint(c.r.max(c.b), c.r.min(c.b));
+        assert!((0.15..=0.20).contains(&lightness), "{c:?}");
+        assert!(c.b > c.g && c.g > c.r, "色相與桌布相同");
+        assert!((c.a - 0.34).abs() < 0.001);
+        let air = shadow.air.expect("air");
+        assert!((0.16..=0.20).contains(&air.color.a) && (12.0..=16.0).contains(&air.sigma));
+        for v in [0.0, 0.08] {
+            let c = at(ThemeMode::Dark, 0, gray(v))
+                .1
+                .expect("shadow")
+                .contact
+                .color;
+            assert!(c.r >= 0.049 && c.r <= v.max(0.051), "{v} {c:?}");
+        }
+        // 深墨字只有一層亮光
+        let glow = at(ThemeMode::Dark, 0, gray(0.9)).1.expect("glow");
+        assert!(glow.air.is_none() && glow.contact.color.r > 0.99);
+        assert!((glow.contact.color.a - 0.45).abs() < 0.001);
+    }
+
+    /// 同一欄一起決定：差不多時跟著卡片、看最差的一組、最多換一次，而且不會來回閃。
+    #[test]
+    fn a_column_shares_one_ink_and_splits_at_most_once() {
+        let clear = WidgetToneConfig {
+            glass_pct: 0,
+            ..WidgetToneConfig::default()
+        };
+        let see = |v: f32| {
+            let grey = ColorRgba::new(v, v, v, 1.0);
+            seen(&ThemePalette::for_mode(ThemeMode::Dark), clear, |visit| {
+                visit(grey, 1.0);
+            })
+        };
+        let ink = |card: bool, greys: &[f32], held: Option<&[bool]>| {
+            let column: Vec<_> = greys.iter().map(|v| see(*v)).collect();
+            column_ink(clear, card, &column, held)
+        };
+        assert_eq!(ink(false, &[0.2, 0.5, 0.2], None), [false; 3]);
+        assert_eq!(
+            ink(true, &[0.2, 0.5, 0.3], None),
+            [false; 3],
+            "深底多，整欄白字"
+        );
+        assert_eq!(ink(false, &[0.9, 0.6, 0.9], None), [true; 3]);
+        assert_eq!(ink(false, &[0.05, 0.1, 0.95], None), [false, false, true]);
+        let checkered = ink(false, &[0.05, 0.95, 0.05, 0.95], None);
+        assert!(checkered.windows(2).filter(|w| w[0] != w[1]).count() <= 1);
+        // 換過之後稍微變差仍保持
+        let edge = (40..80_u8)
+            .map(|v| f32::from(v) / 100.0)
+            .find(|v| ink(false, &[*v], None)[0])
+            .expect("亮底用深墨字");
+        assert!(ink(false, &[edge - 0.02], Some(&[true]))[0]);
+        assert!(!ink(false, &[edge - 0.02], None)[0]);
+        assert_eq!(column_ink(clear, true, &[None, None], None), [true, true]);
+    }
+
+    #[test]
+    fn meaningful_colours_keep_their_hue_on_every_wallpaper() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            for wall in walls() {
-                let (palette, glass) = at(mode, 0, wall);
-                for color in [palette.danger, palette.success, palette.water] {
-                    let scrim = glass.text_scrim(color, wall);
-                    let shown = glass.text_color(color, wall, scrim);
-                    let saturation = |c: ColorRgba| {
-                        let hi = c.r.max(c.g).max(c.b);
-                        (hi - c.r.min(c.g).min(c.b)) / hi.max(0.001)
-                    };
-                    assert!(
-                        saturation(shown) > saturation(color) * 0.6,
-                        "{mode:?} {wall:?} {shown:?}"
-                    );
-                    let (lo, hi) = glass.behind(wall);
-                    let under = |v: f32| v + (1.0 - glass.ink - v) * scrim;
-                    assert!(worst_contrast(shown, (under(lo), under(hi))) >= 4.5);
-                }
+            for v in [0.0, 0.2, 0.4, 0.55, 0.62, 0.8, 1.0] {
+                let (p, _) = at(mode, 0, gray(v));
+                let red = p.resolve_text_semantic(SemanticColor::Danger);
+                let green = p.resolve_text_semantic(SemanticColor::Success);
+                assert!(
+                    red.r > red.g + 0.2 && red.r > red.b + 0.2,
+                    "{mode:?} {v} {red:?}"
+                );
+                assert!(
+                    green.g > green.r + 0.1 && green.g > green.b + 0.05,
+                    "{mode:?} {v} {green:?}"
+                );
             }
         }
     }
 
     #[test]
-    fn calm_wallpapers_need_no_scrim() {
-        let (palette, glass) = at(ThemeMode::Light, 0, range(0.0, 0.12));
-        assert!((glass.ink - 1.0).abs() < f32::EPSILON, "暗桌布用白字");
-        assert!(glass.text_scrim(palette.text_primary, range(0.0, 0.12)) < 0.01);
-        let (palette, glass) = at(ThemeMode::Dark, 0, range(0.88, 1.0));
-        assert!(glass.ink < 0.5, "亮桌布用黑字");
-        assert!(glass.text_scrim(palette.text_primary, range(0.88, 1.0)) < 0.01);
+    fn every_step_of_the_slider_is_a_small_change() {
+        // 同一種極性內，相鄰刻度的顏色與陰影都只差一點
+        for mode in MODES {
+            for v in [0.1, 0.9] {
+                let mut last: Option<(ThemePalette, f32)> = None;
+                for glass_pct in 0..=80 {
+                    let (p, shadow) = at(mode, glass_pct, gray(v));
+                    let depth = shadow.map_or(0.0, |s| s.contact.color.a);
+                    if let Some((before, before_depth)) = last {
+                        if before.has_dark_ink() == p.has_dark_ink() {
+                            for (a, b) in [
+                                (before.text_primary, p.text_primary),
+                                (before.text_secondary, p.text_secondary),
+                                (before.gauge_track, p.gauge_track),
+                                (before.button_bg, p.button_bg),
+                                (before.surface_edge_shadow, p.surface_edge_shadow),
+                            ] {
+                                assert!((a.a - b.a).abs() < 0.05, "{mode:?} {v} {glass_pct}");
+                            }
+                            assert!((before.surface_bg.a - p.surface_bg.a).abs() < 0.05);
+                        }
+                        assert!((before_depth - depth).abs() < 0.05);
+                    }
+                    last = Some((p, depth));
+                }
+            }
+        }
     }
 
     #[test]
     fn default_opaque_and_high_contrast_cards_are_left_alone() {
-        let wall = Some(range(0.0, 1.0));
+        let wall = Some(gray(0.9));
         for glass_pct in [80, 90, 100] {
             let tone = WidgetToneConfig {
                 glass_pct,
                 ..WidgetToneConfig::default()
             };
             let base = ThemePalette::for_mode(ThemeMode::Dark);
-            assert!(apply(&base, ThemeMode::Dark, tone, wall).1.is_none());
+            let (p, shadow) = apply(&base, ThemeMode::Dark, tone, wall);
+            assert!(shadow.is_none() && p.clear < 0.001);
+            assert_eq!(p.text_primary, base.text_primary);
+            assert_eq!(heavier(ThemeMode::Dark, tone), 0);
         }
         let hc = ThemePalette::for_mode(ThemeMode::HighContrast);
         let clear = WidgetToneConfig {
@@ -342,5 +725,22 @@ mod tests {
             ..WidgetToneConfig::default()
         };
         assert!(apply(&hc, ThemeMode::HighContrast, clear, wall).1.is_none());
+        assert_eq!(heavier(ThemeMode::HighContrast, clear), 0);
+        assert_eq!(heavier(ThemeMode::Light, clear), HEAVIER_FULL);
+    }
+
+    #[test]
+    fn labels_become_medium_and_figures_semibold() {
+        let full = |text: &str, weight: u16| clear_type(HEAVIER_FULL, text, weight, false);
+        assert_eq!(full("記憶體", 400), (500, false));
+        assert_eq!(full("CPU 使用率", 500), (500, false));
+        assert_eq!(full("系統監控", 600), (600, false));
+        assert_eq!(full("1.76 GB/s", 500), (600, true));
+        assert_eq!(full("58%", 540), (600, true));
+        assert_eq!(full("26°", 300), (400, true));
+        assert_eq!(full("Claude Opus 5", 400), (500, false));
+        assert_eq!(full("12月24日", 400), (500, false));
+        assert_eq!(clear_type(2, "標籤", 400, false).0, 450);
+        assert_eq!(clear_type(0, "58%", 400, false), (400, false));
     }
 }

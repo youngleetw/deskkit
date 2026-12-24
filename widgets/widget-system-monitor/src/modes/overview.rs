@@ -293,7 +293,7 @@ impl Overview {
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         for history in [&self.cpu_history, &self.gpu_history, &self.ram_history] {
-            history.begin_frame();
+            history.begin_frame(size);
         }
         self.details_drawn.set(
             self.shown != Shown::All

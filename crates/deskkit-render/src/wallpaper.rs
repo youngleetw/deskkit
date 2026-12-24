@@ -42,7 +42,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows_numerics::Vector2;
 
 use crate::RenderError;
-use crate::backdrop::{BackdropGrid, BackdropRange};
+use crate::backdrop::BackdropGrid;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 
 /// 桌布快取降採樣倍率（1/4 解析度 = 節省 93.75% 記憶體與頻寬，且高斯模糊後畫質完全無損）。
@@ -156,7 +156,7 @@ pub struct WallpaperBlurCache {
     cache_w: u32,
     cache_h: u32,
     dominant_tint: ColorRgba,
-    /// 未模糊的桌布明暗分布（透明玻璃的文字顏色用）
+    /// 未模糊的桌布平均色（透明玻璃的字色與文字陰影用）
     grid: BackdropGrid,
     source: Source,
     /// 其他螢幕的桌布（每個螢幕可以有自己的圖片與位置）
@@ -382,7 +382,7 @@ impl WallpaperBlurCache {
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)
                     .map_err(|e| RenderError::DeviceInit(format!("WIC factory: {e}")))?;
 
-            // 只解碼一次：之後的取色、明暗統計與模糊都用這份縮小後的像素
+            // 只解碼一次：之後的取色、平均色統計與模糊都用這份縮小後的像素
             let Decoded {
                 bitmap: decoded,
                 pixels: small,
@@ -543,10 +543,16 @@ impl WallpaperBlurCache {
         }
     }
 
-    /// 螢幕上某個矩形後方（未模糊的桌布）的亮度範圍。
+    /// 某個矩形（快取像素）後方桌布（未模糊）的平均色。
     #[must_use]
-    pub(crate) fn range_behind(&self, src: &D2D_RECT_F) -> BackdropRange {
-        self.grid.range(src.left, src.top, src.right, src.bottom)
+    pub(crate) fn average_behind(&self, src: &D2D_RECT_F) -> Option<ColorRgba> {
+        self.grid
+            .average([src.left, src.top, src.right, src.bottom])
+    }
+
+    /// 桌布的小格顏色（以快取像素定位）。
+    pub(crate) const fn grid(&self) -> &crate::backdrop::BackdropGrid {
+        &self.grid
     }
 
     /// 取得由桌布萃取的主色調（供 `ThemeMode::Tinted` 動態著色）。
@@ -858,7 +864,7 @@ unsafe fn sample_dominant_tint(
     }
 }
 
-const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR3";
+const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR5";
 const DISK_CACHE_HEADER_LEN: usize = 8 + 8 + 4 + 4 + 16;
 
 /// 第 `index` 個螢幕的磁碟快取檔（主螢幕為 0）。
@@ -1222,7 +1228,7 @@ mod tests {
         let file = dir.join("cache.bin");
         let black = solid("a.png", 0);
         let main = make(black.clone(), [0, 0, 400, 400], Some(&file));
-        // 第二次由磁碟快取載入，明暗分布相同
+        // 第二次由磁碟快取載入，平均色相同
         let again = make(black, [0, 0, 400, 400], Some(&file));
         assert_eq!(main.grid, again.grid);
         let wall = WallpaperBlurCache {
@@ -1231,10 +1237,12 @@ mod tests {
         };
         let look = |x: i32| {
             let part = wall.at(x, 50);
-            part.range_behind(&part.source_rect_for_window(x, 50, 100, 100))
+            part.average_behind(&part.source_rect_for_window(x, 50, 100, 100))
+                .expect("average")
+                .g
         };
-        assert!(look(-300).lo > 0.99, "左邊螢幕是白色桌布");
-        assert!(look(100).hi < 0.01, "主螢幕是黑色桌布");
+        assert!(look(-300) > 0.99, "左邊螢幕是白色桌布");
+        assert!(look(100) < 0.01, "主螢幕是黑色桌布");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10583,9 +10583,9 @@ enum TelemetrySeries {
 
 /// 每秒一筆的遙測筆數。
 const SERIES_STEPS: u64 = 12;
-/// 記憶體走勢每 30 秒取一點：另外餵入的筆數，足以畫出數分鐘的走勢。
-const MEMORY_SERIES_STEPS: u64 = 24;
-const MEMORY_SERIES_INTERVAL_MS: u64 = 30_000;
+/// 記憶體走勢另外餵入的筆數，足以畫滿 30 分鐘的走勢。
+const MEMORY_SERIES_STEPS: u64 = 90;
+const MEMORY_SERIES_INTERVAL_MS: u64 = 20_000;
 
 /// 為離屏預覽與版面稽核餵入代表性的示意資料（真實遙測缺項時以固定樣本補齊）。
 ///
@@ -10690,7 +10690,7 @@ fn wants_long_memory_series(manifest: &WidgetManifest, config: &BTreeMap<String,
 }
 
 /// 餵入一段走勢：時間戳每筆前進 1 秒並結束於 `now_ms`；只顯示記憶體的卡片先補上數分鐘、
-/// 每 30 秒一筆的記憶體用量。
+/// 每 20 秒一筆的記憶體用量。
 fn feed_telemetry_series(
     sandbox: &mut SandboxedComponentWidget,
     batch: &MaskedTelemetryBatch,

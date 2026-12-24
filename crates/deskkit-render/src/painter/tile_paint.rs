@@ -31,9 +31,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Matrix3x2;
 
-use super::{PaintResourceCache, draw_text, make_brush, mix_color};
+use super::{PaintResourceCache, draw_icon, draw_text, make_brush, mix_color, shade};
 use crate::device::SharedGpuDevice;
-use crate::icons::{IconSurface, draw_vector_icon_on};
+use crate::icons::IconSurface;
 use crate::layout::DrawPrimitive;
 use crate::theme::ThemePalette;
 use crate::{RenderError, TileImage};
@@ -52,7 +52,7 @@ const GLASS_HOVER_ALPHA: (f32, f32) = (0.05, 0.06);
 const PRESS_IMAGE_FADE: f32 = 0.28;
 /// 有透明外形的點陣圖示相對圖示磚的大小（系統圖示本身沒有留白，滿版時看起來比玻璃磚大）。
 pub(super) const TRANSPARENT_ICON_SCALE: f32 = 0.86;
-/// GPU 點陣圖快取的上限（一張卡片最多 16 個圖示；超過時先釋放沒人用的，再不行才整批清空）。
+/// GPU 點陣圖快取的上限（一張卡片最多 32 個圖示；超過時先釋放沒人用的，再不行才整批清空）。
 const MAX_CACHED_BITMAPS: usize = 64;
 
 /// 一張點陣圖示在 GPU 上的資源。
@@ -367,7 +367,7 @@ unsafe fn fill_icon(
                 Ok(palette.text_primary)
             }
             TileFill::Tint(rgb) => {
-                fill_tint(ctx, rgb, shape)?;
+                fill_tint(ctx, palette, rgb, shape)?;
                 Ok(ColorRgba::new(1.0, 1.0, 1.0, 0.98))
             }
         }
@@ -396,7 +396,7 @@ fn glass_style(dark: bool) -> (f32, ColorRgba) {
 unsafe fn drop_shadow(
     ctx: &ID2D1DeviceContext,
     shape: &D2D1_ROUNDED_RECT,
-    alpha: f32,
+    color: ColorRgba,
 ) -> Result<(), RenderError> {
     let shadow = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
@@ -408,7 +408,7 @@ unsafe fn drop_shadow(
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let brush = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?;
+        let brush = make_brush(ctx, color)?;
         ctx.FillRoundedRectangle(&raw const shadow, &brush);
     }
     Ok(())
@@ -428,12 +428,15 @@ unsafe fn fill_glass(
     let dark = dark_card(palette);
     let (alpha, border) = glass_style(dark);
     let white = |a: f32| ColorRgba::new(1.0, 1.0, 1.0, a);
+    // 透明卡片上與按鈕相同：極淡的底與一道細邊，不用近乎實心的白底與投影
+    let clear = palette.clear;
+    let border = mix_color(border, palette.button_border, clear);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         if !dark {
-            drop_shadow(ctx, shape, 0.06)?;
+            drop_shadow(ctx, shape, shade(palette, 0.06 * (1.0 - clear)))?;
         }
-        let base = make_brush(ctx, white(alpha))?;
+        let base = make_brush(ctx, mix_color(white(alpha), palette.button_bg, clear))?;
         ctx.FillRoundedRectangle(shape, &base);
         if hover > 0.01 {
             let lift = if dark {
@@ -441,7 +444,7 @@ unsafe fn fill_glass(
             } else {
                 GLASS_HOVER_ALPHA.1
             };
-            let wash = make_brush(ctx, white(lift * hover))?;
+            let wash = make_brush(ctx, white(lift * hover * (1.0 - 0.7 * clear)))?;
             ctx.FillRoundedRectangle(shape, &wash);
         }
         let border_brush = make_brush(ctx, border)?;
@@ -456,13 +459,14 @@ unsafe fn fill_glass(
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
 unsafe fn fill_tint(
     ctx: &ID2D1DeviceContext,
+    palette: &ThemePalette,
     rgb: u32,
     shape: &D2D1_ROUNDED_RECT,
 ) -> Result<(), RenderError> {
     let tint = rgb_to_color(rgb);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        drop_shadow(ctx, shape, 0.14)?;
+        drop_shadow(ctx, shape, shade(palette, 0.14 * (1.0 - palette.clear)))?;
         let solid = make_brush(ctx, tint)?;
         ctx.FillRoundedRectangle(shape, &solid);
     }
@@ -488,10 +492,10 @@ unsafe fn draw_glyph(
         match &tile.glyph {
             TileGlyph::Symbol(name) => {
                 let inset = side * 0.24;
-                draw_vector_icon_on(
+                draw_icon(
                     ctx,
                     gpu,
-                    resources.round_stroke.as_ref(),
+                    resources,
                     name,
                     D2D_RECT_F {
                         left: icon_rect.left + inset,
