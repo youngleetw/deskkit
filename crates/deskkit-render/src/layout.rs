@@ -70,6 +70,9 @@ impl TextMeasurer for ApproxTextMeasurer {
         _tabular_nums: bool,
         max_width: Option<f32>,
     ) -> (f32, f32) {
+        if content == "[col]" {
+            return (3.0, size * 1.25);
+        }
         let mut width = 0.0_f32;
         for ch in content.chars() {
             // CJK 全形字元約 1.0em，ASCII 約 0.58em
@@ -894,7 +897,12 @@ impl LayoutEngine {
                     },
                     min_size: Size {
                         width: length(if is_bar { 3.0_f32 } else { 0.0_f32 }),
-                        height: length((*size * 1.25).max(14.0)),
+                        // 直條的高度就是數值，矮的一天不能被撐到一行字高
+                        height: length(if content == "[col]" {
+                            *size * 1.25
+                        } else {
+                            (*size * 1.25).max(14.0)
+                        }),
                     },
                     ..Style::DEFAULT
                 };
@@ -1434,7 +1442,11 @@ fn gauge_style(props: &StyleProps) -> Style {
         .with_sanitized_widths()
         .width_dip
         .filter(|w| *w < SMALL_GAUGE_DIP);
-    let min = small.unwrap_or(64.0);
+    // 指定的寬度比一般下限小時以它為準：60 寬的圓環就是 60 高，不會撐出所在的列
+    let min = small.unwrap_or_else(|| {
+        let width = props.with_sanitized_widths().width_dip;
+        width.map_or(64.0, |w| w.min(64.0))
+    });
     Style {
         flex_grow: if small.is_some() { 0.0 } else { 1.0 },
         size: Size {
@@ -2935,7 +2947,8 @@ mod tests {
             (frame[0].width, frame[0].height, frame[0].y)
         };
         assert_eq!(ring(52.0), (52.0, 52.0, 10.0));
-        // 較大的圓環維持原本的最小高度
-        assert!(ring(60.0).1 >= 63.9);
+        // 指定 60 寬就是 60 高，不會撐出所在的列；64 以上維持一般的最小高度
+        assert!((ring(60.0).1 - 60.0).abs() < 0.01);
+        assert!(ring(80.0).1 >= 63.9);
     }
 }
