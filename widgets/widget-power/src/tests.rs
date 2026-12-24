@@ -847,3 +847,26 @@ fn unknown_charging_is_left_out() {
     }
     assert!(seen, "知道的時候會寫");
 }
+
+#[path = "../../shown_telemetry.rs"]
+mod shown_telemetry;
+
+/// 看不到的頻道不該採集：Manifest 列出的尺寸與每一種外觀實際畫出來的一致。
+#[test]
+fn the_manifest_knows_which_sizes_show_each_channel() {
+    let loads = [12, 90].map(|pct| {
+        vec![(
+            batch(Some(pct), vec![device("MX Master 3S", pct / 2, false)]),
+            deskkit_sdk::PerformanceBatch::default(),
+        )]
+    });
+    let mut looks = STYLES.map(str::to_string).to_vec();
+    for target in ["host", "slot_1", "slot_2"] {
+        looks.push(format!("mode = single-device\ntarget_mode = {target}"));
+    }
+    shown_telemetry::assert_manifest_matches_the_cards::<PowerWidget>(
+        include_str!("../manifest.toml"),
+        &looks,
+        &loads,
+    );
+}

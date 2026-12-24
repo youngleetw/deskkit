@@ -701,3 +701,56 @@ fn no_text_is_smaller_than_the_caption_minimum() {
         }
     }
 }
+
+#[path = "../../shown_telemetry.rs"]
+mod shown_telemetry;
+
+/// 視訊記憶體是整台電腦的用量（細項）；只有摘要時是未知，不寫成摘要裡的數字。
+#[test]
+fn overview_vram_comes_from_the_gpu_detail_only() {
+    let shows = |widget: &SystemMonitorWidget, size, text: &str| {
+        widget
+            .on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .iter()
+            .any(
+                |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content.contains(text)),
+            )
+    };
+    let config = "mode = overview\ndisplay_mode = gpu";
+    let mut widget = SystemMonitorWidget::default();
+    assert!(widget.on_init(config).is_ok());
+    // 摘要寫 1 GB／8 GB，細項寫 3 GB／12 GB
+    widget.on_telemetry(&telemetry(12.0, 0));
+    widget.on_performance(&PerformanceBatch::default());
+    for size in SIZES {
+        assert!(!shows(&widget, size, "GB"), "{size:?}");
+    }
+    assert!(widget.on_performance(&performance(12.0)));
+    assert!(shows(&widget, WidgetSize::Large4x4, "3.0 / 12.0 GB"));
+    assert!(!shows(&widget, WidgetSize::Large4x4, "8.0 GB"));
+    // 細項不見了：回到未知，不留下舊的用量
+    widget.on_telemetry(&telemetry(12.0, 1));
+    assert!(widget.on_performance(&PerformanceBatch::default()));
+    assert!(!shows(&widget, WidgetSize::Large4x4, "GB"));
+}
+
+/// 看不到的頻道不該採集：Manifest 列出的尺寸與每一種外觀實際畫出來的一致。
+#[test]
+fn the_manifest_knows_which_sizes_show_each_channel() {
+    let mut looks = looks();
+    for style in ["list", "bars"] {
+        looks.push(format!(
+            "mode = processes\nsort_by = memory\nprocesses_display_style = {style}"
+        ));
+    }
+    let loads = [12.0, 95.0].map(|pct| {
+        (0..10)
+            .map(|seq| (telemetry(pct, seq), performance(pct)))
+            .collect::<Vec<_>>()
+    });
+    shown_telemetry::assert_manifest_matches_the_cards::<SystemMonitorWidget>(
+        include_str!("../manifest.toml"),
+        &looks,
+        &loads,
+    );
+}

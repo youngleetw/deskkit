@@ -900,6 +900,35 @@ fn fetch_requests_are_rate_limited_by_the_widget() {
     }
 }
 
+/// 每分鐘醒來一次，同步與每分鐘的重繪和每秒喚醒時相同。
+#[test]
+fn asks_only_for_the_wakeups_it_needs() {
+    let start = NOW_MS / 60_000 * 60_000 + 20_250;
+    let run = |every_second: bool| {
+        let mut w = widget(&codex_only());
+        let (mut now, mut wakes, mut seen) = (start, 0_u32, Vec::new());
+        while now < start + 3_600_000 {
+            let requested = w.last_fetch_request_ms;
+            let dirty = w.on_wakeup(now);
+            wakes += 1;
+            if dirty || w.last_fetch_request_ms != requested {
+                seen.push((now / 1_000, dirty, w.last_fetch_request_ms));
+            }
+            assert!(w.next_wakeup(now) > now);
+            now = if every_second {
+                (now / 1_000 + 1) * 1_000
+            } else {
+                w.next_wakeup(now).min(now + 60_000)
+            };
+        }
+        (wakes, seen)
+    };
+    let ((often, expected), (few, seen)) = (run(true), run(false));
+    assert_eq!(seen, expected);
+    assert!(often >= 3_600);
+    assert!((60..=70).contains(&few), "{few}");
+}
+
 /// 只有卡面上有倒數時才每分鐘重繪。
 #[test]
 fn minute_redraws_need_a_countdown() {

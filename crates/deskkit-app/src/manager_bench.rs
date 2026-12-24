@@ -304,8 +304,7 @@ impl Bench<'_> {
                 }
                 let channels = pkg
                     .manifest
-                    .active_telemetry(&config)
-                    .iter()
+                    .shown_telemetry(&config, *size)
                     .filter_map(|name| TelemetryChannel::from_permission_name(name))
                     .collect();
                 x += 220;
@@ -365,8 +364,7 @@ impl Bench<'_> {
     fn scenario(&self, name: &str, kind: &str) -> Result<()> {
         let desk = RefCell::new(self.desk());
         let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
-            period_ms: 250,
-            tolerable_delay_ms: 50,
+            rate: deskkit_common::update_rate::UpdateRate::default(),
             channels: desk.borrow().channels(),
             notify_ui_thread: true,
             wireless: deskkit_telemetry::WirelessPolicy::default(),
