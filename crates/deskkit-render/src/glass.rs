@@ -456,11 +456,10 @@ pub(crate) fn apply_ink(
     let average = average.unwrap_or(UNKNOWN);
     let tint_alpha = tint_alpha(toned, tone);
     let under = mix_rgb(local.unwrap_or(average), toned.surface_bg, tint_alpha);
-    let own_dark = toned.has_dark_ink();
     let tokens = if dark_ink { &ON_LIGHT } else { &ON_DARK };
 
     let mut out = *toned;
-    if dark_ink != own_dark {
+    if dark_ink != toned.has_dark_ink() {
         out = ThemePalette {
             surface_bg: toned.surface_bg,
             surface_bg_fallback: toned.surface_bg_fallback,
