@@ -16,7 +16,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -389,12 +389,21 @@ impl TelemetryWorker {
                     }
                     // 增刪小工具後的新頻道清單（只取最後一次設定）
                     let next_channels = pending_channels_bg.lock().ok().and_then(|mut g| g.take());
+                    let wanted = hub.wanted();
                     if let Some(channels) = next_channels {
                         hub.set_channels(&channels);
                     }
 
                     if let Ok(background) = background_bg.lock() {
                         hub.set_background(&background);
+                    }
+                    if hub.wanted() != wanted {
+                        // 已經發佈的快照也清掉不要的頻道：新加的卡片一開始讀的是它
+                        let mut perf = latest_performance_bg
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut latest = latest_bg.lock().unwrap_or_else(PoisonError::into_inner);
+                        hub.wanted().clear_others(&mut latest.batch, &mut perf);
                     }
 
                     let is_suspended = suspended_bg.load(Ordering::Acquire);
@@ -817,6 +826,34 @@ mod tests {
         // 恢復：照常每一拍
         worker.set_suspended(false);
         assert!(stamps(&worker, 2_500).len() >= 2);
+    }
+
+    /// 新加的卡片先拿到目前發佈的快照：裡面不能有退訂時留下的舊數值，低電量通知要的電量除外。
+    #[test]
+    fn the_published_snapshot_forgets_dropped_channels() {
+        let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
+            channels: vec![
+                TelemetryChannel::MemorySummary,
+                TelemetryChannel::MemoryDetail,
+                TelemetryChannel::BatteryStatus,
+            ],
+            ..TelemetryWorkerConfig::default()
+        });
+        let until = |what: &str, done: &dyn Fn(&MaskedTelemetryBatch) -> bool| {
+            let at = Instant::now();
+            while !done(&worker.latest_snapshot()) {
+                assert!(at.elapsed() < Duration::from_secs(5), "{what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until("沒有讀取", &|s| {
+            s.memory.is_some() && s.battery.is_some()
+        });
+        worker.set_background_channels(vec![TelemetryChannel::BatteryStatus]);
+        worker.set_channels(Vec::new());
+        until("沒有清掉", &|s| s.memory.is_none());
+        assert!(worker.latest_snapshot().battery.is_some());
+        assert!(worker.latest_performance_snapshot().is_empty());
     }
 
     #[test]
