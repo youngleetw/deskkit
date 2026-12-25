@@ -18,3 +18,5 @@ path = "src/main.rs"
 anyhow.workspace = true
 deskkit-common.workspace = true
 deskkit-runtime.workspace = true
+serde_json.workspace = true
+toml.workspace = true

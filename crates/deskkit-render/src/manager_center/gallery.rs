@@ -69,7 +69,7 @@ pub const ROW_PREVIEWS: usize = 3;
 const PREVIEW_SLOT: (f32, f32) = (84.0, 38.0);
 const PREVIEW_GAP: f32 = 8.0;
 /// 圖示、名稱與說明至少要有的寬度：小預覽放不下時減少張數。
-const ROW_TEXT_MIN_W: f32 = 220.0;
+pub const ROW_TEXT_MIN_W: f32 = 220.0;
 /// 展開的內容下緣多留的空間。
 const BODY_PAD: f32 = 4.0;
 /// 選了類別時，內容在這個數量以內就直接展開。
@@ -294,6 +294,9 @@ pub struct SidebarLayout {
     pub height: f32,
 }
 
+/// 「更多小工具」與上面的類別之間的距離（中間有一條分隔線）。
+pub const MORE_ROW_GAP: f32 = 14.0;
+
 impl SidebarLayout {
     /// 依視圖建立側邊欄版面（類別清單與比對規則由呼叫端傳入）。
     ///
@@ -343,6 +346,9 @@ impl SidebarLayout {
             }
             SidebarView::Library => {
                 for row in tree {
+                    if matches!(row, SidebarRow::Category(id) if id == super::ia::SHELF_MORE) {
+                        y += MORE_ROW_GAP;
+                    }
                     layout.rows.push((row.clone(), y));
                     y += super::SIDEBAR_ROW_PITCH;
                 }
@@ -685,16 +691,17 @@ fn layout_previews(size: WidgetSize, looks: usize, row: FocusRect) -> (Vec<Focus
     (rects, scale)
 }
 
-/// 展示架清單的版面：同一類的內容是同一張卡片裡的幾列，展開的列往下長出它的樣式。
+/// 展示架清單的版面：同一類的內容是同一張卡片裡的幾列，展開的列往下長出它的樣式。只有一類時沒有
+/// 標題，除非 `always_heading`。
 #[must_use]
-pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32) -> ShelfLayout {
+pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32, always_heading: bool) -> ShelfLayout {
     let mut layout = ShelfLayout::default();
     let mut y = 0.0_f32;
     for (g, contents) in groups.iter().enumerate() {
         if g > 0 {
             y += GROUP_GAP;
         }
-        let heading = (groups.len() > 1).then_some(y);
+        let heading = (always_heading || groups.len() > 1).then_some(y);
         if heading.is_some() {
             y += HEADING_H + HEADING_GAP;
         }
@@ -1523,7 +1530,7 @@ mod tests {
             let groups = shelf_blocks(size, 1.0);
             for width in LIST_WIDTHS {
                 let at = format!("{size:?} 寬 {width}");
-                let layout = layout_shelf(&groups, width);
+                let layout = layout_shelf(&groups, width, false);
                 let mut end = 0.0_f32;
                 for (contents, group) in groups.iter().zip(&layout.groups) {
                     let heading = group.heading.expect("heading");
@@ -1562,7 +1569,7 @@ mod tests {
                 }
                 assert!((layout.height - end).abs() < 0.01, "{at}");
                 // 只有一類時不需要標題
-                let single = layout_shelf(&groups[..1], width);
+                let single = layout_shelf(&groups[..1], width, false);
                 assert_eq!(single.groups[0].heading, None);
                 assert!(single.groups[0].card.top.abs() < 0.01);
             }
@@ -1574,7 +1581,7 @@ mod tests {
         for size in SHELF_SIZES {
             for width in LIST_WIDTHS {
                 let groups = shelf_blocks(size, 0.0);
-                let layout = layout_shelf(&groups, width);
+                let layout = layout_shelf(&groups, width, false);
                 for (content, block) in groups
                     .iter()
                     .flatten()
@@ -1611,7 +1618,7 @@ mod tests {
                 looks: 12,
                 open: 1.0,
             };
-            let layout = layout_shelf(&[vec![block]], window - 272.0);
+            let layout = layout_shelf(&[vec![block]], window - 272.0, false);
             let tiles = &layout.groups[0].blocks[0].tiles;
             tiles
                 .iter()
@@ -1629,10 +1636,10 @@ mod tests {
     #[test]
     fn unfolding_a_row_never_moves_what_is_above_it() {
         let mut groups = shelf_blocks(WidgetSize::Medium4x2, 0.0);
-        let before = layout_shelf(&groups, 928.0);
+        let before = layout_shelf(&groups, 928.0, false);
         for open in [0.2, 0.7, 1.0] {
             groups[3][1].open = open;
-            let after = layout_shelf(&groups, 928.0);
+            let after = layout_shelf(&groups, 928.0, false);
             assert_eq!(before.groups[..3], after.groups[..3]);
             assert_eq!(before.groups[3].blocks[0], after.groups[3].blocks[0]);
             assert_eq!(

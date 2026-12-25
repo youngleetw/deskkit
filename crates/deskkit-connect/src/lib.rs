@@ -14,6 +14,7 @@ mod job_object;
 mod local_program;
 mod local_time;
 pub(crate) mod secret_store;
+pub mod sign_ins;
 pub(crate) mod stocks;
 pub mod sync_gate;
 pub(crate) mod todo;

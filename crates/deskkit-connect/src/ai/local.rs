@@ -26,6 +26,7 @@ use super::super::{
     parse_claude_usage, parse_iso8601_unix, percent,
 };
 use crate::local_program::{self, Finished, RunFault};
+use crate::secret_store;
 
 /// 選擇從官方程式讀取的服務（只有識別碼）。
 const CHOICE_FILE: &str = "ai-local-sources.json";
@@ -190,12 +191,21 @@ pub(crate) fn enabled(service: &str, data_dir: &Path) -> bool {
     program(service).is_some() && chosen(data_dir).contains(service)
 }
 
+/// 有沒有任何服務正在使用官方程式。
+pub(crate) fn any_enabled(data_dir: &Path) -> bool {
+    chosen(data_dir).iter().any(|id| program(id).is_some())
+}
+
 /// 開始或停止使用官方程式；沒有改變時不寫檔。
 pub(crate) fn choose(service: &str, on: bool, data_dir: &Path) -> Result<(), String> {
     if program(service).is_none() {
         return Ok(());
     }
     let _turn = CHOICES.lock().unwrap_or_else(PoisonError::into_inner);
+    // 小工具已經解除安裝：晚到的選擇不能把檔案寫回來
+    if secret_store::is_closed(data_dir, &super::secret_name(service)) {
+        return Err("「AI 用量」已經解除安裝".to_string());
+    }
     let mut all = chosen(data_dir);
     let changed = if on {
         all.insert(service.to_string())
@@ -216,24 +226,14 @@ pub(crate) fn choose(service: &str, on: bool, data_dir: &Path) -> Result<(), Str
 ///
 /// # Errors
 /// 有東西刪不掉；可以再呼叫一次。
-#[cfg_attr(not(test), expect(dead_code, reason = "由解除安裝的清除流程呼叫"))]
 pub(crate) fn forget(data_dir: &Path) -> Result<(), String> {
     let _turn = CHOICES.lock().unwrap_or_else(PoisonError::into_inner);
     let choice = data_dir.join(CHOICE_FILE);
     let tmp = deskkit_common::atomic_file::sibling_with_suffix(&choice, ".tmp");
-    let files = gone(std::fs::remove_file(tmp)).and(gone(std::fs::remove_file(choice)));
-    let folder = gone(local_program::stop_and_remove(&data_dir.join(WORK_DIR)));
+    let files = secret_store::remove(&tmp).and(secret_store::remove(&choice));
+    let folder = local_program::stop_and_remove(&data_dir.join(WORK_DIR))
+        .map_err(|e| format!("工作資料夾沒有刪除: {}", e.kind()));
     files.and(folder)
-}
-
-/// 本來就不存在也算刪除成功。
-fn gone(result: std::io::Result<()>) -> Result<(), String> {
-    match result {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("有檔案沒有刪除: {}", e.kind()))
-        }
-        _ => Ok(()),
-    }
 }
 
 // ── 讀取 ─────────────────────────────────────────────────────────────────────

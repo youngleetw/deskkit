@@ -1,0 +1,198 @@
+name: 發布
+
+# 合併到 main 之後：建置 → 產生索引 → 簽章（要人核准）→ 上傳。
+# 每一步各自一個工作，權限與密鑰不重疊：
+#   build   會執行 cargo（含允許名單裡的程序巨集），沒有密鑰，唯讀
+#   sign    只有它看得到私鑰，不建置、不安裝任何東西，唯讀
+#   release 唯一能寫入的工作，看不到私鑰，只上傳與簽過的索引相符的檔案
+on:
+  push:
+    branches: [main]
+    paths: ["widgets/**", "owners.json", "revoked.json"]
+  workflow_dispatch:
+    inputs:
+      initial:
+        description: 第一次發布（還沒有索引）
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  INITIAL: ${{ inputs.initial && '--initial' || '' }}
+
+jobs:
+  plan:
+    name: 決定要發布什麼
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      widgets: ${{ steps.plan.outputs.widgets }}
+      changed: ${{ steps.plan.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 核對擁有者並比較版本
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/fetch_index.py --out "$RUNNER_TEMP/previous"
+          python3 tools/plan.py --repo "$GITHUB_REPOSITORY" --previous "$RUNNER_TEMP/previous" \
+            --out "$RUNNER_TEMP/plan.json" $INITIAL
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+
+  build:
+    name: 建置
+    needs: plan
+    if: needs.plan.outputs.widgets != '[]'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        id: ${{ fromJSON(needs.plan.outputs.widgets) }}
+    env:
+      WIDGET_ID: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安裝工具
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-wasip2
+          python tools/install_deskkit.py --out "$RUNNER_TEMP/deskkit"
+      # --skip-tests：不執行作者的原生程式；測試在 PR 已經跑過
+      - name: wgt check
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/deskkit/wgt.exe" check "widgets/$WIDGET_ID" --store --skip-tests --out "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: widget-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/out/*.dkwidget
+            ${{ runner.temp }}/out/previews.zip
+          if-no-files-found: error
+
+  index:
+    name: 產生索引
+    needs: [plan, build]
+    # 只有撤銷或下架時沒有東西要建置
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.changed == 'true'
+      && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/plan
+      - name: 下載建置結果
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: widget-*
+          path: ${{ runner.temp }}/built
+          merge-multiple: false
+      - name: 產生索引
+        shell: bash
+        run: |
+          python tools/install_deskkit.py --out "$RUNNER_TEMP/deskkit"
+          python tools/fetch_index.py --out "$RUNNER_TEMP/previous"
+          python tools/build_index.py --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --plan "$RUNNER_TEMP/plan/plan.json" --previous "$RUNNER_TEMP/previous" \
+            --built "$RUNNER_TEMP/built" --wgt "$RUNNER_TEMP/deskkit/wgt.exe" \
+            --out "$RUNNER_TEMP/store" --summary "$GITHUB_STEP_SUMMARY" $INITIAL
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store
+          path: ${{ runner.temp }}/store/
+          if-no-files-found: error
+
+  sign:
+    name: 簽章
+    needs: index
+    if: "!cancelled() && needs.index.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 受保護的環境：維護者看過上一步的摘要並核准後才會執行，私鑰只存在這個環境
+    environment: store-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store
+          path: ${{ runner.temp }}/store
+      - name: 抓上一份索引
+        shell: bash
+        run: python3 tools/fetch_index.py --out "$RUNNER_TEMP/previous"
+      - name: 簽章
+        shell: bash
+        env:
+          STORE_SIGNING_KEY: ${{ secrets.STORE_SIGNING_KEY }}
+        run: |
+          python3 tools/sign_index.py --repo "$GITHUB_REPOSITORY" --index "$RUNNER_TEMP/store/index.json" \
+            --previous "$RUNNER_TEMP/previous" $INITIAL
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signature
+          path: ${{ runner.temp }}/store/index.json.sig
+          if-no-files-found: error
+
+  release:
+    name: 上傳
+    needs: sign
+    if: "!cancelled() && needs.sign.result == 'success'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # 這個工作要推送 index 分支，所以保留 checkout 的憑證；它不執行任何小工具的程式
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store
+          path: ${{ runner.temp }}/store
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signature
+          path: ${{ runner.temp }}/store
+      - name: 上傳檔案，再推送索引
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/publish.py --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --dir "$RUNNER_TEMP/store"

@@ -715,6 +715,12 @@ pub fn reads_locally(account: Account, data_dir: &Path) -> bool {
     matches!(account, Account::Ai(id) if ai_login::local_program_in_use(id, data_dir).is_some())
 }
 
+/// 這個小工具是否正從使用者安裝的官方程式讀取（解除安裝的說明要提到那些程式不受影響）。
+#[must_use]
+pub fn uses_local_programs(package: &str, data_dir: &Path) -> bool {
+    package == ai_login::WIDGET_ID && ai_login::uses_local_programs(data_dir)
+}
+
 /// 這個 AI 帳號有沒有保存瀏覽器登入（正在用官方程式讀取時也看得到）。
 #[must_use]
 pub fn sign_in_saved(account: Account, data_dir: &Path) -> bool {
@@ -909,6 +915,24 @@ pub fn cancel(account: Account, package: &str) -> bool {
         oauth::cancel_flow();
     }
     waiting
+}
+
+/// 小工具解除安裝：不再記得它的帳號狀態。憑證不見是因為解除安裝，不是授權失效。
+pub(crate) fn forget_package(package: &str) {
+    let mut reg = registry();
+    reg.health.retain(|(_, owner), _| owner != package);
+    if package == ai_login::WIDGET_ID {
+        reg.ai_seen.clear();
+    }
+    drop(reg);
+    forget_notices(package);
+}
+
+/// 清掉這個小工具留下的登入訊息。
+pub(crate) fn forget_notices(package: &str) {
+    let mut reg = registry();
+    reg.notices.retain(|(_, owner), _| owner != package);
+    reg.revision += 1;
 }
 
 /// 帳號清單顯示的內容可能改變了。

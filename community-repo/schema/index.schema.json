@@ -1,0 +1,322 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeskKit 社群小工具索引",
+  "description": "完整規則（網址的推導、跨欄位的檢查）在 DeskKit 的 docs/WIDGET_STORE_DESIGN.md 3.2 與 tools/store_format.py。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "sequence",
+    "generated",
+    "widgets",
+    "revoked"
+  ],
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "每次發布加一；DeskKit 拒絕比看過的最大值小的索引"
+    },
+    "generated": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "widgets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/widget"
+      },
+      "maxItems": 2000
+    },
+    "revoked": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/revocation"
+      },
+      "maxItems": 2000
+    },
+    "revocations_withdrawn": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      },
+      "maxItems": 2000,
+      "uniqueItems": true,
+      "description": "明確取消撤銷的雜湊"
+    }
+  },
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2097152
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "revocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "wasm_sha256",
+        "reason",
+        "date"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "^io\\.github\\.[a-z0-9](-?[a-z0-9])*\\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?$"
+        },
+        "wasm_sha256": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "date": {
+          "type": "string",
+          "format": "date"
+        }
+      }
+    },
+    "style": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "label",
+        "sizes"
+      ],
+      "properties": {
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "不分大小寫也不能重複"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "sizes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "narrow_1x2",
+              "short_2x1",
+              "small_2x2",
+              "medium_4x2",
+              "tall_2x4",
+              "large_4x4",
+              "xlarge_6x4"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "telemetry",
+        "filesystem",
+        "clipboard_write",
+        "open_uri_domains",
+        "host_actions"
+      ],
+      "properties": {
+        "telemetry": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "filesystem": {
+          "enum": [
+            "none",
+            "isolated_data"
+          ]
+        },
+        "clipboard_write": {
+          "type": "boolean"
+        },
+        "open_uri_domains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "host_actions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "media.control",
+              "audio.control"
+            ]
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "published",
+        "min_host_version",
+        "wit_version",
+        "package",
+        "manifest_sha256",
+        "wasm_sha256",
+        "permissions",
+        "styles",
+        "previews"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+        },
+        "published": {
+          "type": "string",
+          "format": "date"
+        },
+        "min_host_version": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+        },
+        "wit_version": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+        },
+        "package": {
+          "$ref": "#/$defs/file"
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "wasm_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "permissions": {
+          "$ref": "#/$defs/permissions"
+        },
+        "styles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/style"
+          },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "previews": {
+          "$ref": "#/$defs/file"
+        }
+      }
+    },
+    "widget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "description",
+        "category",
+        "owner",
+        "license",
+        "source",
+        "review",
+        "latest"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "^io\\.github\\.[a-z0-9](-?[a-z0-9])*\\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "category": {
+          "enum": [
+            "system",
+            "storage",
+            "power",
+            "time",
+            "focus",
+            "media",
+            "life",
+            "finance",
+            "ai",
+            "tools"
+          ]
+        },
+        "owner": {
+          "type": "string"
+        },
+        "license": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "source": {
+          "type": "string",
+          "format": "uri"
+        },
+        "review": {
+          "type": "string",
+          "format": "uri"
+        },
+        "latest": {
+          "$ref": "#/$defs/release"
+        }
+      }
+    }
+  }
+}

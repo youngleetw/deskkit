@@ -1221,6 +1221,92 @@ fn a_refused_usage_offers_the_official_program_in_the_row() {
     });
 }
 
+#[test]
+fn uninstalling_asks_first_and_says_what_is_lost() {
+    let host = RefCell::new(Vec::<Vec<String>>::new());
+    let edits = std::cell::Cell::new(false);
+    with_runtime(
+        ui_with(official(FOCUS, &[]), nothing_linked()),
+        &mut |event| {
+            match event {
+                ManagerHostEvent::LiveChange(result) => {
+                    host.borrow_mut().push(result.uninstall_widget_ids.clone());
+                }
+                ManagerHostEvent::AskUninstallFacts { widget_id, facts } => {
+                    assert_eq!(widget_id, FOCUS);
+                    facts.unsent = edits.get();
+                    if edits.get() {
+                        facts.sign_ins = vec!["Google 工作".into(), "Microsoft To Do".into()];
+                    }
+                }
+                _ => {}
+            }
+            false
+        },
+        |rt| {
+            rt.ask_uninstall(0);
+            let confirm = rt.ui.accounts.confirm.clone().expect("sheet");
+            assert_eq!(confirm.title, "要解除安裝「待辦」嗎？");
+            assert!(confirm.body.contains("待辦事項與完成統計會全部刪除"));
+            assert!(
+                confirm
+                    .body
+                    .contains("Google、Microsoft 或 iCloud 帳號裡的待辦不受影響")
+            );
+            assert!(confirm.body.contains("從桌面移除"));
+            assert!(!confirm.body.contains("還沒寫回"), "沒有未送出的修改就不提");
+            assert!(!confirm.body.contains("登入"), "沒有登入就不提");
+            assert_eq!(confirm.dismiss_label(), "取消");
+            // 取消：什麼都沒有發生
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            assert!(rt.ui.undo.is_none() && host.borrow().is_empty());
+            // 每次打開都問目前的狀態
+            edits.set(true);
+            rt.ask_uninstall(0);
+            let confirm = rt.ui.accounts.confirm.clone().expect("sheet");
+            assert!(
+                confirm
+                    .body
+                    .contains("還沒寫回帳號的修改會一併刪除。這個小工具的帳號登入也會移除：Google 工作、Microsoft To Do。Google、Microsoft"),
+                "{}",
+                confirm.body
+            );
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+            assert_eq!(*host.borrow(), [vec![FOCUS.to_string()]]);
+            let undo = rt.ui.undo.as_ref().expect("undo");
+            // 停在原分頁也準時收起：之後資料真的會刪除
+            assert!(!undo.is_over(std::time::Instant::now()));
+            assert!(undo.is_over(undo.until));
+        },
+    );
+}
+
+#[test]
+fn a_widget_without_data_does_not_mention_any() {
+    let facts = UninstallFacts::default();
+    let plain = uninstall_confirm(&official("com.deskkit.media", &[]), 0, &facts);
+    assert!(!plain.body.contains("刪除。"), "{}", plain.body);
+    // 從「正在播放」的分頁打開：先說這個小工具還包含什麼
+    assert_eq!(plain.title, "要解除安裝「媒體與音效」嗎？");
+    assert!(
+        plain.body.starts_with("包含：正在播放、音量。\n外觀"),
+        "{}",
+        plain.body
+    );
+    let two = uninstall_confirm(&official("com.deskkit.media", &[]), 2, &facts);
+    assert!(two.body.contains("\n桌面上的 2 張卡片會收起。"));
+    let single = uninstall_confirm(&official("com.deskkit.weather", &[]), 1, &facts);
+    assert!(!single.body.contains("包含："), "{}", single.body);
+    assert!(single.body.contains("選好的城市會清除。已儲存的情境"));
+    let mut mine = official("com.deskkit.media", &[]);
+    mine.source = PackageSource::UserInstalled;
+    assert!(
+        uninstall_confirm(&mine, 1, &facts)
+            .body
+            .contains("設定與資料會一起刪除")
+    );
+}
+
 /// 登出會捨棄還沒存回帳號的待辦修改：先說有幾項；沒有時不提。
 #[test]
 fn signing_out_warns_about_unsaved_edits() {

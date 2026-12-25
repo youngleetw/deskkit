@@ -1,0 +1,7 @@
+{
+  "maintainers": [],
+  "widgets": {
+    "io.github.deskkit-widgets.water": { "owner": "deskkit-widgets" },
+    "io.github.deskkit-widgets.year": { "owner": "deskkit-widgets" }
+  }
+}

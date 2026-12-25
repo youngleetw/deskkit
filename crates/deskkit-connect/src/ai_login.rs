@@ -66,6 +66,11 @@ pub(crate) const WIDGET_ID: &str = "com.deskkit.ai-usage";
 const LIVE_KEY: &str = "ai_live_state";
 /// 同步快取檔（與即時推送同一份內容）。
 const CACHE_FILE: &str = "ai-usage.json";
+/// AI 用量自己在資料資料夾最上層的檔案：解除安裝時刪除。新增這類檔案時要加在這裡；官方程式
+/// （Claude Code 等）自己的檔案絕不列入。
+const OWN_FILES: &[&str] = &[CACHE_FILE];
+/// 這台電腦的識別碼（登入 `ChatGPT` 時使用）的憑證名稱。
+const HOST_ID_SECRET: &str = "ai-host-id";
 /// 兩次用量抓取之間的最短間隔。
 const MIN_FETCH_GAP: Duration = Duration::from_secs(60);
 /// 等待瀏覽器回呼的逾時。官方 Codex CLI 給 10 分鐘，讓使用者有足夠時間完成
@@ -457,13 +462,13 @@ fn save_credential<T: serde::Serialize>(
 
 /// 確保 `ai-host-id` 憑證存在（SIWC 的 `ext_agent_host_id`：穩定安裝識別碼）。
 fn ensure_host_id(data_dir: &Path) -> Result<String, String> {
-    if let Some(existing) = secret_store::load(data_dir, "ai-host-id") {
+    if let Some(existing) = secret_store::load(data_dir, HOST_ID_SECRET) {
         if existing.starts_with("urn:uuid:") && existing.len() == 45 {
             return Ok(existing);
         }
     }
     let value = format!("urn:uuid:{}", uuid_v4()?);
-    secret_store::save(data_dir, "ai-host-id", &value)
+    secret_store::save(data_dir, HOST_ID_SECRET, &value)
         .map_err(|error| format!("{LOGIN_NOT_SAVED}：{error}"))?;
     Ok(value)
 }
@@ -1569,11 +1574,50 @@ fn sign_out(target: &str, data_dir: &Path) -> Result<(), String> {
 /// 用量快取的鎖：登出不必等抓取結束，兩者可能同時更新快取。
 static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
+/// 服務的登入或金鑰的憑證名稱。
+pub(crate) use ai::{forget_backoff, secret_name};
+
+/// 小工具解除安裝：刪除用量快取、官方程式的選擇與工作資料夾等自己的檔案，以及這台電腦的識別碼。登入已先封存，晚到的結果不會重建快取。
+///
+/// # Errors
+/// 有檔案刪不掉。
+pub(crate) fn forget_local(data_dir: &Path) -> Result<(), String> {
+    // 先結束正在執行的官方程式；不占用快取的鎖
+    let local = ai::local::forget(data_dir);
+    let _cache = CACHE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut result = crate::credential_files::forget_secret(data_dir, HOST_ID_SECRET);
+    for name in OWN_FILES {
+        let path = data_dir.join(name);
+        let tmp = deskkit_common::atomic_file::sibling_with_suffix(&path, ".tmp");
+        for path in [tmp, path] {
+            result = result.and(secret_store::remove(&path));
+        }
+    }
+    result.and(local)
+}
+
+/// 測試：選擇從官方程式讀取。
+#[cfg(test)]
+pub(crate) fn choose_local_for_test(provider: &str, data_dir: &Path) -> Result<(), String> {
+    ai::local::choose(provider, true, data_dir)
+}
+
+/// 測試：解除安裝前開始的抓取，現在才有結果。
+#[cfg(test)]
+pub(crate) fn record_late_result(data_dir: &Path, provider: &str) {
+    record(data_dir, provider, &FetchOutcome::Err("late".to_string()));
+}
+
 /// 把一次抓取或登出的結果寫進快取；已經登出的服務不會再寫回用量。
 fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
     let _cache = CACHE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if secret_store::is_closed(data_dir, &secret_name(provider)) {
+        return;
+    }
     let late = matches!(outcome, FetchOutcome::Ok(_) | FetchOutcome::Err(_))
         && !has_credential(provider, data_dir);
     let outcome = if late {
@@ -2629,6 +2673,11 @@ impl LastFetch {
     pub(crate) fn local_fault(&self, provider: &str) -> Option<&'static str> {
         ai::local::known_text(provider, &self.error).filter(|_| self.status == "error")
     }
+}
+
+/// 有沒有任何服務從這台電腦上的官方程式讀取。
+pub(crate) fn uses_local_programs(data_dir: &Path) -> bool {
+    ai::local::any_enabled(data_dir)
 }
 
 /// 可以改用的官方程式與使用者的選擇。
