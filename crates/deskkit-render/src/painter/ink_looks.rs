@@ -406,7 +406,16 @@ fn decide(
             items.push((rect, true));
         }
     }
+    // 圓環與它的說明是同一塊；說明不和旁邊那個圓環的說明連成一段
+    let columns = ring_columns(primitives, &drawn, &items, &captions);
+    for item in columns.iter().flatten() {
+        items[*item].1 = true;
+    }
     let (of, count) = ink_rows::merge(&items);
+    let columns: Vec<Vec<usize>> = columns
+        .iter()
+        .map(|column| column.iter().map(|item| of[*item]).collect())
+        .collect();
     let mut behind: Vec<Behind> = (0..count)
         .map(|_| Behind {
             seen: None,
@@ -491,12 +500,16 @@ fn decide(
             .map_or([0.0; 2], |s| s.cost().map(|cost| cost * weights[at]));
     }
 
+    for at in columns.iter().flatten() {
+        joins[*at] = false;
+    }
+
     let walls: Vec<Box4> = primitives
         .iter()
         .filter(|p| matches!(p.kind, PrimitiveKind::Divider { vertical: true }))
         .map(edges)
         .collect();
-    let (groups, rows) = as_rows(&segments, &behind, &walls, &joins);
+    let (groups, rows) = as_blocks(&segments, &behind, &walls, &joins, &columns);
     let before: Option<Vec<bool>> = (held.card == Some(card) && held.inks.len() == count)
         .then(|| groups.iter().map(|group| held.inks[group[0]]).collect());
     let chosen = ink_rows::choose(&rows, &walls, card, glass::settle(tone), before.as_deref());
@@ -641,21 +654,95 @@ fn reads_with_its_row(p: &DrawPrimitive) -> bool {
     }
 }
 
-/// 把讀起來一體的一行併成一段再選字色，以這一行最難讀的部分為準；傳回每一行與它包含的段落。
-fn as_rows(
+/// 每個圓環與它自己的說明（`items` 的編號，圓環在最前面）；沒有說明的不列。
+fn ring_columns(
+    primitives: &[DrawPrimitive],
+    drawn: &[usize],
+    items: &[(Box4, bool)],
+    captions: &[(usize, usize)],
+) -> Vec<Vec<usize>> {
+    let mut texts: Vec<(usize, Box4)> = drawn
+        .iter()
+        .enumerate()
+        .filter(|(_, at)| is_text(&primitives[**at]))
+        .map(|(item, _)| (item, items[item].0))
+        .collect();
+    let mut out = Vec::new();
+    for (item, &at) in drawn.iter().enumerate() {
+        let p = &primitives[at];
+        if ring_rect(p).is_none() {
+            continue;
+        }
+        let mut column = vec![item];
+        column.extend(captions.iter().filter(|(of, _)| *of == at).map(|(_, i)| *i));
+        let own = ink_rows::captions_of(&edges(p), &texts);
+        // 一段說明只屬於一個圓環
+        texts.retain(|(text, _)| !own.contains(text));
+        column.extend(own);
+        if column.len() > 1 {
+            out.push(column);
+        }
+    }
+    out
+}
+
+/// 把讀起來一體的一塊（一行、上下對齊的幾行、圓環與它的說明）併成一段再選字色，
+/// 以最難讀的部分為準；傳回每一塊與它包含的段落。
+fn as_blocks(
     segments: &[Segment],
     behind: &[Behind],
     walls: &[Box4],
     joins: &[bool],
+    columns: &[Vec<usize>],
 ) -> (Vec<Vec<usize>>, Vec<Segment>) {
     let bounds: Vec<Box4> = segments.iter().map(|s| s.bounds).collect();
     let seen = |group: &[usize]| {
         let each = group.iter().filter_map(|at| behind[*at].seen);
         each.reduce(glass::Seen::worse)
     };
-    let mut groups = ink_rows::rows(&bounds, walls, joins, &|group| {
+    let whole = |a: Box4, b: Box4| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    };
+    let around = |group: &[usize]| {
+        let each = group.iter().map(|at| bounds[*at]);
+        each.reduce(whole).unwrap_or_default()
+    };
+    let rows = ink_rows::rows(&bounds, walls, joins, &|group| {
         seen(group).and_then(glass::Seen::only)
     });
+    let mut home = vec![0; segments.len()];
+    for (row, group) in rows.iter().enumerate() {
+        for at in group {
+            home[*at] = row;
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = columns
+        .iter()
+        .flat_map(|c| c.windows(2).map(|two| (home[two[0]], home[two[1]])))
+        .collect();
+    let lines: Vec<(usize, Box4)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| group.iter().all(|at| joins[*at]))
+        .map(|(row, group)| (row, around(group)))
+        .collect();
+    pairs.extend(ink_rows::stacked(&lines));
+    let needs = rows.iter().map(|group| {
+        let mut found = [false; 2];
+        for at in group {
+            if let Some(dark) = behind[*at].seen.and_then(glass::Seen::only) {
+                found[usize::from(dark)] = true;
+            }
+        }
+        found
+    });
+    let needs = needs.collect();
+    let mut groups = ink_rows::unite(rows, &pairs, needs);
     // 順序固定，上一次的結果才對得上
     for group in &mut groups {
         group.sort_unstable();
@@ -665,20 +752,8 @@ fn as_rows(
         if let [only] = group[..] {
             return segments[only];
         }
-        let whole = |a: Box4, b: Box4| {
-            [
-                a[0].min(b[0]),
-                a[1].min(b[1]),
-                a[2].max(b[2]),
-                a[3].max(b[3]),
-            ]
-        };
         Segment {
-            bounds: group
-                .iter()
-                .map(|at| bounds[*at])
-                .reduce(whole)
-                .unwrap_or_default(),
+            bounds: around(group),
             cost: seen(group).map_or([0.0; 2], glass::Seen::cost),
         }
     });

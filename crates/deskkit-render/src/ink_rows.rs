@@ -24,6 +24,13 @@ const HOLD: f32 = 0.16;
 /// 差不多時跟著整張卡片：中等亮度的桌布上，一張卡片裡不會深淺交雜。
 const CARD: f32 = 0.35;
 
+/// 上下兩行最多隔開較矮一行的這個比例，仍讀成同一塊（歌名與歌手、一首歌的幾行歌詞）。
+const STACKED: f32 = 0.45;
+/// 同一塊的左緣最多相差多少（DIP）；中心相差的上限是它的兩倍。
+const EDGE: f32 = 2.0;
+/// 圓環與正下方第一行說明最多隔多遠（DIP）。
+const UNDER_RING: f32 = 10.0;
+
 /// 一段內容。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Segment {
@@ -215,6 +222,72 @@ pub(crate) fn rows(
             out.push(group);
         }
     }
+    out
+}
+
+/// 圓環（或弧形）與它自己的說明：疊在裡面的字，以及正下方置中、不比圓環寬的幾行，由上往下。
+pub(crate) fn captions_of(ring: &Box4, texts: &[(usize, Box4)]) -> Vec<usize> {
+    let centered = |b: &Box4| (b[0] + b[2] - ring[0] - ring[2]).abs() <= EDGE * 2.0;
+    let mut lines: Vec<&(usize, Box4)> = texts
+        .iter()
+        .filter(|(_, b)| centered(b) && b[0] >= ring[0] - EDGE && b[2] <= ring[2] + EDGE)
+        .collect();
+    lines.sort_by(|(i, a), (k, b)| a[1].total_cmp(&b[1]).then(i.cmp(k)));
+    let mut out = Vec::new();
+    let mut bottom = ring[3] + UNDER_RING;
+    for (at, b) in lines {
+        if b[3] > ring[1] && b[1] <= bottom {
+            out.push(*at);
+            bottom = bottom.max(b[3] + (b[3] - b[1]) * STACKED);
+        }
+    }
+    out
+}
+
+/// 上下疊在一起、左緣或中心對齊的兩行：同一塊文字。近的排前面。
+pub(crate) fn stacked(lines: &[(usize, Box4)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(f32, usize, usize)> = Vec::new();
+    for (at, a) in lines {
+        for (other, b) in lines {
+            let gap = b[1] - a[3];
+            let shorter = (a[3] - a[1]).min(b[3] - b[1]);
+            let aligned =
+                (a[0] - b[0]).abs() <= EDGE || (a[0] + a[2] - b[0] - b[2]).abs() <= EDGE * 2.0;
+            if b[1] > a[1] && !same_line(a, b) && gap <= shorter * STACKED && aligned {
+                out.push((gap, *at, *other));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    out.into_iter().map(|(_, a, b)| (a, b)).collect()
+}
+
+/// 依序把 `pairs` 的兩群併成一塊。`needs` 是每一群裡有沒有只能用白字、只能用深墨字的部分；
+/// 併起來會兩種都有的不併，否則一定有一部分看不見。
+pub(crate) fn unite(
+    groups: Vec<Vec<usize>>,
+    pairs: &[(usize, usize)],
+    mut needs: Vec<[bool; 2]>,
+) -> Vec<Vec<usize>> {
+    let mut of: Vec<usize> = (0..groups.len()).collect();
+    for &(a, b) in pairs {
+        let (a, b) = (of[a].min(of[b]), of[a].max(of[b]));
+        let both = [needs[a][0] || needs[b][0], needs[a][1] || needs[b][1]];
+        if a == b || both == [true; 2] {
+            continue;
+        }
+        needs[a] = both;
+        for slot in &mut of {
+            if *slot == b {
+                *slot = a;
+            }
+        }
+    }
+    let mut out = vec![Vec::new(); groups.len()];
+    for (group, to) in groups.into_iter().zip(of) {
+        out[to].extend(group);
+    }
+    out.retain(|group: &Vec<usize>| !group.is_empty());
     out
 }
 
@@ -491,6 +564,44 @@ mod tests {
         assert_eq!(rows(&alarm[..3], &[], &[true, false, true], &any).len(), 2);
         let hero = [at(0.0, 0.0, 80.0, 50.0), at(90.0, 2.0, 40.0, 16.0)];
         assert_eq!(rows(&hero, &[], &joins, &any).len(), 2);
+    }
+
+    /// 圓環、環下的名稱與數字是同一塊；旁邊另一個圓環的說明、隔得遠的字不算。
+    #[test]
+    fn a_ring_keeps_its_own_captions() {
+        let ring = at(10.0, 10.0, 70.0, 70.0);
+        let texts = [
+            (3, at(20.0, 102.0, 50.0, 15.0)),
+            (1, at(30.0, 84.0, 30.0, 17.0)),
+            (0, at(35.0, 38.0, 20.0, 14.0)),
+            (5, at(110.0, 84.0, 30.0, 17.0)),
+            (6, at(30.0, 150.0, 30.0, 15.0)),
+        ];
+        assert_eq!(captions_of(&ring, &texts), [0, 1, 3]);
+    }
+
+    #[test]
+    fn stacked_lines_are_one_block_unless_they_need_opposite_inks() {
+        let lines = [
+            (0, at(10.0, 10.0, 90.0, 24.0)),
+            (1, at(10.0, 36.0, 60.0, 17.0)),
+            // 隔開的下一塊；縮排的另一行
+            (2, at(10.0, 80.0, 60.0, 17.0)),
+            (3, at(40.0, 99.0, 90.0, 17.0)),
+        ];
+        let pairs = stacked(&lines);
+        assert_eq!(pairs, [(0, 1)]);
+        let groups = || (0..4).map(|i| vec![i]).collect::<Vec<_>>();
+        let free = vec![[false; 2]; 4];
+        assert_eq!(
+            unite(groups(), &pairs, free.clone()),
+            [vec![0, 1], vec![2], vec![3]]
+        );
+        let mut needs = free;
+        needs[0] = [true, false];
+        assert_eq!(unite(groups(), &pairs, needs.clone()).len(), 3);
+        needs[1] = [false, true];
+        assert_eq!(unite(groups(), &pairs, needs).len(), 4);
     }
 
     /// 清單由亮處往下進入暗處：上半深字、下半白字，中間只換一次。
