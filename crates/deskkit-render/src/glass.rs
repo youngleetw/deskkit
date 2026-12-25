@@ -33,7 +33,7 @@ const READABLE: f32 = 4.5;
 /// 選字色時白字的對比乘上這個倍數。
 const LIGHT_LOOKS: f32 = 1.45;
 /// 實際對比低於這個值就很難讀，每差一倍另加這麼多（不套用 [`LIGHT_LOOKS`]）：這時才拆開同一行。
-const HARD_TO_READ: (f32, f32) = (3.2, 3.0);
+const HARD_TO_READ: (f32, f32) = (3.2, 6.0);
 /// 次要與第三層文字至少要有的對比；不到就換成上一層的濃度（[`Seen`] 的算法，偏重最差的部分）。
 const LEAST_TEXT_CONTRAST: f32 = 3.1;
 /// 狀態色在兩種版本都不夠清楚時，與字色同樣深淺的一版乘上這個倍數再比。
@@ -571,6 +571,7 @@ pub(crate) fn apply_ink(
     out.place = Some(AccentPlace {
         under,
         accent: out.accent,
+        raised: 0,
         thin: false,
     });
     for slot in [&mut out.accent, &mut out.water] {
@@ -713,6 +714,27 @@ mod tests {
             Some(luma(behind)),
         );
         apply(&toned, mode, tone, Some(behind))
+    }
+
+    /// 看得清楚的維持原本的濃度，不清楚的一次只往上一層；都不夠時用最濃的。
+    #[test]
+    fn quiet_text_steps_up_only_as_far_as_needed() {
+        let toned = ThemePalette::for_mode(ThemeMode::Dark);
+        let clear = WidgetToneConfig {
+            glass_pct: 0,
+            ..WidgetToneConfig::default()
+        };
+        let tones = [ON_DARK.text_tertiary.0, ON_DARK.text_secondary.0, 1.0]
+            .map(|a| ColorRgba::new(1.0, 1.0, 1.0, a));
+        let steps = |v: f32| {
+            let under = under(&toned, clear, |see| see(gray(v), 1.0));
+            steps_up(&under, &tones)
+        };
+        assert_eq!(steps(0.1), 0);
+        assert_eq!(steps(0.95), 2);
+        let all: Vec<usize> = (0..20_u8).map(|i| steps(f32::from(i) * 0.05)).collect();
+        assert!(all.is_sorted() && all.contains(&1), "{all:?}");
+        assert_eq!(steps_up(&Vec::new(), &tones), 0);
     }
 
     const MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted];

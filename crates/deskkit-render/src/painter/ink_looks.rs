@@ -516,6 +516,7 @@ fn decide(
         }
         // 濃度用完了，改用較細的字分出主次
         if let Some(place) = &mut palette.place {
+            place.raised = u8::try_from(run.steps).unwrap_or(u8::MAX);
             place.thin = run.level == 2;
         }
         of[run.item] = looks.len();
@@ -626,6 +627,46 @@ mod tests {
                 UiNode::text(value, 13.0, false),
             ],
         }
+    }
+
+    #[test]
+    fn a_list_steps_up_together_but_other_levels_stay() {
+        let run = |item: usize, x: f32, y: f32, level: u32, steps: usize| Quiet {
+            item,
+            segment: item,
+            area: [x, y, x + 40.0, y + 14.0],
+            level,
+            size: 12.0,
+            steps,
+        };
+        let mut runs = vec![
+            run(0, 10.0, 0.0, 1, 0),
+            run(1, 10.0, 30.0, 1, 1),
+            run(2, 10.0, 60.0, 1, 0),
+            // 同一行右邊的一項
+            run(3, 70.0, 60.0, 1, 0),
+            // 第三層的文字、離得很遠的另一塊
+            run(4, 10.0, 80.0, 2, 0),
+            run(5, 10.0, 200.0, 1, 0),
+        ];
+        step_together(&mut runs);
+        let steps: Vec<usize> = runs.iter().map(|r| r.steps).collect();
+        assert_eq!(steps, [1, 1, 1, 1, 0, 0]);
+    }
+
+    /// 換到上一層濃度的第三層文字用較細的字，其他文字不變。
+    #[test]
+    fn a_raised_quiet_text_is_lighter_in_weight() {
+        let mut palette = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(quiet_type(&palette, "六", 500, false), (500, false));
+        palette.place = Some(crate::theme::AccentPlace {
+            under: palette.accent,
+            accent: palette.accent,
+            raised: 2,
+            thin: true,
+        });
+        assert_eq!(quiet_type(&palette, "六", 500, false), (400, false));
+        assert_eq!(quiet_type(&palette, "09:00", 500, false), (400, true));
     }
 
     /// 桌布、位置與排版都沒變時沿用同一份結果；任何一項改變才重算。

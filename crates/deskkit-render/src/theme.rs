@@ -85,7 +85,9 @@ pub(crate) struct AccentPlace {
     pub under: ColorRgba,
     /// 原本的強調色
     pub accent: ColorRgba,
-    /// 文字已經換成上一層的濃度，改用較細的字分出主次
+    /// 次要或第三層文字換成上幾層的濃度（`0` 為沒有換）
+    pub raised: u8,
+    /// 換過濃度的是第三層文字：改用較細的字分出主次
     pub thin: bool,
 }
 

@@ -317,9 +317,12 @@ impl Painted {
             && self.look.card.ink == look.card.ink
             && self.primitives.len() == primitives.len()
             && (0..primitives.len()).all(|at| {
-                let dark =
-                    |look: &FrameLook| (look.of(at).map(|l| l.1), look.caption(at).map(|l| l.1));
-                identical(&self.primitives[at], &primitives[at]) && dark(&self.look) == dark(look)
+                // 字色，以及次要文字為了看得清楚換了幾層濃度
+                let ink = |(palette, dark): &(crate::theme::ThemePalette, bool)| {
+                    (*dark, palette.place.map(|place| place.raised))
+                };
+                let inks = |look: &FrameLook| (look.of(at).map(ink), look.caption(at).map(ink));
+                identical(&self.primitives[at], &primitives[at]) && inks(&self.look) == inks(look)
             })
     }
 }
