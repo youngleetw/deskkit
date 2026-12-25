@@ -90,18 +90,19 @@ impl Settings {
         }
         let choice = self.choice();
         match choice {
-            DeviceChoice::Lowest => Notice::no_devices(),
-            DeviceChoice::Host => Notice {
-                headline: "未偵測到電池".to_string(),
-                short: &["未偵測到", "電池"],
-                details: &["這台電腦沒有內建電池"],
-                title: None,
-            },
+            DeviceChoice::Lowest => Notice::no_devices(data),
+            DeviceChoice::Host => Notice::plain(
+                "未偵測到電池",
+                &["未偵測到", "電池"],
+                &["這台電腦沒有內建電池"],
+            ),
             _ => Notice {
-                headline: "這部裝置沒有連線".to_string(),
-                short: &["這部裝置", "沒有連線"],
-                details: &["確認裝置已開機並連線"],
                 title: choice.name(),
+                ..Notice::plain(
+                    "這部裝置沒有連線",
+                    &["這部裝置", "沒有連線"],
+                    &["確認裝置已開機並連線"],
+                )
             },
         }
     }

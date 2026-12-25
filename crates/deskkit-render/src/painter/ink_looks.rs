@@ -192,10 +192,33 @@ fn mark(p: &DrawPrimitive, [left, top, right, bottom]: Box4) -> Option<Box4> {
     }
 }
 
-/// 整塊可以點的範圍（`:cover`）。
+/// 整塊可以點的範圍（`:cover`）與鋪在內容後面的色底：不參與選字色。
 fn is_cover(p: &DrawPrimitive) -> bool {
-    matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+    matches!(&p.kind, PrimitiveKind::Image { asset_id, .. } if asset_id.starts_with("panel:"))
+        || matches!(&p.kind, PrimitiveKind::Button { icon, .. }
         if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
+}
+
+/// 內容的底板（`panel:cover`）。
+fn is_panel(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+        if crate::icons::panel(icon.as_deref()).is_some())
+}
+
+/// 錶面、月亮這類大圖形：跟圓環一樣各看各的，不跟著旁邊的文字選色。
+fn is_scene(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Image { asset_id, .. }
+        if crate::scene_art::parse(asset_id).is_some())
+}
+
+/// 強調色的底，以及上面的文字與圖示：看那塊底，不看卡片後方的桌布。
+fn on_fill(fills: &[Box4], p: &DrawPrimitive) -> bool {
+    !fills.is_empty()
+        && matches!(
+            p.kind,
+            PrimitiveKind::Text { .. } | PrimitiveKind::Image { .. }
+        )
+        && crate::panel::is_on(fills, p)
 }
 
 fn is_text(p: &DrawPrimitive) -> bool {
@@ -276,7 +299,9 @@ fn fingerprint(primitives: &[DrawPrimitive]) -> u64 {
     let mut put = |v: u32| {
         hash = (hash ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3);
     };
+    let fills = crate::panel::accent_areas(primitives);
     for p in primitives {
+        put(u32::from(on_fill(&fills, p)));
         for v in inked(p).into_iter().chain(edges(p)) {
             put(v.to_bits());
         }
@@ -379,8 +404,9 @@ fn decide(
     };
 
     // 每個原語一項，圓環下方的標籤接在後面；點擊範圍平時不畫東西，不參與選色
+    let fills = crate::panel::accent_areas(primitives);
     let drawn: Vec<usize> = (0..primitives.len())
-        .filter(|&at| !is_cover(&primitives[at]))
+        .filter(|&at| !is_cover(&primitives[at]) && !on_fill(&fills, &primitives[at]))
         .collect();
     let mut items: Vec<(Box4, bool)> = drawn
         .iter()
@@ -388,7 +414,7 @@ fn decide(
         .map(|p| {
             (
                 inked(p),
-                !is_text(p) && !matches!(p.kind, PrimitiveKind::Image { .. }),
+                !is_text(p) && (!matches!(p.kind, PrimitiveKind::Image { .. }) || is_scene(p)),
             )
         })
         .collect();
@@ -399,7 +425,13 @@ fn decide(
             items.push((rect, true));
         }
     }
+    // 圓環與它的說明是同一塊
+    let columns = ring_columns(primitives, &drawn, &items, &captions);
     let (of, count) = ink_rows::merge(&items);
+    let columns: Vec<Vec<usize>> = columns
+        .iter()
+        .map(|column| column.iter().map(|item| of[*item]).collect())
+        .collect();
     let mut behind: Vec<Behind> = (0..count)
         .map(|_| Behind {
             seen: None,
@@ -492,7 +524,8 @@ fn decide(
     let (groups, rows) = as_rows(&segments, &behind, &walls, &joins);
     let before: Option<Vec<bool>> = (held.card == Some(card) && held.inks.len() == count)
         .then(|| groups.iter().map(|group| held.inks[group[0]]).collect());
-    let chosen = ink_rows::choose(&rows, &walls, card, glass::settle(tone), before.as_deref());
+    let mut chosen = ink_rows::choose(&rows, &walls, card, glass::settle(tone), before.as_deref());
+    share_ink(&mut chosen, &groups, &rows, &behind, &joins, &columns, card);
     let mut inks = vec![card; count];
     for (group, ink) in groups.iter().zip(&chosen) {
         for at in group {
@@ -603,6 +636,23 @@ fn decide(
         let end = drawn.get(item + 1).copied().unwrap_or(primitives.len());
         by_primitive[at..end].fill(of[item]);
     }
+    // 底板排在它的內容前面：跟著後面第一段內容
+    for at in (0..primitives.len()).rev() {
+        if is_panel(&primitives[at]) {
+            if let Some(next) = by_primitive.get(at + 1).copied() {
+                by_primitive[at] = next;
+            }
+        }
+    }
+    if !fills.is_empty() {
+        let fill = look.toned.accent_fill();
+        for (slot, p) in by_primitive.iter_mut().zip(primitives) {
+            if on_fill(&fills, p) {
+                *slot = looks.len();
+            }
+        }
+        looks.push((fill.apply_sonoma_fade(packet.sonoma_fade), false));
+    }
     let looks = BlockLooks {
         of: by_primitive,
         looks,
@@ -628,10 +678,42 @@ fn glyphs([left, top, right, bottom]: Box4) -> Box4 {
 fn reads_with_its_row(p: &DrawPrimitive) -> bool {
     match &p.kind {
         PrimitiveKind::Text { .. } => is_text(p),
-        PrimitiveKind::Image { .. } => true,
+        PrimitiveKind::Image { .. } => !is_scene(p),
         PrimitiveKind::Button { .. } => weight_of(p) >= 1.0,
         _ => false,
     }
+}
+
+/// 每個圓環與它自己的說明（`items` 的編號，圓環在最前面）；沒有說明的不列。
+fn ring_columns(
+    primitives: &[DrawPrimitive],
+    drawn: &[usize],
+    items: &[(Box4, bool)],
+    captions: &[(usize, usize)],
+) -> Vec<Vec<usize>> {
+    let mut texts: Vec<(usize, Box4)> = drawn
+        .iter()
+        .enumerate()
+        .filter(|(_, at)| is_text(&primitives[**at]))
+        .map(|(item, _)| (item, items[item].0))
+        .collect();
+    let mut out = Vec::new();
+    for (item, &at) in drawn.iter().enumerate() {
+        let p = &primitives[at];
+        if ring_rect(p).is_none() {
+            continue;
+        }
+        let mut column = vec![item];
+        column.extend(captions.iter().filter(|(of, _)| *of == at).map(|(_, i)| *i));
+        let own = ink_rows::captions_of(&edges(p), &texts);
+        // 一段說明只屬於一個圓環
+        texts.retain(|(text, _)| !own.contains(text));
+        column.extend(own);
+        if column.len() > 1 {
+            out.push(column);
+        }
+    }
+    out
 }
 
 /// 把讀起來一體的一行併成一段再選字色，以這一行最難讀的部分為準；傳回每一行與它包含的段落。
@@ -677,6 +759,44 @@ fn as_rows(
     });
     let rows = rows.collect();
     (groups, rows)
+}
+
+/// 讀起來是一塊的幾行（圓環與它的說明、上下對齊的幾行）盡量用同一種字色；
+/// 每一段換色之後都不能比原本難讀，否則維持分開。
+fn share_ink(
+    chosen: &mut [bool],
+    groups: &[Vec<usize>],
+    rows: &[Segment],
+    behind: &[Behind],
+    joins: &[bool],
+    columns: &[Vec<usize>],
+    card: bool,
+) {
+    let no_worse = |row: usize, dark: bool| {
+        groups[row]
+            .iter()
+            .filter_map(|at| behind[*at].seen)
+            .all(|seen| seen.no_worse(dark))
+    };
+    let mut home = vec![0; behind.len()];
+    for (row, group) in groups.iter().enumerate() {
+        for at in group {
+            home[*at] = row;
+        }
+    }
+    for column in columns {
+        let block: Vec<usize> = column.iter().map(|at| home[*at]).collect();
+        ink_rows::agree(chosen, &block, card, &no_worse);
+    }
+    let lines: Vec<(usize, Box4)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| groups[*row].iter().all(|at| joins[*at]))
+        .map(|(row, segment)| (row, segment.bounds))
+        .collect();
+    for block in ink_rows::unite(rows.len(), &ink_rows::stacked(&lines)) {
+        ink_rows::agree(chosen, &block, card, &no_worse);
+    }
 }
 
 /// 一段次要或第三層文字，以及要往上換幾層濃度。
@@ -809,6 +929,60 @@ mod tests {
         });
         assert_eq!(quiet_type(&palette, "六", 500, false), (400, false));
         assert_eq!(quiet_type(&palette, "09:00", 500, false), (400, true));
+    }
+
+    /// 開啟的磚：底色整張卡片一樣，上面的圖示與文字也是同一種白，不管後方的桌布。
+    #[test]
+    fn everything_on_an_accent_tile_shares_one_ink() {
+        let tile = |x: f32| {
+            let image = |asset_id: &str, area: Box4| DrawPrimitive {
+                x: area[0],
+                y: area[1],
+                width: area[2],
+                height: area[3],
+                kind: PrimitiveKind::Image {
+                    asset_id: asset_id.to_owned(),
+                    corner_radius: 8.0,
+                },
+            };
+            let text = |y: f32, color: SemanticColor| DrawPrimitive {
+                x: x + 8.0,
+                y,
+                width: 50.0,
+                height: 16.0,
+                kind: PrimitiveKind::Text {
+                    content: "開啟".to_owned(),
+                    size: 12.0,
+                    weight: 500,
+                    color,
+                    tabular_nums: false,
+                    ellipsis: false,
+                },
+            };
+            [
+                image("panel:accent:solid", [x, 10.0, 80.0, 70.0]),
+                image("icon:wifi:primary:plain@18", [x + 8.0, 18.0, 18.0, 18.0]),
+                text(42.0, SemanticColor::Primary),
+                text(58.0, SemanticColor::Secondary),
+            ]
+        };
+        let primitives: Vec<_> = tile(10.0).into_iter().chain(tile(100.0)).collect();
+        let empty = UiNode::text("", 12.0, false);
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut packet = RenderPacket::from_tree(200.0, 100.0, 1.0, theme, (0, 0), &empty);
+            packet.tone.glass_pct = 0;
+            let look = super::super::card_palette(&packet, None, None);
+            let mut held = InkMemory::default();
+            let looks = block_looks(&packet, None, &look, &primitives, &mut held).expect("clear");
+            let first = looks.palette(0).expect("tile").0;
+            assert!(first.text_primary.r > 0.99);
+            for at in 0..primitives.len() {
+                let (own, dark) = looks.palette(at).expect("palette");
+                assert_eq!((own.accent, *dark), (first.accent, false));
+            }
+            let behind = crate::theme::relative_luminance(first.accent);
+            assert!(crate::theme::contrast_of(1.0, behind) >= 4.5);
+        }
     }
 
     /// 桌布、位置與排版都沒變時沿用同一份結果；任何一項改變才重算。

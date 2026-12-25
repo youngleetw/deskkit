@@ -2,22 +2,24 @@
 
 #![allow(unsafe_code)]
 
-use deskkit_common::{ColorRgba, SemanticColor};
+use deskkit_common::{ColorRgba, SemanticColor, ThemeMode};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1DeviceContext, ID2D1RenderTarget,
 };
 
 use windows_numerics::Vector2;
 
-use super::make_brush;
+use super::{make_brush, mix_color};
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::glass::luma;
-use crate::layout::DrawPrimitive;
+use crate::layout::{DrawPrimitive, PrimitiveKind};
 use crate::theme::ThemePalette;
 
 /// 開關的膠囊寬、高與圓鈕直徑 (DIP)。
@@ -28,6 +30,8 @@ const EDGE_ALPHA: (f32, f32) = (0.22, 0.14);
 const COVER_ALPHA: (f32, f32) = (0.08, 0.14);
 /// 可以點的一列的底色圓角 (DIP)。
 const COVER_RADIUS: f32 = 6.0;
+/// 底板（`panel:cover`）的圓角（DIP）。
+const PANEL_RADIUS: f32 = 14.0;
 /// 強調色與後方桌布幾乎同色時，細邊改用這麼濃的白色。
 const EDGE_STRONG: f32 = 0.62;
 /// 強調色與桌布的顏色相差（RGB 距離）：低於第一個值算同色，超過第二個值就夠分明。
@@ -116,6 +120,157 @@ pub(super) unsafe fn draw_cover(
     unsafe {
         let brush = make_brush(ctx, color)?;
         ctx.FillRoundedRectangle(&raw const shape, &brush);
+    }
+    Ok(())
+}
+
+/// 這一張卡片上點亮的底板；沒有時不配置記憶體。
+pub(super) struct LitPanels(Vec<[f32; 4]>);
+
+impl LitPanels {
+    pub(super) fn new(primitives: &[DrawPrimitive]) -> Self {
+        let lit = |p: &&DrawPrimitive| {
+            matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+                if crate::icons::panel(icon.as_deref()).is_some_and(|p| p.lit.is_some()))
+        };
+        let edges = |p: &DrawPrimitive| [p.x, p.y, p.x + p.width, p.y + p.height];
+        Self(primitives.iter().filter(lit).map(edges).collect())
+    }
+
+    /// 這個原語畫在點亮的底板上（底板本身不算）。
+    pub(super) fn holds(&self, p: &DrawPrimitive) -> bool {
+        let is_panel = || {
+            matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+                if crate::icons::panel(icon.as_deref()).is_some())
+        };
+        let (x, y) = (p.x + p.width * 0.5, p.y + p.height * 0.5);
+        let inside = |[left, top, right, bottom]: &[f32; 4]| {
+            (*left..=*right).contains(&x) && (*top..=*bottom).contains(&y)
+        };
+        self.0.iter().any(inside) && !is_panel()
+    }
+}
+
+/// 點亮的底板上的配色：不論卡片是深是淺，一律是淺色底配深色字；高對比維持系統的顏色。
+pub(super) fn lit_palette(palette: &ThemePalette) -> ThemePalette {
+    if palette.high_contrast {
+        return *palette;
+    }
+    ThemePalette {
+        // 線條圖示在淺色底上要比系統的橘色深一點才清楚
+        warning: ColorRgba::new(0.88, 0.48, 0.0, 1.0),
+        ..ThemePalette::for_mode(ThemeMode::Light)
+    }
+}
+
+/// 點亮的底板底色：深色與透明卡片上是接近白色的亮底；淺色卡片本身就是白的，改用淡淡的色調。
+fn lit_fill(palette: &ThemePalette, tone: &str) -> ColorRgba {
+    if palette.clear <= 0.001 && !palette.has_dark_ink() {
+        return ColorRgba::new(0.955, 0.96, 0.97, 1.0);
+    }
+    if palette.clear > 0.001 {
+        return ColorRgba::new(1.0, 1.0, 1.0, 0.88);
+    }
+    let light = ThemePalette::for_mode(ThemeMode::Light);
+    let hue = match tone {
+        "warning" => light.warning,
+        "success" => light.success,
+        "coral" => light.coral,
+        "water" => light.water,
+        _ => light.accent,
+    };
+    mix_color(ColorRgba::new(1.0, 1.0, 1.0, 1.0), hue, 0.24)
+}
+
+/// 卡片裡一格的底板：與一般按鍵同一套底色、細邊與回饋，圓角固定。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_panel(
+    ctx: &ID2D1DeviceContext,
+    primitive: &DrawPrimitive,
+    palette: &ThemePalette,
+    lit: Option<&str>,
+    hover: f32,
+    press: f32,
+) -> Result<(), RenderError> {
+    // 四邊縮進同樣的距離，寬窄不同的底板按下時看起來一致
+    let shrink = press * 1.5;
+    let radius = (primitive.height / 2.0).min(PANEL_RADIUS);
+    let shape = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: primitive.x + shrink,
+            top: primitive.y + shrink,
+            right: primitive.x + primitive.width - shrink,
+            bottom: primitive.y + primitive.height - shrink,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let color = match lit.filter(|_| !palette.high_contrast) {
+        Some(tone) => {
+            let darker = ColorRgba::new(0.35, 0.35, 0.40, 1.0);
+            mix_color(lit_fill(palette, tone), darker, hover * 0.06 + press * 0.12)
+        }
+        None => mix_color(
+            mix_color(palette.button_bg, palette.button_hover_bg, hover),
+            palette.button_pressed_bg,
+            press,
+        ),
+    };
+    // SAFETY: 呼叫端保證位於 BeginDraw / EndDraw 之間；shape 為區域變數，筆刷由同一個 ctx 建立。
+    unsafe {
+        let brush = make_brush(ctx, color)?;
+        ctx.FillRoundedRectangle(&raw const shape, &brush);
+        if palette.button_border.a > 0.001 {
+            draw_edge(ctx, &shape, palette.button_border)?;
+        }
+    }
+    Ok(())
+}
+
+/// 色溫滑桿的軌道：左邊暖、右邊冷；`held` 為等待確認時的淡色。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_warmth(
+    ctx: &ID2D1DeviceContext,
+    track: &D2D1_ROUNDED_RECT,
+    held: bool,
+) -> Result<(), RenderError> {
+    let alpha = if held { 0.45 } else { 1.0 };
+    let stop = |position, r, g, b| D2D1_GRADIENT_STOP {
+        position,
+        color: D2D1_COLOR_F { r, g, b, a: alpha },
+    };
+    let stops = [
+        stop(0.0, 1.0, 0.64, 0.30),
+        stop(0.5, 1.0, 0.92, 0.80),
+        stop(1.0, 0.60, 0.77, 1.0),
+    ];
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 {
+            X: track.rect.left,
+            Y: track.rect.top,
+        },
+        endPoint: Vector2 {
+            X: track.rect.right,
+            Y: track.rect.top,
+        },
+    };
+    // SAFETY: 呼叫端保證位於 BeginDraw / EndDraw 之間；色標與屬性為區域變數，筆刷由同一個 ctx 建立。
+    unsafe {
+        let stops = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+        .map_err(|e| classify_dx_error("CreateGradientStopCollection(warmth)", &e))?;
+        let brush = ctx
+            .CreateLinearGradientBrush(&raw const props, None, &stops)
+            .map_err(|e| classify_dx_error("CreateLinearGradientBrush(warmth)", &e))?;
+        ctx.FillRoundedRectangle(track, &brush);
     }
     Ok(())
 }

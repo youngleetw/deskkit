@@ -282,9 +282,16 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
         "com.deskkit.album" => vec![album_wire("ok;1;24;0;2024-10-03;0")],
+        "com.deskkit.home" => vec![crate::home_samples::demo()],
+        "com.deskkit.sticky" => vec![sticky_wire(0, &DEMO_NOTES)],
+        "com.deskkit.controls" => vec![format!(
+            "{DEMO_CONTROLS}\naudio_devices_state = {DEMO_AUDIO_DEVICES}"
+        )],
         "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
         "com.deskkit.timer" => vec![timer_wires(now_ms)],
+        "com.deskkit.media" => vec![format!("lyrics_state = {DEMO_LYRICS}")],
+        "com.deskkit.io-network" => vec![format!("net_quality_state = {DEMO_LINK}")],
         _ => Vec::new(),
     }
 }
@@ -574,6 +581,9 @@ pub fn samples_for(package_id: &str) -> Vec<AuditSample> {
         "com.deskkit.alarm" => alarm(),
         "com.deskkit.timer" => timer(),
         "com.deskkit.album" => album(),
+        "com.deskkit.home" => home(),
+        "com.deskkit.sticky" => sticky(),
+        "com.deskkit.controls" => controls(),
         _ => Vec::new(),
     }
 }
@@ -1033,6 +1043,9 @@ fn io_network() -> Vec<AuditSample> {
             }
         })
     };
+    let link = |name, state: &str| {
+        AuditSample::new(name, &["network"]).push(format!("net_quality_state = {state}"))
+    };
     let drive = |name: &str, read, write, active_pct| DiskIoDevice {
         name: name.to_string(),
         read_bytes_per_sec: read,
@@ -1050,6 +1063,13 @@ fn io_network() -> Vec<AuditSample> {
             .tune(|batch, _| {
                 batch.network = Some(NetworkSnapshot::default());
             }),
+        link("link-measuring", ""),
+        link("link-offline", "v1;4.5.3.n.n;14:02;14:02,14:03"),
+        link("link-silent", "v1;x.x.x;;14:01,14:02"),
+        link(
+            "link-unstable",
+            "v1;120.x.480.95._._.1000.x.x.210.640.x.88.1000;23:59;22:01,22:14,22:31,22:48,23:02,23:17,23:40,23:58",
+        ),
         volumes("no-volumes", Vec::new()),
         volumes("one-volume", vec![volume("C", 871, 952)]),
         volumes(
@@ -1173,6 +1193,7 @@ fn power() -> Vec<AuditSample> {
     };
     vec![
         sample("no-devices", 0, false),
+        sample("devices-waiting", 0, false).with_config("devices_waiting", "12"),
         sample("one-device", 1, false),
         sample("three-devices", 3, true),
         sample("seven-devices", 7, true),
@@ -1487,6 +1508,80 @@ fn alarm() -> Vec<AuditSample> {
     ]
 }
 
+/// 管理中心預覽的五則便條紙：顏色與文字。
+const DEMO_NOTES: [(&str, &str); 5] = [
+    (
+        "yellow",
+        "週末採買：全脂牛奶、雞蛋、番茄、義大利麵、咖啡豆，記得帶購物袋，順路把書還給圖書館。",
+    ),
+    ("pink", "媽媽生日：訂蛋糕，六點前到餐廳"),
+    ("green", "陽台的薄荷三天澆一次水"),
+    ("blue", "Wi-Fi 分享給客人用的那一組在路由器背面"),
+    ("yellow", "書單：設計的心理學"),
+];
+
+/// 便條紙的示意內容：與小工具存進 KV 的格式相同，換行寫成 `\n`。
+fn sticky_wire(at: usize, notes: &[(&str, &str)]) -> String {
+    let mut wire = format!("sticky_preview_state = v1;{at};yellow;");
+    for (back, (tint, text)) in (0_u64..).zip(notes) {
+        let edited = DEMO_NOW_MS - back * 3 * DAY_MS;
+        let _ = write!(wire, "\\n{tint};{edited};{text}");
+    }
+    wire
+}
+
+fn sticky() -> Vec<AuditSample> {
+    let sample = |name, wire: String| AuditSample::new(name, &[]).push(wire);
+    let long = "一張便條紙寫滿時的樣子，字很多也不縮小，放不下的部分用刪節號結束。".repeat(12);
+    let link = "https://example.com/a/very/long/path/without/any/spaces/index.html?id=1234567890";
+    let eight: Vec<(&str, &str)> = (0..8).map(|i| DEMO_NOTES[i % 5]).collect();
+    vec![
+        sample("empty", sticky_wire(0, &[])),
+        sample("one-short", sticky_wire(0, &[("green", "繳房租")])),
+        sample("one-long", sticky_wire(0, &[("blue", &long)])),
+        sample("link", sticky_wire(0, &[("pink", link), ("blue", link)])),
+        sample("two", sticky_wire(1, &DEMO_NOTES[..2])),
+        sample("eight", sticky_wire(3, &eight)),
+        sample("all-long", sticky_wire(0, &[("pink", long.as_str()); 8])),
+        // 右鍵選單的動作
+        AuditSample::new("next-color", &[])
+            .push(sticky_wire(0, &DEMO_NOTES))
+            .step(Step::Action("next"))
+            .step(Step::Action("color")),
+    ]
+}
+
+/// 快速控制的示意狀態。
+const DEMO_CONTROLS: &str =
+    "controls_state = wifi:on;bluetooth:on;hdr:off;dark:on;light:62;screen:2560x1440@144";
+
+fn controls() -> Vec<AuditSample> {
+    let sample = |name, state: &str| {
+        AuditSample::new(name, &[]).push(format!(
+            "controls_state = {state}\naudio_devices_state = {DEMO_AUDIO_DEVICES}"
+        ))
+    };
+    vec![
+        AuditSample::new("waiting", &[]).waiting(),
+        sample("all-on", "wifi:on;bluetooth:on;hdr:on;dark:on;light:100;screen:3840x2160@240"),
+        // 一般桌上型電腦：沒有藍牙、外接螢幕
+        sample("desktop", "wifi:off;bluetooth:none;hdr:none;dark:off;screen:1920x1080@60"),
+        sample("switching", "wifi:off~;bluetooth:on~;hdr:off~;dark:on;light:0"),
+        sample("failed", "wifi:on!;bluetooth:off!;hdr:on!;dark:on;light:7"),
+        sample("locked", "wifi:locked;bluetooth:locked;hdr:locked;dark:off;light:50"),
+        sample("muted", "wifi:on;bluetooth:off;hdr:off;dark:on;light:62").tune(|batch, _| {
+            if let Some(audio) = &mut batch.audio {
+                audio.muted = true;
+            }
+        }),
+        sample("screen-keys", "wifi:on;bluetooth:off;hdr:on;dark:on;light:62")
+            .with_config("narrow_keys", "screen"),
+        AuditSample::new("no-output", &[])
+            .push("controls_state = wifi:on;bluetooth:on;hdr:off;dark:on;light:62\naudio_devices_state = ")
+            .tune(|batch, _| batch.audio = None),
+    ]
+}
+
 /// 相簿的宿主狀態：`狀態;第幾張;總數;暫停;日期;略過數`。
 fn album_wire(state: &str) -> String {
     format!("album_state = v1;{state}")
@@ -1509,6 +1604,17 @@ fn album() -> Vec<AuditSample> {
     .into_iter()
     .map(|(name, state)| AuditSample::new(name, &[]).push(album_wire(state)))
     .collect()
+}
+
+fn home() -> Vec<AuditSample> {
+    use crate::home_samples::{PENDING, demo, states};
+    let state = |(name, wire): (&'static str, String)| AuditSample::new(name, &[]).push(wire);
+    let pending = PENDING.map(|(name, action)| {
+        AuditSample::new(name, &[])
+            .push(demo())
+            .step(Step::Action(action))
+    });
+    states().into_iter().map(state).chain(pending).collect()
 }
 
 fn timer() -> Vec<AuditSample> {
@@ -1573,6 +1679,9 @@ fn media() -> Vec<AuditSample> {
         AuditSample::new(name, modes).push(format!("audio_devices_state = {devices}"))
     };
     let demo = DEMO_AUDIO_DEVICES;
+    let lyrics = |name, state: &str| {
+        sample(name, &["now-playing"], demo).push(format!("lyrics_state = {state}"))
+    };
     vec![
         sample("no-output", &["volume-mixer"], "").tune(|batch, _| batch.audio = None),
         AuditSample::new("waiting", &["now-playing", "volume-mixer"]).waiting(),
@@ -1626,6 +1735,23 @@ fn media() -> Vec<AuditSample> {
         sample("nine-outputs-last-page", &[], NINE_OUTPUTS)
             .step(Step::Action("outputs_open"))
             .step(Step::Action("outputs_prev")),
+        // 歌詞的其他狀態；其他風格不受影響
+        lyrics("lyrics-no-folder", "pick;-1;"),
+        lyrics("lyrics-missing", "none;-1;"),
+        lyrics("lyrics-looking", "wait;-1;"),
+        lyrics(
+            "lyrics-before-first",
+            "ok;-1;第一行還沒開始唱\u{1f}第二行\u{1f}第三行",
+        ),
+        lyrics("lyrics-last-line", "ok;1;倒數第二行\u{1f}最後一行"),
+        lyrics(
+            "lyrics-no-position",
+            "still;-1;窗外的雨慢慢停了\u{1f}街燈一盞一盞亮起\u{1f}我們沿著河堤散步",
+        ),
+        lyrics(
+            "lyrics-long-lines",
+            "ok;2;And I would walk another hundred quiet streets before the morning comes\u{1f}這一行歌詞特別長，長到一定要換成兩行才放得下，而且還有一點點放不進去的部分\u{1f}Somewhere between the last train and the first light we keep on singing the same old song\u{1f}這一行歌詞特別長，長到一定要換成兩行才放得下\u{1f}短",
+        ),
         // 切換失敗：勾號回到原來的裝置
         sample("switch-failed", &[], demo)
             .step(Step::Action("outputs_open"))
@@ -1641,6 +1767,11 @@ fn media() -> Vec<AuditSample> {
 const FIVE_OUTPUTS: &str = "d1|喇叭 (Realtek(R) Audio)|100|0|1;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0|display";
 /// 九個輸出裝置，使用中的排在最後。
 const NINE_OUTPUTS: &str = "d1|喇叭 (Realtek(R) Audio)|100|0|0;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0|display;d6|LG OLED55C3|20|0|0|display;d7|Meeting Room Wireless Conference Speakerphone Extended Edition|64|0|0;d8|WH-1000XM5|33|1|0;d9|錄音室監聽喇叭左右聲道專用數位介面第三代|100|1|1";
+
+/// 示意的歌詞（自己寫的句子）：`<狀態>;<目前行>;<各行，以 U+001F 分隔>`。
+const DEMO_LYRICS: &str = "ok;4;窗外的雨慢慢停了\u{1f}街燈一盞一盞亮起\u{1f}我們沿著河堤散步\u{1f}風裡有剛泡好的茶香\u{1f}今晚的月亮很近\u{1f}近得像伸手就能碰到\u{1f}你說明天還要早起\u{1f}卻捨不得先說再見\u{1f}所以再走一段路吧\u{1f}直到故事慢慢說完\u{1f}把今天收進口袋裡\u{1f}留一點光給回家的人\u{1f}晚安，這座小小的城市";
+/// 示意的連線品質：最近 15 分鐘，每 30 秒一次。
+const DEMO_LINK: &str = "v1;3.4.3.5.4.3.4.6.5.4.3.4.8.5.4.4.3.5.4.3.4.4.6.4.3.4.5.4.3.4;14:32;";
 
 /// 一般示意資料的輸出裝置清單（`<id>|<名稱>|<音量>|<靜音>|<預設>[|<種類>]`）。
 pub const DEMO_AUDIO_DEVICES: &str =
@@ -1658,7 +1789,7 @@ mod tests {
     use crate::style_matrix::style_cases;
 
     /// 有示意狀態的套件（套件 ID 去掉前綴，同時是 `widgets/widget-*` 的資料夾名稱）。
-    const PACKAGES: [&str; 11] = [
+    const PACKAGES: [&str; 12] = [
         "ai-usage",
         "stocks",
         "weather",
@@ -1670,6 +1801,7 @@ mod tests {
         "media",
         "album",
         "alarm",
+        "home",
     ];
 
     fn manifest(name: &str) -> WidgetManifest {
@@ -1696,6 +1828,10 @@ mod tests {
                     assert!(cases.iter().any(|c| c.mode == *mode), "{label}: {mode}");
                 }
                 for (key, value) in &sample.config {
+                    // 主程式提供的值，不是設定項
+                    if crate::LIVE_ONLY_KEYS.contains(key) {
+                        continue;
+                    }
                     let field = manifest
                         .config
                         .iter()

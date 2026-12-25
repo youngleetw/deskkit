@@ -33,6 +33,9 @@ use crate::notify_sink::{NotifyOrigin, NotifySink, check_notification, check_sch
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
 use crate::{CircuitState, ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
 
+/// 背景載入 `.cwasm` 的大小上限。
+const MAX_CWASM_BYTES: u64 = 64 * 1024 * 1024;
+
 /// 有上限讀取檔案（`Read::take(max_bytes + 1)`），防範竄改超大 `.cwasm` 於驗證前耗盡記憶體。
 fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -582,20 +585,102 @@ impl Drop for EpochCallGuard {
 /// 共享 WASM Component Model 宿主引擎（支援 AOT `.cwasm` 零 JIT 毫秒載入、共享元件快取、隔離儲存與 Fuel/Epoch 雙重保護）。
 pub struct WasmComponentHost {
     engine: Engine,
-    linker: Linker<ComponentStoreState>,
+    linker: Arc<Linker<ComponentStoreState>>,
     limits: SandboxLimits,
     data_root: Option<PathBuf>,
-    component_cache: Mutex<HashMap<ComponentCacheKey, Component>>,
-    /// 預覽載入、不在桌面上的元件：同一套件的各種內容共用，預覽結束時整組釋放
-    preview_components: Mutex<HashMap<ComponentCacheKey, Component>>,
+    component_cache: Arc<Mutex<HashMap<ComponentCacheKey, Component>>>,
+    /// 預覽用、已驗證並連結好的程式碼：同一套件的各種內容共用，預覽結束時整組釋放
+    preview_code: Arc<Mutex<PreviewCode>>,
     /// 允許反序列化的 `.cwasm`（`(widget-id, .cwasm SHA-256, manifest SHA-256)`）；預設為空，即拒絕所有 `.cwasm`
-    trusted: Mutex<TrustedArtifacts>,
+    trusted: Arc<Mutex<TrustedArtifacts>>,
     epoch_gate: Arc<EpochGate>,
     epoch_thread: Option<JoinHandle<()>>,
     /// 交給之後實例化的小工具的通知處理（[`Self::set_notify_sink`]）
     notify_sink: Mutex<Option<Arc<dyn NotifySink>>>,
     /// 讀取執行緒處理器時間的方法（[`Self::set_thread_cpu_clock`]）
     cpu_clock: Mutex<Option<ThreadCpuClock>>,
+}
+
+/// 預覽用的程式碼，鍵為 `(widget-id, manifest SHA-256)`。
+#[derive(Default)]
+struct PreviewCode {
+    /// 每次清除時遞增：清除之前開始的背景載入，完成後不放進來
+    generation: u64,
+    linked: HashMap<(String, String), LinkedCode>,
+}
+
+/// 已驗證、反序列化並連結好的程式碼。
+#[derive(Clone)]
+struct LinkedCode {
+    cwasm_sha256: String,
+    pre: wit_host::WidgetPre<ComponentStoreState>,
+}
+
+/// 在背景執行緒備好預覽用的程式碼（讀檔、驗證信任、反序列化、連結），UI 執行緒之後只要實例化。
+/// 由 [`WasmComponentHost::preview_loader`] 取得；驗證規則與宿主自己載入時相同。
+#[derive(Clone)]
+pub struct PreviewLoader {
+    engine: Engine,
+    linker: Arc<Linker<ComponentStoreState>>,
+    trusted: Arc<Mutex<TrustedArtifacts>>,
+    component_cache: Arc<Mutex<HashMap<ComponentCacheKey, Component>>>,
+    preview_code: Arc<Mutex<PreviewCode>>,
+    generation: u64,
+}
+
+impl PreviewLoader {
+    /// 備好一個套件的程式碼。取得這個載入器之後預覽已經釋放、或套件被換掉時，結果直接丟棄。
+    ///
+    /// # Errors
+    /// 讀取失敗、未受信任、或不是相容的元件時回傳 [`RuntimeError`]。
+    pub fn prepare(
+        &self,
+        widget_id: &str,
+        manifest_sha256: &str,
+        cwasm_path: &std::path::Path,
+    ) -> Result<(), RuntimeError> {
+        let bytes = read_bounded_file(cwasm_path, MAX_CWASM_BYTES)
+            .map_err(|e| RuntimeError::WasmEngine(format!("read {}: {e}", cwasm_path.display())))?;
+        let trusted = self
+            .trusted
+            .lock()
+            .map_err(|_| RuntimeError::WasmEngine("trust store lock poisoned".into()))?
+            .clone();
+        let cwasm_sha256 = sha256_hex(&bytes);
+        check_trusted(&trusted, widget_id, &cwasm_sha256, manifest_sha256)?;
+        let on_desktop = self.component_cache.lock().ok().and_then(|guard| {
+            guard
+                .get(&(widget_id.to_string(), cwasm_sha256.clone()))
+                .cloned()
+        });
+        let component = match on_desktop {
+            Some(component) => component,
+            None => {
+                deserialize_verified(&self.engine, &trusted, widget_id, manifest_sha256, &bytes)?.0
+            }
+        };
+        drop(bytes);
+        let pre = link(&self.linker, &component)?;
+        if let Ok(mut code) = self.preview_code.lock()
+            && code.generation == self.generation
+        {
+            code.linked.insert(
+                (widget_id.to_string(), manifest_sha256.to_string()),
+                LinkedCode { cwasm_sha256, pre },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn link(
+    linker: &Linker<ComponentStoreState>,
+    component: &Component,
+) -> Result<wit_host::WidgetPre<ComponentStoreState>, RuntimeError> {
+    linker
+        .instantiate_pre(component)
+        .and_then(wit_host::WidgetPre::new)
+        .map_err(|e| classify_component_error(&e))
 }
 
 /// 與 [`WasmComponentHost`] 共用引擎組態的 AOT 預編譯器；`Send + Sync`，可移到背景執行緒使用。
@@ -728,16 +813,42 @@ impl WasmComponentHost {
         if let Ok(mut guard) = self.component_cache.lock() {
             guard.retain(|(id, _), _| id != widget_id);
         }
-        if let Ok(mut guard) = self.preview_components.lock() {
-            guard.retain(|(id, _), _| id != widget_id);
+        if let Ok(mut code) = self.preview_code.lock() {
+            code.generation += 1;
+            code.linked.retain(|(id, _), _| id != widget_id);
         }
     }
 
     /// 釋放預覽共用的元件（管理中心關閉、預覽沙盒都放掉之後呼叫）。
     pub fn release_preview_components(&self) {
-        if let Ok(mut guard) = self.preview_components.lock() {
-            guard.clear();
+        if let Ok(mut code) = self.preview_code.lock() {
+            code.generation += 1;
+            code.linked = HashMap::new();
         }
+    }
+
+    /// 取得可移到背景執行緒使用的 [`PreviewLoader`]；用完即丟，不要留到下一次載入。
+    #[must_use]
+    pub fn preview_loader(&self) -> PreviewLoader {
+        PreviewLoader {
+            engine: self.engine.clone(),
+            linker: Arc::clone(&self.linker),
+            trusted: Arc::clone(&self.trusted),
+            component_cache: Arc::clone(&self.component_cache),
+            preview_code: Arc::clone(&self.preview_code),
+            generation: self.preview_code.lock().map_or(0, |code| code.generation),
+        }
+    }
+
+    /// 這個套件的預覽程式碼是否已備好（[`Self::instantiate_precompiled_ephemeral`] 不必讀檔）。
+    #[must_use]
+    pub fn preview_is_prepared(&self, widget_id: &str, manifest_sha256: &str) -> bool {
+        self.linked_preview(widget_id, manifest_sha256).is_some()
+    }
+
+    fn linked_preview(&self, widget_id: &str, manifest_sha256: &str) -> Option<LinkedCode> {
+        let key = (widget_id.to_string(), manifest_sha256.to_string());
+        self.preview_code.lock().ok()?.linked.get(&key).cloned()
     }
 
     /// 共用元件快取中屬於指定小工具的項目數（診斷與測試用）。
@@ -868,12 +979,12 @@ impl WasmComponentHost {
 
         Ok(Self {
             engine,
-            linker,
+            linker: Arc::new(linker),
             limits,
             data_root,
-            component_cache: Mutex::new(HashMap::new()),
-            preview_components: Mutex::new(HashMap::new()),
-            trusted: Mutex::new(TrustedArtifacts::new()),
+            component_cache: Arc::new(Mutex::new(HashMap::new())),
+            preview_code: Arc::new(Mutex::new(PreviewCode::default())),
+            trusted: Arc::new(Mutex::new(TrustedArtifacts::new())),
             epoch_gate,
             epoch_thread,
             notify_sink: Mutex::new(None),
@@ -973,8 +1084,7 @@ impl WasmComponentHost {
                     scope.spawn(move || {
                         // 讀入記憶體後再驗證與反序列化（以有上限串流讀取防止竄改超大檔耗盡記憶體，
                         // 不以檔案對映載入以免執行期間鎖住套件檔，也確保驗證與載入的是同一份位元組）。
-                        const MAX_CWASM_PRELOAD_BYTES: u64 = 64 * 1024 * 1024;
-                        let bytes = read_bounded_file(path, MAX_CWASM_PRELOAD_BYTES).ok()?;
+                        let bytes = read_bounded_file(path, MAX_CWASM_BYTES).ok()?;
                         let key = (widget_id.clone(), sha256_hex(&bytes));
                         if already_cached.contains(&key) {
                             return None;
@@ -1052,7 +1162,9 @@ impl WasmComponentHost {
     ///   [`Self::release_preview_components`] 之後程式碼頁隨實例歸還，
     ///   不會因為開過一次小工具庫就讓常駐記憶體多出沒在桌面上的小工具。
     ///
-    /// 信任驗證與 [`Self::instantiate_precompiled_cached`] 完全相同（每次都比對 `.cwasm` 與 Manifest 雜湊）。
+    /// 信任驗證與 [`Self::instantiate_precompiled_cached`] 相同：每次都以目前的信任集合比對 `.cwasm`
+    /// 與 Manifest 的雜湊。同一次預覽期間已驗證並留在記憶體裡的程式碼不再重新讀檔（執行的就是當時
+    /// 驗證過的那一份，磁碟上的檔案之後怎麼變都不影響）。
     ///
     /// # Errors
     /// 與 [`Self::instantiate_precompiled_cached`] 相同。
@@ -1095,6 +1207,22 @@ impl WasmComponentHost {
                 manifest.widget.id
             )));
         }
+        if mode == InstanceMode::Ephemeral
+            && let Some(code) = self.linked_preview(&manifest.widget.id, manifest_sha256)
+            && self.trusted_snapshot().is_trusted(
+                &manifest.widget.id,
+                &code.cwasm_sha256,
+                manifest_sha256,
+            )
+        {
+            return self.instantiate_linked(
+                manifest,
+                code.pre,
+                code.cwasm_sha256,
+                storage_key,
+                mode,
+            );
+        }
         let bytes = load_cwasm()?;
         let cwasm_sha256 = sha256_hex(&bytes);
         let key: ComponentCacheKey = (manifest.widget.id.clone(), cwasm_sha256.clone());
@@ -1114,23 +1242,11 @@ impl WasmComponentHost {
             .component_cache
             .lock()
             .ok()
-            .and_then(|guard| guard.get(&key).cloned())
-            .or_else(|| {
-                (mode == InstanceMode::Ephemeral)
-                    .then(|| self.preview_components.lock().ok()?.get(&key).cloned())
-                    .flatten()
-            });
-        if let Some(component) = cached {
-            return self.instantiate_loaded_component(
-                manifest,
-                &component,
-                cwasm_sha256,
-                storage_key,
-                mode,
-            );
-        }
-
-        let (component, cwasm_sha256) = {
+            .and_then(|guard| guard.get(&key).cloned());
+        let on_desktop = cached.is_some();
+        let component = if let Some(component) = cached {
+            component
+        } else {
             let trusted = self
                 .trusted
                 .lock()
@@ -1142,22 +1258,33 @@ impl WasmComponentHost {
                 manifest_sha256,
                 &bytes,
             )?
+            .0
         };
         drop(bytes);
 
-        let widget = self.instantiate_loaded_component(
+        let pre = link(&self.linker, &component)?;
+        let widget = self.instantiate_linked(
             manifest,
-            &component,
-            cwasm_sha256,
+            pre.clone(),
+            cwasm_sha256.clone(),
             storage_key,
             mode,
         )?;
-        let cache = match mode {
-            InstanceMode::Resident => &self.component_cache,
-            InstanceMode::Ephemeral => &self.preview_components,
-        };
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(key, component);
+        match mode {
+            InstanceMode::Resident if !on_desktop => {
+                if let Ok(mut guard) = self.component_cache.lock() {
+                    guard.insert(key, component);
+                }
+            }
+            InstanceMode::Resident => {}
+            InstanceMode::Ephemeral => {
+                if let Ok(mut code) = self.preview_code.lock() {
+                    code.linked.insert(
+                        (key.0, manifest_sha256.to_string()),
+                        LinkedCode { cwasm_sha256, pre },
+                    );
+                }
+            }
         }
         Ok(widget)
     }
@@ -1192,11 +1319,18 @@ impl WasmComponentHost {
         storage_key: &str,
         mode: InstanceMode,
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
-        let pre = self
-            .linker
-            .instantiate_pre(component)
-            .and_then(wit_host::WidgetPre::new)
-            .map_err(|e| classify_component_error(&e))?;
+        let pre = link(&self.linker, component)?;
+        self.instantiate_linked(manifest, pre, code_sha256, storage_key, mode)
+    }
+
+    fn instantiate_linked(
+        &self,
+        manifest: WidgetManifest,
+        pre: wit_host::WidgetPre<ComponentStoreState>,
+        code_sha256: String,
+        storage_key: &str,
+        mode: InstanceMode,
+    ) -> Result<SandboxedComponentWidget, RuntimeError> {
         let factory = StoreFactory {
             engine: self.engine.clone(),
             limits: self.limits,

@@ -307,6 +307,9 @@ impl Widget for TimeWidget {
             {
                 node.style.flex_grow = 0.0;
             }
+            if let FlatNodeKind::Image { asset_id, .. } = &node.kind {
+                node.accessible_label = shared::scene_label(asset_id);
+            }
         }
         nodes
     }

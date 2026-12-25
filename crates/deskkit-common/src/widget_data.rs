@@ -36,7 +36,12 @@ pub struct UninstallFacts {
     pub unsent: bool,
     /// 會一併移除的登入（服務名稱）
     pub sign_ins: Vec<String>,
+    /// 正從使用者安裝的官方程式讀取（`agy`、Claude Code）
+    pub local_programs: bool,
 }
+
+/// 確認文字：官方程式自己的登入不是 `DeskKit` 的，解除安裝時不碰。
+const PROGRAMS_UNTOUCHED: &str = "agy 與 Claude Code 自己的登入不受影響。";
 
 /// 有自己資料的官方小工具。沒列出的沒有要刪除的資料，確認文字也不提。
 pub const WIDGET_DATA: &[WidgetData] = &[
@@ -93,12 +98,12 @@ pub const WIDGET_DATA: &[WidgetData] = &[
     },
     WidgetData {
         package: "com.deskkit.launcher",
-        config_keys: &["item_*"],
+        config_keys: &["item_*", "folder_name", "poster_folder", "posters"],
         folders: &[],
         in_scenes: true,
-        lost: "釘選的項目會全部移除。",
+        lost: "釘選的項目與替它們挑的海報會全部移除。",
         unsent: None,
-        untouched: Some("程式、檔案與資料夾本身不會刪除。"),
+        untouched: Some("程式、檔案、圖片與資料夾本身不會刪除。"),
     },
     WidgetData {
         package: "com.deskkit.album",
@@ -164,9 +169,33 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         untouched: None,
     },
     WidgetData {
-        // 宿主寫入的狀態：裝置名稱與播放位置
+        // 後兩項是宿主寫入的狀態：裝置名稱與播放位置
         package: "com.deskkit.media",
-        config_keys: &["audio_devices_state", "media_timeline_state"],
+        config_keys: &[
+            "lyrics_folder",
+            "audio_devices_state",
+            "media_timeline_state",
+        ],
+        folders: &[],
+        in_scenes: true,
+        lost: "選好的歌詞資料夾會清除。",
+        unsent: None,
+        untouched: Some("歌詞檔不受影響。"),
+    },
+    WidgetData {
+        // 文字只在它的隔離資料夾
+        package: "com.deskkit.sticky",
+        config_keys: &[],
+        folders: &[],
+        in_scenes: false,
+        lost: "便條上寫的內容會全部刪除。",
+        unsent: None,
+        untouched: None,
+    },
+    WidgetData {
+        // 宿主寫入的狀態：輸出裝置的名稱
+        package: "com.deskkit.controls",
+        config_keys: &["audio_devices_state"],
         folders: &[],
         in_scenes: false,
         lost: "",
@@ -192,6 +221,9 @@ impl WidgetData {
             text.extend(["這個小工具的帳號登入也會移除：", &names, "。"]);
         }
         text.push_str(self.untouched.unwrap_or_default());
+        if facts.local_programs {
+            text.push_str(PROGRAMS_UNTOUCHED);
+        }
         if self.in_scenes {
             // 情境是使用者自己存的桌面，不是 DeskKit 的備份
             text.push_str("已儲存的情境會留著自己的一份。");
@@ -309,6 +341,15 @@ mod tests {
         }
         assert_eq!(left, Vec::<String>::new());
         assert!(gone > 40, "{gone}");
+    }
+
+    #[test]
+    fn official_programs_are_mentioned_only_when_used() {
+        let ai = data_of("com.deskkit.ai-usage").expect("ai");
+        let mut facts = UninstallFacts::default();
+        assert!(!ai.describe_loss(&facts).contains("Claude Code"));
+        facts.local_programs = true;
+        assert!(ai.describe_loss(&facts).ends_with(PROGRAMS_UNTOUCHED));
     }
 
     #[test]

@@ -462,3 +462,27 @@ fn seek_payloads_are_strict_and_bounded() {
         );
     }
 }
+
+/// 唱片、歌詞與頻譜的進度條同樣可以拖曳，秒數也同樣往前走。
+#[test]
+fn the_live_styles_can_change_the_position() {
+    use WidgetSize::{Large4x4, Medium4x2, Tall2x4, XLarge6x4};
+    let sizes: [(&str, &[WidgetSize]); 3] = [
+        ("vinyl", &[Medium4x2, Tall2x4, Large4x4, XLarge6x4]),
+        ("lyrics", &[Large4x4, XLarge6x4]),
+        ("spectrum", &[Large4x4, XLarge6x4]),
+    ];
+    for (style, sizes) in sizes {
+        for size in sizes {
+            let mut w = NowPlayingMode::default();
+            assert!(w.on_init(&format!("display_style = {style}")).is_ok());
+            assert!(feed(&mut w, "Midnight City", line(98_400, AT), AT));
+            let seek = flat(&w, *size).iter().any(|node| {
+                matches!(&node.kind, FlatNodeKind::Slider { action_id, .. } if action_id == "media_seek")
+            });
+            assert!(seek, "{style} {size:?}");
+            let next = w.next_tick(AT);
+            assert!(next > AT && w.on_wakeup(next), "{style} {size:?}");
+        }
+    }
+}

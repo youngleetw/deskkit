@@ -16,12 +16,14 @@ pub mod ghost_window;
 pub mod grid;
 pub mod health_monitor;
 pub mod host;
+pub mod lan;
 pub mod launcher_shell;
 pub mod layout_bundle;
 pub mod layout_store;
 pub mod monitors;
 pub mod occlusion;
 pub(crate) mod popup_menu;
+pub mod quick_controls;
 pub mod runtime_loop;
 pub mod scene_store;
 pub mod single_instance;
@@ -72,6 +74,7 @@ pub use host::{
     locate_desktop_shell, primary_monitor_work_area, query_windows_build_number, read_system_prefs,
     refresh_system_prefs,
 };
+pub use lan::{LanNetwork, lan_networks};
 pub use launcher_shell::{
     IconPixels, IconSource, LaunchPolicy, VettedLaunch, current_thread_id, icon_pixels,
     launch_vetted, resolve_and_vet, wake_thread,

@@ -102,6 +102,7 @@ mod collate;
 mod colors;
 mod community;
 mod cover;
+mod device_notes;
 mod dropdown;
 mod focus_ring;
 mod folder_field;
@@ -109,6 +110,7 @@ mod font_ui;
 mod gallery;
 mod gallery_paint;
 mod gallery_runtime;
+mod home_ui;
 mod host_options;
 mod ia;
 mod inline_field;
@@ -135,7 +137,7 @@ mod update_ui;
 pub use accounts::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerPreviewAccounts,
+    ManagerLocalSource, ManagerPreviewAccounts, ManagerSignInWait,
 };
 pub use colors::HighContrastPalette;
 pub use community::{
@@ -144,6 +146,10 @@ pub use community::{
 };
 pub use gallery::instance_mode as manager_instance_mode;
 pub use gallery_runtime::manager_thumbnail_requests;
+pub use home_ui::{
+    HomeToken, ManagerHomeCommand, ManagerHomeDevice, ManagerHomeFound, ManagerHomeScan,
+    ManagerHomeScene, ManagerHomeState, ManagerHomeTask, ManagerHomeView, ManagerPreviewHome,
+};
 pub use ia::{
     MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_FOCUS_SCENES,
     MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
@@ -403,6 +409,8 @@ pub struct ManagerThumbnailRequest {
     pub may_defer: bool,
     /// 宿主已做完一部分：`result` 留空，管理中心處理完輸入與畫格後立刻再問
     pub deferred: bool,
+    /// 宿主正在背景準備（載入程式碼、畫示意圖片）：`result` 留空，管理中心先做別的，稍後再問
+    pub preparing: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
     /// 可以直接給共用繪圖裝置上的圖（[`ManagerThumbnail::image`]），不必回讀像素
@@ -928,6 +936,14 @@ pub enum ManagerHostEvent<'a> {
     ),
     /// 使用者對帳號的操作（登入、取消、立即更新、登出；結果以下次 `QueryAccounts` 回報）
     AccountCommand(ManagerAccountCommand),
+    /// 向宿主查詢家庭頁的內容。第一個值：這一頁沒有顯示時為 `None`，否則為看過的版本（還沒看過為
+    /// `Some(None)`）；宿主只在版本不同時填入（新版本, 內容）
+    QueryHome(Option<Option<u64>>, &'a mut Option<(u64, ManagerHomeView)>),
+    /// 使用者對家庭裝置與場景的操作；不能接受時由宿主填入原因
+    HomeCommand(ManagerHomeCommand, &'a mut Option<String>),
+    /// 裝置電量設定頁「列出偵測到的裝置」：讀取同廠牌、但不認得或對不上的裝置並複製到剪貼簿；
+    /// 填入複製了幾部，讀不到或無法複製時留空
+    CopyDeviceList(&'a mut Option<usize>),
     /// 將文字寫入系統剪貼簿（單一小工具設定頁「複製識別碼」）
     CopyToClipboard(String),
 }
@@ -970,6 +986,7 @@ pub struct ManagerHostCallbacks<'a> {
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
 
+pub use device_notes::TRY_UNVERIFIED_KEY;
 pub use notify_ui::{ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView};
 pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
@@ -1036,6 +1053,8 @@ enum HitId {
     ConfigTextEdit(usize, String),
     /// 帳號清單的控制項 `(小工具索引, 控制項)`
     Account(usize, accounts::AccountHit),
+    /// 家庭頁的控制項 `(小工具索引, 控制項)`
+    Home(usize, home_ui::HomeHit),
     /// 清單設定的控制項 `(小工具索引, 設定鍵, 控制項)`
     List(usize, String, list_field::ListHit),
     /// 列內文字編輯：切換機密欄位的顯示／遮罩狀態
@@ -1045,6 +1064,8 @@ enum HitId {
     /// 列內文字編輯：取消並關閉列內編輯
     InlineEditCancel,
     WidgetAction(usize, usize),
+    /// 裝置電量設定頁中沒有讀到的裝置
+    Device(usize, device_notes::DeviceHit),
     WidgetUninstall(usize),
     WelcomeDismiss,
     /// 復原提示卡片：「知道了」
@@ -1549,6 +1570,7 @@ fn third_party_icon(widget_id: &str) -> &'static str {
         ("timer", "timer"),
         ("stopwatch", "stopwatch"),
         ("album", "photo"),
+        ("home", "home"),
         ("photo", "photo"),
         ("audio", "speaker"),
         ("storage", "drive"),
@@ -1687,6 +1709,8 @@ struct ManagerUiState {
     scenes: scene_ui::SceneUiState,
     /// 設定頁的「帳號」清單
     accounts: accounts::AccountUi,
+    /// 家庭小工具的裝置與場景
+    home: home_ui::HomeUi,
     /// 由宿主提供的下拉選項
     host_options: host_options::HostOptions,
     locked: bool,
@@ -2056,6 +2080,7 @@ impl ManagerUiState {
             undo_list: None,
             scenes: scene_ui::SceneUiState::default(),
             accounts: accounts::AccountUi::default(),
+            home: home_ui::HomeUi::default(),
             host_options: host_options::HostOptions::default(),
             locked: input.locked,
             hidden_all: input.hidden_all,
@@ -4183,6 +4208,7 @@ impl WindowRuntime<'_, '_> {
         let undo_banner = self.ui.undo_banner.take();
         let scenes = std::mem::take(&mut self.ui.scenes);
         let accounts = std::mem::take(&mut self.ui.accounts);
+        let home = std::mem::take(&mut self.ui.home);
         let host_options = std::mem::take(&mut self.ui.host_options);
         // 「加入」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
         let last_instance_add = self.ui.last_instance_add.take();
@@ -4243,6 +4269,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_banner = undo_banner;
         self.ui.scenes = scenes;
         self.ui.accounts = accounts;
+        self.ui.home = home;
         self.ui.host_options = host_options;
         self.ui.fill_host_options();
         self.ui.last_instance_add = last_instance_add;
@@ -4616,6 +4643,7 @@ impl WindowRuntime<'_, '_> {
             | self.poll_stacks(Instant::now())
             | self.poll_scenes(Instant::now())
             | self.poll_accounts(hwnd)
+            | self.poll_home(hwnd)
             | self.poll_host_options(Some(Instant::now()))
         {
             self.ui.last_frame = Instant::now();
@@ -5047,6 +5075,8 @@ impl WindowRuntime<'_, '_> {
                 }
             }
             HitId::Account(w_idx, hit) => self.handle_account_click(hwnd, w_idx, hit),
+            HitId::Home(w_idx, hit) => self.handle_home_click(hwnd, w_idx, hit),
+            HitId::Device(w_idx, hit) => live_changed = self.handle_device_click(w_idx, hit),
             HitId::List(w_idx, key, hit) => {
                 live_changed = self.handle_list_click(hwnd, w_idx, &key, &hit);
             }
@@ -5288,6 +5318,7 @@ impl WindowRuntime<'_, '_> {
     fn menu_picked(&mut self, hwnd: HWND, owner: MenuOwner, id: &str) {
         match owner {
             MenuOwner::Account(w_idx, target) => self.account_menu_picked(hwnd, w_idx, &target, id),
+            MenuOwner::Home(w_idx, target) => self.home_menu_picked(hwnd, w_idx, &target, id),
             MenuOwner::ListItem(w_idx, key, index) => {
                 self.list_menu_picked(hwnd, (w_idx, &key, index), id);
             }
@@ -5346,6 +5377,7 @@ impl WindowRuntime<'_, '_> {
     ) {
         // 改到別的欄位編輯：帳號步驟或清單中已輸入的內容先收回
         self.stash_step_draft();
+        self.stash_home_draft();
         self.stash_list_draft();
         let (sensitive, initial) = (edit.sensitive, edit.draft.clone());
         self.ui.inline_edit = Some(edit);
@@ -5396,6 +5428,10 @@ impl WindowRuntime<'_, '_> {
             self.submit_step_field(hwnd);
             return false;
         }
+        if editing.and_then(home_ui::step_field).is_some() {
+            self.submit_home_step(hwnd);
+            return false;
+        }
         if editing.and_then(list_field::edit_input).is_some() {
             return self.submit_list_item(hwnd);
         }
@@ -5439,6 +5475,8 @@ impl WindowRuntime<'_, '_> {
         if accounts::is_step_edit(&edit) {
             // 帳號的輸入步驟：取消輸入就是收起整個步驟
             self.close_account_step(hwnd);
+        } else if home_ui::step_field(&edit).is_some() {
+            self.close_home_step(hwnd);
         } else if list_field::edit_input(&edit).is_some() {
             self.close_list_form(hwnd);
         }
@@ -5559,6 +5597,11 @@ impl WindowRuntime<'_, '_> {
                     let editing = self.ui.inline_edit.as_ref();
                     if editing.is_some_and(accounts::is_step_edit) {
                         self.tab_step_field(hwnd, shift);
+                        self.redraw(hwnd);
+                        return Some(LRESULT(0));
+                    }
+                    if let Some(index) = editing.and_then(home_ui::step_field) {
+                        self.tab_home_field(hwnd, index, shift);
                         self.redraw(hwnd);
                         return Some(LRESULT(0));
                     }
@@ -6132,6 +6175,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.inline_edit = None;
         self.ui.list_edit = None;
         self.ui.accounts.leave_page();
+        self.ui.home.leave_page();
         self.ui.info_popover = None;
         if let Some(field) = self.inline_field.as_mut() {
             field.hide();
@@ -6621,6 +6665,7 @@ pub fn show_manager_center(
             // 第一個畫格就有情境清單（不先閃過空狀態）
             let _ = runtime.poll_scenes(Instant::now());
             let _ = runtime.poll_accounts(hwnd);
+            let _ = runtime.poll_home(hwnd);
             let _ = runtime.poll_host_options(None);
             runtime.redraw(hwnd);
             if let Presenter::Composition(host) = &runtime.presenter {
@@ -7020,6 +7065,8 @@ pub struct ManagerPreviewOverlay {
     pub host_options: Vec<deskkit_common::host_options::HostOptionList>,
     /// 預覽「帳號」清單的狀態、選單、輸入步驟與確認工作表
     pub accounts: Option<ManagerPreviewAccounts>,
+    /// 預覽家庭小工具的裝置與場景
+    pub home: Option<ManagerPreviewHome>,
     /// 預覽清單設定的新增、編輯或選單
     pub list: Option<ManagerPreviewList>,
 }
@@ -7142,6 +7189,10 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
             .widgets
             .iter()
             .enumerate()
+            .chain(
+                // 「更多小工具」裡還沒安裝的
+                (gallery_paint::MORE_BASE..).zip(ui.available.iter().map(|more| &more.entry)),
+            )
             .filter(|(_, w)| &w.manifest.widget.id == widget_id)
             .map(|(i, _)| i)
             .skip(*nth)
@@ -7298,6 +7349,9 @@ fn preview_ui_state(
     if let Some(preview) = &overlay.accounts {
         accounts::apply_preview(&mut ui, preview, tab);
     }
+    if let Some(preview) = &overlay.home {
+        home_ui::apply_preview(&mut ui, preview, tab);
+    }
     if let Some(preview) = &overlay.list {
         list_field::apply_preview(&mut ui, preview);
     }
@@ -7352,6 +7406,10 @@ unsafe fn paint_preview_frame(
         }
         if let Some(preview) = &overlay.accounts {
             accounts::open_preview_menu(ui, preview);
+            paint_manager_window(ctx, gpu, ui, false)?;
+        }
+        if let Some(preview) = &overlay.home {
+            home_ui::open_preview_menu(ui, preview);
             paint_manager_window(ctx, gpu, ui, false)?;
         }
         if let Some(preview) = &overlay.list {
@@ -9749,10 +9807,13 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::SidebarDuplicate(_)
         | HitId::SidebarRemove(_) => 5.0,
         HitId::ConfigDropdown(..)
-        | HitId::Account(_, accounts::AccountHit::More(_) | accounts::AccountHit::Add) => {
-            dropdown::BUTTON_RADIUS
-        }
+        | HitId::Account(_, accounts::AccountHit::More(_) | accounts::AccountHit::Add)
+        | HitId::Home(
+            _,
+            home_ui::HomeHit::Device(_) | home_ui::HomeHit::Scene(_) | home_ui::HomeHit::Add,
+        ) => dropdown::BUTTON_RADIUS,
         HitId::Account(_, accounts::AccountHit::FeedField)
+        | HitId::Home(_, home_ui::HomeHit::Field(_))
         | HitId::List(_, _, list_field::ListHit::Input(_)) => 7.0,
         HitId::List(_, _, list_field::ListHit::More(_) | list_field::ListHit::Move(_))
             if rect.right - rect.left < 34.0 =>
@@ -12386,6 +12447,9 @@ unsafe fn paint_tab_widget_detail(
             });
         }
 
+        // 有裝置等著使用者開啟讀取：放在最上面，從卡片點進來一眼就看到
+        y = device_notes::paint_waiting(page, ui, w_idx, y)?;
+
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
 
@@ -12457,6 +12521,11 @@ unsafe fn paint_tab_widget_detail(
             }
         }
 
+        // 家庭：裝置與場景清單
+        if home_ui::is_home(&entry) {
+            y = home_ui::paint_home(page, ui, w_idx, &entry, y)?;
+        }
+
         // 小工具自己的設定：常用的依 `group` 分卡（宣告順序），較少用的收在下方「進階設定」。
         // `visible_when` 未成立的欄位不繪製，但值保留在 `config_values`（隱藏 ≠ 刪除，規格 C），
         // 條件再次成立時原選擇會回來
@@ -12525,6 +12594,8 @@ unsafe fn paint_tab_widget_detail(
             }
             y += GROUP_GAP;
         }
+
+        y = device_notes::paint_unread(page, ui, w_idx, y)?;
 
         // 較少用的設定預設收合（漸進式揭露）：「進階設定」與「外觀與字型」。
         // 原「關於」卡片內容移至此頁標題列的 ⓘ Popover（見 paint_info_popover），內容不丟
@@ -12834,6 +12905,9 @@ fn inline_edit_hidden(ui: &ManagerUiState) -> bool {
     };
     if accounts::is_step_edit(edit) {
         return accounts::step_hidden(ui);
+    }
+    if home_ui::step_field(edit).is_some() {
+        return home_ui::step_hidden(ui);
     }
     if list_field::edit_input(edit).is_some() {
         return list_field::edit_hidden(ui);
@@ -19050,6 +19124,10 @@ label = "重新整理"
                 include_str!("../../../widgets/widget-album/manifest.toml"),
             ),
             (
+                "home",
+                include_str!("../../../widgets/widget-home/manifest.toml"),
+            ),
+            (
                 "focus",
                 include_str!("../../../widgets/widget-focus/manifest.toml"),
             ),
@@ -19064,6 +19142,14 @@ label = "重新整理"
             (
                 "power",
                 include_str!("../../../widgets/widget-power/manifest.toml"),
+            ),
+            (
+                "sticky",
+                include_str!("../../../widgets/widget-sticky/manifest.toml"),
+            ),
+            (
+                "controls",
+                include_str!("../../../widgets/widget-controls/manifest.toml"),
             ),
             (
                 "stocks",

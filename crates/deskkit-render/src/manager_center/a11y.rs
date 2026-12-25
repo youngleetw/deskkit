@@ -338,7 +338,9 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::InlineEditCancel => "inline:cancel".to_string(),
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::Account(w, hit) => super::accounts::hit_key(*w, hit),
+        HitId::Home(w, hit) => super::home_ui::hit_key(*w, hit),
         HitId::List(w, key, hit) => super::list_field::hit_key(*w, key, hit),
+        HitId::Device(w, hit) => format!("w{w}:device:{}", hit.key()),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
         HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
@@ -454,6 +456,7 @@ fn scene_sheet_key(choice: ManagerImportChoice) -> String {
 fn describe_account_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let (name, help, menu) = match hit {
         HitId::Account(w, account) => super::accounts::describe(ui, *w, account)?,
+        HitId::Home(_, home) => super::home_ui::describe(ui, home)?,
         HitId::List(w, key, part) => super::list_field::describe(ui, *w, key, part)?,
         _ => return None,
     };
@@ -1301,6 +1304,10 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 format!("{row}：{button}")
             };
             Description::button(name, "")
+        }
+        HitId::Device(w, hit) => {
+            let (name, help) = super::device_notes::describe(ui, *w, *hit);
+            Description::button(name, help)
         }
         HitId::WidgetUninstall(w) => {
             let name = widget_name(ui, *w);

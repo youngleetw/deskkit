@@ -116,6 +116,39 @@ fn manifest_matches_the_code() {
     }
 }
 
+/// 沒有裝置可顯示、但有認得的裝置等著開啟時說有幾個，點了開啟設定頁；已經有裝置的卡片完全不變。
+#[test]
+fn waiting_devices_are_mentioned_only_on_an_empty_card() {
+    const WAITING: &str = "devices_waiting = 2";
+    let opens = |w: &PowerWidget, size| {
+        flat(w, size).iter().any(|n| {
+            matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "open_settings")
+        })
+    };
+    let empty = batch(None, Vec::new());
+    let shown = batch(None, vec![device("A", 40, false)]);
+    for style in STYLES {
+        let config = format!("{style}\n{WAITING}");
+        for size in SIZES {
+            let card = widget(&config, &empty);
+            assert!(says(&card, size, "2 個裝置"), "{size:?} {style}");
+            assert!(says(&card, size, "讀取"), "{size:?} {style}");
+            assert!(opens(&card, size), "{size:?} {style}");
+            assert!(!says(&widget(style, &empty), size, "讀取"), "{size:?}");
+            assert!(!opens(&widget(style, &empty), size), "{size:?}");
+            assert_eq!(
+                flat(&widget(&config, &shown), size),
+                flat(&widget(style, &shown), size)
+            );
+        }
+        // 打開開關之後數量變成零：回到原本的說明
+        let mut card = widget(&config, &empty);
+        card.on_config_changed("devices_waiting = 0")
+            .expect("config");
+        assert!(!opens(&card, WidgetSize::Medium4x2));
+    }
+}
+
 #[test]
 fn unknown_or_missing_mode_is_the_overview() {
     let data = batch(Some(80), vec![device("A", 40, false)]);

@@ -33,14 +33,14 @@ const HALF_KEY_DIP: f32 = 26.0;
 const SOURCE_KEY_DIP: f32 = 24.0;
 
 /// 2×1「大封面」的三顆鍵。
-const SHORT_KEYS: TransportKeys = TransportKeys {
+pub(super) const SHORT_KEYS: TransportKeys = TransportKeys {
     side: 24.0,
     main: 30.0,
     gap: 0.0,
     height: Some(28.0),
 };
 /// 2×4 的三顆鍵。
-const TALL_KEYS: TransportKeys = TransportKeys {
+pub(super) const TALL_KEYS: TransportKeys = TransportKeys {
     side: 34.0,
     main: 48.0,
     gap: 6.0,
@@ -61,7 +61,7 @@ impl NowPlayingMode {
         Some(label(text, size, 500, SemanticColor::Secondary))
     }
 
-    fn play_key(&self, width: f32, height: f32) -> UiNode {
+    pub(super) fn play_key(&self, width: f32, height: f32) -> UiNode {
         icon_button("play_pause", self.play_icon())
             .with_size_hint(height)
             .with_width(width)
@@ -79,7 +79,10 @@ impl NowPlayingMode {
         };
         let play = self.play_key(width, 32.0);
         match self.style {
-            PlayerStyle::Classic => slim_card(
+            PlayerStyle::Classic
+            | PlayerStyle::Vinyl
+            | PlayerStyle::Lyrics
+            | PlayerStyle::Spectrum => slim_card(
                 0.0,
                 vec![
                     self.cover(SLIM_COVER_DIP),
@@ -131,7 +134,10 @@ impl NowPlayingMode {
     /// 2×1。
     pub(super) fn render_short(&self, width: f32) -> UiNode {
         match self.style {
-            PlayerStyle::Classic => {
+            PlayerStyle::Classic
+            | PlayerStyle::Vinyl
+            | PlayerStyle::Lyrics
+            | PlayerStyle::Spectrum => {
                 let text_width = width - SHORT_PLAY_DIP - SHORT_GAP_DIP;
                 let mut lines =
                     vec![self.title_block(text_width, &[14.0, FONT_BODY_MIN_DIP], 1, false)];

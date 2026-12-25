@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use deskkit_common::poster_tile::PosterTile;
 use deskkit_common::tile_icon::TileIcon;
 use deskkit_common::{
     AlignMode, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor,
@@ -306,6 +307,7 @@ fn same_digits(a: &str, b: &str) -> bool {
 /// 判斷兩個節點是否「排版等價」：只差在不影響任何節點位置與尺寸的內容。
 ///
 /// 儀表的比例與中央數值、進度條的比例、時鐘的時間、走勢圖的資料，以及等寬數字之中的數字。
+#[allow(clippy::too_many_lines)] // 每種節點一段
 fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
     if a.id != b.id || a.parent != b.parent || a.style != b.style {
         return false;
@@ -390,6 +392,19 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
             },
         ) => la == lb && va == vb && ca == cb,
         (FlatNodeKind::AnalogClock { .. }, FlatNodeKind::AnalogClock { .. }) => true,
+        (
+            FlatNodeKind::Image {
+                asset_id: first,
+                corner_radius: a,
+            },
+            FlatNodeKind::Image {
+                asset_id: second,
+                corner_radius: b,
+            },
+        ) => {
+            a.to_bits() == b.to_bits()
+                && (first == second || crate::scene_art::same_box(first, second))
+        }
         (
             FlatNodeKind::Slider {
                 action_id: aa,
@@ -483,6 +498,9 @@ fn patch_live_content(
                 primary.clone_from(first);
                 secondary.clone_from(second);
                 *auto_scale = *live;
+            }
+            (PrimitiveKind::Image { asset_id, .. }, FlatNodeKind::Image { asset_id: live, .. }) => {
+                asset_id.clone_from(live);
             }
             (
                 PrimitiveKind::ProgressBar { ratio, .. },
@@ -651,6 +669,17 @@ impl LayoutEngine {
 
         let mut primitives = Vec::with_capacity(nodes.len());
         collect_primitives(&self.tree, root_id, 0.0, 0.0, &mut primitives)?;
+        // 蓋住整張卡片的點擊範圍（啟動器的資料夾）比內容多出的邊距不超出卡片
+        for prim in primitives.iter_mut().filter(|p| {
+            matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+                if crate::icons::button_style(icon.as_deref()).1 == ButtonStyle::Cover)
+        }) {
+            let right = (prim.x + prim.width).min(width_dip);
+            let bottom = (prim.y + prim.height).min(height_dip);
+            (prim.x, prim.y) = (prim.x.max(0.0), prim.y.max(0.0));
+            prim.width = (right - prim.x).max(0.0);
+            prim.height = (bottom - prim.y).max(0.0);
+        }
         Ok(primitives)
     }
 
@@ -1172,23 +1201,41 @@ impl LayoutEngine {
                         ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
                     );
                 let tile = icon.as_deref().and_then(TileIcon::parse);
+                let poster = icon.as_deref().and_then(PosterTile::parse);
                 let hint_h = size_hint
                     .filter(|h| h.is_finite())
                     .map(|h| h.clamp(24.0, 52.0));
                 let style = if is_cover(&node.kind) {
-                    // 不占位置：蓋住所在的容器
+                    // 不占位置：蓋住所在的容器；底板剛好是容器的大小
+                    let bleed = if crate::icons::panel(icon.as_deref()).is_some() {
+                        (0.0, 0.0)
+                    } else {
+                        COVER_BLEED
+                    };
                     Style {
                         position: Position::Absolute,
                         inset: Rect {
-                            left: length(-COVER_BLEED.0),
-                            right: length(-COVER_BLEED.0),
-                            top: length(-COVER_BLEED.1),
-                            bottom: length(-COVER_BLEED.1),
+                            left: length(-bleed.0),
+                            right: length(-bleed.0),
+                            top: length(-bleed.1),
+                            bottom: length(-bleed.1),
                         },
                         ..Style::DEFAULT
                     }
                 } else if let Some(tile) = &tile {
-                    tile_button_style(tile, in_row)
+                    tile_button_style(tile, label, in_row)
+                } else if let Some(poster) = &poster {
+                    let size = Size {
+                        width: length(f32::from(poster.width)),
+                        height: length(f32::from(poster.height)),
+                    };
+                    Style {
+                        size,
+                        min_size: size,
+                        max_size: size,
+                        flex_shrink: 0.0,
+                        ..Style::DEFAULT
+                    }
                 } else {
                     let min_h = hint_h.unwrap_or(28.0_f32);
                     let max_h = hint_h.unwrap_or(if icon_only { 36.0_f32 } else { 32.0_f32 });
@@ -1257,11 +1304,17 @@ impl LayoutEngine {
                 asset_id,
                 corner_radius,
             } => {
-                if let Some(photo) = crate::photo::PhotoAsset::parse(asset_id) {
+                let behind = crate::photo::PhotoAsset::parse(asset_id)
+                    .map(|photo| photo.area)
+                    .or_else(|| {
+                        crate::panel::PanelAsset::parse(asset_id)
+                            .map(|_| crate::photo::PhotoArea::Fill)
+                    });
+                if let Some(area) = behind {
                     return self
                         .tree
                         .new_leaf_with_context(
-                            photo_style(photo.area),
+                            photo_style(area),
                             Some(PrimitiveKind::Image {
                                 asset_id: asset_id.clone(),
                                 corner_radius: *corner_radius,
@@ -1269,17 +1322,22 @@ impl LayoutEngine {
                         )
                         .map_err(|e| RenderError::Layout(format!("{e:?}")));
                 }
-                // `asset_id` 可帶 `@<邊長>` 後綴指定顯示尺寸（例：`icon:music@96` 作為封面主視覺）
+                // `asset_id` 可帶 `@<邊長>` 後綴指定顯示尺寸（例：`icon:music@96` 作為封面主視覺）；
+                // 帶參數的圖形另可寫 `@<寬>x<高>`
+                let scene = crate::scene_art::parse(asset_id).map(|(_, size)| size);
                 let (base_id, explicit) = split_asset_size(asset_id);
                 let dim = explicit.unwrap_or(if base_id.starts_with("icon:") {
                     28.0_f32
                 } else {
                     48.0_f32
                 });
+                let (width, height) = scene
+                    .or_else(|| crate::live_art::box_of(asset_id))
+                    .unwrap_or((dim, dim));
                 let style = Style {
                     size: Size {
-                        width: length(dim),
-                        height: length(dim),
+                        width: length(width),
+                        height: length(height),
                     },
                     flex_shrink: 0.0,
                     ..Style::DEFAULT
@@ -1340,7 +1398,7 @@ const SLIDER_DIP: f32 = 28.0;
 /// 純進度條與矮滑桿的高度 (DIP)：兩者可以互換而不移動其他內容。
 pub(crate) const SLIM_SLIDER_DIP: f32 = 16.0;
 
-/// 照片不佔版面空間：以絕對位置鋪在其他內容後面。
+/// 照片與色底不佔版面空間：以絕對位置鋪在其他內容後面。
 fn photo_style(area: crate::photo::PhotoArea) -> Style {
     use crate::photo::PhotoArea;
     let (left, top, size) = match area {
@@ -1427,7 +1485,13 @@ fn measure_leaf_context(
                     // 內容寬度只算圖示本身：格線欄位不會因文字空間被撐寬（橫列中另有固定寬度）
                     return Size {
                         width: known_dimensions.width.unwrap_or(f32::from(tile.side_dip)),
-                        height: known_dimensions.height.unwrap_or(tile.height_dip()),
+                        height: known_dimensions.height.unwrap_or(tile.height_with(label)),
+                    };
+                }
+                if let Some(poster) = icon.as_deref().and_then(PosterTile::parse) {
+                    return Size {
+                        width: f32::from(poster.width),
+                        height: f32::from(poster.height),
                     };
                 }
                 // 樣式後綴（`:primary`／`:plain`）不算圖示：純文字主要按鈕不預留圖示寬度
@@ -1465,8 +1529,8 @@ const TILE_ROW_SIDE_ROOM_DIP: f32 = 24.0;
 
 /// 圖示磚按鈕（`icon` 為 `tile:` 編碼）的版面：高度固定為圖示 + 一行文字；
 /// 在格線或直欄中伸展填滿格子寬度（同一網格每格位置一致），在橫列中為圖示加兩側文字空間的固定寬度。
-fn tile_button_style(tile: &TileIcon, in_row: bool) -> Style {
-    let height = length(tile.height_dip());
+fn tile_button_style(tile: &TileIcon, label: &str, in_row: bool) -> Style {
+    let height = length(tile.height_with(label));
     // 格線與直欄：寬度自動並伸展填滿所在的格子或欄（百分比會以整個容器計算，不能用）
     let width = if in_row {
         length(f32::from(tile.side_dip) + TILE_ROW_SIDE_ROOM_DIP)
@@ -1658,14 +1722,16 @@ impl DrawPrimitive {
             PrimitiveKind::Button { icon, .. }
                 if crate::icons::button_style(icon.as_deref()).1
                     == ButtonStyle::Disabled
+                    || crate::icons::panel(icon.as_deref()).is_some_and(|p| !p.clickable)
         )
     }
 }
 
-/// 鋪在內容後面的照片。
+/// 鋪在內容後面的照片與色底。
 fn is_photo(prim: &DrawPrimitive) -> bool {
     matches!(&prim.kind, PrimitiveKind::Image { asset_id, .. }
-        if crate::photo::PhotoAsset::parse(asset_id).is_some())
+        if crate::photo::PhotoAsset::parse(asset_id).is_some()
+            || crate::panel::PanelAsset::parse(asset_id).is_some())
 }
 
 /// 依點擊座標 `(x_dip, y_dip)` 在排版原語中查找命中的互動按鈕 `action_id`。
@@ -1732,6 +1798,18 @@ pub struct LayoutIssue {
     pub detail: String,
 }
 
+/// 整張卡片都是同一個點擊範圍（收合的資料夾）：刻意鋪滿，不算吃進內距。
+fn covers_card(prim: &DrawPrimitive, width: f32, height: f32) -> bool {
+    let PrimitiveKind::Button { icon, .. } = &prim.kind else {
+        return false;
+    };
+    crate::icons::button_style(icon.as_deref()).1 == ButtonStyle::Cover
+        && prim.x <= 1.0
+        && prim.y <= 1.0
+        && prim.x + prim.width >= width - 1.0
+        && prim.y + prim.height >= height - 1.0
+}
+
 /// 稽核排版結果：檢查每個原語是否完整落在卡片內、文字是否放得下且互不重疊。
 ///
 /// `measurer` 必須與排版時使用的量測器相同，才能判斷文字的自然寬度是否超過配置寬度。
@@ -1786,7 +1864,8 @@ pub(crate) fn audit_primitives_with_padding(
                     prim.x, prim.y, prim.width, prim.height
                 ),
             });
-        } else if padding_dip > 0.0 && !is_photo(prim) {
+        } else if padding_dip > 0.0 && !is_photo(prim) && !covers_card(prim, width_dip, height_dip)
+        {
             // 更新按鈕的點擊範圍刻意超出內距，圖形本身仍對齊
             let (bleed_x, bleed_y) = match &prim.kind {
                 PrimitiveKind::Button { icon, label, .. }

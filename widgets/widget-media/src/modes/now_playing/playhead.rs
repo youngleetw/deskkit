@@ -102,6 +102,7 @@ impl NowPlayingMode {
 
     /// 收到一批媒體遙測；回傳畫面是否改變。只有位置改變、而這個尺寸又看不到位置時不重繪。
     pub(super) fn update_media(&mut self, next: Option<&MediaSnapshot>, now_ms: u64) -> bool {
+        self.remember_song(next);
         let before = self.media.take();
         self.media = next.cloned();
         let track = |media: &Option<MediaSnapshot>| {

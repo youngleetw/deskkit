@@ -247,6 +247,17 @@ UiNode::HStack {
 | `Slider` | `action_id`, `label`, `ratio`, `color` | 拖曳滑桿（填充槽＋圓形滑鈕）；搭配 `[[actions]].drag = true` 時成為卡片內拖曳區域，水平軸 `ratio` 為 0.0–1.0。高 28 DIP；扁平節點的 `style.padding` 為上下各讓出的高度，6 時與純進度條同高（16 DIP）、旋鈕較小，按得到的範圍仍至少 24 DIP |
 | `Image` | `asset_id`, `corner_radius` | 宿主提供的圖像資源 |
 
+宿主另外會畫幾種帶參數的圖形，寫成 `Image` 的 `asset_id`：`icon:<名稱>:<參數>@<寬>x<高>`（12–480 DIP）。
+小工具只給算好的數字，線寬與顏色由宿主依主題與玻璃決定；請自行設定 `accessible_label`。參數不對時不會畫出圖形。
+
+| 名稱 | 參數 | 例子 |
+| :--- | :--- | :--- |
+| `dial_digits`、`dial_square`、`dial_simple` | `時.分[.秒]`，之後可加 `:night`（深色錶面）、`:day`（淺色錶面）、`:am` 或 `:pm` | `icon:dial_square:19.56@128x128` |
+| `moon` | 月相（0 為朔、0.5 為望），之後可加傾角（度，南半球為 180） | `icon:moon:0.37@96x96` |
+| `sun_arc` | `日出,日落,現在`，皆為一天的比例 | `icon:sun_arc:0.275,0.716,0.48@304x76` |
+| `year_dots` | `欄.列.已過.總數`，之後可加 `:months`（一列一個月）與 `:labels`（列首月份） | `icon:year_dots:23.16.358.365@128x98` |
+| `day_bar` | `現在,起-迄[,起-迄]`，皆為一天的比例 | `icon:day_bar:0.5,0.33-0.71@160x14` |
+
 捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字。
 
 ```rust
@@ -437,7 +448,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
 | `calendar.open` | `calendar/open?https://…` | 點擊 | 用瀏覽器開啟行程的網頁；只接受這個小工具收到的行程所附的 `https` 連結 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
-| `devices.refresh` | `devices/refresh` | 點擊 | 立即重新讀取電池與已連接裝置的電量；下一批遙測就是結果 |
+| `devices.refresh` | `devices/refresh`、`devices/settings` | 點擊 | 立即重新讀取電池與已連接裝置的電量（下一批遙測就是結果）；開啟這個小工具自己的設定頁 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
@@ -445,6 +456,10 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 | `album.control` | `album/next`、`prev`、`toggle`、`pick-folder`、`rescan` | 點擊 | 換照片、暫停與選擇照片資料夾（目前只開放官方小工具） |
+| `home.control` | `home/set`、`power`、`run`、`scene`、`refresh`、`manage` | 點擊 | 操作使用者加入的家庭裝置與場景（實驗中，目前只開放官方小工具） |
+| `media.lyrics` | `lyrics/pick-folder` | 點擊 | 選擇放 `.lrc` 歌詞檔的資料夾（目前只開放官方小工具） |
+| `launcher.open` | `launcher/open?slot=N`、`add`、`more`、`poster?slot=N`、`reload-posters` | 點擊 | 開啟第 N 個項目、開啟設定；`poster` 只開啟選圖片的視窗，小工具拿不到路徑與圖片 |
+| `system.controls` | `controls/switch?wifi=on`、`controls/brightness?62`、`controls/settings?colors` | 點擊 | 切換 `wifi`、`bluetooth`、`hdr`（要寫明 `on` 或 `off`），設定內建螢幕亮度，開啟 `wifi`、`bluetooth`、`display`、`colors`、`sound` 設定頁（目前只開放官方小工具）。宿主以設定鍵 `controls_state` 送回 `wifi:on;bluetooth:off~;hdr:none;dark:on;light:62;screen:2560x1440@144`：`~` 是切換中，`!` 是上一次沒有成功，`locked` 是要到設定切換，`none` 是這台電腦沒有 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
@@ -649,14 +664,17 @@ city = "東京"                         # 有 mode 時是「<mode>-<樣式>」�
 
 | 用途 | `picture` |
 | :--- | :--- |
-| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
-| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
-| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
+| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits`、`dial_ticks`、`dial_square`、`dial_simple`、`clock_big`、`dials_world`、`date_vertical` |
+| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`dots_year`、`timer_ring`、`timer_value` |
+| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`link_quality`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
+| 啟動器 | `launcher_folder`、`launcher_posters` |
+| 便條紙 | `sticky_yellow`、`sticky_pink`、`sticky_green`、`sticky_blue` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
+| 家庭 | `home_overview`、`home_device`、`home_scenes` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
-| 媒體 | `player`、`player_volume`、`player_cover` |
-| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
+| 媒體 | `player`、`player_volume`、`player_cover`、`vinyl`、`lyrics`、`spectrum` |
+| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`moon_disc`、`sun_curve`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **資料夾（`presentation = "folder"`）**：設定頁顯示路徑與「選擇資料夾…」。只能用在 `type = "text"`，而且必須同時寫
@@ -666,6 +684,14 @@ city = "東京"                         # 有 mode 時是「<mode>-<樣式>」�
 **照片**：`photo:<格>:fill` 或 `photo:<格>:<左>,<上>,<寬>,<高>`（DIP，格為 0–2）的 `Image` 由宿主畫上目前的照片，後面加 `:shade`
 會依亮度壓暗上緣讓文字清楚，加 `:probe` 只告訴宿主格子大小。宿主以設定鍵 `album_state` 送回
 `v1;狀態;第幾張;總數;暫停;日期;略過數`。按鈕圖示加 `:hover`（例如 `next:hover`）時只在滑鼠移入卡片時出現。目前只有官方相簿會有照片。
+
+**色底**：`panel:<色調>[:solid]` 的 `Image` 鋪滿所在的容器、不占位置，畫在同一個容器的其他內容後面。色調為 `tray`（中性收納格）、
+`handle`（小把手）、`key`（與按鈕相同的底）、`accent`、`yellow`、`pink`、`green`、`blue`；濃淡由宿主依主題與玻璃透明度決定，
+`:solid` 是實色。四種顏色放在卡片最外層就是一張便條紙：淡色紙配深色字，深色主題稍深；全透明玻璃沒有紙，只在左緣留一小條顏色。
+`accent:solid` 上面的文字與圖示自動換成白色。
+
+**海報按鈕**：`Button` 的 `icon` 寫 `poster:<寬>x<高>:<圓角>:<0|1>:<sym|txt>:<內容>`（用 `deskkit_sdk::poster_tile::PosterTile` 組出）。
+宿主有直式圖片時裁切填滿，沒有時以程式圖示的顏色為底、畫上圖示或字符，第四欄為 `1` 就在格子裡寫名稱。目前只有官方啟動器會有海報圖片。
 
 **清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
 只能用在 `type = "text"`，細節寫在 `list`：
@@ -736,6 +762,10 @@ disk-space = ["disk.space"]                    # 鍵是 mode 的選項值
 [permissions.telemetry_hidden_at.all]          # 選填：mode = "all" 時，某些尺寸看不到的頻道
 "disk.io" = ["small_2x2"]
 
+[permissions.telemetry_when."disk.io"]         # 選填：設定符合時才採集
+key = "mode"
+any_of = ["disk-io", "all"]
+
 [[config]]
 key = "mode"
 label = "模式"
@@ -767,6 +797,8 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   其他小工具也在用的頻道照樣會採集，你的小工具仍可能在別的模式收到有權限的資料。
 - **`[permissions.telemetry_hidden_at.<mode>]`**：`頻道 = [尺寸]`，宿主在這些尺寸不為這張卡片採集該頻道
   （例如小卡片放不下程式排行）。只列出任何設定下都看不到的組合；同樣只影響採集，不改變權限。
+- **`[permissions.telemetry_when."頻道"]`**：選填，寫法與 `visible_when` 相同（`key` 加 `equals` 或 `any_of`）。設定符合時才採集這個頻道，
+  例如只有某一種顯示風格用得到的磁碟空間；同樣只影響採集，不改變權限。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫不列出標成 `legacy` 的 `mode` 選項；
   設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
 - **小工具庫的樣式**：小工具庫把每種顯示內容（`mode`）的每個樣式都列成一張可以直接加入的預覽，不必另外登記。

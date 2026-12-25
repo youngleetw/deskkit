@@ -126,6 +126,9 @@ pub mod config_list;
 /// 世界時鐘的城市表
 pub mod cities;
 
+/// 日出日落與月相的本機推算。
+pub mod sky;
+
 /// 由宿主提供的設定選項（`options_from`）：目前連線的裝置。
 pub mod host_options;
 
@@ -133,6 +136,7 @@ pub mod host_options;
 pub mod ai_providers;
 
 /// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
+pub mod poster_tile;
 pub mod tile_icon;
 
 /// Quiet Glass 共享設計系統常數、同心圓角幾何公式與硬體裝置名稱清洗工具。
@@ -3168,6 +3172,10 @@ pub struct ManifestPermissionsSection {
     /// `頻道 = [尺寸]`）：宿主在這些尺寸不為這張卡片採集它。只影響採集，不擴大也不縮小權限
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub telemetry_hidden_at: BTreeMap<String, BTreeMap<String, Vec<WidgetSize>>>,
+    /// 只有某個設定是指定的值時才需要的頻道（`[permissions.telemetry_when."<頻道>"]`，寫法與
+    /// `visible_when` 相同，例如只有某種顯示風格才畫的資料）。只影響採集，不擴大也不縮小權限
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub telemetry_when: BTreeMap<String, VisibleWhen>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -3707,7 +3715,40 @@ impl WidgetManifest {
                 }
             }
         }
+        for (channel, when) in &self.permissions.telemetry_when {
+            if !self.permissions.telemetry.contains(channel) {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_when: '{channel}' is not declared in permissions.telemetry"
+                )));
+            }
+            let known = self.config.iter().find(|f| f.key == when.key);
+            let options = known.map_or(&[][..], |f| f.options.as_slice());
+            let mut wanted = when
+                .any_of
+                .iter()
+                .chain(Some(&when.equals))
+                .filter(|v| !v.is_empty())
+                .peekable();
+            if wanted.peek().is_none() || !wanted.all(|v| options.iter().any(|o| o.value == *v)) {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_when.\"{channel}\": '{}' has no such option",
+                    when.key
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// 頻道的設定條件（[`ManifestPermissionsSection::telemetry_when`]）現在是否成立；沒有條件時一律成立。
+    fn telemetry_wanted(&self, channel: &str, values: &BTreeMap<String, String>) -> bool {
+        let Some(when) = self.permissions.telemetry_when.get(channel) else {
+            return true;
+        };
+        let value = values.get(&when.key).map(String::as_str).or_else(|| {
+            let field = self.config.iter().find(|f| f.key == when.key)?;
+            Some(field.default.as_str())
+        });
+        value.is_some_and(|v| v == when.equals || when.any_of.iter().any(|o| o == v))
     }
 
     /// 以目前設定值實際需要採集的遙測頻道（見 [`ManifestPermissionsSection::telemetry_by_mode`]）。
@@ -3722,7 +3763,7 @@ impl WidgetManifest {
     /// （見 [`ManifestPermissionsSection::telemetry_hidden_at`]）。
     pub fn shown_telemetry<'a>(
         &'a self,
-        values: &BTreeMap<String, String>,
+        values: &'a BTreeMap<String, String>,
         size: WidgetSize,
     ) -> impl Iterator<Item = &'a String> + use<'a> {
         let hidden = self
@@ -3732,6 +3773,7 @@ impl WidgetManifest {
             !hidden
                 .and_then(|channels| channels.get(*channel))
                 .is_some_and(|sizes| sizes.contains(&size))
+                && self.telemetry_wanted(channel, values)
         })
     }
 
@@ -3982,7 +4024,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 13);
+        assert_eq!(checked, 16);
     }
 
     #[test]
@@ -4008,11 +4050,10 @@ mod tests {
             ))
         };
         let parsed = hidden("all]\n\"cpu.utility\" = [\"small_2x2\"]").expect("valid");
-        let shown = |mode: &str, size| -> Vec<&str> {
-            parsed
-                .shown_telemetry(&with(mode), size)
-                .map(String::as_str)
-                .collect()
+        let shown = |mode: &str, size| -> Vec<String> {
+            let values = with(mode);
+            let found = parsed.shown_telemetry(&values, size);
+            found.cloned().collect()
         };
         assert_eq!(shown("all", WidgetSize::Small2x2), ["disk.space"]);
         assert_eq!(shown("all", WidgetSize::Large4x4).len(), 2);
@@ -4024,6 +4065,31 @@ mod tests {
             "all]\n\"cpu.utility\" = [\"large_4x4\"]",
         ] {
             assert!(hidden(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_channel_can_depend_on_a_setting() {
+        let manifest = |when: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = [\"cpu.utility\", \"disk.space\"]\n\n[permissions.telemetry_when.{when}\n\n[refresh]\nmode = \"telemetry_push\"\npreferred_interval_ms = 1000\n\n[[config]]\nkey = \"look\"\nlabel = \"風格\"\ntype = \"choice\"\ndefault = \"a\"\noptions = [{{ value = \"a\", label = \"A\" }}, {{ value = \"b\", label = \"B\" }}]\n"
+            ))
+        };
+        let parsed = manifest("\"disk.space\"]\nkey = \"look\"\nequals = \"b\"").expect("valid");
+        let shown = |values: &BTreeMap<String, String>| {
+            parsed.shown_telemetry(values, WidgetSize::Small2x2).count()
+        };
+        let look = |value: &str| BTreeMap::from([("look".to_string(), value.to_string())]);
+        // 還沒存過設定時以預設值判斷
+        assert_eq!(shown(&BTreeMap::new()), 1);
+        assert_eq!(shown(&look("a")), 1);
+        assert_eq!(shown(&look("b")), 2);
+        for wrong in [
+            "\"disk.space\"]\nkey = \"look\"\nequals = \"c\"",
+            "\"disk.space\"]\nkey = \"other\"\nequals = \"b\"",
+            "\"cpu.cores\"]\nkey = \"look\"\nequals = \"b\"",
+        ] {
+            assert!(manifest(wrong).is_err(), "{wrong}");
         }
     }
 

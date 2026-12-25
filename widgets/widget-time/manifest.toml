@@ -82,6 +82,11 @@ value = "lunar_focus"
 label = "今日焦點"
 picture = "date_lunar"
 
+[[config.options]]
+value = "lunar_vertical"
+label = "直排農曆"
+picture = "date_vertical"
+
 [[config]]
 key = "calendar_show_lunar"
 label = "顯示農曆"
@@ -213,6 +218,31 @@ label = "只有數字"
 same_at = ["short_2x1"]
 picture = "digits"
 
+[[config.options]]
+value = "dial_digits"
+label = "刻度數字"
+picture = "dial_ticks"
+
+[[config.options]]
+value = "dial_square"
+label = "方形錶面"
+picture = "dial_square"
+
+[[config.options]]
+value = "dial_simple"
+label = "簡約指針"
+picture = "dial_simple"
+
+[[config.options]]
+value = "big_digits"
+label = "大數字"
+picture = "clock_big"
+
+[[config.options]]
+value = "world_dials"
+label = "各地錶面"
+picture = "dials_world"
+
 [[config]]
 key = "cities"
 label = "城市"
@@ -235,7 +265,14 @@ key = "show_seconds"
 label = "顯示秒數"
 type = "bool"
 default = "false"
-visible_when = { key = "mode", equals = "clock" }
+visible_when = { key = "clock_display_style", any_of = ["classic", "world_clock", "minimal_giant", "editorial_lunar", "analog_full", "analog_hands", "digits", "dial_digits", "big_digits"] }
+
+[[config]]
+key = "show_second_hand"
+label = "顯示秒針"
+type = "bool"
+default = "true"
+visible_when = { key = "clock_display_style", any_of = ["dial_square", "dial_simple", "world_dials"] }
 
 [[config]]
 key = "clock_show_lunar"
@@ -319,6 +356,11 @@ picture = "progress_bars"
 value = "rings"
 label = "圓環"
 picture = "rings_four"
+
+[[config.options]]
+value = "year_dots"
+label = "一年點陣"
+picture = "dots_year"
 
 [[config]]
 key = "focus_scope"

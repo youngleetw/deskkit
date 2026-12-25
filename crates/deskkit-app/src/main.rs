@@ -23,6 +23,7 @@ mod card_check;
 mod card_dialogs;
 mod card_drag;
 mod card_menu;
+mod controls_host;
 // 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
 #[cfg(test)]
 mod busy_pc_tests;
@@ -44,15 +45,20 @@ mod first_run_network;
 mod gallery_drop;
 mod glass_preview;
 mod gpu_recovery;
+mod home_host;
+mod home_samples;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
+mod launcher_posters;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
 mod low_battery;
 mod manager_bench;
 mod manager_cover;
+mod media_host;
+mod net_quality;
 mod notifications;
 mod number_watch;
 mod open_targets;
@@ -75,6 +81,7 @@ mod store_host;
 mod store_previews;
 mod style_matrix;
 mod thumb_bench;
+mod thumb_prepare;
 mod thumbnails;
 mod tray_commands;
 mod updater;
@@ -109,8 +116,8 @@ use deskkit_common::widget_config::{
 };
 use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
-    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
-    RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
+    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, RefreshMode,
+    ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
     WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;
@@ -326,19 +333,29 @@ fn load_widget_config_state_dpapi(
     let cipher = WindowsDpapiCipher;
     let mut loaded = load_instance_config_state(configs_dir, manifest, instance_key, Some(&cipher));
     // 舊版會把輸出裝置清單一起存進設定檔；那是當時的裝置，不是現在的
-    loaded.values.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        loaded.values.remove(key);
+    }
     loaded
 }
 
-/// 寫進設定檔的內容：不含目前的輸出裝置清單。
+/// 只在執行期有意義、不寫進設定檔的設定：目前的輸出裝置清單與等著開啟讀取的裝置數量。
+const LIVE_ONLY_KEYS: [&str; 2] = [
+    AUDIO_DEVICES_KEY,
+    deskkit_common::host_options::DEVICES_WAITING_KEY,
+];
+
+/// 寫進設定檔的內容：不含 [`LIVE_ONLY_KEYS`]。
 fn values_for_disk(
     values: &BTreeMap<String, String>,
 ) -> std::borrow::Cow<'_, BTreeMap<String, String>> {
-    if !values.contains_key(AUDIO_DEVICES_KEY) {
+    if !LIVE_ONLY_KEYS.iter().any(|key| values.contains_key(*key)) {
         return std::borrow::Cow::Borrowed(values);
     }
     let mut kept = values.clone();
-    kept.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        kept.remove(key);
+    }
     std::borrow::Cow::Owned(kept)
 }
 
@@ -558,6 +575,8 @@ impl ActiveWidget {
             })
             .with_context(|| format!("WASM on_render 失敗 ({})", self.id()))?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+        let mut nodes = nodes;
+        media_host::dress(self, &mut nodes);
         Ok((nodes, elapsed_us))
     }
 }
@@ -3592,7 +3611,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let fullscreen_poll = (last_suspended
                 && !(hidden_all || session_locked || power_suspended))
                 || (!paused && widgets.iter().any(|w| w.covered));
-            let [w0, w1, w2, w3, w4, w5, w6] = wake_plan::desktop_inputs(
+            let [w0, w1, w2, w3, w4, w5, w6, w7] = wake_plan::desktop_inputs(
                 now,
                 paused,
                 worker.paces_ui_thread(),
@@ -3607,6 +3626,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 w4,
                 w5,
                 w6,
+                w7,
                 WakeInput::always(removals.next_due(), WakeReason::Removal),
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
@@ -3711,6 +3731,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
+        home_host::set_paused(icons_paused, session_locked || power_suspended);
 
         let mut got_telemetry = false;
         if !pump_pending_messages(WM_APP_TELEMETRY, &mut got_telemetry) {
@@ -3998,6 +4019,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             if std::mem::take(&mut perf_hide_pending) {
                 commands.push(TrayCommand::ToggleHideAll);
             }
+            if commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    TrayCommand::SystemSettingsChanged
+                        | TrayCommand::DisplayTopologyChanged
+                        | TrayCommand::PowerResumed
+                )
+            }) {
+                controls_host::refresh();
+            }
             for cmd in commands {
                 match cmd {
                     TrayCommand::OpenManager => {
@@ -4113,6 +4144,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         icon_watcher_paused = icons_paused;
                                         icon_watcher.set_paused(icons_paused);
                                     }
+                                    home_host::set_paused(
+                                        icons_paused,
+                                        session_locked || power_suspended,
+                                    );
                                     backdrop_sync.recheck_if_due(
                                         opts,
                                         &gpu,
@@ -4890,8 +4925,23 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     *slot = account_desk.query(seen, &env);
                                     false
                                 }
+                                ManagerHostEvent::QueryHome(seen, slot) => {
+                                    let installed = registry.get(home_host::PACKAGE).is_some();
+                                    *slot = home_host::query(installed, seen, &configs_dir);
+                                    false
+                                }
+                                ManagerHostEvent::HomeCommand(command, problem) => {
+                                    *problem = home_host::command(command);
+                                    true
+                                }
                                 ManagerHostEvent::QueryHostOptions(seen, slot) => {
-                                    *slot = option_desk.query(seen, &worker.latest_snapshot());
+                                    let notes = deskkit_telemetry::wireless_notes();
+                                    *slot = option_desk.query(
+                                        seen,
+                                        &worker.latest_snapshot(),
+                                        notes,
+                                        home_host::options(),
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::AccountCommand(command) => {
@@ -5393,6 +5443,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                     &monitor_fp,
                                                 ));
                                                 if !staged {
+                                                    if un_id == home_host::PACKAGE {
+                                                        home_host::uninstalled();
+                                                    }
                                                     own_data::note_removed(&data_dir, un_id);
                                                     // 立即落盤：之後當機仍照使用者確認過的刪除
                                                     save_status::check_layout(
@@ -5728,6 +5781,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     });
                                     false
                                 }
+                                ManagerHostEvent::CopyDeviceList(copied) => {
+                                    *copied = device_options::copy_unknown();
+                                    false
+                                }
                                 // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
                                 ManagerHostEvent::CopyToClipboard(text) => {
                                     let _ = write_clipboard_text(text.as_str());
@@ -5746,8 +5803,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_layout_file: &mut layout_file_cb,
                             on_event: &mut event_cb,
                         };
-                        if let Some(final_res) = show_manager_center(&gpu, &center_input, callbacks)
-                        {
+                        let final_res = show_manager_center(&gpu, &center_input, callbacks);
+                        home_host::manager_closed();
+                        if let Some(final_res) = final_res {
                             let window = final_res
                                 .window_size_dip
                                 .map_or(persisted.manager_window_dip, |(w, h)| Some([w, h]));
@@ -5934,6 +5992,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
+        home_host::set_paused(icons_paused, session_locked || power_suspended);
         if hidden_all || session_locked || power_suspended {
             // 暫停中情境的維護不執行：只銷毀淡出中的卡片、讓到期的「復原」失效（不需要喚醒）
             scenes.pause_upkeep(Instant::now());
@@ -6438,12 +6497,14 @@ fn step_desktop_widgets_frame(
         *last_telemetry_ts = snap.timestamp_ms;
         if let Some(ref bat) = snap.battery {
             worker.set_power_saver_mode(bat.battery_saver);
+            accounts::set_battery_saver(bat.battery_saver);
         }
         deskkit_common::system_prefs::set_plain_motion(
             snap.battery.as_ref().is_some_and(|b| b.battery_saver)
                 || deskkit_desktop::is_remote_session(),
         );
         device_options::settle(widgets, &snap, configs_dir, false);
+        device_options::sync_waiting(widgets);
         if fresh.contains(deskkit_telemetry::TelemetryChannel::AudioVolume)
             && snap.audio.is_some()
             && widgets.iter().any(|w| {
@@ -6834,6 +6895,10 @@ fn step_desktop_widgets_frame(
         worker.trigger_refresh();
     }
     album_host::step(widgets, configs_dir, paint_resources);
+    home_host::step(widgets, configs_dir);
+    media_host::step(widgets, configs_dir);
+    net_quality::step(widgets);
+    controls_host::step(widgets);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -7555,7 +7620,7 @@ fn dispatch_host_actions(
             key,
             queued.user_gesture,
             now_ms,
-            queued.request.clone(),
+            accounts::mark_user_fetch(&queued.request, queued.user_gesture),
         ) {
             GateDecision::Dispatch(req) => allowed.push(req),
             GateDecision::Deferred { due_ms } => tracing::debug!(
@@ -7714,6 +7779,7 @@ fn execute_host_actions(
                             data_dir,
                             host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
+                        accounts::update_quiet(action_path);
                         if deskkit_connect::dispatch(action_path, &ctx, tx) {
                             accounts::clear_for_action(
                                 configs_dir,
@@ -7727,6 +7793,10 @@ fn execute_host_actions(
                         || card_dialogs::handle_prompt(widget, action_path)
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
+                        || home_host::handle(widget, action_path)
+                        || media_host::handle(widget, action_path)
+                        || controls_host::handle(widget, action_path)
+                        || device_options::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -8124,7 +8194,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
         for (slot, (size, theme, glass)) in variants.into_iter().enumerate() {
             let (w_dip, h_dip) = size.dip_dimensions();
-            let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                 size,
                 width_dip: w_dip,
                 height_dip: h_dip,
@@ -8133,6 +8203,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
+            media_host::dress_sample(&mut nodes);
             // 變體依序取樣桌布不同區域，檢驗玻璃材質在各種底圖上的可讀性
             let origin_x = 160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190;
             let origin_y = 120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170;
@@ -8143,6 +8214,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 theme,
                 screen_origin_px: (origin_x, origin_y),
                 photos: album_host::sample_photos(&nodes),
+                cover: media_host::sample_cover(&nodes),
                 card_hover: 0.0,
                 nodes: nodes.into(),
                 opacity: 1.0,
@@ -8293,7 +8365,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             );
             for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
                 let (w_dip, h_dip) = size.dip_dimensions();
-                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                     size: *size,
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -8302,6 +8374,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     accent_rgba: 0x0A84_FFFF,
                     timestamp_ms: now_ms,
                 })?;
+                media_host::dress_sample(&mut nodes);
                 let packet = RenderPacket {
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -8312,6 +8385,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
                     ),
                     photos: album_host::sample_photos(&nodes),
+                    cover: media_host::sample_cover(&nodes),
                     card_hover: 0.0,
                     nodes: nodes.into(),
                     opacity: 1.0,
@@ -8550,6 +8624,8 @@ fn render_manager_previews(
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
     shots.extend(device_menu_shots(&base));
+    shots.extend(home_host::preview::shots(&base));
+    shots.extend(device_notes_shots(&base));
     shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
@@ -9364,6 +9440,62 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 overlay,
                 MANAGER_FIRST_WIDGET_TAB + idx,
                 format!("manager_settings_menu_device_{name}_{theme_name}"),
+            ));
+        }
+    }
+    shots
+}
+
+/// 裝置電量設定頁中沒有讀到的裝置：等著開啟讀取、剛打開，以及其他原因。
+fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    use deskkit_common::host_options::{power_unknown, power_unread};
+    use deskkit_telemetry::Why;
+    let found = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.power");
+    let Some(idx) = found else {
+        return Vec::new();
+    };
+    let waiting = [
+        ("HECATE G5 Wireless", Why::NeedsSwitch),
+        ("PMO Aurora80", Why::NeedsSwitch),
+    ];
+    let reasons = [
+        ("HECATE G5 Wireless", Why::Silent),
+        ("PMO Aurora80", Why::NoPlace),
+        ("雷柏 VT9 Pro", Why::Away),
+        ("ATK N9", Why::Closed),
+    ];
+    let mut shots = Vec::new();
+    for (name, rows, on, unknown, content_scroll) in [
+        ("waiting", waiting.as_slice(), false, 0, 0.0),
+        ("reading", waiting.as_slice(), true, 0, 100_000.0),
+        ("reasons", reasons.as_slice(), true, 1, 100_000.0),
+    ] {
+        let rows = rows.iter();
+        let rows = rows.map(|(name, why)| {
+            let waiting = *why == Why::NeedsSwitch;
+            ((*name).to_string(), why.text(), waiting)
+        });
+        let lists = vec![power_unread(rows), power_unknown(unknown)];
+        for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut input = base.clone();
+            input.theme = theme;
+            input.widgets[idx].config_values.insert(
+                deskkit_render::TRY_UNVERIFIED_KEY.to_string(),
+                on.to_string(),
+            );
+            let overlay = ManagerPreviewOverlay {
+                host_options: lists.clone(),
+                content_scroll,
+                ..ManagerPreviewOverlay::default()
+            };
+            shots.push((
+                input,
+                overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_settings_devices_{name}_{tag}"),
             ));
         }
     }
@@ -10460,6 +10592,41 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 category("ai-tools", in_window(1000.0, 1000.0)),
             ),
         ),
+        (
+            "playing_1200",
+            only(
+                "media",
+                "media",
+                Some("now-playing"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "network_1200",
+            only(
+                "storage",
+                "io-network",
+                Some("network"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "launcher_1200",
+            only("ai-tools", "launcher", None, in_window(1200.0, 1000.0)),
+        ),
+        (
+            "overview_1200",
+            only(
+                "system",
+                "system-monitor",
+                Some("overview"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "sticky_1200",
+            only("focus", "sticky", None, in_window(1200.0, 1000.0)),
+        ),
         ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
         ("search_memory", searching("記憶體", (1000.0, 720.0))),
     ];
@@ -10559,6 +10726,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         let sign_ins: &[&str] = match id {
             "focus" => &["Google 工作", "Microsoft To Do"],
             "time" => &["Google 日曆"],
+            "ai-usage" => &["Google Antigravity"],
             _ => &[],
         };
         let row = base
@@ -10571,6 +10739,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 uninstall_facts: deskkit_common::widget_data::UninstallFacts {
                     unsent: true,
                     sign_ins: sign_ins.iter().map(ToString::to_string).collect(),
+                    local_programs: id == "ai-usage",
                 },
                 ..deskkit_render::ManagerPreviewAccounts::default()
             }),
@@ -10606,7 +10775,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 format!("manager_store_{name}_{tag}"),
             ));
         }
-        for id in ["focus", "launcher", "media", "time"] {
+        for id in ["focus", "launcher", "media", "time", "ai-usage"] {
             if let Some((overlay, tab)) = confirm(id) {
                 let name = format!("manager_store_uninstall_{id}_{tag}");
                 shots.push((themed(base), overlay, tab, name));
@@ -11014,7 +11183,7 @@ fn render_all_sizes(
     let mut rendered = Vec::with_capacity(pkg.manifest.widget.sizes.len());
     for size in &pkg.manifest.widget.sizes {
         let (width_dip, height_dip) = size.dip_dimensions();
-        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+        let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
             size: *size,
             width_dip,
             height_dip,
@@ -11023,6 +11192,7 @@ fn render_all_sizes(
             accent_rgba: 0x0A84_FFFF,
             timestamp_ms: now_ms,
         })?;
+        media_host::dress_sample(&mut nodes);
         rendered.push(nodes);
     }
     Ok(rendered)
@@ -11202,11 +11372,12 @@ impl LayoutAuditor<'_> {
         all_scales: bool,
     ) -> Result<()> {
         for (size, nodes) in pkg.manifest.widget.sizes.iter().zip(rendered) {
-            // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
-            let audit_fonts: &[Option<&str>] = if style.is_base {
-                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
-            } else {
+            // 每種樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）；
+            // 開關的相反值只用內建字型
+            let audit_fonts: &[Option<&str>] = if style.is_toggle {
                 &[None]
+            } else {
+                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
             };
             for &audit_font in audit_fonts {
                 self.check_nodes(pkg, style, *size, nodes, audit_font)?;
@@ -11295,6 +11466,7 @@ impl LayoutAuditor<'_> {
                 theme: self.theme,
                 screen_origin_px: (0, 0),
                 photos: album_host::sample_photos(nodes),
+                cover: media_host::sample_cover(nodes),
                 card_hover: 0.0,
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
@@ -11618,18 +11790,16 @@ fn feed_preview_samples(
         ]);
     }
     if pkg.id() == "com.deskkit.media" && sample_batch.media.is_none() {
-        sample_batch.media = Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        });
+        sample_batch.media = Some(thumbnails::demo_song());
         sample_batch.media_timeline = Some(thumbnails::demo_timeline(98, 243, now_ms));
     }
     push_demo_states(sandbox, pkg, now_ms, live_devices);
+    // 示意的歌之前先「聽過」幾首，「最近播放」才有內容；使用者真的在播放時不加
+    if pkg.id() == "com.deskkit.media" && sample_batch.media == Some(thumbnails::demo_song()) {
+        for earlier in thumbnails::demo_earlier_songs(now_ms) {
+            let _ = sandbox.on_telemetry(&earlier);
+        }
+    }
     feed_telemetry_series(
         sandbox,
         &sample_batch,
@@ -12815,7 +12985,9 @@ fn merge_runtime_config(
     mut fresh: BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    fresh.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        fresh.remove(key);
+    }
     for (key, value) in current {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }
@@ -13562,7 +13734,8 @@ fn render_dirty_widgets(
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        let gpu_only = step_due || glass_moved || tone_changed || font_changed;
+        let art_moved = media_host::take_moved(w);
+        let gpu_only = step_due || glass_moved || tone_changed || font_changed || art_moved;
         if !w.dirty && !gpu_only {
             continue;
         }
@@ -13657,6 +13830,7 @@ fn render_dirty_widgets(
             font_family: w.font_family.clone(),
             tile_images: launcher_host::tile_images(w),
             photos: album_host::photos(w, show_outgoing),
+            cover: media_host::cover(w),
             card_hover: w.animator.card_hover(),
         };
 

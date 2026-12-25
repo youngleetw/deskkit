@@ -170,6 +170,7 @@ impl Desk {
                 font_family: None,
                 tile_images: None,
                 photos: None,
+                cover: None,
                 card_hover: 0.0,
             };
             let moving = if card.animator.wants_vsync() {

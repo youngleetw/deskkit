@@ -1,0 +1,94 @@
+[widget]
+id = "com.deskkit.sticky"
+name = "便條紙"
+version = "0.1.0"
+min_host_version = "0.10.0"
+wit_version = "0.6.0"
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
+default_size = "small_2x2"
+description = "四種顏色的便條紙，大張的可以放好幾則"
+author = "DeskKit Official"
+accent_color = "#FFD60A"
+category = "focus"
+family = "sticky"
+variant = "sticky"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+host_actions = ["card.prompt"]
+
+# 只在使用者編輯時改變，不需要定時喚醒；時區用來寫日期
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "color"
+label = "顏色"
+description = "換掉目前這則的顏色，新增的也用這個顏色"
+type = "choice"
+default = "yellow"
+presentation = "tiles"
+
+[[config.options]]
+value = "yellow"
+label = "黃"
+picture = "sticky_yellow"
+
+[[config.options]]
+value = "pink"
+label = "粉"
+picture = "sticky_pink"
+
+[[config.options]]
+value = "green"
+label = "綠"
+picture = "sticky_green"
+
+[[config.options]]
+value = "blue"
+label = "藍"
+picture = "sticky_blue"
+
+[[actions]]
+id = "edit"
+label = "編輯便條紙…"
+button_label = "編輯"
+card_only = true
+prompt_text = true
+prompt_title = "編輯便條紙"
+prompt_placeholder = "寫點什麼"
+prompt_confirm = "完成"
+
+[[actions]]
+id = "add"
+label = "新增便條紙…"
+button_label = "新增"
+description = "再寫一則，一張卡片最多八則"
+prompt_text = true
+prompt_title = "新增便條紙"
+prompt_placeholder = "寫點什麼"
+prompt_confirm = "新增"
+menu = true
+primary = true
+
+[[actions]]
+id = "next"
+label = "看下一則"
+card_only = true
+menu = true
+
+[[actions]]
+id = "color"
+label = "換顏色"
+card_only = true
+menu = true
+
+[[actions]]
+id = "delete"
+label = "刪除這一則"
+card_only = true
+menu = true

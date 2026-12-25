@@ -1,39 +1,36 @@
-# 交接：媒體、系統、網路的新風格
+# 島式新風格：交接（媒體、時間、桌面三組合併）
 
-## 目標與分支
-- 目標：在既有小工具加五種可用圖片選的風格，既有預設值與已存設定不變。
-- 分支：`exp/island-media`；最後一個 commit：`e3be68e`（之後若有修正，以 `git log` 為準）。
+## 在哪裡
+- 分支 `exp/island`，已併入 integrate-next 的 0f5f051a。推送由主控處理。
+- 0f5f051a 之後才進 integrate-next 的家庭小工具還沒有合併；重疊在 CHANGELOG、`main.rs` 與 `registry.rs`。
 
-## 已寫完的程式
-- 四環 `chart_style=rings4`：`widgets/widget-system-monitor/src/modes/overview/four.rs`
-- 唱片、歌詞、頻譜 `display_style=vinyl / lyrics / spectrum`：`widgets/widget-media/src/modes/now_playing/live.rs`、`lyrics.rs`
-- 網路品質 `network_display_style=quality`：`widgets/widget-io-network/src/modes/network/quality.rs`
-- 畫圖：`crates/deskkit-render/src/live_art.rs`、`painter/live_paint.rs`；記憶體圖片解碼在 `photo_decode.rs`
-- 資料：`crates/deskkit-telemetry/src/media_live.rs`（位置、封面）、`spectrum.rs`（聲音分析）、`gateway_ping.rs`（路由器）
-- 宿主：`crates/deskkit-app/src/media_host.rs`、`media_host/lyrics.rs`、`net_quality.rs`
-- Manifest 新增 `permissions.telemetry_when`（設定符合才採集）與宿主權限 `media.lyrics`；沒有改 `wit/widget.wit`。
+## 有什麼
+- 媒體：唱片、歌詞（本機 .lrc）、頻譜，進度條可以拖曳。系統：四環。網路：網路品質（只測到路由器）。
+- 時間組：刻度數字、方形錶面、簡約指針、大數字、各地錶面、直排農曆、一年點陣、月相、日出日落。
+- 桌面組：便條紙、快速控制（新套件）；啟動器的資料夾與海報。
+- 既有預設值與已存設定不變。沒有改 `wit/widget.wit`。
+- 解除安裝要清除的內容登記在 `crates/deskkit-common/src/widget_data.rs`。
 
 ## 已通過的檢查
-- 只有編譯：主程式（除錯版）與三個小工具的 WASM 都編得過。
+- fmt、clippy（`-D warnings`）、整個工作區的測試；唯一失敗的一項（官方名稱清單）修好後只重跑了 `wgt` 與主程式。
+- 嚴格版面稽核：15 個套件、24304 個版面，跑版 0、偏緊 0（含 Consolas、Georgia 與高對比）。
+- 全透明卡片字色：479 段文字 × 4 張桌布 × 深淺，沒有任何一段變得比較難讀；既有卡片的字色也沒有改變。
+- 成本（離屏、發行版，每一格）：
+  - 唱片每秒 4 格：毛玻璃 0.4–0.8 ms，全透明 2.6–7.6 ms。
+  - 頻譜每秒約 12 格：毛玻璃 0.4–0.9 ms，全透明 2.7–10.3 ms；聲音分析每次約 0.1 ms。
+  - 沒有播放、看不到或省電模式時都不醒來（以單元測試確認，不是實機量測）。
 
-## 還沒跑的檢查
-- 所有單元測試、clippy、嚴格版面稽核（0 broken、0 tight）、局部重畫逐像素比較、耗電量測。
-- 沒有在真正的桌面上開過；沒有實際讀取聲音、沒有實際測試網路、沒有用真正的播放器試過封面與歌詞。
+## 沒有全部通過
+- 局部重畫逐像素比較：1911 張卡片裡有 15 步差 2 階（容許 1 階、滿分 255），都是全透明卡片在 125% 或 150% 倍率：
+  快速控制 4 步、電力 5 步、天氣 6 步。沒有查是不是合併前就有。
 
-## 已知限制與需要決定的事
-1. 唱片每 0.25 秒轉一格、只重畫那一塊，不是合成器旋轉；要不要改成順滑轉動，需先在實機比較耗電。
-2. 歌詞不上網找（會送出聆聽紀錄，也有著作權問題）；Big5 編碼的 `.lrc` 讀不懂，會當作找不到。
-3. 網路品質只量到路由器，不量網際網路；要不要加對外目標由使用者決定。有些路由器不回應，卡片會寫「沒有回應」。
-4. 沒有顯示卡讀數時四環只畫三個，不用電池或溫度代替。
-5. 分支 `p12-media-seek` 會讓進度條可以拖曳；本分支都用共用的 `progress_bar()`、`timeline()`，合併後要重看 `4×4` 的高度。
+## 還沒做
+- 真正的桌面、播放中的音樂、聲音讀取、路由器量測。
+- 快速控制的 Wi-Fi、藍牙、HDR、亮度與音量切換。
+- 歌詞換行那一次重畫的成本（量測情境沒有換行）。
 
-## 下一步
-在這個分支的工作目錄執行：
-```
-cargo test -p widget-media -p widget-io-network -p widget-system-monitor -j 2
-cargo test -p deskkit-common -p deskkit-render -p deskkit-telemetry -p deskkit-app -j 2
-cargo clippy -p deskkit-app -p deskkit-telemetry -p deskkit-render -p deskkit-common -p widget-media -p widget-io-network -p widget-system-monitor --all-targets -j 2 -- -D warnings
-```
-再打包三個小工具，用 `deskkit-app --audit-layout 目錄 --audit-strict --packages-dir … --trust-store …` 稽核。
-看圖：在輸出目錄放 `cards.txt`，每行 `套件 | 設定=值; 設定=值 | 尺寸`（尺寸如 `Medium4x2`），執行 `deskkit-app --render-glass 目錄 桌布`。
-全部通過並由使用者看過圖後，才把 `wip:` 的內容整理成正式 commit。
+## 待決定
+- 頻譜在全透明 `6×4` 約佔一個核心的 12%：接受、降低格數，或只在小尺寸提供。
+- 不提供線上歌詞；.lrc 不支援 Big5。唱片每 250 毫秒轉一格。網路品質每 30 秒量一次路由器。
+- 時間組：上午下午的寫法、「簡約指針」與「只有指針」是否都留、一年點陣用週或月。
+- 桌面組：資料夾自動分組、便條紙顏色、輸入框一次一行。

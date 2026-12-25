@@ -24,6 +24,7 @@ deskkit-render.workspace = true
 deskkit-runtime = { workspace = true, default-features = false }
 deskkit-telemetry.workspace = true
 deskkit-connect.workspace = true
+deskkit-home.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

@@ -5,6 +5,7 @@
 
 mod large;
 pub(crate) mod reminders;
+mod vertical;
 
 use deskkit_sdk::time::{
     HOST_TZ_NEXT_CONFIG_KEY, LocalDateTime, civil_from_days, config_pairs, days_from_civil,
@@ -78,6 +79,8 @@ enum Style {
     AppleSplit,
     MonthGrid,
     LunarFocus,
+    /// 國曆大字與直排農曆
+    LunarVertical,
 }
 
 /// 行程區的版面預算（寬度單位為百分之一 em，見 [`fit`]）。
@@ -256,6 +259,7 @@ impl Calendar {
                     self.style = match value {
                         "month_grid" => Style::MonthGrid,
                         "lunar_focus" => Style::LunarFocus,
+                        "lunar_vertical" => Style::LunarVertical,
                         _ => Style::AppleSplit,
                     };
                 }
@@ -415,12 +419,16 @@ impl Calendar {
         self.style = match self.style {
             Style::AppleSplit => Style::MonthGrid,
             Style::MonthGrid => Style::LunarFocus,
-            Style::LunarFocus => Style::AppleSplit,
+            Style::LunarFocus => Style::LunarVertical,
+            Style::LunarVertical => Style::AppleSplit,
         };
     }
 
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let today = Today::at(env);
+        if self.style == Style::LunarVertical {
+            return self.render_vertical(size, &today);
+        }
         match size {
             WidgetSize::Narrow1x2 => self.render_narrow(&today),
             WidgetSize::Short2x1 => self.render_short(&today),
@@ -733,7 +741,7 @@ impl Calendar {
                 children.push(self.quiet_caption(year_month(today)));
                 card(0.0, children)
             }
-            Style::AppleSplit => {
+            Style::AppleSplit | Style::LunarVertical => {
                 let next = self
                     .small_next_event(today)
                     .or_else(|| self.sign_in_hint(today))
@@ -779,7 +787,7 @@ impl Calendar {
                     ],
                 )
             }
-            Style::AppleSplit => {
+            Style::AppleSplit | Style::LunarVertical => {
                 let mut left = vec![self.weekday_header(today), day_node(today, 44.0)];
                 // 這一欄很窄：較長的提示不畫色條才放得下
                 left.extend(self.sign_in_hint(today).map(|hint| {
@@ -1125,7 +1133,7 @@ impl Calendar {
                 children.extend(events);
                 card(CARD_GAP_COMPACT_DIP, children)
             }
-            Style::AppleSplit => {
+            Style::AppleSplit | Style::LunarVertical => {
                 let events = rows(4);
                 let many = events.len() > 2;
                 let mut children = vec![

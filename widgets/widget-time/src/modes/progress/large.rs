@@ -18,7 +18,7 @@ impl Progress {
     }
 
     /// `已過 68% · 還剩 8 天` 的細條。
-    fn detailed_bar(scope: Scope, progress: ScopeProgress) -> UiNode {
+    pub(super) fn detailed_bar(scope: Scope, progress: ScopeProgress) -> UiNode {
         UiNode::ProgressBar {
             label: scope.label().to_string(),
             ratio: progress.ratio(),
@@ -76,7 +76,7 @@ impl Progress {
     }
 
     /// 今天在各範圍裡的位置。
-    fn facts(now: &LocalDateTime) -> Vec<(&'static str, String)> {
+    pub(super) fn facts(now: &LocalDateTime) -> Vec<(&'static str, String)> {
         // 到今年結束的天數，含今天
         let next_year = days_from_civil(now.year + 1, 1, 1);
         let left = next_year - now.epoch_day;

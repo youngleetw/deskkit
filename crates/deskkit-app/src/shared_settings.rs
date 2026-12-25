@@ -12,7 +12,7 @@ use deskkit_telemetry::{TelemetryWorker, WirelessPolicy};
 
 const POWER_PACKAGE: &str = "com.deskkit.power";
 /// 前綴必須是 `SHARED_FIELD_PREFIX`。
-const TRY_UNVERIFIED: &str = "host:try_unverified_batteries";
+const TRY_UNVERIFIED: &str = deskkit_render::TRY_UNVERIFIED_KEY;
 const PHONE_LINK: &str = "host:phone_link_battery";
 
 /// 目前設定對應的讀取方式。
@@ -23,7 +23,7 @@ pub const fn policy(persisted: &PersistedLayout) -> WirelessPolicy {
     }
 }
 
-fn switch(key: &str, label: &str, description: &str) -> WidgetConfigField {
+fn switch(key: &str, label: &str, description: &str, tier: ConfigTier) -> WidgetConfigField {
     WidgetConfigField {
         key: key.to_string(),
         label: label.to_string(),
@@ -37,7 +37,7 @@ fn switch(key: &str, label: &str, description: &str) -> WidgetConfigField {
         step: None,
         visible_when: None,
         group: String::new(),
-        tier: ConfigTier::Advanced,
+        tier,
         presentation: None,
         list: None,
         menu: false,
@@ -45,21 +45,31 @@ fn switch(key: &str, label: &str, description: &str) -> WidgetConfigField {
     }
 }
 
-/// 在裝置電量的設定頁加上這項設定。
+/// 加在裝置電量設定頁的設定。
+fn fields() -> [WidgetConfigField; 2] {
+    [
+        switch(
+            TRY_UNVERIFIED,
+            "嘗試讀取未實測的裝置",
+            "適用於所有裝置電量小工具。只送出讀取電量的指令，但這些型號還沒有人實測。",
+            // 沒有打開時認得的裝置也不顯示：要看得到，不收在「進階設定」
+            ConfigTier::Basic,
+        ),
+        switch(
+            PHONE_LINK,
+            "顯示手機電量",
+            "會讀取「手機連結」的一個本機檔案，只取手機名稱與電量。中文版還沒有實際確認過，讀不到時就不顯示。",
+            ConfigTier::Advanced,
+        ),
+    ]
+}
+
+/// 在裝置電量的設定頁加上這些設定。
 pub fn add_to(entry: &mut ManagerWidgetEntry, persisted: &PersistedLayout) {
     if entry.manifest.widget.id != POWER_PACKAGE {
         return;
     }
-    entry.manifest.config.push(switch(
-        TRY_UNVERIFIED,
-        "嘗試讀取未實測的裝置",
-        "適用於所有裝置電量小工具。只送出讀取電量的指令，但這些型號還沒有人實測。",
-    ));
-    entry.manifest.config.push(switch(
-        PHONE_LINK,
-        "顯示手機電量",
-        "會讀取「手機連結」的一個本機檔案，只取手機名稱與電量。中文版還沒有實際確認過，讀不到時就不顯示。",
-    ));
+    entry.manifest.config.extend(fields());
     entry.config_values.insert(
         PHONE_LINK.to_string(),
         persisted.phone_link_battery.to_string(),
@@ -100,6 +110,14 @@ fn take_change(shared: &BTreeMap<String, String>, persisted: &mut PersistedLayou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 開關直接列在設定頁，不收在「進階設定」。
+    #[test]
+    fn the_switch_is_not_hidden_among_the_advanced_settings() {
+        let tiers = fields().map(|f| (f.key, f.tier));
+        assert_eq!(tiers[0], (TRY_UNVERIFIED.to_string(), ConfigTier::Basic));
+        assert_eq!(tiers[1], (PHONE_LINK.to_string(), ConfigTier::Advanced));
+    }
 
     #[test]
     fn only_a_changed_value_is_applied() {

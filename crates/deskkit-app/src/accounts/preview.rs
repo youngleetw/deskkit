@@ -8,8 +8,8 @@ use deskkit_common::package::PackageRegistry;
 use deskkit_render::{
     HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountState, ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput,
-    ManagerPreviewAccounts, ManagerPreviewOverlay, SharedGpuDevice,
-    render_manager_preview_png_with,
+    ManagerLocalSource, ManagerPreviewAccounts, ManagerPreviewOverlay, ManagerSignInWait,
+    SharedGpuDevice, render_manager_preview_png_with,
 };
 
 use super::{account_services, group};
@@ -47,6 +47,10 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                 service: (*service).to_string(),
                 state: *state,
                 code: None,
+                wait: None,
+                detail: None,
+                local: false,
+                signed_in: false,
                 unsaved: 0,
             })
             .collect(),
@@ -63,6 +67,13 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                     .collect(),
             })
             .collect(),
+        local: [("gemini", "agy"), ("claude", "Claude Code")]
+            .map(|(service, program)| ManagerLocalSource {
+                service: service.to_string(),
+                program: program.to_string(),
+                found: true,
+            })
+            .to_vec(),
         feed_names: vec![(
             deskkit_common::ics_sources::fingerprint(NAMED_FEED),
             "家庭行事曆".to_string(),
@@ -71,9 +82,26 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
     }
 }
 
+/// 等待瀏覽器的帳號目前的情況。
+fn set_wait(view: &mut ManagerAccountsView, wait: ManagerSignInWait) {
+    for status in &mut view.statuses {
+        if status.state == ManagerAccountState::WaitingBrowser {
+            status.wait = Some(wait);
+        }
+    }
+}
+
+/// 帳號名稱下方的說明。
+fn set_detail(view: &mut ManagerAccountsView, service: &str, text: &str, local: bool) {
+    for status in view.statuses.iter_mut().filter(|s| s.service == service) {
+        status.detail = Some(text.to_string());
+        status.local = local;
+    }
+}
+
 #[allow(clippy::too_many_lines)] // 每張預覽一段資料
 fn shots() -> Vec<AccountShot> {
-    use ManagerAccountState::{Failed, Linked, NeedsSignIn, WaitingBrowser};
+    use ManagerAccountState::{Failed, Linked, NeedsSignIn, NoUsage, ReadingUsage, WaitingBrowser};
     let shot = |package, name, view: ManagerAccountsView| AccountShot {
         package,
         name,
@@ -120,7 +148,20 @@ fn shots() -> Vec<AccountShot> {
     ] {
         let mut v = view(package, states);
         v.signing_in = vec![package.to_string()];
+        if package == AI {
+            set_wait(&mut v, ManagerSignInWait::Fresh);
+        }
         out.push(shot(package, name, v));
+    }
+    // 等了一分鐘，或登入頁回報錯誤
+    for (name, wait) in [
+        ("ai_waiting_slow", ManagerSignInWait::Slow),
+        ("ai_waiting_error", ManagerSignInWait::PageError),
+    ] {
+        let mut v = view(AI, &[("codex", Linked), ("gemini", WaitingBrowser)]);
+        v.signing_in = vec![AI.to_string()];
+        set_wait(&mut v, wait);
+        out.push(shot(AI, name, v));
     }
     // 要在瀏覽器輸入或核對代碼的登入
     for (name, service, prefilled) in [
@@ -137,6 +178,7 @@ fn shots() -> Vec<AccountShot> {
                 });
             }
         }
+        set_wait(&mut code, ManagerSignInWait::Slow);
         out.push(shot(AI, name, code));
     }
     // 更新失敗與需要重新登入；下方是上一次登入失敗的原因
@@ -144,7 +186,7 @@ fn shots() -> Vec<AccountShot> {
     ai_failed.notice = Some(notice(
         AI,
         "gemini",
-        "Google Antigravity：登入沒有完成，請再試一次",
+        "Google Antigravity：太久沒有收到登入結果，請重新登入",
     ));
     let mut time_failed = view(
         TIME,
@@ -171,6 +213,35 @@ fn shots() -> Vec<AccountShot> {
         "Claude：服務拒絕了 DeskKit 的連線，無法更新",
     ));
     out.push(shot(AI, "ai_refused", ai_refused));
+    // 登入成功：正在取得用量，以及服務不給用量
+    let reading = view(AI, &[("codex", Linked), ("gemini", ReadingUsage)]);
+    out.push(shot(AI, "ai_reading", reading));
+    let mut no_usage = view(AI, &[("codex", Linked), ("gemini", NoUsage)]);
+    set_detail(
+        &mut no_usage,
+        "gemini",
+        "服務說要求太頻繁，稍後會再試",
+        false,
+    );
+    out.push(shot(AI, "ai_no_usage", no_usage.clone()));
+    // 同一個情況，但這台電腦上沒有官方程式：說明原因
+    let mut no_program = no_usage.clone();
+    no_program.local.clear();
+    out.push(shot(AI, "ai_no_usage_no_program", no_program));
+    // 從官方程式讀取：正常、還沒登入、第一次讀取
+    let agy = "使用這台電腦上的 agy";
+    let mut local = view(AI, &[("claude", Failed), ("gemini", Linked)]);
+    set_detail(&mut local, "gemini", agy, true);
+    let sign_in = "Claude Code 還沒登入，請在終端機執行 claude 登入";
+    set_detail(&mut local, "claude", sign_in, true);
+    out.push(shot(AI, "ai_local", local.clone()));
+    let mut local_first = view(AI, &[("gemini", ReadingUsage)]);
+    set_detail(&mut local_first, "gemini", agy, true);
+    out.push(shot(AI, "ai_local_reading", local_first));
+    let mut missing = view("", &[]);
+    for source in &mut missing.local {
+        source.found = source.service != "gemini";
+    }
     out.push(AccountShot {
         config: FEEDS,
         ..shot(TIME, "time_failed", time_failed)
@@ -210,6 +281,9 @@ fn shots() -> Vec<AccountShot> {
         (AI, "ai_menu_expired", ai_failed, "claude"),
         (AI, "ai_add", ai_some.clone(), "add"),
         (AI, "ai_add_none", view("", &[]), "add"),
+        (AI, "ai_add_missing", missing, "add"),
+        (AI, "ai_menu_local", local, "gemini"),
+        (AI, "ai_menu_switch", no_usage, "gemini"),
         (TIME, "time_menu", time_some, "calendar_google"),
         (TIME, "time_add", view("", &[]), "add"),
         (FOCUS, "focus_menu", focus_some.clone(), "todo_apple"),
@@ -303,7 +377,9 @@ pub fn render_previews(
                     .iter()
                     .filter_map(|s| match s.state {
                         ManagerAccountState::Linked => Some((s.service.as_str(), true)),
-                        ManagerAccountState::Failed => Some((s.service.as_str(), false)),
+                        ManagerAccountState::Failed | ManagerAccountState::NoUsage => {
+                            Some((s.service.as_str(), false))
+                        }
                         _ => None,
                     })
                     .collect();

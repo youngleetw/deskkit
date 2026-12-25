@@ -68,6 +68,16 @@ value = "metrics"
 label = "詳細數值"
 picture = "weather_details"
 
+[[config.options]]
+value = "sun_arc"
+label = "日出日落"
+picture = "sun_curve"
+
+[[config.options]]
+value = "moon_real"
+label = "月相"
+picture = "moon_disc"
+
 [[config]]
 key = "show_details"
 label = "顯示體感、濕度與風速"

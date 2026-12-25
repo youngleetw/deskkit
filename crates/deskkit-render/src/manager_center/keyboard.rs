@@ -176,6 +176,7 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 處理一個按鍵；有處理時回傳 `true`。
+    #[allow(clippy::too_many_lines)]
     pub(super) fn handle_nav_key(&mut self, hwnd: HWND, key: NavKey, repeat: bool) -> bool {
         if self.handle_menu_key(hwnd, key, repeat) {
             return true;
@@ -200,7 +201,10 @@ impl WindowRuntime<'_, '_> {
                     // 匯入工作表：Esc = 取消
                     self.close_import_sheet(super::ManagerImportChoice::Cancel);
                     self.after_input(hwnd);
-                } else if self.escape_accounts(hwnd) || self.escape_list(hwnd) {
+                } else if self.escape_accounts(hwnd)
+                    || self.escape_home(hwnd)
+                    || self.escape_list(hwnd)
+                {
                     self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);

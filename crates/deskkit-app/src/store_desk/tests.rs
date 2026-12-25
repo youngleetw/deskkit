@@ -71,6 +71,7 @@ fn request(widget_id: &str) -> ManagerThumbnailRequest {
         may_defer: false,
         deferred: false,
         pending: false,
+        preparing: false,
         on_gpu: false,
     }
 }

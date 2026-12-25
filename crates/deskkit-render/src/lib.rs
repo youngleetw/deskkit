@@ -12,24 +12,30 @@ pub(crate) mod focus;
 mod glass;
 pub(crate) mod icons;
 pub(crate) mod icons_actions;
+pub(crate) mod icons_home;
 pub(crate) mod icons_metrics;
 pub(crate) mod icons_services;
 pub(crate) mod icons_time;
 pub(crate) mod icons_weather;
 mod ink_rows;
 pub mod layout;
+pub mod live_art;
 pub mod manager_center;
+mod moon_bake;
 mod option_art;
 pub mod painter;
+pub mod panel;
 pub mod photo;
 pub mod photo_decode;
 pub mod photo_exif;
+mod scene_art;
 pub mod stack_dots;
 pub mod theme;
 pub mod toast;
 mod toast_crop;
 pub mod toast_gesture;
 pub mod typography;
+mod vinyl_bake;
 pub mod wallpaper;
 
 use std::borrow::Cow;
@@ -49,26 +55,29 @@ pub use manager_center::bench::{
 };
 pub use manager_center::{
     AutostartView, COMMUNITY_ID_PREFIX, CommunityCard, CommunityCommand, CommunityFact,
-    CommunityState, CommunityWidget, HighContrastPalette, LauncherSheet, MANAGER_FIRST_WIDGET_TAB,
-    MANAGER_FOCUS_APPEARANCE, MANAGER_FOCUS_SCENES, MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY,
-    MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME, ManagerAccountAction, ManagerAccountCommand,
-    ManagerAccountNotice, ManagerAccountOffers, ManagerAccountPage, ManagerAccountState,
-    ManagerAccountStatus, ManagerAccountsView, ManagerActionTrigger, ManagerAvailableWidget,
-    ManagerCenterInput, ManagerCenterResult, ManagerCommunity, ManagerConsentView,
-    ManagerDesktopRequest, ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView,
-    ManagerHostCallbacks, ManagerHostEvent, ManagerImportChoice, ManagerImportPrompt,
-    ManagerInstanceAdd, ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView,
-    ManagerPreviewAccounts, ManagerPreviewFocus, ManagerPreviewList, ManagerPreviewOverlay,
-    ManagerPreviewSection, ManagerPreviewThumbnail, ManagerRecoveryNotice, ManagerSceneCommand,
-    ManagerSceneMessage, ManagerSceneRow, ManagerScenesView, ManagerStackEdit, ManagerStackMember,
+    CommunityState, CommunityWidget, HighContrastPalette, HomeToken, LauncherSheet,
+    MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_FOCUS_SCENES,
+    MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
+    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
+    ManagerActionTrigger, ManagerAvailableWidget, ManagerCenterInput, ManagerCenterResult,
+    ManagerCommunity, ManagerConsentView, ManagerDesktopRequest, ManagerDragCancel,
+    ManagerDragInput, ManagerDragStart, ManagerDragView, ManagerHomeCommand, ManagerHomeDevice,
+    ManagerHomeFound, ManagerHomeScan, ManagerHomeScene, ManagerHomeState, ManagerHomeTask,
+    ManagerHomeView, ManagerHostCallbacks, ManagerHostEvent, ManagerImportChoice,
+    ManagerImportPrompt, ManagerInstanceAdd, ManagerLocalSource, ManagerNotifyRow,
+    ManagerNotifySystem, ManagerNotifyView, ManagerPreviewAccounts, ManagerPreviewFocus,
+    ManagerPreviewHome, ManagerPreviewList, ManagerPreviewOverlay, ManagerPreviewSection,
+    ManagerPreviewThumbnail, ManagerRecoveryNotice, ManagerSceneCommand, ManagerSceneMessage,
+    ManagerSceneRow, ManagerScenesView, ManagerSignInWait, ManagerStackEdit, ManagerStackMember,
     ManagerStackNotice, ManagerStackNoticeKind, ManagerStackUndo, ManagerStackView,
     ManagerStacksUpdate, ManagerTaskStatus, ManagerTextScaleLayout, ManagerThumbnail,
     ManagerThumbnailRequest, ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity,
     ManagerUpdateCommand, ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView,
     ManagerWidgetEntry, ManagerWidgetUpdate, OpenSheet, SHARED_FIELD_PREFIX, SheetPoll,
-    SheetRequest, UNDO_REMOVAL_WINDOW, manager_instance_labels, manager_instance_mode,
-    manager_instance_name, manager_text_scale_layout, manager_thumbnail_requests, open_sheet,
-    render_manager_preview_png_with, show_manager_center,
+    SheetRequest, TRY_UNVERIFIED_KEY, UNDO_REMOVAL_WINDOW, manager_instance_labels,
+    manager_instance_mode, manager_instance_name, manager_text_scale_layout,
+    manager_thumbnail_requests, open_sheet, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{
     BenchSurface, Drawn, GpuImage, OffscreenRenderer, PaintResourceCache, ToastDrawCache,
@@ -132,6 +141,8 @@ pub struct RenderPacket<'a> {
     pub tile_images: Option<std::sync::Arc<TileImages>>,
     /// 宿主提供給 `photo:` 圖片的照片（相簿）；`None` 時照片的位置畫中性底色
     pub photos: Option<std::sync::Arc<photo::PhotoSet>>,
+    /// 正在播放的專輯封面，給 `vinyl` 與 `cover` 圖形；`None` 時畫音符
+    pub cover: Option<std::sync::Arc<photo::PhotoImage>>,
     /// 滑鼠停在這張卡片上的進度（`0.0..=1.0`）：`:hover` 按鈕的不透明度
     pub card_hover: f32,
 }
@@ -274,6 +285,7 @@ impl RenderPacket<'_> {
             font_family: None,
             tile_images: None,
             photos: None,
+            cover: None,
             card_hover: 0.0,
         }
     }

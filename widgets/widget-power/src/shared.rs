@@ -306,6 +306,8 @@ pub struct PowerData {
     pub show_protocol: bool,
     /// 等待首筆資料的計時
     wait: DataWait,
+    /// 認得、等著使用者開啟讀取的裝置有幾個（宿主提供）
+    pub waiting: u32,
     /// 「立即更新」按鈕
     pub refresh: Refresh,
     /// 小工具自己記下的電量紀錄
@@ -320,6 +322,7 @@ impl Default for PowerData {
             low_battery_warn: 15,
             show_protocol: false,
             wait: DataWait::default(),
+            waiting: 0,
             refresh: Refresh::new("refresh", REFRESH_GAP_MS),
             history: History::default(),
         }
@@ -529,11 +532,8 @@ impl PowerData {
     pub fn parts_row(&self, dev: &Device) -> Option<UiNode> {
         let parts = dev.parts?;
         let cell = |part: &Part| {
-            let mut value = vec![number(
-                part.text(),
-                FONT_BODY_MIN_DIP,
-                self.part_color(dev, part),
-            )];
+            let color = self.part_color(dev, part);
+            let mut value = vec![part_number(part, FONT_BODY_MIN_DIP, color)];
             if part.charging {
                 value.push(bolt(FONT_SECONDARY_MIN_DIP));
             }
@@ -951,17 +951,22 @@ impl Card {
     }
 }
 
+/// 開啟設定頁的動作。
+pub const SETTINGS_ACTION: &str = "open_settings";
+
 /// 沒有電量可顯示時的說明。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Notice {
     /// 主文字
     pub headline: String,
     /// `1x2` 用的短句（一行四個字以內）
-    pub short: &'static [&'static str],
+    pub short: Vec<String>,
     /// 說明；每段一行，2×2 放不下時省略
     pub details: &'static [&'static str],
     /// 標題；`None` 為小工具的名稱
     pub title: Option<String>,
+    /// 點了說明文字就開啟設定頁
+    pub opens_settings: bool,
 }
 
 impl Notice {
@@ -969,31 +974,80 @@ impl Notice {
     pub fn loading(data: &PowerData) -> Self {
         Self {
             headline: data.waiting_label().to_string(),
-            short: &[],
-            details: &[],
-            title: None,
+            ..Self::default()
+        }
+    }
+
+    /// 固定的說明；`short` 與 `details` 見各欄位。
+    pub fn plain(headline: &str, short: &[&str], details: &'static [&'static str]) -> Self {
+        Self {
+            headline: headline.to_string(),
+            short: short.iter().map(ToString::to_string).collect(),
+            details,
+            ..Self::default()
         }
     }
 
     /// 沒有電池也沒有無線裝置（例如桌機）。
-    pub fn no_devices() -> Self {
+    /// 有認得、等著開啟讀取的裝置時改說有幾個，點了就開啟設定頁。
+    pub fn no_devices(data: &PowerData) -> Self {
+        let count = data.waiting;
+        if count == 0 {
+            return Self::plain(
+                "沒有可顯示的裝置",
+                &["沒有可顯", "示的裝置"],
+                &["連接藍牙或無線裝置", "後會顯示電量"],
+            );
+        }
         Self {
-            headline: "沒有可顯示的裝置".to_string(),
-            short: &["沒有可顯", "示的裝置"],
-            details: &["連接藍牙或無線裝置", "後會顯示電量"],
-            title: None,
+            headline: format!("有 {count} 個裝置可以開啟讀取"),
+            short: vec![format!("{count} 個裝置"), "可以讀取".to_string()],
+            details: &["點這裡開啟設定"],
+            opens_settings: true,
+            ..Self::default()
+        }
+    }
+
+    /// 排成幾行的主文字；`width_dip` 放不下時換行。
+    fn headline_lines(&self, size: f32, width_dip: f32) -> Vec<String> {
+        match self.headline.split_once("可以") {
+            // 在詞的中間換行很難讀：固定斷在「可以」之前
+            Some((count, rest)) if self.opens_settings => {
+                vec![count.to_string(), format!("可以{rest}")]
+            }
+            _ => wrap_name_anywhere(&self.headline, size, width_dip),
+        }
+    }
+
+    /// 說明文字；有設定可以開啟時整塊都能點。
+    fn tappable(&self, lines: UiNode) -> UiNode {
+        if self.opens_settings {
+            lines.clickable(SETTINGS_ACTION)
+        } else {
+            lines
         }
     }
 
     /// 與有資料時相同的骨架：標題、空的圓環與說明，沒有任何數值。
     pub fn card(self, data: &PowerData, size: WidgetSize) -> Card {
         let lines = |align: &str, headline_dip: f32| {
-            let mut lines = vec![label(
-                format!("{align}{}", self.headline),
-                headline_dip,
-                500,
-                SemanticColor::Secondary,
-            )];
+            // 4×2 的說明只有半張卡片寬：能開啟設定的那句分成兩行才放得下
+            let headline = if size == WidgetSize::Medium4x2 && self.opens_settings {
+                self.headline_lines(headline_dip, MEDIUM_INFO_DIP)
+            } else {
+                vec![self.headline.clone()]
+            };
+            let mut lines: Vec<UiNode> = headline
+                .iter()
+                .map(|line| {
+                    label(
+                        format!("{align}{line}"),
+                        headline_dip,
+                        500,
+                        SemanticColor::Secondary,
+                    )
+                })
+                .collect();
             if size != WidgetSize::Small2x2 && !size.is_slim() {
                 lines.extend(self.details.iter().map(|line| {
                     label(
@@ -1013,15 +1067,23 @@ impl Notice {
                     self.heading(),
                     size.content_dimensions().0,
                 ))
-                .rings(row(0.0, vec![empty_ring()]), 86.0)
-                .fixed(column(0.0, lines("[center]", FONT_BODY_MIN_DIP))),
+                .rings(
+                    row(0.0, vec![empty_ring()]),
+                    if self.opens_settings { 68.0 } else { 86.0 },
+                )
+                .fixed(self.tappable(if self.opens_settings {
+                    let lines = self.headline_lines(FONT_BODY_MIN_DIP, 128.0);
+                    notice_lines(&lines, "[center]", FONT_BODY_MIN_DIP)
+                } else {
+                    column(0.0, lines("[center]", FONT_BODY_MIN_DIP))
+                })),
             WidgetSize::Narrow1x2 => self.narrow_card(),
             WidgetSize::Short2x1 => self.short_card(),
             WidgetSize::Tall2x4 => self.tall_card(data),
             WidgetSize::Medium4x2 => beside_ring(
                 empty_ring(),
                 vec![refresh_header(data, self.heading(), MEDIUM_INFO_DIP)],
-                lines("", 15.0),
+                vec![self.tappable(column(2.0, lines("", 15.0)))],
             ),
             // 圓環不隨卡片放大：沒有資料時整組置中
             WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => Card::new(CARD_GAP_TIGHT_DIP)
@@ -1033,7 +1095,7 @@ impl Notice {
                 .space(60.0)
                 .rings(row(0.0, vec![empty_ring()]), 96.0)
                 .space(4.0)
-                .fixed(column(2.0, lines("[center]", 15.0)))
+                .fixed(self.tappable(column(2.0, lines("[center]", 15.0))))
                 .space(70.0),
         }
     }
@@ -1047,12 +1109,12 @@ impl Notice {
         let short = if self.short.is_empty() {
             wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 52.0)
         } else {
-            self.short.iter().map(ToString::to_string).collect()
+            self.short.clone()
         };
         Card::slim(CARD_GAP_TIGHT_DIP)
             .space(1.0)
             .fixed(row(0.0, vec![empty_ring().with_width(SLIM_RING_DIP)]))
-            .fixed(notice_lines(&short, "[center]", FONT_SECONDARY_MIN_DIP))
+            .fixed(self.tappable(notice_lines(&short, "[center]", FONT_SECONDARY_MIN_DIP)))
             .space(1.0)
     }
 
@@ -1060,7 +1122,7 @@ impl Notice {
         let lines = if self.short.is_empty() {
             wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0)
         } else {
-            self.short.iter().map(ToString::to_string).collect()
+            self.short.clone()
         };
         Card::slim(0.0)
             .space(1.0)
@@ -1068,14 +1130,15 @@ impl Notice {
                 10.0,
                 vec![
                     empty_ring().with_width(44.0),
-                    notice_lines(&lines, "", FONT_SECONDARY_MIN_DIP).with_flex_share(1.0),
+                    self.tappable(notice_lines(&lines, "", FONT_SECONDARY_MIN_DIP))
+                        .with_flex_share(1.0),
                 ],
             ))
             .space(1.0)
     }
 
     fn tall_card(&self, data: &PowerData) -> Card {
-        let headline = wrap_name_anywhere(&self.headline, FONT_BODY_MIN_DIP, 128.0);
+        let headline = self.headline_lines(FONT_BODY_MIN_DIP, 128.0);
         let details = self.details.iter().map(|line| {
             label(
                 format!("[center]{line}"),
@@ -1089,12 +1152,14 @@ impl Notice {
             .space(24.0)
             .rings(row(0.0, vec![empty_ring()]), 128.0)
             .space(8.0)
-            .fixed(column(
-                2.0,
-                std::iter::once(notice_lines(&headline, "[center]", FONT_BODY_MIN_DIP))
-                    .chain(details)
-                    .collect(),
-            ))
+            .fixed(
+                self.tappable(column(
+                    2.0,
+                    std::iter::once(notice_lines(&headline, "[center]", FONT_BODY_MIN_DIP))
+                        .chain(details)
+                        .collect(),
+                )),
+            )
             .space(40.0)
     }
 }

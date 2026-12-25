@@ -4,12 +4,15 @@
 
 pub mod audio_mixer;
 pub mod collectors;
+pub mod gateway_ping;
 pub mod hub;
 mod media_clock;
+pub mod media_live;
 pub mod media_smtc;
 mod media_watch;
 pub mod pace;
 mod perf_collectors;
+pub mod spectrum;
 mod volume_watch;
 pub mod weather_client;
 pub mod wireless;
@@ -27,10 +30,15 @@ pub use collectors::{
 };
 /// 使用者對無線電量採集的選擇。
 pub use deskkit_battery::Policy as WirelessPolicy;
+/// 認得的裝置沒有讀數的原因，以及不認得的裝置。
+pub use deskkit_battery::{Unread, Why, registry::Unknown};
 pub use deskkit_common::RingBuffer;
 pub use hub::{ChannelSet, SECOND_SAMPLE_MS, TelemetryChannel, TelemetryHub, TelemetryProvider};
 pub use media_smtc::{MediaControlCommand, control_media_playback};
 pub use media_watch::send_media_command;
 pub use weather_client::{DailyForecastItem, WeatherLiveState, fetch_live_weather_state};
-pub use wireless::{WirelessCollector, is_from_phone_link, last_wireless_batteries};
+pub use wireless::{
+    WirelessCollector, WirelessNotes, is_from_phone_link, last_wireless_batteries,
+    read_unknown_devices, wireless_notes,
+};
 pub use worker::{PowerReadings, TelemetryWorker, TelemetryWorkerConfig, WM_APP_TELEMETRY};
