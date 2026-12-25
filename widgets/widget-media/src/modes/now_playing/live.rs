@@ -148,7 +148,7 @@ impl NowPlayingMode {
             WidgetSize::Small2x2 => card(
                 0.0,
                 vec![
-                    centered(Self::disc(74)),
+                    centered(Self::disc(70)),
                     UiNode::Spacer,
                     self.title_block(width, &[14.0, FONT_BODY_MIN_DIP], 1, true),
                     UiNode::Spacer,
