@@ -163,13 +163,20 @@ fn google_due(item: &serde_json::Value) -> Option<String> {
     compact_date(item.get("due")?.as_str()?)
 }
 
-/// Microsoft To Do 的到期日：以所選日期當地零時的 UTC 時刻表示，要換回本機的日期。
+/// Microsoft To Do 的到期日：以所選日期零時的 UTC 時刻表示，但零時是設定那天所在的時區，不一定是
+/// 這台電腦現在的時區。時區介於 -12 到 +14 小時：UTC 10 點以前只可能是當天的零時，12 點以後只可能是
+/// 隔天的零時；兩者都可能的 10 到 12 點才看這台電腦的時區。
 fn microsoft_due(item: &serde_json::Value, offset: impl Fn(u64) -> Option<i32>) -> Option<String> {
     let due = item.get("dueDateTime")?;
     let text = due.get("dateTime")?.as_str()?;
     if due.get("timeZone").and_then(|v| v.as_str()) == Some("UTC") {
         let at = parse_rfc3339(&format!("{}Z", text.get(..19)?))?;
-        return local_date(at, offset);
+        let day = at.div_euclid(86_400) * 86_400;
+        return match (at - day) / 60 {
+            ..600 => local_date(day, |_| Some(0)),
+            721.. => local_date(day + 86_400, |_| Some(0)),
+            _ => local_date(at, offset),
+        };
     }
     compact_date(text)
 }
@@ -953,6 +960,23 @@ mod tests {
             microsoft_due(&west, |_| Some(-480)).as_deref(),
             Some("20261225")
         );
+        // 在別的時區設定的（出差、換了時區）：日期不變
+        for here in [-480, 0, 60, 480, 780] {
+            for task in [&graph, &west] {
+                assert_eq!(
+                    microsoft_due(task, |_| Some(here)).as_deref(),
+                    Some("20261225"),
+                    "{here}"
+                );
+            }
+        }
+        // UTC 11:00：紐西蘭夏令的隔天零時，或 UTC-11 的當天零時
+        let pacific = serde_json::json!({ "dueDateTime": {
+            "dateTime": "2026-12-24T11:00:00.0000000", "timeZone": "UTC"
+        } });
+        let on = |here| microsoft_due(&pacific, |_| Some(here));
+        assert_eq!(on(780).as_deref(), Some("20261225"));
+        assert_eq!(on(-660).as_deref(), Some("20261224"));
         let named = serde_json::json!({ "dueDateTime": {
             "dateTime": "2026-12-25T00:00:00.0000000", "timeZone": "Asia/Taipei"
         } });
