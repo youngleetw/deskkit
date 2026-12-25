@@ -91,6 +91,17 @@ pub(crate) struct AccentPlace {
     pub thin: bool,
 }
 
+impl AccentPlace {
+    pub(crate) const fn new(under: ColorRgba, accent: ColorRgba) -> Self {
+        Self {
+            under,
+            accent,
+            raised: 0,
+            thin: false,
+        }
+    }
+}
+
 /// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ThemePalette {

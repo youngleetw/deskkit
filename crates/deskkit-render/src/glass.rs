@@ -568,12 +568,7 @@ pub(crate) fn apply_ink(
 
     // 狀態色調到看得清楚；品牌色（coral、teal、purple、hues）只依字色換成深淺版本，不調淡，才認得出是哪一家
     let vivid = |c: ColorRgba| mix_rgb(c, legible(c, tokens.ink, under), blend);
-    out.place = Some(AccentPlace {
-        under,
-        accent: out.accent,
-        raised: 0,
-        thin: false,
-    });
+    out.place = Some(AccentPlace::new(under, out.accent));
     for slot in [&mut out.accent, &mut out.water] {
         *slot = vivid(*slot);
     }
@@ -724,17 +719,17 @@ mod tests {
             glass_pct: 0,
             ..WidgetToneConfig::default()
         };
-        let tones = [ON_DARK.text_tertiary.0, ON_DARK.text_secondary.0, 1.0]
+        let levels = [ON_DARK.text_tertiary.0, ON_DARK.text_secondary.0, 1.0]
             .map(|a| ColorRgba::new(1.0, 1.0, 1.0, a));
         let steps = |v: f32| {
             let under = under(&toned, clear, |see| see(gray(v), 1.0));
-            steps_up(&under, &tones)
+            steps_up(&under, &levels)
         };
         assert_eq!(steps(0.1), 0);
         assert_eq!(steps(0.95), 2);
         let all: Vec<usize> = (0..20_u8).map(|i| steps(f32::from(i) * 0.05)).collect();
         assert!(all.is_sorted() && all.contains(&1), "{all:?}");
-        assert_eq!(steps_up(&Vec::new(), &tones), 0);
+        assert_eq!(steps_up(&Vec::new(), &levels), 0);
     }
 
     const MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted];
