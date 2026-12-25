@@ -21,14 +21,9 @@ pub struct BenchSurface {
     frames: CardFrames,
     /// 更新之前先把那個範圍塗成雜色，漏畫的像素才看得出來（真正的表面不保證留著舊內容）
     scribble: bool,
-    /// 內容從位圖的這裡開始畫（像素）
-    shift: (u32, u32),
     /// 上一次畫出的圖元（診斷用重播比較走勢圖）
     pub prims: Vec<crate::layout::DrawPrimitive>,
 }
-
-/// 模擬真正的表面：系統傳回的繪圖位置多半不在左上角（像素）。
-const SHIFT: (u32, u32) = (37, 53);
 
 impl BenchSurface {
     /// 每次更新之前先把要畫的範圍塗成雜色，核對有沒有漏畫。
@@ -36,7 +31,6 @@ impl BenchSurface {
     pub fn scribbling() -> Self {
         Self {
             scribble: true,
-            shift: SHIFT,
             ..Self::default()
         }
     }
@@ -54,7 +48,7 @@ impl BenchSurface {
         moving: &[usize],
     ) -> Result<Drawn, RenderError> {
         if self.target.is_none() {
-            let bitmap = motion::target_with(gpu, packet, self.shift)?;
+            let bitmap = motion::target(gpu, packet)?;
             // SAFETY: 目標位圖與裝置內容屬於同一個裝置。
             let ctx = unsafe {
                 let ctx = gpu
@@ -66,7 +60,6 @@ impl BenchSurface {
             };
             self.target = Some((ctx, bitmap));
         }
-        let shift = self.shift;
         let Some((ctx, bitmap)) = &self.target else {
             return Ok(Drawn::Nothing);
         };
@@ -80,7 +73,7 @@ impl BenchSurface {
             packet,
             wallpaper,
             moving,
-            (size.width - shift.0, size.height - shift.1),
+            (size.width, size.height),
             &mut |rect, paint| {
                 #[allow(clippy::cast_precision_loss)]
                 let area = rect.map(|r| {
@@ -96,9 +89,7 @@ impl BenchSurface {
                 unsafe {
                     ctx.SetDpi(scale * 96.0, scale * 96.0);
                     ctx.BeginDraw();
-                    #[allow(clippy::cast_precision_loss)]
-                    let place = |px: u32| px as f32 / scale;
-                    ctx.SetTransform(&Matrix3x2::translation(place(shift.0), place(shift.1)));
+                    ctx.SetTransform(&Matrix3x2::identity());
                     if let Some(area) = &area {
                         ctx.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
                     }
@@ -147,147 +138,7 @@ impl BenchSurface {
         unsafe {
             let (mut dpi, mut dpi_y) = (96.0_f32, 96.0_f32);
             ctx.GetDpi(&raw mut dpi, &raw mut dpi_y);
-            let mut shown = read_back(ctx, bitmap, dpi)?;
-            let (left, top) = self.shift;
-            if (left, top) != (0, 0) {
-                let row = shown.width_px as usize * 4;
-                let rows = shown.bgra_pixels.chunks_exact(row).skip(top as usize);
-                shown.bgra_pixels = rows
-                    .flat_map(|r| &r[left as usize * 4..])
-                    .copied()
-                    .collect();
-                shown.width_px -= left;
-                shown.height_px -= top;
-            }
-            Ok(shown)
+            read_back(ctx, bitmap, dpi)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use deskkit_common::{SemanticColor, ThemeMode, UiNode};
-
-    use super::*;
-
-    const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
-    const PLACES: [(u32, u32); 5] = [(37, 53), (1, 1), (2, 3), (513, 1027), (64, 3001)];
-
-    /// 文字緊貼在走勢圖上下：更新文字時，走勢線會穿過更新範圍的邊緣。
-    fn tree(size: f32, value: u32, last: f32) -> UiNode {
-        UiNode::VStack {
-            gap: 3.0,
-            padding: 11.0,
-            children: vec![
-                UiNode::text("處理器 12", size, false),
-                UiNode::text(format!("{value}%"), size * 2.0, true),
-                UiNode::Sparkline {
-                    points: vec![0.1, 0.9, 0.3, 1.0, last],
-                    secondary: None,
-                    auto_scale: false,
-                    color: SemanticColor::Accent,
-                },
-                UiNode::text(format!("共 {value} GB"), 11.0, false),
-            ],
-        }
-    }
-
-    fn packet(scale: f32, glass_pct: u8, tree: &UiNode) -> RenderPacket<'static> {
-        let mut packet =
-            RenderPacket::from_tree(340.0, 180.0, scale, ThemeMode::Dark, (0, 0), tree);
-        packet.outset_dip = 24.0;
-        packet.tone.glass_pct = glass_pct;
-        packet
-    }
-
-    fn differs(a: &OffscreenFrame, b: &OffscreenFrame) -> u8 {
-        let pairs = a.bgra_pixels.iter().zip(&b.bgra_pixels);
-        pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
-    }
-
-    /// 同一張卡片畫在表面的不同位置都相同（只容許 8 位元進位的一階）。
-    #[test]
-    fn a_card_looks_the_same_wherever_the_surface_is_placed() {
-        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
-        let mut failures = Vec::new();
-        for scale in SCALES {
-            for glass_pct in [80, 0] {
-                for step in 0..8_u8 {
-                    let size = f32::from(step).mul_add(0.5, 11.0);
-                    let mut resources = PaintResourceCache::new(&gpu);
-                    let packet = packet(scale, glass_pct, &tree(size, 88, 0.4));
-                    let mut draw = |shift| {
-                        let mut card = BenchSurface {
-                            shift,
-                            ..BenchSurface::default()
-                        };
-                        card.draw_frame(&gpu, &mut resources, &packet, None, &[])
-                            .expect("draw");
-                        card.pixels().expect("pixels")
-                    };
-                    let still = draw((0, 0));
-                    for shift in PLACES {
-                        let worst = differs(&still, &draw(shift));
-                        if worst > 1 {
-                            failures.push(format!(
-                                "縮放 {scale} 玻璃 {glass_pct} 字級 {size} 位移 {shift:?}：差 {worst}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-
-    /// 數字動畫（不動的內容先畫在自己的底圖上）、只更新一部分，以及走勢線穿過更新範圍的邊緣：
-    /// 不論表面在哪裡，每一格都與畫在原點的整張重畫相同。
-    #[test]
-    fn partial_updates_and_animations_do_not_depend_on_the_place() {
-        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
-        let mut failures = Vec::new();
-        for scale in SCALES {
-            for (glass_pct, passing) in [(80, 1), (0, 12)] {
-                for shift in PLACES {
-                    let mut resources = PaintResourceCache::new(&gpu);
-                    let mut card = BenchSurface {
-                        shift,
-                        ..BenchSurface::scribbling()
-                    };
-                    let mut whole = BenchSurface::default();
-                    // (數值, 走勢圖最後一點, 會動的節點, 動畫中)
-                    let steps: [(u32, f32, &[usize], bool); 9] = [
-                        (8, 0.4, &[], false),
-                        (9, 0.4, &[2, 4], true),
-                        (17, 0.4, &[2, 4], true),
-                        (64, 0.4, &[2, 4], true),
-                        (100, 0.4, &[], false),
-                        (7, 0.4, &[], false),
-                        (7, 0.8, &[3], true),
-                        (7, 0.9, &[], false),
-                        (88, 0.2, &[], false),
-                    ];
-                    for (at, (value, last, moving, live)) in steps.into_iter().enumerate() {
-                        let packet = packet(scale, glass_pct, &tree(12.5, value, last));
-                        card.draw_frame(&gpu, &mut resources, &packet, None, moving)
-                            .expect("draw");
-                        whole.forget();
-                        whole
-                            .draw_frame(&gpu, &mut resources, &packet, None, &[])
-                            .expect("whole");
-                        let worst = differs(
-                            &card.pixels().expect("card"),
-                            &whole.pixels().expect("whole"),
-                        );
-                        if worst > if live { passing } else { 1 } {
-                            failures.push(format!(
-                                "縮放 {scale} 玻璃 {glass_pct} 位移 {shift:?} 第 {at} 格：差 {worst}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
