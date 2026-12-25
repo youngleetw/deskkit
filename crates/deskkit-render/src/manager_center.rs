@@ -821,12 +821,12 @@ pub enum ManagerHostEvent<'a> {
     OpenNotificationSettings,
     /// 重試載入失敗的小工具
     RetryWidget(&'a str),
-    /// 打開解除安裝的確認前詢問：這個小工具有沒有還沒寫回帳號的修改（會一併刪除，要先說明）
-    HasUnsentEdits {
+    /// 打開解除安裝的確認前詢問：這個小工具有哪些帳號內容會一併刪除（要先說明）
+    AskUninstallFacts {
         /// 小工具（套件）ID
         widget_id: &'a str,
         /// 宿主填入的答案
-        unsent: &'a mut bool,
+        facts: &'a mut deskkit_common::widget_data::UninstallFacts,
     },
     /// 復原剛剛的移除
     UndoRemoval(&'a str),
@@ -6224,7 +6224,7 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// 打開解除安裝的確認；先向宿主問有沒有會一併刪除的未送出修改。
+    /// 打開解除安裝的確認；先向宿主問有哪些帳號內容會一併刪除。
     fn ask_uninstall(&mut self, w_idx: usize) {
         let Some(id) = self
             .ui
@@ -6234,12 +6234,12 @@ impl WindowRuntime<'_, '_> {
         else {
             return;
         };
-        let mut unsent = false;
-        let _ = (self.on_event)(ManagerHostEvent::HasUnsentEdits {
+        let mut facts = deskkit_common::widget_data::UninstallFacts::default();
+        let _ = (self.on_event)(ManagerHostEvent::AskUninstallFacts {
             widget_id: &id,
-            unsent: &mut unsent,
+            facts: &mut facts,
         });
-        self.ui.ask_uninstall(w_idx, unsent);
+        self.ui.ask_uninstall(w_idx, &facts);
     }
 
     /// 確認之後解除安裝：時限內可以復原，真正刪除由宿主在時限過後執行。

@@ -8,6 +8,8 @@ const FOCUS: &str = "com.deskkit.focus";
 const LAUNCHER: &str = "com.deskkit.launcher";
 const HOME: &str = "com.deskkit.home";
 
+const SIGN_IN: &str = "secrets/todo-google--com_ddeskkit_dfocus.bin";
+const CALENDAR: &str = "secrets/calendar-google--com_ddeskkit_dtime.bin";
 const EDITS: &str = "secrets/todo-edits-google--com_ddeskkit_dfocus.bin";
 const MORE_EDITS: &str = "secrets/todo-edits-microsoft--com_ddeskkit_dfocus.bin";
 
@@ -54,6 +56,11 @@ pub(super) mod todo_edits {
     pub fn restart(data_dir: &Path) {
         pause_todo_edits(super::FOCUS, data_dir, false);
     }
+}
+
+/// 全部都已解除安裝。
+const fn gone(_: &str) -> bool {
+    true
 }
 
 struct Disk {
@@ -127,7 +134,7 @@ impl Disk {
 }
 
 #[test]
-fn only_the_widgets_own_folders_go_and_accounts_stay() {
+fn only_the_widgets_own_folders_and_sign_ins_go() {
     let disk = Disk::new("focus");
     for key in [
         FOCUS,
@@ -139,16 +146,21 @@ fn only_the_widgets_own_folders_go_and_accounts_stay() {
         disk.write(&format!("widget-data/{key}/kv.json.bak"), "{}");
     }
     disk.config("", FOCUS, &[("todo_layout", "focus"), ("apple_id", "x")]);
-    disk.write("secrets/google-tasks--com.deskkit.focus.bin", "token");
+    disk.write(SIGN_IN, "token");
+    disk.write(CALENDAR, "token");
+    let facts = uninstall_facts(&disk.data, FOCUS, &|_| false);
+    assert_eq!(facts.sign_ins, ["Google 工作"]);
     note_removed(&disk.data, FOCUS);
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Done);
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Done);
     assert!(!disk.has("widget-data/com.deskkit.focus"));
     assert!(!disk.has("widget-data/com.deskkit.focus#2"));
     assert!(disk.has("widget-data/com.deskkit.timer/kv.json"));
     assert!(disk.has("widget-data/com.example.focus/kv.json"));
-    assert!(disk.has("secrets/google-tasks--com.deskkit.focus.bin"));
-    // 外觀、選項與帳號設定都留著
-    assert_eq!(disk.values("", FOCUS).len(), 2);
+    assert!(!disk.has(SIGN_IN) && disk.has(CALENDAR));
+    // 外觀與選項留著，帳號不留
+    let left = disk.values("", FOCUS);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left["todo_layout"], "focus");
     assert!(!disk.has(PENDING_FILE));
 }
 
@@ -170,7 +182,7 @@ fn pinned_items_go_but_look_and_options_stay() {
     disk.write("configs/com.deskkit.launcher.toml.corrupt-17", secret);
     disk.write("configs/com.deskkit.launcher.toml.abc.pre-rollback", secret);
     disk.config("", "com.deskkit.album", &[("folder", "D:/photos")]);
-    assert_eq!(delete(&disk.data, LAUNCHER, true), Outcome::Done);
+    assert_eq!(delete(&disk.data, LAUNCHER, &gone), Outcome::Done);
     assert_eq!(disk.mentions(secret), Vec::<PathBuf>::new());
     for key in [LAUNCHER, "com.deskkit.launcher#3"] {
         let left = disk.values("", key);
@@ -201,7 +213,7 @@ fn copies_in_our_backups_go_too() {
         &format!("{base}/widget-data/com.deskkit.notes-todo/kv.json"),
         "todo",
     );
-    assert_eq!(delete(&disk.data, "com.deskkit.time", true), Outcome::Done);
+    assert_eq!(delete(&disk.data, "com.deskkit.time", &gone), Outcome::Done);
     assert_eq!(disk.mentions(secret), Vec::<PathBuf>::new());
     assert_eq!(disk.values(base, "com.deskkit.countdown")["unit"], "day");
     assert!(disk.has(&format!(
@@ -217,7 +229,10 @@ fn a_pomodoro_copy_in_an_old_backup_belongs_to_the_timer() {
     disk.config(base, "com.deskkit.focus#2", &[("mode", "pomodoro")]);
     disk.write(&format!("{base}/widget-data/{FOCUS}/kv.json"), "{}");
     disk.write(&format!("{base}/widget-data/{FOCUS}#2/kv.json"), "{}");
-    assert_eq!(delete(&disk.data, "com.deskkit.timer", true), Outcome::Done);
+    assert_eq!(
+        delete(&disk.data, "com.deskkit.timer", &gone),
+        Outcome::Done
+    );
     assert!(disk.has(&format!("{base}/widget-data/{FOCUS}/kv.json")));
     assert!(!disk.has(&format!("{base}/widget-data/{FOCUS}#2")));
 }
@@ -234,7 +249,7 @@ fn the_home_device_list_and_its_copies_go() {
     }
     disk.write("home-notes.txt", "mine");
     disk.write("layout.json", "{}");
-    assert_eq!(delete(&disk.data, HOME, true), Outcome::Done);
+    assert_eq!(delete(&disk.data, HOME, &gone), Outcome::Done);
     assert_eq!(disk.mentions("key"), Vec::<PathBuf>::new());
     assert!(disk.has("home-notes.txt") && disk.has("layout.json"));
 }
@@ -276,8 +291,9 @@ fn a_crash_inside_the_undo_window_is_finished_at_the_next_start() {
 fn unsent_edits_wait_for_the_undo_window() {
     let disk = Disk::new("unsent");
     disk.write(EDITS, "edit");
-    disk.write("secrets/calendar-google-tasks.bin", "sign-in");
-    assert!(has_unsent(&disk.data, FOCUS) && !has_unsent(&disk.data, LAUNCHER));
+    disk.write(CALENDAR, "sign-in");
+    let unsent = |id| uninstall_facts(&disk.data, id, &|_| false).unsent;
+    assert!(unsent(FOCUS) && !unsent(LAUNCHER));
     note_removed(&disk.data, LAUNCHER);
     assert!(todo_edits::would_send(&disk.data), "別的小工具不影響待辦");
     note_removed(&disk.data, FOCUS);
@@ -285,13 +301,13 @@ fn unsent_edits_wait_for_the_undo_window() {
     // 復原：留著，恢復送出
     keep(&disk.data, FOCUS).expect("keep");
     assert!(todo_edits::would_send(&disk.data));
-    // 時限過了：兩個帳號的修改與備份裡的副本都刪除，登入留著
+    // 時限過了：兩個帳號的修改與備份裡的副本都刪除，別的小工具的登入留著
     disk.write(MORE_EDITS, "edit");
     disk.write(&format!("backups/b/{EDITS}"), "edit");
     note_removed(&disk.data, FOCUS);
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Done);
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Done);
     assert_eq!(disk.mentions("edit"), Vec::<PathBuf>::new());
-    assert!(disk.has("secrets/calendar-google-tasks.bin"));
+    assert!(disk.has(CALENDAR));
 }
 
 #[test]
@@ -323,17 +339,23 @@ fn edits_that_cannot_be_deleted_are_reported_and_tried_again() {
         .share_mode(0)
         .open(disk.data.join(EDITS))
         .expect("hold");
-    assert!(has_unsent(&disk.data, FOCUS), "讀不到也要說");
+    assert!(
+        uninstall_facts(&disk.data, FOCUS, &|_| false).unsent,
+        "讀不到也要說"
+    );
     note_removed(&disk.data, FOCUS);
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Failed);
-    assert!(!ready_to_reinstall(&disk.data, FOCUS), "刪不掉就先不安裝");
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Failed);
+    assert!(
+        !ready_to_reinstall(&disk.data, FOCUS, &gone),
+        "刪不掉就先不安裝"
+    );
     // 重新啟動後暫停不見了；還是刪不掉時要重新暫停，不能送出
     todo_edits::restart(&disk.data);
     assert!(todo_edits::would_send(&disk.data));
     assert_eq!(resume(&disk.data, &|_| true), [FOCUS]);
     assert!(!todo_edits::would_send(&disk.data));
     drop(held);
-    assert!(ready_to_reinstall(&disk.data, FOCUS));
+    assert!(ready_to_reinstall(&disk.data, FOCUS, &gone));
     assert!(!disk.has(EDITS));
     note_removed(&disk.data, FOCUS);
     assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
@@ -347,7 +369,7 @@ fn an_update_in_progress_keeps_its_snapshot_until_later() {
     disk.write("backups/b/widget-data/com.deskkit.focus/kv.json", "{}");
     disk.write("updates/data-snapshot/layout.json", "{}");
     note_removed(&disk.data, FOCUS);
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Later);
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Later);
     assert!(!disk.has("widget-data/com.deskkit.focus"));
     assert!(disk.has("backups/b/widget-data/com.deskkit.focus/kv.json"));
     // 這時重新安裝又有了新資料：之後只清備份，不碰新的
@@ -372,7 +394,7 @@ fn a_file_in_use_is_reported_and_tried_again() {
         .share_mode(0)
         .open(disk.data.join("widget-data/com.deskkit.focus/kv.json"))
         .expect("hold");
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Failed);
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Failed);
     assert!(
         !disk.has("widget-data/com.deskkit.focus#2"),
         "其餘的照樣刪除"
@@ -425,13 +447,56 @@ fn links_to_other_folders_are_never_followed() {
     // 小工具的資料夾是連結
     let folder = disk.data.join("widget-data").join(FOCUS);
     link(&folder, &outside.join(FOCUS));
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Done);
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Done);
     assert!(fs::symlink_metadata(&folder).is_err() && mine.exists());
     // 整個 `widget-data` 是連結
     fs::remove_dir_all(disk.data.join("widget-data")).expect("clear");
     link(&disk.data.join("widget-data"), &outside);
-    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Failed);
+    assert_eq!(delete(&disk.data, FOCUS, &gone), Outcome::Failed);
     assert!(mine.exists());
     // 先拿掉連結，清理測試資料夾時才不會碰到外面
     fs::remove_dir(disk.data.join("widget-data")).expect("unlink");
+}
+
+/// 登入：時限內與復原後都留著；當機後下次啟動刪除；刪不掉時回報、不能重新安裝，之後再試。
+#[test]
+fn sign_ins_follow_the_undo_window() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let disk = Disk::new("sign-ins");
+    disk.write(SIGN_IN, "token");
+    disk.write(&format!("backups/b/{SIGN_IN}"), "token");
+    note_removed(&disk.data, FOCUS);
+    assert!(disk.has(SIGN_IN));
+    keep(&disk.data, FOCUS).expect("keep");
+    assert_eq!(resume(&disk.data, &gone), Vec::<String>::new());
+    assert!(disk.has(SIGN_IN), "復原後留著");
+
+    note_removed(&disk.data, FOCUS);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(disk.data.join(SIGN_IN))
+        .expect("hold");
+    assert_eq!(resume(&disk.data, &gone), [FOCUS]);
+    assert!(!ready_to_reinstall(&disk.data, FOCUS, &gone));
+    drop(held);
+    assert!(ready_to_reinstall(&disk.data, FOCUS, &gone));
+    assert_eq!(disk.mentions("token"), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_widget_that_can_still_come_back_keeps_shared_sign_ins() {
+    let pending = [
+        Pending {
+            id: FOCUS.to_string(),
+            live: true,
+        },
+        Pending {
+            id: LAUNCHER.to_string(),
+            live: false,
+        },
+    ];
+    assert!(in_use(&pending, FOCUS, &gone));
+    assert!(!in_use(&pending, LAUNCHER, &gone));
+    assert!(!in_use(&pending, HOME, &gone) && in_use(&pending, HOME, &|_| false));
 }

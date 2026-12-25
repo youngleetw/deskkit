@@ -732,8 +732,13 @@ impl Service for dyn Connector + '_ {
     }
 }
 
-fn secret_name(id: &str) -> String {
+pub(crate) fn secret_name(id: &str) -> String {
     format!("ai-{id}")
+}
+
+/// 解除安裝後不再記得這個服務上次被拒絕的時間。
+pub(crate) fn forget_backoff(id: &'static str) {
+    BACKOFF.clear(id);
 }
 
 /// 開始一次登入；結束時以 [`keep`] 保存。
