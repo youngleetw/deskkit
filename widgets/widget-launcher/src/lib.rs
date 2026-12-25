@@ -666,10 +666,9 @@ impl Widget for LauncherWidget {
                 stack.style.flex_grow = 0.0;
             }
         }
-        if (self.folder || self.posters)
-            && ctx.size == WidgetSize::XLarge6x4
-            && !self.slots.is_empty()
-        {
+        // 資料夾沒有開啟紀錄時只有一欄，由上往下排
+        let two_columns = self.posters || (self.folder && !self.recents(1).is_empty());
+        if two_columns && ctx.size == WidgetSize::XLarge6x4 && !self.slots.is_empty() {
             // 左右兩欄佔滿卡片的高度
             let root = flat.first().map(|node| node.id);
             for node in flat.iter_mut().filter(|node| node.parent == root) {
