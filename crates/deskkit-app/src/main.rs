@@ -85,6 +85,7 @@ use deskkit_common::package::{
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::update_rate::UpdateRate;
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::widget_config::{
     LoadedWidgetConfig, load_instance_config_state, save_user_edited_widget_config_with_cipher,
 };
@@ -565,6 +566,8 @@ struct CliOptions {
     show_help: bool,
     log_file: Option<PathBuf>,
     render_preview_dir: Option<PathBuf>,
+    /// `--preview-only`：只輸出檔名含有其中一段文字（以逗號分隔）的管理中心預覽
+    preview_only: Option<String>,
     audit_layout: bool,
     /// `--audit-strict`：字級過小與走勢圖抖動也讓 `--audit-layout` 失敗
     audit_strict: bool,
@@ -677,6 +680,7 @@ impl CliOptions {
             show_help: false,
             log_file: None,
             render_preview_dir: None,
+            preview_only: None,
             audit_layout: false,
             audit_strict: false,
             audit_png_dir: None,
@@ -725,6 +729,10 @@ impl CliOptions {
                         opts.bench_scenario = Some(name.clone());
                         i += 1;
                     }
+                }
+                "--preview-only" => {
+                    opts.preview_only = args.get(i + 1).cloned();
+                    i += 1;
                 }
                 "--bench-wallpaper" => {
                     if let Some(path) = args.get(i + 1) {
@@ -7590,6 +7598,10 @@ fn run_live_benchmark(
 fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &Path) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
+    if opts.preview_only.is_some() {
+        let configs_dir = default_widget_configs_dir();
+        return render_manager_previews(opts, &gpu, registry, &configs_dir, out_dir);
+    }
     let mut offscreen = OffscreenRenderer::new(&gpu);
     let wasm_host = new_wasm_host(opts, None)?;
     let preview_bounds = enumerate_monitors()
@@ -8084,8 +8096,12 @@ fn render_manager_previews(
     shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
     let mut thumbs = PreviewThumbnails::new(gpu, new_wasm_host(opts, None)?);
+    let wanted = |name: &str| {
+        let parts = opts.preview_only.as_deref();
+        parts.is_none_or(|parts| parts.split(',').any(|part| name.contains(part)))
+    };
     for (input, mut overlay, tab_idx, name) in shots {
-        if tab_idx >= MANAGER_FIRST_WIDGET_TAB + input.widgets.len() {
+        if tab_idx >= MANAGER_FIRST_WIDGET_TAB + input.widgets.len() || !wanted(&name) {
             continue;
         }
         // 「載入中」示範骨架佔位框：不放任何縮圖
@@ -8094,7 +8110,13 @@ fn render_manager_previews(
             && !name.contains("loading");
         if wants_thumbnails && overlay.thumbnails.is_empty() {
             // 「沒有資料」：未登入、尚未更新時改畫示意內容，旁邊標示「示意」
-            overlay.thumbnails = thumbs.for_input(gpu, registry, &input, name.contains("empty"));
+            overlay.thumbnails = thumbs.for_input(
+                gpu,
+                registry,
+                &input,
+                overlay.shelf_size,
+                name.contains("empty"),
+            );
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
@@ -8112,6 +8134,9 @@ fn render_manager_previews(
             "[PREVIEW] 已輸出 {} (分頁 {tab_idx}，倍率 {scale})",
             path.display()
         );
+    }
+    if opts.preview_only.is_some() {
+        return Ok(());
     }
     render_glass_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
     accounts::render_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
@@ -8166,7 +8191,7 @@ fn render_glass_previews(
             let overlay = ManagerPreviewOverlay {
                 window_size_dip: Some(window),
                 look_open: page == "look",
-                thumbnails: thumbs.for_input(gpu, registry, &input, false),
+                thumbnails: thumbs.for_input(gpu, registry, &input, None, false),
                 ..ManagerPreviewOverlay::default()
             };
             let name = format!("manager_glass_clear_{page}_{theme:?}").to_lowercase();
@@ -8425,7 +8450,7 @@ fn render_system_prefs_shots(
             thumbnails: if tab_idx == MANAGER_TAB_APPEARANCE {
                 Vec::new()
             } else {
-                thumbs.for_input(gpu, registry, &input, false)
+                thumbs.for_input(gpu, registry, &input, None, false)
             },
             content_scroll: if toggles_on {
                 PREVIEW_TOGGLES_SCROLL_DIP
@@ -9810,16 +9835,18 @@ fn high_contrast_preview_shots(
     shots
 }
 
-/// 展示架的預覽：全部、各類別、打開一種內容、各尺寸，最小到最寬的視窗，深色、淺色與高對比。
+/// 展示架的預覽：全部、各類別、一種內容、搜尋、各尺寸，最小到最寬的視窗，深色、淺色與高對比。
 #[allow(clippy::too_many_lines)]
 fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     let in_window = |width: f32, height: f32| ManagerPreviewOverlay {
         window_size_dip: Some((width, height)),
         ..ManagerPreviewOverlay::default()
     };
-    let opened = |package: &str, mode: Option<&str>, overlay| ManagerPreviewOverlay {
+    // 側邊欄選中一種內容：只列出它
+    let only = |category: &str, package: &str, mode: Option<&str>, overlay| ManagerPreviewOverlay {
         sidebar_library: true,
-        shelf_opened: Some((format!("com.deskkit.{package}"), mode.map(str::to_string))),
+        shelf_category: category.to_string(),
+        shelf_content: Some((format!("com.deskkit.{package}"), mode.map(str::to_string))),
         ..overlay
     };
     let sized = |size, overlay| ManagerPreviewOverlay {
@@ -9850,33 +9877,65 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         shelf_category: id.to_string(),
         ..overlay
     };
-    let searching = |query: &str| ManagerPreviewOverlay {
+    let searching = |query: &str, window: (f32, f32)| ManagerPreviewOverlay {
         gallery_query: query.to_string(),
-        ..in_window(1000.0, 720.0)
+        sidebar_library: true,
+        ..in_window(window.0, window.1)
     };
     let cases = vec![
-        ("all_1200", category("all", in_window(1200.0, 750.0))),
+        ("all_1200", category("all", in_window(1200.0, 800.0))),
+        ("time_1200", category("time", in_window(1200.0, 800.0))),
+        ("system_1200", category("system", in_window(1200.0, 800.0))),
         (
-            "category_1200",
-            category("system", in_window(1200.0, 750.0)),
+            "clock_1200",
+            only("time", "time", Some("clock"), in_window(1200.0, 800.0)),
+        ),
+        ("search_ring_1200", searching("圓環", (1200.0, 800.0))),
+        (
+            "clock_small_1200",
+            sized(
+                WidgetSize::Small2x2,
+                only("time", "time", Some("clock"), in_window(1200.0, 800.0)),
+            ),
         ),
         (
-            "opened_1200",
-            opened("system-monitor", Some("memory"), in_window(1200.0, 750.0)),
-        ),
-        // 七種尺寸都支援的內容，與最窄的一種尺寸
-        (
-            "opened_sizes_1200",
-            opened("power", Some("single-device"), in_window(1200.0, 1000.0)),
+            "clock_large_1200",
+            sized(
+                WidgetSize::Large4x4,
+                only("time", "time", Some("clock"), in_window(1200.0, 1000.0)),
+            ),
         ),
         (
             "narrow_1000",
             sized(
                 WidgetSize::Narrow1x2,
-                category("all", in_window(1000.0, 720.0)),
+                category("time", in_window(1000.0, 720.0)),
             ),
         ),
-        ("all_1000", category("all", in_window(1000.0, 720.0))),
+        (
+            "all_small_1000",
+            ManagerPreviewOverlay {
+                hover_shelf_card: Some(1),
+                ..sized(
+                    WidgetSize::Small2x2,
+                    category("all", in_window(1000.0, 720.0)),
+                )
+            },
+        ),
+        (
+            "all_scrolled_1200",
+            ManagerPreviewOverlay {
+                content_scroll: 700.0,
+                ..category("all", in_window(1200.0, 800.0))
+            },
+        ),
+        (
+            "time_scrolled_1200",
+            ManagerPreviewOverlay {
+                content_scroll: 500.0,
+                ..category("time", in_window(1200.0, 800.0))
+            },
+        ),
         ("system_820", category("system", in_window(820.0, 580.0))),
         (
             "drag_cancel",
@@ -9886,20 +9945,10 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             },
         ),
         (
-            "small_820",
-            ManagerPreviewOverlay {
-                hover_shelf_card: Some(1),
-                ..sized(
-                    WidgetSize::Small2x2,
-                    category("all", in_window(820.0, 580.0)),
-                )
-            },
-        ),
-        (
             "large_1200",
             sized(
                 WidgetSize::Large4x4,
-                category("all", in_window(1200.0, 1000.0)),
+                category("system", in_window(1200.0, 1000.0)),
             ),
         ),
         (
@@ -9909,27 +9958,9 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 category("ai-tools", in_window(1200.0, 1000.0)),
             ),
         ),
-        (
-            "opened_820",
-            opened("time", Some("calendar"), in_window(820.0, 1000.0)),
-        ),
-        (
-            "opened_740",
-            opened("timer", Some("pomodoro"), in_window(740.0, 1000.0)),
-        ),
-        (
-            "opened_1600",
-            opened("launcher", None, in_window(1600.0, 1000.0)),
-        ),
         ("all_1600", category("all", in_window(1600.0, 1000.0))),
         ("minimum", category("power", in_window(740.0, 480.0))),
-        (
-            "minimum_small",
-            sized(
-                WidgetSize::Small2x2,
-                category("system", in_window(740.0, 480.0)),
-            ),
-        ),
+        ("minimum_all", category("all", in_window(740.0, 480.0))),
         (
             "life_1000",
             category("life-finance", in_window(1000.0, 1000.0)),
@@ -9945,18 +9976,14 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         ("empty_time_820", category("time", in_window(820.0, 1000.0))),
         ("empty_all_1600", category("all", in_window(1600.0, 1000.0))),
-        (
-            "empty_opened_1200",
-            opened("time", Some("calendar"), in_window(1200.0, 1000.0)),
-        ),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (
             "storage_1000",
             category("storage", in_window(1000.0, 720.0)),
         ),
-        ("search_mode", searching("番茄鐘")),
-        ("search_memory", searching("記憶體")),
+        ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
+        ("search_memory", searching("記憶體", (1000.0, 720.0))),
     ];
     let mut shots = Vec::new();
     for tag in ["dark", "light", "high_contrast"] {
@@ -11271,10 +11298,10 @@ fn place_starter_widgets(
         let add = deskkit_render::ManagerInstanceAdd {
             package: package.to_string(),
             size,
-            mode: mode.map(str::to_string),
+            look: WidgetLook::of_mode(mode),
             copy_of: None,
         };
-        instances::write_mode(registry, configs_dir, package, &add);
+        instances::write_look(registry, configs_dir, package, &add);
     }
     ids
 }

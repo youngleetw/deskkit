@@ -36,21 +36,25 @@ presentation = "tiles"
 [[config.options]]
 value = "calendar"
 label = "行事曆"
+description = "今天的日期與接下來的行程"
 picture = "icon:calendar"
 
 [[config.options]]
 value = "clock"
 label = "時鐘"
+description = "現在時間"
 picture = "icon:clock"
 
 [[config.options]]
 value = "countdown"
 label = "倒數日"
+description = "離重要的日子還有幾天"
 picture = "icon:hourglass"
 
 [[config.options]]
 value = "progress"
 label = "時間進度"
+description = "今天、本週、今年過了多少"
 picture = "icon:progress"
 
 # ---- 行事曆 ----

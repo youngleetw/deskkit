@@ -37,11 +37,13 @@ presentation = "tiles"
 [[config.options]]
 value = "now-playing"
 label = "正在播放"
+description = "歌曲、進度與播放控制"
 picture = "icon:music"
 
 [[config.options]]
 value = "volume-mixer"
 label = "音量"
+description = "音量與輸出裝置"
 picture = "icon:speaker"
 
 [[config]]

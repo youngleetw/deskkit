@@ -107,11 +107,22 @@ impl CardFrame {
     }
 }
 
+/// 展示架上看得見的一列（最近一次繪製）。
+#[derive(Debug, Clone)]
+pub(super) struct RowFrame {
+    /// 套件的 `ui.widgets` 索引
+    pub widget: usize,
+    pub mode: Option<String>,
+    pub reach: D2D_RECT_F,
+}
+
 /// 局部重畫需要知道的、最近一次繪製的內容。
 #[derive(Debug, Default)]
 pub(super) struct FrameNotes {
     /// 展示架上看得見的卡片
     pub cards: Vec<CardFrame>,
+    /// 展示架上看得見的列
+    pub rows: Vec<RowFrame>,
     /// 可以捲動的內容範圍（DIP）：小工具庫頁首以下的清單，或其他頁面固定標題列以下的部分
     pub list: Option<D2D_RECT_F>,
     /// 內容從固定標題列底下捲過：標題列在離開頂端時才出現，停在頂端附近時整段重畫
@@ -168,18 +179,30 @@ impl ManagerUiState {
     pub(super) fn hover_damage(&self, old: Option<&HitId>) -> Damage {
         let mut areas = Vec::new();
         for hit in [old, self.hovered.as_ref()].into_iter().flatten() {
-            let (HitId::ShelfOpen(w, mode)
-            | HitId::ShelfCard(w, mode, _)
-            | HitId::ShelfAdd(w, mode, _)) = hit
-            else {
-                return Damage::All;
-            };
-            let cards = self.frame.cards.iter();
-            areas.extend(
-                cards
-                    .filter(|c| c.widget == *w && c.key.mode == *mode)
-                    .map(|c| c.reach),
-            );
+            match hit {
+                HitId::ShelfFold(w, mode) => {
+                    let rows = self.frame.rows.iter();
+                    areas.extend(
+                        rows.filter(|r| r.widget == *w && r.mode == *mode)
+                            .map(|r| r.reach),
+                    );
+                }
+                HitId::ShelfCard(w, look, _) | HitId::ShelfAdd(w, look, _) => {
+                    let cards = self.frame.cards.iter();
+                    areas.extend(
+                        cards
+                            .filter(|c| c.widget == *w && c.key.shown == *look)
+                            .map(|c| c.reach),
+                    );
+                    // 只有一種樣子的列：「加入」就在列上
+                    let rows = self.frame.rows.iter();
+                    areas.extend(
+                        rows.filter(|r| r.widget == *w && r.mode == look.mode)
+                            .map(|r| r.reach),
+                    );
+                }
+                _ => return Damage::All,
+            }
         }
         Damage::Areas(areas)
     }
@@ -670,7 +693,7 @@ mod tests {
         assert_eq!(part().and(part(), true), Damage::Areas(vec![LIST, LIST]));
     }
 
-    /// 有 16 張卡片的小工具庫；縮圖是固定的漸層。
+    /// 有 16 種內容、全部展開的小工具庫；縮圖是固定的漸層。
     fn with_shelf(test: impl FnOnce(&mut ManagerBench<'_, '_>)) {
         let gpu = SharedGpuDevice::new_warp().expect("WARP device");
         let mut input = shelf_input();
@@ -703,6 +726,7 @@ mod tests {
         };
         let mut bench = ManagerBench::open(&gpu, &input, MANAGER_TAB_GALLERY, 1.0, &mut on_event)
             .expect("bench");
+        bench.toggle_all();
         test(&mut bench);
     }
 
@@ -716,11 +740,11 @@ mod tests {
         assert!(!bar_part(8.0, 16.0));
     }
 
-    /// 不操作，直到 16 張都備好。
+    /// 不操作，直到附近的都備好。
     fn prepare_all(bench: &mut ManagerBench<'_, '_>) -> bool {
         (0..60).any(|_| {
             let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(100));
-            bench.thumbnails() == 16
+            bench.settled()
         })
     }
 
@@ -746,12 +770,16 @@ mod tests {
     }
 
     #[test]
-    fn a_quiet_library_prepares_the_far_cards_too() {
+    fn a_quiet_library_prepares_what_is_near_and_leaves_the_rest() {
         with_shelf(|bench| {
-            let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(300));
-            let near = bench.thumbnails();
-            assert!(near < 16, "較遠的先不做：{near}");
             assert!(prepare_all(bench), "只備好 {} 張", bench.thumbnails());
+            let near = bench.thumbnails();
+            assert!((4..16).contains(&near), "{near}");
+            // 捲到那裡時才做
+            for _ in 0..20 {
+                let _ = bench.run(ManagerBenchAct::Scroll, Duration::from_millis(100));
+            }
+            assert!(bench.thumbnails() > near);
         });
     }
 }
