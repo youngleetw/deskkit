@@ -21,7 +21,7 @@ const PACKAGE: &str = "com.example.everything";
 const LINK: &str = "https://example.com/";
 const CLIPBOARD: &str = "clipboard";
 
-const PERMISSIONS: [&str; 21] = [
+const PERMISSIONS: [&str; 22] = [
     ha::PERM_MEDIA_CONTROL,
     ha::PERM_AUDIO_CONTROL,
     ha::PERM_POWER_LOCK,
@@ -43,6 +43,7 @@ const PERMISSIONS: [&str; 21] = [
     ha::PERM_ALBUM_CONTROL,
     ha::PERM_HOME_CONTROL,
     ha::PERM_MEDIA_LYRICS,
+    ha::PERM_SYSTEM_CONTROLS,
 ];
 
 /// 每一種宿主動作，加上外部連結。
