@@ -253,7 +253,9 @@ fn corrupt(what: impl Into<String>) -> BundleError {
 /// 這個設定能不能離開這台電腦：敏感鍵（密碼、權杖、私人網址…）與 DPAPI 密文一律不行。
 #[must_use]
 pub fn is_exportable_config_entry(key: &str, value: &str) -> bool {
-    !is_sensitive_config_key(key) && !value.starts_with(DPAPI_VALUE_PREFIX)
+    !is_sensitive_config_key(key)
+        && !deskkit_common::widget_config::is_session_only_key(key)
+        && !value.starts_with(DPAPI_VALUE_PREFIX)
 }
 
 /// 只屬於這台電腦、不能放進版面檔的設定：啟動器的項目（`item_N`，「名稱 | 目標」）。

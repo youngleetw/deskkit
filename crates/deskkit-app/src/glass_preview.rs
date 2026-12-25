@@ -32,7 +32,7 @@ type Placed = (
 );
 
 /// 前六張排成一個畫面，其餘排成其他幾個畫面（位置互相重疊，各自疊圖）。
-const CARDS: [Placed; 26] = [
+const CARDS: [Placed; 29] = [
     (
         "com.deskkit.weather",
         &[],
@@ -189,6 +189,24 @@ const CARDS: [Placed; 26] = [
         WidgetSize::Medium4x2,
         (400.0, 40.0),
     ),
+    (
+        "com.deskkit.focus",
+        &[("mode", "todo"), ("sample", "cloud-failed")],
+        WidgetSize::Medium4x2,
+        (40.0, 40.0),
+    ),
+    (
+        "com.deskkit.focus",
+        &[("mode", "todo"), ("sample", "cloud-conflict")],
+        WidgetSize::Large4x4,
+        (40.0, 232.0),
+    ),
+    (
+        "com.deskkit.focus",
+        &[("mode", "todo"), ("sample", "cloud-conflict")],
+        WidgetSize::Small2x2,
+        (400.0, 40.0),
+    ),
 ];
 
 #[allow(clippy::too_many_lines)]
@@ -228,7 +246,7 @@ pub fn run(
             values.insert((*key).to_string(), (*value).to_string());
         }
         sandbox.on_config_changed(&crate::serialize_config_kv(&values))?;
-        // 鬧鐘用稽核的狀態，預設是「七個鬧鐘」：有開有關，重複的日子各不相同
+        // 用稽核的狀態；鬧鐘預設是「七個鬧鐘」：有開有關，重複的日子各不相同
         let wanted = values.remove("sample").unwrap_or_else(|| "seven".into());
         let alarms = crate::audit_samples::samples_for(id)
             .into_iter()

@@ -61,6 +61,10 @@ pub mod widget_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_look;
 
+/// 社群倉庫的上架資料：樣式、預覽圖檔名與預覽設定（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_listing;
+
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic_file;
@@ -148,8 +152,15 @@ pub mod media_timeline;
 
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
+
+/// 帳號待辦的線路文字編碼
+pub mod todo_wire;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
 pub mod wireless_details;
+
+/// 官方小工具自己的資料：解除安裝時刪除什麼、確認文字怎麼說。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_data;
 
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
@@ -3232,6 +3243,10 @@ pub struct WidgetManifest {
     /// 通知的呈現方式（`[notifications]`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications: Option<ManifestNotificationsSection>,
+    /// 倉庫預覽圖用的設定值（`[preview.<樣式>]`，`[preview.all]` 套用到全部樣式）。
+    /// 只影響 `wgt preview` 產生的圖片，不影響安裝後的小工具（見 `store_listing`）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preview: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl ManifestPermissionsSection {
@@ -3393,6 +3408,8 @@ impl WidgetManifest {
         widget_config::check_config_visibility(&self.config)?;
         self.check_telemetry_by_mode()?;
         self.check_notifications()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        store_listing::check_preview(self)?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(
@@ -3488,10 +3505,21 @@ impl WidgetManifest {
     }
 
     /// 目前設定下「立即更新」的動作 ID（`[[actions]]` 中 `refresh = true` 且 `visible_when` 成立的
-    /// 第一個）；沒有時為 `None`。
+    /// 第一個）；沒有時為 `None`。雲端待辦還沒有連結帳號時也是 `None`：沒有東西可以更新。
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn refresh_action(&self, values: &BTreeMap<String, String>) -> Option<&str> {
+        let syncs_todo = self
+            .permissions
+            .host_actions
+            .iter()
+            .any(|name| name == host_actions::PERM_TODO_SYNC);
+        let linked = values
+            .get(todo_wire::ACCOUNTS_KEY)
+            .is_some_and(|wire| todo_wire::any_linked(wire));
+        if syncs_todo && !linked {
+            return None;
+        }
         self.actions
             .iter()
             .find(|action| {

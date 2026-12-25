@@ -1177,7 +1177,7 @@ impl ThumbnailHost {
         wallpaper: Option<&WallpaperBlurCache>,
         req: &mut ManagerThumbnailRequest,
     ) {
-        let Some(pkg) = registry.get(&req.widget_id) else {
+        let Some(pkg) = registry.get_or_available(&req.widget_id) else {
             req.result = Some(Err(ui_copy::THUMB_PACKAGE_MISSING.to_string()));
             return;
         };

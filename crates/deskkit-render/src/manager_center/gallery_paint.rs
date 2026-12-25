@@ -130,7 +130,7 @@ pub fn thumb_key(
     size: WidgetSize,
     shown: &WidgetLook,
 ) -> Option<ThumbKey> {
-    let entry = ui.widgets.get(widget)?;
+    let entry = ui.entry(widget)?;
     let palette = thumb_palette(ui).map(|p| palette_floats(&p));
     let tone = entry.tone_override.unwrap_or(ui.widget_tone);
     let eff_font = entry
@@ -495,6 +495,37 @@ pub struct ShelfGroup {
     pub contents: Vec<ShelfContent>,
 }
 
+/// [`ManagerUiState::entry`] 的索引從這裡開始是「更多小工具」的項目。
+pub const MORE_BASE: usize = usize::MAX / 2;
+
+impl ManagerUiState {
+    /// 展示架上第 `w` 項的套件：已安裝的（`widgets` 的索引），或「更多小工具」的
+    /// （[`MORE_BASE`] 起）。只有預覽、名稱與說明可以用它；桌面上的動作一律只看 `widgets`。
+    pub(super) fn entry(&self, w: usize) -> Option<&super::ManagerWidgetEntry> {
+        self.widgets
+            .get(w)
+            .or_else(|| self.more(w).map(|more| &more.entry))
+    }
+
+    /// 「更多小工具」的第 `w` 項；已安裝的為 `None`。
+    pub(super) fn more(&self, w: usize) -> Option<&super::ManagerAvailableWidget> {
+        self.available.get(w.checked_sub(MORE_BASE)?)
+    }
+}
+
+/// 目前列出的是「更多小工具」嗎（在這一頁搜尋也只找這一頁）？
+pub fn on_more(ui: &ManagerUiState) -> bool {
+    ui.shelf.category == ia::SHELF_MORE
+}
+
+fn more_row() -> ia::ShelfCategoryRow {
+    ia::ShelfCategoryRow {
+        id: ia::SHELF_MORE.to_string(),
+        name: ia::SHELF_MORE_NAME.to_string(),
+        hue: None,
+    }
+}
+
 /// 是否正在搜尋。
 fn searching(ui: &ManagerUiState) -> bool {
     !ui.gallery_query.trim().is_empty()
@@ -502,6 +533,9 @@ fn searching(ui: &ManagerUiState) -> bool {
 
 /// 目前生效的類別：搜尋時找全部；選中的自訂類別已刪除時回到全部。
 pub fn active_shelf_category(ui: &ManagerUiState) -> ia::ShelfCategoryRow {
+    if on_more(ui) {
+        return more_row();
+    }
     let rows = shelf_category_rows(ui);
     let searching = searching(ui);
     rows.iter()
@@ -564,6 +598,13 @@ pub fn shelf_category_rows(ui: &ManagerUiState) -> Vec<ia::ShelfCategoryRow> {
     ia::shelf_categories(&ui.custom_categories, has_other)
 }
 
+/// 側邊欄「小工具庫」的類別列，最後是「更多小工具」。
+pub fn sidebar_category_rows(ui: &ManagerUiState) -> Vec<ia::ShelfCategoryRow> {
+    let mut rows = shelf_category_rows(ui);
+    rows.push(more_row());
+    rows
+}
+
 /// 類別 `id` 的套件，依名稱。
 fn category_packages<'a>(ui: &'a ManagerUiState, id: &'a str) -> impl Iterator<Item = usize> + 'a {
     ui.gallery_order.iter().copied().filter(move |&w| {
@@ -606,6 +647,7 @@ pub fn tree_rows(ui: &ManagerUiState) -> Vec<SidebarRow> {
             }
         }
     }
+    rows.push(SidebarRow::Category(ia::SHELF_MORE.to_string()));
     rows
 }
 
@@ -621,6 +663,9 @@ pub fn tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usiz
 }
 
 fn find_tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usize)> {
+    if let Some(content) = more_contents(ui).into_iter().find(|c| c.id == *id) {
+        return Some((content.name, content.looks.len()));
+    }
     let entry = ui
         .gallery_order
         .iter()
@@ -634,16 +679,79 @@ fn find_tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usi
     ))
 }
 
-/// 第 `w` 個小工具在展示架上的內容；只列出符合目前搜尋的，符合的樣式排在前面。
-fn package_contents(ui: &ManagerUiState, w: usize) -> Vec<ShelfContent> {
-    let Some(entry) = ui.widgets.get(w) else {
-        return Vec::new();
-    };
+/// 「更多小工具」的內容：一個小工具一列（安裝的是整個小工具），展開後是它每種內容的每種樣式，
+/// 每種內容的第一種樣式排在最前面。
+fn more_contents(ui: &ManagerUiState) -> Vec<ShelfContent> {
+    let terms = gallery::query_terms(&ui.gallery_query);
+    ui.available
+        .iter()
+        .enumerate()
+        .filter_map(|(i, more)| {
+            let entry = &more.entry;
+            let widget = &entry.manifest.widget;
+            let size = gallery::nearest_size(&widget.sizes, ui.shelf.size)?;
+            let category = category_name(ui, entry);
+            if matching_modes(entry, Some(size), &category, &terms).is_empty() {
+                return None;
+            }
+            Some(ShelfContent {
+                widget: MORE_BASE + i,
+                id: ContentId {
+                    package: widget.id.clone(),
+                    mode: None,
+                },
+                name: widget.name.clone(),
+                caption: widget.description.clone(),
+                size: Some(size),
+                looks: package_looks(&entry.manifest, size),
+                others: 0,
+            })
+        })
+        .collect()
+}
+
+/// 整個套件在 `size` 的每種樣子與名稱：每種內容的第一種樣式在前（小預覽才看得出有哪些內容）。
+fn package_looks(
+    manifest: &deskkit_common::WidgetManifest,
+    size: WidgetSize,
+) -> Vec<(WidgetLook, String)> {
+    let modes = gallery::shelf_modes(manifest);
+    if modes.is_empty() {
+        return gallery::shelf_looks(manifest, None, Some(size));
+    }
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for (mode, _) in &modes {
+        let content = instances::content_name(manifest, Some(mode));
+        let mut looks = gallery::shelf_looks(manifest, Some(mode), Some(size))
+            .into_iter()
+            .map(|(look, style)| {
+                let name = if style.is_empty() {
+                    content.clone()
+                } else {
+                    format!("{content} · {style}")
+                };
+                (look, name)
+            });
+        first.extend(looks.next());
+        rest.extend(looks);
+    }
+    first.extend(rest);
+    first
+}
+
+fn category_name(ui: &ManagerUiState, entry: &super::ManagerWidgetEntry) -> String {
+    resolve_category_descriptor(&entry.category_id, &ui.custom_categories).name
+}
+
+/// 套件裡符合搜尋字詞的內容（沒有字詞時是全部）。
+fn matching_modes(
+    entry: &super::ManagerWidgetEntry,
+    size: Option<WidgetSize>,
+    category: &str,
+    terms: &[String],
+) -> Vec<Option<String>> {
     let widget = &entry.manifest.widget;
     let modes = gallery::shelf_modes(&entry.manifest);
-    let category = resolve_category_descriptor(&entry.category_id, &ui.custom_categories).name;
-    let size = gallery::nearest_size(&widget.sizes, ui.shelf.size).filter(|_| !entry.load_failed);
-    let terms = gallery::query_terms(&ui.gallery_query);
     let styles: Vec<Vec<String>> = if terms.is_empty() {
         Vec::new()
     } else {
@@ -657,17 +765,29 @@ fn package_contents(ui: &ManagerUiState, w: usize) -> Vec<ShelfContent> {
             modes.iter().map(|(mode, _)| names(Some(mode))).collect()
         }
     };
-    let mut found = gallery::matching_contents(
-        &terms,
+    gallery::matching_contents(
+        terms,
         &ShelfPackage {
             id: &widget.id,
             name: &widget.name,
             description: &widget.description,
-            category: &category,
+            category,
             modes: &modes,
             styles: &styles,
         },
-    );
+    )
+}
+
+/// 第 `w` 個小工具在展示架上的內容；只列出符合目前搜尋的，符合的樣式排在前面。
+fn package_contents(ui: &ManagerUiState, w: usize) -> Vec<ShelfContent> {
+    let Some(entry) = ui.widgets.get(w) else {
+        return Vec::new();
+    };
+    let widget = &entry.manifest.widget;
+    let category = category_name(ui, entry);
+    let size = gallery::nearest_size(&widget.sizes, ui.shelf.size).filter(|_| !entry.load_failed);
+    let terms = gallery::query_terms(&ui.gallery_query);
+    let mut found = matching_modes(entry, size, &category, &terms);
     if size.is_none() && !found.is_empty() {
         // 整個套件都無法載入：只說明一次
         found = vec![None];
@@ -749,6 +869,10 @@ fn shelf_signature(ui: &ManagerUiState) -> u64 {
                 .hash(&mut hasher);
         }
     }
+    for more in &ui.available {
+        let widget = &more.entry.manifest.widget;
+        (&widget.id, &widget.version, &more.entry.content_tag).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -765,6 +889,17 @@ fn with_cache<T>(ui: &ManagerUiState, body: impl FnOnce(&mut ShelfCache) -> T) -
 }
 
 fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
+    if on_more(ui) {
+        // 目前只有官方這一段；其他來源的在這裡接成下一段（標題與說明見 `more_note`）
+        return [(MORE_OFFICIAL, more_contents(ui))]
+            .into_iter()
+            .filter(|(_, contents)| !contents.is_empty())
+            .map(|(name, contents)| ShelfGroup {
+                name: name.to_string(),
+                contents,
+            })
+            .collect();
+    }
     let active = active_shelf_category(ui).id;
     let chosen = chosen_content(ui);
     shelf_category_rows(ui)
@@ -784,7 +919,9 @@ fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
 /// 目前這份清單的識別：每份清單各自記得哪些列展開。
 fn fold_scope(ui: &ManagerUiState) -> String {
     if searching(ui) {
-        SEARCH_SCOPE.to_string()
+        // 兩邊的搜尋結果各自記得展開了哪些
+        let more = on_more(ui).then_some("@search-more");
+        more.unwrap_or(SEARCH_SCOPE).to_string()
     } else {
         active_shelf_category(ui).id
     }
@@ -809,7 +946,9 @@ impl ShelfFolds {
         let count: usize = groups.iter().map(|g| g.contents.len()).sum();
         Self {
             open_by_default: scope == SEARCH_SCOPE
-                || (scope != ia::SHELF_CATEGORY_ALL && count <= gallery::AUTO_OPEN_MAX),
+                || (scope != ia::SHELF_CATEGORY_ALL
+                    && !on_more(ui)
+                    && count <= gallery::AUTO_OPEN_MAX),
             fixed: chosen_content(ui).is_some(),
             scope,
         }
@@ -941,7 +1080,7 @@ fn shelf_layout(ui: &ManagerUiState, groups: &[ShelfGroup], width: f32) -> Shelf
             group.contents.iter().map(block).collect()
         })
         .collect();
-    gallery::layout_shelf(&blocks, width)
+    gallery::layout_shelf(&blocks, width, on_more(ui))
 }
 
 /// 版面上每一列與每張卡片的 `(識別, 上緣)`，由上到下。
@@ -1322,7 +1461,7 @@ unsafe fn paint_gallery_list(
     let searching = searching(ui);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        if !searching && chosen_content(ui).is_none() {
+        if !searching && !on_more(ui) && chosen_content(ui).is_none() {
             // 暫時取出提示（不複製字串）：收合動畫結束時不放回
             if let Some(notice) = ui.recovery_notice.take() {
                 let painted = paint_recovery_card(page, ui, &notice, y);
@@ -1354,6 +1493,9 @@ unsafe fn paint_gallery_list(
         for (group, place) in groups.iter().zip(&layout.groups) {
             if let Some(top) = place.heading {
                 paint_heading(page, ui, &group.name, y + top, list_clip)?;
+                if on_more(ui) {
+                    paint_more_note(page, ui, &group.name, y + top, list_clip)?;
+                }
             }
             let card = offset(place.card, page.x0, y);
             if in_view(ui, card, list_clip) && !culled(&rect(card)) {
@@ -1398,6 +1540,103 @@ unsafe fn paint_gallery_list(
     }
 }
 
+/// 「更多小工具」裡隨 DeskKit 提供的那一段。
+const MORE_OFFICIAL: &str = "DeskKit 官方";
+
+/// 「更多小工具」各段標題後面的一句說明。
+fn more_note(heading: &str) -> &'static str {
+    if heading == MORE_OFFICIAL {
+        "隨 DeskKit 提供，不用下載"
+    } else {
+        ""
+    }
+}
+
+/// 「更多小工具」的段落標題後面接一句灰色的說明（標題已由 [`paint_heading`] 畫好）。
+unsafe fn paint_more_note(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    heading: &str,
+    top: f32,
+    list_clip: f32,
+) -> Result<(), RenderError> {
+    let text = more_note(heading);
+    if let Some(zone) = ui.info_zones.last_mut() {
+        zone.help = text.to_string();
+    }
+    let left = page.x0 + 2.0 + measure_ui_text(page.dwrite(), heading, 12.5, 600) + 8.0;
+    let note = FocusRect::new(left, top, page.x1, top + gallery::HEADING_H);
+    if !in_view(ui, note, list_clip) {
+        return Ok(());
+    }
+    let color = page.colors.text_muted;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            text,
+            12.0,
+            400,
+            rect(note),
+            color,
+            0,
+        )
+    }
+}
+
+/// 名稱後面的小標記：「新」用強調色，其他用灰色。回傳它的右緣。
+unsafe fn draw_state_tag(
+    page: &PageCtx<'_>,
+    label: &str,
+    fresh: bool,
+    left: f32,
+    row: D2D_RECT_F,
+) -> Result<f32, RenderError> {
+    let (text, height, _) = SAMPLE_TAG;
+    let width = measure_ui_text(page.dwrite(), label, text, 500).ceil() + 14.0;
+    let top = f32::midpoint(row.top, row.bottom) - height * 0.5;
+    let bounds = FocusRect::new(left, top, left + width, top + height);
+    let radius = height * 0.5;
+    let colors = page.colors;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if colors.high_contrast {
+            stroke_inset_rounded(page.ctx, rect(bounds), radius, colors.text_primary, 1.0)?;
+        } else {
+            let fill = if fresh {
+                let c = colors.accent_ui;
+                ColorRgba::new(c.r, c.g, c.b, 0.16)
+            } else {
+                neutral_fill(colors, 0.07)
+            };
+            let shape = D2D1_ROUNDED_RECT {
+                rect: rect(bounds),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            page.ctx
+                .FillRoundedRectangle(&raw const shape, &solid(page.ctx, fill)?);
+        }
+        let color = if fresh && !colors.high_contrast {
+            colors.link_text
+        } else {
+            colors.text_secondary
+        };
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            label,
+            text,
+            500,
+            rect(bounds),
+            color,
+            1,
+        )?;
+    }
+    Ok(bounds.right)
+}
+
 /// 兩列之間的細線，從文字左緣開始。
 unsafe fn paint_separator(page: &PageCtx<'_>, y: f32) -> Result<(), RenderError> {
     let left = page.x0 + gallery::ROW_PAD + ROW_ICON + ROW_ICON_GAP;
@@ -1436,6 +1675,11 @@ unsafe fn paint_no_results(
             format!("找不到符合「{}」的小工具", ui.gallery_query.trim()),
             "請試試其他名稱；按 Esc 清除搜尋。",
         )
+    } else if category.id == ia::SHELF_MORE {
+        (
+            "官方小工具都已經安裝".to_string(),
+            "解除安裝過的小工具會出現在這裡，可以隨時裝回來。",
+        )
     } else if category.id != ia::SHELF_CATEGORY_ALL {
         (
             format!("「{}」裡還沒有小工具", category.name),
@@ -1444,7 +1688,7 @@ unsafe fn paint_no_results(
     } else {
         (
             "尚未安裝任何小工具".to_string(),
-            "到「系統」安裝小工具套件，或還原內建小工具。",
+            "從側邊欄的「更多小工具」安裝官方小工具，或到「系統」安裝小工具套件。",
         )
     };
     let top = y + 40.0;
@@ -1608,10 +1852,15 @@ unsafe fn paint_row(
     let hit = HitId::ShelfFold(w, content.id.mode.clone());
     let single = content.single();
     let closed = 1.0 - row.open;
+    // 「更多小工具」：「安裝」固定在預覽與「N 種」之間，預覽往左讓出它的位置，放不下的不畫
+    let removed = ui.more(w).map(|more| more.removed);
+    let shift = if removed.is_some() { INSTALL_SLOT } else { 0.0 };
+    let text_min = bounds.left + gallery::ROW_PAD + gallery::ROW_TEXT_MIN_W;
     let previews: Vec<FocusRect> = block
         .previews
         .iter()
-        .map(|r| offset(*r, page.x0, list_top))
+        .map(|r| offset(*r, page.x0 - shift, list_top))
+        .filter(|r| removed.is_none() || r.left >= text_min)
         .collect();
     if closed > 0.0 {
         for ((look, _), place) in content.looks.iter().zip(&previews) {
@@ -1629,7 +1878,16 @@ unsafe fn paint_row(
         .widgets
         .get(w)
         .is_some_and(|e| e.enabled && e.safe_mode_paused);
-    let add = content.looks.first().filter(|_| single && row.open < 0.5);
+    let add = content
+        .looks
+        .first()
+        .filter(|_| single && removed.is_none() && row.open < 0.5);
+    let install = removed.map(|_| {
+        let top = f32::midpoint(bounds.top, bounds.bottom) - 12.0;
+        let right = tail.left + 4.0;
+        let width = add_button_width(page, INSTALL_LABEL);
+        FocusRect::new(right - width, top, right, top + 24.0)
+    });
     let button = add.map(|(look, _)| {
         let (label, hit) = add_button(w, look, size, paused);
         let width = add_button_width(page, label);
@@ -1690,6 +1948,8 @@ unsafe fn paint_row(
             // 展開後小預覽淡出，說明可以用到整列的寬度
             let text_right = if let Some((_, _, place)) = &others {
                 place.left
+            } else if let Some(place) = install.filter(|_| row.open > 0.5 || previews.is_empty()) {
+                place.left
             } else if row.open > 0.5 {
                 tail.left
             } else {
@@ -1712,13 +1972,20 @@ unsafe fn paint_row(
                 colors.text_primary,
                 0,
             )?;
-            if let Some(entry) = ui.widgets.get(w)
+            // 名稱右邊依序是標記、實際的尺寸與「示意」
+            let mut after = text.left + measure_ui_text(dwrite, &content.name, 13.0, 600);
+            if let Some(removed) = removed {
+                let label = if removed { "解除安裝過" } else { "新" };
+                after = draw_state_tag(page, label, !removed, after + 8.0, text)?;
+            }
+            if let Some(entry) = ui.entry(w)
                 && gallery::nearest_size(&entry.manifest.widget.sizes, ui.shelf.size)
                     != Some(ui.shelf.size)
             {
                 // 不支援整頁共用的尺寸：寫出實際的尺寸
-                let left = text.left + measure_ui_text(dwrite, &content.name, 13.0, 600) + 8.0;
+                let left = after + 8.0;
                 let label = instances::size_short(size);
+                after = left + measure_ui_text(dwrite, label, 12.0, 400);
                 let place = D2D_RECT_F { left, ..text };
                 draw_ui_text(
                     page.ctx,
@@ -1749,6 +2016,10 @@ unsafe fn paint_row(
             if let Some((label, hit, place)) = &others {
                 let lit = ui.hovered.as_ref() == Some(hit);
                 draw_add_button(page, label, *place, lit)?;
+            }
+            if let Some(place) = install {
+                let lit = ui.hovered.as_ref() == Some(&HitId::ShelfInstall(w));
+                draw_add_button(page, INSTALL_LABEL, place, lit)?;
             }
             if let Some((label, hit, place)) = &button {
                 let lit = ui.hovered.as_ref() == Some(hit);
@@ -1788,8 +2059,7 @@ unsafe fn paint_row(
             }
             if sample && row.open < 0.5 {
                 // 小預覽是示意內容：標在名稱旁
-                let left = text.left + measure_ui_text(dwrite, &content.name, 13.0, 600);
-                draw_sample_tag(page, left + SAMPLE_TAG.2, text)?;
+                draw_sample_tag(page, after + SAMPLE_TAG.2, text)?;
             }
         }
     }
@@ -1812,6 +2082,12 @@ unsafe fn paint_row(
             rect: rect(place),
         });
     }
+    if let Some(place) = install {
+        ui.hits.push(HitZone {
+            id: HitId::ShelfInstall(w),
+            rect: rect(place),
+        });
+    }
     if let Some((_, id, place)) = others {
         ui.hits.push(HitZone {
             id,
@@ -1820,6 +2096,10 @@ unsafe fn paint_row(
     }
     Ok(())
 }
+
+/// 「更多小工具」的「安裝」，以及預覽要讓給它的寬度。
+const INSTALL_LABEL: &str = "安裝";
+const INSTALL_SLOT: f32 = 58.0;
 
 /// 滑過一列時底色的圓角。
 const ROW_HOVER_RADIUS: f32 = 8.0;
@@ -2155,6 +2435,19 @@ unsafe fn paint_cell_labels(
     visible: bool,
 ) -> Result<(), RenderError> {
     let (w, size, tile) = (cell.content.widget, cell.size, &cell.tile);
+    if ui.more(w).is_some() {
+        // 還沒安裝：只看得到樣子，不能加入也不能拖
+        if visible && !culled(&rect(tile.frame)) {
+            let sample = shows_sample(ui, w, size, cell.look);
+            // SAFETY: 呼叫端確保位於有效繪製階段。
+            unsafe {
+                clip_unfolding(page, cell, || {
+                    draw_cell_title(page, cell, sample).map(|_| ())
+                })?;
+            }
+        }
+        return Ok(());
+    }
     let Some(entry) = ui.widgets.get(w) else {
         return Ok(());
     };
@@ -2245,9 +2538,9 @@ unsafe fn draw_cell_title(
 ) -> Result<f32, RenderError> {
     let row = rect(cell.tile.title);
     let dwrite = page.dwrite();
-    // 沒有樣式可選：名稱已在列上，這裡寫尺寸
+    // 這個尺寸只有一種樣子：寫內容的名稱
     let name = if cell.name.is_empty() {
-        gallery::size_name(cell.size)
+        &cell.content.name
     } else {
         cell.name
     };

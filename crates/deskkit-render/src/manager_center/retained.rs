@@ -188,6 +188,10 @@ impl ManagerUiState {
                             .map(|r| r.reach),
                     );
                 }
+                HitId::ShelfInstall(w) => {
+                    let rows = self.frame.rows.iter();
+                    areas.extend(rows.filter(|r| r.widget == *w).map(|r| r.reach));
+                }
                 HitId::ShelfCard(w, look, _) | HitId::ShelfAdd(w, look, _) => {
                     let cards = self.frame.cards.iter();
                     areas.extend(

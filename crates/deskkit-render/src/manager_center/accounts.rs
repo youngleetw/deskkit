@@ -10,6 +10,7 @@
 #![allow(unsafe_code)] // Direct2D 繪圖邊界
 
 use deskkit_common::account_services::{self, AccountGroup, AccountService, DeviceCode};
+use deskkit_common::widget_data::UninstallFacts;
 use deskkit_common::{ColorRgba, ThemeMode, WidgetConfigField, WidgetManifest, ics_sources};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -62,6 +63,8 @@ pub struct ManagerAccountStatus {
     pub state: ManagerAccountState,
     /// 等待瀏覽器時要使用者到網頁輸入或核對的代碼（只顯示與複製）
     pub code: Option<DeviceCode>,
+    /// 還沒存回帳號的修改有幾項：登出會捨棄它們
+    pub unsaved: usize,
 }
 
 /// 一個實例可以登入的服務。
@@ -212,6 +215,8 @@ enum ConfirmKind {
     SignIn(&'static str),
     /// 只看說明
     About(&'static str),
+    /// 解除安裝一個小工具
+    Uninstall,
 }
 
 /// 顯示中的確認工作表。
@@ -718,10 +723,18 @@ fn build_confirm(
             } else {
                 format!("要中斷「{}」的連結嗎？", service.name)
             };
-            let body = format!(
+            let mut body = format!(
                 "這會刪除這台電腦上保存的登入資料，桌面上所有「{}」卡片都會受影響。",
                 entry.manifest.widget.name
             );
+            let unsaved = view
+                .statuses
+                .iter()
+                .find(|s| s.package == group.package && s.service == *id)
+                .map_or(0, |s| s.unsaved);
+            if unsaved > 0 {
+                body = format!("有 {unsaved} 項修改還沒存到這個帳號，會一起捨棄。{body}");
+            }
             (ask, body, service.sign_out)
         }
         AccountRow::Feed(i) => {
@@ -744,6 +757,65 @@ fn build_confirm(
         button: Some(button),
         origin: AccountHit::More(row.clone()),
     })
+}
+
+/// 解除安裝前的確認：會失去什麼要說清楚，並說明只想收起卡片時該用哪個動作。
+/// `cards`：桌面上有幾張它的卡片；`facts`：現在會一併刪除的帳號內容。
+fn uninstall_confirm(
+    entry: &ManagerWidgetEntry,
+    cards: usize,
+    facts: &UninstallFacts,
+) -> AccountConfirm {
+    let widget = &entry.manifest.widget;
+    let bundled = entry.source == deskkit_common::package::PackageSource::Bundled;
+    let mut lines = Vec::new();
+    // 一個小工具可能有好幾種內容，分頁只顯示其中一種的名稱：先說清楚會一起解除安裝的有哪些
+    let contents = super::gallery::shelf_modes(&entry.manifest);
+    if contents.len() > 1 {
+        let labels: Vec<&str> = contents.iter().map(|(_, label)| label.as_str()).collect();
+        lines.push(format!("包含：{}。", labels.join("、")));
+    }
+    let gone = match cards {
+        0 => String::new(),
+        n => format!("桌面上的 {n} 張卡片會收起。"),
+    };
+    if bundled {
+        lines.push(format!(
+            "{gone}外觀與選項會留著，之後可以在「更多小工具」再安裝。"
+        ));
+        lines.extend(
+            deskkit_common::widget_data::data_of(&widget.id)
+                .map(|data| data.describe_loss(facts))
+                .filter(|text| !text.is_empty()),
+        );
+    } else {
+        lines.push(format!("{gone}它的設定與資料會一起刪除。"));
+    }
+    lines.push(format!(
+        "解除安裝後 {} 秒內可以復原。只是不想看到卡片的話，用「{}」就好，不會刪除任何東西。",
+        super::UNDO_REMOVAL_WINDOW.as_secs(),
+        deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
+    ));
+    AccountConfirm {
+        instance_key: entry.instance_key.clone(),
+        kind: ConfirmKind::Uninstall,
+        title: format!("要解除安裝「{}」嗎？", widget.name),
+        body: lines.join("\n"),
+        button: Some(deskkit_common::ui_copy::LABEL_UNINSTALL),
+        origin: AccountHit::Add,
+    }
+}
+
+impl ManagerUiState {
+    /// 打開解除安裝的確認工作表。
+    pub(super) fn ask_uninstall(&mut self, w_idx: usize, facts: &UninstallFacts) {
+        if let Some(entry) = self.widgets.get(w_idx) {
+            let id = &entry.manifest.widget.id;
+            let same = self.widgets.iter().filter(|w| &w.manifest.widget.id == id);
+            let cards = same.filter(|w| w.enabled).count();
+            self.accounts.confirm = Some(uninstall_confirm(entry, cards, facts));
+        }
+    }
 }
 
 /// 登入前的說明（`about` 時只看說明）；不需要說明的服務為 `None`。
@@ -1146,6 +1218,19 @@ impl WindowRuntime<'_, '_> {
             .iter()
             .position(|w| w.instance_key == confirm.instance_key);
         let accept = accept && confirm.button.is_some();
+        if confirm.kind == ConfirmKind::Uninstall {
+            // 取消時焦點回到原來的按鈕；執行後由捲動與換頁決定
+            if let Some(w_idx) = w_idx {
+                if accept {
+                    self.uninstall_widget(w_idx);
+                    self.emit_live_change();
+                } else {
+                    let key = a11y::hit_key(&HitId::WidgetUninstall(w_idx));
+                    self.ui.focus.set(Some(key));
+                }
+            }
+            return;
+        }
         // 焦點回到原來的控制項；執行後那一列會消失，改到「新增帳號」
         if let Some(w_idx) = w_idx {
             let hit = if accept {
@@ -1160,7 +1245,7 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         match &confirm.kind {
-            ConfirmKind::About(_) => {}
+            ConfirmKind::About(_) | ConfirmKind::Uninstall => {}
             ConfirmKind::SignIn(id) => {
                 let service = self
                     .ui
@@ -1859,9 +1944,13 @@ pub(super) unsafe fn paint_confirm_sheet(
         * super::measure_wrapped_lines(dwrite, &confirm.title, 15.0, 600, text_w).clamp(1, 2)
             as f32;
     // 登入說明是一行一點的條列；登出與移除是一段話
-    let bullets = !matches!(confirm.kind, ConfirmKind::Remove(_));
+    let bullets = matches!(confirm.kind, ConfirmKind::SignIn(_) | ConfirmKind::About(_));
     let indent = if bullets { BULLET_INDENT } else { 0.0 };
-    let gap = if bullets { BULLET_GAP } else { 0.0 };
+    let gap = match confirm.kind {
+        ConfirmKind::Remove(_) => 0.0,
+        ConfirmKind::Uninstall => 8.0,
+        ConfirmKind::SignIn(_) | ConfirmKind::About(_) => BULLET_GAP,
+    };
     let mut body_h = -gap;
     let points: Vec<(&str, f32, f32)> = confirm
         .body
@@ -1937,7 +2026,7 @@ pub(super) unsafe fn paint_confirm_sheet(
         let btn_top = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
         let mut right = geom.text_r;
         let accept_kind = match confirm.kind {
-            ConfirmKind::Remove(_) => ButtonKind::Destructive,
+            ConfirmKind::Remove(_) | ConfirmKind::Uninstall => ButtonKind::Destructive,
             ConfirmKind::SignIn(_) | ConfirmKind::About(_) => ButtonKind::Normal,
         };
         let accept = confirm.button.map(|label| (true, label, accept_kind));
@@ -2077,6 +2166,10 @@ pub struct ManagerPreviewAccounts {
     pub notice: Option<String>,
     /// 顯示「關於這個登入」
     pub about: Option<String>,
+    /// 顯示解除安裝這個小工具的確認工作表
+    pub uninstall: bool,
+    /// 確認工作表：會一併刪除的帳號內容
+    pub uninstall_facts: UninstallFacts,
 }
 
 /// 預覽：套用帳號狀態與開啟中的步驟或工作表。
@@ -2085,6 +2178,9 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
     let Some(w_idx) = tab.checked_sub(MANAGER_FIRST_WIDGET_TAB) else {
         return;
     };
+    if preview.uninstall {
+        ui.ask_uninstall(w_idx, &preview.uninstall_facts);
+    }
     let Some(entry) = ui.widgets.get(w_idx).cloned() else {
         return;
     };

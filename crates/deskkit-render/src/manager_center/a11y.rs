@@ -319,7 +319,6 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::UpdateAction => "update".to_string(),
         HitId::UpdateLink(idx) => format!("update:link:{idx}"),
         HitId::ToggleAutoUpdate => "update:auto".to_string(),
-        HitId::BtnRestoreBundled => "restore-bundled".to_string(),
         HitId::BtnExportDiagnostics => "export".to_string(),
         HitId::WidgetShow(w) => format!("w{w}:show"),
         HitId::WidgetDuplicate(w) => format!("w{w}:duplicate"),
@@ -368,6 +367,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfAdd(w, look, size) => shelf_card_key(*w, "add", look, *size),
         HitId::ShelfFold(w, mode) => format!("g{w}:fold:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfFoldAll => "shelf:fold-all".to_string(),
+        HitId::ShelfInstall(w) => format!("g{w}:install"),
         HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
@@ -586,12 +586,17 @@ fn gallery_block(w: usize, mode: Option<&str>, name: &str) -> Container {
     }
 }
 
-/// 樣子的朗讀名稱：「時鐘，指針」；沒有樣式可選時只有內容名稱。
-fn look_name(ui: &ManagerUiState, w: usize, look: &WidgetLook) -> Option<(String, String)> {
+/// 樣子的朗讀名稱：「時鐘，指針」；這個尺寸只有一種樣子時只有內容名稱。
+fn look_name(
+    ui: &ManagerUiState,
+    w: usize,
+    look: &WidgetLook,
+    size: WidgetSize,
+) -> Option<(String, String)> {
     let entry = ui.widgets.get(w)?;
     let mode = look.mode.as_deref();
     let content = super::instances::content_name(&entry.manifest, mode);
-    let style = gallery::shelf_looks(&entry.manifest, mode, None)
+    let style = gallery::shelf_looks(&entry.manifest, mode, Some(size))
         .into_iter()
         .find(|(known, _)| known == look)
         .map(|(_, name)| name)
@@ -606,7 +611,7 @@ fn look_name(ui: &ManagerUiState, w: usize, look: &WidgetLook) -> Option<(String
 /// 展示架的列、卡片、「加入」與尺寸選擇。
 fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let card = |w: usize, look: &WidgetLook, size: WidgetSize| {
-        let (content, full) = look_name(ui, w, look)?;
+        let (content, full) = look_name(ui, w, look, size)?;
         let placed = gallery_paint::placed_sizes(ui, w, size, look);
         let help = match placed.iter().filter(|s| **s == size).count() {
             0 => String::new(),
@@ -615,8 +620,19 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
         Some((gallery_block(w, look.mode.as_deref(), &content), full, help))
     };
     let d = match hit {
+        HitId::ShelfInstall(w) => {
+            let widget = &ui.entry(*w)?.manifest.widget;
+            Description {
+                container: Some(gallery_block(*w, None, &widget.name)),
+                focus_group: Some("shelf:installs".to_string()),
+                ..Description::button(
+                    format!("安裝 {}", widget.name),
+                    "放進小工具庫，不會自己出現在桌面上",
+                )
+            }
+        }
         HitId::ShelfFold(w, mode) => {
-            let entry = ui.widgets.get(*w)?;
+            let entry = ui.entry(*w)?;
             let id = gallery::ContentId {
                 package: entry.manifest.widget.id.clone(),
                 mode: mode.clone(),
@@ -627,7 +643,11 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
                 focus_group: Some("shelf:contents".to_string()),
                 ..Description::disclosure(
-                    format!("{name}，{count} 種樣式"),
+                    match ui.more(*w).map(|more| more.removed) {
+                        Some(true) => format!("{name}，解除安裝過，{count} 種樣式"),
+                        Some(false) => format!("{name}，新，{count} 種樣式"),
+                        None => format!("{name}，{count} 種樣式"),
+                    },
                     gallery::content_caption(&entry.manifest, mode.as_deref()),
                     gallery_paint::is_unfolded(ui, &id),
                 )
@@ -999,10 +1019,6 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 .get(*idx)
                 .map_or_else(String::new, |(label, _)| label.clone()),
             ui.update.title.as_str(),
-        ),
-        HitId::BtnRestoreBundled => Description::button(
-            format!("還原內建小工具（{}）", ui.removed_bundled_count),
-            "",
         ),
         HitId::BtnExportDiagnostics => Description::button(
             format!("診斷包：{}", busy.map_or("匯出…", |_| "處理中…")),
@@ -1704,6 +1720,15 @@ fn tree_row(
     row: &SidebarRow,
 ) -> Option<(HitId, String, String, Option<bool>)> {
     match row {
+        SidebarRow::Category(id) if id == super::ia::SHELF_MORE => {
+            let name = super::ia::SHELF_MORE_NAME;
+            let name = match ui.available.len() {
+                0 => name.to_string(),
+                n => format!("{name}，{n} 個可以安裝"),
+            };
+            let help = "列出還沒安裝的官方小工具".to_string();
+            Some((HitId::ShelfCategory(id.clone()), name, help, None))
+        }
         SidebarRow::Category(id) => {
             let category = categories.iter().find(|c| c.id == *id)?;
             let open = gallery_paint::category_has_contents(ui, id)
@@ -2928,7 +2953,7 @@ default = ""
                 category_id: "life".to_string(),
                 font_override: None,
             }],
-            removed_bundled_count: 0,
+            available: Vec::new(),
             autostart: AutostartView {
                 enabled: true,
                 caption: String::new(),

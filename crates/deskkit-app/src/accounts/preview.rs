@@ -47,6 +47,7 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                 service: (*service).to_string(),
                 state: *state,
                 code: None,
+                unsaved: 0,
             })
             .collect(),
         // 示範有內建用戶端的版本

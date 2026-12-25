@@ -402,7 +402,13 @@ impl PreviewThumbnails {
     ) -> Vec<ManagerPreviewThumbnail> {
         let shelf_size = shelf_size.unwrap_or(WidgetSize::Medium4x2);
         let sizes = |id: &str| -> (Vec<WidgetSize>, Option<WidgetSize>) {
-            let of_package = input.widgets.iter().filter(|w| w.manifest.widget.id == id);
+            // 「更多小工具」的縮圖與已安裝的相同畫法
+            let more = input.available.iter().map(|more| &more.entry);
+            let of_package = input
+                .widgets
+                .iter()
+                .chain(more)
+                .filter(|w| w.manifest.widget.id == id);
             let nearest = of_package
                 .clone()
                 .next()
@@ -575,7 +581,9 @@ fn feed_demo(
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
-    if instance.empty && lacks_data(pkg.id(), &instance.config, true) {
+    // 一般示意資料沒有啟動器的項目：與實機的小工具庫一樣改用示意項目，才看得出圖示與清單的差別
+    let bare_launcher = pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID;
+    if (instance.empty || bare_launcher) && lacks_data(pkg.id(), &instance.config, instance.empty) {
         let mode = instance
             .config
             .get(MODE_CONFIG_KEY)

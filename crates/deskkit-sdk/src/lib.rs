@@ -46,7 +46,7 @@ pub use deskkit_common::{
     ThermalZone,
 };
 pub use deskkit_common::{
-    ai_providers, cities, host_options, launcher, media_timeline, tile_icon, time_text,
+    ai_providers, cities, host_options, launcher, media_timeline, tile_icon, time_text, todo_wire,
 };
 pub use refresh::Refresh;
 

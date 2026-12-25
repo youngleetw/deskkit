@@ -1,7 +1,10 @@
 //! `wgt` — DeskKit 官方小工具套件開發、打包與獨立安裝/升級 CLI 工具。
 //!
 //! 支援小工具獨立於主程式的完整生命週期：
-//! - `wgt new <dir> <widget-id> <display-name> [--sdk <DeskKit 原始碼目錄>]`：建立可獨立建置的小工具專案
+//! - `wgt new <dir> <widget-id> <display-name> [--template value|list|clock]`：以範本建立可獨立建置的小工具專案
+//! - `wgt check [專案目錄] [--store]`：建置、沙盒、排版、預覽圖與測試一次跑完；`--store` 加上社群倉庫的規則
+//! - `wgt preview [專案目錄] [--out <目錄>]`：每個樣式 × 尺寸 × 深淺色各一張圖與一頁總覽
+//! - `wgt describe <專案目錄>`：以 JSON 印出清單的內容（社群倉庫的索引產生器使用）
 //! - `wgt build [專案目錄] [--install] [--force]`：編譯、AOT 預編譯並打包成 `dist/<widget-id>`，可順便安裝
 //! - `wgt verify <manifest.toml>`：驗證 Manifest 語法、權限、獨立設定 Schema 與宿主版本相容性
 //! - `wgt pack <widget.wasm> <output.cwasm> [--trust-manifest <manifest.toml>]`：AOT 預編譯為單一 `.cwasm`
@@ -24,6 +27,11 @@
 
 #![forbid(unsafe_code)]
 
+mod check;
+mod scaffold;
+mod source_scan;
+mod store_rules;
+
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
@@ -36,8 +44,7 @@ use deskkit_common::archive::{ArchiveLimits, extract_file_to_new_dir, write_zip}
 use deskkit_common::package::{
     ExpectedSourceDigests, PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE,
     PackageRegistry, PackageSource, check_installable, default_user_packages_dir,
-    install_or_upgrade_package, is_reserved_widget_id, load_package_dir, load_package_source_dir,
-    uninstall_package,
+    install_or_upgrade_package, load_package_dir, load_package_source_dir, uninstall_package,
 };
 use deskkit_common::trust::{default_local_trust_path, record_local_trust, sha256_hex};
 use deskkit_common::{
@@ -65,21 +72,29 @@ fn main() -> Result<()> {
     result
 }
 
+/// `wgt new`：以範本建立專案。
+fn new_project(args: &[String]) -> Result<()> {
+    let (Some(dir), Some(id), Some(name)) = (args.get(2), args.get(3), args.get(4)) else {
+        bail!(
+            "用法: wgt new <目錄> <widget-id> <顯示名稱> [--template value|list|clock] [--sdk <DeskKit 原始碼目錄>]"
+        );
+    };
+    let template = scaffold::Template::parse(flag_value(args, "--template").unwrap_or("value"))?;
+    let sdk = scaffold::SdkSource::from_args(
+        flag_value(args, "--sdk"),
+        flag_value(args, "--sdk-git"),
+        flag_value(args, "--sdk-tag"),
+        env::var_os("DESKKIT_SDK_DIR").map(PathBuf::from),
+    )?;
+    scaffold::create(Path::new(dir), id, name, template, &sdk)
+}
+
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("new") => {
-            let (Some(dir), Some(id), Some(name)) = (args.get(2), args.get(3), args.get(4)) else {
-                bail!("用法: wgt new <目錄> <widget-id> <顯示名稱> [--sdk <DeskKit 原始碼目錄>]");
-            };
-            let sdk_root = flag_value(&args, "--sdk").map(PathBuf::from);
-            scaffold_widget_project(Path::new(dir), id, name, sdk_root.as_deref())?;
-        }
+        Some("new") => new_project(&args)?,
         Some("build") => {
-            let dir = args
-                .get(2)
-                .filter(|a| !a.starts_with("--"))
-                .map_or_else(|| PathBuf::from("."), PathBuf::from);
+            let dir = project_arg(&args);
             let pkg_dir = build_widget_project(&dir, &trust_store_path(&args))?;
             if args.iter().any(|a| a == "--install") {
                 install_or_upgrade_cli(&pkg_dir, &args)?;
@@ -87,6 +102,23 @@ fn run() -> Result<()> {
                 println!("  安裝到本機: wgt install {}", pkg_dir.display());
             }
         }
+        Some("check") => {
+            let has = |flag: &str| args.iter().any(|a| a == flag);
+            let options = check::CheckOptions {
+                store: has("--store"),
+                official: has("--official"),
+                skip_tests: has("--skip-tests"),
+                out: flag_value(&args, "--out").map(PathBuf::from),
+                app: flag_value(&args, "--app").map(PathBuf::from),
+            };
+            check::run(&project_arg(&args), &options)?;
+        }
+        Some("preview") => check::preview(
+            &project_arg(&args),
+            flag_value(&args, "--out").map(Path::new),
+            flag_value(&args, "--app").map(Path::new),
+        )?,
+        Some("describe") => check::describe(&project_arg(&args))?,
         Some("verify") => {
             let Some(path_str) = args.get(2) else {
                 bail!("用法: wgt verify <manifest.toml>");
@@ -166,7 +198,16 @@ fn print_usage() {
         env!("CARGO_PKG_VERSION")
     );
     println!("可用指令:");
-    println!("  wgt new <dir> <id> <name> [--sdk <DeskKit 目錄>]   建立可獨立建置的小工具專案");
+    println!(
+        "  wgt new <dir> <id> <name> [--template value|list|clock] 以範本建立可獨立建置的小工具專案"
+    );
+    println!(
+        "  wgt check [專案目錄] [--store] [--skip-tests] [--out <目錄>] 一次跑完全部檢查；--store 加上社群倉庫的規則"
+    );
+    println!(
+        "  wgt preview [專案目錄] [--out <目錄>]              產生每個樣式與尺寸的預覽圖與總覽頁"
+    );
+    println!("  wgt describe [專案目錄]                           以 JSON 印出清單內容");
     println!(
         "  wgt build [專案目錄] [--install] [--force]        編譯並打包成 dist/<id>（可順便安裝）"
     );
@@ -570,50 +611,11 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// 目錄是否為 `DeskKit` 原始碼根目錄（內含小工具 SDK）。
-fn has_sdk(root: &Path) -> bool {
-    root.join("crates")
-        .join("deskkit-sdk")
-        .join("Cargo.toml")
-        .is_file()
-}
-
-/// 找出 `DeskKit` 原始碼根目錄：`--sdk` 指定 → `DESKKIT_SDK_DIR` 環境變數 → 目前目錄與 `wgt` 執行檔的上層目錄。
-fn locate_sdk_root(explicit: Option<&Path>) -> Result<PathBuf> {
-    if let Some(root) = explicit {
-        if has_sdk(root) {
-            return Ok(root.to_path_buf());
-        }
-        bail!(
-            "{} 不是 DeskKit 原始碼目錄（找不到 crates/deskkit-sdk/Cargo.toml）",
-            root.display()
-        );
-    }
-    if let Some(root) = env::var_os("DESKKIT_SDK_DIR").map(PathBuf::from) {
-        if has_sdk(&root) {
-            return Ok(root);
-        }
-        bail!(
-            "環境變數 DESKKIT_SDK_DIR 指向的 {} 不是 DeskKit 原始碼目錄",
-            root.display()
-        );
-    }
-    let starts = [env::current_dir().ok(), env::current_exe().ok()];
-    for start in starts.iter().flatten() {
-        if let Some(root) = start.ancestors().find(|dir| has_sdk(dir)) {
-            return Ok(root.to_path_buf());
-        }
-    }
-    bail!(
-        "找不到 DeskKit 小工具 SDK。請以 --sdk <DeskKit 原始碼目錄> 指定，或設定環境變數 DESKKIT_SDK_DIR"
-    )
-}
-
-/// 轉成 Cargo.toml 可用的絕對路徑字串（正斜線、去除 Windows 的 `\\?\` 前綴）。
-fn toml_path(path: &Path) -> String {
-    let absolute = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = absolute.to_string_lossy().replace('\\', "/");
-    text.strip_prefix("//?/").unwrap_or(&text).to_string()
+/// 專案目錄參數；省略時是目前目錄。
+fn project_arg(args: &[String]) -> PathBuf {
+    args.get(2)
+        .filter(|a| !a.starts_with("--"))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 /// 讀出專案 Cargo.toml 的套件名稱（`[package]` 區段的 `name`）。
@@ -637,22 +639,44 @@ fn cargo_package_name(cargo_toml: &str) -> Option<String> {
     None
 }
 
-/// 專案的 cargo 輸出目錄（尊重 `CARGO_TARGET_DIR`）。
-fn project_target_dir(project: &Path) -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR").map_or_else(|| project.join("target"), PathBuf::from)
+/// 專案的 cargo 輸出目錄（由 cargo 回答：工作區成員、`CARGO_TARGET_DIR` 與 cargo 設定都算在內）。
+fn project_target_dir(project: &Path) -> Result<PathBuf> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(project)
+        .output()
+        .context("無法執行 cargo（請確認已安裝 Rust 工具鏈）")?;
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "cargo 讀不懂這個專案: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        })?;
+    metadata["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .context("cargo metadata 沒有回報輸出目錄")
 }
 
 /// 編譯小工具專案為 WASM Component、AOT 預編譯並打包成 `<專案>/dist/<widget-id>`；回傳套件目錄。
 fn build_widget_project(project: &Path, trust_store: &Path) -> Result<PathBuf> {
     let manifest_path = project.join(PACKAGE_MANIFEST_FILE);
-    let raw_manifest = fs::read_to_string(&manifest_path).with_context(|| {
-        format!(
+    if !manifest_path.is_file() {
+        bail!(
             "{} 不是小工具專案（找不到 {PACKAGE_MANIFEST_FILE}）",
             project.display()
-        )
-    })?;
-    let manifest = WidgetManifest::from_toml_str(&raw_manifest)
-        .with_context(|| format!("Manifest 驗證失敗: {}", manifest_path.display()))?;
+        );
+    }
+    let (manifest, _) = read_manifest_with_digest(&manifest_path)?;
+    let pkg_dir = project.join("dist").join(&manifest.widget.id);
+    build_package(project, &pkg_dir, trust_store, false)?;
+    Ok(pkg_dir)
+}
+
+/// 編譯專案並把套件放到 `pkg_dir`。`locked`：`Cargo.lock` 必須存在而且不必更新。
+fn build_package(project: &Path, pkg_dir: &Path, trust_store: &Path, locked: bool) -> Result<()> {
+    let manifest_path = project.join(PACKAGE_MANIFEST_FILE);
     let cargo_toml = fs::read_to_string(project.join("Cargo.toml"))
         .with_context(|| format!("{} 找不到 Cargo.toml", project.display()))?;
     let Some(package) = cargo_package_name(&cargo_toml) else {
@@ -669,6 +693,7 @@ fn build_widget_project(project: &Path, trust_store: &Path) -> Result<PathBuf> {
             "--features",
             "wasm-component",
         ])
+        .args(locked.then_some("--locked"))
         .current_dir(project)
         .status()
         .context("無法執行 cargo（請確認已安裝 Rust 工具鏈）")?;
@@ -678,7 +703,7 @@ fn build_widget_project(project: &Path, trust_store: &Path) -> Result<PathBuf> {
         );
     }
 
-    let wasm = project_target_dir(project)
+    let wasm = project_target_dir(project)?
         .join("wasm32-wasip2")
         .join("release")
         .join(format!("{}.wasm", package.replace('-', "_")));
@@ -689,205 +714,7 @@ fn build_widget_project(project: &Path, trust_store: &Path) -> Result<PathBuf> {
         );
     }
     println!("[2/2] AOT 預編譯並打包 ...");
-    let pkg_dir = project.join("dist").join(&manifest.widget.id);
-    pack_widget_package(&wasm, &manifest_path, &pkg_dir, trust_store)?;
-    Ok(pkg_dir)
-}
-
-#[allow(clippy::too_many_lines)]
-fn scaffold_widget_project(
-    dir: &Path,
-    widget_id: &str,
-    display_name: &str,
-    sdk_root: Option<&Path>,
-) -> Result<()> {
-    if display_name.trim().is_empty() || display_name.contains(['"', '\\', '\n', '\r']) {
-        bail!("顯示名稱不可為空，也不可包含引號、反斜線或換行");
-    }
-    if is_reserved_widget_id(widget_id) {
-        bail!(
-            "小工具 ID「{widget_id}」使用了官方保留的 com.deskkit. 前綴，安裝時會被拒絕；請改用你自己的反向網域 ID（例如 com.example.my-widget）"
-        );
-    }
-    if dir.join("Cargo.toml").exists() || dir.join(PACKAGE_MANIFEST_FILE).exists() {
-        bail!("{} 已經有專案檔，為避免覆寫已中止", dir.display());
-    }
-    let sdk_root = locate_sdk_root(sdk_root)?;
-    let crate_name = widget_id
-        .rsplit('.')
-        .next()
-        .unwrap_or("custom-widget")
-        .replace('_', "-");
-    let src_dir = dir.join("src");
-    fs::create_dir_all(&src_dir)?;
-
-    // 專案位於 DeskKit 原始碼目錄內時沿用其工作區；否則自成一個可獨立建置的工作區
-    let sdk_abs = fs::canonicalize(&sdk_root).unwrap_or_else(|_| sdk_root.clone());
-    let dir_abs = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let standalone = !dir_abs.starts_with(&sdk_abs);
-    let sdk_path = toml_path(&sdk_root.join("crates").join("deskkit-sdk"));
-    let workspace_section = if standalone {
-        r#"
-# 獨立專案：不屬於任何上層工作區
-[workspace]
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
-"#
-    } else {
-        ""
-    };
-
-    let cargo_toml = format!(
-        r#"[package]
-name = "widget-{crate_name}"
-version = "0.1.0"
-edition = "2024"
-
-[lib]
-crate-type = ["rlib", "cdylib"]
-
-[features]
-default = []
-wasm-component = ["deskkit-sdk/wasm-component"]
-
-[dependencies]
-deskkit-sdk = {{ path = "{sdk_path}" }}
-{workspace_section}"#
-    );
-
-    let host = host_version();
-    let wit = host_wit_version();
-    let manifest_toml = format!(
-        r##"[widget]
-id = "{widget_id}"
-name = "{display_name}"
-version = "0.1.0"
-min_host_version = "{host}"
-wit_version = "{wit}"
-sizes = ["small_2x2", "medium_4x2"]
-default_size = "small_2x2"
-description = "獨立開發與安裝的 DeskKit 小工具套件"
-author = "Third-Party Developer"
-accent_color = "#0A84FF"
-
-[permissions]
-telemetry = []
-network_http = []
-filesystem = "none"
-# 請 DeskKit 代為執行的系統動作（例如 "media.control"）；每一類都會列在安裝同意視窗
-host_actions = []
-
-[refresh]
-mode = "on_wakeup"
-preferred_interval_ms = 60000
-
-[[config]]
-key = "subtitle"
-label = "自訂副標文字"
-type = "text"
-default = "Hello DeskKit"
-"##
-    );
-    // 寫入前先驗證：ID 或名稱不合規時不留下半成品
-    WidgetManifest::from_toml_str(&manifest_toml)
-        .with_context(|| format!("小工具 ID「{widget_id}」或名稱不符合 Manifest 規範"))?;
-    let lib_rs = format!(
-        r#"//! 獨立開發的 DeskKit 小工具套件：`{widget_id}`。
-
-#![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
-
-use deskkit_sdk::{{FrameContext, SemanticColor, UiNode, Widget}};
-
-#[derive(Debug)]
-pub struct CustomWidget {{
-    subtitle: String,
-}}
-
-impl Default for CustomWidget {{
-    fn default() -> Self {{
-        Self {{
-            subtitle: "Hello DeskKit".to_string(),
-        }}
-    }}
-}}
-
-impl CustomWidget {{
-    fn apply_config(&mut self, config: &str) {{
-        for line in config.lines() {{
-            if let Some((k, v)) = line.split_once('=') {{
-                if k.trim() == "subtitle" {{
-                    self.subtitle = v.trim().to_string();
-                }}
-            }}
-        }}
-    }}
-}}
-
-impl Widget for CustomWidget {{
-    fn id(&self) -> &'static str {{
-        "{widget_id}"
-    }}
-
-    fn on_init(&mut self, config: &str) -> Result<(), String> {{
-        self.apply_config(config);
-        Ok(())
-    }}
-
-    fn on_config_changed(&mut self, config: &str) -> Result<(), String> {{
-        self.apply_config(config);
-        Ok(())
-    }}
-
-    fn on_render(&self, _ctx: &FrameContext) -> UiNode {{
-        UiNode::VStack {{
-            gap: 6.0,
-            padding: 16.0,
-            children: vec![
-                UiNode::Text {{
-                    content: "{display_name}".to_string(),
-                    size: 13.0,
-                    weight: 600,
-                    color: SemanticColor::Accent,
-                    tabular_nums: false,
-                    ellipsis: true,
-                }},
-                UiNode::Spacer,
-                UiNode::text(self.subtitle.clone(), 16.0, false),
-            ],
-        }}
-    }}
-}}
-
-deskkit_sdk::export_widget!(CustomWidget);
-"#
-    );
-
-    fs::write(dir.join("Cargo.toml"), cargo_toml)?;
-    fs::write(dir.join(PACKAGE_MANIFEST_FILE), manifest_toml)?;
-    fs::write(src_dir.join("lib.rs"), lib_rs)?;
-    fs::write(dir.join(".gitignore"), "target/\ndist/\n")?;
-
-    println!("[OK] 已建立小工具專案: {}", dir.display());
-    println!("  使用的 SDK: {sdk_path}");
-    if !standalone {
-        println!(
-            "  注意：此目錄位於 DeskKit 原始碼內，請把它加入根目錄 Cargo.toml 的 [workspace] members"
-        );
-    }
-    println!("  下一步:");
-    println!("  1. 編輯 src/lib.rs 與 manifest.toml");
-    println!(
-        "  2. wgt build {} --install    （編譯、打包並安裝到本機）",
-        dir.display()
-    );
-    println!(
-        "  3. 在 DeskKit 管理中心啟用它；要分享給別人，把 dist/{widget_id} 資料夾交給對方安裝"
-    );
-    Ok(())
+    pack_widget_package(&wasm, &manifest_path, pkg_dir, trust_store)
 }
 
 #[cfg(test)]
@@ -910,26 +737,6 @@ mod tests {
             .collect();
         assert_eq!(flag_value(&args, "--sdk"), Some("C:/deskkit"));
         assert_eq!(flag_value(&args, "--force"), None);
-    }
-
-    #[test]
-    fn scaffold_rejects_bad_names_and_missing_sdk() {
-        let dir = env::temp_dir().join(format!("wgt-scaffold-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        // 名稱含引號會破壞產生的原始碼
-        assert!(scaffold_widget_project(&dir, "com.example.hello", "a\"b", None).is_err());
-        // 指定的 SDK 目錄不存在
-        assert!(
-            scaffold_widget_project(&dir, "com.example.hello", "Hello", Some(&dir.join("nope")))
-                .is_err()
-        );
-        assert!(!dir.join("Cargo.toml").exists());
-        // 官方保留前綴：不建立專案
-        let err = scaffold_widget_project(&dir, "com.deskkit.mine", "Mine", None)
-            .expect_err("reserved id");
-        assert!(err.to_string().contains("com.deskkit."));
-        assert!(!dir.join("Cargo.toml").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn args(list: &[&str]) -> Vec<String> {

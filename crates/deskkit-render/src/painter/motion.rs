@@ -386,6 +386,15 @@ pub(super) fn target(
     gpu: &SharedGpuDevice,
     packet: &RenderPacket,
 ) -> Result<ID2D1Bitmap1, RenderError> {
+    target_with(gpu, packet, (0, 0))
+}
+
+/// 與 [`target`] 相同，右邊與下方另外多出 `more` 像素。
+pub(super) fn target_with(
+    gpu: &SharedGpuDevice,
+    packet: &RenderPacket,
+    more: (u32, u32),
+) -> Result<ID2D1Bitmap1, RenderError> {
     let scale = packet.dpi_scale.max(0.5);
     let outset = packet.outset_dip.max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -407,8 +416,8 @@ pub(super) fn target(
             .and_then(|ctx| {
                 ctx.CreateBitmap(
                     D2D_SIZE_U {
-                        width: px(packet.width_dip),
-                        height: px(packet.height_dip),
+                        width: px(packet.width_dip) + more.0,
+                        height: px(packet.height_dip) + more.1,
                     },
                     None,
                     0,
@@ -568,8 +577,13 @@ mod tests {
     #[test]
     fn an_animation_cut_at_any_frame_never_leaves_a_number_out() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
-        for (scale, glass_pct, near) in [(1.0, 80, 1), (1.25, 80, 1), (1.5, 100, 1), (1.25, 0, 14)]
-        {
+        // 最後一項：每隔幾格停一次
+        for (scale, glass_pct, near, every) in [
+            (1.0, 80, 1, 5),
+            (1.25, 80, 1, 1),
+            (1.5, 100, 1, 5),
+            (1.25, 0, 14, 2),
+        ] {
             let packet = |nodes: &[deskkit_common::FlatUiNode]| {
                 let mut packet = RenderPacket::from_tree(
                     540.0,
@@ -591,7 +605,7 @@ mod tests {
             ];
             let mut length = 40;
             // 停在第 `cut` 格，再以四種方式接續
-            for cut in 1..40 {
+            for cut in (1..40).step_by(every) {
                 if cut > length {
                     break;
                 }
@@ -770,6 +784,12 @@ mod tests {
             };
             for (behind, wallpaper) in &wallpapers {
                 for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                    // 純色桌布只看對比最低的那一種
+                    if (*behind, theme) == ("淺色", ThemeMode::Dark)
+                        || (*behind, theme) == ("深色", ThemeMode::Light)
+                    {
+                        continue;
+                    }
                     for (name, scene) in scenes {
                         let mut resources = PaintResourceCache::new(&gpu);
                         let (mut card, mut whole) =

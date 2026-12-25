@@ -30,6 +30,36 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 
 只想試打包、不發佈：在 Actions 頁面手動執行「DeskKit Release」（workflow_dispatch），產物會出現在該次執行的 Artifacts。
 
+## 發佈 SDK 標籤
+
+`wgt new` 建立的專案以 git 標籤 `sdk-<WIT 版本>` 相依 `deskkit-sdk`，社群倉庫也釘住同一個標籤。
+**WIT 改版、或 SDK 有小工具作者需要的修正時才打**，不必每次發佈都打。
+
+1. 確認要打標籤的提交已在公開的 `main` 上，而且就是（或早於）即將發佈的 DeskKit 版本。
+2. 確認版本一致：`wit/widget.wit` 的 `deskkit:widget@x.y.z`、`crates/deskkit-cli/src/scaffold.rs` 的 `SDK_TAG`、
+   `community-repo/allowed-crates.toml` 的 `[sdk] tag`。前兩者由 `cargo test -p deskkit-cli` 核對。
+   WIT 沒變、只有 SDK 修正時，最後一位加一（例如 `sdk-0.6.1`）。
+3. 打標籤之前，先以本機倉庫代替公開倉庫試一次（不會動到任何標籤）：
+
+   ```bash
+   git clone --quiet . ../sdk-standin && git -C ../sdk-standin tag sdk-0.6.0
+   wgt new ../try io.github.example.try "試做" --sdk-git "file:///$(cd ../sdk-standin && pwd -W)"
+   wgt check ../try
+   ```
+
+4. 打標籤並推送。`sdk-*` 不符合 `release.yml` 的 `v*`，不會觸發主程式發佈：
+
+   ```powershell
+   git tag sdk-0.6.0
+   git push origin sdk-0.6.0
+   ```
+
+5. 在沒有 DeskKit 原始碼的資料夾執行 `wgt new`（不加 `--sdk*`）與 `wgt build` 確認。
+6. 把標籤的提交雜湊填進社群倉庫 `allowed-crates.toml` 的 `[sdk] rev`。
+
+順序：**先推 SDK 標籤，再發佈帶有新 `SDK_TAG` 的 `wgt`**，否則使用者拿到的 `wgt new` 會指向不存在的標籤。
+標籤推出後不要移動：已有的專案與社群倉庫的 `Cargo.lock` 都記著它的提交。
+
 ## 發佈流程做了什麼
 
 `.github/workflows/release.yml`：
