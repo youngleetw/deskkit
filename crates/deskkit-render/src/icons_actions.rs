@@ -254,6 +254,7 @@ impl<'a> IconPen<'a> {
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
+#[allow(clippy::too_many_lines)] // 每個圖示一段
 pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<bool, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段；以下僅呼叫本模組的繪製輔助函式。
     unsafe {
