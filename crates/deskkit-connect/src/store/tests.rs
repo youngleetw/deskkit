@@ -307,7 +307,7 @@ fn a_package_that_differs_from_the_index_is_deleted() {
     let (_, snapshot) = store.refresh(NOW);
     let staging = store.data.join("staging");
     let mut longer = package.clone();
-    longer.extend([0; 100_000]);
+    longer.resize(package.len() + 100_000, 0);
     let mut changed = package.clone();
     changed[40] ^= 1;
     for (body, what) in [
