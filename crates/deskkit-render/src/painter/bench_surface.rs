@@ -23,6 +23,8 @@ pub struct BenchSurface {
     scribble: bool,
     /// 內容從位圖的這裡開始畫（像素）
     shift: (u32, u32),
+    /// 上一次畫出的圖元（診斷用重播比較走勢圖）
+    pub prims: Vec<crate::layout::DrawPrimitive>,
 }
 
 /// 模擬真正的表面：系統傳回的繪圖位置多半不在左上角（像素）。
@@ -72,7 +74,7 @@ impl BenchSurface {
         let size = unsafe { bitmap.GetPixelSize() };
         let scale = packet.dpi_scale.max(0.5);
         let scribble = self.scribble;
-        self.frames.draw(
+        self.prims = self.frames.draw(
             gpu,
             resources,
             packet,

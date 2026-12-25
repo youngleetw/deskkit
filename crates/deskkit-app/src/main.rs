@@ -22,6 +22,7 @@ mod card_bench;
 mod card_check;
 mod card_dialogs;
 mod card_menu;
+mod card_replay;
 mod crash_recovery;
 mod desktop_toast;
 mod device_options;
