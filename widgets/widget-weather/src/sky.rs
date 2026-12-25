@@ -624,7 +624,7 @@ impl WeatherWidget {
     /// 月面；南半球看到的上下左右相反。
     fn moon_picture(phase: f64, here: &Here, side: f32) -> UiNode {
         let tilt = if here.southern() { ":180" } else { "" };
-        picture(&format!("moon:{:.3}{tilt}", phase), side, side)
+        picture(&format!("moon:{phase:.3}{tilt}"), side, side)
     }
 
     fn moon_rise_set(here: &Here) -> Vec<Pair> {
