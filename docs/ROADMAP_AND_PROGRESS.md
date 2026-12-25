@@ -19,7 +19,7 @@
 | Phase 2 v1.0 打磨 | 圖示避讓、視覺打磨、媒體／天氣、啟動器、多語系、簽章 | 進行中：多語系、簽章、打包未做 |
 | Phase 3 開放生態 | `wgt dev／test`、WIT 1.0、`VectorCanvas`、市集、延伸小工具 | 未開始（部分併入 Wave 13–15） |
 
-**目前版本**：工作區 `0.10.0`，合併小工具的內容尚未發佈。官方套件 **13 個**（22 個合併為 10 個，加上鬧鐘、計時與相簿，見 [`BASE_WIDGETS_CHECKLIST.md`](./BASE_WIDGETS_CHECKLIST.md)）。WIT `deskkit:widget@0.6.0`（新增固定與限制欄寬、珊瑚色與藍綠色；0.5.0 為拖曳滑桿原語 `slider`；Wave 7 新增類比時鐘原語 `analog-clock`；0.3.0 為區間條、分隔線、走勢圖格線、圓環字級／線寬與按鈕高度提示）。
+**目前版本**：工作區 `0.11.0`（測試中，尚未發佈）。官方套件 **13 個**（22 個合併為 10 個，加上鬧鐘、計時與相簿，見 [`BASE_WIDGETS_CHECKLIST.md`](./BASE_WIDGETS_CHECKLIST.md)）。WIT `deskkit:widget@0.6.0`（新增固定與限制欄寬、珊瑚色與藍綠色；0.5.0 為拖曳滑桿原語 `slider`；Wave 7 新增類比時鐘原語 `analog-clock`；0.3.0 為區間條、分隔線、走勢圖格線、圓環字級／線寬與按鈕高度提示）。
 
 ---
 

@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-app"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "deskkit-common",
@@ -369,14 +369,14 @@ dependencies = [
 
 [[package]]
 name = "deskkit-battery"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-common",
 ]
 
 [[package]]
 name = "deskkit-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "deskkit-common",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-common"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-connect"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-common",
  "serde",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-desktop"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-common",
  "serde",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-render"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-common",
  "taffy",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-common",
  "serde_json",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-sdk"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-common",
  "wit-bindgen",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-telemetry"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-battery",
  "deskkit-common",
@@ -1937,14 +1937,14 @@ dependencies = [
 
 [[package]]
 name = "widget-ai-usage"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-alarm"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-render",
  "deskkit-sdk",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "widget-album"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-render",
  "deskkit-sdk",
@@ -1960,63 +1960,63 @@ dependencies = [
 
 [[package]]
 name = "widget-focus"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-io-network"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-launcher"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-media"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-power"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-stocks"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-system-monitor"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-time"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-timer"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-render",
  "deskkit-sdk",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "widget-weather"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "deskkit-sdk",
 ]
