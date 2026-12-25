@@ -175,8 +175,8 @@ fn strips(view: &View) -> UiNode {
         .collect();
     let mut children = vec![
         header(view, view.width()),
-        blank(6.0),
-        column(GAP, list),
+        blank(4.0),
+        column(4.0, list),
         UiNode::Spacer,
     ];
     if pages > 1 {

@@ -379,7 +379,7 @@ mod tests {
         // 小工具、模式、看哪個鍵；各個值要不要換成示意內容
         type Case<'a> = ((&'a str, &'a str, &'a str), &'a [(&'a str, bool)]);
         let none = MaskedTelemetryBatch::default();
-        let cases: [Case<'_>; 11] = [
+        let cases: [Case<'_>; 12] = [
             (
                 ("weather", "", "weather_live_state"),
                 &[

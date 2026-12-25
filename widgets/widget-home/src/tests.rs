@@ -230,7 +230,7 @@ fn power_waits_for_the_host() {
     assert_eq!(words.iter().filter(|t| *t == "關").count(), 1, "{words:?}");
     assert!(icon_of(&w, size, "power:a").is_none());
     assert!(!w.on_action("power:a"));
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
     // 宿主說正在處理：繼續等
     let busy = ("\"on\":true,\"busy\":false", "\"on\":true,\"busy\":true");
     w.on_config_changed(&state(&[busy])).expect("busy");
@@ -329,7 +329,7 @@ fn unknown_or_forged_actions_do_nothing() {
     ] {
         assert!(!w.on_action_with_payload(id, Some("pos:0.5:0.5")), "{id}");
     }
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn nothing_can_be_sent_without_a_network() {
         for id in ["power:a", "scene:s1", "choice_1_0", "toggle_2", "run_3"] {
             assert!(!w.on_action(id), "{id}");
         }
-        assert!(take_open_uri_calls().is_empty());
+        assert_eq!(take_open_uri_calls(), [""; 0]);
     }
 }
 
@@ -544,7 +544,7 @@ fn the_manifest_declares_what_the_card_uses() {
     assert_eq!(manifest.widget.id, crate::PACKAGE_ID);
     assert_eq!(manifest.widget.sizes.len(), WidgetSize::ALL.len());
     assert_eq!(manifest.permissions.host_actions, ["home.control"]);
-    assert!(manifest.permissions.telemetry.is_empty());
+    assert_eq!(manifest.permissions.telemetry, [""; 0]);
     // 一台裝置最多 8 個控制項，色溫用自己的滑桿
     for verb in ["range_", "warmth_"] {
         let named = |id: &str| id.starts_with(verb);

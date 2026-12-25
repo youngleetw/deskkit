@@ -341,7 +341,7 @@ pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
     let (text, color) = status(view, device, width - 16.0 - 20.0 - 8.0);
     UiNode::HStack {
         gap: 8.0,
-        padding: 5.0,
+        padding: 5.5,
         children: vec![
             backing(tap(view, device), lit(view, device)),
             icon(device.icon, 20, tone(view, device)),
