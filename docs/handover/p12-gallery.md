@@ -15,21 +15,22 @@
 - `crates/deskkit-app/src/manager_bench.rs`：情境名稱加 `-open` 量「全部展開」，並印出備好時間與記憶體。
 - `widgets/*/manifest.toml`：每種內容的一句說明。`docs/SDK_GUIDE.md`、`CHANGELOG.md` 已更新。
 
+- `crates/deskkit-app/src/thumb_prepare.rs`：背景執行緒，備好套件程式碼、清楚的桌布與相簿示意圖片；管理中心關閉後自行結束。
+- `crates/deskkit-runtime/src/component_host.rs`：`PreviewLoader`（可移到背景的載入器）。每次載入沙盒仍以目前的信任集合比對雜湊；
+  同一次預覽期間已驗證、留在記憶體裡的程式碼不再重新讀檔。
+
 ## 已通過的檢查
-（還沒有；見下方）
+- fmt、clippy（render、app、runtime），runtime、render 與完整的 app 測試。
+- 官方套件的嚴格版面稽核（2821 個版面，0 個問題；之後加入的高對比字色檢查還沒有整批跑過）。
+- 前後交錯的效能量測，數字在 `docs/PERF_BASELINE.md`「第三輪：小工具庫改列出每一種樣式」。
 
 ## 還沒跑的檢查
-- 編譯、fmt、clippy、三個 crate 的測試、版面稽核、管理中心全部預覽頁、`manager-pixels` 比較、前後效能量測。
+- 真實視窗上的捲動、拖移與加入。
 
-## 還沒寫的部分與已知問題
-- 官方小工具的 `same_at` 還沒填：要先跑 `--audit-layout`，它會列出「與某樣式相同，沒有寫 same_at」的項目，照著填。
-- `docs/PERF_BASELINE.md` 還沒有這次的數字。
-- 不再有「打開一種內容比較各尺寸」的頁面：改由上方尺寸與左邊目錄取代，請使用者確認。
-- 縮圖沒有存到磁碟（原本就因隱私不存）；離開後再開要重畫。
-
-## 下一步
-1. `cargo check -p deskkit-app`，再 `cargo test -p deskkit-common -p deskkit-render -p deskkit-app`、`cargo fmt --check`、
-   `cargo clippy -p deskkit-common -p deskkit-render -p deskkit-app --all-targets -- -D warnings`。
-2. 預覽圖：`deskkit-app --render-preview <資料夾> --preview-only all_1200,time_1200,clock_1200,search_ring --packages-dir <套件> --trust-store <信任檔>`。
-3. `deskkit-app --audit-layout --audit-strict …`，補上 `same_at` 後再跑一次。
-4. 量測：`--bench-thumbnails --bench-scenario manager-scroll,manager-scroll-open,manager-idle,manager-idle-open --seconds 6`，與基準版比較。
+## 要注意的事
+- 官方小工具的 `same_at` 已填；新增樣式後跑 `--audit-layout`，它會列出該補的項目。每個尺寸都標成相同的樣式會被資訊清單拒絕。
+- 時鐘「大字」在 `2×2` 不列出，是看圖決定的（與另一種樣式太接近）。
+- 不再有「打開一種內容比較各尺寸」的頁面：改由上方尺寸與左邊目錄取代。
+- 搜尋只找目前尺寸看得到的樣式。
+- 縮圖不存到磁碟（內容可能是個人資料）；離開後再開要重畫。
+- 繪圖裝置是單執行緒的，預覽的排版與繪製只能留在介面執行緒；單一步驟最久約 20–30 ms（第一次畫某種文字時）。
