@@ -144,6 +144,9 @@ pub mod media_timeline;
 
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
+
+/// 帳號待辦的線路文字編碼
+pub mod todo_wire;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
 pub mod wireless_details;
 
@@ -3488,10 +3491,21 @@ impl WidgetManifest {
     }
 
     /// 目前設定下「立即更新」的動作 ID（`[[actions]]` 中 `refresh = true` 且 `visible_when` 成立的
-    /// 第一個）；沒有時為 `None`。
+    /// 第一個）；沒有時為 `None`。雲端待辦還沒有連結帳號時也是 `None`：沒有東西可以更新。
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn refresh_action(&self, values: &BTreeMap<String, String>) -> Option<&str> {
+        let syncs_todo = self
+            .permissions
+            .host_actions
+            .iter()
+            .any(|name| name == host_actions::PERM_TODO_SYNC);
+        let linked = values
+            .get(todo_wire::ACCOUNTS_KEY)
+            .is_some_and(|wire| todo_wire::any_linked(wire));
+        if syncs_todo && !linked {
+            return None;
+        }
         self.actions
             .iter()
             .find(|action| {

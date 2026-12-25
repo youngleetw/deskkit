@@ -152,7 +152,7 @@
 - `BW-08` **快速便條 / 待辦清單**：`2×2` / `4×2` / `4×4`，桌面直接打勾完成；新增/編輯文字時彈出**Windows 標準控制項迷你輸入視窗**（完整支援中文輸入法、選取與螢幕閱讀器，送出即關閉）。
   - **Wave 7 對話框重新設計**：輸入對話框改以自繪（owner-draw）方式實作，配色與小工具主題同步（淺色／深色玻璃表面、`Segoe UI` + ClearType 文字）、圓角面板與強調色按鈕（Hover／Pressed 態），取代舊版樸素系統樣式。
   - **Wave 7 雲端同步**：
-    - **外部待辦（`crates/deskkit-connect/src/todo.rs` + `todo/todo_caldav.rs`）**：宿主背景執行緒同步 **Google 工作**、**Microsoft To Do**（授權碼 + PKCE、系統預設瀏覽器 OAuth，與行事曆共用 `calendar/oauth.rs` 的回路埠與 DPAPI 權杖保存）與 **iCloud 提醒事項**（CalDAV，Apple ID + 應用程式密碼 Basic auth）；同步結果以 `todo_state`／`todo_account_state` 回寫小工具設定（30 秒節流）。
+    - **外部待辦（`crates/deskkit-connect/src/todo.rs` + `todo/todo_caldav.rs`）**：宿主背景執行緒同步 **Google 工作**、**Microsoft To Do**（授權碼 + PKCE、系統預設瀏覽器 OAuth，與行事曆共用 `calendar/oauth.rs` 的回路埠與 DPAPI 權杖保存）與 **iCloud 提醒事項**（CalDAV，Apple ID + 應用程式密碼 Basic auth）；同步結果以 `todo_state`／`todo_account_state` 回寫小工具設定（30 秒節流）。Google 與 Microsoft 項目可修改文字與到期日：待存的修改以 DPAPI 加密保存（`todo/outbox.rs`），送出前先讀取比對，只以 `PATCH` 送改過的欄位（`todo/write_back.rs`），狀態以 `todo_edits_state` 回報（只在記憶體，不寫入設定檔）。
     - **小工具端**：雲端項目接在本機項目之後顯示（本機項目仍持久化於 `notes_raw`，雲端項目不寫入）；勾選雲端項目本地樂觀更新並回寫完成狀態；卡片顯示「雲端同步：<帳號>」狀態列、同步訊息與失敗提示；提供立即同步與各帳號連結／中斷動作。
     - 登入一律在預設瀏覽器完成，設定頁沒有任何帳號、密碼或用戶端 ID 的輸入欄；用戶端由編譯時的環境變數提供（見 `docs/RELEASING.md`），沒有提供的版本不顯示該服務。iCloud 沒有瀏覽器登入，不能再新增；已連結的照常同步並可中斷連結。**僅有單元測試，尚未以真實帳號實機驗證。**
 - `BW-09` **番茄鐘 / 倒數計時器（審核新增）**：`2×2` / `4×2`，直接驗證 `request-wakeup`、`Button` 互動（開始/暫停/重置）與 Toast 通知（需 Package Identity）。
