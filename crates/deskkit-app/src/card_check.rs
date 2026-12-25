@@ -1,7 +1,7 @@
 //! `--bench-thumbnails --bench-scenario card-check`：逐像素核對桌面卡片的局部重畫。
 //!
 //! 每個套件的每種樣式與尺寸都走過同一串變化（數值變長再變短、文字消失再出現、換圖示、懸停、按下、頁碼、
-//! 換堆疊成員、換深淺色、移動、換掉繪圖裝置、數字動畫）。同一串內容畫在兩張沒有視窗的卡片上：
+//! 換堆疊成員、換深淺色、換強調色、移動、換掉繪圖裝置、數字動畫、轉動的唱片與頻譜、換封面）。同一串內容畫在兩張沒有視窗的卡片上：
 //! 一張照桌面的方式只畫需要的部分（更新的範圍先塗滿雜色，漏畫就看得出來），另一張每次都整張重畫；
 //! 兩張必須逐像素相同，只容許 8 位元進位的一階之差。動畫與拖移途中的每一格另外列出最大的差別，
 //! 停下來的那一格與其他步驟同樣嚴格。
@@ -27,7 +27,7 @@ use crate::style_matrix::{StyleCase, style_cases};
 use crate::thumbnails::{DEMO_NOW_MS, demo_performance_batch, demo_telemetry_batch};
 use crate::{
     CliOptions, album_host, audit_configs_dir, audit_samples, drift_probe_telemetry,
-    feed_preview_samples, load_preview_sandbox, new_wasm_host, render_all_sizes,
+    feed_preview_samples, load_preview_sandbox, media_host, new_wasm_host, render_all_sizes,
 };
 
 /// 名稱、深淺色、玻璃刻度。
@@ -54,6 +54,8 @@ struct Look<'a> {
     origin: (i32, i32),
     /// 拿在手上（放大並加深投影）
     held: bool,
+    /// 自訂的強調色（色相）
+    accent: Option<u16>,
 }
 
 #[derive(Default)]
@@ -86,6 +88,7 @@ struct Pair<'a> {
     size: WidgetSize,
     dpi_scale: f32,
     photos: Option<Arc<PhotoSet>>,
+    cover: Option<Arc<PhotoImage>>,
     /// 上一次比較時不同的像素數
     differing: usize,
     partial: BenchSurface,
@@ -105,6 +108,7 @@ impl<'a> Pair<'a> {
             size,
             dpi_scale,
             photos: None,
+            cover: None,
             differing: 0,
             partial: BenchSurface::scribbling(),
             whole: BenchSurface::default(),
@@ -130,12 +134,13 @@ impl<'a> Pair<'a> {
             high_contrast: None,
             tone: WidgetToneConfig {
                 glass_pct: look.glass_pct,
+                accent_hue_deg: look.accent,
                 ..WidgetToneConfig::default()
             },
             font_family: None,
             tile_images: None,
             photos: self.photos.clone(),
-            cover: None,
+            cover: self.cover.clone(),
             card_hover: 0.0,
         }
     }
@@ -327,6 +332,46 @@ impl<'a> Pair<'a> {
         }
         self.photos = Some(before);
         Ok(worst.max(self.step(resources, look, tally)?))
+    }
+
+    /// 唱片轉動、頻譜跳動，其間文字也跟著換；然後換封面、沒有封面、封面回來。回傳最大的像素差。
+    fn live_art(
+        &mut self,
+        resources: &mut PaintResourceCache,
+        (short, long): (&Look<'_>, &Look<'_>),
+        tally: &mut Tally,
+    ) -> Result<u8> {
+        let moves = |node: &FlatUiNode| matches!(&node.kind, FlatNodeKind::Image { asset_id, .. } if deskkit_render::live_art::box_of(asset_id).is_some());
+        if !short.nodes.iter().any(moves) {
+            return Ok(0);
+        }
+        let mut worst = 0;
+        let frame = |look: &Look<'_>, turn: u8| {
+            let mut nodes = look.nodes.to_vec();
+            media_host::dress_frame(&mut nodes, turn);
+            nodes
+        };
+        for turn in 0..12 {
+            let look = if turn % 5 == 3 { long } else { short };
+            let nodes = frame(look, turn);
+            let look = Look {
+                nodes: &nodes,
+                ..look.clone()
+            };
+            worst = worst.max(self.step(resources, &look, tally)?);
+        }
+        let nodes = frame(short, 12);
+        let look = Look {
+            nodes: &nodes,
+            ..short.clone()
+        };
+        let before = self.cover.clone();
+        let samples = deskkit_render::photo::sample_photos();
+        for cover in [samples.first().cloned(), None, before] {
+            self.cover = cover;
+            worst = worst.max(self.step(resources, &look, tally)?);
+        }
+        Ok(worst.max(self.step(resources, short, tally)?))
     }
 }
 
@@ -603,6 +648,7 @@ fn check(
         glass_pct,
         origin: (240, 160),
         held: false,
+        accent: None,
     };
     let grown = Look {
         nodes: long,
@@ -663,6 +709,10 @@ fn check(
         origin: (903, 611),
         ..base.clone()
     };
+    let tinted = Look {
+        accent: Some(135),
+        ..base.clone()
+    };
     let steps: Vec<(&str, Look<'_>)> = vec![
         ("第一次畫", base.clone()),
         ("內容不變", base.clone()),
@@ -684,6 +734,8 @@ fn check(
         ("頁碼消失", base.clone()),
         ("換深淺色", flipped),
         ("換回深淺色", base.clone()),
+        ("換強調色", tinted),
+        ("換回強調色", base.clone()),
         ("移動", moved),
         ("移回", base.clone()),
         (NEW_DEVICE, base.clone()),
@@ -691,7 +743,9 @@ fn check(
     ];
     tally.cards += 1;
     let photos = album_host::sample_photos(short);
+    let cover = media_host::sample_cover(short);
     pair.photos.clone_from(&photos);
+    pair.cover.clone_from(&cover);
     let mut resources = PaintResourceCache::new(pair.gpu);
     let verdict = |step: &str, (diff, pixels): (u8, usize), tally: &mut Tally| {
         tally.worst = tally.worst.max(diff);
@@ -710,6 +764,7 @@ fn check(
             resources = PaintResourceCache::new(pair.gpu);
             pair = Pair::new(pair.gpu, pair.wallpaper, pair.size, pair.dpi_scale);
             pair.photos.clone_from(&photos);
+            pair.cover.clone_from(&cover);
         }
         let diff = pair.step(&mut resources, look, tally)?;
         verdict(step, (diff, pair.differing), tally);
@@ -727,6 +782,8 @@ fn check(
     verdict("監測資料之後", (diff, pair.differing), tally);
     let diff = pair.change_photos(&mut resources, &base, tally)?;
     verdict("換照片", (diff, pair.differing), tally);
+    let diff = pair.live_art(&mut resources, (&base, &grown), tally)?;
+    verdict("唱片與頻譜", (diff, pair.differing), tally);
     // 拖移中顏色可以晚一點跟上，停下來一定要準確
     pair.partial.set_roaming(true);
     for step in 0..8 {
