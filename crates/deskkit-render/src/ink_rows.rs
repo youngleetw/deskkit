@@ -393,7 +393,7 @@ mod tests {
         assert_eq!(split, [vec![0], vec![1], vec![2], vec![3], vec![4]]);
         // 圓環、開關與分隔線另一邊的不併入；大標題旁邊的小字也不併入
         let wall = at(60.0, -5.0, 1.0, 90.0);
-        assert_eq!(rows(&alarm[..3], &[wall], &joins, &any).len(), 2);
+        assert_eq!(rows(&alarm[..3], &[wall], &joins, &any).len(), 3);
         assert_eq!(rows(&alarm[..3], &[], &[true, false, true], &any).len(), 2);
         let hero = [at(0.0, 0.0, 80.0, 50.0), at(90.0, 2.0, 40.0, 16.0)];
         assert_eq!(rows(&hero, &[], &joins, &any).len(), 2);

@@ -611,7 +611,9 @@ fn as_rows(
         seen(group).and_then(glass::Seen::only)
     });
     // 順序固定，上一次的結果才對得上
-    groups.iter_mut().for_each(|group| group.sort_unstable());
+    for group in &mut groups {
+        group.sort_unstable();
+    }
     groups.sort_unstable();
     let rows = groups.iter().map(|group| {
         if let [only] = group[..] {

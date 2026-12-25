@@ -426,28 +426,36 @@ struct Contrast {
 }
 
 impl Under {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn contrast(&self, ink: ColorRgba) -> Contrast {
+        /// 對比 `1.0..=ENOUGH` 分成幾階；只要最低的一成，不必排序。
+        const STEPS: u16 = 100;
         let table = &*LINEAR;
+        // 幾乎不透明的字與底色無關，亮度只算一次
+        let solid = (ink.a >= 0.97).then(|| light_of(table, ink));
         let (mut sum, mut lost) = (0.0_f32, 0.0_f32);
-        let mut all: Vec<(f32, f32)> = Vec::with_capacity(self.cells.len());
+        let mut areas = [0.0_f32; STEPS as usize + 1];
         for (under, base, area) in &self.cells {
-            let c = contrast_of(light_of(table, mix_rgb(*under, ink, ink.a)), *base);
-            let c = c.clamp(1.0, ENOUGH);
-            sum += area / (c * c * c * c);
+            let shown = solid.unwrap_or_else(|| light_of(table, mix_rgb(*under, ink, ink.a)));
+            let c = contrast_of(shown, *base).clamp(1.0, ENOUGH);
+            let square = c * c;
+            sum += area / (square * square);
             if c < HARD_TO_READ.0 {
                 lost += area;
             }
-            all.push((c, *area));
+            let step = (c - 1.0) / (ENOUGH - 1.0) * f32::from(STEPS);
+            areas[(step as usize).min(usize::from(STEPS))] += area;
         }
-        all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut left = self.area * WORST_PART;
-        let worst = all.iter().find(|(_, area)| {
+        let worst = (0..=STEPS).zip(areas).find(|(_, area)| {
             left -= area;
             left <= 0.0
         });
         Contrast {
             overall: (self.area / sum).sqrt().sqrt(),
-            worst: worst.map_or(ENOUGH, |(c, _)| *c),
+            worst: worst.map_or(ENOUGH, |(step, _)| {
+                lerp(1.0, ENOUGH, f32::from(step) / f32::from(STEPS))
+            }),
             lost,
         }
     }
