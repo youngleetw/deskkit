@@ -161,12 +161,12 @@ fn partial_state_keeps_what_is_usable() {
         (lamp.icon, lamp.link, lamp.on),
         ("device", Link::Offline, None)
     );
-    assert_eq!(lamp.controls.len(), 2);
-    let ControlKind::Range(range) = &lamp.controls[0].kind else {
+    assert_eq!(lamp.controls().len(), 2);
+    let ControlKind::Range(range) = &lamp.controls()[0].kind else {
         unreachable!("range")
     };
     assert_eq!((range.value, range.step), (Some(10.0), 1.0));
-    assert_eq!(lamp.controls[1].text().as_deref(), Some("--"));
+    assert_eq!(lamp.controls()[1].text().as_deref(), Some("--"));
     assert_eq!(home.scenes.len(), 1);
     // 其他版本、太長或不是物件的內容整份不用
     for bad in ["[]", r#"{"v":2}"#, "{}"] {
@@ -559,4 +559,37 @@ fn a_tile_lights_up_only_while_the_device_is_known_to_be_on() {
     assert_eq!(tile(&off, "power:a").as_deref(), Some("panel:cover"));
     let gone = [("\"link\":\"online\"", "\"link\":\"offline\"")];
     assert_eq!(tile(&gone, "power:a"), None);
+}
+
+#[test]
+fn unreadable_controls_do_not_take_the_home_down() {
+    let odd = |controls: &str| {
+        let text = format!(r#"{{"v":1,"devices":[{{"id":"a","controls":{controls}}}]}}"#);
+        Home::parse(&text)
+    };
+    for controls in ["null", "7", "{}", "[]", "[}", "[nope]", r#"[{"key":]"#] {
+        let Some(home) = odd(controls) else { continue };
+        assert!(home.devices[0].controls().is_empty(), "{controls}");
+    }
+    // 名稱裡的括號與跳脫的引號不影響找結尾
+    let home = odd(r#"[{"key":"k","label":"a]\"}[","type":"action"}]"#).expect("home");
+    assert_eq!(home.devices[0].controls().len(), 1);
+    // 沒有結尾的整份不用
+    assert_eq!(odd("[[1]"), None);
+}
+
+#[test]
+fn a_colour_temperature_uses_the_warm_to_cold_slider() {
+    let warm = [("\"role\":\"brightness\"", "\"role\":\"color_temp\"")];
+    let mut w = widget("device", &state(&warm));
+    let sliders = |w: &HomeWidget| -> Vec<String> {
+        let all = drawn(w, WidgetSize::Large4x4).into_iter();
+        all.filter_map(|p| match p.kind {
+            PrimitiveKind::Slider { action_id, .. } => Some(action_id),
+            _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(sliders(&w), ["warmth_0"]);
+    assert!(w.on_action_with_payload("warmth_0", Some("pos:0.5:0.5")));
 }

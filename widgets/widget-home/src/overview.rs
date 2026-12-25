@@ -310,7 +310,7 @@ fn large(view: &View) -> UiNode {
         vec![
             header(view, view.width()),
             blank(6.0),
-            groups(view, shown, 3, 98.0, 246.0),
+            groups(view, shown, 3, 98.0, 236.0),
             UiNode::Spacer,
             row(6.0, footer),
         ],
@@ -319,14 +319,14 @@ fn large(view: &View) -> UiNode {
 
 /// 6×4：左邊依房間分組的磚格，右邊場景與正在使用的裝置。
 fn wide(view: &View) -> UiNode {
-    const LEFT: f32 = 292.0;
-    const RIGHT: f32 = 167.0;
+    const LEFT: f32 = 289.0;
+    const RIGHT: f32 = 166.0;
     let pages = sections(view, 3, 281.0);
     let page = view.page % pages.len().max(1);
     let shown = pages.get(page).map_or(&[][..], Vec::as_slice);
     let left = column(
         6.0,
-        vec![header(view, LEFT), groups(view, shown, 3, 94.0, 281.0)],
+        vec![header(view, LEFT), groups(view, shown, 3, 93.0, 281.0)],
     )
     .with_width(LEFT);
 
@@ -335,19 +335,14 @@ fn wide(view: &View) -> UiNode {
     if !scenes.is_empty() {
         right.push(caption("場景"));
         for pair in scenes.iter().take(6).collect::<Vec<_>>().chunks(2) {
-            let pair = pair.iter().map(|s| scene_pill(view, s, 81.0));
+            let pair = pair.iter().map(|s| scene_pill(view, s, 80.0));
             right.push(cells(pair.collect(), 2));
         }
         right.push(blank(4.0));
     }
     // 場景用掉幾列，剩下的高度就少放幾台
     let room = 6 - scenes.len().min(6).div_ceil(2);
-    let open: Vec<&Device> = running(view).take(room + 1).collect();
-    right.push(caption("現在開著"));
-    if open.is_empty() {
-        right.push(label("沒有裝置開著", 12.0, 500, SemanticColor::Tertiary));
-    }
-    right.extend(open.iter().take(room).map(|d| device_line(view, d, RIGHT)));
+    right.extend(open_now(view, room, RIGHT));
     right.push(UiNode::Spacer);
     let mut footer = Vec::new();
     if pages.len() > 1 {
@@ -359,8 +354,24 @@ fn wide(view: &View) -> UiNode {
     halves(view.size, left, column(5.0, right).with_width(RIGHT))
 }
 
+/// 「現在開著」的小標與最多 `most` 台；放不下的台數寫在小標右邊。
+pub fn open_now(view: &View, most: usize, width: f32) -> Vec<UiNode> {
+    let open: Vec<&Device> = running(view).collect();
+    let mut title = vec![caption("現在開著"), UiNode::Spacer];
+    if open.len() > most {
+        let more = format!("+{}", open.len() - most);
+        title.push(value(more, 12.0, 500, SemanticColor::Secondary));
+    }
+    let mut lines = vec![row(4.0, title)];
+    lines.extend(open.iter().take(most).map(|d| device_line(view, d, width)));
+    if open.is_empty() {
+        lines.push(label("沒有裝置開著", 12.0, 500, SemanticColor::Tertiary));
+    }
+    lines
+}
+
 /// 開著的裝置。
-pub fn running<'a>(view: &View<'a>) -> impl Iterator<Item = &'a Device> {
+fn running<'a>(view: &View<'a>) -> impl Iterator<Item = &'a Device> {
     let online = |d: &&Device| d.on == Some(true) && d.link == Link::Online;
     view.home.devices.iter().filter(online)
 }

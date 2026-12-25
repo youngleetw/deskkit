@@ -3045,7 +3045,13 @@ unsafe fn draw_primitive(
                 let (_, press) = button_visual_state(button_states, action_id);
                 let track_h = 10.0_f32;
                 let track_y = primitive.y + (primitive.height - track_h) * 0.5;
-                if palette.high_contrast {
+                // `warmth_…`：色溫沒有「多少」，軌道畫成由暖到冷，不填色
+                let warmth = action_id.starts_with("warmth_") && !palette.high_contrast;
+                if warmth {
+                    let track = track_shape(palette, primitive, track_y, track_h);
+                    let held = *color == SemanticColor::Tertiary;
+                    control_paint::draw_warmth(ctx, &track, held)?;
+                } else if palette.high_contrast {
                     // 高對比：軌道僅畫外框（與 ProgressBar 一致，避免飽和色黏在一起）
                     let outline = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -3073,7 +3079,7 @@ unsafe fn draw_primitive(
                 } else {
                     primitive.x + primitive.width * 0.5
                 };
-                if clamped > 0.005 {
+                if clamped > 0.005 && !warmth {
                     let fill_col = mix_color(
                         palette.resolve_semantic(*color),
                         ColorRgba::new(1.0, 1.0, 1.0, 1.0),

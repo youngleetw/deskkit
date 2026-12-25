@@ -128,6 +128,41 @@ impl<'a> Reader<'a> {
         Some(())
     }
 
+    /// 不看內容，直接跳到陣列結尾並回傳原文；不是陣列時為空字串。只核對括號是否成對，
+    /// 內容要用到時才另外解析。
+    pub fn raw_list(&mut self) -> Option<&'a str> {
+        self.space();
+        if self.peek() != Some(b'[') {
+            return self.scalar().map(|_| "");
+        }
+        let text = self.text.get(self.at..)?;
+        let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
+        for (at, byte) in text.bytes().enumerate() {
+            if quoted {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'"' => quoted = false,
+                    b'\\' => escaped = true,
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                b'"' => quoted = true,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.at += at + 1;
+                        return text.get(..=at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// 讀一個值；物件與陣列會檢查語法並跳過。
     pub fn scalar(&mut self) -> Option<Scalar<'a>> {
         self.space();

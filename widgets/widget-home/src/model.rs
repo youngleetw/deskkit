@@ -1,5 +1,7 @@
 //! 宿主送來的裝置與場景，以及還沒確認的變更。
 
+use std::cell::OnceCell;
+
 use crate::json::{Reader, Scalar};
 
 /// 宿主附加在設定最後一行的狀態。
@@ -144,6 +146,8 @@ pub struct Control {
     pub label: String,
     /// 內容
     pub kind: ControlKind,
+    /// 色溫：滑桿的軌道畫成由暖到冷
+    pub warmth: bool,
 }
 
 /// 控制項的欄位，讀完才知道是哪一種。
@@ -157,6 +161,7 @@ struct ControlFields<'a> {
     max: Scalar<'a>,
     step: Scalar<'a>,
     unit: Scalar<'a>,
+    role: Scalar<'a>,
     options: Vec<(String, String)>,
 }
 
@@ -173,6 +178,7 @@ impl<'a> ControlFields<'a> {
                 "max" => &mut out.max,
                 "step" => &mut out.step,
                 "unit" => &mut out.unit,
+                "role" => &mut out.role,
                 "options" => return r.list(&mut |r| out.option(r)),
                 _ => return r.scalar().map(|_| ()),
             };
@@ -238,6 +244,9 @@ impl<'a> ControlFields<'a> {
             key: identifier(self.key.text())?,
             label: shown(self.label.text()),
             kind,
+            warmth: [&self.role, &self.key]
+                .iter()
+                .any(|s| s.text() == "color_temp"),
         })
     }
 }
@@ -306,8 +315,10 @@ pub struct Device {
     pub error: String,
     /// 最後一次回應的時間（UNIX ms）
     pub seen_ms: Option<u64>,
-    /// 控制項
-    pub controls: Vec<Control>,
+    /// 控制項的原文與第一次用到時的解析結果：一戶可以有二十幾台、每台好幾個選項，
+    /// 但一張卡片只顯示其中一部分，全部先解析會超過沙盒每次呼叫的運算上限
+    raw_controls: String,
+    controls: OnceCell<Vec<Control>>,
 }
 
 impl Device {
@@ -325,17 +336,13 @@ impl Device {
             busy: false,
             error: String::new(),
             seen_ms: None,
-            controls: Vec::new(),
+            raw_controls: String::new(),
+            controls: OnceCell::new(),
         };
         reader.object(&mut |r, name| {
             if name == "controls" {
-                return r.list(&mut |r| {
-                    let control = ControlFields::read(r)?.build();
-                    if device.controls.len() < MAX_CONTROLS {
-                        device.controls.extend(control);
-                    }
-                    Some(())
-                });
+                r.raw_list()?.clone_into(&mut device.raw_controls);
+                return Some(());
             }
             let value = r.scalar()?;
             match name {
@@ -369,16 +376,37 @@ impl Device {
         Some(id.map(|id| Self { id, ..device }))
     }
 
+    /// 控制項，順序由宿主決定；讀不懂時沒有任何控制項。
+    pub fn controls(&self) -> &[Control] {
+        self.controls.get_or_init(|| {
+            let mut list = Vec::new();
+            if self.raw_controls.is_empty() {
+                return list;
+            }
+            let read = Reader::new(&self.raw_controls).list(&mut |r| {
+                let control = ControlFields::read(r)?.build();
+                if list.len() < MAX_CONTROLS {
+                    list.extend(control);
+                }
+                Some(())
+            });
+            if read.is_none() {
+                list.clear();
+            }
+            list
+        })
+    }
+
     /// 開著的程度：第一個範圍或選項的值（「60%」「睡眠」）。
     pub fn level(&self) -> Option<String> {
         let adjustable =
             |c: &&Control| matches!(c.kind, ControlKind::Range(_) | ControlKind::Choice { .. });
-        self.controls.iter().find(adjustable)?.text()
+        self.controls().iter().find(adjustable)?.text()
     }
 
     /// 只能看的讀數（名稱與文字）。
     pub fn readings(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.controls.iter().filter_map(|c| match &c.kind {
+        self.controls().iter().filter_map(|c| match &c.kind {
             ControlKind::Reading(text) => Some((c.label.as_str(), text.as_str())),
             _ => None,
         })
@@ -388,7 +416,7 @@ impl Device {
     pub fn is_sensor(&self) -> bool {
         self.on.is_none()
             && self
-                .controls
+                .controls()
                 .iter()
                 .all(|c| matches!(c.kind, ControlKind::Reading(_)))
     }

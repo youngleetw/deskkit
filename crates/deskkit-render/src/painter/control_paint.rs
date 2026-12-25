@@ -4,11 +4,13 @@
 
 use deskkit_common::{ColorRgba, ThemeMode};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1DeviceContext, ID2D1RenderTarget,
 };
 
 use windows_numerics::Vector2;
@@ -223,6 +225,52 @@ pub(super) unsafe fn draw_panel(
         if palette.button_border.a > 0.001 {
             draw_edge(ctx, &shape, palette.button_border)?;
         }
+    }
+    Ok(())
+}
+
+/// 色溫滑桿的軌道：左邊暖、右邊冷；`held` 為等待確認時的淡色。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_warmth(
+    ctx: &ID2D1DeviceContext,
+    track: &D2D1_ROUNDED_RECT,
+    held: bool,
+) -> Result<(), RenderError> {
+    let alpha = if held { 0.45 } else { 1.0 };
+    let stop = |position, r, g, b| D2D1_GRADIENT_STOP {
+        position,
+        color: D2D1_COLOR_F { r, g, b, a: alpha },
+    };
+    let stops = [
+        stop(0.0, 1.0, 0.64, 0.30),
+        stop(0.5, 1.0, 0.92, 0.80),
+        stop(1.0, 0.60, 0.77, 1.0),
+    ];
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 {
+            X: track.rect.left,
+            Y: track.rect.top,
+        },
+        endPoint: Vector2 {
+            X: track.rect.right,
+            Y: track.rect.top,
+        },
+    };
+    // SAFETY: 呼叫端保證位於 BeginDraw / EndDraw 之間；色標與屬性為區域變數，筆刷由同一個 ctx 建立。
+    unsafe {
+        let stops = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+        .map_err(|e| classify_dx_error("CreateGradientStopCollection(warmth)", &e))?;
+        let brush = ctx
+            .CreateLinearGradientBrush(&raw const props, None, &stops)
+            .map_err(|e| classify_dx_error("CreateLinearGradientBrush(warmth)", &e))?;
+        ctx.FillRoundedRectangle(track, &brush);
     }
     Ok(())
 }

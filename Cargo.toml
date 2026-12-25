@@ -187,3 +187,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# 家庭小工具要在每次呼叫的運算上限內讀完二十幾台裝置的狀態，用速度換一點體積
+[profile.release-wasm.package.widget-home]
+opt-level = 3

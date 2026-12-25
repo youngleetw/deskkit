@@ -486,7 +486,7 @@ pub fn scene_pill(view: &View, scene: &Scene, width: f32) -> UiNode {
     let (text, tone, action) = scene_state(view, scene);
     UiNode::HStack {
         gap: 4.0,
-        padding: 6.0,
+        padding: 5.5,
         children: vec![
             panel(action),
             icon(scene.icon, 17, tone),
