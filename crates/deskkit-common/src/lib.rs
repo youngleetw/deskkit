@@ -110,6 +110,9 @@ pub mod config_list;
 /// 世界時鐘的城市表
 pub mod cities;
 
+/// 日出日落與月相的本機推算。
+pub mod sky;
+
 /// 由宿主提供的設定選項（`options_from`）：目前連線的裝置。
 pub mod host_options;
 
