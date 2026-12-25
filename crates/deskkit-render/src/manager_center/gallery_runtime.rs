@@ -39,9 +39,9 @@ use super::search_field::{
     WM_CTLCOLOREDIT,
 };
 use super::{
-    HitId, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
-    ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    Presenter, SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
+    HitId, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent, ManagerInstanceAdd,
+    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, Presenter, SpringVal,
+    WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
@@ -1505,9 +1505,19 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!(ui.config_dirty_widgets.is_empty());
         // 已在桌面上：不改它（由宿主新增一個實例）
         ui.widgets[0].enabled = true;
-        assert!(!enable_primary(&mut ui, 0, &gallery::WidgetLook::default(), Medium4x2));
+        assert!(!enable_primary(
+            &mut ui,
+            0,
+            &gallery::WidgetLook::default(),
+            Medium4x2
+        ));
         assert_eq!(ui.widgets[0].selected_size, Small2x2);
-        assert!(!enable_primary(&mut ui, 9, &gallery::WidgetLook::default(), Small2x2));
+        assert!(!enable_primary(
+            &mut ui,
+            9,
+            &gallery::WidgetLook::default(),
+            Small2x2
+        ));
     }
 
     #[test]

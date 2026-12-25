@@ -611,11 +611,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
             0 => String::new(),
             count => format!("桌面上有 {count} 個"),
         };
-        Some((
-            gallery_block(w, look.mode.as_deref(), &content),
-            full,
-            help,
-        ))
+        Some((gallery_block(w, look.mode.as_deref(), &content), full, help))
     };
     let d = match hit {
         HitId::ShelfFold(w, mode) => {
@@ -3557,7 +3553,9 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 sample,
             }))
         };
-        let key = gallery_paint::thumb_key(&ui, 0, medium, &gallery::WidgetLook::of_mode(Some("cpu"))).expect("key");
+        let key =
+            gallery_paint::thumb_key(&ui, 0, medium, &gallery::WidgetLook::of_mode(Some("cpu")))
+                .expect("key");
         ui.store_thumbnail(key.clone(), picture(true));
         refresh(&mut ui);
         assert_eq!(
@@ -3571,10 +3569,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         );
         ui.store_thumbnail(key, picture(false));
         refresh(&mut ui);
-        assert_eq!(
-            item(&ui, "g0:card:cpu:4x2").name,
-            "預覽：處理器，中型 4×2"
-        );
+        assert_eq!(item(&ui, "g0:card:cpu:4x2").name, "預覽：處理器，中型 4×2");
     }
 
     #[test]

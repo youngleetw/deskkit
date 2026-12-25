@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
+    D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
@@ -739,7 +740,8 @@ impl ShelfFolds {
     /// 展開的程度（動畫途中在 0 與 1 之間）。
     fn progress(&self, ui: &ManagerUiState, id: &ContentId) -> f32 {
         let target = f32::from(u8::from(self.is_open(ui, id)));
-        ui.spring_value(&self.spring_key(id), target).clamp(0.0, 1.0)
+        ui.spring_value(&self.spring_key(id), target)
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -757,7 +759,9 @@ pub fn toggle_fold(ui: &mut ManagerUiState, id: &ContentId) {
     }
     let was = folds.progress(ui, id);
     let open = !folds.is_open(ui, id);
-    ui.shelf.folds.insert((folds.scope.clone(), id.clone()), open);
+    ui.shelf
+        .folds
+        .insert((folds.scope.clone(), id.clone()), open);
     let mut spring = SpringVal::new(was);
     spring.set(f32::from(u8::from(open)));
     ui.springs.insert(folds.spring_key(id), spring);
@@ -839,7 +843,9 @@ fn contents_with_layout<'a>(
 
 /// 執行 `change`（換尺寸、全部展開或收合），捲動位置移到原本看著的那一列或那張卡片。
 fn keep_place(ui: &mut ManagerUiState, change: impl FnOnce(&mut ManagerUiState)) {
-    let view = ui.shelf_view.filter(|(lead, _)| ui.content_scroll.target > *lead);
+    let view = ui
+        .shelf_view
+        .filter(|(lead, _)| ui.content_scroll.target > *lead);
     let Some((lead, width)) = view else {
         change(ui);
         return;
@@ -1757,7 +1763,9 @@ unsafe fn paint_cells(
     list_clip: f32,
 ) -> Result<(), RenderError> {
     let shown = |ui: &ManagerUiState, cell: &ShelfCell<'_>| {
-        cell.open > 0.001 && in_view(ui, cell.tile.frame, list_clip) && cell.tile.frame.top < cell.limit
+        cell.open > 0.001
+            && in_view(ui, cell.tile.frame, list_clip)
+            && cell.tile.frame.top < cell.limit
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {

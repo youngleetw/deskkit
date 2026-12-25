@@ -694,7 +694,11 @@ mod tests {
     }
 
     fn card_hit() -> HitId {
-        HitId::ShelfCard(0, WidgetLook::of_mode(Some("memory")), WidgetSize::Medium4x2)
+        HitId::ShelfCard(
+            0,
+            WidgetLook::of_mode(Some("memory")),
+            WidgetSize::Medium4x2,
+        )
     }
 
     fn client(x: i16, y: i16) -> isize {

@@ -22,8 +22,8 @@ use deskkit_render::{
 
 use crate::removal::{self, RemovalPaths};
 use crate::smart_stack::{self, StackOp, StackSnapshot};
-use crate::{crash_recovery, persist, load_widget_config_dpapi,
-    save_user_edited_widget_config_dpapi,
+use crate::{
+    crash_recovery, load_widget_config_dpapi, persist, save_user_edited_widget_config_dpapi,
 };
 
 /// 複製實例時一起帶走的 KV：屬於內容或選擇，不是執行狀態。

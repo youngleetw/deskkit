@@ -18088,7 +18088,10 @@ default = "true"
         );
         // 縮圖卡：與桌面卡片同比例縮小的圓角
         assert_eq!(
-            press_overlay_radius(&HitId::ShelfCard(0, WidgetLook::default(), WidgetSize::Small2x2), row),
+            press_overlay_radius(
+                &HitId::ShelfCard(0, WidgetLook::default(), WidgetSize::Small2x2),
+                row
+            ),
             deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE
         );
     }

@@ -87,10 +87,10 @@ use deskkit_common::package::{
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::update_rate::UpdateRate;
-use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::widget_config::{
     LoadedWidgetConfig, load_instance_config_state, save_user_edited_widget_config_with_cipher,
 };
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
     RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
@@ -10449,13 +10449,17 @@ fn audit_look_alikes(
 ) -> Result<usize> {
     use deskkit_common::widget_look;
     let manifest = &pkg.manifest;
-    let modes = manifest.config.iter().find(|f| f.key == "mode").map_or_else(
-        || vec![None],
-        |field| {
-            let offered = field.options.iter().filter(|o| !o.legacy);
-            offered.map(|o| Some(o.value.clone())).collect()
-        },
-    );
+    let modes = manifest
+        .config
+        .iter()
+        .find(|f| f.key == "mode")
+        .map_or_else(
+            || vec![None],
+            |field| {
+                let offered = field.options.iter().filter(|o| !o.legacy);
+                offered.map(|o| Some(o.value.clone())).collect()
+            },
+        );
     let mut wrong = 0;
     for mode in modes {
         let mode = mode.as_deref();
@@ -10480,7 +10484,9 @@ fn audit_look_alikes(
                 let (cols, rows) = size.grid_span();
                 let at = format!("{} {cols}x{rows} {mode:?}「{name}」", pkg.id());
                 match twin {
-                    Some((twin, _)) => println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at"),
+                    Some((twin, _)) => {
+                        println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at")
+                    }
                     None => println!("[AUDIT] 樣式 {at} 看得出不同，不該寫 same_at"),
                 }
             }

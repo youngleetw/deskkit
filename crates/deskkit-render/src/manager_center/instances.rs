@@ -1158,7 +1158,8 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
         super::super::store_preview_thumbnails(&mut ui, &overlay);
         for (w, mode) in ["cpu", "cpu", "memory", "cpu"].into_iter().enumerate() {
-            let key = super::super::gallery_paint::thumb_key(&ui, w, size, &WidgetLook::default()).expect("key");
+            let key = super::super::gallery_paint::thumb_key(&ui, w, size, &WidgetLook::default())
+                .expect("key");
             assert!(
                 matches!(ui.thumbs.lookup(&key), gallery::ThumbLookup::Exact(gallery::ThumbState::Failed(m)) if m == mode),
                 "{w}"

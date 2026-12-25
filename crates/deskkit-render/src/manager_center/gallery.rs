@@ -677,7 +677,11 @@ pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32) -> ShelfLayout {
         let top = y;
         let mut blocks = Vec::with_capacity(contents.len());
         for block in contents {
-            let height = if block.size.is_some() { ROW_H } else { NOTICE_H };
+            let height = if block.size.is_some() {
+                ROW_H
+            } else {
+                NOTICE_H
+            };
             let row = FocusRect::new(0.0, y, width, y + height);
             let mut out = BlockLayout {
                 frame: row,
@@ -690,12 +694,8 @@ pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32) -> ShelfLayout {
                 (out.previews, out.preview_scale) = layout_previews(size, block.looks, row);
                 if block.open > 0.0 {
                     let inset = ROW_PAD - TILE_PAD;
-                    let (tiles, bottom) = layout_tiles(
-                        size,
-                        block.looks,
-                        (inset, row.bottom),
-                        width - 2.0 * inset,
-                    );
+                    let (tiles, bottom) =
+                        layout_tiles(size, block.looks, (inset, row.bottom), width - 2.0 * inset);
                     out.tiles = tiles;
                     out.frame.bottom += (bottom + BODY_PAD - row.bottom) * block.open.min(1.0);
                 }
@@ -820,7 +820,10 @@ impl ThumbCache {
             .entries
             .keys()
             .filter(|k| {
-                k.instance == key.instance && k.size == key.size && k.shown == key.shown && **k != key
+                k.instance == key.instance
+                    && k.size == key.size
+                    && k.shown == key.shown
+                    && **k != key
             })
             .cloned()
             .collect();
@@ -1226,7 +1229,10 @@ mod tests {
                 let at = format!("{} {mode:?}", manifest.widget.id);
                 let caption = content_caption(&manifest, mode);
                 assert!(!caption.is_empty(), "{at}");
-                assert!(mode.is_none() || caption != manifest.widget.description, "{at}");
+                assert!(
+                    mode.is_none() || caption != manifest.widget.description,
+                    "{at}"
+                );
                 for size in SHELF_SIZES {
                     let looks = shelf_looks(&manifest, mode, Some(size));
                     let named = looks.iter().filter(|(_, name)| !name.is_empty()).count();
@@ -1318,8 +1324,13 @@ mod tests {
             sidebar_entry("第三方", 1, "com.example.unknown", "gone"),
             sidebar_entry("天氣", 1, "com.deskkit.weather", "life"),
         ];
-        let layout =
-            SidebarLayout::build(&entries, SidebarView::OnDesktop, &categories, &[], &code_point);
+        let layout = SidebarLayout::build(
+            &entries,
+            SidebarView::OnDesktop,
+            &categories,
+            &[],
+            &code_point,
+        );
         let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
         // 類別順序同小工具庫；同一小工具先依模式、再依序號（2 在 10 之前）
         assert_eq!(
@@ -1366,8 +1377,7 @@ mod tests {
             }),
             SidebarRow::Category("time".to_string()),
         ];
-        let layout =
-            SidebarLayout::build(&entries, SidebarView::Library, &[], &tree, &code_point);
+        let layout = SidebarLayout::build(&entries, SidebarView::Library, &[], &tree, &code_point);
         let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
         assert_eq!(rows, tree);
         assert!((layout.height - 3.0 * super::super::SIDEBAR_ROW_PITCH).abs() < 0.01);
@@ -1517,7 +1527,10 @@ mod tests {
                     let most = content.looks.min(ROW_PREVIEWS);
                     assert!(block.previews.len() <= most);
                     // 預設視窗以上三張都放得下
-                    assert!(width < 700.0 || block.previews.len() == most, "{size:?} {width}");
+                    assert!(
+                        width < 700.0 || block.previews.len() == most,
+                        "{size:?} {width}"
+                    );
                     let mut right = ROW_PAD + ROW_TEXT_MIN_W - 0.01;
                     for r in &block.previews {
                         assert!(r.left >= right && r.right <= width - ROW_PAD - ROW_TAIL_W);
@@ -1561,7 +1574,10 @@ mod tests {
             let after = layout_shelf(&groups, 928.0);
             assert_eq!(before.groups[..3], after.groups[..3]);
             assert_eq!(before.groups[3].blocks[0], after.groups[3].blocks[0]);
-            assert_eq!(before.groups[3].blocks[1].row, after.groups[3].blocks[1].row);
+            assert_eq!(
+                before.groups[3].blocks[1].row,
+                after.groups[3].blocks[1].row
+            );
             assert!(after.groups[3].blocks[2].row.top > before.groups[3].blocks[2].row.top);
         }
     }

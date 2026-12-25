@@ -2147,9 +2147,13 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let before = ui.shelf_tilt.deck.pose(&card_id("cpu"));
         assert!(before.nx > 0.1 && before.nx < 0.9, "mid-flight: {before:?}");
 
-        let key =
-            super::super::gallery_paint::thumb_key(&ui, 0, WidgetSize::Medium4x2, &WidgetLook::of_mode(Some("cpu")))
-                .expect("key");
+        let key = super::super::gallery_paint::thumb_key(
+            &ui,
+            0,
+            WidgetSize::Medium4x2,
+            &WidgetLook::of_mode(Some("cpu")),
+        )
+        .expect("key");
         let fresh = Ok(shelf_thumbnail(&gpu, "更新", 1.2));
         ui.store_thumbnail(key, super::super::gallery_runtime::thumb_state_from(fresh));
         paint_shelf(&gpu, &mut ui);
