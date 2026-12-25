@@ -256,6 +256,8 @@ fn render(
 /// # Errors
 /// GPU、WASM 宿主或套件無法使用時回傳錯誤。
 pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
+    // 示意封面沒有人留著就會重畫；桌面上的封面一直在記憶體裡，不能算進每一格的成本
+    let _covers = deskkit_render::photo::sample_photos();
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
     let wallpaper = opts
         .bench_wallpaper
