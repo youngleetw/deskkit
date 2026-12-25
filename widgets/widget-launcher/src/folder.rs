@@ -76,6 +76,19 @@ impl Page {
     }
 }
 
+/// 打開的大卡片：`(欄, 列, 圖示邊長, 間距)`。項目越少圖示越大、欄數越少，填滿同一塊地方。
+pub(crate) const fn open_grid(items: usize, wide: bool) -> (u8, u8, u8, f32) {
+    match (items, wide) {
+        (0..=4, _) => (2, 2, 64, 24.0),
+        (5..=6, _) => (3, 2, 64, 24.0),
+        (7..=8, true) => (4, 2, 64, 24.0),
+        (7..=12, false) => (4, 3, 44, 10.0),
+        (9..=18, true) => (6, 3, 48, 10.0),
+        (_, false) => (4, 4, 36, 4.0),
+        (_, true) => (6, 4, 36, 4.0),
+    }
+}
+
 impl LauncherWidget {
     fn folder_name(&self) -> &str {
         if self.folder_name.is_empty() {
@@ -393,13 +406,8 @@ impl LauncherWidget {
         let group = (!groups.is_empty()).then(|| groups.swap_remove(self.folder_group.min(last)));
         let (name, slots) = group.map_or(("", Vec::new()), |g| (g.title, g.slots));
         let name = if grouped { name } else { self.folder_name() };
-        let columns: u8 = if wide { 6 } else { 4 };
-        let (rows, side, gap) = if slots.len() <= usize::from(columns) * 3 {
-            (3, if wide { 48 } else { 44 }, 10.0)
-        } else {
-            (4, 36, 4.0)
-        };
-        let (shown, foot) = self.footed(&slots, usize::from(columns) * rows);
+        let (columns, rows, side, gap) = open_grid(slots.len(), wide);
+        let (shown, foot) = self.footed(&slots, usize::from(columns) * usize::from(rows));
         vec![
             open_head(name),
             space(4.0),

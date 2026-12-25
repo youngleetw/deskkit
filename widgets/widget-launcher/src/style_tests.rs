@@ -204,3 +204,17 @@ fn settings_never_open_anything() {
     let _ = buttons(&w, WidgetSize::Large4x4);
     assert_eq!(take_open_uri_calls(), [""; 0]);
 }
+
+/// 一頁放得下的項目不會被分頁；項目越多圖示不會變大。
+#[test]
+fn an_open_folder_fits_its_items_and_shrinks_icons_as_they_grow() {
+    for (wide, most) in [(false, 16), (true, 24)] {
+        let mut before = u8::MAX;
+        for items in 0..=most {
+            let (columns, rows, side, _) = folder::open_grid(items, wide);
+            assert!(usize::from(columns) * usize::from(rows) >= items, "{items}");
+            assert!(side <= before, "{items}");
+            before = side;
+        }
+    }
+}
