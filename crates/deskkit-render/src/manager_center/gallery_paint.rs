@@ -2245,9 +2245,9 @@ unsafe fn draw_cell_title(
 ) -> Result<f32, RenderError> {
     let row = rect(cell.tile.title);
     let dwrite = page.dwrite();
-    // 沒有樣式可選：名稱已在列上，這裡寫尺寸
+    // 這個尺寸只有一種樣子：寫內容的名稱
     let name = if cell.name.is_empty() {
-        gallery::size_name(cell.size)
+        &cell.content.name
     } else {
         cell.name
     };
