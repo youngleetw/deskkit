@@ -219,10 +219,36 @@ fn control_head(view: &View, device: &Device, control: &Control, with_value: boo
     row(8.0, children)
 }
 
-/// 大數值已經寫著這個滑桿的值，不必再寫一次。
+/// 主要的控制項。
+fn is_main(device: &Device, at: usize) -> bool {
+    main_control(device).is_some_and(|(n, _)| n == at)
+}
+
+/// 大數值現在寫著這個控制項的值，不必再寫一次；關著與離線時大數值寫的是狀態。
 fn is_in_hero(device: &Device, at: usize) -> bool {
-    let main = main_control(device).filter(|(_, c)| matches!(c.kind, ControlKind::Range(_)));
-    device.link == Link::Online && device.on != Some(false) && main.is_some_and(|(n, _)| n == at)
+    device.link == Link::Online && device.on != Some(false) && is_main(device, at)
+}
+
+/// 緊接在大數值下面的控制項清單：主要的那一個一定在最前面。
+fn led_by_main(device: &Device) -> Vec<(usize, &Control)> {
+    let mut list: Vec<_> = adjustable(device).collect();
+    list.sort_by_key(|(at, _)| !is_main(device, *at));
+    list
+}
+
+/// 接在大數值下面的一組控制：主要的那一個只畫滑桿或選項，名稱與值就在上面；
+/// 不論開著或關著都一樣，按鍵才不會移動。
+fn block_below_hero(
+    view: &View,
+    device: &Device,
+    (at, control): (usize, &Control),
+    width: f32,
+) -> UiNode {
+    match &control.kind {
+        _ if !is_main(device, at) => block(view, device, (at, control), width),
+        ControlKind::Range(range) => slider(view, device, at, control, range),
+        _ => options(view, device, at, control, width),
+    }
 }
 
 /// 一組控制：標題與下面的滑桿、選項或開關。
@@ -425,17 +451,21 @@ fn tall(view: &View, device: &Device) -> UiNode {
         return card(view.size, 0.0, children);
     }
     let keys = action_keys(view, device, 2);
-    let blocks: Vec<UiNode> = adjustable(device)
+    // 名稱太長、兩顆並排放不下時改成上下兩顆，讀數讓出位置
+    let long = device
+        .controls()
+        .iter()
+        .filter(|c| c.kind == ControlKind::Action)
+        .take(keys.len())
+        .any(|c| text_width(&c.label, 12.0) + 14.0 > (width - 5.0) / 2.0);
+    let stacked = long && keys.len() > 1;
+    let blocks: Vec<UiNode> = led_by_main(device)
+        .into_iter()
         .take(if keys.is_empty() { 3 } else { 2 })
-        .map(|(at, control)| match &control.kind {
-            // 名稱與數值就在上面
-            ControlKind::Range(range) if is_in_hero(device, at) => {
-                slider(view, device, at, control, range)
-            }
-            _ => block(view, device, (at, control), width),
-        })
+        .map(|control| block_below_hero(view, device, control, width))
         .collect();
     let room = match blocks.len() {
+        _ if stacked => 0,
         0 => 5,
         1 => 4,
         2 => 2,
@@ -459,7 +489,10 @@ fn tall(view: &View, device: &Device) -> UiNode {
     if children.last() != Some(&UiNode::Spacer) {
         children.push(UiNode::Spacer);
     }
-    if !keys.is_empty() {
+    if stacked {
+        let keys = keys.into_iter().map(|key| row(0.0, vec![key]));
+        children.push(column(5.0, keys.collect()));
+    } else if !keys.is_empty() {
         children.push(row(5.0, keys));
     }
     card(view.size, 0.0, children)
@@ -492,7 +525,7 @@ fn neighbour_row(view: &View, device: &Device) -> Vec<UiNode> {
 /// 4×4 的內容，也是 6×4 的左欄：控制項越多，越少空間留給大數值。
 fn large(view: &View, device: &Device, width: f32) -> Vec<UiNode> {
     let (big, name) = hero(view, device);
-    let place = if device.room.is_empty() {
+    let place = if device.room.is_empty() || device.link == Link::TokenInvalid {
         name.clone()
     } else {
         device.room.clone()
@@ -529,12 +562,17 @@ fn large(view: &View, device: &Device, width: f32) -> Vec<UiNode> {
     let keys = action_keys(view, device, 3);
     let readings: Vec<(&str, &str)> = device.readings().take(3).collect();
     let most = 5 - usize::from(!keys.is_empty()) - usize::from(!readings.is_empty());
-    let blocks: Vec<UiNode> = adjustable(device)
-        .take(most)
-        .map(|control| block(view, device, control, width))
-        .collect();
+    let count = adjustable(device).take(most).count();
+    let blocks: Vec<UiNode> = if count < 3 {
+        let list = led_by_main(device).into_iter().take(most);
+        list.map(|control| block_below_hero(view, device, control, width))
+            .collect()
+    } else {
+        let list = adjustable(device).take(most);
+        list.map(|control| block(view, device, control, width))
+            .collect()
+    };
     children.push(UiNode::Spacer);
-    let count = blocks.len();
     if count < 3 {
         children.push(row(
             8.0,

@@ -50,6 +50,37 @@ impl Scalar<'_> {
     }
 }
 
+/// 從 `at` 起第一個引號或反斜線的位置。一次看八個位元組：狀態大部分是字串，逐一比對
+/// 會用掉沙盒給的大半運算量。
+fn quote_or_escape(bytes: &[u8], mut at: usize) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // 相同的位元組在異或之後是零；減一會借位到最高位，最低的那一個一定正確
+    let zeros = |word: u64| word.wrapping_sub(ONES) & !word & HIGH;
+    while let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+        let word = u64::from_le_bytes(*chunk);
+        let found =
+            zeros(word ^ (ONES * u64::from(b'"'))) | zeros(word ^ (ONES * u64::from(b'\\')));
+        if found != 0 {
+            return Some(at + found.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    let rest = bytes.get(at..)?;
+    Some(at + rest.iter().position(|b| matches!(b, b'"' | b'\\'))?)
+}
+
+/// 字串結尾引號的位置；`at` 是開頭引號的下一個位元組。
+fn closing_quote(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        at = quote_or_escape(bytes, at)?;
+        if bytes.get(at) == Some(&b'"') {
+            return Some(at);
+        }
+        at += 2;
+    }
+}
+
 /// 由前往後讀的位置。所有方法遇到語法錯誤都回傳 `None`，之後不可再讀。
 pub struct Reader<'a> {
     text: &'a str,
@@ -135,32 +166,25 @@ impl<'a> Reader<'a> {
         if self.peek() != Some(b'[') {
             return self.scalar().map(|_| "");
         }
-        let text = self.text.get(self.at..)?;
-        let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
-        for (at, byte) in text.bytes().enumerate() {
-            if quoted {
-                match byte {
-                    _ if escaped => escaped = false,
-                    b'"' => quoted = false,
-                    b'\\' => escaped = true,
-                    _ => {}
-                }
-                continue;
-            }
-            match byte {
-                b'"' => quoted = true,
+        let bytes = self.text.as_bytes();
+        let from = self.at;
+        let mut depth = 0_u32;
+        let mut at = from;
+        loop {
+            match bytes.get(at)? {
+                b'"' => at = closing_quote(bytes, at + 1)?,
                 b'[' | b'{' => depth += 1,
                 b']' | b'}' => {
                     depth -= 1;
                     if depth == 0 {
-                        self.at += at + 1;
-                        return text.get(..=at);
+                        self.at = at + 1;
+                        return self.text.get(from..=at);
                     }
                 }
                 _ => {}
             }
+            at += 1;
         }
-        None
     }
 
     /// 讀一個值；物件與陣列會檢查語法並跳過。
@@ -240,10 +264,9 @@ impl<'a> Reader<'a> {
 
     /// 移到下一個引號或反斜線。
     fn skip_plain(&mut self) -> Option<u8> {
-        let rest = self.text.as_bytes().get(self.at..)?;
-        let length = rest.iter().position(|b| matches!(b, b'"' | b'\\'))?;
-        self.at += length;
-        rest.get(length).copied()
+        let bytes = self.text.as_bytes();
+        self.at = quote_or_escape(bytes, self.at)?;
+        bytes.get(self.at).copied()
     }
 
     fn string(&mut self) -> Option<Cow<'a, str>> {

@@ -36,9 +36,15 @@ fn shown(raw: &str) -> String {
         .collect()
 }
 
+/// 含有控制字元；先看位元組，只有可能含有時才逐字檢查。
+fn has_control(raw: &str) -> bool {
+    let maybe = |b: &u8| *b < b' ' || matches!(b, 0x7F | 0xC2);
+    raw.as_bytes().iter().any(maybe) && raw.chars().any(char::is_control)
+}
+
 /// 識別碼原樣保留；空的、太長或含控制字元的不採用。
 fn identifier(raw: &str) -> Option<String> {
-    let fits = !raw.is_empty() && raw.len() <= MAX_ID && !raw.chars().any(char::is_control);
+    let fits = !raw.is_empty() && raw.len() <= MAX_ID && !has_control(raw);
     fits.then(|| raw.to_string())
 }
 

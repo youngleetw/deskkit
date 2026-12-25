@@ -177,6 +177,6 @@ fn wide(view: &View) -> UiNode {
     halves(
         view.size,
         column(0.0, left).with_width(LEFT),
-        column(8.0, right).with_width(RIGHT),
+        column(5.0, right).with_width(RIGHT),
     )
 }

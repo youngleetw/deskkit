@@ -602,3 +602,19 @@ fn a_colour_temperature_uses_the_warm_to_cold_slider() {
     assert_eq!(sliders(&w), ["warmth_0"]);
     assert!(w.on_action_with_payload("warmth_0", Some("pos:0.5:0.5")));
 }
+
+#[test]
+fn long_texts_end_at_their_own_quote() {
+    // 引號與跳脫落在每一個位置，前後都接上非 ASCII 文字
+    for before in 0..20 {
+        for after in 0..10 {
+            let (a, b) = ("燈".repeat(before), "x".repeat(after));
+            let text = format!(r#""{a}\"\\{b}""#);
+            let read = whole(&text).expect("text");
+            assert_eq!(read.text(), format!("{a}\"\\{b}"));
+            let list = format!("[{text},[{text}]]tail");
+            let mut reader = Reader::new(&list);
+            assert_eq!(reader.raw_list(), Some(&list[..list.len() - 4]));
+        }
+    }
+}

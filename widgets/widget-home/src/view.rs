@@ -341,7 +341,7 @@ pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
     let (text, color) = status(view, device, width - 16.0 - 20.0 - 8.0);
     UiNode::HStack {
         gap: 8.0,
-        padding: 6.0,
+        padding: 5.0,
         children: vec![
             backing(tap(view, device), lit(view, device)),
             icon(device.icon, 20, tone(view, device)),
@@ -499,7 +499,7 @@ pub fn scene_pill(view: &View, scene: &Scene, width: f32) -> UiNode {
 /// 場景現在的名稱、圖示濃淡與按下去要做的事；執行中與沒有網路時不能再按。
 pub fn scene_state<'a>(view: &View, scene: &'a Scene) -> (&'a str, &'static str, Option<String>) {
     if view.waiting.scene.as_deref() == Some(scene.id.as_str()) {
-        ("執行中…", "tertiary", None)
+        ("執行中", "tertiary", None)
     } else if view.is_offline() {
         (&scene.name, "tertiary", None)
     } else {
