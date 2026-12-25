@@ -1,7 +1,7 @@
 //! 媒體卡片會動的部分：唱片、頻譜、歌詞與專輯封面。
 //!
 //! - **沒有這些風格的卡片時什麼都不做**：不讀封面、不找歌詞、不讀聲音。
-//! - **只在播放中、而且看得見時才動**：暫停、隱藏、鎖定、全螢幕、被管理中心蓋住時停在當下，
+//! - **只在播放中、而且看得見時才動**：暫停、隱藏、鎖定、全螢幕、被蓋住、省電模式或關閉動畫時停在當下，
 //!   也不再醒來（[`next_due`] 沒有到期時間）；頻譜的聲音讀取同時結束。
 //! - **不重跑小工具**：角度與每一條的高度直接填進上一次的節點，只重畫那一塊；歌詞換行才更新卡片。
 //! - **目前只開放給內建的媒體小工具**。
@@ -305,7 +305,7 @@ impl Host {
         self.watch_cover(live);
 
         let still = system_prefs::reduce_motion() || system_prefs::plain_motion();
-        let spin = vinyl && live.playing && !still;
+        let (spin, listen) = moving(vinyl, spectrum, live.playing, still);
         let turned = spin && due(self.turned_at, TURN_TIME, now);
         if turned {
             self.turn = (self.turn + TURN).fract();
@@ -315,7 +315,6 @@ impl Host {
             self.turned_at = None;
         }
 
-        let listen = spectrum && live.playing;
         if listen && self.capture.is_none() {
             self.capture = SpectrumCapture::start();
             self.drawn_at = Some(now);
@@ -534,6 +533,12 @@ impl Host {
     }
 }
 
+/// 唱片要不要轉、要不要讀聲音畫頻譜：看不見、沒在播放、省電模式或使用者關閉動畫時都停下來。
+const fn moving(vinyl: bool, spectrum: bool, playing: bool, still: bool) -> (bool, bool) {
+    let run = playing && !still;
+    (vinyl && run, spectrum && run)
+}
+
 /// 距離上一次夠久了。
 fn due(last: Option<Instant>, every: Duration, now: Instant) -> bool {
     last.is_none_or(|last| now >= last + every)
@@ -598,6 +603,14 @@ mod tests {
         assert_eq!(asset(&nodes[2]), "cover@64");
         // 同樣的內容不算改變，不會重畫
         assert!(!fill(&mut nodes, 0.5, |n| vec![7; n]));
+    }
+
+    #[test]
+    fn nothing_moves_when_hidden_paused_or_saving_power() {
+        assert_eq!(moving(true, true, true, false), (true, true));
+        assert_eq!(moving(false, false, true, false), (false, false));
+        assert_eq!(moving(true, true, false, false), (false, false));
+        assert_eq!(moving(true, true, true, true), (false, false));
     }
 
     #[test]
