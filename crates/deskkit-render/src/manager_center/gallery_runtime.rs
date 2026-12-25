@@ -1441,8 +1441,8 @@ pub(super) mod tests {
         super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY)
     }
 
-    fn mode(name: &str) -> gallery::WidgetLook {
-        gallery::WidgetLook::of_mode(Some(name))
+    fn mode(name: &str) -> deskkit_common::widget_look::WidgetLook {
+        deskkit_common::widget_look::WidgetLook::of_mode(Some(name))
     }
 
     /// [`shelf_ui`] 的輸入。
@@ -1508,14 +1508,14 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!(!enable_primary(
             &mut ui,
             0,
-            &gallery::WidgetLook::default(),
+            &deskkit_common::widget_look::WidgetLook::default(),
             Medium4x2
         ));
         assert_eq!(ui.widgets[0].selected_size, Small2x2);
         assert!(!enable_primary(
             &mut ui,
             9,
-            &gallery::WidgetLook::default(),
+            &deskkit_common::widget_look::WidgetLook::default(),
             Small2x2
         ));
     }
@@ -1526,7 +1526,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!(enable_primary(
             &mut ui,
             0,
-            &gallery::WidgetLook::default(),
+            &deskkit_common::widget_look::WidgetLook::default(),
             deskkit_common::WidgetSize::Small2x2
         ));
         assert!(!ui.widgets[0].config_values.contains_key("mode"));
@@ -1886,7 +1886,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             widget_id: "a".into(),
             instance: "a".into(),
             size: deskkit_common::WidgetSize::Small2x2,
-            shown: gallery::WidgetLook::default(),
+            shown: deskkit_common::widget_look::WidgetLook::default(),
             look: 0,
             config: 0,
             content: String::new(),
@@ -1915,7 +1915,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             widget_id: "a".into(),
             instance: "a".into(),
             size: deskkit_common::WidgetSize::Small2x2,
-            shown: gallery::WidgetLook::of_mode(Some(mode)),
+            shown: deskkit_common::widget_look::WidgetLook::of_mode(Some(mode)),
             look: 0,
             config: 0,
             content: String::new(),
