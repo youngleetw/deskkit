@@ -8,6 +8,7 @@ pub mod hub;
 mod media_names;
 pub mod media_smtc;
 mod media_watch;
+mod network_rows;
 pub mod pace;
 mod perf_collectors;
 mod volume_watch;
