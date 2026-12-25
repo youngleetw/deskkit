@@ -91,10 +91,11 @@ fn agy_reports_what_is_left_and_missing_is_unknown() {
         .collect::<Vec<_>>()
         .join(",");
     let many = format!(r#"{{"command":{{"name":"usage","data":{{"groups":[{many}]}}}}}}"#);
-    let Report::Usage(snapshot) = parse_agy(&many) else {
-        panic!("usage");
+    let count = match parse_agy(&many) {
+        Report::Usage(snapshot) => snapshot.quotas.len(),
+        _ => 0,
     };
-    assert_eq!(snapshot.quotas.len(), MAX_QUOTAS);
+    assert_eq!(count, MAX_QUOTAS);
 }
 
 /// Claude Code 回報的是已用；單一模型的額度不是整體額度。

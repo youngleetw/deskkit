@@ -266,14 +266,14 @@ mod tests {
         let dir = temp("run");
         let long = Duration::from_secs(20);
         let done = script(&dir, "@echo off\r\necho hello\r\necho no 1>&2\r\n", long);
-        let done = done.ok().expect("done");
+        let done = done.expect("done");
         assert!(done.success);
         assert_eq!(done.stdout, b"hello\r\n");
-        let failed = script(&dir, "@exit /b 3\r\n", long).ok().expect("done");
+        let failed = script(&dir, "@exit /b 3\r\n", long).expect("done");
         assert!(!failed.success && failed.stdout.is_empty());
         // 標準輸入是關閉的：等待輸入的程式立刻得到結尾
         let asked = script(&dir, "@set /p x=\r\n@echo end\r\n", long);
-        assert!(asked.ok().expect("done").stdout.ends_with(b"end\r\n"));
+        assert!(asked.expect("done").stdout.ends_with(b"end\r\n"));
         assert_eq!(
             run(&dir.join("none.exe"), &[], &dir, long, Permit::now()).err(),
             Some(RunFault::CannotStart)

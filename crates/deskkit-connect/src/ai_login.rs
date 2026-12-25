@@ -2885,7 +2885,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(1000));
     }
 
-    /// `localhost` 可能是 IPv6：同一埠被別的程式占用時換一個埠，沒有 IPv6 時照常使用 IPv4。
+    /// `localhost` 可能是 IPv6：同一埠被別的程式占用時換一個埠，沒有 `IPv6` 時照常使用 `IPv4`。
     #[test]
     fn a_port_whose_ipv6_side_is_taken_is_not_used() {
         let calls = std::cell::Cell::new(0);
