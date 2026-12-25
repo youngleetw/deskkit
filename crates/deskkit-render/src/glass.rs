@@ -1047,7 +1047,7 @@ mod tests {
         assert!(picks[0].version == 2 && picks[0].figure);
         let picks = status_picks(&[
             (false, seen([4.0, 2.0, 1.4], 6.0)),
-            (false, seen([1.9, 1.6, 1.2], 2.4)),
+            (false, seen([1.5, 1.3, 1.2], 2.4)),
             (false, seen([1.2, 1.3, 1.6], 1.1)),
         ]);
         assert!(picks.iter().all(|p| !p.figure));
