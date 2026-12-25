@@ -220,6 +220,64 @@ impl<'a> Pair<'a> {
         self.compare(resources, &self.packet(to))
     }
 
+    /// 連續許多拍的監測資料：下一拍常在數字還沒停下來時就到，偶爾滑過按鈕或減少動態效果。
+    /// 每一格都比較；回傳停下來的那幾格最大的差別。
+    fn beats(
+        &mut self,
+        resources: &mut PaintResourceCache,
+        from: &Look<'_>,
+        tally: &mut Tally,
+    ) -> Result<u8> {
+        let mut dice = Dice(0x9E37_79B9);
+        let mut nodes = from.nodes.to_vec();
+        let mut animator = WidgetAnimator::new_with_entrance(false);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        let _ = animator.advance(&nodes, now);
+        let ids = actions(from.nodes);
+        let mut worst = 0;
+        for turn in 0..30 {
+            beat(&mut nodes, from.nodes, &mut dice);
+            if turn % 9 == 4 {
+                animator.set_hovered_action(ids.first().map(String::as_str));
+            } else if turn % 9 == 6 {
+                animator.set_hovered_action(None);
+            }
+            if turn % 11 == 7 {
+                // 與減少動態效果相同：直接落在新的數值
+                animator.settle_values();
+            }
+            // 一兩格之後就有下一拍，或播到停
+            let frames = [1, 2, 4, 9, 60][dice.roll(5) as usize];
+            for _ in 0..frames {
+                now += GAUGE_STEP;
+                let shown = if animator.advance(&nodes, now) {
+                    animator.animated_nodes()
+                } else {
+                    &nodes
+                };
+                let packet = self.packet(&Look {
+                    nodes: shown,
+                    buttons: animator.button_states(),
+                    ..from.clone()
+                });
+                let moving: &[usize] = if animator.wants_vsync() {
+                    &[]
+                } else {
+                    animator.moving_nodes()
+                };
+                self.partial
+                    .draw_frame(self.gpu, resources, &packet, self.wallpaper, moving)?;
+                let diff = self.compare(resources, &packet)?;
+                tally.pass(from.glass_pct, diff);
+                if !animator.is_animating() {
+                    worst = worst.max(diff);
+                    break;
+                }
+            }
+        }
+        Ok(worst)
+    }
+
     /// 照片由目前的換到下一張：每一種效果的頭、中、尾，最後停在新的照片。回傳最大的像素差。
     fn change_photos(
         &mut self,
@@ -268,6 +326,96 @@ impl<'a> Pair<'a> {
         }
         self.photos = Some(before);
         Ok(worst.max(self.step(resources, look, tally)?))
+    }
+}
+
+/// 可重現的亂數。
+struct Dice(u32);
+
+impl Dice {
+    fn roll(&mut self, sides: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 % sides.max(1)
+    }
+
+    fn unit(&mut self) -> f32 {
+        f32::from(u16::try_from(self.roll(1001)).unwrap_or(0)) / 1000.0
+    }
+
+    /// 數字換成另一個，位數可能不同；偶爾缺一拍或整段空白。
+    fn number(&mut self, text: &mut String) {
+        let digits = |c: char| c.is_ascii_digit();
+        let Some(from) = text.find(digits) else {
+            // 缺了一拍的數值回來
+            if text == "--" {
+                *text = format!("{}%", self.roll(100));
+            }
+            return;
+        };
+        if text.starts_with('[') || self.roll(2) == 0 {
+            return;
+        }
+        match self.roll(14) {
+            0 => *text = "--".to_string(),
+            1 => text.clear(),
+            _ => {
+                let to = text[from..]
+                    .find(|c| !digits(c))
+                    .map_or(text.len(), |n| from + n);
+                let most = [10, 100, 1000][self.roll(3) as usize];
+                let next = self.roll(most).to_string();
+                text.replace_range(from..to, &next);
+            }
+        }
+    }
+}
+
+/// 監測資料的下一拍：同一拍裡許多數字、長條與走勢圖一起改變。
+fn beat(nodes: &mut [FlatUiNode], original: &[FlatUiNode], dice: &mut Dice) {
+    for (node, first) in nodes.iter_mut().zip(original) {
+        match (&mut node.kind, &first.kind) {
+            (FlatNodeKind::Text { content, .. }, FlatNodeKind::Text { content: first, .. }) => {
+                if content.is_empty() {
+                    content.clone_from(first);
+                }
+                dice.number(content);
+            }
+            (
+                FlatNodeKind::RingGauge {
+                    ratio, value_text, ..
+                }
+                | FlatNodeKind::ArcGauge {
+                    ratio, value_text, ..
+                }
+                | FlatNodeKind::ProgressBar {
+                    ratio, value_text, ..
+                },
+                _,
+            ) => {
+                if dice.roll(3) > 0 {
+                    *ratio = dice.unit();
+                }
+                dice.number(value_text);
+            }
+            (
+                FlatNodeKind::Sparkline {
+                    primary, secondary, ..
+                },
+                _,
+            ) => {
+                for line in std::iter::once(primary).chain(secondary.as_mut()) {
+                    if !line.is_empty() {
+                        line.rotate_left(1);
+                        if let Some(last) = line.last_mut() {
+                            *last = dice.unit();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -572,6 +720,10 @@ fn check(
     verdict("動畫後換文字", (diff, pair.differing), tally);
     let diff = pair.step(&mut resources, &base, tally)?;
     verdict("換回文字", (diff, pair.differing), tally);
+    let diff = pair.beats(&mut resources, &base, tally)?;
+    verdict("連續的監測資料", (diff, pair.differing), tally);
+    let diff = pair.step(&mut resources, &base, tally)?;
+    verdict("監測資料之後", (diff, pair.differing), tally);
     let diff = pair.change_photos(&mut resources, &base, tally)?;
     verdict("換照片", (diff, pair.differing), tally);
     // 拖移中顏色可以晚一點跟上，停下來一定要準確
