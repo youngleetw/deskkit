@@ -156,6 +156,22 @@ pub fn is_monitor_covered_by_fullscreen(target_monitor: MonitorId) -> bool {
     }
 }
 
+/// 前景視窗與它的位置。兩者都沒變時，全螢幕狀態幾乎不可能改變（按 F11 會改變大小）。
+#[must_use]
+pub fn foreground_place() -> (isize, RectI32) {
+    let mut r = RECT::default();
+    // SAFETY: 唯讀查詢，輸出參數為區域變數；失敗時維持全 0。
+    let front = unsafe {
+        let front = GetForegroundWindow();
+        let _ = GetWindowRect(front, &raw mut r);
+        front.0 as isize
+    };
+    (
+        front,
+        RectI32::new(r.left, r.top, r.right - r.left, r.bottom - r.top),
+    )
+}
+
 /// 判斷目前前景焦點是否位於 Windows 桌面（或 DeskKit 自身介面），用於驅動 macOS Sonoma
 /// 「前景視窗開啟時自動淡化／回到桌面平滑恢復」行為（對應 `P2-03` / `SC-16a`）。
 #[must_use]

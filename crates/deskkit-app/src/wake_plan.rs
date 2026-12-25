@@ -60,11 +60,13 @@ pub enum WakeReason {
     Album,
     /// 螢幕關閉或工作階段中斷時偶爾確認使用者是不是已經回來（通知沒有收到時的保底）
     Presence,
+    /// 暫停很久：釋放一次繪圖快取
+    CacheRelease,
 }
 
 impl WakeReason {
     /// 全部原因（報告輸出的固定順序）。
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::WidgetWakeup,
         Self::DeferredAction,
         Self::Stack,
@@ -87,6 +89,7 @@ impl WakeReason {
         Self::Wallpaper,
         Self::Album,
         Self::Presence,
+        Self::CacheRelease,
     ];
 
     /// 報告中的鍵名。
@@ -115,6 +118,7 @@ impl WakeReason {
             Self::Wallpaper => "wallpaper",
             Self::Album => "album",
             Self::Presence => "presence",
+            Self::CacheRelease => "cache_release",
         }
     }
 

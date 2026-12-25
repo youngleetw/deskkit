@@ -102,15 +102,24 @@ pub const fn log_due(last_log_ms: Option<u64>, now_ms: u64) -> bool {
     interval_elapsed(last_log_ms, now_ms, GUARD_LOG_INTERVAL_MS)
 }
 
-/// 這一輪是否要重新查詢全螢幕暫停狀態：前景切換過（全螢幕狀態最常在此改變，切換虛擬桌面也是），
-/// 或距上次查詢已滿 [`PAUSE_REQUERY_MS`]（涵蓋 App 原地進入全螢幕，例如按 F11）。
+/// 沒有暫停、前景視窗也沒有變時，仍每隔這麼久查一次全螢幕狀態（只在主迴圈本來就醒來時）。
+pub const PAUSE_SAFETY_MS: u64 = 5_000;
+
+/// 這一輪是否要重新查詢全螢幕暫停狀態：前景視窗換過、移動或改變大小（切換虛擬桌面、按 F11 都是），
+/// 暫停中距上次查詢已滿 [`PAUSE_REQUERY_MS`]（儘快恢復），否則已滿 [`PAUSE_SAFETY_MS`]。
 #[must_use]
 pub const fn pause_query_due(
     foreground_changed: bool,
+    paused: bool,
     last_query_ms: Option<u64>,
     now_ms: u64,
 ) -> bool {
-    foreground_changed || interval_elapsed(last_query_ms, now_ms, PAUSE_REQUERY_MS)
+    let interval = if paused {
+        PAUSE_REQUERY_MS
+    } else {
+        PAUSE_SAFETY_MS
+    };
+    foreground_changed || interval_elapsed(last_query_ms, now_ms, interval)
 }
 
 /// 每一輪主迴圈的檢查閘門結果。
@@ -404,22 +413,23 @@ mod tests {
     }
 
     #[test]
-    fn pause_query_runs_on_foreground_change_or_once_a_second() {
-        let r = PAUSE_REQUERY_MS;
-        // (foreground_changed, last_query, now, expected)
+    fn pause_query_runs_on_foreground_change_and_quickly_only_while_paused() {
+        let (r, safety) = (PAUSE_REQUERY_MS, PAUSE_SAFETY_MS);
+        // (foreground_changed, paused, last_query, now, expected)
         let cases = [
-            (false, None, 0, true),
-            (false, Some(1_000), 1_000, false),
-            (false, Some(1_000), 1_000 + r - 1, false),
-            (false, Some(1_000), 1_000 + r, true),
-            (true, Some(1_000), 1_001, true),
-            (false, Some(5_000), 1_000, true),
+            (false, false, None, 0, true),
+            (false, true, Some(1_000), 1_000 + r - 1, false),
+            (false, true, Some(1_000), 1_000 + r, true),
+            (false, false, Some(1_000), 1_000 + r, false),
+            (false, false, Some(1_000), 1_000 + safety, true),
+            (true, false, Some(1_000), 1_001, true),
+            (false, false, Some(5_000), 1_000, true),
         ];
-        for (fg, last, now, expected) in cases {
+        for (fg, paused, last, now, expected) in cases {
             assert_eq!(
-                pause_query_due(fg, last, now),
+                pause_query_due(fg, paused, last, now),
                 expected,
-                "fg={fg} last={last:?} now={now}"
+                "{fg} {paused} {last:?} {now}"
             );
         }
     }

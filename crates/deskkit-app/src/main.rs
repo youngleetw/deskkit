@@ -2964,6 +2964,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     deskkit_common::system_prefs::set_accent_follows_system(persisted.accent_follows_system);
     // 沒有人看得到桌面的原因（鎖定、睡眠、螢幕關閉、工作階段中斷）
     let mut away = host_lifecycle::Away::default();
+    let mut cache_release = host_lifecycle::CacheRelease::default();
     let mut drop_preview = DropPreviewWindow::try_create();
 
     // 系統匣建立失敗（例如開機時 Explorer 尚未就緒）不結束程式：主迴圈依退避定期重試，
@@ -3405,6 +3406,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 ),
                 WakeInput::always(deadline, WakeReason::RunDeadline),
                 WakeInput::always(away.check_at(now), WakeReason::Presence),
+                WakeInput::always(cache_release.due(), WakeReason::CacheRelease),
                 backdrop_sync.wake_input(),
                 // 介面就緒後完成換版（`FP-24`）：準時開始，背景做完時盡快收結果
                 WakeInput::always(
@@ -5543,6 +5545,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if quit_requested {
             break;
         }
+        if cache_release.tick(hidden_all || away.any() || last_suspended, Instant::now()) {
+            paint_resources.release_rebuildable();
+            gpu.release_unused();
+            tracing::info!("暫停一段時間了，已釋放繪圖快取");
+        }
         // 本輪的指令（全部隱藏、鎖定、睡眠）剛進入暫停：立即暫停桌面圖示監看與事件註冊。
         // 暫停後主迴圈可能很久不再醒來，不能等到下一輪開頭才處理（`FP-13`）
         let icons_paused = hidden_all || away.any() || last_suspended;
@@ -5566,7 +5573,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
 
         // 檢查全螢幕 / 鎖定暫停：前景切換（含切換虛擬桌面）後同一輪立即重新評估，否則距上次滿 0.5 秒才查（閒置時每次喚醒都查）
-        if vd_guard.take_pause_query_due(Instant::now()) {
+        if vd_guard.take_pause_query_due(Instant::now(), last_suspended) {
             global_pause = query_desktop_pause_state();
         }
         let should_suspend = global_pause.should_suspend();

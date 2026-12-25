@@ -1532,10 +1532,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         .borrow_mut()
                         .push_back(TrayCommand::PowerResumed { user });
                 } else if evt == PBT_APMPOWERSTATUSCHANGE {
-                    state
-                        .queue
-                        .borrow_mut()
-                        .push_back(TrayCommand::PowerStatusChanged);
+                    queue_once(&state.queue, TrayCommand::PowerStatusChanged);
                     if !state.saver_reported.get() {
                         let saver = power_notice::is_battery_saver_on();
                         state
@@ -1559,10 +1556,8 @@ unsafe extern "system" fn tray_wnd_proc(
             if msg == WM_DEVICECHANGE {
                 // DBT_DEVNODES_CHANGED = 0x0007
                 if wparam.0 == 0x0007 {
-                    state
-                        .queue
-                        .borrow_mut()
-                        .push_back(TrayCommand::DevicesChanged);
+                    // 插拔一個裝置會連續收到好幾次
+                    queue_once(&state.queue, TrayCommand::DevicesChanged);
                 }
                 return LRESULT(1);
             }

@@ -165,6 +165,38 @@ pub enum LifecycleEffect {
     Nothing,
 }
 
+/// 連續暫停這麼久之後，把下次畫圖時會重新產生的繪圖資源還給系統。
+const RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// 暫停多久了：滿 [`RELEASE_AFTER`] 時釋放一次繪圖快取，每段暫停只醒來這一次。
+#[derive(Debug, Default)]
+pub struct CacheRelease {
+    paused_since: Option<Instant>,
+    done: bool,
+}
+
+impl CacheRelease {
+    /// 該醒來釋放的時間。
+    #[must_use]
+    pub fn due(&self) -> Option<Instant> {
+        self.paused_since
+            .filter(|_| !self.done)
+            .map(|since| since + RELEASE_AFTER)
+    }
+
+    /// 主迴圈每一輪呼叫；回傳 `true` 時立即釋放。
+    pub fn tick(&mut self, paused: bool, now: Instant) -> bool {
+        if !paused {
+            *self = Self::default();
+            return false;
+        }
+        self.paused_since.get_or_insert(now);
+        let release = self.due().is_some_and(|due| now >= due);
+        self.done |= release;
+        release
+    }
+}
+
 /// 更新暫停狀態並決定要做的事；不是系統狀態指令時回傳 `None`。
 #[must_use]
 pub fn lifecycle_effect(cmd: TrayCommand, flags: &mut PauseFlags) -> Option<LifecycleEffect> {
@@ -183,6 +215,10 @@ pub fn lifecycle_effect(cmd: TrayCommand, flags: &mut PauseFlags) -> Option<Life
         TrayCommand::PowerSuspended => {
             away.asleep = true;
             LifecycleEffect::SuspendWidgets
+        }
+        // 自動喚醒時已經重建過，使用者出現時的第二次通知只刷新數值
+        TrayCommand::PowerResumed { user: true } if !away.asleep => {
+            LifecycleEffect::RefreshTelemetry
         }
         TrayCommand::PowerResumed { .. } => {
             away.asleep = false;
@@ -492,6 +528,32 @@ mod tests {
     }
 
     #[test]
+    fn waking_up_rebuilds_once_whichever_notices_arrive() {
+        use TrayCommand::{PowerResumed, PowerSuspended};
+        const REBUILD: Option<LifecycleEffect> = Some(LifecycleEffect::RebuildTelemetryAndResume);
+        let automatic = PowerResumed { user: false };
+        let user = PowerResumed { user: true };
+        for (notices, rebuilds) in [
+            (vec![PowerSuspended, automatic, user], 1),
+            (vec![PowerSuspended, automatic], 1),
+            (vec![PowerSuspended, user], 1),
+            (vec![automatic, user], 1),
+            (
+                vec![PowerSuspended, automatic, PowerSuspended, automatic, user],
+                2,
+            ),
+        ] {
+            let mut flags = PauseFlags::default();
+            let count = notices
+                .iter()
+                .filter(|cmd| lifecycle_effect(**cmd, &mut flags) == REBUILD)
+                .count();
+            assert_eq!(count, rebuilds, "{notices:?}");
+            assert!(!flags.telemetry_suspended(), "{notices:?}");
+        }
+    }
+
+    #[test]
     fn unlocking_or_reconnecting_means_somebody_is_looking() {
         let mut flags = PauseFlags::default();
         for (cmd, _) in REASONS {
@@ -541,6 +603,25 @@ mod tests {
         assert!(!away.recheck(later, || None, || false));
         assert!(away.recheck(later, || None, || true));
         assert!(!away.any());
+    }
+
+    #[test]
+    fn drawing_caches_are_released_once_per_long_pause() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut release = CacheRelease::default();
+        assert!(!release.tick(false, start));
+        assert_eq!(release.due(), None);
+        assert!(!release.tick(true, start));
+        assert_eq!(release.due(), Some(at(300)));
+        assert!(!release.tick(true, at(299)));
+        assert!(release.tick(true, at(300)));
+        assert_eq!(release.due(), None, "同一段暫停不再醒來");
+        assert!(!release.tick(true, at(9_000)));
+        // 回來一下又暫停：重新計時
+        assert!(!release.tick(false, at(9_001)));
+        assert!(!release.tick(true, at(9_002)));
+        assert_eq!(release.due(), Some(at(9_302)));
     }
 
     #[test]

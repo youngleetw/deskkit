@@ -321,6 +321,15 @@ impl PaintResourceCache {
         self.photo_bitmaps.borrow_mut().evict_stale();
     }
 
+    /// 釋放下次繪製時會自動重新產生的點陣圖（投影、文字層、照片與圖示的複本）：桌面長時間看不到時使用。
+    /// 卡片目前的畫面不受影響。
+    pub fn release_rebuildable(&mut self) {
+        self.text_layer = None;
+        self.shadow_bitmaps.clear();
+        self.tile_bitmaps = std::cell::RefCell::default();
+        self.photo_bitmaps = std::cell::RefCell::default();
+    }
+
     /// 重新載入使用者免安裝字型檔並清空文字格式快取，使新匯入或刪除的字型立即於下一幀生效。
     pub fn reload_custom_fonts(&mut self, font_files: &[std::path::PathBuf]) {
         self.formats.borrow_mut().clear();
@@ -6316,6 +6325,17 @@ mod tests {
             renderer.resources.shadow_bitmaps.len(),
             1,
             "Gaussian blur shadow bitmap should be cached"
+        );
+        // 桌面長時間看不到時釋放快取：再畫一次完全相同
+        renderer.resources.release_rebuildable();
+        gpu.release_unused();
+        assert!(renderer.resources.shadow_bitmaps.is_empty());
+        let again = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("renders again after releasing the caches");
+        assert!(
+            again.bgra_pixels == frame.bgra_pixels,
+            "釋放快取前後的畫面必須相同"
         );
         // 確認卡片下方外擴區域有柔和投影 alpha（非 0 且非不透明）
         let below_card = frame.pixel_bgra(192, 366).expect("shadow pixel");

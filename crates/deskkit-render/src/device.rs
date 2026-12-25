@@ -19,7 +19,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice, IDXGIFactory2,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice, IDXGIDevice3, IDXGIFactory2,
 };
 use windows::core::Interface;
 
@@ -192,6 +192,22 @@ impl SharedGpuDevice {
             dcomp
                 .Commit()
                 .map_err(|e| classify_dx_error("IDCompositionDesktopDevice::Commit", &e))
+        }
+    }
+
+    /// 桌面長時間看不到：請 Direct2D 與驅動程式放掉暫存，之後繪製時自動重新配置。
+    /// 只能在兩次繪製之間呼叫。
+    pub fn release_unused(&self) {
+        // SAFETY: 裝置有效，且沒有進行中的繪製；`Trim` 之前依文件先清除裝置內容的狀態。
+        unsafe {
+            self.d2d_device.ClearResources(0);
+            if let Ok(context) = self.d3d_device.GetImmediateContext() {
+                context.ClearState();
+                context.Flush();
+            }
+            if let Ok(device) = self.dxgi_device.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
         }
     }
 }
