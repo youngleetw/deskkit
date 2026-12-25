@@ -21,7 +21,7 @@ const PACKAGE: &str = "com.example.everything";
 const LINK: &str = "https://example.com/";
 const CLIPBOARD: &str = "clipboard";
 
-const PERMISSIONS: [&str; 19] = [
+const PERMISSIONS: [&str; 20] = [
     ha::PERM_MEDIA_CONTROL,
     ha::PERM_AUDIO_CONTROL,
     ha::PERM_POWER_LOCK,

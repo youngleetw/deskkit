@@ -6,8 +6,8 @@ use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 use crate::model::{Control, ControlKind, Device, Link, Range};
 use crate::overview;
 use crate::view::{
-    View, blank, button, caption, card, column, device_line, halves, icon, label, power_switch,
-    refresh_button, row, status, text_width, tone, value,
+    View, blank, button, caption, card, cells, column, device_line, device_tile, halves, icon,
+    label, power_switch, refresh_button, row, status, text_width, tone, value,
 };
 
 /// 依尺寸排版。
@@ -24,7 +24,7 @@ pub fn build(view: &View, device: &Device) -> UiNode {
 
 /// 可以調整的控制項與它在清單裡的位置，順序由宿主決定。
 fn adjustable(device: &Device) -> impl Iterator<Item = (usize, &Control)> {
-    device.controls.iter().enumerate().filter(|(_, c)| {
+    device.controls().iter().enumerate().filter(|(_, c)| {
         matches!(
             c.kind,
             ControlKind::Range(_) | ControlKind::Choice { .. } | ControlKind::Toggle(_)
@@ -125,8 +125,9 @@ fn slider(view: &View, device: &Device, at: usize, control: &Control, range: &Ra
     } else {
         SemanticColor::Accent
     };
+    let verb = if control.warmth { "warmth" } else { "range" };
     UiNode::Slider {
-        action_id: format!("range_{at}"),
+        action_id: format!("{verb}_{at}"),
         label: control.label.clone(),
         ratio: waiting.and_then(|p| p.ratio).unwrap_or(live),
         color,
@@ -181,7 +182,8 @@ fn options(view: &View, device: &Device, at: usize, control: &Control, width: f3
     let (before, after) = current.map_or((count - 1, 0), |n| {
         ((n + count - 1) % count, (n + 1) % count)
     });
-    let shown = change_text(view, device, control);
+    // 等待中的變化寫在標題或說明，這裡一律是目前的選項
+    let shown = control.text().unwrap_or_else(|| "--".to_string());
     row(
         4.0,
         vec![
@@ -211,8 +213,43 @@ fn control_head(view: &View, device: &Device, control: &Control, with_value: boo
             SemanticColor::Tertiary
         };
         children.push(value(change_text(view, device, control), 12.5, 600, color));
+    } else {
+        // 留著那一行的高度，數值出現時其他內容不會移動
+        children.push(value(" ", 12.5, 600, SemanticColor::Primary));
     }
     row(8.0, children)
+}
+
+/// 主要的控制項。
+fn is_main(device: &Device, at: usize) -> bool {
+    main_control(device).is_some_and(|(n, _)| n == at)
+}
+
+/// 大數值現在寫著這個控制項的值，不必再寫一次；關著與離線時大數值寫的是狀態。
+fn is_in_hero(device: &Device, at: usize) -> bool {
+    device.link == Link::Online && device.on != Some(false) && is_main(device, at)
+}
+
+/// 緊接在大數值下面的控制項清單：主要的那一個一定在最前面。
+fn led_by_main(device: &Device) -> Vec<(usize, &Control)> {
+    let mut list: Vec<_> = adjustable(device).collect();
+    list.sort_by_key(|(at, _)| !is_main(device, *at));
+    list
+}
+
+/// 接在大數值下面的一組控制：主要的那一個只畫滑桿或選項，名稱與值就在上面；
+/// 不論開著或關著都一樣，按鍵才不會移動。
+fn block_below_hero(
+    view: &View,
+    device: &Device,
+    (at, control): (usize, &Control),
+    width: f32,
+) -> UiNode {
+    match &control.kind {
+        _ if !is_main(device, at) => block(view, device, (at, control), width),
+        ControlKind::Range(range) => slider(view, device, at, control, range),
+        _ => options(view, device, at, control, width),
+    }
 }
 
 /// 一組控制：標題與下面的滑桿、選項或開關。
@@ -261,7 +298,7 @@ fn block(view: &View, device: &Device, (at, control): (usize, &Control), width: 
 fn action_keys(view: &View, device: &Device, most: usize) -> Vec<UiNode> {
     let ready = view.is_ready(device);
     device
-        .controls
+        .controls()
         .iter()
         .enumerate()
         .filter(|(_, c)| c.kind == ControlKind::Action)
@@ -319,6 +356,23 @@ fn small(view: &View, device: &Device) -> UiNode {
     card(view.size, 0.0, children)
 }
 
+/// 大數值旁邊的一組控制：大數值已經寫著的值只在等待中時寫出變化。
+fn block_by_hero(
+    view: &View,
+    device: &Device,
+    (at, control): (usize, &Control),
+    width: f32,
+) -> UiNode {
+    match &control.kind {
+        ControlKind::Range(range) if is_in_hero(device, at) => {
+            let waiting = view.waiting.of(&device.id, Some(&control.key)).is_some();
+            let head = control_head(view, device, control, waiting);
+            column(0.0, vec![head, slider(view, device, at, control, range)])
+        }
+        _ => block(view, device, (at, control), width),
+    }
+}
+
 fn medium(view: &View, device: &Device) -> UiNode {
     const LEFT: f32 = 122.0;
     const RIGHT: f32 = 162.0;
@@ -363,7 +417,7 @@ fn medium(view: &View, device: &Device) -> UiNode {
         right.push(UiNode::Spacer);
         let blocks: Vec<UiNode> = adjustable(device)
             .take(2)
-            .map(|control| block(view, device, control, RIGHT))
+            .map(|control| block_by_hero(view, device, control, RIGHT))
             .collect();
         let few = blocks.len() < 2;
         right.extend(blocks);
@@ -390,7 +444,7 @@ fn tall(view: &View, device: &Device) -> UiNode {
         blank(6.0),
         hero_text(&big, 38.0, width),
         note(view, device, &name, width),
-        blank(10.0),
+        blank(4.0),
     ];
     if device.link == Link::TokenInvalid {
         children.push(UiNode::Spacer);
@@ -398,11 +452,21 @@ fn tall(view: &View, device: &Device) -> UiNode {
         return card(view.size, 0.0, children);
     }
     let keys = action_keys(view, device, 2);
-    let blocks: Vec<UiNode> = adjustable(device)
+    // 名稱太長、兩顆並排放不下時改成上下兩顆，讀數讓出位置
+    let long = device
+        .controls()
+        .iter()
+        .filter(|c| c.kind == ControlKind::Action)
+        .take(keys.len())
+        .any(|c| text_width(&c.label, 12.0) + 14.0 > (width - 5.0) / 2.0);
+    let stacked = long && keys.len() > 1;
+    let blocks: Vec<UiNode> = led_by_main(device)
+        .into_iter()
         .take(if keys.is_empty() { 3 } else { 2 })
-        .map(|control| block(view, device, control, width))
+        .map(|control| block_below_hero(view, device, control, width))
         .collect();
     let room = match blocks.len() {
+        _ if stacked => 0,
         0 => 5,
         1 => 4,
         2 => 2,
@@ -410,7 +474,7 @@ fn tall(view: &View, device: &Device) -> UiNode {
     };
     for block in blocks {
         children.push(block);
-        children.push(blank(6.0));
+        children.push(UiNode::Spacer);
     }
     for (name, text) in device.readings().take(room) {
         children.push(row(
@@ -423,17 +487,46 @@ fn tall(view: &View, device: &Device) -> UiNode {
         ));
         children.push(blank(4.0));
     }
-    children.push(UiNode::Spacer);
-    if !keys.is_empty() {
+    if children.last() != Some(&UiNode::Spacer) {
+        children.push(UiNode::Spacer);
+    }
+    if stacked {
+        let keys = keys.into_iter().map(|key| row(0.0, vec![key]));
+        children.push(column(5.0, keys.collect()));
+    } else if !keys.is_empty() {
         children.push(row(5.0, keys));
     }
     card(view.size, 0.0, children)
 }
 
+/// 其他裝置：同一個房間的在前。回傳清單與同一個房間的台數。
+fn neighbours<'a>(view: &View<'a>, device: &Device) -> (Vec<&'a Device>, usize) {
+    let others = view.home.devices.iter().filter(|d| d.id != device.id);
+    let (mut list, rest): (Vec<_>, Vec<_>) = others.partition(|d| d.room == device.room);
+    let near = list.len();
+    list.extend(rest);
+    (list, near)
+}
+
+/// 4×4 最下面的一排：三台其他裝置，點一下就能切換。
+fn neighbour_row(view: &View, device: &Device) -> Vec<UiNode> {
+    let (list, near) = neighbours(view, device);
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let title = if near >= list.len().min(3) {
+        "同一個房間"
+    } else {
+        "其他裝置"
+    };
+    let tiles = list.iter().take(3).map(|d| device_tile(view, d, 98.0));
+    vec![caption(title), blank(6.0), cells(tiles.collect(), 3)]
+}
+
 /// 4×4 的內容，也是 6×4 的左欄：控制項越多，越少空間留給大數值。
 fn large(view: &View, device: &Device, width: f32) -> Vec<UiNode> {
     let (big, name) = hero(view, device);
-    let place = if device.room.is_empty() {
+    let place = if device.room.is_empty() || device.link == Link::TokenInvalid {
         name.clone()
     } else {
         device.room.clone()
@@ -470,12 +563,18 @@ fn large(view: &View, device: &Device, width: f32) -> Vec<UiNode> {
     let keys = action_keys(view, device, 3);
     let readings: Vec<(&str, &str)> = device.readings().take(3).collect();
     let most = 5 - usize::from(!keys.is_empty()) - usize::from(!readings.is_empty());
-    let blocks: Vec<UiNode> = adjustable(device)
-        .take(most)
-        .map(|control| block(view, device, control, width))
-        .collect();
+    let count = adjustable(device).take(most).count();
+    let blocks: Vec<UiNode> = if count < 3 {
+        let list = led_by_main(device).into_iter().take(most);
+        list.map(|control| block_below_hero(view, device, control, width))
+            .collect()
+    } else {
+        let list = adjustable(device).take(most);
+        list.map(|control| block(view, device, control, width))
+            .collect()
+    };
     children.push(UiNode::Spacer);
-    if blocks.len() < 3 {
+    if count < 3 {
         children.push(row(
             8.0,
             vec![
@@ -489,6 +588,10 @@ fn large(view: &View, device: &Device, width: f32) -> Vec<UiNode> {
     for block in blocks {
         children.push(block);
         children.push(UiNode::Spacer);
+    }
+    // 控制項不多時，4×4 的最下面放其他裝置；6×4 的右欄已經有了
+    if view.size == WidgetSize::Large4x4 && count <= 3 && readings.is_empty() && keys.is_empty() {
+        children.extend(neighbour_row(view, device));
     }
     if !readings.is_empty() {
         let cells = readings.iter().map(|(name, text)| {
@@ -510,29 +613,27 @@ fn large(view: &View, device: &Device, width: f32) -> Vec<UiNode> {
     children
 }
 
-/// 6×4：左邊是這台裝置，右邊是同一個房間的其他裝置。
+/// 6×4：左邊是這台裝置，右邊是同一個房間與家裡其他的裝置。
 fn wide(view: &View, device: &Device) -> UiNode {
-    const LEFT: f32 = 292.0;
-    const RIGHT: f32 = 163.0;
-    let others = |same: bool| {
-        let list = view.home.devices.iter();
-        list.filter(move |d| d.id != device.id && (d.room == device.room) == same)
-    };
-    // 同一間沒有別的裝置時改列其他房間的
-    let (title, mut list): (&str, Vec<&Device>) = if others(true).next().is_some() {
-        ("同一個房間", others(true).collect())
+    const LEFT: f32 = 289.0;
+    const RIGHT: f32 = 166.0;
+    const MOST: usize = 6;
+    let (list, near) = neighbours(view, device);
+    let title = if near > 0 {
+        "同一個房間"
     } else {
-        ("其他裝置", others(false).collect())
+        "其他裝置"
     };
-    list.truncate(6);
-    let mut right = vec![
-        row(
-            0.0,
-            vec![caption(title), UiNode::Spacer, refresh_button(view)],
-        ),
-        blank(2.0),
-    ];
-    right.extend(list.iter().map(|d| device_line(view, d, RIGHT)));
+    let mut right = vec![row(
+        0.0,
+        vec![caption(title), UiNode::Spacer, refresh_button(view)],
+    )];
+    for (at, other) in list.iter().take(MOST).enumerate() {
+        if near > 0 && at == near {
+            right.push(caption("其他房間"));
+        }
+        right.push(device_line(view, other, RIGHT));
+    }
     if list.is_empty() {
         right.push(label("沒有其他裝置", 12.0, 500, SemanticColor::Tertiary));
     }
@@ -540,6 +641,6 @@ fn wide(view: &View, device: &Device) -> UiNode {
     halves(
         view.size,
         column(0.0, large(view, device, LEFT)).with_width(LEFT),
-        column(8.0, right).with_width(RIGHT),
+        column(6.0, right).with_width(RIGHT),
     )
 }

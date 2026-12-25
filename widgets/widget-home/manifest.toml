@@ -118,6 +118,55 @@ label = "調整第 8 項"
 card_only = true
 drag = true
 
+# 色溫的滑桿：軌道由暖到冷
+[[actions]]
+id = "warmth_0"
+label = "調整第 1 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_1"
+label = "調整第 2 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_2"
+label = "調整第 3 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_3"
+label = "調整第 4 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_4"
+label = "調整第 5 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_5"
+label = "調整第 6 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_6"
+label = "調整第 7 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_7"
+label = "調整第 8 項的色溫"
+card_only = true
+drag = true
+
 [[actions]]
 id = "refresh"
 label = "重新整理"

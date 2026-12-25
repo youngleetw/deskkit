@@ -49,7 +49,12 @@ fn drawn(w: &HomeWidget, size: WidgetSize) -> Vec<DrawPrimitive> {
 
 fn texts(w: &HomeWidget, size: WidgetSize) -> Vec<String> {
     let words = drawn(w, size).into_iter().filter_map(|p| match p.kind {
-        PrimitiveKind::Text { content, .. } => Some(content),
+        PrimitiveKind::Text { content, .. } => Some(
+            content
+                .strip_prefix("[center]")
+                .unwrap_or(&content)
+                .to_string(),
+        ),
         PrimitiveKind::Button { label, .. } if !label.is_empty() => Some(label),
         _ => None,
     });
@@ -161,12 +166,12 @@ fn partial_state_keeps_what_is_usable() {
         (lamp.icon, lamp.link, lamp.on),
         ("device", Link::Offline, None)
     );
-    assert_eq!(lamp.controls.len(), 2);
-    let ControlKind::Range(range) = &lamp.controls[0].kind else {
+    assert_eq!(lamp.controls().len(), 2);
+    let ControlKind::Range(range) = &lamp.controls()[0].kind else {
         unreachable!("range")
     };
     assert_eq!((range.value, range.step), (Some(10.0), 1.0));
-    assert_eq!(lamp.controls[1].text().as_deref(), Some("--"));
+    assert_eq!(lamp.controls()[1].text().as_deref(), Some("--"));
     assert_eq!(home.scenes.len(), 1);
     // 其他版本、太長或不是物件的內容整份不用
     for bad in ["[]", r#"{"v":2}"#, "{}"] {
@@ -225,7 +230,7 @@ fn power_waits_for_the_host() {
     assert_eq!(words.iter().filter(|t| *t == "關").count(), 1, "{words:?}");
     assert!(icon_of(&w, size, "power:a").is_none());
     assert!(!w.on_action("power:a"));
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
     // 宿主說正在處理：繼續等
     let busy = ("\"on\":true,\"busy\":false", "\"on\":true,\"busy\":true");
     w.on_config_changed(&state(&[busy])).expect("busy");
@@ -324,7 +329,7 @@ fn unknown_or_forged_actions_do_nothing() {
     ] {
         assert!(!w.on_action_with_payload(id, Some("pos:0.5:0.5")), "{id}");
     }
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
 }
 
 #[test]
@@ -355,7 +360,7 @@ fn nothing_can_be_sent_without_a_network() {
         for id in ["power:a", "scene:s1", "choice_1_0", "toggle_2", "run_3"] {
             assert!(!w.on_action(id), "{id}");
         }
-        assert!(take_open_uri_calls().is_empty());
+        assert_eq!(take_open_uri_calls(), [""; 0]);
     }
 }
 
@@ -539,9 +544,13 @@ fn the_manifest_declares_what_the_card_uses() {
     assert_eq!(manifest.widget.id, crate::PACKAGE_ID);
     assert_eq!(manifest.widget.sizes.len(), WidgetSize::ALL.len());
     assert_eq!(manifest.permissions.host_actions, ["home.control"]);
-    assert!(manifest.permissions.telemetry.is_empty());
-    let drags = manifest.actions.iter().filter(|a| a.drag).count();
-    assert_eq!(drags, 8, "一台裝置最多 8 個控制項");
+    assert_eq!(manifest.permissions.telemetry, [""; 0]);
+    // 一台裝置最多 8 個控制項，色溫用自己的滑桿
+    for verb in ["range_", "warmth_"] {
+        let named = |id: &str| id.starts_with(verb);
+        let drags = manifest.actions.iter().filter(|a| a.drag && named(&a.id));
+        assert_eq!(drags.count(), 8, "{verb}");
+    }
 }
 
 #[test]
@@ -634,4 +643,53 @@ fn the_real_host_state_can_be_read_and_answered() {
             format!("deskkit-action://home/run?id={id}&key=a2.1"),
         ]
     );
+}
+
+#[test]
+fn unreadable_controls_do_not_take_the_home_down() {
+    let odd = |controls: &str| {
+        let text = format!(r#"{{"v":1,"devices":[{{"id":"a","controls":{controls}}}]}}"#);
+        Home::parse(&text)
+    };
+    for controls in ["null", "7", "{}", "[]", "[}", "[nope]", r#"[{"key":]"#] {
+        let Some(home) = odd(controls) else { continue };
+        assert!(home.devices[0].controls().is_empty(), "{controls}");
+    }
+    // 名稱裡的括號與跳脫的引號不影響找結尾
+    let home = odd(r#"[{"key":"k","label":"a]\"}[","type":"action"}]"#).expect("home");
+    assert_eq!(home.devices[0].controls().len(), 1);
+    // 沒有結尾的整份不用
+    assert_eq!(odd("[[1]"), None);
+}
+
+#[test]
+fn a_colour_temperature_uses_the_warm_to_cold_slider() {
+    let warm = [("\"role\":\"brightness\"", "\"role\":\"color_temp\"")];
+    let mut w = widget("device", &state(&warm));
+    let sliders = |w: &HomeWidget| -> Vec<String> {
+        let all = drawn(w, WidgetSize::Large4x4).into_iter();
+        all.filter_map(|p| match p.kind {
+            PrimitiveKind::Slider { action_id, .. } => Some(action_id),
+            _ => None,
+        })
+        .collect()
+    };
+    assert_eq!(sliders(&w), ["warmth_0"]);
+    assert!(w.on_action_with_payload("warmth_0", Some("pos:0.5:0.5")));
+}
+
+#[test]
+fn long_texts_end_at_their_own_quote() {
+    // 引號與跳脫落在每一個位置，前後都接上非 ASCII 文字
+    for before in 0..20 {
+        for after in 0..10 {
+            let (a, b) = ("燈".repeat(before), "x".repeat(after));
+            let text = format!(r#""{a}\"\\{b}""#);
+            let read = whole(&text).expect("text");
+            assert_eq!(read.text(), format!("{a}\"\\{b}"));
+            let list = format!("[{text},[{text}]]tail");
+            let mut reader = Reader::new(&list);
+            assert_eq!(reader.raw_list(), Some(&list[..list.len() - 4]));
+        }
+    }
 }

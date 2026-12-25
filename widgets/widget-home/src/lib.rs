@@ -139,7 +139,7 @@ impl HomeWidget {
             return false;
         }
         let Some((id, key, change)) = self.device().and_then(|device| {
-            let control = device.controls.get(at)?;
+            let control = device.controls().get(at)?;
             let change = make(&control.kind)?;
             (device.link == Link::Online).then(|| (device.id.clone(), control.key.clone(), change))
         }) else {
@@ -185,7 +185,7 @@ impl HomeWidget {
             return false;
         }
         let Some((id, key)) = self.device().and_then(|device| {
-            let control = device.controls.get(at)?;
+            let control = device.controls().get(at)?;
             let ready =
                 device.link == Link::Online && !device.busy && !self.waiting.has(&device.id);
             (ready && control.kind == ControlKind::Action)
@@ -203,7 +203,7 @@ impl HomeWidget {
         send("run", &[("id", &id), ("key", &key)])
     }
 
-    /// 單一裝置的控制項：`range_<n>`、`choice_<n>_<選項>`、`toggle_<n>` 與 `run_<n>`。
+    /// 單一裝置的控制項：`range_<n>`（色溫為 `warmth_<n>`）、`choice_<n>_<選項>`、`toggle_<n>` 與 `run_<n>`。
     fn control(&mut self, action: &str, payload: Option<&str>) -> bool {
         let mut parts = action.split('_');
         let verb = parts.next().unwrap_or_default();
@@ -213,7 +213,7 @@ impl HomeWidget {
         };
         let option = index();
         match verb {
-            "range" => {
+            "range" | "warmth" => {
                 let Some(ratio) = dragged(payload) else {
                     return false;
                 };

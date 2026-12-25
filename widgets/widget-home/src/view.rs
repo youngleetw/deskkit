@@ -185,7 +185,7 @@ fn backing(action: Option<String>, lit: Option<&str>) -> UiNode {
 /// 裝置開著時的色調；關著、離線、感測器與沒有網路時為 `None`。
 fn lit(view: &View, device: &Device) -> Option<&'static str> {
     let on = device.on == Some(true) && device.link == Link::Online && !view.is_offline();
-    on.then(|| match device.icon {
+    on.then_some(match device.icon {
         "light" => "warning",
         "heater" => "coral",
         "fan" | "purifier" => "accent",
@@ -341,7 +341,7 @@ pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
     let (text, color) = status(view, device, width - 16.0 - 20.0 - 8.0);
     UiNode::HStack {
         gap: 8.0,
-        padding: 6.0,
+        padding: 5.5,
         children: vec![
             backing(tap(view, device), lit(view, device)),
             icon(device.icon, 20, tone(view, device)),
@@ -486,7 +486,7 @@ pub fn scene_pill(view: &View, scene: &Scene, width: f32) -> UiNode {
     let (text, tone, action) = scene_state(view, scene);
     UiNode::HStack {
         gap: 4.0,
-        padding: 6.0,
+        padding: 5.5,
         children: vec![
             panel(action),
             icon(scene.icon, 17, tone),
@@ -499,7 +499,7 @@ pub fn scene_pill(view: &View, scene: &Scene, width: f32) -> UiNode {
 /// 場景現在的名稱、圖示濃淡與按下去要做的事；執行中與沒有網路時不能再按。
 pub fn scene_state<'a>(view: &View, scene: &'a Scene) -> (&'a str, &'static str, Option<String>) {
     if view.waiting.scene.as_deref() == Some(scene.id.as_str()) {
-        ("執行中…", "tertiary", None)
+        ("執行中", "tertiary", None)
     } else if view.is_offline() {
         (&scene.name, "tertiary", None)
     } else {
