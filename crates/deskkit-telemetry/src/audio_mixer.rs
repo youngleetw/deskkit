@@ -33,8 +33,8 @@ use crate::collectors::AudioControlCommand;
 mod output_sync;
 pub use output_sync::{
     OutputEndpoints, SwitchOutcome, SwitchReport, current_output_devices, last_output_devices,
-    recheck_audio_devices, request_output_switch, switch_output, take_audio_devices_changed,
-    take_switch_report,
+    recheck_audio_devices, request_output_switch, resume_audio_devices, switch_output,
+    take_audio_devices_changed, take_switch_report,
 };
 
 /// `PKEY_Device_FriendlyName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 14)。
@@ -332,6 +332,7 @@ pub(crate) fn default_output_generation() -> u64 {
 
 /// 留下記號並叫醒宿主；一次插拔會連續收到好幾則通知，宿主處理之前只叫醒一次。
 fn note_devices_changed() {
+    output_sync::allow_new_round();
     DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel);
     if !DEVICES_CHANGED.swap(true, Ordering::AcqRel)
         && let Some(wake) = WAKE_HOST.get()
