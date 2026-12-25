@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 
 use super::motion::{self, Still};
+use super::reach::{self, Reach, Ruler};
 use super::{
     BlockLooks, DirectWriteMeasurer, FrameLook, GAUGE_LABEL_BAND, InkMemory, PaintResourceCache,
     Part, card_heavier, card_tone, draw_part, frame_look,
@@ -248,7 +249,13 @@ impl Painted {
                 .all(|(a, b)| identical(a, b) || nearly(a, b, frame.scale()))
     }
 
-    fn change(&self, frame: &Frame, primitives: &[DrawPrimitive], look: &FrameLook) -> Change {
+    fn change(
+        &self,
+        frame: &Frame,
+        primitives: &[DrawPrimitive],
+        look: &FrameLook,
+        ruler: &Ruler<'_>,
+    ) -> Change {
         // 照片畫在內容底下，日期的字色也看照片：有任何不同就整張重畫
         let photos = self.frame.photos != frame.photos;
         if photos
@@ -270,8 +277,21 @@ impl Painted {
         if before == after {
             let pairs = self.primitives.iter().zip(primitives).enumerate();
             for (at, (old, new)) in pairs.filter(|(at, _)| !same(*at, *at)) {
-                add(self.look.extent(old, at));
-                add(look.extent(new, at));
+                let still = self.look.of(at) == look.of(at)
+                    && self.look.caption(at) == look.caption(at)
+                    && self.frame.same_extras(frame, new);
+                match reach::between(old, new).filter(|_| still) {
+                    // 位置與配色不變：只看真正不同的部分
+                    Some(part) => {
+                        if let Some(rect) = look.cast(part, new, at, Cast::Whole) {
+                            add(rect);
+                        }
+                    }
+                    None => {
+                        add(self.look.extent(ruler, old, at));
+                        add(look.extent(ruler, new, at));
+                    }
+                }
             }
         } else {
             // 多了或少了幾項：前後相同的不動，中間的都算改變
@@ -282,11 +302,11 @@ impl Painted {
                 .count();
             let gone = self.primitives.iter().enumerate();
             for (at, p) in gone.take(before - tail).skip(head) {
-                add(self.look.extent(p, at));
+                add(self.look.extent(ruler, p, at));
             }
             let new = primitives.iter().enumerate();
             for (at, p) in new.take(after - tail).skip(head) {
-                add(look.extent(p, at));
+                add(look.extent(ruler, p, at));
             }
         }
         if self.frame.indicator != frame.indicator {
@@ -359,7 +379,7 @@ impl Frame {
 }
 
 impl FrameLook {
-    fn of(&self, at: usize) -> Option<&(crate::theme::ThemePalette, bool)> {
+    pub(super) fn of(&self, at: usize) -> Option<&(crate::theme::ThemePalette, bool)> {
         self.blocks.as_ref()?.palette(at)
     }
 
@@ -392,25 +412,55 @@ impl FrameLook {
             && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a == b || a.is_none() || b.is_none())
     }
 
-    /// 一個原語最多畫到哪裡；透明卡片上連同它的文字陰影。
-    pub(super) fn extent(&self, p: &DrawPrimitive, at: usize) -> D2D_RECT_F {
+    /// 一個原語畫到哪裡；透明卡片上連同它的文字陰影。
+    pub(super) fn extent(&self, ruler: &Ruler<'_>, p: &DrawPrimitive, at: usize) -> D2D_RECT_F {
+        let palette = self.of(at).map_or(&self.card.palette, |(own, _)| own);
+        let reach = ruler.reach(p, palette, self.blocks.is_some());
+        self.cast(reach, p, at, Cast::Whole)
+            .unwrap_or_else(|| self.most(p, at))
+    }
+
+    /// 不量文字、以排版的整個框計算；一定不小於 [`Self::extent`]。
+    fn most(&self, p: &DrawPrimitive, at: usize) -> D2D_RECT_F {
         let own = grow(extent(p), PAD);
         let Some(blocks) = self.blocks.as_deref().filter(|_| motion::has_text(p)) else {
             return own;
         };
-        grow(own, blocks.shadow_reach(p, at))
+        grow(own, blocks.shadow_reach(p, at, Cast::Whole))
+    }
+
+    /// 圖形與文字的範圍加上反鋸齒，透明卡片上文字再加陰影。
+    pub(super) fn cast(
+        &self,
+        part: Reach,
+        p: &DrawPrimitive,
+        at: usize,
+        cast: Cast,
+    ) -> Option<D2D_RECT_F> {
+        let shadow = self.blocks.as_deref();
+        let shadow = shadow.map_or(0.0, |blocks| blocks.shadow_reach(p, at, cast));
+        reach::grown(part, PAD, PAD + shadow)
     }
 }
 
+/// 要算哪些文字陰影。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cast {
+    /// 貼近字緣與散開的兩層
+    Whole,
+    /// 只有貼近字緣的一層
+    Contact,
+}
+
 impl BlockLooks {
-    fn shadow_reach(&self, p: &DrawPrimitive, at: usize) -> f32 {
+    fn shadow_reach(&self, p: &DrawPrimitive, at: usize, cast: Cast) -> f32 {
         let used = motion::inks_used(std::slice::from_ref(p), &[true], |_| {
             self.palette(at).map(|(_, dark)| *dark)
         });
         let layers = self.shadows.iter().zip(used).filter(|(_, used)| *used);
         layers
             .filter_map(|(shadow, _)| shadow.as_ref())
-            .flat_map(|s| std::iter::once(s.contact).chain(s.air))
+            .flat_map(|s| std::iter::once(s.contact).chain(s.air.filter(|_| cast == Cast::Whole)))
             .map(|layer| BLUR_REACH * layer.sigma + layer.dy.abs() + 1.0)
             .fold(0.0, f32::max)
     }
@@ -430,7 +480,7 @@ fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
 }
 
 /// 畫出來一定相同。走勢圖以負號表示還沒有資料的部分，`-0.0` 與 `0.0` 因此不同。
-fn identical(a: &DrawPrimitive, b: &DrawPrimitive) -> bool {
+pub(super) fn identical(a: &DrawPrimitive, b: &DrawPrimitive) -> bool {
     let signs = |p: &DrawPrimitive| match &p.kind {
         PrimitiveKind::Sparkline {
             primary, secondary, ..
@@ -696,6 +746,7 @@ impl CardFrames {
             );
         }
         std::mem::swap(&mut resources.held, &mut self.inks);
+        resources.inks_seen.end_frame();
         match drawn {
             Ok(drawn) => self.last = drawn,
             Err(err) => {
@@ -749,7 +800,12 @@ impl CardFrames {
                 // SAFETY: `present` 在有效的繪製區間內呼叫，裝置內容與 `gpu` 屬於同一個裝置。
                 unsafe { still.paint(ctx, gpu, resources, packet, primitives, wallpaper, area) }
             })?;
-            let mut rough = still.rough(primitives);
+            let ruler = Ruler {
+                gpu,
+                resources: &*resources,
+                packet,
+            };
+            let mut rough = still.rough(&ruler, primitives);
             if let (Some(before), true) = (before.and_then(|b| b.rough), region.is_some()) {
                 rough = Some(rough.map_or(before, |now| motion::union(now, before)));
             }
@@ -774,7 +830,14 @@ impl CardFrames {
         let change = before
             .as_ref()
             .filter(|_| !sharp)
-            .map_or(Change::Whole, |b| b.change(&frame, primitives, &look));
+            .map_or(Change::Whole, |b| {
+                let ruler = Ruler {
+                    gpu,
+                    resources: &*resources,
+                    packet,
+                };
+                b.change(&frame, primitives, &look, &ruler)
+            });
         let mut region = None;
         match change {
             Change::Nothing => {
@@ -803,18 +866,28 @@ impl CardFrames {
 
         // 陰影會散開：附近的文字也要在場，範圍內的像素才與整張重畫相同
         let outset = packet.outset_dip.max(0.0);
-        let flags: Option<Vec<bool>> = region.map(|(_, area)| {
-            let area = D2D_RECT_F {
-                left: area.left - outset,
-                top: area.top - outset,
-                right: area.right - outset,
-                bottom: area.bottom - outset,
+        let inside = region.map(|(_, area)| D2D_RECT_F {
+            left: area.left - outset,
+            top: area.top - outset,
+            right: area.right - outset,
+            bottom: area.bottom - outset,
+        });
+        let flags: Option<Vec<bool>> = inside.map(|area| {
+            let ruler = Ruler {
+                gpu,
+                resources: &*resources,
+                packet,
             };
-            let touches = |(at, p)| meets(&look.extent(p, at), &area);
+            let touches = |(at, p)| {
+                meets(&look.most(p, at), &area) && meets(&look.extent(&ruler, p, at), &area)
+            };
             primitives.iter().enumerate().map(touches).collect()
         });
         present(region.map(|(rect, _)| rect), &mut |ctx| {
-            let part = flags.as_deref().map_or(Part::All, Part::Only);
+            let part = match (flags.as_deref(), inside) {
+                (Some(flags), Some(area)) => Part::Only(flags, area),
+                _ => Part::All,
+            };
             // SAFETY: `present` 在有效的繪製區間內呼叫；裁切成對還原，`draw_part` 會還原變換。
             unsafe {
                 if let Some((_, area)) = &region {
@@ -979,6 +1052,34 @@ mod tests {
         }
     }
 
+    /// 框很寬的短字、以及只有比例改變的長條：只重畫筆畫與長條末端附近。
+    #[test]
+    fn a_short_text_and_a_bar_repaint_only_what_changed() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for glass in [80, 0] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let mut card_surface = BenchSurface::scribbling();
+            let mut draw = |value: &str, ratio| {
+                let packet = packet(1.0, glass, &card(value, "", ratio));
+                let drawn = card_surface.draw_frame(&gpu, &mut resources, &packet, None, &[]);
+                match drawn.expect("draw") {
+                    Drawn::Part(rect) => Some((rect.right - rect.left, rect.bottom - rect.top)),
+                    _ => None,
+                }
+            };
+            let _ = draw("7%", 0.50);
+            let (width, height) = draw("7%", 0.55).expect("bar");
+            // 長條沒有文字陰影
+            assert!(width < 60 && height < 24, "玻璃 {glass}：{width}x{height}");
+            let (width, _) = draw("8%", 0.55).expect("text");
+            // 透明的卡片上散開的陰影每邊約 45 DIP
+            assert!(
+                width < if glass == 0 { 190 } else { 90 },
+                "玻璃 {glass}：{width}"
+            );
+        }
+    }
+
     #[test]
     fn a_bar_that_moves_less_than_half_a_pixel_is_not_painted_until_it_settles() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
@@ -997,7 +1098,7 @@ mod tests {
         assert_ne!(draw(0.5055, &[]), Drawn::Nothing, "停下來一定準確");
     }
 
-    /// 每一種原語（含最小與較大的範圍）實際畫到的像素都在 [`extent`] 之內。
+    /// 每一種原語（含最小與較大的範圍）實際畫到的像素都在量到的範圍之內，量到的範圍也不超出 [`extent`]。
     #[test]
     fn every_primitive_paints_inside_its_extent() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
@@ -1042,7 +1143,21 @@ mod tests {
                         .expect("frame")
                     };
                     let (empty, full) = (paint(&[]), paint(std::slice::from_ref(&p)));
-                    let area = grow(extent(&p), PAD);
+                    let all = grow(extent(&p), PAD);
+                    let look = frame_look(&mut resources, &packet, std::slice::from_ref(&p), None);
+                    let ruler = Ruler {
+                        gpu: &gpu,
+                        resources: &resources,
+                        packet: &packet,
+                    };
+                    let area = look.extent(&ruler, &p, 0);
+                    assert!(
+                        area.left >= all.left
+                            && area.top >= all.top
+                            && area.right <= all.right
+                            && area.bottom <= all.bottom,
+                        "{p:?} 量到的 {area:?} 超出 {all:?}"
+                    );
                     let pixels = empty.bgra_pixels.chunks_exact(4);
                     for (at, (a, b)) in pixels.zip(full.bgra_pixels.chunks_exact(4)).enumerate() {
                         #[allow(clippy::cast_precision_loss)]
@@ -1093,6 +1208,8 @@ mod tests {
         };
         vec![
             text("88%", 12.0),
+            text("Ágjy 記憶體", 28.0),
+            text("[icon:bell] 三則通知", 12.0),
             text("[today]25", 12.0),
             text("[dot]25", 16.0),
             text("[bar]", 12.0),

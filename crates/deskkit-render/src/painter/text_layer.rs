@@ -162,6 +162,8 @@ pub(super) struct Layers {
     pub content: bool,
     /// 文字只在這個範圍內（卡片座標，DIP）；`None` 為整張卡片
     pub bounds: Option<D2D_RECT_F>,
+    /// 只會看到這個範圍（卡片座標，DIP）：更外面、陰影也取樣不到的舊內容不必清掉
+    pub near: Option<D2D_RECT_F>,
 }
 
 impl Layers {
@@ -169,11 +171,14 @@ impl Layers {
         air: true,
         content: true,
         bounds: None,
+        near: None,
     };
 }
 
 /// 貼近字緣的陰影取樣最多到多遠（DIP）。
 const CONTACT_REACH: f32 = 4.0;
+/// 散開的陰影也算在內，另留模糊時縮小取樣的餘地。
+const AIR_REACH: f32 = 64.0;
 
 /// 以「文字陰影 → 圖形 → 文字」的順序畫出卡片內容。`content` 以傳入的裝置內容畫圖形；
 /// 文字與圖示由 [`PaintResourceCache::ink`] 轉到文字層；`content` 畫每一組之前以 [`PaintResourceCache::inks`] 切換。
@@ -233,14 +238,10 @@ pub(super) unsafe fn draw(
                 ink.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 ink.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 ink.SetTransform(&(transform * Matrix3x2::translation(-left, -top)));
-                if let Some(b) = layers.bounds {
-                    // 陰影取樣得到的範圍都要清掉；更外面的舊內容不會用到
-                    let around = D2D_RECT_F {
-                        left: b.left - CONTACT_REACH,
-                        top: b.top - CONTACT_REACH,
-                        right: b.right + CONTACT_REACH,
-                        bottom: b.bottom + CONTACT_REACH,
-                    };
+                // 陰影取樣得到的範圍都要清掉；更外面的舊內容不會用到
+                let near = layers.bounds.map(|b| (b, CONTACT_REACH));
+                if let Some((b, by)) = near.or(layers.near.map(|b| (b, AIR_REACH))) {
+                    let around = super::repaint::grow(b, by);
                     ink.PushAxisAlignedClip(&raw const around, D2D1_ANTIALIAS_MODE_ALIASED);
                     ink.Clear(None);
                     ink.PopAxisAlignedClip();

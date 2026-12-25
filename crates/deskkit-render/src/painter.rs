@@ -37,7 +37,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    IDWriteFactory, IDWriteTextFormat,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -74,6 +74,7 @@ mod control_paint;
 mod ink_looks;
 mod motion;
 mod photo_paint;
+mod reach;
 mod repaint;
 mod text_layer;
 mod tile_paint;
@@ -203,6 +204,8 @@ pub struct PaintResourceCache {
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
     fitted_sizes: std::cell::RefCell<HashMap<FitKey, f32>>,
+    /// 量過的文字筆畫範圍（見 `reach`）
+    inks_seen: reach::InkCache,
     /// 圖示磚點陣圖示的 GPU 點陣圖快取（見 `tile_paint`）
     tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
     /// 相簿照片的 GPU 點陣圖快取（見 `photo_paint`）
@@ -311,6 +314,7 @@ impl PaintResourceCache {
             text_layer: None,
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
+            inks_seen: reach::InkCache::default(),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
             photo_bitmaps: std::cell::RefCell::new(photo_paint::PhotoBitmapCache::default()),
         }
@@ -325,6 +329,7 @@ impl PaintResourceCache {
     pub fn reload_custom_fonts(&mut self, font_files: &[std::path::PathBuf]) {
         self.formats.borrow_mut().clear();
         self.fitted_sizes.borrow_mut().clear();
+        self.inks_seen.clear();
         self.fonts.reload_custom_fonts(font_files);
         self.fonts_epoch = next_epoch();
     }
@@ -1714,8 +1719,8 @@ enum Part<'a> {
     Still(&'a [bool]),
     /// 只有會動的原語（畫在已經貼好的底圖上）
     Moving(&'a [bool]),
-    /// 底色與標出的原語，畫在裁切好的範圍裡（其他的不會碰到那個範圍）
-    Only(&'a [bool]),
+    /// 底色與標出的原語，畫在裁切好的範圍裡（卡片座標，DIP；其他的不會碰到那個範圍）
+    Only(&'a [bool], D2D_RECT_F),
 }
 
 impl Part<'_> {
@@ -1723,7 +1728,7 @@ impl Part<'_> {
         match self {
             Part::All => true,
             Part::Still(moving) => !moving.get(primitive).copied().unwrap_or(false),
-            Part::Moving(wanted) | Part::Only(wanted) => {
+            Part::Moving(wanted) | Part::Only(wanted, _) => {
                 wanted.get(primitive).copied().unwrap_or(false)
             }
         }
@@ -2022,7 +2027,7 @@ unsafe fn draw_part(
             };
             let mut shadows = blocks.as_ref().map(|b| b.shadows);
             let layered = shadows.is_some_and(|s| !backdrop || s.iter().any(Option::is_some));
-            if let (Some([light, dark]), Part::Moving(moving) | Part::Only(moving)) =
+            if let (Some([light, dark]), Part::Moving(moving) | Part::Only(moving, _)) =
                 (&mut shadows, part)
             {
                 // 只有圖形時不必動用文字層；仍經由同一種圖層畫，邊緣的像素才與整張重畫完全相同
@@ -2035,6 +2040,9 @@ unsafe fn draw_part(
             }
             // 動畫中散開的陰影留在底圖上，每一格只畫會動的文字與它貼近字緣的陰影
             let mut layers = text_layer::Layers::ALL;
+            if let (Some(_), Part::Only(_, area)) = (&shadows, part) {
+                layers.near = Some(area);
+            }
             match (&shadows, part) {
                 (Some(_), Part::Moving(moving)) => {
                     layers.air = false;
@@ -2285,68 +2293,14 @@ unsafe fn draw_primitive(
                     let dot_brush =
                         make_brush(ctx, palette.resolve_semantic(SemanticColor::Secondary))?;
                     ctx.FillEllipse(&raw const dot, &dot_brush);
-                } else if let Some(centered_text) = content.strip_prefix("[center]").map(str::trim)
-                {
-                    draw_text(
-                        ctx,
-                        gpu,
-                        resources,
-                        centered_text,
-                        *size,
-                        weight,
-                        tabular_nums,
-                        *ellipsis,
-                        D2D_RECT_F {
-                            left: primitive.x,
-                            top: primitive.y,
-                            right: primitive.x + primitive.width,
-                            bottom: primitive.y + primitive.height,
-                        },
-                        text_col,
-                        1,
-                    )?;
                 } else {
-                    let (icon_opt, text_part) = split_inline_icon(content);
-                    let mut left_x = primitive.x;
-                    if let Some(icon_name) = icon_opt {
-                        let icon_sz = inline_icon_size(*size);
-                        let iy = primitive.y + (primitive.height - icon_sz).max(0.0) * 0.5;
-                        draw_icon(
-                            ctx,
-                            gpu,
-                            resources,
-                            icon_name,
-                            D2D_RECT_F {
-                                left: left_x,
-                                top: iy,
-                                right: left_x + icon_sz,
-                                bottom: iy + icon_sz,
-                            },
-                            glyph.unwrap_or(text_col),
-                            icon_surface,
-                        )?;
-                        left_x += icon_sz + INLINE_ICON_GAP;
+                    let (icon, job) =
+                        text_job(primitive, content, *size, weight, tabular_nums, *ellipsis);
+                    if let Some((name, rect)) = icon {
+                        let color = glyph.unwrap_or(text_col);
+                        draw_icon(ctx, gpu, resources, name, rect, color, icon_surface)?;
                     }
-                    if !text_part.is_empty() {
-                        draw_text(
-                            ctx,
-                            gpu,
-                            resources,
-                            text_part,
-                            *size,
-                            weight,
-                            tabular_nums,
-                            *ellipsis,
-                            D2D_RECT_F {
-                                left: left_x,
-                                top: primitive.y,
-                                right: primitive.x + primitive.width,
-                                bottom: primitive.y + primitive.height,
-                            },
-                            text_col,
-                            0,
-                        )?;
-                    }
+                    draw_text_job(ctx, gpu, resources, &job, text_col)?;
                 }
             }
             PrimitiveKind::RingGauge {
@@ -2517,11 +2471,11 @@ unsafe fn draw_primitive(
                 )?;
 
                 let is_bar_only = label.is_empty() && value_text.is_empty();
-                let bar_h = if is_bar_only { 8.0 } else { 6.0 };
+                let bar_h = bar_height(is_bar_only);
                 let bar_y = if is_bar_only {
                     primitive.y + (primitive.height - bar_h) * 0.5
                 } else {
-                    primitive.y + 21.0
+                    primitive.y + BAR_TOP + 1.0
                 };
                 let bar_r = bar_h * 0.5;
                 let track = track_shape(palette, primitive, bar_y, bar_h);
@@ -2544,8 +2498,8 @@ unsafe fn draw_primitive(
                     ctx.FillRoundedRectangle(&raw const track, &track_brush);
                 }
 
-                if *ratio > 0.005 {
-                    let fill_w = (primitive.width * ratio.clamp(0.0, 1.0)).max(bar_h);
+                let fill_w = filled_width(*ratio, primitive.width, bar_h);
+                if fill_w > 0.0 {
                     let fill = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: primitive.x,
@@ -3709,6 +3663,76 @@ impl Curve<'_> {
     }
 }
 
+/// 有標籤的進度條：標題列以下、長條開始的位置（DIP，含 1 DIP 的反鋸齒）。
+const BAR_TOP: f32 = 20.0;
+
+/// 進度條的粗細（DIP）；`alone` 為沒有標題列。
+const fn bar_height(alone: bool) -> f32 {
+    if alone { 8.0 } else { 6.0 }
+}
+
+/// 進度條填滿的長度（DIP）；接近空的時候不畫。
+fn filled_width(ratio: f32, width: f32, height: f32) -> f32 {
+    if ratio > 0.005 {
+        (width * ratio.clamp(0.0, 1.0)).max(height)
+    } else {
+        0.0
+    }
+}
+
+/// 要畫的一段文字與它的框。
+struct TextJob<'a> {
+    content: &'a str,
+    size: f32,
+    weight: u16,
+    tabular_nums: bool,
+    ellipsis: bool,
+    rect: D2D_RECT_F,
+    /// 0 靠左、1 置中、2 靠右
+    align: u8,
+}
+
+/// 一般文字（可帶行內圖示）與 `[center]` 文字：圖示的名稱與位置，以及其後的文字。
+fn text_job<'a>(
+    p: &DrawPrimitive,
+    content: &'a str,
+    size: f32,
+    weight: u16,
+    tabular_nums: bool,
+    ellipsis: bool,
+) -> (Option<(&'a str, D2D_RECT_F)>, TextJob<'a>) {
+    let mut rect = D2D_RECT_F {
+        left: p.x,
+        top: p.y,
+        right: p.x + p.width,
+        bottom: p.y + p.height,
+    };
+    let centered = content.strip_prefix("[center]").map(str::trim);
+    let (icon, text) = centered.map_or_else(|| split_inline_icon(content), |text| (None, text));
+    let icon = icon.map(|name| {
+        let side = inline_icon_size(size);
+        let top = p.y + (p.height - side).max(0.0) * 0.5;
+        let place = D2D_RECT_F {
+            left: p.x,
+            top,
+            right: p.x + side,
+            bottom: top + side,
+        };
+        rect.left += side + INLINE_ICON_GAP;
+        (name, place)
+    });
+    let job = TextJob {
+        content: text,
+        size,
+        weight,
+        tabular_nums,
+        ellipsis,
+        rect,
+        align: u8::from(centered.is_some()),
+    };
+    (icon, job)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text(
     ctx: &ID2D1DeviceContext,
@@ -3723,10 +3747,34 @@ unsafe fn draw_text(
     color: ColorRgba,
     align: u8,
 ) -> Result<(), RenderError> {
-    if content.is_empty() {
-        return Ok(());
-    }
-    let ctx = resources.ink.as_ref().unwrap_or(ctx);
+    let job = TextJob {
+        content,
+        size: font_size,
+        weight,
+        tabular_nums,
+        ellipsis,
+        rect,
+        align,
+    };
+    // SAFETY: 由呼叫端保證位於繪製區間內。
+    unsafe { draw_text_job(ctx, gpu, resources, &job, color) }
+}
+
+/// 排好一段文字；傳回版面與實際的框（自訂字型縮小時往下移一點）。
+fn lay_text(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    job: &TextJob<'_>,
+) -> Result<(IDWriteTextLayout, D2D_RECT_F), RenderError> {
+    let &TextJob {
+        content,
+        size: font_size,
+        weight,
+        tabular_nums,
+        ellipsis,
+        rect,
+        align,
+    } = job;
     let wide: Vec<u16> = content.encode_utf16().collect();
     let active_family = resources.active_font_family.borrow();
     let family_opt = (!active_family.is_empty()).then_some(active_family.as_str());
@@ -3802,9 +3850,33 @@ unsafe fn draw_text(
             &wide,
             glass::clear_cjk_weight(heavier, eff_weight),
         );
+        Ok((layout, rect))
+    }
+}
 
+/// 畫一段文字；透明卡片上畫到文字層。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_text_job(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    job: &TextJob<'_>,
+    color: ColorRgba,
+) -> Result<(), RenderError> {
+    if job.content.is_empty() {
+        return Ok(());
+    }
+    let ctx = resources.ink.as_ref().unwrap_or(ctx);
+    let (layout, rect) = match resources.inks_seen.take(resources, job) {
+        Some(ready) => ready,
+        None => lay_text(gpu, resources, job)?,
+    };
+    // SAFETY: 由呼叫端保證位於繪製區間內；`layout` 在呼叫期間有效。
+    unsafe {
         let brush = make_brush(ctx, color)?;
-        if let (Some(glyph), Some('▲' | '▼')) = (resources.glyph.get(), content.chars().next())
+        if let (Some(glyph), Some('▲' | '▼')) = (resources.glyph.get(), job.content.chars().next())
         {
             let glyph = make_brush(ctx, glyph)?;
             let first = DWRITE_TEXT_RANGE {

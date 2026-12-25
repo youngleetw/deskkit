@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Matrix3x2;
 
-use super::repaint::{self, Frame};
+use super::reach::{self, Ruler};
+use super::repaint::{self, Cast, Frame};
 use super::{FrameLook, PaintResourceCache, Part, draw_part, frame_look};
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::layout::{DrawPrimitive, PrimitiveKind};
@@ -36,8 +37,8 @@ pub(super) struct Still {
     primitives: Vec<DrawPrimitive>,
     /// 會動的原語
     moving: Vec<bool>,
-    /// 上一格會動的內容所在的範圍（DIP）
-    last: Option<D2D_RECT_F>,
+    /// 上一格的內容；還沒畫過時是空的
+    last: Vec<DrawPrimitive>,
     frame: Frame,
 }
 
@@ -187,7 +188,7 @@ impl Still {
             look,
             primitives: primitives.to_vec(),
             moving,
-            last: None,
+            last: Vec::new(),
             frame: frame.clone(),
         }))
     }
@@ -233,34 +234,47 @@ impl Still {
     }
 
     /// 透明卡片上，會動的文字的陰影留在底圖上、與旁邊的文字分兩次疊：這個範圍（卡片座標，DIP）只是近似。
-    pub(super) fn rough(&self, primitives: &[DrawPrimitive]) -> Option<D2D_RECT_F> {
+    pub(super) fn rough(
+        &self,
+        ruler: &Ruler<'_>,
+        primitives: &[DrawPrimitive],
+    ) -> Option<D2D_RECT_F> {
         self.look.blocks.as_ref()?;
         let pairs = primitives.iter().zip(&self.moving).enumerate();
         pairs
             .filter(|(_, (p, moves))| **moves && has_text(p))
-            .flat_map(|(at, (p, _))| [p, &self.primitives[at]].map(|p| self.look.extent(p, at)))
+            .flat_map(|(at, (p, _))| {
+                [p, &self.primitives[at]].map(|p| self.look.extent(ruler, p, at))
+            })
             .reduce(union)
     }
 
     /// 這一格要重畫的範圍：`(像素, DIP)`，由表面的左上角算起。
     pub(super) fn region(
         &self,
-        packet: &RenderPacket,
+        ruler: &Ruler<'_>,
         primitives: &[DrawPrimitive],
         surface: (u32, u32),
     ) -> Option<(RECT, D2D_RECT_F)> {
-        let now = self.extent(primitives)?;
-        let area = self.last.map_or(now, |last| union(last, now));
-        repaint::to_pixels(area, packet, surface)
-    }
-
-    fn extent(&self, primitives: &[DrawPrimitive]) -> Option<D2D_RECT_F> {
-        primitives
-            .iter()
-            .zip(&self.moving)
-            .filter(|(_, moves)| **moves)
-            .map(|(p, _)| bounds(p))
-            .reduce(union)
+        // 散開的陰影在底圖上：只看會動的內容與它貼近字緣的陰影
+        let look = &self.look;
+        let own = |p: &DrawPrimitive, at: usize| {
+            let palette = look.of(at).map_or(&look.card.palette, |(own, _)| own);
+            let reach = ruler.reach(p, palette, look.blocks.is_some());
+            look.cast(reach, p, at, Cast::Contact)
+        };
+        let pairs = self.last.iter().zip(primitives).enumerate();
+        let area = pairs
+            .filter(|(at, (old, new))| self.moving[*at] && !repaint::identical(old, new))
+            .filter_map(|(at, (old, new))| match reach::between(old, new) {
+                Some(part) => look.cast(part, new, at, Cast::Contact),
+                None => [own(old, at), own(new, at)]
+                    .into_iter()
+                    .flatten()
+                    .reduce(union),
+            })
+            .reduce(union)?;
+        repaint::to_pixels(area, ruler.packet, surface)
     }
 
     /// 貼上不動的部分，再畫會動的內容。`area` 為要重畫的範圍（DIP，由表面左上角算起），
@@ -280,7 +294,7 @@ impl Still {
         wallpaper: Option<&WallpaperBlurCache>,
         area: Option<D2D_RECT_F>,
     ) -> Result<(), RenderError> {
-        self.last = self.extent(primitives);
+        primitives.clone_into(&mut self.last);
         // SAFETY: 由呼叫端確保 `ctx` 有效；裁切、混合方式與變換都成對還原。
         unsafe {
             let mut transform = Matrix3x2::identity();
@@ -338,7 +352,12 @@ pub(super) fn plan(
 ) -> Result<Plan, RenderError> {
     if let Some(ready) = &before {
         if ready.covers(packet, primitives, frame, moving) {
-            let region = ready.region(packet, primitives, surface);
+            let ruler = Ruler {
+                gpu,
+                resources: &*resources,
+                packet,
+            };
+            let region = ready.region(&ruler, primitives, surface);
             if region.is_some() {
                 return Ok((before, region));
             }
