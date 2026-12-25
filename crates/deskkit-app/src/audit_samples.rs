@@ -1173,6 +1173,7 @@ fn power() -> Vec<AuditSample> {
     };
     vec![
         sample("no-devices", 0, false),
+        sample("devices-waiting", 0, false).with_config("devices_waiting", "12"),
         sample("one-device", 1, false),
         sample("three-devices", 3, true),
         sample("seven-devices", 7, true),
@@ -1696,6 +1697,10 @@ mod tests {
                     assert!(cases.iter().any(|c| c.mode == *mode), "{label}: {mode}");
                 }
                 for (key, value) in &sample.config {
+                    // 主程式提供的值，不是設定項
+                    if crate::LIVE_ONLY_KEYS.contains(key) {
+                        continue;
+                    }
                     let field = manifest
                         .config
                         .iter()

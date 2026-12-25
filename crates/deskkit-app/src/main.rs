@@ -323,19 +323,29 @@ fn load_widget_config_state_dpapi(
     let cipher = WindowsDpapiCipher;
     let mut loaded = load_instance_config_state(configs_dir, manifest, instance_key, Some(&cipher));
     // 舊版會把輸出裝置清單一起存進設定檔；那是當時的裝置，不是現在的
-    loaded.values.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        loaded.values.remove(key);
+    }
     loaded
 }
 
-/// 寫進設定檔的內容：不含目前的輸出裝置清單。
+/// 只在執行期有意義、不寫進設定檔的設定：目前的輸出裝置清單與等著開啟讀取的裝置數量。
+const LIVE_ONLY_KEYS: [&str; 2] = [
+    AUDIO_DEVICES_KEY,
+    deskkit_common::host_options::DEVICES_WAITING_KEY,
+];
+
+/// 寫進設定檔的內容：不含 [`LIVE_ONLY_KEYS`]。
 fn values_for_disk(
     values: &BTreeMap<String, String>,
 ) -> std::borrow::Cow<'_, BTreeMap<String, String>> {
-    if !values.contains_key(AUDIO_DEVICES_KEY) {
+    if !LIVE_ONLY_KEYS.iter().any(|key| values.contains_key(*key)) {
         return std::borrow::Cow::Borrowed(values);
     }
     let mut kept = values.clone();
-    kept.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        kept.remove(key);
+    }
     std::borrow::Cow::Owned(kept)
 }
 
@@ -4586,7 +4596,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::QueryHostOptions(seen, slot) => {
-                                    *slot = option_desk.query(seen, &worker.latest_snapshot());
+                                    let notes = deskkit_telemetry::wireless_notes();
+                                    *slot =
+                                        option_desk.query(seen, &worker.latest_snapshot(), notes);
                                     false
                                 }
                                 ManagerHostEvent::AccountCommand(command) => {
@@ -5350,6 +5362,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     });
                                     false
                                 }
+                                ManagerHostEvent::CopyDeviceList(copied) => {
+                                    *copied = device_options::copy_unknown();
+                                    false
+                                }
                                 // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
                                 ManagerHostEvent::CopyToClipboard(text) => {
                                     let _ = write_clipboard_text(text.as_str());
@@ -6065,6 +6081,7 @@ fn step_desktop_widgets_frame(
                 || deskkit_desktop::is_remote_session(),
         );
         device_options::settle(widgets, &snap, configs_dir, false);
+        device_options::sync_waiting(widgets);
         if fresh.contains(deskkit_telemetry::TelemetryChannel::AudioVolume)
             && snap.audio.is_some()
             && widgets.iter().any(|w| {
@@ -7321,6 +7338,7 @@ fn execute_host_actions(
                         || card_dialogs::handle_prompt(widget, action_path)
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
+                        || device_options::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -8140,6 +8158,7 @@ fn render_manager_previews(
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
     shots.extend(device_menu_shots(&base));
+    shots.extend(device_notes_shots(&base));
     shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
@@ -8949,6 +8968,62 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 overlay,
                 MANAGER_FIRST_WIDGET_TAB + idx,
                 format!("manager_settings_menu_device_{name}_{theme_name}"),
+            ));
+        }
+    }
+    shots
+}
+
+/// 裝置電量設定頁中沒有讀到的裝置：等著開啟讀取、剛打開，以及其他原因。
+fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    use deskkit_common::host_options::{power_unknown, power_unread};
+    use deskkit_telemetry::Why;
+    let found = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.power");
+    let Some(idx) = found else {
+        return Vec::new();
+    };
+    let waiting = [
+        ("HECATE G5 Wireless", Why::NeedsSwitch),
+        ("PMO Aurora80", Why::NeedsSwitch),
+    ];
+    let reasons = [
+        ("HECATE G5 Wireless", Why::Silent),
+        ("PMO Aurora80", Why::NoPlace),
+        ("雷柏 VT9 Pro", Why::Away),
+        ("ATK N9", Why::Closed),
+    ];
+    let mut shots = Vec::new();
+    for (name, rows, on, unknown, content_scroll) in [
+        ("waiting", waiting.as_slice(), false, 0, 0.0),
+        ("reading", waiting.as_slice(), true, 0, 100_000.0),
+        ("reasons", reasons.as_slice(), true, 1, 100_000.0),
+    ] {
+        let rows = rows.iter();
+        let rows = rows.map(|(name, why)| {
+            let waiting = *why == Why::NeedsSwitch;
+            ((*name).to_string(), why.text(), waiting)
+        });
+        let lists = vec![power_unread(rows), power_unknown(unknown)];
+        for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut input = base.clone();
+            input.theme = theme;
+            input.widgets[idx].config_values.insert(
+                deskkit_render::TRY_UNVERIFIED_KEY.to_string(),
+                on.to_string(),
+            );
+            let overlay = ManagerPreviewOverlay {
+                host_options: lists.clone(),
+                content_scroll,
+                ..ManagerPreviewOverlay::default()
+            };
+            shots.push((
+                input,
+                overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_settings_devices_{name}_{tag}"),
             ));
         }
     }
@@ -12220,7 +12295,9 @@ fn merge_runtime_config(
     mut fresh: BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    fresh.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        fresh.remove(key);
+    }
     for (key, value) in current {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }

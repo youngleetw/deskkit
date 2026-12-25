@@ -100,6 +100,7 @@ pub mod card_tilt;
 mod collate;
 mod colors;
 mod cover;
+mod device_notes;
 mod dropdown;
 mod focus_ring;
 mod folder_field;
@@ -889,6 +890,9 @@ pub enum ManagerHostEvent<'a> {
     ),
     /// 使用者對帳號的操作（登入、取消、立即更新、登出；結果以下次 `QueryAccounts` 回報）
     AccountCommand(ManagerAccountCommand),
+    /// 裝置電量設定頁「列出偵測到的裝置」：讀取同廠牌、但不認得或對不上的裝置並複製到剪貼簿；
+    /// 填入複製了幾部，讀不到或無法複製時留空
+    CopyDeviceList(&'a mut Option<usize>),
     /// 將文字寫入系統剪貼簿（單一小工具設定頁「複製識別碼」）
     CopyToClipboard(String),
 }
@@ -931,6 +935,7 @@ pub struct ManagerHostCallbacks<'a> {
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
 
+pub use device_notes::TRY_UNVERIFIED_KEY;
 pub use notify_ui::{ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView};
 pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
@@ -1007,6 +1012,8 @@ enum HitId {
     /// 列內文字編輯：取消並關閉列內編輯
     InlineEditCancel,
     WidgetAction(usize, usize),
+    /// 裝置電量設定頁中沒有讀到的裝置
+    Device(usize, device_notes::DeviceHit),
     WidgetUninstall(usize),
     WelcomeDismiss,
     /// 復原提示卡片：「知道了」
@@ -4954,6 +4961,7 @@ impl WindowRuntime<'_, '_> {
                 }
             }
             HitId::Account(w_idx, hit) => self.handle_account_click(hwnd, w_idx, hit),
+            HitId::Device(w_idx, hit) => live_changed = self.handle_device_click(w_idx, hit),
             HitId::List(w_idx, key, hit) => {
                 live_changed = self.handle_list_click(hwnd, w_idx, &key, &hit);
             }
@@ -12199,6 +12207,9 @@ unsafe fn paint_tab_widget_detail(
             });
         }
 
+        // 有裝置等著使用者開啟讀取：放在最上面，從卡片點進來一眼就看到
+        y = device_notes::paint_waiting(page, ui, w_idx, y)?;
+
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
 
@@ -12338,6 +12349,8 @@ unsafe fn paint_tab_widget_detail(
             }
             y += GROUP_GAP;
         }
+
+        y = device_notes::paint_unread(page, ui, w_idx, y)?;
 
         // 較少用的設定預設收合（漸進式揭露）：「進階設定」與「外觀與字型」。
         // 原「關於」卡片內容移至此頁標題列的 ⓘ Popover（見 paint_info_popover），內容不丟

@@ -16,6 +16,7 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
+use deskkit_sdk::host_options::DEVICES_WAITING_KEY;
 use deskkit_sdk::{
     FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget, host_kv_get, host_open_uri,
     refresh,
@@ -47,6 +48,7 @@ impl PowerWidget {
                     }
                 }
                 refresh::RESULT_KEY => self.data.refresh.apply_result(Some(value)),
+                DEVICES_WAITING_KEY => self.data.waiting = value.parse().unwrap_or(0),
                 "show_protocol" => self.data.show_protocol = shared::parse_bool(value),
                 _ => {
                     self.multi.apply(key, value);
@@ -92,6 +94,10 @@ impl Widget for PowerWidget {
             }
             "copy_report" => {
                 let _ = host_open_uri("deskkit-action://devices/copy-report");
+                false
+            }
+            shared::SETTINGS_ACTION => {
+                let _ = host_open_uri("deskkit-action://devices/settings");
                 false
             }
             _ => false,

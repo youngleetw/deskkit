@@ -340,6 +340,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::Account(w, hit) => super::accounts::hit_key(*w, hit),
         HitId::List(w, key, hit) => super::list_field::hit_key(*w, key, hit),
+        HitId::Device(w, hit) => format!("w{w}:device:{}", hit.key()),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
         HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
@@ -1236,6 +1237,10 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 format!("{row}：{button}")
             };
             Description::button(name, "")
+        }
+        HitId::Device(w, hit) => {
+            let (name, help) = super::device_notes::describe(ui, *w, *hit);
+            Description::button(name, help)
         }
         HitId::WidgetUninstall(w) => {
             let name = widget_name(ui, *w);

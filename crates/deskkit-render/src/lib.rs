@@ -65,8 +65,8 @@ pub use manager_center::{
     ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand,
     ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView, ManagerWidgetEntry,
     ManagerWidgetUpdate, OpenSheet, SHARED_FIELD_PREFIX, SheetPoll, SheetRequest,
-    UNDO_REMOVAL_WINDOW, manager_instance_labels, manager_instance_mode, manager_instance_name,
-    manager_text_scale_layout, manager_thumbnail_requests, open_sheet,
+    TRY_UNVERIFIED_KEY, UNDO_REMOVAL_WINDOW, manager_instance_labels, manager_instance_mode,
+    manager_instance_name, manager_text_scale_layout, manager_thumbnail_requests, open_sheet,
     render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{
