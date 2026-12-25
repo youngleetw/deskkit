@@ -167,6 +167,15 @@ impl NotifyCenter {
         }
     }
 
+    /// 使用者是否關閉了這個小工具（或全部）的通知。
+    fn is_muted(&self, widget_id: &str) -> bool {
+        let muted = |id: &str| !self.store.allows(id);
+        // 還沒整併的舊小工具：開關可能已併到新的套件
+        muted(widget_id)
+            || deskkit_common::family::migration::renamed_legacy(widget_id)
+                .is_some_and(|legacy| muted(legacy.package_id))
+    }
+
     fn send_now(
         &mut self,
         instance_key: &str,
@@ -174,12 +183,7 @@ impl NotifyCenter {
         now_ms: u64,
     ) -> Result<(), NotifyError> {
         let widget_id = deskkit_common::package_of(instance_key);
-        // 還沒整併的舊小工具：開關可能已併到新的套件
-        let muted = |id: &str| !self.store.allows(id);
-        if muted(widget_id)
-            || deskkit_common::family::migration::renamed_legacy(widget_id)
-                .is_some_and(|legacy| muted(legacy.package_id))
-        {
+        if self.is_muted(widget_id) {
             // 使用者關閉了通知：照樣回報成功，小工具無法藉此偵測設定
             return Ok(());
         }
@@ -197,14 +201,19 @@ impl NotifyCenter {
         Ok(())
     }
 
+    /// `blocked` 為 Windows 關閉了 DeskKit 的通知。被關閉（Windows 或 DeskKit 的開關）的不算通知過：
+    /// 重新打開後的下一次讀數仍偏低就會通知。
     fn low_battery(
         &mut self,
         run: impl FnOnce(&mut Vec<String>, &mut dyn FnMut(&str, Notification) -> bool),
+        blocked: bool,
         now_ms: u64,
     ) {
         let mut sent = self.store.low_battery.clone();
         run(&mut sent, &mut |key, n| {
-            self.send_now(key, n, now_ms).is_ok()
+            !blocked
+                && !self.is_muted(deskkit_common::package_of(key))
+                && self.send_now(key, n, now_ms).is_ok()
         });
         if sent != self.store.low_battery {
             self.store.low_battery = sent;
@@ -677,8 +686,9 @@ impl Notifier {
         run: impl FnOnce(&mut Vec<String>, &mut dyn FnMut(&str, Notification) -> bool),
     ) {
         let now_ms = crate::current_unix_ms();
+        let blocked = self.toast.setting() == ToastSetting::Blocked;
         let mut center = self.center.lock();
-        center.low_battery(run, now_ms);
+        center.low_battery(run, blocked, now_ms);
     }
 
     /// 主迴圈最多等多久就要回來處理通知；沒有排程時為 `None`（不多醒一次）。
@@ -1093,6 +1103,30 @@ mod tests {
         }));
     }
 
+    /// 通知被關閉時沒有人看到：不算通知過，重新打開後才通知那一次。
+    #[test]
+    fn a_muted_low_battery_notice_does_not_count_as_announced() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        let announce = |blocked: bool| {
+            let mut accepted = false;
+            h.lock().low_battery(
+                |_, notify| accepted = notify("com.deskkit.power", note("滑鼠電量偏低")),
+                blocked,
+                t0,
+            );
+            (accepted, h.lock().take_outbox().len())
+        };
+        h.lock().set_enabled(Some("com.deskkit.power"), false);
+        assert_eq!(announce(false), (false, 0));
+        h.lock().set_enabled(Some("com.deskkit.power"), true);
+        h.lock().set_enabled(None, false);
+        assert_eq!(announce(false), (false, 0));
+        h.lock().set_enabled(None, true);
+        assert_eq!(announce(true), (false, 0), "Windows 關閉了通知");
+        assert_eq!(announce(false), (true, 1));
+    }
+
     /// 通知過的裝置立即寫檔，重新啟動後仍然記得。
     #[test]
     fn announced_low_batteries_are_remembered_across_restarts() {
@@ -1103,16 +1137,20 @@ mod tests {
                 assert!(notify("com.deskkit.power", note("滑鼠電量偏低")));
                 sent.push("mouse|A".to_string());
             },
+            false,
             t0,
         );
         assert_eq!(h.lock().take_outbox().len(), 1);
         let saved = h.lock().take_save(t0).expect("立即寫入").to_json();
         let (store, state) = NotifyStore::load_json(&saved);
         assert_eq!(state, StoreLoad::Intact);
-        NotifyCenter::new(store, t0)
-            .low_battery(|sent, _| assert_eq!(*sent, ["mouse|A".to_string()]), t0);
+        NotifyCenter::new(store, t0).low_battery(
+            |sent, _| assert_eq!(*sent, ["mouse|A".to_string()]),
+            false,
+            t0,
+        );
         // 沒有改變就不寫檔
-        h.lock().low_battery(|_, _| {}, t0);
+        h.lock().low_battery(|_, _| {}, false, t0);
         assert!(h.lock().take_save(t0 + 60_000).is_none());
     }
 
