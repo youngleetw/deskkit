@@ -7,6 +7,7 @@ members = [
     "crates/deskkit-battery",
     "crates/deskkit-telemetry",
     "crates/deskkit-connect",
+    "crates/deskkit-home",
     "crates/deskkit-runtime",
     "crates/deskkit-sdk",
     "crates/deskkit-cli",
@@ -59,6 +60,10 @@ sha2 = "0.11"
 # 強化的 zip 讀寫（`.dkwidget` 與更新安裝包；兩者皆已是 wasmtime 相依樹的一員，不新增下載）
 miniz_oxide = "0.9"
 crc32fast = "1.5"
+# 家庭裝置的區網協定（miIO）規定使用 AES-128-CBC 與 MD5；不用於保護 DeskKit 自己的資料
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+md-5 = "0.11"
 # 外部連結與 http-fetch 目標的 WHATWG URL 解析（宿主端；小工具不依賴）
 url = "2.5"
 
@@ -166,6 +171,7 @@ deskkit-render = { path = "crates/deskkit-render" }
 deskkit-battery = { path = "crates/deskkit-battery" }
 deskkit-telemetry = { path = "crates/deskkit-telemetry" }
 deskkit-connect = { path = "crates/deskkit-connect" }
+deskkit-home = { path = "crates/deskkit-home" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
 

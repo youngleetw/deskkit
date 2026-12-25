@@ -1,0 +1,27 @@
+[package]
+name = "deskkit-home"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 模擬裝置與本機位址：只給測試使用
+sim = []
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+deskkit-common.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+deskkit-home = { path = ".", features = ["sim"] }
