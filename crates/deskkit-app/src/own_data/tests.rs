@@ -178,19 +178,17 @@ fn a_pomodoro_copy_in_an_old_backup_belongs_to_the_timer() {
 fn the_home_device_list_and_its_copies_go() {
     let disk = Disk::new("home");
     for path in [
-        "home.json",
-        "home.json.bak",
-        "home.json.bad",
-        "home.json.x.pre-rollback",
-        "backups/b/home.json",
+        "home/home.json",
+        "home/home.json.bak",
+        "backups/b/home/home.json",
     ] {
         disk.write(path, "key");
     }
-    disk.write("home.json-notes.txt", "mine");
+    disk.write("home-notes.txt", "mine");
     disk.write("layout.json", "{}");
     assert_eq!(delete(&disk.data, HOME, true), Outcome::Done);
     assert_eq!(disk.mentions("key"), Vec::<PathBuf>::new());
-    assert!(disk.has("home.json-notes.txt") && disk.has("layout.json"));
+    assert!(disk.has("home-notes.txt") && disk.has("layout.json"));
 }
 
 #[test]

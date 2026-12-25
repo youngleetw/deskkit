@@ -4,7 +4,7 @@
 //! 下次啟動再接著刪；要**同時**符合「有紀錄」與「版面仍記為已移除」才會刪，所以復原過的一定留著。
 //!
 //! 刪除的範圍只有 [`deskkit_common::widget_data`] 列出的內容：隔離資料夾、設定檔裡的內容鍵（外觀與
-//! 選項留著）與專屬檔案，以及 DeskKit 自己的備份裡的副本。每個位置都先確認真的在資料資料夾裡。
+//! 選項留著）與專屬資料夾，以及 DeskKit 自己的備份裡的副本。每個位置都先確認真的在資料資料夾裡。
 
 #![forbid(unsafe_code)]
 
@@ -169,7 +169,7 @@ fn save(data_dir: &Path, list: &[Pending]) -> io::Result<()> {
     write_atomic(&path, &serde_json::to_vec(list)?, false).map(|_| ())
 }
 
-/// 使用中的資料：資料資料夾最上層的 `configs`、`widget-data` 與專屬檔案。
+/// 使用中的資料：資料資料夾最上層的 `configs`、`widget-data` 與專屬資料夾。
 fn delete_live(data_dir: &Path, data: &WidgetData) -> Outcome {
     if package_migration::is_unfinished(data_dir) {
         return Outcome::Later;
@@ -234,48 +234,35 @@ fn delete_in(
             }
         }
     }
-    for name in data.files {
-        for suffix in ["", ".bak", ".tmp", ".bak.tmp"] {
-            let path = base.join(format!("{name}{suffix}"));
-            done &= report(&path, delete_file(data_dir, &path));
+    for name in data.folders {
+        let folder = base.join(name);
+        if fs::symlink_metadata(&folder).is_ok() {
+            done &= report(&folder, delete_folder(data_dir, &folder));
         }
     }
     done
 }
 
-/// 設定檔或專屬檔案旁邊另存的副本：損毀另存、還原舊版前另存與暫存檔。
+/// 設定檔旁邊另存的副本：損毀另存、還原舊版前另存與暫存檔。
 fn delete_leftover_files(data_dir: &Path, data: &WidgetData) -> bool {
-    let is_copy = |rest: &str| {
-        rest.starts_with(".corrupt-")
-            || rest == ".bad"
-            || [".pre-rollback", ".restore-tmp", ".tmp"]
-                .iter()
-                .any(|suffix| rest.ends_with(suffix))
-    };
-    let mut done = true;
-    let mut check = |path: &Path, name: &str| {
-        let file = path.file_name().and_then(|n| n.to_str());
-        if file
-            .and_then(|file| file.strip_prefix(name))
-            .is_some_and(is_copy)
-        {
-            done &= report(path, delete_file(data_dir, path));
-        }
-    };
-    if !data.config_keys.is_empty() {
-        for path in entries_in(&data_dir.join("configs")) {
-            if let Some(key) =
-                config_key_of(&path).filter(|key| deskkit_common::package_of(key) == data.package)
-            {
-                check(&path, &format!("{key}.toml"));
-            }
-        }
+    if data.config_keys.is_empty() {
+        return true;
     }
-    if !data.files.is_empty() {
-        for path in entries_in(data_dir) {
-            for name in data.files {
-                check(&path, name);
-            }
+    let mut done = true;
+    for path in entries_in(&data_dir.join("configs")) {
+        let copy = path
+            .file_name()
+            .and_then(|name| name.to_str()?.rsplit_once(".toml"))
+            .is_some_and(|(_, rest)| {
+                rest.starts_with(".corrupt-")
+                    || [".pre-rollback", ".restore-tmp", ".tmp"]
+                        .iter()
+                        .any(|suffix| rest.ends_with(suffix))
+            });
+        let own = config_key_of(&path)
+            .is_some_and(|key| deskkit_common::package_of(&key) == data.package);
+        if copy && own {
+            done &= report(&path, delete_file(data_dir, &path));
         }
     }
     done
