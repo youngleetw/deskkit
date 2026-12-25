@@ -212,6 +212,9 @@ fn control_head(view: &View, device: &Device, control: &Control, with_value: boo
             SemanticColor::Tertiary
         };
         children.push(value(change_text(view, device, control), 12.5, 600, color));
+    } else {
+        // 留著那一行的高度，數值出現時其他內容不會移動
+        children.push(value(" ", 12.5, 600, SemanticColor::Primary));
     }
     row(8.0, children)
 }

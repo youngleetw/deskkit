@@ -185,7 +185,7 @@ fn backing(action: Option<String>, lit: Option<&str>) -> UiNode {
 /// 裝置開著時的色調；關著、離線、感測器與沒有網路時為 `None`。
 fn lit(view: &View, device: &Device) -> Option<&'static str> {
     let on = device.on == Some(true) && device.link == Link::Online && !view.is_offline();
-    on.then(|| match device.icon {
+    on.then_some(match device.icon {
         "light" => "warning",
         "heater" => "coral",
         "fan" | "purifier" => "accent",

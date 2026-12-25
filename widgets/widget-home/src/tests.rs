@@ -49,7 +49,12 @@ fn drawn(w: &HomeWidget, size: WidgetSize) -> Vec<DrawPrimitive> {
 
 fn texts(w: &HomeWidget, size: WidgetSize) -> Vec<String> {
     let words = drawn(w, size).into_iter().filter_map(|p| match p.kind {
-        PrimitiveKind::Text { content, .. } => Some(content),
+        PrimitiveKind::Text { content, .. } => Some(
+            content
+                .strip_prefix("[center]")
+                .unwrap_or(&content)
+                .to_string(),
+        ),
         PrimitiveKind::Button { label, .. } if !label.is_empty() => Some(label),
         _ => None,
     });
@@ -540,8 +545,12 @@ fn the_manifest_declares_what_the_card_uses() {
     assert_eq!(manifest.widget.sizes.len(), WidgetSize::ALL.len());
     assert_eq!(manifest.permissions.host_actions, ["home.control"]);
     assert!(manifest.permissions.telemetry.is_empty());
-    let drags = manifest.actions.iter().filter(|a| a.drag).count();
-    assert_eq!(drags, 8, "一台裝置最多 8 個控制項");
+    // 一台裝置最多 8 個控制項，色溫用自己的滑桿
+    for verb in ["range_", "warmth_"] {
+        let named = |id: &str| id.starts_with(verb);
+        let drags = manifest.actions.iter().filter(|a| a.drag && named(&a.id));
+        assert_eq!(drags.count(), 8, "{verb}");
+    }
 }
 
 #[test]

@@ -209,8 +209,8 @@ pub(super) unsafe fn draw_panel(
     };
     let color = match lit.filter(|_| !palette.high_contrast) {
         Some(tone) => {
-            let shade = ColorRgba::new(0.35, 0.35, 0.40, 1.0);
-            mix_color(lit_fill(palette, tone), shade, hover * 0.06 + press * 0.12)
+            let darker = ColorRgba::new(0.35, 0.35, 0.40, 1.0);
+            mix_color(lit_fill(palette, tone), darker, hover * 0.06 + press * 0.12)
         }
         None => mix_color(
             mix_color(palette.button_bg, palette.button_hover_bg, hover),
