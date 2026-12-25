@@ -194,6 +194,23 @@ impl NotifyCenter {
         Ok(())
     }
 
+    fn low_battery(
+        &mut self,
+        run: impl FnOnce(&mut Vec<String>, &mut dyn FnMut(&str, Notification) -> bool),
+        now_ms: u64,
+    ) {
+        let mut sent = self.store.low_battery.clone();
+        run(&mut sent, &mut |key, n| {
+            self.send_now(key, n, now_ms).is_ok()
+        });
+        if sent != self.store.low_battery {
+            self.store.low_battery = sent;
+            self.mark_dirty(now_ms);
+            // 送出之後才寫檔會重複通知：不等合併
+            self.save_now = true;
+        }
+    }
+
     /// 送出到期的排程（啟動穩定期內不送）。回傳是否改變了排程。
     pub(super) fn poll(&mut self, now_ms: u64) -> bool {
         if now_ms < self.hold_until_ms || self.schedule.next_due_ms().is_none_or(|due| due > now_ms)
@@ -573,6 +590,16 @@ impl Notifier {
         for d in std::mem::take(&mut self.held_balloons) {
             self.show_balloon(&d, tray.as_deref_mut());
         }
+    }
+
+    /// 以宿主保存的紀錄判斷低電量通知（見 [`crate::low_battery`]）；`run` 收到已通知過的裝置與送出的方法。
+    pub(super) fn low_battery(
+        &self,
+        run: impl FnOnce(&mut Vec<String>, &mut dyn FnMut(&str, Notification) -> bool),
+    ) {
+        let now_ms = crate::current_unix_ms();
+        let mut center = self.center.lock();
+        center.low_battery(run, now_ms);
     }
 
     /// 主迴圈最多等多久就要回來處理通知；沒有排程時為 `None`（不多醒一次）。
@@ -979,6 +1006,29 @@ mod tests {
         assert!(!silent_in_game("com.deskkit.timer", || {
             unreachable!("不必查詢前景程式")
         }));
+    }
+
+    /// 通知過的裝置立即寫檔，重新啟動後仍然記得。
+    #[test]
+    fn announced_low_batteries_are_remembered_across_restarts() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        h.lock().low_battery(
+            |sent, notify| {
+                assert!(notify("com.deskkit.power", note("滑鼠電量偏低")));
+                sent.push("mouse|A".to_string());
+            },
+            t0,
+        );
+        assert_eq!(h.lock().take_outbox().len(), 1);
+        let saved = h.lock().take_save(t0).expect("立即寫入").to_json();
+        let (store, state) = NotifyStore::load_json(&saved);
+        assert_eq!(state, StoreLoad::Intact);
+        NotifyCenter::new(store, t0)
+            .low_battery(|sent, _| assert_eq!(*sent, ["mouse|A".to_string()]), t0);
+        // 沒有改變就不寫檔
+        h.lock().low_battery(|_, _| {}, t0);
+        assert!(h.lock().take_save(t0 + 60_000).is_none());
     }
 
     #[test]
