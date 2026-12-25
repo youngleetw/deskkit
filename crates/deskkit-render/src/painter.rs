@@ -6184,7 +6184,6 @@ mod tests {
             action_id: "a".to_string(),
             label: label.to_string(),
             icon: Some(icon.to_string()),
-            size_hint: None,
         };
         let today = UiNode::Text {
             content: "[today] 10".to_string(),
