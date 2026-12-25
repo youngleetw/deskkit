@@ -104,13 +104,13 @@ pub(super) fn merge_scene_config(
 }
 
 /// 把內容寫入版面（純計算）：啟用清單、尺寸、外觀覆寫、堆疊與這個螢幕組合的位置。
-/// 回傳是否還原了被移除的內建小工具（需要重新探索套件）。
+/// 沒有安裝的小工具不會因此裝回來：它們的實例留在版面裡，但不顯示卡片。
 pub(super) fn apply_content_to_layout(
     persisted: &mut PersistedLayout,
     monitor_fp: &str,
     target: &SceneContent,
     remap: &RemapPlan,
-) -> bool {
+) {
     persisted.enabled_widgets = target.instances.iter().map(|i| i.key.clone()).collect();
     for inst in &target.instances {
         persisted.widget_sizes.insert(inst.key.clone(), inst.size);
@@ -146,15 +146,6 @@ pub(super) fn apply_content_to_layout(
     persisted
         .monitor_layouts
         .insert(monitor_fp.to_string(), remap.placed.clone());
-    // 情境裡有、但使用者移除過的內建小工具：還原（檔案隨主程式發行，一直都在）
-    let before = persisted.removed_bundled.len();
-    persisted.removed_bundled.retain(|id| {
-        !target
-            .instances
-            .iter()
-            .any(|i| package_of(&i.key) == id.as_str())
-    });
-    before != persisted.removed_bundled.len()
 }
 
 /// 情境切換佇列：只保留一個待切換的目標，最後一次點選的優先。
@@ -388,6 +379,9 @@ struct ApplyReport {
     missing: Vec<String>,
     /// 放不下的實例數
     unplaced: usize,
+    /// 從系統匣切換時值得用通知說一聲：有放不下的，或缺的不只是「更多小工具」裡的（那是使用者
+    /// 自己沒有安裝，每次切換都通知只會打擾）
+    worth_a_notice: bool,
 }
 
 impl ApplyReport {
@@ -1314,18 +1308,11 @@ impl SceneHost {
     /// 「復原」匯入：版面立即還原（記憶體），設定檔在背景逐位元組還原，再分段重建桌面。
     /// 匯入前作用中的情境之後被刪除時，不再指向它。
     fn undo_import(&mut self, sc: &mut SceneCtx<'_, '_>) -> bool {
-        let Some(undo) = self.import_undo.take() else {
+        let Some(mut undo) = self.import_undo.take() else {
             return false;
         };
-        let rediscover = sc.state.persisted.removed_bundled != undo.layout.removed_bundled;
+        undo.layout.keep_package_choices(sc.state.persisted);
         let rollback = Box::new(std::mem::replace(sc.state.persisted, undo.layout));
-        if rediscover {
-            let dirs = resolve_package_search_dirs(sc.ctx.opts.packages_dir.as_deref());
-            *sc.state.registry = PackageRegistry::discover_excluding_bundled(
-                &dirs,
-                &sc.state.persisted.removed_bundled,
-            );
-        }
         let commit = restorable_active(&self.file, undo.active);
         self.begin_applying(commit);
         self.begin_apply(
@@ -1351,12 +1338,7 @@ fn restorable_active(file: &SceneFile, active: Option<String>) -> Option<String>
 /// 匯入工作表上確認前要知道的事：取代後會移除幾個、哪些尚未安裝、幾個放不下（每項一句）。
 fn import_details(content: &SceneContent, sc: &SceneCtx<'_, '_>) -> Vec<String> {
     let registry: &PackageRegistry = sc.state.registry;
-    let removed_bundled = &sc.state.persisted.removed_bundled;
-    // 使用者移除過的內建小工具會一併還原，算已安裝
-    let installed = |k: &str| {
-        let pkg = package_of(k);
-        registry.get(pkg).is_some() || removed_bundled.iter().any(|id| id == pkg)
-    };
+    let installed = |k: &str| registry.get(package_of(k)).is_some();
     let current: Vec<&str> = sc.state.widgets.iter().map(ActiveWidget::id).collect();
     let remap = layout_bundle::remap_content_with(
         content,

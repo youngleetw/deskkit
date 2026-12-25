@@ -127,6 +127,11 @@ impl Default for CollapsedGroups {
 /// 展示架類別「全部」的識別鍵。
 pub const SHELF_CATEGORY_ALL: &str = "all";
 
+/// 側邊欄類別下方的「更多小工具」：列出還沒安裝的小工具，不是已安裝小工具的類別。
+pub const SHELF_MORE: &str = "@more";
+/// 它在側邊欄與標題上的名稱。
+pub const SHELF_MORE_NAME: &str = "更多小工具";
+
 /// 展示架的固定類別 `(識別鍵, 顯示名稱, 圓點色相, 包含的內建類別)`，依側邊欄順序。
 /// 只有一個小工具的相近類別合併，側邊欄不必捲動就看得完。
 const SHELF_CATEGORIES: [(&str, &str, u16, &[&str]); 8] = [

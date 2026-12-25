@@ -150,6 +150,10 @@ pub mod todo_wire;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
 pub mod wireless_details;
 
+/// 官方小工具自己的資料：解除安裝時刪除什麼、確認文字怎麼說。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_data;
+
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
 
