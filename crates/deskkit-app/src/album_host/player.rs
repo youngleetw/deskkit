@@ -27,6 +27,12 @@ const SLOW_SCAN: Duration = Duration::from_secs(10);
 /// 換片很頻繁時，播放位置最多隔這麼久才寫進設定檔一次。
 const SAVE_EVERY_MS: u64 = 5 * 60_000;
 
+/// 找不到資料夾後多久再試：每次加倍，最長 15 分鐘。
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(15 * 60);
+/// 逾時之後最多為了重試醒來幾次（約半小時）；之後只在桌面因為別的事醒來時順便試。
+const RETRY_WAKES: u32 = 6;
+
 /// 多久換一張。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interval {
@@ -210,6 +216,13 @@ pub struct Player {
     /// 讀不出來的照片
     bad: Vec<bool>,
     trouble: Option<Trouble>,
+    /// 連續找不到資料夾的次數與下一次重試的時間
+    misses: u32,
+    retry_at: Option<Instant>,
+    /// 這一輪找不到是因為讀取逾時（例如外接硬碟還在啟動）
+    timed_out: bool,
+    /// 逾時的工作與當時的清單：結果晚到時還能用
+    stalled: Option<(Pending, Option<Arc<Listing>>)>,
     /// 最近一份清單的照片數：重新讀取時版面維持不變
     known: usize,
     /// 每一格的像素大小
@@ -247,6 +260,10 @@ impl Player {
             sequence: Sequence::default(),
             bad: Vec::new(),
             trouble: None,
+            misses: 0,
+            retry_at: None,
+            timed_out: false,
+            stalled: None,
             known: 0,
             cells: Vec::new(),
             frames: Vec::new(),
@@ -312,6 +329,7 @@ impl Player {
         self.trouble = None;
         self.pending = None;
         self.queued = None;
+        self.found();
         // 進行中的工作作廢
         self.ticket += 1;
     }
@@ -344,9 +362,55 @@ impl Player {
         &self.settings.source.folder
     }
 
-    /// 最近一次送出的工作太久沒有結果：當作讀不到，畫面上的照片留著。
-    pub fn time_out(&mut self, ticket: u64, prefs: MotionPrefs, now: Now) {
-        self.finish(ticket, Done::Listed(Err(ScanError::Missing)), prefs, now);
+    /// 進行中的工作太久沒有結果：當作讀不到，畫面上的照片留著。
+    pub fn time_out(&mut self, now: Now) {
+        self.stalled = self.pending.take().map(|p| (p, self.listing.take()));
+        self.timed_out = true;
+        self.missing(now);
+        if self.stalled.is_none() {
+            // 等待中按過重新整理（或改了設定）：卡住的讀取一結束就再試
+            self.retry_at = Some(now.at);
+        }
+    }
+
+    /// 逾時的工作終於有了結果：讀得到就直接用；讀不到就等下一次重試。
+    pub fn finish_late(&mut self, ticket: u64, done: Done, prefs: MotionPrefs, now: Now) {
+        if ticket != self.ticket || matches!(done, Done::Listed(Err(_))) {
+            return;
+        }
+        let Some((pending, listing)) = self.stalled.take() else {
+            return;
+        };
+        self.found();
+        self.trouble = None;
+        self.pending = Some(pending);
+        self.listing = listing;
+        self.finish(ticket, done, prefs, now);
+    }
+
+    /// 上一項讀取還卡著時按了重新整理：它一結束就重新讀取。
+    pub fn retry_soon(&mut self, now: Now) {
+        self.stalled = None;
+        self.misses = 0;
+        self.retry_at = Some(now.at);
+    }
+
+    fn missing(&mut self, now: Now) {
+        self.listing = None;
+        self.bad.clear();
+        self.trouble = Some(Trouble::Missing);
+        let wait = RETRY_FIRST * (1 << self.misses.min(5));
+        self.misses = self.misses.saturating_add(1);
+        self.retry_at = Some(now.at + wait.min(RETRY_MAX));
+        self.restart_interval(now);
+    }
+
+    /// 不再是「找不到資料夾」：重試從頭算起。
+    fn found(&mut self) {
+        self.misses = 0;
+        self.retry_at = None;
+        self.timed_out = false;
+        self.stalled = None;
     }
 
     fn only_one(&self) -> bool {
@@ -403,6 +467,7 @@ impl Player {
                 return None;
             }
             self.pending = Some(Pending::Scan { since: now.at });
+            self.stalled = None;
             self.ticket += 1;
             return Some(Job::Scan {
                 key: key.to_string(),
@@ -460,13 +525,18 @@ impl Player {
         Some(self.decode(key, Pending::Auto { late }, pick, wants, now))
     }
 
-    /// 資料夾不見了，但畫面上還有照片：每次該換片時再找一次。
+    /// 資料夾不見了：間隔越來越長地再找。畫面上還有照片時每次該換片也找一次；逾時過的除外，
+    /// 沒有回應的磁碟不值得每次換片都等。
     fn retry_missing(&mut self, now: Now) -> bool {
-        let due = self.has_photos() && self.due_ms.is_some_and(|due| now.unix_ms >= due);
+        let due = !self.timed_out
+            && self.has_photos()
+            && self.due_ms.is_some_and(|due| now.unix_ms >= due);
         if due {
             self.restart_interval(now);
         }
-        due
+        let again = self.trouble == Some(Trouble::Missing)
+            && self.retry_at.is_some_and(|retry| now.at >= retry);
+        due || again
     }
 
     fn all_cells(&self) -> Vec<Want> {
@@ -511,6 +581,7 @@ impl Player {
         };
         match done {
             Done::Listed(Ok(listing)) => {
+                self.found();
                 let count = listing.files.len();
                 self.known = count;
                 self.bad = vec![false; count];
@@ -529,16 +600,13 @@ impl Player {
                     self.decoded_for.clear();
                 }
             }
-            Done::Listed(Err(err)) => {
+            Done::Listed(Err(ScanError::Missing)) => self.missing(now),
+            Done::Listed(Err(ScanError::Denied)) => {
+                self.found();
                 self.listing = None;
                 self.bad.clear();
-                self.trouble = Some(match err {
-                    ScanError::Missing => Trouble::Missing,
-                    ScanError::Denied => Trouble::Denied,
-                });
-                if err == ScanError::Denied {
-                    self.frames.clear();
-                }
+                self.trouble = Some(Trouble::Denied);
+                self.frames.clear();
                 self.restart_interval(now);
             }
             Done::Decoded { shots, bad, cloud } => {
@@ -720,6 +788,9 @@ impl Player {
                 }
                 _ => None,
             };
+        }
+        if self.timed_out {
+            return self.retry_at.filter(|_| self.misses <= RETRY_WAKES);
         }
         if !self.has_photos() || (self.trouble.is_none() && self.total() <= 1) {
             return None;

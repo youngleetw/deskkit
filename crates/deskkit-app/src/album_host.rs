@@ -131,6 +131,10 @@ pub fn handle(widget: &mut ActiveWidget, action_path: &str) -> bool {
             host.pick_folder(widget);
             return;
         }
+        if verb == "rescan" {
+            host.rescan(widget.id(), now());
+            return;
+        }
         let Some(card) = host.cards.get_mut(widget.id()) else {
             return;
         };
@@ -138,9 +142,6 @@ pub fn handle(widget: &mut ActiveWidget, action_path: &str) -> bool {
             "next" => card.player.skip(true),
             "prev" => card.player.skip(false),
             "toggle" => card.player.toggle(now()),
-            // 還卡著的資料夾有回應之後會自己再試
-            "rescan" if host.crew.is_stuck(widget.id(), card.player.folder()) => {}
-            "rescan" => card.player.rescan(),
             _ => tracing::warn!(widget_id = widget.id(), "不認得的相簿動作"),
         }
     });
@@ -266,6 +267,18 @@ fn pixels((width, height): (f32, f32), scale: f32) -> (u32, u32) {
 }
 
 impl Host {
+    /// 重新整理：還卡著的讀取無法取消，先記下來，一結束就重新讀取。
+    fn rescan(&mut self, key: &str, now: Now) {
+        let Some(card) = self.cards.get_mut(key) else {
+            return;
+        };
+        if self.crew.is_stuck(key, card.player.folder()) {
+            card.player.retry_soon(now);
+        } else {
+            card.player.rescan();
+        }
+    }
+
     fn step_card(&mut self, widget: &mut ActiveWidget, configs_dir: &Path, now: Now) {
         let settings = Settings::read(&widget.config_values);
         if !self.cards.contains_key(widget.id()) {
@@ -324,12 +337,11 @@ impl Host {
         }
         if let Some(job) = card.player.next_job(widget.id(), now) {
             let (replies, ui_thread) = (self.reply_to.clone(), current_thread_id());
-            let ticket = job.key().1;
             let wake = move || {
                 wake_thread(ui_thread);
             };
             if !self.crew.start(job, &folder, now.at, replies, wake) {
-                card.player.time_out(ticket, MotionPrefs::default(), now);
+                card.player.time_out(now);
             }
         }
     }
@@ -340,6 +352,7 @@ impl Host {
             reduced: system_prefs::reduce_motion(),
             plain: system_prefs::plain_motion(),
         };
+        let ended = self.crew.ended();
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
                 Reply::Work {
@@ -348,11 +361,15 @@ impl Host {
                     ticket,
                     done,
                 } => {
-                    if !self.crew.finished(id) {
+                    let Some(awaited) = self.crew.finished(id) else {
                         continue;
-                    }
+                    };
                     if let Some(card) = self.cards.get_mut(&key) {
-                        card.player.finish(ticket, done, prefs, now);
+                        if awaited {
+                            card.player.finish(ticket, done, prefs, now);
+                        } else {
+                            card.player.finish_late(ticket, done, prefs, now);
+                        }
                         card.fresh = true;
                         self.trim = true;
                     }
@@ -366,10 +383,13 @@ impl Host {
                 }
             }
         }
-        for (key, ticket) in self.crew.overdue(now.at) {
-            if let Some(card) = self.cards.get_mut(&key) {
+        self.crew.sweep(&ended);
+        for (key, folder) in self.crew.overdue(now.at) {
+            // 換了資料夾之後，舊資料夾的逾時不算
+            let card = self.cards.get_mut(&key);
+            if let Some(card) = card.filter(|c| c.player.folder() == folder) {
                 tracing::warn!("相簿的資料夾太久沒有回應，稍後再試");
-                card.player.time_out(ticket, prefs, now);
+                card.player.time_out(now);
                 card.fresh = true;
             }
         }

@@ -4,7 +4,9 @@
 
 #![allow(unsafe_code)]
 
+use std::fs::{File, Metadata};
 use std::marker::PhantomData;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use thiserror::Error;
@@ -14,6 +16,9 @@ use windows::Win32::Graphics::Imaging::{
     IWICBitmapSourceTransform, IWICImagingFactory, IWICProgressiveLevelControl,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnDemand, WICRect,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToFileTime};
 use windows::Win32::System::Com::{
@@ -47,6 +52,9 @@ pub enum PhotoError {
     /// 尺寸超過上限
     #[error("photo is too large")]
     TooLarge,
+    /// 檔案被換成捷徑，可能指到網路上的電腦
+    #[error("photo is a link")]
+    Link,
     /// 內容只在雲端，讀取會觸發下載
     #[error("photo is not on this computer")]
     NotLocal,
@@ -96,10 +104,11 @@ impl PhotoDecoder {
     /// 解碼成剛好填滿 `target`（像素）的大小；比 `target` 小的照片不放大。
     ///
     /// # Errors
-    /// 打不開、不在這台電腦上、格式不支援或尺寸過大時回傳 [`PhotoError`]。
+    /// 打不開、是捷徑、不在這台電腦上、格式不支援或尺寸過大時回傳 [`PhotoError`]。
     pub fn decode(&self, path: &Path, target: (u32, u32)) -> Result<DecodedPhoto, PhotoError> {
         // 清單可能是很久以前讀的：之後被 OneDrive 改成「僅限線上」的檔案也不打開
-        ensure_local(path)?;
+        // 解碼完才放開：確認過的檔案在這段時間不會被換掉
+        let _guard = ensure_local(path)?;
         let head = read_head(path)?;
         let exif = read_exif(&head);
         let bad = |_| PhotoError::Format;
@@ -215,10 +224,25 @@ unsafe fn decoded_size(
     }
 }
 
-/// 確認內容在這台電腦上；只看屬性，不打開檔案。
-fn ensure_local(path: &Path) -> Result<(), PhotoError> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).map_err(|_| PhotoError::Open)?;
+/// 確認是這台電腦上的一般檔案。先只看屬性，再打開檔案本身（不跟著捷徑走、不下載）確認一次；
+/// 回傳的檔案開著時，別的程式不能刪除、改名或換掉它。
+fn ensure_local(path: &Path) -> Result<File, PhotoError> {
+    let open = |_| PhotoError::Open;
+    check_attributes(&std::fs::symlink_metadata(path).map_err(open)?)?;
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .map_err(open)?;
+    check_attributes(&file.metadata().map_err(open)?)?;
+    Ok(file)
+}
+
+fn check_attributes(meta: &Metadata) -> Result<(), PhotoError> {
+    if meta.file_type().is_symlink() {
+        return Err(PhotoError::Link);
+    }
     if needs_download(meta.file_attributes()) {
         return Err(PhotoError::NotLocal);
     }
@@ -228,7 +252,7 @@ fn ensure_local(path: &Path) -> Result<(), PhotoError> {
 /// 讀檔頭；順便確認檔案打得開。
 fn read_head(path: &Path) -> Result<Vec<u8>, PhotoError> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|_| PhotoError::Open)?;
+    let file = File::open(path).map_err(|_| PhotoError::Open)?;
     let mut head = Vec::with_capacity(EXIF_HEAD_BYTES);
     file.take(EXIF_HEAD_BYTES as u64)
         .read_to_end(&mut head)
@@ -587,6 +611,38 @@ mod tests {
             decoder.decode(&file.0, (16, 16)).err(),
             Some(PhotoError::NotLocal)
         );
+    }
+
+    #[test]
+    fn a_photo_that_became_a_link_is_not_followed() {
+        let decoder = PhotoDecoder::new().expect("wic");
+        let target = std::env::temp_dir().join(format!("deskkit-link-{}", std::process::id()));
+        std::fs::create_dir_all(&target).expect("folder");
+        // 建立檔案捷徑需要系統管理員權限；資料夾捷徑不用，檢查的是同一個屬性
+        let link = Temp(target.with_extension("jpg"));
+        let _ = std::fs::remove_dir(&link.0);
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link.0, &target])
+            .output()
+            .expect("mklink");
+        assert!(made.status.success());
+        let result = decoder.decode(&link.0, (16, 16)).err();
+        let _ = std::fs::remove_dir(&link.0);
+        let _ = std::fs::remove_dir(&target);
+        assert_eq!(result, Some(PhotoError::Link));
+    }
+
+    #[test]
+    fn a_photo_cannot_be_swapped_while_it_is_read() {
+        let file = Temp::new("held.jpg", QUADRANTS);
+        let moved = file.0.with_extension("moved");
+        let guard = ensure_local(&file.0).expect("local");
+        assert!(std::fs::rename(&file.0, &moved).is_err());
+        assert!(read_head(&file.0).is_ok());
+        drop(guard);
+        std::fs::rename(&file.0, &moved).expect("rename");
+        std::fs::rename(&moved, &file.0).expect("rename");
     }
 
     #[test]

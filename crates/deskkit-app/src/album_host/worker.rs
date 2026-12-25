@@ -17,6 +17,7 @@ use deskkit_render::photo_decode::{PhotoDecoder, PhotoError, civil_date};
 use deskkit_render::photo_exif::PhotoDate;
 
 use super::order::Sequence;
+use super::root::local_folder;
 use super::scan::{Listing, ScanError, Source, folder_time, scan};
 
 /// 要解碼的一格。
@@ -99,9 +100,9 @@ pub enum Reply {
 }
 
 impl Job {
-    pub fn key(&self) -> (&str, u64) {
+    fn key(&self) -> &str {
         match self {
-            Self::Scan { key, ticket, .. } | Self::Decode { key, ticket, .. } => (key, *ticket),
+            Self::Scan { key, .. } | Self::Decode { key, .. } => key,
         }
     }
 }
@@ -120,7 +121,6 @@ struct Run {
     id: u64,
     key: String,
     folder: PathBuf,
-    ticket: u64,
     since: Instant,
     /// 還有人等它的結果
     awaited: bool,
@@ -150,13 +150,12 @@ impl Crew {
     }
 
     /// 記下一項工作；回傳它的編號。
-    fn note(&mut self, key: &str, ticket: u64, folder: &Path, now: Instant) -> u64 {
+    pub(super) fn note(&mut self, key: &str, folder: &Path, now: Instant) -> u64 {
         self.last_id += 1;
         self.runs.push(Run {
             id: self.last_id,
             key: key.to_string(),
             folder: folder.to_path_buf(),
-            ticket,
             since: now,
             awaited: true,
             thread: None,
@@ -173,8 +172,7 @@ impl Crew {
         replies: Sender<Reply>,
         wake: impl Fn() + Send + 'static,
     ) -> bool {
-        let (key, ticket) = job.key();
-        let id = self.note(key, ticket, folder, now);
+        let id = self.note(job.key(), folder, now);
         let spawned = std::thread::Builder::new()
             .name("deskkit-album".to_string())
             .spawn(move || {
@@ -199,26 +197,33 @@ impl Crew {
         }
     }
 
-    /// 收到結果；回傳是否還有人等它。
-    pub fn finished(&mut self, id: u64) -> bool {
-        let Some(at) = self.runs.iter().position(|r| r.id == id) else {
-            return false;
-        };
-        self.runs.remove(at).awaited
+    /// 收到結果；回傳是否還有人等它（已經逾時的為 `false`），不認得時為 `None`。
+    pub fn finished(&mut self, id: u64) -> Option<bool> {
+        let at = self.runs.iter().position(|r| r.id == id)?;
+        Some(self.runs.remove(at).awaited)
     }
 
-    /// 剛逾時的工作：`(卡片, 工作編號)`；每項只回報一次。
-    pub fn overdue(&mut self, now: Instant) -> Vec<(String, u64)> {
+    /// 逾時之後已經結束的工作。結果都送出了，收完還在的就是沒有結果（見 [`Self::sweep`]）。
+    pub fn ended(&self) -> Vec<u64> {
+        let ended = |r: &&Run| r.thread.as_ref().is_some_and(JoinHandle::is_finished);
+        let runs = self.runs.iter().filter(|r| !r.awaited);
+        runs.filter(ended).map(|r| r.id).collect()
+    }
+
+    /// 清掉沒有送出結果就結束的工作；`ended` 要在收結果之前取得。
+    pub fn sweep(&mut self, ended: &[u64]) {
+        self.runs.retain(|r| !ended.contains(&r.id));
+    }
+
+    /// 剛逾時的工作：`(卡片, 資料夾)`；每項只回報一次。
+    pub fn overdue(&mut self, now: Instant) -> Vec<(String, PathBuf)> {
         let mut late = Vec::new();
         for run in &mut self.runs {
             if run.awaited && now >= run.since + GIVE_UP {
                 run.awaited = false;
-                late.push((run.key.clone(), run.ticket));
+                late.push((run.key.clone(), run.folder.clone()));
             }
         }
-        // 沒有送出結果就結束的（逾時之後才清，結果可能還在路上）
-        self.runs
-            .retain(|r| r.awaited || !r.thread.as_ref().is_some_and(JoinHandle::is_finished));
         late
     }
 
@@ -340,6 +345,10 @@ impl Finder<'_> {
             return None;
         }
         let file = self.listing.files.get(index)?;
+        // 讀完清單之後，途中任何一層被換成捷徑的都不跟著走：可能指到網路上的電腦
+        if local_folder(&file.path).as_ref() != Ok(&file.path) {
+            return None;
+        }
         match self.decoder?.decode(&file.path, want.size) {
             Ok(photo) => Some(Shot {
                 cell: want.cell,
@@ -352,7 +361,7 @@ impl Finder<'_> {
                 }),
             }),
             // 檔案打不開可能只是暫時的（防毒掃描、還在複製），下次再試
-            Err(PhotoError::Open) => None,
+            Err(PhotoError::Open | PhotoError::Link) => None,
             // 下載回來之後就能顯示
             Err(PhotoError::NotLocal) => {
                 self.cloud = true;
@@ -378,8 +387,8 @@ mod tests {
         let at = |ms: u64| start + Duration::from_millis(ms);
         let (away, here) = (Path::new("Z:\\away"), Path::new("D:\\here"));
         let mut crew = Crew::default();
-        let stuck = crew.note("a", 7, away, at(0));
-        crew.note("b", 1, away, at(0));
+        let stuck = crew.note("a", away, at(0));
+        crew.note("b", away, at(0));
         assert!(!crew.has_room("c", here, at(100)), "同時最多兩項");
         assert_eq!(crew.next_due(true, at(100)), Some(at(5_000)));
         assert!(crew.has_room("c", here, at(5_000)), "等太久的不擋路");
@@ -389,11 +398,12 @@ mod tests {
         assert_eq!(crew.next_due(false, at(5_000)), Some(at(45_000)));
         assert_eq!(crew.overdue(at(44_999)), []);
         let late = crew.overdue(at(45_000));
-        assert_eq!(late, [("a".to_string(), 7), ("b".to_string(), 1)]);
+        assert_eq!(late, [("a".into(), away.into()), ("b".into(), away.into())]);
         assert!(crew.is_stuck("a", away) && !crew.is_stuck("a", here));
         assert_eq!(crew.overdue(at(45_001)), [], "只回報一次");
         assert_eq!(crew.next_due(false, at(45_001)), None, "之後不再醒來");
-        assert!(!crew.finished(stuck), "太晚的結果不用");
+        assert_eq!(crew.finished(stuck), Some(false));
+        assert!(crew.has_room("a", away, at(45_002)), "結束後才能再試");
     }
 
     #[test]
@@ -401,12 +411,13 @@ mod tests {
         let now = Instant::now();
         let mut crew = Crew::default();
         for i in 0..MAX_THREADS {
-            crew.note(&format!("card{i}"), 1, Path::new("Z:\\away"), now);
+            crew.note(&format!("card{i}"), Path::new("Z:\\away"), now);
         }
         assert!(!crew.has_room("next", Path::new("D:\\"), now + SLOW));
         crew.forget("card0");
-        assert!(!crew.finished(1));
-        assert!(crew.finished(2));
+        assert_eq!(crew.finished(1), Some(false));
+        assert_eq!(crew.finished(2), Some(true));
+        assert_eq!(crew.finished(2), None);
         assert!(crew.has_room("next", Path::new("D:\\"), now + SLOW));
     }
 }
