@@ -34,7 +34,7 @@ use super::ia;
 use super::retained::{CardFrame, RowFrame, culled};
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
-    ManagerUiState, PageCtx, SYS_NAV_LABELS, SpringVal, button_width, compute_max_content_scroll,
+    ManagerUiState, PageCtx, SYS_NAV_LABELS, SpringVal, compute_max_content_scroll,
     draw_group_card, draw_icon_badge, draw_ui_paragraph, draw_ui_text, instances, measure_ui_text,
     no_widget_enabled, paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid,
     stroke_inset_rounded,
@@ -2340,7 +2340,7 @@ pub unsafe fn paint_detail_preview(
                 ""
             }
         );
-        let sample = shows_sample(ui, w_idx, entry.selected_size, None);
+        let sample = shows_sample(ui, w_idx, entry.selected_size, &WidgetLook::default());
         draw_detail_caption(page, &caption, sample, label)?;
         ui.info_zones.push(InfoZone {
             key: format!("w{w_idx}:preview"),
