@@ -174,7 +174,14 @@ pub fn run(
             println!("{at:>7} beat gap {gap}");
         }
         for c in &mut cards {
-            let (dirty, m) = c.sandbox.on_telemetry_with_performance(&batch, &perf)?;
+            let fed = c.sandbox.on_telemetry_with_performance(&batch, &perf);
+            let (dirty, m) = match fed {
+                Ok(fed) => fed,
+                Err(err) => {
+                    println!("{at:>7} {} TELEMETRY FAILED {err}", c.name);
+                    continue;
+                }
+            };
             c.fuel[0] = c.fuel[0].max(m.fuel_consumed);
             c.slow[0] = c.slow[0].max(m.elapsed_us);
             if !dirty && c.first.is_some() {
@@ -226,7 +233,6 @@ pub fn run(
                     high_contrast: None,
                     tone: WidgetToneConfig {
                         glass_pct: 9,
-                        opacity_pct: 18,
                         strength_pct: 0,
                         shadow: false,
                         ..WidgetToneConfig::default()
