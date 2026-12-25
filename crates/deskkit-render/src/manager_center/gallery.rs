@@ -573,6 +573,8 @@ pub struct ShelfBlock {
     pub looks: usize,
     /// 展開的程度（0 收合、1 展開；動畫途中在兩者之間）
     pub open: f32,
+    /// 完全展開時，樣式下面的說明區塊的高度（社群小工具；其他為 0）
+    pub detail: f32,
 }
 
 /// 清單中一種內容的版面。
@@ -588,6 +590,8 @@ pub struct BlockLayout {
     pub preview_scale: f32,
     /// 每種樣式完全展開時的位置；完全收合時是空的
     pub tiles: Vec<ShelfTile>,
+    /// 樣式下面的說明區塊完全展開時的位置
+    pub detail: Option<FocusRect>,
 }
 
 /// 一類內容：同一張卡片裡的幾列。
@@ -720,6 +724,7 @@ pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32, always_heading: bool
                 previews: Vec::new(),
                 preview_scale: 1.0,
                 tiles: Vec::new(),
+                detail: None,
             };
             if let Some(size) = block.size {
                 (out.previews, out.preview_scale) = layout_previews(size, block.looks, row);
@@ -728,7 +733,13 @@ pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32, always_heading: bool
                     let (tiles, bottom) =
                         layout_tiles(size, block.looks, (inset, row.bottom), width - 2.0 * inset);
                     out.tiles = tiles;
-                    out.frame.bottom += (bottom + BODY_PAD - row.bottom) * block.open.min(1.0);
+                    let mut bottom = bottom + BODY_PAD;
+                    if block.detail > 0.0 {
+                        let area = FocusRect::new(0.0, bottom, width, bottom + block.detail);
+                        out.detail = Some(area);
+                        bottom = area.bottom;
+                    }
+                    out.frame.bottom += (bottom - row.bottom) * block.open.min(1.0);
                 }
             }
             y = out.frame.bottom;
@@ -1475,6 +1486,7 @@ mod tests {
                     size,
                     looks: shelf_looks(manifest, mode, size).len(),
                     open,
+                    detail: 0.0,
                 };
                 if modes.is_empty() {
                     vec![block(None)]
@@ -1483,7 +1495,12 @@ mod tests {
                 }
             })
             .collect();
-        let other = |size, looks| ShelfBlock { size, looks, open };
+        let other = |size, looks| ShelfBlock {
+            size,
+            looks,
+            open,
+            detail: 0.0,
+        };
         groups.push(vec![
             other(Some(size), 14),
             other(None, 1),
@@ -1617,6 +1634,7 @@ mod tests {
                 size: Some(size),
                 looks: 12,
                 open: 1.0,
+                detail: 0.0,
             };
             let layout = layout_shelf(&[vec![block]], window - 272.0, false);
             let tiles = &layout.groups[0].blocks[0].tiles;

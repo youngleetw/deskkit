@@ -115,6 +115,8 @@ pub const MANAGER_STACK_UNAVAILABLE: &str = "目前無法顯示";
 pub const MANAGER_STACK_REASON_LOAD_FAILED: &str = "載入失敗";
 /// 無法顯示的原因：安全模式暫停中。
 pub const MANAGER_STACK_REASON_PAUSED: &str = "安全模式暫停中";
+/// 無法顯示的原因：這個版本被社群倉庫停用。
+pub const MANAGER_STACK_REASON_DISABLED: &str = "倉庫已停用";
 /// 無法顯示的原因：套件已不在電腦上。
 pub const MANAGER_STACK_REASON_MISSING: &str = "套件已移除";
 
@@ -612,6 +614,11 @@ pub const UPDATE_AUTO_CHECK_LABEL: &str = "自動檢查更新";
 /// 「自動檢查更新」開關的說明。
 pub const UPDATE_AUTO_CHECK_CAPTION: &str =
     "每天最多檢查一次，有新版本時在系統匣通知一次；不會自動安裝";
+/// 裝了社群小工具時的每日檢查開關。
+pub const STORE_AUTO_CHECK_LABEL: &str = "自動檢查社群小工具";
+/// 「自動檢查社群小工具」開關的說明。
+pub const STORE_AUTO_CHECK_CAPTION: &str =
+    "裝了社群小工具時每天檢查一次更新與停用通知；不會自動安裝";
 /// 自動檢查找到新版本時的系統匣通知標題。
 pub const UPDATE_NOTIFY_TITLE: &str = "DeskKit 有新版本";
 /// 自動檢查找到新版本時的系統匣通知內文（`{version}` 為新版本）。

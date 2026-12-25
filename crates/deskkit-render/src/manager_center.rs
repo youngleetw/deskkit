@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
@@ -99,6 +100,7 @@ pub mod bench;
 pub mod card_tilt;
 mod collate;
 mod colors;
+mod community;
 mod cover;
 mod dropdown;
 mod focus_ring;
@@ -136,6 +138,10 @@ pub use accounts::{
     ManagerPreviewAccounts,
 };
 pub use colors::HighContrastPalette;
+pub use community::{
+    COMMUNITY_ID_PREFIX, CommunityCard, CommunityCommand, CommunityFact, CommunityState,
+    CommunityWidget, ManagerCommunity,
+};
 pub use gallery::instance_mode as manager_instance_mode;
 pub use gallery_runtime::manager_thumbnail_requests;
 pub use ia::{
@@ -303,6 +309,8 @@ pub struct ManagerAvailableWidget {
     pub entry: ManagerWidgetEntry,
     /// 使用者移除過（否則是還沒裝過的新小工具）
     pub removed: bool,
+    /// 社群小工具的狀態與說明；官方小工具為 `None`
+    pub community: Option<Arc<CommunityWidget>>,
 }
 
 /// 傳入管理中心的單一已安裝小工具套件與其獨立設定快照。
@@ -477,6 +485,8 @@ pub struct ManagerConsentView {
     pub summary: ConsentSummary,
     /// 使用者選擇的來源資料夾
     pub source_dir: String,
+    /// 社群小工具；按下「安裝」後才會下載
+    pub community: Option<Arc<CommunityWidget>>,
 }
 
 /// 管理中心回傳之單一小工具獨立設定與啟用狀態更新。
@@ -581,6 +591,8 @@ pub struct ManagerCenterInput {
     pub widgets: Vec<ManagerWidgetEntry>,
     /// 隨 DeskKit 提供、目前沒有安裝的小工具（「更多小工具」）
     pub available: Vec<ManagerAvailableWidget>,
+    /// 「更多小工具」的社群區塊（倉庫沒有設定時不顯示）
+    pub community: ManagerCommunity,
     /// 「登入時自動啟動」目前的實際狀態（宿主每次從登錄檔讀回）
     pub autostart: AutostartView,
     /// 全域小工具色調自訂設定（精選色盤、色相、著色強度、不透明度）
@@ -886,6 +898,17 @@ pub enum ManagerHostEvent<'a> {
     QueryUpdate(u64, &'a mut Option<ManagerUpdateView>),
     /// 使用者按下更新列的按鈕或切換「自動檢查更新」（宿主在背景執行，結果經 `QueryUpdate` 回報）
     UpdateCommand(ManagerUpdateCommand),
+    /// 定期向宿主查詢「更多小工具」的社群區塊
+    QueryCommunity {
+        /// 管理中心看過的版本：宿主只在版本不同時填入
+        known: u64,
+        /// 社群區塊正在畫面上：宿主可以更新清單與下載預覽圖（使用者同意連線之後）
+        visible: bool,
+        /// 新的內容
+        fresh: &'a mut Option<ManagerCommunity>,
+    },
+    /// 使用者在社群區塊的操作（連線、安裝、停止、自動檢查；結果以下次 `QueryCommunity` 回報）
+    CommunityCommand(CommunityCommand),
     /// 詢問宿主是否有待處理的 `.dkwidget` 安裝要求（`deskkit-app --install`，`FP-33`）；有時填入檔案路徑，
     /// 管理中心切到「系統」並走與「安裝套件檔…」相同的同意流程
     PollInstallRequest(&'a mut Option<PathBuf>),
@@ -1056,6 +1079,14 @@ enum HitId {
     ShelfOthers(usize, Option<String>),
     /// 「更多小工具」一列的「安裝」（[`ManagerUiState::entry`] 的索引）
     ShelfInstall(usize),
+    /// 社群說明卡片的按鈕（「連線並瀏覽」或「重試」）
+    CommunityConnect,
+    /// 離線提示的「重試」
+    CommunityRetry,
+    /// 展開後的一個連結 `(小工具, 第幾列資訊)`
+    CommunityLink(usize, usize),
+    /// 「自動檢查社群小工具」
+    ToggleCommunityCheck,
     /// 展開後一張卡片上小工具的畫面 `(小工具, 樣子, 尺寸)`：可以拖到桌面
     ShelfCard(usize, WidgetLook, WidgetSize),
     /// 「+ 加入」：以該樣子與尺寸在桌面上放一個 `(小工具, 樣子, 尺寸)`
@@ -1690,6 +1721,10 @@ struct ManagerUiState {
     last_instance_add: Option<(Instant, HitId)>,
     /// 「更多小工具」列出的項目：沒裝過的在前，再依名稱（索引見 [`Self::entry`]）
     available: Vec<ManagerAvailableWidget>,
+    /// 「更多小工具」的社群區塊
+    community: ManagerCommunity,
+    /// 每個社群小工具展開後說明的高度，以及量的時候的版本與寬度
+    community_heights: ((u64, u32), Vec<f32>),
     autostart: AutostartView,
     /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
     busy_task: Option<String>,
@@ -2054,6 +2089,8 @@ impl ManagerUiState {
             stacks_revision: 0,
             last_instance_add: None,
             available: more_order(&input.available),
+            community: input.community.clone().ordered(),
+            community_heights: ((0, 0), Vec::new()),
             autostart: input.autostart.clone(),
             busy_task: None,
             status_banner: None,
@@ -2350,6 +2387,9 @@ impl ManagerUiState {
                 HitId::ShelfFold(..)
                     | HitId::ShelfOthers(..)
                     | HitId::ShelfInstall(_)
+                    | HitId::CommunityConnect
+                    | HitId::CommunityRetry
+                    | HitId::CommunityLink(..)
                     | HitId::ShelfCard(..)
                     | HitId::ShelfAdd(..)
                     | HitId::RetryWidget(_)
@@ -4181,8 +4221,8 @@ impl WindowRuntime<'_, '_> {
         );
         // 縮圖快取：已移除的套件與內容改變（重新安裝、升級）的套件失效，其餘沿用
         let entries = || {
-            let more = input.available.iter().map(|more| &more.entry);
-            input.widgets.iter().chain(more)
+            let more = input.available.iter().chain(&input.community.widgets);
+            input.widgets.iter().chain(more.map(|more| &more.entry))
         };
         let mut gone = thumbs.retain_widgets(|id| entries().any(|w| w.manifest.widget.id == id));
         for w in entries() {
@@ -4369,10 +4409,17 @@ impl WindowRuntime<'_, '_> {
 
     /// 關閉同意面板並把使用者的選擇告訴宿主。
     fn close_consent(&mut self, install: bool) {
-        if self.ui.consent.take().is_none() {
+        let Some(view) = self.ui.consent.take() else {
+            return;
+        };
+        self.ui.consent_scroll = 0.0;
+        if let Some(widget) = view.community {
+            // 社群小工具：同意之後才下載，進度就在那一列上
+            if install {
+                self.community_command(CommunityCommand::Install(widget.id.clone()));
+            }
             return;
         }
-        self.ui.consent_scroll = 0.0;
         let mut error: Option<String> = None;
         let _ = (self.on_event)(ManagerHostEvent::ConfirmInstall {
             install,
@@ -4420,6 +4467,7 @@ impl WindowRuntime<'_, '_> {
                 self.ui.consent = Some(ManagerConsentView {
                     summary,
                     source_dir: path.display().to_string(),
+                    community: None,
                 });
                 self.ui.consent_scroll = 0.0;
             }
@@ -4563,6 +4611,7 @@ impl WindowRuntime<'_, '_> {
             | self.poll_show_updates()
             | self.poll_host_task()
             | self.poll_update()
+            | self.poll_community()
             | self.expire_undo(Instant::now())
             | self.poll_stacks(Instant::now())
             | self.poll_scenes(Instant::now())
@@ -4742,6 +4791,9 @@ impl WindowRuntime<'_, '_> {
             | HitId::ShelfFoldAll
             | HitId::ShelfOthers(..)
             | HitId::ShelfInstall(_)
+            | HitId::CommunityConnect
+            | HitId::CommunityRetry
+            | HitId::CommunityLink(..)
             | HitId::ShelfCard(..)
             | HitId::ShelfAdd(..)
             | HitId::ShelfSize(_)
@@ -4854,6 +4906,7 @@ impl WindowRuntime<'_, '_> {
                     let _ = self.poll_update();
                 }
             }
+            HitId::ToggleCommunityCheck => self.toggle_community_check(),
             HitId::ToggleAutoUpdate => {
                 let enable = !self.ui.update.auto_check;
                 let _ = (self.on_event)(ManagerHostEvent::UpdateCommand(
@@ -6937,6 +6990,8 @@ pub struct ManagerPreviewOverlay {
     pub shelf_category: String,
     /// 側邊欄選中的一種內容 `(套件 ID, 模式)`：只列出它
     pub shelf_content: Option<(String, Option<String>)>,
+    /// 展開展示架上的這個小工具（套件 ID）
+    pub unfold_shelf: Option<String>,
     /// 展示架整頁共用的尺寸（`None` 為預設的中型 4×2）
     pub shelf_size: Option<WidgetSize>,
     /// 滑鼠停在展示架第 n 種內容的卡片上
@@ -7092,6 +7147,13 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
             .skip(*nth)
             .collect();
         *nth += 1;
+        let more = (0..ui.available.len()).map(|i| gallery_paint::MORE_BASE + i);
+        let community = (0..ui.community.widgets.len()).map(|i| gallery_paint::COMMUNITY_BASE + i);
+        let more = more.chain(community).filter(|&w| {
+            ui.entry(w)
+                .is_some_and(|entry| &entry.manifest.widget.id == widget_id)
+        });
+        let indices: Vec<usize> = indices.into_iter().chain(more).collect();
         for w_idx in indices {
             if let Some(key) = gallery_paint::thumb_key(ui, w_idx, *size, shown) {
                 if overlay.thumb_fade.is_some() && result.is_ok() {
@@ -7135,6 +7197,14 @@ fn apply_preview_shelf(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay)
     }
     if overlay.drag_cancel_area {
         ui.drag_hint = shelf_drag::DragHint::Sidebar { faded: false };
+    }
+    if let Some(package) = &overlay.unfold_shelf {
+        let groups = gallery_paint::shelf_groups(ui);
+        let mut contents = groups.iter().flat_map(|group| &group.contents);
+        if let Some(content) = contents.find(|content| content.id.package == *package) {
+            gallery_paint::toggle_fold(ui, &content.id);
+            ui.springs.clear();
+        }
     }
     if let Some(n) = overlay.hover_shelf_card {
         let content = gallery_paint::shelf_groups(ui)
@@ -8653,7 +8723,7 @@ unsafe fn paint_manager_window(
                         round_stroke.as_ref(),
                     )?;
                     if id == ia::SHELF_MORE {
-                        let count = ui.available.len();
+                        let count = ui.more_count();
                         paint_sidebar_more_extras(ctx, dwrite, count, rect, selected, colors)?;
                     }
                     ui.hits.push(HitZone { id: hit, rect });
@@ -9701,6 +9771,7 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::ConfigBool(_, _)
         | HitId::ToggleAutostart
         | HitId::ToggleAutoUpdate
+        | HitId::ToggleCommunityCheck
         | HitId::ToggleLocked
         | HitId::ToneShadow(_)
         | HitId::ToggleHidden
@@ -9799,6 +9870,7 @@ fn hovered_toggle_rect(ui: &ManagerUiState) -> Option<D2D_RECT_F> {
             | HitId::ToggleSonomaFade
             | HitId::ToggleAutostart
             | HitId::ToggleAutoUpdate
+            | HitId::ToggleCommunityCheck
             | HitId::StackAutoRotate(_)
             | HitId::NotifyGlobal
             | HitId::NotifyWidget(_)
@@ -15611,7 +15683,7 @@ unsafe fn paint_consent_header(
             0,
         )?;
         y += 26.0;
-        // 版本、作者、來源三行（官方識別碼警告另外以警示色畫在下面）
+        // 版本、作者、來源三行；社群小工具是版本、來源與怎麼安裝（官方識別碼警告另外以警示色畫在下面）
         let lines = a11y::consent_detail_lines(view);
         for line in lines.iter().take(3) {
             draw_ui_text(
@@ -16559,6 +16631,7 @@ mod tests {
             wireless_summary: String::new(),
             widgets: Vec::new(),
             available: Vec::new(),
+            community: ManagerCommunity::default(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
@@ -17027,6 +17100,7 @@ mod tests {
                 wireless_summary: String::new(),
                 widgets: Vec::new(),
                 available: Vec::new(),
+                community: ManagerCommunity::default(),
                 autostart: AutostartView::default(),
                 widget_tone: WidgetToneConfig::default(),
                 custom_categories: Vec::new(),
@@ -17158,6 +17232,7 @@ default = "true"
                 font_override: None,
             }],
             available: Vec::new(),
+            community: ManagerCommunity::default(),
             autostart: AutostartView {
                 enabled: true,
                 caption: "登入 Windows 後自動開啟 DeskKit".to_string(),
@@ -17194,6 +17269,7 @@ default = "true"
         with_consent.pending_consent = Some(ManagerConsentView {
             summary,
             source_dir: r"C:\Downloads\clock".to_string(),
+            community: None,
         });
         render_manager_preview_png(&gpu, &with_consent, 0, 1.5, &out).expect("render consent");
         assert!(std::fs::read(&out).expect("read png").len() > 2000);
@@ -17268,6 +17344,7 @@ default = "true"
             wireless_summary: String::new(),
             widgets,
             available: Vec::new(),
+            community: ManagerCommunity::default(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
@@ -17406,6 +17483,7 @@ default = "true"
             wireless_summary: String::new(),
             widgets: Vec::new(),
             available: Vec::new(),
+            community: ManagerCommunity::default(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
@@ -17457,6 +17535,7 @@ default = "true"
                 wireless_summary: String::new(),
                 widgets: Vec::new(),
                 available: Vec::new(),
+                community: ManagerCommunity::default(),
                 autostart: AutostartView::default(),
                 widget_tone: WidgetToneConfig::default(),
                 custom_categories: Vec::new(),
@@ -17564,6 +17643,7 @@ default = "true"
             wireless_summary: String::new(),
             widgets: Vec::new(),
             available: Vec::new(),
+            community: ManagerCommunity::default(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),

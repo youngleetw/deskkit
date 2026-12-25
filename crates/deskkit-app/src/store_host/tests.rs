@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use super::*;
 
 const REPO: &str = "example-org/deskkit-widgets";
-const ID: &str = "io.github.example-mochi.water";
-const NOW: u64 = 1_798_000_000;
+pub const ID: &str = "io.github.example-mochi.water";
+pub const NOW: u64 = 1_798_000_000;
 const DAY: u64 = 24 * 60 * 60;
 
 /// 記憶體裡的倉庫：記錄每一個請求。
 #[derive(Default)]
-struct FakeStore {
+pub struct FakeStore {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
 }
@@ -47,15 +47,15 @@ impl StoreSource for FakeStore {
     }
 }
 
-struct Bench {
+pub struct Bench {
     key: SigningKey,
-    config: StoreConfig,
-    store: Arc<FakeStore>,
-    data: PathBuf,
+    pub config: StoreConfig,
+    pub store: Arc<FakeStore>,
+    pub data: PathBuf,
 }
 
 impl Bench {
-    fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -89,7 +89,7 @@ impl Bench {
     }
 
     /// 放上一個版本的套件與清單。
-    fn publish_package(&self, sequence: u64, manifest: &str, revoked: &[&str]) {
+    pub fn publish_package(&self, sequence: u64, manifest: &str, revoked: &[&str]) {
         let package = write_zip(&[
             ("manifest.toml", manifest.as_bytes()),
             ("widget.wasm", WASM),
@@ -99,7 +99,7 @@ impl Bench {
         self.put(package_url(), package);
     }
 
-    fn asked(&self) -> usize {
+    pub fn asked(&self) -> usize {
         self.store.asked.lock().unwrap().len()
     }
 
@@ -114,9 +114,9 @@ impl Drop for Bench {
     }
 }
 
-const WASM: &[u8] = b"\0asm-water";
+pub const WASM: &[u8] = b"\0asm-water";
 
-fn manifest(extra: &str) -> String {
+pub fn manifest(extra: &str) -> String {
     format!(
         r#"[widget]
 id = "{ID}"
@@ -173,7 +173,7 @@ fn index(sequence: u64, manifest: &str, package: &[u8], revoked: &[&str]) -> Val
 }
 
 /// 反覆收結果，直到條件成立。
-fn wait(host: &mut StoreHost, now: u64, done: impl Fn(&StoreHost) -> bool) {
+pub fn wait(host: &mut StoreHost, now: u64, done: impl Fn(&StoreHost) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         host.poll(now, false);

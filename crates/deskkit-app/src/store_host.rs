@@ -8,7 +8,6 @@
 //! - 網路與檔案工作都在背景執行緒；UI 執行緒只在 [`StoreHost::poll`] 收結果。
 
 #![forbid(unsafe_code)]
-#![allow(dead_code, reason = "管理中心的社群區塊接上之前還沒有呼叫端")]
 
 mod files;
 
@@ -18,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use deskkit_common::package::{ExpectedSourceDigests, load_package_source_dir};
-use deskkit_common::store_index::{StoreConfig, StoreRevocation, StoreWidget};
+use deskkit_common::store_index::{RevocationSet, StoreConfig, StoreRevocation, StoreWidget};
 use deskkit_common::ui_copy;
 use deskkit_connect::store::{
     DownloadProblem, HostVersions, PreviewPack, RefreshOutcome, StoreCache, StoreSnapshot,
@@ -131,6 +130,12 @@ pub struct StoreHost {
     settings: Settings,
     installed: Installed,
     snapshot: StoreSnapshot,
+    /// 看過的撤銷；建立時就先讀出來，載入任何小工具之前即可使用
+    revocations: RevocationSet,
+    /// 清單或撤銷換過幾次
+    list_revision: u64,
+    /// 沒有取得的預覽圖重試過幾次
+    preview_round: u64,
     /// 快取是否已經讀過
     loaded: bool,
     list_job: Option<BackgroundTask<(Option<RefreshOutcome>, StoreSnapshot)>>,
@@ -160,6 +165,13 @@ impl StoreHost {
             } else {
                 Installed::default()
             },
+            revocations: if configured {
+                cache.load_revocations()
+            } else {
+                RevocationSet::default()
+            },
+            list_revision: 0,
+            preview_round: 0,
             config,
             source,
             cache,
@@ -180,6 +192,21 @@ impl StoreHost {
     /// 畫面內容的版本（每次改變都前進）。
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// 倉庫已設定（社群區塊會顯示）。
+    pub const fn configured(&self) -> bool {
+        self.config.is_some()
+    }
+
+    /// 清單或撤銷每換一次就前進。
+    pub const fn list_revision(&self) -> u64 {
+        self.list_revision
+    }
+
+    /// 沒有取得的預覽圖每重試一輪就前進。
+    pub const fn preview_round(&self) -> u64 {
+        self.preview_round
     }
 
     fn bump(&mut self) {
@@ -383,8 +410,11 @@ impl StoreHost {
             TaskPoll::Pending => return,
             TaskPoll::Done((outcome, snapshot)) => {
                 self.snapshot = snapshot;
+                self.revocations = self.snapshot.revocations().clone();
+                self.list_revision += 1;
                 if outcome.is_some() {
                     self.last_outcome = outcome;
+                    self.retry_missing_previews();
                 }
             }
             TaskPoll::Lost => self.last_outcome = Some(RefreshOutcome::Failed),
@@ -413,7 +443,12 @@ impl StoreHost {
 
     /// 這份 `widget.wasm` 是否已被倉庫撤銷。
     pub fn revocation(&self, wasm_sha256: &str) -> Option<&StoreRevocation> {
-        self.snapshot.revocations().find(wasm_sha256)
+        self.revocations.find(wasm_sha256)
+    }
+
+    /// 看過任何撤銷。
+    pub fn has_revocations(&self) -> bool {
+        !self.revocations.is_empty()
     }
 
     // ── 安裝 ──
@@ -659,8 +694,19 @@ impl StoreHost {
         }
     }
 
+    /// 沒有取得的預覽圖：下次看到時再試一次。
+    fn retry_missing_previews(&mut self) {
+        let before = self.previews.len();
+        self.previews
+            .retain(|_, state| !matches!(state, Previews::Missing));
+        if self.previews.len() != before {
+            self.preview_round += 1;
+        }
+    }
+
     /// 離開社群區塊：停止還在下載的預覽圖並釋放記憶體（磁碟快取保留）。
     pub fn page_closed(&mut self) {
+        self.retry_missing_previews();
         for state in self.previews.values() {
             if let Previews::Loading(_, progress) = state {
                 progress.cancel();
@@ -714,4 +760,4 @@ fn fetch_package(
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

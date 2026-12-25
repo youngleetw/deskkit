@@ -142,8 +142,7 @@ pub(super) fn available_instance_keys(
         let Some(pkg) = registry.get(key.package()) else {
             continue;
         };
-        if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(pkg.id())
-        {
+        if pkg.source == PackageSource::UserInstalled && store_desk::loading_blocked(pkg.id()) {
             continue;
         }
         if !out.iter().any(|k| k == entry) {
@@ -2338,6 +2337,8 @@ fn unavailable_reason(
     let package = deskkit_common::package_of(key);
     if failed_to_load(notes, key) {
         Some(ui_copy::MANAGER_STACK_REASON_LOAD_FAILED)
+    } else if store_desk::blocked_reason(package).is_some() {
+        Some(ui_copy::MANAGER_STACK_REASON_DISABLED)
     } else if crash_recovery::safe_mode_blocks(package) {
         Some(ui_copy::MANAGER_STACK_REASON_PAUSED)
     } else if registry.get(package).is_none() {
@@ -2378,7 +2379,7 @@ pub(super) fn manager_stacks_update(
             .hash(&mut h);
             (
                 persisted.enabled_widgets.contains(key),
-                crash_recovery::safe_mode_blocks(package),
+                store_desk::loading_blocked(package),
                 failed_to_load(notes, key),
             )
                 .hash(&mut h);

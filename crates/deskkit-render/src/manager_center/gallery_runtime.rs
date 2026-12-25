@@ -472,7 +472,8 @@ pub fn manager_thumbnail_requests(
     ui.dpi_scale = dpi_scale.max(0.5);
     let palette = gallery_paint::thumb_palette(&ui);
     let global_font = (!ui.widget_font.is_empty()).then(|| ui.widget_font.clone());
-    let more = ui.available.iter().map(|more| &more.entry);
+    let more = ui.available.iter().chain(&ui.community.widgets);
+    let more = more.map(|more| &more.entry);
     ui.widgets
         .iter()
         .chain(more)
@@ -707,7 +708,29 @@ impl WindowRuntime<'_, '_> {
                 gallery_paint::toggle_others(&mut self.ui, &id);
                 false
             }
-            HitId::ShelfInstall(w) => self.install_from_more(w),
+            HitId::ShelfInstall(w) => match self.ui.community_widget(w) {
+                Some(widget) => {
+                    self.press_community_button(w, &widget);
+                    false
+                }
+                None => self.install_from_more(w),
+            },
+            HitId::CommunityConnect | HitId::CommunityRetry => {
+                if self
+                    .ui
+                    .community
+                    .card
+                    .as_ref()
+                    .is_none_or(|card| !card.busy)
+                {
+                    self.community_command(super::CommunityCommand::Connect);
+                }
+                false
+            }
+            HitId::CommunityLink(w, i) => {
+                self.open_community_link(w, i);
+                false
+            }
             HitId::ShelfFoldAll => {
                 gallery_paint::fold_all(&mut self.ui);
                 self.ui.animating = true;
@@ -2151,6 +2174,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         input.available = vec![super::super::ManagerAvailableWidget {
             entry,
             removed: true,
+            community: None,
         }];
         let mut ui = super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY);
         ui.entrance = super::super::SpringVal::new(1.0);
