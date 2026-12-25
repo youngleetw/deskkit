@@ -1497,7 +1497,7 @@ mod tests {
             [("3D".to_string(), 12.0), ("VideoDecode".to_string(), 0.0)]
         );
         let idle = [bucket("3D", None, true), bucket("Copy", None, false)];
-        assert!(list(&idle, false).is_empty());
+        assert_eq!(list(&idle, false), []);
     }
 
     /// 同一種有兩個引擎時看最忙的那個，同一個引擎才把各程式加起來；與工作管理員相同。
