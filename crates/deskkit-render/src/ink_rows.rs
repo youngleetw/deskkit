@@ -53,8 +53,44 @@ fn apart(a: &Box4, b: &Box4) -> f32 {
     -overlap(a[0], a[2], b[0], b[2])
 }
 
+/// 依上緣排好的範圍：找上下相近的項目時不必看整張卡片。
+struct ByTop<'a> {
+    bounds: &'a [Box4],
+    order: Vec<usize>,
+    tallest: f32,
+}
+
+impl<'a> ByTop<'a> {
+    fn new(bounds: &'a [Box4], members: impl Iterator<Item = usize>) -> Self {
+        let mut order: Vec<usize> = members.collect();
+        order.sort_by(|a, b| bounds[*a][1].total_cmp(&bounds[*b][1]));
+        let tallest = order
+            .iter()
+            .map(|at| bounds[*at][3] - bounds[*at][1])
+            .fold(0.0, f32::max);
+        Self {
+            bounds,
+            order,
+            tallest,
+        }
+    }
+
+    /// 可能與 `b` 上下重疊，或上緣在它下方 `more` 以內的項目（包含它自己）。
+    fn near(&self, b: &Box4, more: f32) -> &[usize] {
+        let first = self
+            .order
+            .partition_point(|at| self.bounds[*at][1] < b[1] - self.tallest);
+        let end = self
+            .order
+            .partition_point(|at| self.bounds[*at][1] <= b[3] + more);
+        &self.order[first..end.max(first)]
+    }
+}
+
 /// 每個項目屬於哪一段（從 0 起連續編號）；`alone` 的項目（圖形、按鈕）自成一段。
 pub(crate) fn merge(items: &[(Box4, bool)]) -> (Vec<usize>, usize) {
+    let bounds: Vec<Box4> = items.iter().map(|(bounds, _)| *bounds).collect();
+    let lines = ByTop::new(&bounds, (0..items.len()).filter(|at| !items[*at].1));
     let mut of = vec![usize::MAX; items.len()];
     let mut count = 0;
     for first in 0..items.len() {
@@ -67,11 +103,10 @@ pub(crate) fn merge(items: &[(Box4, bool)]) -> (Vec<usize>, usize) {
             if items[at].1 {
                 continue;
             }
-            for (other, (bounds, alone)) in items.iter().enumerate() {
+            for &other in lines.near(&bounds[at], 0.0) {
                 if of[other] == usize::MAX
-                    && !alone
-                    && level(&items[at].0, bounds)
-                    && apart(&items[at].0, bounds) <= TOGETHER
+                    && apart(&bounds[at], &bounds[other]) <= TOGETHER
+                    && level(&bounds[at], &bounds[other])
                 {
                     of[other] = count;
                     open.push(other);
@@ -100,17 +135,19 @@ impl Unit {
             (a[3] - a[1]).max(b[3] - b[1]),
             (a[3] - a[1]).min(b[3] - b[1]),
         );
-        let walled = walls
-            .iter()
-            .any(|w| w[0] >= first[2] - 1.0 && w[2] <= next[0] + 1.0 && same_line(first, w));
+        let walled = || {
+            walls
+                .iter()
+                .any(|w| w[0] >= first[2] - 1.0 && w[2] <= next[0] + 1.0 && same_line(first, w))
+        };
         // 大標題旁邊的好幾行小字不算同一行
-        !walled
-            && tall <= low * 2.0
+        tall <= low * 2.0
             && match self {
                 Self::Row => same_line(a, b) && apart(a, b) <= WIDE_ROW,
                 Self::Near => same_line(a, b) && apart(a, b) <= NEAR_ROW,
                 Self::Line => level(a, b) && apart(a, b) <= NEAR_ROW,
             }
+            && !walled()
     }
 
     const fn narrower(self) -> Option<Self> {
@@ -124,20 +161,22 @@ impl Unit {
 
 /// 把 `members` 分成幾群：群裡的每一段都經由相鄰的段落連在一起。
 fn groups(members: &[usize], bounds: &[Box4], walls: &[Box4], unit: Unit) -> Vec<Vec<usize>> {
-    let mut left = members.to_vec();
+    let lines = ByTop::new(bounds, members.iter().copied());
+    let mut taken = vec![false; bounds.len()];
     let mut out = Vec::new();
-    while let Some(first) = left.first().copied() {
-        left.remove(0);
-        let (mut group, mut next) = (vec![first], 0);
+    for first in members {
+        if std::mem::replace(&mut taken[*first], true) {
+            continue;
+        }
+        let (mut group, mut next) = (vec![*first], 0);
         while let Some(at) = group.get(next).copied() {
             next += 1;
-            left.retain(|other| {
-                let with = unit.holds(&bounds[at], &bounds[*other], walls);
-                if with {
-                    group.push(*other);
+            for &other in lines.near(&bounds[at], 0.0) {
+                if !taken[other] && unit.holds(&bounds[at], &bounds[other], walls) {
+                    taken[other] = true;
+                    group.push(other);
                 }
-                !with
-            });
+            }
         }
         out.push(group);
     }
@@ -187,24 +226,32 @@ fn row_pull(gap: f32) -> f32 {
 
 /// 彼此牽制的兩段與程度；`walls` 為直的分隔線，兩邊不算同一行。
 fn links(segments: &[Segment], walls: &[Box4]) -> Vec<(usize, usize, f32)> {
+    let bounds: Vec<Box4> = segments.iter().map(|s| s.bounds).collect();
+    let lines = ByTop::new(&bounds, 0..bounds.len());
+    // 再往下的一定太遠，不牽制
+    let reach = LINE_PULL.iter().map(|(most, _)| *most).fold(0.0, f32::max);
     let mut out = Vec::new();
-    for (at, a) in segments.iter().enumerate() {
-        let a = &a.bounds;
+    for (at, a) in bounds.iter().enumerate() {
         // 右邊最近的一段，以及正下方最近的幾段
         let mut right: Option<(f32, usize)> = None;
         let mut below: Vec<(f32, usize)> = Vec::new();
-        for (other, b) in segments.iter().enumerate() {
-            let b = &b.bounds;
+        for &other in lines.near(a, reach) {
+            let b = &bounds[other];
             if other == at {
                 continue;
             }
             if same_line(a, b) {
                 let after = b[0] > a[0] || (b[0] <= a[0] && a[0] <= b[0] && other > at);
                 let gap = apart(a, b);
-                let walled = walls
-                    .iter()
-                    .any(|w| w[0] >= a[2] - 1.0 && w[2] <= b[0] + 1.0 && same_line(a, w));
-                if after && !walled && right.is_none_or(|(best, _)| gap < best) {
+                let closer = right.is_none_or(|(best, before)| {
+                    gap < best || (gap <= best && best <= gap && other < before)
+                });
+                let walled = || {
+                    walls
+                        .iter()
+                        .any(|w| w[0] >= a[2] - 1.0 && w[2] <= b[0] + 1.0 && same_line(a, w))
+                };
+                if after && closer && !walled() {
                     right = Some((gap, other));
                 }
             } else if b[1] > a[1] && overlap(a[0], a[2], b[0], b[2]) > 0.0 {
@@ -252,79 +299,126 @@ pub(crate) fn choose(
 }
 
 /// 兩種顏色的最小切割：`costs` 為選白、選深的代價，`links` 兩端不同色時各加上牽制。
+///
+/// 選深墨字的是來源仍到得了的那一邊，與找到最大流量的順序無關，結果唯一。
 fn cut(costs: &[[f32; 2]], links: &[(usize, usize, f32)]) -> Vec<bool> {
     #[allow(clippy::cast_possible_truncation)]
     let units = |v: f32| (v.clamp(0.0, 100.0) * 1000.0).round() as i32;
+    let mut net = Net::new(costs.len() + 2);
     let (source, sink) = (costs.len(), costs.len() + 1);
-    // 殘餘網路：邊成對存放，`at ^ 1` 是反向邊
-    let mut edges: Vec<(usize, i32)> = Vec::new();
-    let mut from: Vec<Vec<usize>> = vec![Vec::new(); costs.len() + 2];
-    let mut add = |a: usize, b: usize, there: i32, back: i32| {
-        from[a].push(edges.len());
-        edges.push((b, there));
-        from[b].push(edges.len());
-        edges.push((a, back));
-    };
     for (at, [light, dark]) in costs.iter().enumerate() {
-        // 留在來源這一邊的選深墨字：切斷通往匯點的邊付深色的代價
-        add(source, at, units(*light), 0);
-        add(at, sink, units(*dark), 0);
+        // 留在來源這一邊的選深墨字：切斷通往匯點的邊付深色的代價。直接流過去的部分先扣掉
+        let (light, dark) = (units(*light), units(*dark));
+        let through = light.min(dark);
+        net.add(source, at, light - through, 0);
+        net.add(at, sink, dark - through, 0);
     }
     for (a, b, pull) in links {
-        add(*a, *b, units(*pull), units(*pull));
+        net.add(*a, *b, units(*pull), units(*pull));
     }
     loop {
-        let mut via: Vec<Option<usize>> = vec![None; from.len()];
-        let mut reached = vec![false; from.len()];
-        reached[source] = true;
+        let far = net.levels(source);
+        if far[sink] == u32::MAX {
+            return far[..costs.len()].iter().map(|d| *d != u32::MAX).collect();
+        }
+        net.fill(source, sink, &far);
+    }
+}
+
+/// 殘餘網路：邊成對存放，`at ^ 1` 是反向邊。
+struct Net {
+    edges: Vec<(usize, i32)>,
+    from: Vec<Vec<usize>>,
+}
+
+impl Net {
+    fn new(nodes: usize) -> Self {
+        Self {
+            edges: Vec::new(),
+            from: vec![Vec::new(); nodes],
+        }
+    }
+
+    fn add(&mut self, a: usize, b: usize, there: i32, back: i32) {
+        self.from[a].push(self.edges.len());
+        self.edges.push((b, there));
+        self.from[b].push(self.edges.len());
+        self.edges.push((a, back));
+    }
+
+    /// 每個節點離 `source` 幾條還有餘量的邊；到不了的為 `u32::MAX`。
+    fn levels(&self, source: usize) -> Vec<u32> {
+        let mut far = vec![u32::MAX; self.from.len()];
+        far[source] = 0;
         let mut queue = std::collections::VecDeque::from([source]);
         while let Some(at) = queue.pop_front() {
-            for edge in &from[at] {
-                let (to, left) = edges[*edge];
-                if left > 0 && !reached[to] {
-                    reached[to] = true;
-                    via[to] = Some(*edge);
+            for edge in &self.from[at] {
+                let (to, left) = self.edges[*edge];
+                if left > 0 && far[to] == u32::MAX {
+                    far[to] = far[at] + 1;
                     queue.push_back(to);
                 }
             }
         }
-        if !reached[sink] {
-            return reached[..costs.len()].to_vec();
-        }
-        let mut path = Vec::new();
-        let mut at = sink;
-        while let Some(edge) = via[at] {
-            path.push(edge);
-            at = edges[edge ^ 1].0;
-        }
-        let flow = path.iter().map(|edge| edges[*edge].1).min().unwrap_or(0);
-        if flow <= 0 {
-            return reached[..costs.len()].to_vec();
-        }
-        for edge in path {
-            edges[edge].1 -= flow;
-            edges[edge ^ 1].1 += flow;
+        far
+    }
+
+    /// 把同樣長度的最短路徑一次全部用滿；走不通的邊不再試。
+    fn fill(&mut self, source: usize, sink: usize, far: &[u32]) {
+        let mut tried = vec![0_usize; self.from.len()];
+        let mut path: Vec<usize> = Vec::new();
+        let mut at = source;
+        loop {
+            if at == sink {
+                let flow = path.iter().map(|e| self.edges[*e].1).min().unwrap_or(0);
+                for edge in &path {
+                    self.edges[*edge].1 -= flow;
+                    self.edges[*edge ^ 1].1 += flow;
+                }
+                // 從第一條用完的邊接著找
+                let full = path.iter().position(|e| self.edges[*e].1 <= 0).unwrap_or(0);
+                at = path.get(full).map_or(source, |e| self.edges[*e ^ 1].0);
+                path.truncate(full);
+            } else if let Some(edge) = self.from[at].get(tried[at]).copied() {
+                let (to, left) = self.edges[edge];
+                if left > 0 && far[to] == far[at].saturating_add(1) {
+                    path.push(edge);
+                    at = to;
+                } else {
+                    tried[at] += 1;
+                }
+            } else if let Some(edge) = path.pop() {
+                at = self.edges[edge ^ 1].0;
+                tried[at] += 1;
+            } else {
+                return;
+            }
         }
     }
 }
 
+/// 把 `pairs` 連在一起的項目併成一群，傳回每一項所屬那一群裡編號最小的一項。
+pub(crate) fn joined(count: usize, pairs: impl Iterator<Item = (usize, usize)>) -> Vec<usize> {
+    fn root(of: &mut [usize], mut at: usize) -> usize {
+        while of[at] != at {
+            of[at] = of[of[at]];
+            at = of[at];
+        }
+        at
+    }
+    let mut of: Vec<usize> = (0..count).collect();
+    for (a, b) in pairs {
+        let (a, b) = (root(&mut of, a), root(&mut of, b));
+        of[a.max(b)] = a.min(b);
+    }
+    (0..count).map(|at| root(&mut of, at)).collect()
+}
+
 /// 每一段屬於哪一片：同色而且彼此牽制的連在一起（同一片的字一樣濃）。
 pub(crate) fn patches(segments: &[Segment], walls: &[Box4], inks: &[bool]) -> Vec<usize> {
-    let mut of: Vec<usize> = (0..segments.len()).collect();
-    let pulled = links(segments, walls);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (a, b, _) in &pulled {
-            if inks[*a] == inks[*b] && of[*a] != of[*b] {
-                let least = of[*a].min(of[*b]);
-                of[*a] = least;
-                of[*b] = least;
-                changed = true;
-            }
-        }
-    }
-    of
+    let same = links(segments, walls).into_iter();
+    let same = same.filter(|(a, b, _)| inks[*a] == inks[*b]);
+    joined(segments.len(), same.map(|(a, b, _)| (a, b)))
 }
 
 #[cfg(test)]
@@ -458,6 +552,61 @@ mod tests {
         // 卡片已經有底色：不換
         assert_eq!(choose(&one(0.80, 0.20), &[], false, 1.5, None), [false]);
         assert_eq!(choose(&[], &[], true, 0.0, None), [] as [bool; 0]);
+    }
+
+    /// 依上緣縮小範圍後，與逐對比較全部項目的結果相同。
+    #[test]
+    fn looking_only_nearby_finds_the_same_links() {
+        let mut seed = 11_u32;
+        let mut next = |most: u16| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            f32::from(u16::try_from(seed >> 16 & 0x7fff).unwrap_or(0) % most)
+        };
+        for round in 0..40 {
+            let all: Vec<Segment> = (0..60)
+                .map(|_| {
+                    let tall = if next(9) < 1.0 { 90.0 } else { 6.0 + next(20) };
+                    seg(at(next(400), next(300), 8.0 + next(90), tall), 0.0, 0.0)
+                })
+                .collect();
+            let walls: Vec<Box4> = (0..round % 4)
+                .map(|_| at(next(400), next(200), 1.0, 40.0 + next(80)))
+                .collect();
+            let mut found = links(&all, &walls);
+            let mut expected = Vec::new();
+            for (i, a) in all.iter().enumerate() {
+                let a = &a.bounds;
+                let mut right: Option<(f32, usize)> = None;
+                let mut below = Vec::new();
+                for (k, b) in all.iter().enumerate().filter(|(k, _)| *k != i) {
+                    let b = &b.bounds;
+                    if same_line(a, b) {
+                        let after = b[0] > a[0] || (b[0] >= a[0] && k > i);
+                        let walled = walls
+                            .iter()
+                            .any(|w| w[0] >= a[2] - 1.0 && w[2] <= b[0] + 1.0 && same_line(a, w));
+                        let gap = apart(a, b);
+                        if after && !walled && right.is_none_or(|(best, _)| gap < best) {
+                            right = Some((gap, k));
+                        }
+                    } else if b[1] > a[1] && overlap(a[0], a[2], b[0], b[2]) > 0.0 {
+                        below.push(((b[1] - a[3]).max(0.0), k));
+                    }
+                }
+                expected.extend(right.map(|(gap, k)| (i, k, row_pull(gap))));
+                let nearest = below.iter().map(|(gap, _)| *gap).fold(f32::MAX, f32::min);
+                for (gap, k) in below.into_iter().filter(|(gap, _)| *gap <= nearest + 4.0) {
+                    let pull = LINE_PULL.iter().find(|(most, _)| gap <= *most);
+                    expected.extend(pull.map(|(_, pull)| (i, k, *pull)));
+                }
+            }
+            let order = |a: &(usize, usize, f32), b: &(usize, usize, f32)| {
+                (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2))
+            };
+            found.sort_by(order);
+            expected.sort_by(order);
+            assert_eq!(found, expected);
+        }
     }
 
     /// 與逐一列舉的最佳結果相同。

@@ -11,6 +11,7 @@ use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
 use super::{CardLook, card_heavier, card_tone};
 use crate::RenderPacket;
 use crate::glass::{self, TextShadow};
+use crate::icons::split_inline_icon;
 use crate::ink_rows::{self, Box4, Segment};
 use crate::layout::{DrawPrimitive, PrimitiveKind};
 use crate::theme::ThemePalette;
@@ -29,6 +30,8 @@ const ROW_GAP: f32 = 48.0;
 /// 圖形比文字容易辨認，選字色時算得比較輕；主要按鈕與開關有自己的底色，跟著同一行就好。
 const FIGURE_WEIGHT: f32 = 0.25;
 const FILLED_WEIGHT: f32 = 0.2;
+/// 一張卡片最多量這麼多倍的卡片面積（內容互相重疊時才會超過）；再多的不量，跟著相鄰的內容。
+const MOST_SEEN: f32 = 2.0;
 
 /// 上一次選的字色（`true` 為深墨字）與算好的配色。
 #[derive(Clone, Default)]
@@ -173,6 +176,22 @@ fn status_of(p: &DrawPrimitive) -> Option<usize> {
     }
 }
 
+/// 文字開頭表示方向或狀態的記號（▲▼、`[up]` 這類圖示）：只有它一定保留顏色。
+fn starts_with_mark(content: &str) -> bool {
+    let shown = content.strip_prefix("[center]").unwrap_or(content);
+    shown.trim_start().starts_with(['▲', '▼']) || split_inline_icon(content).0.is_some()
+}
+
+/// 開頭記號的範圍。
+fn mark(p: &DrawPrimitive, [left, top, right, bottom]: Box4) -> Option<Box4> {
+    match &p.kind {
+        PrimitiveKind::Text { content, size, .. } if starts_with_mark(content) => {
+            Some(glyphs([left, top, right.min(left + *size), bottom]))
+        }
+        _ => None,
+    }
+}
+
 /// 整塊可以點的範圍（`:cover`）。
 fn is_cover(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Button { icon, .. }
@@ -197,10 +216,11 @@ fn ring_rect(p: &DrawPrimitive) -> Option<Box4> {
     })
 }
 
-/// 次要（`1`）與第三層（`2`）文字，以及字級。
+/// 主要（`0`）、次要（`1`）與第三層（`2`）文字，以及字級。
 fn quiet_text(p: &DrawPrimitive) -> Option<(u32, f32)> {
     match &p.kind {
         PrimitiveKind::Text { color, size, .. } if is_text(p) => match color {
+            SemanticColor::Primary => Some((0, *size)),
             SemanticColor::Secondary => Some((1, *size)),
             SemanticColor::Tertiary => Some((2, *size)),
             _ => None,
@@ -346,7 +366,13 @@ fn decide(
             ]
         })
     };
+    let spent = std::cell::Cell::new(0.0_f32);
     let visit = |area: Box4, f: &mut dyn FnMut(ColorRgba, f32)| {
+        let size = (area[2] - area[0]).max(0.0) * (area[3] - area[1]).max(0.0);
+        spent.set(spent.get() + size / (packet.width_dip * packet.height_dip).max(1.0));
+        if spent.get() > MOST_SEEN {
+            return;
+        }
         if let (Some(rect), Some(wallpaper)) = (place(area), wallpaper) {
             wallpaper.grid().each(rect, f);
         }
@@ -426,10 +452,15 @@ fn decide(
             (Some(a), Some(b)) => Some(a.worse(b)),
             (a, b) => a.or(b),
         };
-        if let Some(status) = p.and_then(status_of) {
-            if let Some(seen) = under.status_seen(status) {
+        if let Some((p, status)) = p.and_then(|p| Some((p, status_of(p)?))) {
+            let mark = mark(p, *area).map(|area| {
+                glass::under(&look.toned, tone, |see| {
+                    visit(area, &mut |cell, size| see(cell, size));
+                })
+            });
+            if let Some(seen) = under.status_seen(status, mark.as_ref().unwrap_or(&under)) {
                 let slot = &mut own.statuses[status];
-                *slot = Some(slot.map_or(seen, |s| std::array::from_fn(|v| s[v].min(seen[v]))));
+                *slot = Some(slot.map_or(seen, |s| s.worse(seen)));
             }
         }
         unders.push(under);
@@ -512,7 +543,7 @@ fn decide(
             (palette.apply_sonoma_fade(packet.sonoma_fade), choice.dark)
         })
         .collect();
-    // 還是看不清楚的次要文字換成上一層的濃度
+    // 還是看不清楚的文字換成上一層的濃度；每一層都不夠時用不透明的字色
     let mut quiet: Vec<Quiet> = drawn
         .iter()
         .enumerate()
@@ -527,8 +558,9 @@ fn decide(
                 palette.text_tertiary,
                 palette.text_secondary,
                 palette.text_primary,
+                full(palette),
             ];
-            let tones = &chain[usize::from(level == 1)..];
+            let tones = &chain[2 - level as usize..];
             Quiet {
                 item,
                 segment: of[item],
@@ -543,19 +575,20 @@ fn decide(
     let mut of = of;
     for run in quiet.iter().filter(|run| run.steps > 0) {
         let (mut palette, dark) = looks[run.segment];
-        if run.level == 1 {
-            palette.text_secondary = palette.text_primary;
-        } else {
-            palette.text_tertiary = if run.steps == 1 {
-                palette.text_secondary
-            } else {
-                palette.text_primary
-            };
+        let tone = match 2 - run.level as usize + run.steps {
+            1 => palette.text_secondary,
+            2 => palette.text_primary,
+            _ => full(&palette),
+        };
+        match run.level {
+            0 => palette.text_primary = tone,
+            1 => palette.text_secondary = tone,
+            _ => palette.text_tertiary = tone,
         }
         // 濃度用完了，改用較細的字分出主次
         if let Some(place) = &mut palette.place {
             place.raised = u8::try_from(run.steps).unwrap_or(u8::MAX);
-            place.thin = run.level == 2;
+            place.thin = run.level == 2 && run.steps <= 2;
         }
         of[run.item] = looks.len();
         looks.push((palette, dark));
@@ -577,6 +610,12 @@ fn decide(
         shadows,
     };
     (looks, inks)
+}
+
+/// 主要文字的顏色，不透明；整張卡片淡化時仍照比例淡化。
+fn full(palette: &ThemePalette) -> ColorRgba {
+    let ink = palette.text_primary;
+    ColorRgba::new(ink.r, ink.g, ink.b, (ink.a / glass::PRIMARY_LEAST).min(1.0))
 }
 
 /// 字真正經過的高度：上下的行距不算。
@@ -666,18 +705,14 @@ fn step_together(runs: &mut [Quiet]) {
             || (down < 0.0 && (across <= ROW_GAP || (a.size == 0.0 && b.size == 0.0)))
             || (aligned && down <= LIST_GAP)
     };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for a in 0..runs.len() {
-            for b in 0..a {
-                if runs[a].steps != runs[b].steps && kin(&runs[a], &runs[b]) {
-                    let most = runs[a].steps.max(runs[b].steps);
-                    (runs[a].steps, runs[b].steps) = (most, most);
-                    changed = true;
-                }
-            }
-        }
+    let pairs = (0..runs.len()).flat_map(|a| (0..a).map(move |b| (a, b)));
+    let of = ink_rows::joined(runs.len(), pairs.filter(|(a, b)| kin(&runs[*a], &runs[*b])));
+    let mut most = vec![0; runs.len()];
+    for (run, group) in runs.iter().zip(&of) {
+        most[*group] = most[*group].max(run.steps);
+    }
+    for (run, group) in runs.iter_mut().zip(&of) {
+        run.steps = most[*group];
     }
 }
 
@@ -822,6 +857,98 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &digits));
         assert!(!Arc::ptr_eq(&digits, &moved) && !Arc::ptr_eq(&moved, &wider));
+    }
+
+    /// 量測用：一張卡片塞滿 512 個節點（小工具的上限）時重新選字色要多久。
+    #[test]
+    #[ignore = "量測用：時間依機器而定，以 --release 執行"]
+    fn crowded_card_cost() {
+        let file = std::path::Path::new(r"C:\Windows\Web\Wallpaper\ThemeB\img27.jpg");
+        if !file.is_file() {
+            return;
+        }
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper =
+            WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper");
+        let text = |i: u16, [x, y, width, height]: Box4, size: f32| {
+            let colors = [
+                SemanticColor::Primary,
+                SemanticColor::Secondary,
+                SemanticColor::Tertiary,
+                SemanticColor::Success,
+            ];
+            DrawPrimitive {
+                x,
+                y,
+                width,
+                height,
+                kind: PrimitiveKind::Text {
+                    content: "▲ 1.25%".to_owned(),
+                    size,
+                    weight: 400,
+                    color: colors[usize::from(i % 4)],
+                    tabular_nums: true,
+                    ellipsis: false,
+                },
+            }
+        };
+        let grid = |i: u16| {
+            let (column, line) = (f32::from(i % 8), f32::from(i / 8));
+            text(i, [10.0 + column * 84.0, 4.0 + line * 6.9, 60.0, 6.5], 6.0)
+        };
+        let spread = |i: u16| {
+            let (column, line) = (f32::from(i % 8), f32::from(i / 8));
+            text(i, [10.0 + column * 84.0, 4.0 + line * 6.9, 20.0, 6.5], 6.0)
+        };
+        let ladder = |i: u16| text(i, [10.0, f32::from(i) * 0.85, 60.0, 12.0], 11.0);
+        let line = |i: u16| text(i, [f32::from(i) * 1.3, 200.0, 60.0, 14.0], 11.0);
+        let pile = |i: u16| text(i, [4.0, 4.0, 676.0, 440.0], 300.0);
+        let walls = |i: u16| {
+            let mut p = grid(i);
+            if i % 2 == 0 {
+                p.kind = PrimitiveKind::Divider { vertical: true };
+                p.width = 1.0;
+            }
+            p
+        };
+        let cases: [(&str, &dyn Fn(u16) -> DrawPrimitive); 6] = [
+            ("八欄表格", &grid),
+            ("八欄分開", &spread),
+            ("一欄緊密", &ladder),
+            ("全在一行", &line),
+            ("全部重疊", &pile),
+            ("一半是分隔線", &walls),
+        ];
+        for (name, make) in cases {
+            for count in [64_u16, 512] {
+                let primitives: Vec<_> = (0..count).map(make).collect();
+                let mut times = Vec::new();
+                let mut held = InkMemory::default();
+                for step in 0..15 {
+                    let mut packet = RenderPacket::from_tree(
+                        684.0,
+                        448.0,
+                        1.0,
+                        ThemeMode::Dark,
+                        (300 + step * 7, 200 + step * 3),
+                        &row("", ""),
+                    );
+                    packet.tone.glass_pct = 0;
+                    let look = super::super::card_palette(&packet, Some(&wallpaper), held.card);
+                    let start = std::time::Instant::now();
+                    let found =
+                        block_looks(&packet, Some(&wallpaper), &look, &primitives, &mut held);
+                    times.push(start.elapsed());
+                    assert!(found.is_some());
+                }
+                times.sort_unstable();
+                println!(
+                    "BENCH {name} {count}：中位 {:?}，最久 {:?}",
+                    times[7], times[14]
+                );
+            }
+        }
     }
 
     /// 可以點的一列平時看起來和不能點的一樣：分段與每一項的字色都相同。
