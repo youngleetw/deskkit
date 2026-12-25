@@ -1009,10 +1009,10 @@ mod tests {
             assert!(tiles.iter().all(|o| modes.iter().any(|m| m.id == o.value)));
             assert_eq!(package_icon(family.package_id), modes[0].icon);
         }
-        assert_eq!(seen.len(), 26);
+        assert_eq!(seen.len(), 27);
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), 26, "每種內容的圖示都不同");
+        assert_eq!(seen.len(), 27, "每種內容的圖示都不同");
     }
 
     /// 桌面上三個系統監測（第 1、2 個同模式同尺寸），另有一個不在桌面上的。
