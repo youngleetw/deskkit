@@ -8,8 +8,8 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use deskkit_common::notify_policy::{
-    ALARM_RING_MS, ClickAction, LATE_GRACE_MS, MAX_BODY_CHARS, Notification, NotifyOutcome,
-    ScheduledNotification, Urgency, sanitize_text,
+    ALARM_RING_MS, ClickAction, LATE_GRACE_MS, Notification, NotifyOutcome, ScheduledNotification,
+    Urgency,
 };
 use deskkit_common::{AlarmButton, ui_copy};
 use deskkit_desktop::system_toast::{AlarmSound, ToastAlarm, ToastReply};
@@ -24,8 +24,6 @@ const DEFAULT_SNOOZE_MINUTES: u64 = 10;
 const GAME_CHECK_MS: u64 = 500;
 /// 遊戲結束後的通知在通知中心留多久。
 const HELD_NOTICE_SECS: u32 = 12 * 3_600;
-/// 遊戲結束後的通知最多列出幾個鬧鐘。
-const HELD_LISTED: usize = 3;
 
 /// 一個正在響的鬧鐘。
 #[derive(Debug, Clone)]
@@ -51,6 +49,13 @@ pub(super) struct AlarmDesk {
     held: Vec<ScheduledNotification>,
     /// 上次查詢遊戲的時間
     game_checked_ms: u64,
+}
+
+impl AlarmDesk {
+    /// 這些實例要重新拿到設定並排下一次。
+    pub(super) fn mark_changed(&mut self, keys: impl Iterator<Item = String>) {
+        self.changed.extend(keys);
+    }
 }
 
 impl NotifyCenter {
@@ -110,26 +115,11 @@ impl NotifyCenter {
             return;
         };
         let count = held.len().to_string();
-        let mut lines: Vec<String> = held
-            .iter()
-            .take(HELD_LISTED)
-            .map(|entry| {
-                let n = &entry.notification;
-                if n.body.is_empty() || n.body == ui_copy::ALARM_NO_LABEL {
-                    n.title.clone()
-                } else {
-                    format!("{} {}", n.title, n.body)
-                }
-            })
-            .collect();
-        if held.len() > HELD_LISTED {
-            lines.push(ui_copy::ALARM_HELD_MORE.replace("{count}", &count));
-        }
         self.outbox.push(Outgoing {
             instance_key: first.instance_key.clone(),
             notification: Notification {
                 title: ui_copy::ALARM_HELD_TITLE.replace("{count}", &count),
-                body: sanitize_text(&lines.join("；"), MAX_BODY_CHARS),
+                body: super::list_of(&held),
                 urgency: Urgency::Normal,
                 on_click: ClickAction::RevealWidget,
                 expires_after_secs: Some(HELD_NOTICE_SECS),
@@ -443,37 +433,6 @@ impl Notifier {
         self.hide_answered();
     }
 
-    /// 比對時區；變動時重排所有鬧鐘（包含收在堆疊裡、沒有載入的），回傳是否變動。
-    ///
-    /// 日光節約的下一次變動也在這裡更新，鬧鐘據此事先排好變動之後的時間。
-    pub(crate) fn sync_time_zone(
-        &mut self,
-        persisted: &PersistedLayout,
-        registry: &PackageRegistry,
-    ) -> bool {
-        let moved = deskkit_runtime::set_host_utc_offset_minutes(
-            deskkit_connect::local_utc_offset_minutes(),
-        );
-        let now_ms = crate::current_unix_ms();
-        let ahead = if moved || now_ms.abs_diff(self.zone_checked_ms) >= 6 * 3_600_000 {
-            self.zone_checked_ms = now_ms;
-            deskkit_runtime::set_host_next_utc_change(deskkit_connect::next_utc_offset_change(
-                now_ms,
-            ))
-        } else {
-            false
-        };
-        if moved || ahead {
-            let alarms = persisted.enabled_widgets.iter().filter(|key| {
-                registry
-                    .get(deskkit_common::package_of(key))
-                    .is_some_and(|p| p.manifest.rings_like_an_alarm())
-            });
-            self.center.lock().alarms.changed.extend(alarms.cloned());
-        }
-        moved
-    }
-
     /// 把新的結果交給小工具並讓它排下一次：桌面上的卡片、暫存的堆疊成員，或暫時載入沒有顯示的成員。
     pub(crate) fn push_alarm_results(&mut self, to: &mut AlarmTargets<'_>) {
         let (changed, rung) = {
@@ -543,6 +502,7 @@ mod tests {
                 expires_after_secs: Some(300),
             },
             alarm: true,
+            sealed: None,
         }
     }
 
@@ -568,6 +528,20 @@ mod tests {
             .into_iter()
             .map(|e| (e.id, e.outcome, e.at_ms))
             .collect()
+    }
+
+    /// 啟動穩定期內把系統時間往回調：不會等到時間追上為止，鬧鐘照樣準時響。
+    #[test]
+    fn a_clock_set_back_does_not_silence_alarms() {
+        let mut c = NotifyCenter::new(NotifyStore::default(), T0 + 7_200_000);
+        c.schedule_entry(alarm("a", T0), T0 - 60_000)
+            .expect("schedule");
+        // 調回兩小時：WM_TIMECHANGE 喚醒主迴圈時先看一次
+        assert!(!c.poll(T0 - 30_000));
+        let _ = c.take_save(u64::MAX);
+        assert_eq!(c.next_wake_ms(), Some(T0));
+        assert_eq!(ring(&mut c, T0, 1), 1);
+        assert_eq!(outcomes(&c)[0].1, NotifyOutcome::Fired);
     }
 
     #[test]
@@ -691,7 +665,7 @@ mod tests {
         let held = c.alarms.held.len();
         c.hold_during_games(|_| true, || false, T0 + 1_000);
         let out = c.take_outbox();
-        assert!(held > HELD_LISTED, "{held}");
+        assert!(held > super::super::LISTED_IN_ONE, "{held}");
         assert!(
             out[0]
                 .notification

@@ -335,6 +335,17 @@ fn sync_is_requested_only_with_a_source_and_when_it_changes() {
     assert!(!c.sync_due(TS + 7_200_000));
 }
 
+/// 系統時間往回調之後，最多再過一輪就會同步，不會停到時間追上為止。
+#[test]
+fn syncing_goes_on_after_the_clock_is_set_back() {
+    let mut c = Calendar::default();
+    assert!(c.configure(SOURCE));
+    assert!(!c.sync_due(TS));
+    let back = TS - 5 * 3_600_000;
+    assert!(!c.sync_due(back));
+    assert!(c.sync_due(back + 15 * 60_000));
+}
+
 #[test]
 fn calendar_actions_are_ignored_outside_calendar_mode() {
     for mode in ["clock", "countdown", "progress"] {

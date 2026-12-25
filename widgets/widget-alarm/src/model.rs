@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use deskkit_sdk::time::LocalDateTime;
+pub use deskkit_sdk::time::Zone;
 use deskkit_sdk::{ClickAction, Notification, NotifyEvent, NotifyOutcome, Urgency};
 
 /// 一張卡片最多幾個鬧鐘（宿主每個實例最多 8 個排程）。
@@ -118,39 +118,6 @@ pub fn parse_alarms(text: &str) -> Vec<Alarm> {
         }
     }
     alarms
-}
-
-/// 本機時區：目前的時差，以及接下來的一次變動（日光節約）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Zone {
-    /// 目前的時差（分鐘）
-    pub offset: i32,
-    /// 下一次變動：(時間 UNIX ms, 之後的時差)
-    pub next: Option<(u64, i32)>,
-}
-
-impl Zone {
-    /// 換成當地時間。
-    #[must_use]
-    pub fn local(&self, unix_ms: u64) -> LocalDateTime {
-        let offset = match self.next {
-            Some((change, after)) if unix_ms >= change => after,
-            _ => self.offset,
-        };
-        LocalDateTime::from_unix_ms(unix_ms, offset)
-    }
-
-    /// 當地第 `day` 天幾點幾分是什麼時候。春季跳過的時刻在變動的那一刻響，秋季重複的時刻取第一次。
-    #[must_use]
-    pub fn at(&self, day: i64, hour: u8, minute: u8) -> u64 {
-        let wall = day * 1_440 + i64::from(hour) * 60 + i64::from(minute);
-        let with = |offset: i32| u64::try_from(wall - i64::from(offset)).unwrap_or(0) * MINUTE_MS;
-        let before = with(self.offset);
-        match self.next {
-            Some((change, after)) if before >= change => with(after).max(change),
-            _ => before,
-        }
-    }
 }
 
 /// 一次預定的響鈴（同一分鐘的鬧鐘合成一次）。

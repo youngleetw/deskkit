@@ -13,6 +13,8 @@ use deskkit_sdk::{
     host_cancel_notification, host_kv_set, host_schedule_notification,
 };
 
+use deskkit_sdk::time::Zone;
+
 use super::mix;
 use crate::events::{EventRow, EventsState, SyncStatus};
 use crate::shared::{Env, MINUTE_MS};
@@ -34,6 +36,8 @@ struct Planned {
 pub(crate) struct EventReminders {
     /// 提前幾分鐘；`None` 為關閉
     lead: Option<u16>,
+    /// 下一次時差變動（日光節約）：之後的行程用變動後的時差換算
+    next_change: Option<(u64, i32)>,
     planned: Vec<Planned>,
     /// 最近一次寫進宿主 KV 的內容
     saved: String,
@@ -45,6 +49,10 @@ impl EventReminders {
             .iter()
             .find(|(key, _)| *key == value)
             .map(|(_, minutes)| *minutes);
+    }
+
+    pub(crate) const fn set_next_change(&mut self, next: Option<(u64, i32)>) {
+        self.next_change = next;
     }
 
     pub(crate) const fn is_on(&self) -> bool {
@@ -109,12 +117,21 @@ impl EventReminders {
         let Some(lead) = self.lead else {
             return Vec::new();
         };
+        let zone = Zone {
+            offset: env.offset_minutes,
+            next: self.next_change,
+        };
         let mut all: Vec<(Planned, Option<Notification>)> = events
             .rows()
             .iter()
             .filter_map(|row| {
                 let start = row.start?;
-                let starts_at = local_ms(row.day, start, env.offset_minutes)?;
+                let (hour, minute) = (start / 60, start % 60);
+                let starts_at = zone.at(
+                    row.day,
+                    u8::try_from(hour).ok()?,
+                    u8::try_from(minute).ok()?,
+                );
                 let at_ms = starts_at.checked_sub(u64::from(lead) * MINUTE_MS)?;
                 (at_ms > env.now_ms).then(|| {
                     let id = event_id(row, start);
@@ -138,12 +155,6 @@ impl EventReminders {
             self.saved = state;
         }
     }
-}
-
-/// 本地日期與分鐘換算成 UNIX 毫秒。
-fn local_ms(day: i64, minute: u16, offset_minutes: i32) -> Option<u64> {
-    let minutes = day * 1_440 + i64::from(minute) - i64::from(offset_minutes);
-    u64::try_from(minutes).ok()?.checked_mul(MINUTE_MS)
 }
 
 /// 同一場行程在每張卡片上都是同一個 id：不含來源，兩個帳號都有的行程也只提醒一次。
@@ -324,6 +335,29 @@ mod tests {
         assert_eq!(event_id(&row("g"), 840), event_id(&row("m"), 840));
         assert_ne!(event_id(&row("g"), 840), event_id(&row("g"), 841));
         assert!(event_id(&row("g"), 840).starts_with(SHARED_ID_PREFIX));
+    }
+
+    /// 日光節約開始後的行程用變動後的時差換算，不會晚一小時提醒。
+    #[test]
+    fn events_after_a_daylight_saving_switch_use_the_later_offset() {
+        // 12/10 01:00 UTC 起由 +60 變成 +120
+        let change = NOW + 24 * HOUR;
+        let mut r = on("10");
+        r.set_next_change(Some((change, 120)));
+        r.sync(
+            &events("ok", ";ev=20261209|1400||g|之前|;ev=20261210|1400||g|之後|"),
+            Env {
+                now_ms: NOW,
+                offset_minutes: 60,
+            },
+        );
+        let at: Vec<u64> = scheduled(&take_notify_calls())
+            .iter()
+            .map(|c| c.0)
+            .collect();
+        let lead = 10 * MINUTE_MS;
+        // NOW 是 01:00 UTC：之前 13:00 UTC、之後 12:00 UTC
+        assert_eq!(at, [NOW + 12 * HOUR - lead, change + 11 * HOUR - lead]);
     }
 
     /// 提醒時間以絕對時刻送給宿主：時區改變後同一場行程重新換算。

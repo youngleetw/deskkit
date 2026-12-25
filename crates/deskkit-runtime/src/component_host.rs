@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -71,10 +71,21 @@ pub(crate) const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
 /// 下一次時差變動的 `(時間 UNIX ms, 之後的偏移分鐘)`；沒有時為 `None`。只交給鬧鐘。
 static HOST_NEXT_UTC_CHANGE: Mutex<Option<(u64, i32)>> = Mutex::new(None);
 
-/// 下一次時差變動附加於設定字串的鍵名（`時間 ms;之後的偏移分鐘`；只給鬧鐘類小工具）。
+/// 下一次時差變動附加於設定字串的鍵名（`時間 ms;之後的偏移分鐘`；只給能預約通知的小工具）。
 const HOST_TZ_NEXT_CONFIG_KEY: &str = "host_tz_next";
 
-/// 更新下一次時差變動；回傳是否與先前不同。鬧鐘據此事先排好日光節約前後的時間，不必等到當天醒來。
+/// 系統時間被調整的累計量（毫秒），自程式啟動起算。
+static HOST_CLOCK_STEP_MS: AtomicI64 = AtomicI64::new(0);
+
+/// 系統時間調整累計量附加於設定字串的鍵名（沒有調整過時不附加；見 `deskkit_sdk::time`）。
+const HOST_CLOCK_STEP_CONFIG_KEY: &str = "host_clock_step_ms";
+
+/// 記下系統時間被調整了多少（往前為正、往回為負；不含睡眠經過的時間）。
+pub fn add_host_clock_step_ms(step_ms: i64) {
+    HOST_CLOCK_STEP_MS.fetch_add(step_ms, Ordering::Relaxed);
+}
+
+/// 更新下一次時差變動；回傳是否與先前不同。鬧鐘與行程提醒據此事先排好日光節約前後的時間，不必等到當天醒來。
 pub fn set_host_next_utc_change(next: Option<(u64, i32)>) -> bool {
     let mut current = HOST_NEXT_UTC_CHANGE
         .lock()
@@ -1367,7 +1378,7 @@ impl SandboxedComponentWidget {
 
     /// 傳給小工具的設定字串：去掉 `host_only` 的欄位，末尾附加宿主狀態，
     /// 宣告 `[refresh] local_time = true` 時再附加本機時區偏移；
-    /// 鬧鐘類另外附加下一次時差變動與宿主記下的通知結果。
+    /// 能預約通知的另外附加下一次時差變動與系統時間的調整量，鬧鐘類再附加宿主記下的通知結果。
     fn with_host_context<'a>(&self, config: &'a str) -> Cow<'a, str> {
         let config = without_host_only(&self.manifest, config);
         let offset = self.manifest.refresh.local_time.then(|| {
@@ -1384,21 +1395,25 @@ impl SandboxedComponentWidget {
             }
             out.push_str(line);
         }
-        if offset.is_some() && self.manifest.rings_like_an_alarm() {
+        if offset.is_some() && self.manifest.permissions.notifications {
             let next = *HOST_NEXT_UTC_CHANGE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let next = next.map_or_else(String::new, |(at, after)| format!("{at};{after}"));
+            let _ = write!(out, "\n{HOST_TZ_NEXT_CONFIG_KEY}={next}");
+            let step = HOST_CLOCK_STEP_MS.load(Ordering::Relaxed);
+            if step != 0 {
+                let _ = write!(out, "\n{HOST_CLOCK_STEP_CONFIG_KEY}={step}");
+            }
+        }
+        if offset.is_some() && self.manifest.rings_like_an_alarm() {
             let state = self.store.data();
             let events = state
                 .notify_sink
                 .as_ref()
                 .and_then(|sink| sink.events(&state.instance_key))
                 .unwrap_or_default();
-            let _ = write!(
-                out,
-                "\n{HOST_TZ_NEXT_CONFIG_KEY}={next}\n{NOTIFY_EVENTS_CONFIG_KEY}={events}"
-            );
+            let _ = write!(out, "\n{NOTIFY_EVENTS_CONFIG_KEY}={events}");
         }
         Cow::Owned(out)
     }

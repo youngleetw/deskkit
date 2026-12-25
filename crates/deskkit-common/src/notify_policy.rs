@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::widget_config::ConfigSecretCipher;
+
 /// 標題最多字數（Unicode 純量值）。
 pub const MAX_TITLE_CHARS: usize = 64;
 /// 內文最多字數（Unicode 純量值）。
@@ -61,6 +63,8 @@ pub const SCHEDULE_CHANGE_BURST: u32 = 20;
 pub const SCHEDULE_CHANGE_REFILL_MS: u64 = 15_000;
 /// 全部小工具合計每分鐘的上限。
 pub const GLOBAL_PER_MINUTE: usize = 6;
+/// 共用的提醒超出頻率上限時，多久後再試一次。
+pub const RETRY_MS: u64 = 60_000;
 /// 相同標題與內文不重複送出的時間。
 pub const DEDUPE_MS: u64 = 60_000;
 
@@ -482,9 +486,28 @@ pub struct ScheduledNotification {
     /// 以鬧鐘的方式響（manifest `[notifications] style = "alarm"`）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alarm: bool,
+    /// 檔案裡加密的標題與內文（見 [`NotifyStore::sealed`]）；記憶體中一律為 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
 }
 
 impl ScheduledNotification {
+    /// 是否由同一小工具的所有副本共用、只送一次（見 [`SHARED_ID_PREFIX`]）。
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        !self.alarm && self.id.starts_with(SHARED_ID_PREFIX)
+    }
+
+    /// 晚一點再試（超出頻率上限時）；過期的時間不變，到時已經沒有意義的回傳 `None`。
+    #[must_use]
+    pub fn postponed(mut self, now_ms: u64) -> Option<Self> {
+        let deadline = self.at_ms.saturating_add(self.notification.expires_ms());
+        self.at_ms = now_ms.saturating_add(RETRY_MS);
+        let left = deadline.checked_sub(self.at_ms)? / 1_000;
+        self.notification.expires_after_secs = Some(u32::try_from(left).ok()?);
+        (left > 0).then_some(self)
+    }
+
     /// 所屬的套件 ID。
     #[must_use]
     pub fn widget_id(&self) -> &str {
@@ -493,7 +516,7 @@ impl ScheduledNotification {
 
     /// 所有副本共用的鍵；不是共用 id 時為 `None`。
     fn shared_key(&self) -> Option<String> {
-        (!self.alarm && self.id.starts_with(SHARED_ID_PREFIX))
+        self.is_shared()
             .then(|| format!("{}|{}", self.widget_id(), self.id))
     }
 }
@@ -632,7 +655,7 @@ impl NotifySchedule {
     }
 
     /// 取出已到期的排程：逾時太久的丟掉；晚了超過 [`LATE_GRACE_MS`] 的補發，同一小工具只留最新一則
-    /// （睡眠醒來或重新啟動時不連發一串）。準時到期的與鬧鐘照常全部送出。
+    /// （睡眠醒來或重新啟動時不連發一串）。準時到期的、鬧鐘與共用的提醒（由宿主合成一則）照常全部送出。
     pub fn take_due(&mut self, now_ms: u64) -> DueNotifications {
         let mut due = DueNotifications::default();
         let mut late: Vec<ScheduledNotification> = Vec::new();
@@ -650,7 +673,7 @@ impl NotifySchedule {
                 } else {
                     due.expired += 1;
                 }
-            } else if lateness > LATE_GRACE_MS && !entry.alarm {
+            } else if lateness > LATE_GRACE_MS && !entry.alarm && !entry.is_shared() {
                 late.push(entry);
             } else {
                 due.fire.push(entry);
@@ -660,7 +683,11 @@ impl NotifySchedule {
         late.sort_by_key(|a| std::cmp::Reverse(a.at_ms));
         for entry in late {
             let widget = entry.widget_id().to_string();
-            if due.fire.iter().any(|f| !f.alarm && f.widget_id() == widget) {
+            if due
+                .fire
+                .iter()
+                .any(|f| !f.alarm && !f.is_shared() && f.widget_id() == widget)
+            {
                 due.coalesced += 1;
             } else {
                 due.fire.push(entry);
@@ -826,6 +853,44 @@ impl NotifyStore {
         (store, StoreLoad::Recovered)
     }
 
+    /// 要寫入檔案的版本：排程的標題與內文（行程名稱、地點、鬧鐘標籤）改以 `cipher` 加密保存，
+    /// 時間、id 與開關維持可讀。無法加密時不寫出文字。
+    #[must_use]
+    pub fn sealed(&self, cipher: &dyn ConfigSecretCipher) -> Self {
+        let mut store = self.clone();
+        for entry in &mut store.scheduled {
+            let n = &mut entry.notification;
+            // 清理過的文字不含換行
+            let text = format!("{}\n{}", n.title, n.body);
+            entry.sealed = cipher.protect(&text).ok();
+            n.title.clear();
+            n.body.clear();
+        }
+        store
+    }
+
+    /// 還原 [`Self::sealed`] 的文字；解不開時以 `fallback` 為標題照樣提醒。回傳檔案裡是否有未加密的文字
+    /// （舊版寫的，呼叫端應寫回）。
+    pub fn unseal(&mut self, cipher: &dyn ConfigSecretCipher, fallback: &str) -> bool {
+        let mut plain = false;
+        for entry in &mut self.scheduled {
+            let n = &mut entry.notification;
+            let sealed = entry.sealed.take();
+            if !n.title.is_empty() {
+                plain = true;
+                continue;
+            }
+            let text = sealed.and_then(|s| cipher.unprotect(&s));
+            let (title, body) = text
+                .as_deref()
+                .and_then(|t| t.split_once('\n'))
+                .unwrap_or((fallback, ""));
+            n.title = title.to_string();
+            n.body = body.to_string();
+        }
+        plain
+    }
+
     /// 序列化為檔案內容。
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -866,6 +931,7 @@ mod tests {
             at_ms,
             notification: note(id),
             alarm: false,
+            sealed: None,
         }
     }
 
@@ -952,6 +1018,27 @@ mod tests {
     }
 
     const T0: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn a_postponed_reminder_keeps_its_deadline() {
+        let mut entry = scheduled("k", "shared:e", T0);
+        entry.notification.expires_after_secs = Some(100);
+        let once = entry.postponed(T0 + 5_000).expect("still useful");
+        assert_eq!(once.at_ms, T0 + 65_000);
+        assert_eq!(once.notification.expires_after_secs, Some(35));
+        assert_eq!(once.postponed(T0 + 65_000), None);
+    }
+
+    #[test]
+    fn shared_reminders_are_all_kept_after_a_sleep() {
+        let mut s = NotifySchedule::default();
+        for i in 0..4 {
+            s.upsert(scheduled("k", &format!("shared:{i}"), T0), 0)
+                .expect("room");
+        }
+        s.upsert(scheduled("k", "day", T0), 0).expect("room");
+        assert_eq!(s.take_due(T0 + 120_000).fire.len(), 5);
+    }
 
     #[test]
     fn sanitizing_strips_controls_and_bidi_overrides_and_limits_length() {

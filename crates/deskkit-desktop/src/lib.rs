@@ -92,7 +92,7 @@ pub use occlusion::{
 pub use runtime_loop::{
     ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, foreground_event_count,
     pump_pending_messages, register_ui_thread, spawn_waking_relay, ui_vsync_count, ui_wait_counts,
-    wait_for_dwm_vsync, wait_for_ui_event, wake_ui_thread,
+    uptime_ms, wait_for_dwm_vsync, wait_for_ui_event, wake_ui_thread,
 };
 pub use single_instance::{
     InstanceClaim, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, claim_single_instance,

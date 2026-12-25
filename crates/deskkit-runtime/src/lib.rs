@@ -24,7 +24,8 @@ pub use call_budget::{RenderOutputStats, render_output_stats};
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, SandboxedComponentWidget,
-    WasmComponentHost, set_host_next_utc_change, set_host_utc_offset_minutes,
+    WasmComponentHost, add_host_clock_step_ms, set_host_next_utc_change,
+    set_host_utc_offset_minutes,
 };
 use isolation::{
     DEFAULT_MAX_HTTP_BYTES_PER_WINDOW, DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW,

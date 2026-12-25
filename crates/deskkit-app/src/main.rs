@@ -3168,7 +3168,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut last_suspended = false;
     let mut global_pause = query_fullscreen_pause_state();
     let mut spin_guard = wake_plan::SpinGuard::default();
-    let mut last_tz_check = Instant::now();
     // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
     let mut open_manager_on_start =
         opts.open_manager || (is_first_run && opts.duration_secs.is_none() && !opts.benchmark);
@@ -3422,23 +3421,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
         }
 
-        // 時區或日光節約變動時，重新推送設定給需要本機時間的小工具
-        // 任何喚醒時最多每秒比對一次（兩個無配置的系統呼叫），另有每 15 分鐘的期限；暫停中沒有期限，
-        // 但被其他事情喚醒時照樣比對：看不到卡片時鬧鐘仍要在正確的時間響
-        if last_tz_check.elapsed() >= Duration::from_secs(1) {
-            last_tz_check = Instant::now();
-            if notifier.sync_time_zone(&persisted, &registry) {
-                for w in widgets
-                    .iter_mut()
-                    .filter(|w| w.pkg.manifest.refresh.local_time)
-                {
-                    let kv = serialize_config_kv(&w.config_values);
-                    let _ = w.sandbox.on_config_changed(&kv);
-                    w.next_wakeup_due_ms = 0;
-                    w.dirty = true;
-                }
-            }
-        }
+        // 時區、日光節約或系統時間變動時，重新推送設定給需要本機時間的小工具（暫停中被喚醒時照樣比對：
+        // 看不到卡片時鬧鐘仍要在正確的時間響）
+        notifier.sync_clock(&mut widgets, &persisted, &registry);
 
         // 穩定執行滿 5 分鐘（離開安全模式後為 10 分鐘觀察期）：連續意外結束次數歸零（`FP-18`）
         if tracks_session && crash_recovery::stable_due().is_some_and(|due| Instant::now() >= due) {
@@ -3730,6 +3715,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::DesktopTick => {
                                     manager_cover::update(&mut widgets, manager_covers, peeking);
+                                    // 在推進小工具與送出通知之前
+                                    notifier.sync_clock(&mut widgets, &persisted, &registry);
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
                                         w.sandbox.flush_storage_if_due();

@@ -369,3 +369,45 @@ fn icon_buttons_have_spoken_names() {
         }
     }
 }
+
+/// 系統時間往前或往回調一小時：剩餘時間、已走的時間與提醒都不受影響。
+#[test]
+fn a_changed_system_clock_does_not_change_running_timers() {
+    for step in [3_600_000_i64, -3_600_000] {
+        let moved = |ms: u64| ms.saturating_add_signed(step);
+        for config in [COUNTDOWN, POMODORO, STOPWATCH] {
+            let mut w = widget(config);
+            w.on_wakeup(NOW);
+            assert_eq!(w.on_action("start_pause"), config != STOPWATCH, "{config}");
+            w.on_wakeup(NOW);
+            w.on_wakeup(NOW + 10_000);
+            let left = (w.countdown.remaining_secs(), w.pomodoro.remaining_secs());
+            let _ = take_notify_calls();
+            let pushed = format!("{config}\nhost_clock_step_ms={step}");
+            assert!(w.on_config_changed(&pushed).is_ok());
+            w.on_wakeup(moved(NOW + 10_000));
+            assert_eq!(
+                (w.countdown.remaining_secs(), w.pomodoro.remaining_secs()),
+                left,
+                "{config}"
+            );
+            if config == STOPWATCH {
+                assert_eq!(w.stopwatch.elapsed_ms(), 10_000);
+                continue;
+            }
+            let secs = if config == COUNTDOWN { left.0 } else { left.1 };
+            let end = moved(NOW + 10_000) + u64::from(secs) * 1_000;
+            assert!(
+                take_notify_calls()
+                    .iter()
+                    .any(|c| matches!(c, NotifyCall::Schedule { at_ms, .. } if *at_ms == end)),
+                "{config}"
+            );
+            // 同一個累計量再推送一次：不會重複移動
+            assert!(w.on_config_changed(&pushed).is_ok());
+            w.on_wakeup(moved(NOW + 11_000));
+            let now = (w.countdown.remaining_secs(), w.pomodoro.remaining_secs());
+            assert_eq!(now.0 + now.1 + 1, left.0 + left.1);
+        }
+    }
+}
