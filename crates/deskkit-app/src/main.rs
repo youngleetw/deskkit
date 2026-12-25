@@ -3056,7 +3056,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 匯入「取代目前的桌面」或其復原改了全域外觀：重新套用主題與淡化設定
     let mut scenes_appearance = false;
 
-    // 先完成首幀繪製與單次全域 Commit()，再啟動背景遙測執行緒
+    // 卡片載入後就在背景開始讀取：第一次讀取較久，和首幀繪製同時進行，卡片才能早一點有數字
+    let mut worker = spawn_telemetry_worker_for_widgets(
+        &widgets,
+        persisted.update_rate,
+        shared_settings::policy(&persisted),
+    );
+
     let fonts_root = fonts_root_for(&configs_dir);
     // 清理上次管理中心關閉或異常終止前尚未清理的暫存移除字型檔（B5）
     deskkit_common::purge_staged_removed_fonts(&fonts_root);
@@ -3109,11 +3115,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
 
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
-    let mut worker = spawn_telemetry_worker_for_widgets(
-        &widgets,
-        persisted.update_rate,
-        shared_settings::policy(&persisted),
-    );
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();
@@ -5603,7 +5604,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         hidden_all,
                         held: None,
                     },
-                    &worker.latest_snapshot(),
+                    &worker.latest_readings(),
                     &configs_dir,
                     &weather_tx,
                 );
@@ -12173,7 +12174,7 @@ fn rebuild_widgets_for_specs(
     sync_all_widget_exclusions(widgets, desktop_icons);
     sync_telemetry_worker(worker, widgets);
     let ts_now = current_unix_ms();
-    let snap = worker.latest_snapshot();
+    let (snap, performance) = worker.latest_readings();
     // 只有新建立的小工具需要首幀喚醒與遙測（`FP-14`：每次點擊不再呼叫全部小工具）；
     // 還沒有任何遙測時不推送空快照
     for (i, w) in widgets.iter_mut().enumerate() {
@@ -12182,7 +12183,7 @@ fn rebuild_widgets_for_specs(
                 let _ = w.sandbox.on_wakeup(ts_now);
             }
             if snap.timestamp_ms != 0 {
-                let _ = w.sandbox.on_telemetry(&snap);
+                let _ = w.sandbox.on_telemetry_with_performance(&snap, &performance);
             }
         }
         let init_actions = w.sandbox.take_host_actions();
@@ -12413,12 +12414,12 @@ fn activate_new_widgets(
     widgets: &mut [ActiveWidget],
     first_new: usize,
     showing: Showing<'_>,
-    snapshot: &MaskedTelemetryBatch,
+    readings: &(MaskedTelemetryBatch, deskkit_common::PerformanceBatch),
     configs_dir: &Path,
     weather_tx: &mpsc::Sender<LiveUpdate>,
 ) {
     for w in widgets.iter_mut().skip(first_new) {
-        activate_widget(w, showing, snapshot, configs_dir, weather_tx);
+        activate_widget(w, showing, readings, configs_dir, weather_tx);
     }
 }
 
@@ -12426,7 +12427,7 @@ fn activate_new_widgets(
 fn activate_widget(
     w: &mut ActiveWidget,
     showing: Showing<'_>,
-    snapshot: &MaskedTelemetryBatch,
+    readings: &(MaskedTelemetryBatch, deskkit_common::PerformanceBatch),
     configs_dir: &Path,
     weather_tx: &mpsc::Sender<LiveUpdate>,
 ) {
@@ -12434,7 +12435,9 @@ fn activate_widget(
     if w.uses_wakeup_timer() {
         let _ = w.sandbox.on_wakeup(current_unix_ms());
     }
-    let _ = w.sandbox.on_telemetry(snapshot);
+    let _ = w
+        .sandbox
+        .on_telemetry_with_performance(&readings.0, &readings.1);
     let init_actions = w.sandbox.take_host_actions();
     if !init_actions.is_empty() {
         let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));

@@ -186,6 +186,8 @@ impl ChannelSet {
     }
 }
 
+/// 差值類的讀數，兩次取樣至少隔這麼久才準。
+pub const SECOND_SAMPLE_MS: u64 = 500;
 /// 只為了背景工作（低電量通知）需要的頻道多久讀一次。
 pub const BACKGROUND_INTERVAL_MS: u64 = 5 * 60 * 1_000;
 /// 背景讀取無線電量之後多久取回結果：詢問裝置與收聽廣播需要幾秒。
@@ -610,9 +612,26 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         for (channel, sampler) in samplers {
             if self.channel_due(channel, timestamp_ms) {
                 sampler(&mut self.provider, &mut self.latest_performance);
-                self.mark(channel, timestamp_ms);
+                // 行程的處理器排行要兩次取樣才算得出來：第一次之後不等完整的間隔，下一拍就再讀
+                let early = channel == TelemetryChannel::ProcessTop && self.awaits_cpu_ranking();
+                let lead = if early {
+                    channel
+                        .default_min_interval_ms()
+                        .saturating_sub(SECOND_SAMPLE_MS)
+                } else {
+                    0
+                };
+                self.mark(channel, timestamp_ms.saturating_sub(lead));
             }
         }
+    }
+
+    /// 已經有行程清單，但還沒有處理器排行。
+    fn awaits_cpu_ranking(&self) -> bool {
+        self.latest_performance
+            .processes
+            .as_ref()
+            .is_some_and(|p| p.top_cpu.is_empty() && !p.top_memory.is_empty())
     }
 
     /// 取得最近一次採集之進階效能批次（未遮罩；跨沙盒邊界前由執行期依 Manifest 遮罩）。
@@ -753,6 +772,49 @@ mod tests {
             self.processes += 1;
             perf.processes = Some(deskkit_common::ProcessSnapshot::default());
         }
+    }
+
+    /// 第一次讀取只有記憶體排行：下一拍就讀第二次，之後回到原本的間隔。
+    #[test]
+    fn the_first_cpu_ranking_does_not_wait_for_a_full_interval() {
+        #[derive(Default)]
+        struct Processes(Vec<u64>, u64);
+        impl TelemetryProvider for Processes {
+            fn sample_cpu(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_memory(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_network(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_battery(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_disk(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_audio(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_system(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_processes(&mut self, perf: &mut PerformanceBatch) {
+                self.0.push(self.1);
+                let list = vec![deskkit_common::ProcessSample {
+                    name: "app".to_string(),
+                    instances: 1,
+                    cpu_pct: 1.0,
+                    memory_bytes: 1,
+                }];
+                perf.processes = Some(deskkit_common::ProcessSnapshot {
+                    top_cpu: if self.0.len() > 1 {
+                        list.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    top_memory: list,
+                    ..deskkit_common::ProcessSnapshot::default()
+                });
+            }
+        }
+        let mut hub = TelemetryHub::new(Processes::default());
+        hub.subscribe(TelemetryChannel::ProcessTop);
+        hub.provider.1 = 10_300;
+        hub.tick_between(10_300);
+        for now in (10_500..=16_000).step_by(500) {
+            hub.provider.1 = now;
+            hub.tick(now);
+        }
+        assert_eq!(hub.provider.0, [10_300, 11_000, 13_000, 15_000]);
     }
 
     #[test]

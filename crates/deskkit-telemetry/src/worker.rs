@@ -669,6 +669,13 @@ impl TelemetryWorker {
             .unwrap_or_default()
     }
 
+    /// 目前的快照與效能細項：剛建立的卡片用它畫第一個畫面，不必等下一拍。
+    #[must_use]
+    pub fn latest_readings(&self) -> (MaskedTelemetryBatch, PerformanceBatch) {
+        // 工作執行緒先寫效能細項再寫快照：照相反的順序讀，細項不會比快照舊
+        (self.latest_snapshot(), self.latest_performance_snapshot())
+    }
+
     /// 時間戳與 `seen` 不同時取出快照，以及上次取出以來讀過的頻道；`seen` 為 0 時視為全部。
     #[must_use]
     pub fn take_snapshot(&self, seen: u64) -> Option<(MaskedTelemetryBatch, ChannelSet)> {

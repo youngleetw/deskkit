@@ -27,7 +27,7 @@ pub use collectors::{
 /// 使用者對無線電量採集的選擇。
 pub use deskkit_battery::Policy as WirelessPolicy;
 pub use deskkit_common::RingBuffer;
-pub use hub::{ChannelSet, TelemetryChannel, TelemetryHub, TelemetryProvider};
+pub use hub::{ChannelSet, SECOND_SAMPLE_MS, TelemetryChannel, TelemetryHub, TelemetryProvider};
 pub use media_smtc::{MediaControlCommand, control_media_playback};
 pub use media_watch::send_media_command;
 pub use weather_client::{DailyForecastItem, WeatherLiveState, fetch_live_weather_state};
