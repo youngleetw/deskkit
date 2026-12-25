@@ -100,6 +100,8 @@ pub struct ManagerAccountStatus {
     pub local: bool,
     /// 保存了瀏覽器登入（從官方程式讀取時可以改回去）
     pub signed_in: bool,
+    /// 還沒存回帳號的修改有幾項：登出會捨棄它們
+    pub unsaved: usize,
 }
 
 /// 可以不登入、改從這台電腦上的官方程式讀取的服務。
@@ -111,8 +113,6 @@ pub struct ManagerLocalSource {
     pub program: String,
     /// 這台電腦上找得到
     pub found: bool,
-    /// 還沒存回帳號的修改有幾項：登出會捨棄它們
-    pub unsaved: usize,
 }
 
 /// 一個實例可以登入的服務。
@@ -2365,6 +2365,7 @@ pub(super) fn hit_key(w_idx: usize, hit: &AccountHit) -> String {
         AccountHit::SignIn(id) => format!("{id}:signin"),
         AccountHit::Cancel(id) => format!("{id}:cancel"),
         AccountHit::Reopen(id) => format!("{id}:reopen"),
+        AccountHit::UseLocal(id) => format!("{id}:use-local"),
         AccountHit::CopyCode(id) => format!("{id}:copy"),
         AccountHit::FeedField => "feed:field".to_string(),
         AccountHit::FeedAdd => "feed:add".to_string(),
@@ -2414,6 +2415,17 @@ pub(super) fn describe(
                 .service(id)?
                 .name;
             button(format!("{REOPEN_LABEL} {name}"), "再開啟一次瀏覽器")
+        }
+        AccountHit::UseLocal(id) => {
+            let name = account_services::group_for(&entry?.manifest)?
+                .service(id)?
+                .name;
+            let local = &ui.accounts.view.local;
+            let program = &local.iter().find(|l| l.service == *id)?.program;
+            button(
+                format!("{name}：改用 {program}"),
+                &format!("改從這台電腦上的 {program} 讀取用量，保留登入"),
+            )
         }
         AccountHit::SignIn(id) => {
             let name = account_services::group_for(&entry?.manifest)?

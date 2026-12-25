@@ -708,6 +708,7 @@ impl Backoff {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[cfg(test)]
     fn holds(&self, id: &str, now: Instant) -> bool {
         self.held(id, now).is_some()
     }

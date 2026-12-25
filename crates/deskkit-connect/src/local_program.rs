@@ -334,6 +334,7 @@ mod tests {
 
     #[test]
     fn too_much_output_ends_the_program() {
+        let _turn = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = temp("flood");
         std::fs::write(dir.join("big.txt"), vec![b'x'; MAX_OUTPUT + 1]).expect("big");
         let result = script(&dir, "@type big.txt\r\n", Duration::from_secs(20));

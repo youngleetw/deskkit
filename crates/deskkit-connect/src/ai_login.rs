@@ -2311,7 +2311,7 @@ fn log_callback(service: &str, started: Instant, outcome: &CallbackOutcome, left
     );
 }
 
-/// 由系統選擇連接埠時，同一個埠的 IPv6 被別的程式占用就換一個，最多試幾次。
+/// 由系統選擇連接埠時，同一個埠的 `IPv6` 被別的程式占用就換一個，最多試幾次。
 const MAX_PORT_TRIES: u32 = 10;
 
 /// 監聽 loopback：回傳監聽端與埠號；`port` 為 `None` 時由系統選擇。
@@ -3238,10 +3238,7 @@ mod tests {
         // 進行中的抓取之後才寫入：不會再變回有用量
         let late = UsageSnapshot::new(None, vec![Quota::plain(Window::Credits, 3, None)]);
         record(&dir, "openrouter", &FetchOutcome::Ok(late.unwrap()));
-        assert_eq!(
-            cached_status("openrouter", &dir).as_deref(),
-            Some("signed_out")
-        );
+        assert_eq!(LastFetch::of("openrouter", &dir).status, "signed_out");
         drop(busy);
         let _ = std::fs::remove_dir_all(&dir);
     }
