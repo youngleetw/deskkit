@@ -699,10 +699,9 @@ mod tests {
 
     /// 每一種玻璃刻度、桌布與內容，不論整張、分開或局部畫，任何一格的文字都與整張重畫相同。
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     fn no_text_goes_missing_at_any_glass_strength() {
         type Scene = fn(u32) -> UiNode;
-        #[allow(clippy::cast_precision_loss)]
         fn ring(label: &str, value: u32) -> UiNode {
             UiNode::RingGauge {
                 label: label.to_string(),
@@ -733,7 +732,6 @@ mod tests {
                             UiNode::text(format!("{v}.4 GB"), 18.0, true),
                         ],
                     },
-                    #[allow(clippy::cast_precision_loss)]
                     UiNode::ProgressBar {
                         label: "記憶體".to_string(),
                         ratio: v as f32 / 100.0,
