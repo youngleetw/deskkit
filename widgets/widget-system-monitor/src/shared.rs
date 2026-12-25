@@ -766,13 +766,18 @@ pub fn line_meter(
     color: SemanticColor,
     widths: (f32, f32),
 ) -> UiNode {
+    let value = value.into();
     row(
         8.0,
         vec![
             label.with_width(widths.0),
             bar(ratio, color).with_flex_share(1.0),
             right_number(
-                number(value, LABEL_SIZE, 500, SemanticColor::Primary),
+                crate::ranking::fit_missing(
+                    number(value.as_str(), LABEL_SIZE, 500, SemanticColor::Primary),
+                    &value,
+                    LABEL_SIZE,
+                ),
                 widths.1,
             ),
         ],
