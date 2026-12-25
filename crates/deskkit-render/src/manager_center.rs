@@ -296,6 +296,15 @@ const INSTALL_FILE_BUTTON_LABEL: &str = deskkit_common::ui_copy::LABEL_INSTALL_P
 /// 「診斷包」列的說明。
 const DIAGNOSTICS_CAPTION: &str = "日誌、版本與套件清單；不含權杖、便條與小工具設定";
 
+/// 「更多小工具」的一項：隨 DeskKit 提供、目前沒有安裝的小工具。
+#[derive(Debug, Clone)]
+pub struct ManagerAvailableWidget {
+    /// 套件與保留下來的設定（只用來列出與預覽；不在桌面上）
+    pub entry: ManagerWidgetEntry,
+    /// 使用者移除過（否則是還沒裝過的新小工具）
+    pub removed: bool,
+}
+
 /// 傳入管理中心的單一已安裝小工具套件與其獨立設定快照。
 #[derive(Debug, Clone)]
 pub struct ManagerWidgetEntry {
@@ -570,8 +579,8 @@ pub struct ManagerCenterInput {
     pub wireless_summary: String,
     /// 動態探索到的全部已安裝小工具套件清單（每個皆帶自身設定 Schema）
     pub widgets: Vec<ManagerWidgetEntry>,
-    /// 使用者已移除、可一鍵還原的內建小工具數量
-    pub removed_bundled_count: usize,
+    /// 隨 DeskKit 提供、目前沒有安裝的小工具（「更多小工具」）
+    pub available: Vec<ManagerAvailableWidget>,
     /// 「登入時自動啟動」目前的實際狀態（宿主每次從登錄檔讀回）
     pub autostart: AutostartView,
     /// 全域小工具色調自訂設定（精選色盤、色相、著色強度、不透明度）
@@ -684,10 +693,10 @@ pub struct ManagerCenterResult {
     /// 各小工具待執行的專屬動作
     pub triggered_actions: Vec<ManagerActionTrigger>,
     /// 使用者要求移除的小工具套件 ID 清單（可在 20 秒內「復原」：獨立安裝者先移到待刪除位置，
-    /// 逾時才真正刪除並清除其資料；內建者改為隱藏，可隨時還原）
+    /// 逾時才真正刪除並清除其資料；內建者的檔案留著，可在「更多小工具」重新安裝）
     pub uninstall_widget_ids: Vec<String>,
-    /// 是否要求還原所有已移除的內建小工具
-    pub restore_bundled: bool,
+    /// 使用者在「更多小工具」按下「安裝」的內建套件 ID：只回到小工具庫，不放到桌面上
+    pub install_bundled_ids: Vec<String>,
     /// 要在桌面上「再加入一個」的小工具（`FP-30`）：宿主配置新的實例鍵
     pub add_instances: Vec<ManagerInstanceAdd>,
     /// 更新後的全域小工具色調自訂設定
@@ -970,7 +979,6 @@ enum HitId {
     UpdateLink(usize),
     /// 「自動檢查更新」開關
     ToggleAutoUpdate,
-    BtnRestoreBundled,
     BtnExportDiagnostics,
     /// 設定頁開頭的「加入桌面」（目前不在桌面上的小工具）
     WidgetShow(usize),
@@ -1039,6 +1047,8 @@ enum HitId {
     ShelfFoldAll,
     /// 搜尋時列出或收起一種內容不符合的樣式 `(小工具, 模式)`
     ShelfOthers(usize, Option<String>),
+    /// 「更多小工具」一列的「安裝」（[`ManagerUiState::entry`] 的索引）
+    ShelfInstall(usize),
     /// 展開後一張卡片上小工具的畫面 `(小工具, 樣子, 尺寸)`：可以拖到桌面
     ShelfCard(usize, WidgetLook, WidgetSize),
     /// 「+ 加入」：以該樣子與尺寸在桌面上放一個 `(小工具, 樣子, 尺寸)`
@@ -1141,6 +1151,15 @@ struct PendingUndo {
     origin_tab: usize,
     left_origin: bool,
     until: Instant,
+    /// 時限一到就收起，停在原分頁也一樣：解除安裝的資料那時真的會刪除，不能還說可以復原
+    ends_on_time: bool,
+}
+
+impl PendingUndo {
+    /// 時限已過，宿主不再保留可以復原的資料。
+    fn is_over(&self, now: Instant) -> bool {
+        self.ends_on_time && now >= self.until
+    }
 }
 
 /// 復原橫幅到期判斷（A8）：停留於原分頁期間永不自動消失；離開原分頁後至少保留 `UNDO_REMOVAL_WINDOW`（20 秒）。
@@ -1459,6 +1478,17 @@ fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
         .collect()
 }
 
+/// 「更多小工具」的順序：沒裝過的在前，移除過的在後，各自依名稱。
+fn more_order(available: &[ManagerAvailableWidget]) -> Vec<ManagerAvailableWidget> {
+    let mut sorted = available.to_vec();
+    let name = |more: &ManagerAvailableWidget| more.entry.manifest.widget.name.clone();
+    sorted.sort_by(|a, b| {
+        let by_name = collate::compare_display_names(&name(a), &name(b));
+        a.removed.cmp(&b.removed).then(by_name)
+    });
+    sorted
+}
+
 /// 不在官方目錄裡的套件：依套件 ID 的用詞選一個圖示。官方小工具的圖示見 [`instances::entry_icon`]。
 fn third_party_icon(widget_id: &str) -> &'static str {
     const WORDS: &[(&str, &str)] = &[
@@ -1634,7 +1664,7 @@ struct ManagerUiState {
     widgets: Vec<ManagerWidgetEntry>,
     triggered_actions: Vec<ManagerActionTrigger>,
     uninstall_widget_ids: Vec<String>,
-    restore_bundled: bool,
+    install_bundled_ids: Vec<String>,
     /// 展示架「加入」的待送出要求（`FP-30`）
     add_instances: Vec<ManagerInstanceAdd>,
     /// 桌面上的 Smart Stack（`FP-70`；操作後先就地更新）
@@ -1651,7 +1681,8 @@ struct ManagerUiState {
     notify: ManagerNotifyView,
     /// 上一次按「加入」的時間與卡片（同一張連按兩下只算一次）
     last_instance_add: Option<(Instant, HitId)>,
-    removed_bundled_count: usize,
+    /// 「更多小工具」列出的項目：沒裝過的在前，再依名稱（索引見 [`Self::entry`]）
+    available: Vec<ManagerAvailableWidget>,
     autostart: AutostartView,
     /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
     busy_task: Option<String>,
@@ -1996,7 +2027,7 @@ impl ManagerUiState {
             widgets: input.widgets.clone(),
             triggered_actions: Vec::new(),
             uninstall_widget_ids: Vec::new(),
-            restore_bundled: false,
+            install_bundled_ids: Vec::new(),
             add_instances: Vec::new(),
             stacks: {
                 let mut stacks = input.stacks.clone();
@@ -2015,7 +2046,7 @@ impl ManagerUiState {
             stack_banner_seen: stack_ui::BannerSeen::with_undo(input.stack_undo.as_ref()),
             stacks_revision: 0,
             last_instance_add: None,
-            removed_bundled_count: input.removed_bundled_count,
+            available: more_order(&input.available),
             autostart: input.autostart.clone(),
             busy_task: None,
             status_banner: None,
@@ -2311,6 +2342,7 @@ impl ManagerUiState {
                 id,
                 HitId::ShelfFold(..)
                     | HitId::ShelfOthers(..)
+                    | HitId::ShelfInstall(_)
                     | HitId::ShelfCard(..)
                     | HitId::ShelfAdd(..)
                     | HitId::RetryWidget(_)
@@ -2620,7 +2652,7 @@ impl ManagerUiState {
             widgets: updates,
             triggered_actions: self.triggered_actions.clone(),
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
-            restore_bundled: self.restore_bundled,
+            install_bundled_ids: self.install_bundled_ids.clone(),
             add_instances: self.add_instances.clone(),
             stack_edits: self.stack_edits.clone(),
             widget_tone: self.widget_tone.sanitized(),
@@ -4031,7 +4063,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.reset_layout = false;
         self.ui.triggered_actions.clear();
         self.ui.config_dirty_widgets.clear();
-        // 安裝在宿主背景執行，完成時才透過 `PollTask` 回報清單改變；這裡只處理同步完成的移除與還原
+        // 安裝在宿主背景執行，完成時才透過 `PollTask` 回報清單改變；這裡只處理同步完成的移除與內建套件的安裝
         // 增減實例也會改變清單（新實例要有自己的設定頁；關閉的實例要從側邊欄消失）
         let instances_changed = !self.ui.add_instances.is_empty()
             || self
@@ -4040,10 +4072,10 @@ impl WindowRuntime<'_, '_> {
                 .iter()
                 .any(|w| !w.is_primary_instance() && !w.enabled);
         let packages_changed = !self.ui.uninstall_widget_ids.is_empty()
-            || self.ui.restore_bundled
+            || !self.ui.install_bundled_ids.is_empty()
             || instances_changed;
         self.ui.uninstall_widget_ids.clear();
-        self.ui.restore_bundled = false;
+        self.ui.install_bundled_ids.clear();
         self.ui.add_instances.clear();
         self.ui.stack_edits.clear();
         if packages_changed {
@@ -4141,9 +4173,12 @@ impl WindowRuntime<'_, '_> {
             self.ui.preferred_window_dip,
         );
         // 縮圖快取：已移除的套件與內容改變（重新安裝、升級）的套件失效，其餘沿用
-        let mut gone =
-            thumbs.retain_widgets(|id| input.widgets.iter().any(|w| w.manifest.widget.id == id));
-        for w in &input.widgets {
+        let entries = || {
+            let more = input.available.iter().map(|more| &more.entry);
+            input.widgets.iter().chain(more)
+        };
+        let mut gone = thumbs.retain_widgets(|id| entries().any(|w| w.manifest.widget.id == id));
+        for w in entries() {
             gone.extend(thumbs.invalidate_content(&w.manifest.widget.id, &w.content_tag));
         }
         for key in gone {
@@ -4260,12 +4295,9 @@ impl WindowRuntime<'_, '_> {
     fn expire_undo(&mut self, now: Instant) -> bool {
         let tab = self.ui.active_tab;
         let mut changed = false;
-        if self
-            .ui
-            .undo
-            .as_ref()
-            .is_some_and(|u| should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now))
-        {
+        if self.ui.undo.as_ref().is_some_and(|u| {
+            u.is_over(now) || should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now)
+        }) {
             self.ui.undo = None;
             changed = true;
         }
@@ -4702,6 +4734,7 @@ impl WindowRuntime<'_, '_> {
             | HitId::ShelfFold(..)
             | HitId::ShelfFoldAll
             | HitId::ShelfOthers(..)
+            | HitId::ShelfInstall(_)
             | HitId::ShelfCard(..)
             | HitId::ShelfAdd(..)
             | HitId::ShelfSize(_)
@@ -4996,31 +5029,7 @@ impl WindowRuntime<'_, '_> {
                     }
                 }
             }
-            HitId::WidgetUninstall(w_idx) => {
-                if let Some(entry) = self.ui.widgets.get(w_idx) {
-                    let id = entry.manifest.widget.id.clone();
-                    let name = entry.manifest.widget.name.clone();
-                    if !self.ui.uninstall_widget_ids.contains(&id) {
-                        self.ui.uninstall_widget_ids.push(id.clone());
-                    }
-                    self.clear_all_undos();
-                    self.ui.status_banner = Some(format!("已解除安裝「{name}」"));
-                    self.ui.undo_banner = self.ui.status_banner.clone();
-                    self.ui.undo = Some(PendingUndo {
-                        widget_id: id,
-                        name,
-                        origin_tab: self.ui.active_tab,
-                        left_origin: false,
-                        until: Instant::now() + UNDO_REMOVAL_WINDOW,
-                    });
-                    live_changed = true;
-                }
-            }
-            HitId::BtnRestoreBundled => {
-                self.ui.restore_bundled = true;
-                self.ui.status_banner = Some("已還原內建小工具".to_string());
-                live_changed = true;
-            }
+            HitId::WidgetUninstall(w_idx) => self.ui.ask_uninstall(w_idx),
             HitId::ToneSwatch(target, idx) => {
                 if self.ui.system_high_contrast {
                     return;
@@ -6187,6 +6196,10 @@ impl WindowRuntime<'_, '_> {
                 let Some(undo) = self.ui.undo.take() else {
                     return;
                 };
+                if undo.is_over(Instant::now()) {
+                    clear_expired_undo_banner(&mut self.ui);
+                    return;
+                }
                 let _ = (self.on_event)(ManagerHostEvent::UndoRemoval(&undo.widget_id));
                 self.ui.status_banner = Some(format!("已復原「{}」", undo.name));
                 self.refresh_from_host();
@@ -6202,6 +6215,29 @@ impl WindowRuntime<'_, '_> {
             HitId::ConsentCancel => self.close_consent(false),
             _ => {}
         }
+    }
+
+    /// 確認之後解除安裝：時限內可以復原，真正刪除由宿主在時限過後執行。
+    fn uninstall_widget(&mut self, w_idx: usize) {
+        let Some(entry) = self.ui.widgets.get(w_idx) else {
+            return;
+        };
+        let id = entry.manifest.widget.id.clone();
+        let name = entry.manifest.widget.name.clone();
+        if !self.ui.uninstall_widget_ids.contains(&id) {
+            self.ui.uninstall_widget_ids.push(id.clone());
+        }
+        self.clear_all_undos();
+        self.ui.status_banner = Some(format!("已解除安裝「{name}」"));
+        self.ui.undo_banner = self.ui.status_banner.clone();
+        self.ui.undo = Some(PendingUndo {
+            widget_id: id,
+            name,
+            origin_tab: self.ui.active_tab,
+            left_origin: false,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+            ends_on_time: true,
+        });
     }
 
     /// 從桌面移除一個實例：提供與解除安裝相同的浮動「復原」（宿主在復原期間保留它的設定、位置與堆疊）。
@@ -6220,6 +6256,7 @@ impl WindowRuntime<'_, '_> {
             origin_tab: self.ui.active_tab,
             left_origin: false,
             until: Instant::now() + UNDO_REMOVAL_WINDOW,
+            ends_on_time: false,
         });
     }
 
@@ -7130,6 +7167,7 @@ fn preview_ui_state(
             origin_tab: tab,
             left_origin: false,
             until: Instant::now() + UNDO_REMOVAL_WINDOW,
+            ends_on_time: true,
         });
     }
     if let Some(fam) = &overlay.undo_font_family {
@@ -8545,7 +8583,7 @@ unsafe fn paint_manager_window(
                 )?;
             }
         }
-        let shelf_rows = gallery_paint::shelf_category_rows(ui);
+        let shelf_rows = gallery_paint::sidebar_category_rows(ui);
         let highlighted = gallery_paint::highlighted_row(ui);
         let sidebar_paint = instances::SidebarPaint {
             ctx,
@@ -8589,6 +8627,10 @@ unsafe fn paint_manager_window(
                         colors,
                         round_stroke.as_ref(),
                     )?;
+                    if id == ia::SHELF_MORE {
+                        let count = ui.available.len();
+                        paint_sidebar_more_extras(ctx, dwrite, count, rect, selected, colors)?;
+                    }
                     ui.hits.push(HitZone { id: hit, rect });
                     if open.is_some() {
                         ui.hits.push(HitZone {
@@ -8866,6 +8908,21 @@ unsafe fn paint_sidebar_category_row(
                 };
                 ctx.FillRoundedRectangle(&raw const tile, &brush);
             }
+        } else if category.id == ia::SHELF_MORE {
+            // 圓圈裡的加號
+            let ring = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: 5.6,
+                radiusY: 5.6,
+            };
+            ctx.DrawEllipse(&raw const ring, &brush, 1.2, None);
+            let at = |dx: f32, dy: f32| Vector2 {
+                X: cx + dx,
+                Y: cy + dy,
+            };
+            for (dx, dy) in [(2.6, 0.0), (0.0, 2.6)] {
+                ctx.DrawLine(at(-dx, -dy), at(dx, dy), &brush, 1.2, stroke);
+            }
         } else {
             let dot = D2D1_ELLIPSE {
                 point: Vector2 { X: cx, Y: cy },
@@ -8910,6 +8967,42 @@ unsafe fn paint_sidebar_category_row(
             fg,
             0,
         )
+    }
+}
+
+/// 「更多小工具」那一列上方的分隔線，以及右端的可安裝數量。
+unsafe fn paint_sidebar_more_extras(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    count: usize,
+    row: D2D_RECT_F,
+    selected: bool,
+    colors: &ManagerColors,
+) -> Result<(), RenderError> {
+    let y = row.top - gallery::MORE_ROW_GAP * 0.5 - 1.0;
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
+    unsafe {
+        let line = D2D_RECT_F {
+            left: row.left + 10.0,
+            top: y - 0.5,
+            right: row.right - 10.0,
+            bottom: y + 0.5,
+        };
+        ctx.FillRectangle(&raw const line, &solid(ctx, colors.hairline)?);
+        if count == 0 {
+            return Ok(());
+        }
+        let color = if selected && colors.high_contrast {
+            colors.selected_text
+        } else {
+            colors.text_secondary
+        };
+        let number = D2D_RECT_F {
+            left: row.right - 34.0,
+            right: row.right - 9.0,
+            ..row
+        };
+        draw_ui_text(ctx, dwrite, &count.to_string(), 11.5, 400, number, color, 2)
     }
 }
 
@@ -11871,21 +11964,6 @@ unsafe fn paint_tab_packages_and_health(
                 rect: inst_btn,
             });
             label_right = inst_btn.left - 12.0;
-        }
-        if ui.removed_bundled_count > 0 {
-            let restore_btn = page.button_right(
-                label_right + 4.0,
-                y,
-                ROW_H_CAPTION,
-                &format!("還原內建小工具（{}）", ui.removed_bundled_count),
-                ButtonKind::Normal,
-                ui.hovered == Some(HitId::BtnRestoreBundled),
-            )?;
-            ui.hits.push(HitZone {
-                id: HitId::BtnRestoreBundled,
-                rect: restore_btn,
-            });
-            label_right = restore_btn.left - 12.0;
         }
         let feedback = ui
             .install_feedback
@@ -16443,7 +16521,7 @@ mod tests {
             health_summary: String::new(),
             wireless_summary: String::new(),
             widgets: Vec::new(),
-            removed_bundled_count: 0,
+            available: Vec::new(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
@@ -16911,7 +16989,7 @@ mod tests {
                 health_summary: String::new(),
                 wireless_summary: String::new(),
                 widgets: Vec::new(),
-                removed_bundled_count: 0,
+                available: Vec::new(),
                 autostart: AutostartView::default(),
                 widget_tone: WidgetToneConfig::default(),
                 custom_categories: Vec::new(),
@@ -17042,7 +17120,7 @@ default = "true"
                 category_id: "time".to_string(),
                 font_override: None,
             }],
-            removed_bundled_count: 2,
+            available: Vec::new(),
             autostart: AutostartView {
                 enabled: true,
                 caption: "登入 Windows 後自動開啟 DeskKit".to_string(),
@@ -17152,7 +17230,7 @@ default = "true"
             health_summary: String::new(),
             wireless_summary: String::new(),
             widgets,
-            removed_bundled_count: 0,
+            available: Vec::new(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
@@ -17290,7 +17368,7 @@ default = "true"
             health_summary: String::new(),
             wireless_summary: String::new(),
             widgets: Vec::new(),
-            removed_bundled_count: 0,
+            available: Vec::new(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
@@ -17341,7 +17419,7 @@ default = "true"
                 health_summary: String::new(),
                 wireless_summary: String::new(),
                 widgets: Vec::new(),
-                removed_bundled_count: 0,
+                available: Vec::new(),
                 autostart: AutostartView::default(),
                 widget_tone: WidgetToneConfig::default(),
                 custom_categories: Vec::new(),
@@ -17448,7 +17526,7 @@ default = "true"
             health_summary: String::new(),
             wireless_summary: String::new(),
             widgets: Vec::new(),
-            removed_bundled_count: 0,
+            available: Vec::new(),
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),

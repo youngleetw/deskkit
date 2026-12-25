@@ -53,6 +53,7 @@ mod manager_cover;
 mod notifications;
 mod number_watch;
 mod open_targets;
+mod own_data;
 mod package_file;
 mod package_migration;
 mod perf_report;
@@ -1562,7 +1563,7 @@ fn migrate_legacy_packages(
     failed.or_else(|| waiting_notice(&waiting, persisted))
 }
 
-/// 有小工具的檔案讀不到、這次沒有顯示時的系統匣訊息（使用者已移除的不提）。
+/// 有小工具的檔案讀不到、這次沒有顯示時的系統匣訊息（沒有安裝的不提）。
 fn waiting_notice(
     waiting: &[package_migration::HeldWidget],
     persisted: &PersistedLayout,
@@ -1572,7 +1573,11 @@ fn waiting_notice(
         .filter(|widget| {
             let package = deskkit_common::package_of(&widget.key);
             persisted.enabled_widgets.contains(&widget.key)
-                && !persisted.removed_bundled.iter().any(|id| id == package)
+                && deskkit_common::package::bundled_state(
+                    package,
+                    &persisted.removed_bundled,
+                    &persisted.added_bundled,
+                ) == deskkit_common::package::BundledState::Installed
         })
         .collect();
     let first = missing.first()?;
@@ -1686,10 +1691,26 @@ fn invalidate_all_widgets(widgets: &mut [ActiveWidget]) {
     }
 }
 
-/// 復原移除：恢復隱藏清單與桌面啟用狀態到移除前。
-fn undo_removal_in_layout(persisted: &mut PersistedLayout, item: &PendingRemoval) {
+/// 復原移除：恢復安裝清單、桌面上的卡片與它們所在的堆疊到移除前。
+fn undo_removal_in_layout(
+    persisted: &mut PersistedLayout,
+    item: &PendingRemoval,
+    monitor_fp: &str,
+) {
     if !item.was_hidden_bundled {
-        persisted.removed_bundled.retain(|id| *id != item.widget_id);
+        persisted.mark_installed(&item.widget_id);
+    }
+    for snapshot in &item.stacks {
+        let placements = persisted
+            .monitor_layouts
+            .entry(monitor_fp.to_string())
+            .or_default();
+        let _ = smart_stack::restore(
+            snapshot,
+            &mut persisted.smart_stacks,
+            &mut persisted.enabled_widgets,
+            placements,
+        );
     }
     if item.was_enabled && !persisted.enabled_widgets.contains(&item.widget_id) {
         persisted.enabled_widgets.push(item.widget_id.clone());
@@ -1702,25 +1723,76 @@ fn undo_removal_in_layout(persisted: &mut PersistedLayout, item: &PendingRemoval
     }
 }
 
+/// 把一個小工具記為已移除，並記下「復原」需要的東西（桌面上的每個實例、它們的位置與堆疊）。
+/// 外觀、選項與位置都留著：官方小工具重新安裝後樣子不變，第三方的在真正刪除時才清掉。
+fn record_removal(
+    persisted: &mut PersistedLayout,
+    widget_id: &str,
+    staged: bool,
+    monitor_fp: &str,
+) -> PendingRemoval {
+    let was_hidden = persisted.removed_bundled.iter().any(|id| id == widget_id);
+    let on_desktop: Vec<String> = persisted
+        .enabled_widgets
+        .iter()
+        .filter(|key| deskkit_common::package_of(key) == widget_id)
+        .cloned()
+        .collect();
+    let was_enabled = on_desktop.iter().any(|key| key == widget_id);
+    let mut item = PendingRemoval::new(widget_id, staged, was_hidden, was_enabled);
+    let placements = persisted.monitor_layouts.get(monitor_fp);
+    item.stacks = on_desktop
+        .iter()
+        .map(|key| {
+            smart_stack::snapshot_before(
+                &smart_stack::StackOp::Remove(key.clone()),
+                &persisted.smart_stacks,
+                &persisted.enabled_widgets,
+                &|k: &str| placements?.iter().find(|p| p.stem == k).cloned(),
+            )
+        })
+        .collect();
+    item.extra_instances = on_desktop;
+    item.extra_instances.retain(|key| key != widget_id);
+    persisted.mark_removed(widget_id);
+    item
+}
+
 /// 使用者安裝的套件真正刪除後，「已移除的內建套件」清單是否還要留著這個 ID：
-/// 只有仍有同 ID 的內建套件時才保留（讓內建版本維持隱藏）；否則移除。回傳清單是否改變。
+/// 只有仍有同 ID 的內建套件時才保留（讓內建版本維持隱藏）；否則連同它的外觀與類別一起忘掉。
+/// 回傳版面是否改變。
 fn forget_removed_id(persisted: &mut PersistedLayout, widget_id: &str, has_bundled: bool) -> bool {
     if has_bundled {
         return false;
     }
     let before = persisted.removed_bundled.len();
     persisted.removed_bundled.retain(|id| id != widget_id);
-    before != persisted.removed_bundled.len()
+    let mut changed = before != persisted.removed_bundled.len();
+    changed |= persisted.widget_tones.remove(widget_id).is_some();
+    changed |= persisted.widget_fonts.remove(widget_id).is_some();
+    changed |= persisted.widget_categories.remove(widget_id).is_some();
+    changed
+}
+
+/// 給使用者看的內建小工具名稱（找不到套件時用 ID）。
+fn bundled_name(search_dirs: &[(PathBuf, PackageSource)], widget_id: &str) -> String {
+    bundled_packages(search_dirs)
+        .get(widget_id)
+        .map_or_else(|| widget_id.to_string(), |p| p.manifest.widget.name.clone())
 }
 
 /// 內建套件目錄中是否有這個 ID 的套件。
 fn bundled_package_exists(search_dirs: &[(PathBuf, PackageSource)], widget_id: &str) -> bool {
+    bundled_packages(search_dirs).get(widget_id).is_some()
+}
+
+fn bundled_packages(search_dirs: &[(PathBuf, PackageSource)]) -> PackageRegistry {
     let bundled: Vec<(PathBuf, PackageSource)> = search_dirs
         .iter()
         .filter(|(_, source)| *source == PackageSource::Bundled)
         .cloned()
         .collect();
-    PackageRegistry::discover(&bundled).get(widget_id).is_some()
+    PackageRegistry::discover(&bundled)
 }
 
 /// 已刪除（套件資料夾已不存在）的第三方 ID 從「已移除的內建套件」清單移除並存檔。
@@ -1749,6 +1821,16 @@ fn finalize_removal_and_forget(
     persisted: &mut PersistedLayout,
     layout_path: &Path,
 ) {
+    if !item.staged_package {
+        let id = item.widget_id.as_str();
+        if let Some(data_dir) = paths.configs_dir.parent() {
+            let removed = persisted.removed_bundled.iter().any(|r| r == id);
+            if own_data::delete(data_dir, id, removed) == own_data::Outcome::Failed {
+                save_status::record_message(own_data::failure_text(&bundled_name(search_dirs, id)));
+            }
+        }
+        return;
+    }
     if removal::finalize_removal(item, paths) {
         forget_finalized_ids(
             [item.widget_id.as_str()],
@@ -1759,9 +1841,25 @@ fn finalize_removal_and_forget(
     }
 }
 
+/// 從「更多小工具」安裝一個隨主程式提供的小工具：只回到小工具庫，不放到桌面上。只接受註冊表裡
+/// 確實可以安裝的內建套件；回傳是否需要重新探索套件。
+fn install_bundled(
+    persisted: &mut PersistedLayout,
+    registry: &PackageRegistry,
+    widget_id: &str,
+) -> bool {
+    if !registry.available().any(|(pkg, _)| pkg.id() == widget_id) {
+        tracing::warn!(id = %widget_id, "不是可以安裝的內建小工具，已略過");
+        return false;
+    }
+    persisted.install_to_library(widget_id);
+    tracing::info!(id = %widget_id, "已安裝內建小工具");
+    true
+}
+
 /// 把新安裝的套件 ID 從「已移除的內建套件」清單移除並加入啟用清單（剛安裝的小工具直接啟用）。
 fn enable_newly_installed(persisted: &mut PersistedLayout, widget_id: &str) {
-    persisted.removed_bundled.retain(|id| id != widget_id);
+    persisted.mark_installed(widget_id);
     // 安全模式中親自安裝（或重新安裝）的小工具：視同逐一允許載入
     if crash_recovery::safe_mode_blocks(widget_id) {
         crash_recovery::allow_in_safe_mode(widget_id);
@@ -2942,10 +3040,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         },
         &mut persisted,
     );
+    // 上次在「復原」時限內結束、當機或更新：接著刪除已解除安裝的官方小工具的資料
+    for id in own_data::resume(&data_dir, &|id| {
+        persisted
+            .removed_bundled
+            .iter()
+            .any(|removed| removed == id)
+    }) {
+        save_status::record_message(own_data::failure_text(&bundled_name(&search_dirs, &id)));
+    }
     // 小工具沒有顯示的原因比上次意外結束更要緊：兩者都有時先說這個
     pending_recovery_notification = migration_notice.or(pending_recovery_notification);
-    let mut registry =
-        PackageRegistry::discover_excluding_bundled(&search_dirs, &persisted.removed_bundled);
+    let mut registry = persisted.discover_packages(&search_dirs);
     // 舊版以 stem 記錄的啟用清單一次換成套件 ID（右鍵移除、再放一個等都以實例鍵比對）
     if normalize_legacy_enabled_keys(&registry, &mut persisted) {
         if let Err(err) = persist::save_layout_debounced(&layout_path, &persisted) {
@@ -3470,6 +3576,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 &mut persisted,
                 &layout_path,
             );
+        }
+        if let Some(host) = tray.as_ref() {
+            if let Some(text) = save_status::take_message() {
+                let _ = host.show_notification("有資料沒有刪除", &text);
+            }
         }
         // 小工具在最小寫入間隔內的 KV 變更：間隔到期後寫入（暫停、移除與結束時另外立即寫入）
         for w in &mut widgets {
@@ -4488,7 +4599,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         if !removal::restore_removal(&item, &removal_paths) {
                                             return false;
                                         }
-                                        undo_removal_in_layout(&mut persisted, &item);
+                                        undo_removal_in_layout(&mut persisted, &item, &monitor_fp);
+                                        if let Err(err) = own_data::keep(&data_dir, id) {
+                                            tracing::warn!(id = %id, error = %err, "取消刪除小工具資料的紀錄失敗");
+                                        }
+                                        // 復原立即落盤：之後當機也不會被當成仍要刪除
+                                        save_status::check_layout(persist::save_layout_now(
+                                            &layout_path,
+                                            &persisted,
+                                        ));
                                     }
                                     if let Some(ref mut preview) = drop_preview {
                                         preview.hide();
@@ -4628,13 +4747,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 ManagerTaskStatus::Running(task.label().to_string())
                                             }
                                             // 沒有背景工作時，順便提示一次儲存失敗
-                                            None => save_status::take_notice().map_or(
-                                                ManagerTaskStatus::Idle,
-                                                |notice| ManagerTaskStatus::Finished {
-                                                    message: notice.to_string(),
-                                                    packages_changed: false,
-                                                },
-                                            ),
+                                            None => save_status::take_message()
+                                                .or_else(|| {
+                                                    save_status::take_notice().map(str::to_string)
+                                                })
+                                                .map_or(ManagerTaskStatus::Idle, |message| {
+                                                    ManagerTaskStatus::Finished {
+                                                        message,
+                                                        packages_changed: false,
+                                                    }
+                                                }),
                                         };
                                         return false;
                                     };
@@ -4977,39 +5099,26 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     for edit in &res.stack_edits {
                                         stack_ops.push(QueuedStackOp::Manager(edit.clone()));
                                     }
-                                    // A. 移除或還原套件並重新探索註冊表（安裝改由同意面板的 ConfirmInstall 開始）
+                                    // A. 移除或安裝內建套件並重新探索註冊表（安裝改由同意面板的 ConfirmInstall 開始）
                                     let mut packages_reloaded = false;
                                     for un_id in &res.uninstall_widget_ids {
                                         // 使用者安裝的套件：先把套件目錄改名暫存（可復原，逾時才刪除）；
-                                        // 內建套件：檔案隨主程式發行，改記入隱藏清單（可還原）。
+                                        // 內建套件：檔案隨主程式發行，改記入隱藏清單（可重新安裝）。
                                         // 兩者都做，移除後才不會退回內建版本
                                         wasm_host.evict_widget(un_id);
-                                        let was_hidden_bundled =
-                                            persisted.removed_bundled.contains(un_id);
-                                        let was_enabled = persisted.enabled_widgets.contains(un_id);
                                         // 之後的「復原」是還原整個套件
                                         removed_instance = None;
                                         match stage_package_removal(un_id, &user_packages_dir) {
                                             Ok(staged) => {
-                                                if !was_hidden_bundled {
-                                                    persisted.removed_bundled.push(un_id.clone());
-                                                }
-                                                let mut item = PendingRemoval::new(
+                                                removals.push(record_removal(
+                                                    &mut persisted,
                                                     un_id,
                                                     staged,
-                                                    was_hidden_bundled,
-                                                    was_enabled,
-                                                );
-                                                item.extra_instances = persisted
-                                                    .enabled_widgets
-                                                    .iter()
-                                                    .filter(|k| {
-                                                        deskkit_common::package_of(k) == un_id
-                                                            && *k != un_id
-                                                    })
-                                                    .cloned()
-                                                    .collect();
-                                                removals.push(item);
+                                                    &monitor_fp,
+                                                ));
+                                                if !staged {
+                                                    own_data::note_removed(&data_dir, un_id);
+                                                }
                                                 tracing::info!(
                                                     id = %un_id,
                                                     staged,
@@ -5026,18 +5135,25 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             }
                                         }
                                     }
-                                    if res.restore_bundled && !persisted.removed_bundled.is_empty()
-                                    {
-                                        persisted.removed_bundled.clear();
-                                        packages_reloaded = true;
+                                    for id in &res.install_bundled_ids {
+                                        // 還在復原時限內：資料留著，但不能再復原（否則會多放一次卡片）。
+                                        // 時限已過卻沒刪完的，趁現在刪完，不讓說好要刪的資料再出現
+                                        if !removals.forget_unstaged(id)
+                                            && own_data::is_pending(&data_dir, id)
+                                        {
+                                            let _ = own_data::delete(&data_dir, id, true);
+                                        }
+                                        if let Err(err) = own_data::keep(&data_dir, id) {
+                                            tracing::warn!(id = %id, error = %err, "取消刪除小工具資料的紀錄失敗");
+                                        }
+                                        packages_reloaded |=
+                                            install_bundled(&mut persisted, &registry, id);
                                     }
                                     if packages_reloaded {
-                                        let dirs = resolve_package_search_dirs(
-                                            opts.packages_dir.as_deref(),
-                                        );
-                                        registry = PackageRegistry::discover_excluding_bundled(
-                                            &dirs,
-                                            &persisted.removed_bundled,
+                                        registry = persisted.discover_packages(
+                                            &resolve_package_search_dirs(
+                                                opts.packages_dir.as_deref(),
+                                            ),
                                         );
                                     }
 
@@ -5843,7 +5959,7 @@ fn save_state_for_exit(
             env.monitors,
         );
     }
-    for item in removals.take_all() {
+    for item in removals.take_for_exit() {
         finalize_removal_and_forget(
             &item,
             env.removal_paths,
@@ -6475,12 +6591,8 @@ fn apply_widget_update(
     let package = deskkit_common::package_of(key);
     let primary = package == key;
     if uninstall_ids.iter().any(|id| id == package) {
-        // 其他實例的尺寸與外觀保留 7 天（復原時一併放回；之後由啟動時的清理忘掉）
-        if primary {
-            persisted.widget_tones.remove(key);
-            persisted.widget_fonts.remove(key);
-            persisted.widget_categories.remove(key);
-        }
+        // 外觀、尺寸與類別都留著：復原或重新安裝官方小工具後樣子不變。其他實例的保留 7 天，
+        // 之後由啟動時的清理忘掉；第三方的在真正刪除時忘掉（`forget_removed_id`）
         return;
     }
     if wu.enabled {
@@ -6596,6 +6708,7 @@ fn render_live_thumbnail(
     if host.wants_feed(now_ms) {
         host.observe(live_thumbs::LiveFeed::from_desktop(worker, widgets, now_ms));
     }
+    // 「更多小工具」的預覽畫的是還沒安裝的套件：同樣只用暫時的預覽沙盒，離開頁面就釋放
     host.render(gpu, wasm_host, registry, wallpaper, request);
     if host.take_channels_changed() {
         sync_telemetry_worker(worker, widgets);
@@ -6692,6 +6805,28 @@ fn manager_entry_for(
     entry
 }
 
+/// 「更多小工具」列出的項目：隨主程式提供、目前沒有安裝的小工具（保留的設定與外觀照樣用在預覽上）。
+fn available_entries(
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+    configs_dir: &Path,
+) -> Vec<deskkit_render::ManagerAvailableWidget> {
+    let env = ManagerEntryEnv {
+        active_widgets: &[],
+        active_specs: &[],
+        widget_notes: &WidgetNotes::new(),
+        persisted,
+        configs_dir,
+    };
+    registry
+        .available()
+        .map(|(pkg, state)| deskkit_render::ManagerAvailableWidget {
+            entry: manager_entry_for(pkg, pkg.id(), 1, &env),
+            removed: state == deskkit_common::package::BundledState::Removed,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_manager_input(
     registry: &PackageRegistry,
@@ -6784,7 +6919,7 @@ fn build_manager_input(
         health_summary,
         wireless_summary,
         widgets,
-        removed_bundled_count: persisted.removed_bundled.len(),
+        available: available_entries(registry, persisted, configs_dir),
         autostart: current_autostart_view(),
         widget_tone: persisted.widget_tone,
         custom_categories: persisted.custom_categories.clone(),
@@ -8038,7 +8173,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         ),
         wireless_summary: "無線週邊（2 部）：MX Master 3S 78% · AirPods Pro 12%".to_string(),
         widgets,
-        removed_bundled_count: 0,
+        available: Vec::new(),
         autostart: AutostartView {
             enabled: false,
             caption: AUTOSTART_CAPTION.to_string(),
@@ -8110,6 +8245,7 @@ fn render_manager_previews(
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
     shots.extend(shelf_preview_shots(&base));
+    shots.extend(store_preview_shots(&base));
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
     shots.extend(device_menu_shots(&base));
@@ -10070,6 +10206,94 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             MANAGER_TAB_GALLERY,
             format!("manager_shelf_paused_{tag}"),
         ));
+    }
+    shots
+}
+
+/// 「更多小工具」頁與解除安裝的確認工作表（深色、淺色與高對比）。
+fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let window = |width: f32, height: f32| ManagerPreviewOverlay {
+        window_size_dip: Some((width, height)),
+        sidebar_library: true,
+        ..ManagerPreviewOverlay::default()
+    };
+    let page = |overlay: ManagerPreviewOverlay| ManagerPreviewOverlay {
+        shelf_category: "@more".to_string(),
+        ..overlay
+    };
+    // 沒裝過的一個、解除安裝過的兩個
+    let mut some = base.clone();
+    for (id, removed) in [
+        ("com.deskkit.home", false),
+        ("com.deskkit.stocks", true),
+        ("com.deskkit.timer", true),
+    ] {
+        some.available
+            .retain(|more| more.entry.manifest.widget.id != id);
+        if let Some(idx) = some
+            .widgets
+            .iter()
+            .position(|w| w.manifest.widget.id == id && w.is_primary_instance())
+        {
+            let entry = some.widgets.remove(idx);
+            some.available
+                .push(deskkit_render::ManagerAvailableWidget { entry, removed });
+        }
+    }
+    let mut none = base.clone();
+    none.available.clear();
+    let query = |text: &str| ManagerPreviewOverlay {
+        gallery_query: text.to_string(),
+        ..page(window(1000.0, 720.0))
+    };
+    let confirm = |id: &str| {
+        let row = base
+            .widgets
+            .iter()
+            .position(|w| w.manifest.widget.id == format!("com.deskkit.{id}"));
+        let overlay = ManagerPreviewOverlay {
+            accounts: Some(deskkit_render::ManagerPreviewAccounts {
+                uninstall: true,
+                ..deskkit_render::ManagerPreviewAccounts::default()
+            }),
+            ..ManagerPreviewOverlay::default()
+        };
+        row.map(|row| (overlay, MANAGER_FIRST_WIDGET_TAB + row))
+    };
+    let mut shots = Vec::new();
+    for tag in ["dark", "light", "high_contrast"] {
+        let themed = |input: &ManagerCenterInput| {
+            let mut input = input.clone();
+            match tag {
+                "dark" => input.theme = ThemeMode::Dark,
+                "light" => input.theme = ThemeMode::Light,
+                _ => {
+                    input.system_high_contrast = true;
+                    input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+                }
+            }
+            input
+        };
+        for (name, input, overlay) in [
+            ("page_1200", &some, page(window(1200.0, 800.0))),
+            ("page_820", &some, page(window(820.0, 580.0))),
+            ("empty", &none, page(window(1000.0, 720.0))),
+            ("search", &some, query("股")),
+            ("search_none", &some, query("不存在")),
+        ] {
+            shots.push((
+                themed(input),
+                overlay,
+                MANAGER_TAB_GALLERY,
+                format!("manager_store_{name}_{tag}"),
+            ));
+        }
+        for id in ["focus", "launcher", "media"] {
+            if let Some((overlay, tab)) = confirm(id) {
+                let name = format!("manager_store_uninstall_{id}_{tag}");
+                shots.push((themed(base), overlay, tab, name));
+            }
+        }
     }
     shots
 }
@@ -12270,8 +12494,7 @@ fn reload_and_rebuild(
     env_: &InstalledApplyEnv<'_>,
 ) {
     let dirs = resolve_package_search_dirs(ctx.opts.packages_dir.as_deref());
-    *state.registry =
-        PackageRegistry::discover_excluding_bundled(&dirs, &state.persisted.removed_bundled);
+    *state.registry = state.persisted.discover_packages(&dirs);
     *state.active_specs = resolve_active_packages(state.registry, state.persisted);
     for w in state.widgets.iter_mut() {
         w.stack.stale = true;
@@ -13559,7 +13782,7 @@ label = "開始／暫停"
             ..PersistedLayout::default()
         };
         let item = PendingRemoval::new("com.example.a", true, false, true);
-        undo_removal_in_layout(&mut layout, &item);
+        undo_removal_in_layout(&mut layout, &item, "fp");
         assert_eq!(layout.removed_bundled, vec!["com.example.old".to_string()]);
         assert_eq!(
             layout.enabled_widgets,
@@ -13567,7 +13790,7 @@ label = "開始／暫停"
         );
         // 移除前就已隱藏、且未顯示在桌面的套件：復原後維持原狀
         let hidden = PendingRemoval::new("com.example.old", false, true, false);
-        undo_removal_in_layout(&mut layout, &hidden);
+        undo_removal_in_layout(&mut layout, &hidden, "fp");
         assert_eq!(layout.removed_bundled, vec!["com.example.old".to_string()]);
         assert!(
             !layout
@@ -13582,7 +13805,7 @@ label = "開始／暫停"
         let mut layout = PersistedLayout::default();
         let mut item = PendingRemoval::new("com.example.a", true, false, false);
         item.extra_instances = vec!["com.example.a#2".into(), "com.example.a#4".into()];
-        undo_removal_in_layout(&mut layout, &item);
+        undo_removal_in_layout(&mut layout, &item, "fp");
         assert_eq!(
             layout.enabled_widgets,
             vec!["com.example.a#2".to_string(), "com.example.a#4".to_string()]
@@ -13705,7 +13928,7 @@ label = "開始／暫停"
         );
         // 20 秒內復原：啟用清單回來
         let item = PendingRemoval::new("com.example.multi", false, false, true);
-        undo_removal_in_layout(&mut persisted, &item);
+        undo_removal_in_layout(&mut persisted, &item, "fp");
         assert_eq!(
             persisted.enabled_widgets,
             vec!["com.example.multi".to_string()]
@@ -14470,6 +14693,105 @@ preferred_interval_ms = 60000
                 ("com.example.multi#3", WidgetSize::Medium4x2),
             ]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 一個官方小工具（待辦）的完整過程：移除、復原、再移除、時限過後刪除、重新安裝。
+    #[test]
+    fn an_official_widget_comes_back_whole_or_goes_with_its_data() {
+        const FOCUS: &str = "com.deskkit.focus";
+        const SECOND: &str = "com.deskkit.focus#2";
+        let (root, _) = instance_test_registry("official-removal");
+        let dirs = [(root.join("bundled"), PackageSource::Bundled)];
+        let package = root.join("bundled").join(FOCUS);
+        fs::create_dir_all(&package).expect("package");
+        let widgets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        fs::copy(
+            widgets.join("widget-focus/manifest.toml"),
+            package.join("manifest.toml"),
+        )
+        .expect("manifest");
+        fs::write(package.join("widget.cwasm"), "cwasm").expect("cwasm");
+        let data = root.join("data");
+        let paths = RemovalPaths {
+            user_packages_dir: data.join("packages"),
+            configs_dir: data.join("configs"),
+            data_root: data.join("widget-data"),
+            trust_path: data.join("trust"),
+        };
+        let layout_path = data.join("layout.json");
+        let kv = |key: &str| paths.data_root.join(key).join("kv.json");
+        for key in [FOCUS, SECOND] {
+            fs::create_dir_all(paths.data_root.join(key)).expect("data");
+            fs::write(kv(key), "{}").expect("kv");
+        }
+        let place = |stem: &str, col: u16| WidgetPlacement {
+            stem: stem.to_string(),
+            size: WidgetSize::Small2x2,
+            monitor_device: "DISPLAY1".to_string(),
+            grid_col: col.into(),
+            grid_row: 1,
+        };
+        let mut layout = PersistedLayout {
+            enabled_widgets: vec!["com.example.multi".into(), FOCUS.into(), SECOND.into()],
+            smart_stacks: vec![deskkit_desktop::SmartStackGroup {
+                stack_id: "stack-1".into(),
+                widget_ids: vec!["com.example.multi".into(), SECOND.into()],
+                active_index: 0,
+                auto_rotate: false,
+            }],
+            ..PersistedLayout::default()
+        };
+        layout.monitor_layouts.insert(
+            "fp".to_string(),
+            vec![place("com.example.multi", 1), place(FOCUS, 4)],
+        );
+        let before = layout.clone();
+
+        let item = record_removal(&mut layout, FOCUS, false, "fp");
+        own_data::note_removed(&data, FOCUS);
+        let registry = layout.discover_packages(&dirs);
+        // 沒安裝：沒有實例可以建立，所以沒有沙盒、遙測與喚醒
+        assert!(registry.get(FOCUS).is_none());
+        let specs = resolve_active_packages(&registry, &mut layout);
+        assert!(specs.iter().all(|(pkg, _, _)| pkg.id() != FOCUS));
+        assert!(kv(FOCUS).exists(), "時限內不刪");
+
+        undo_removal_in_layout(&mut layout, &item, "fp");
+        own_data::keep(&data, FOCUS).expect("keep");
+        assert_eq!(layout.removed_bundled, Vec::<String>::new());
+        let sorted = |layout: &PersistedLayout| {
+            let mut keys = layout.enabled_widgets.clone();
+            keys.sort();
+            keys
+        };
+        assert_eq!(sorted(&layout), sorted(&before));
+        assert_eq!(
+            layout.smart_stacks[0].widget_ids, before.smart_stacks[0].widget_ids,
+            "堆疊回到原樣"
+        );
+        assert!(own_data::resume(&data, &|_| true).is_empty());
+        assert!(kv(FOCUS).exists() && kv(SECOND).exists());
+
+        // 結束程式時還在時限內：留給下次啟動，不提早刪
+        let item = record_removal(&mut layout, FOCUS, false, "fp");
+        own_data::note_removed(&data, FOCUS);
+        let mut queue = RemovalQueue::default();
+        queue.push(item);
+        assert!(queue.take_for_exit().is_empty());
+        assert!(kv(FOCUS).exists());
+        let item = queue.take(FOCUS).expect("still undoable");
+        finalize_removal_and_forget(&item, &paths, &dirs, &mut layout, &layout_path);
+        assert!(!kv(FOCUS).exists() && !kv(SECOND).exists());
+        assert_eq!(layout.removed_bundled, [FOCUS]);
+        assert!(!own_data::is_pending(&data, FOCUS));
+
+        // 重新安裝：回到小工具庫，不會自己回到桌面
+        let registry = layout.discover_packages(&dirs);
+        assert!(install_bundled(&mut layout, &registry, FOCUS));
+        let registry = layout.discover_packages(&dirs);
+        assert!(registry.get(FOCUS).is_some());
+        assert_eq!(layout.enabled_widgets, ["com.example.multi"]);
         let _ = fs::remove_dir_all(root);
     }
 

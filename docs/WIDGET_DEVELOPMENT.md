@@ -124,7 +124,7 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 - 移除：管理中心 → 該小工具的設定頁 →「移除小工具」，或 `wgt uninstall <widget-id>`。
   在管理中心移除自行安裝的小工具後，20 秒內可按「復原」；之後（或 DeskKit 結束時）才刪除套件資料夾，並一併刪除
   `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`、`widget-data\<widget-id>`、該小工具的行事曆登入資料與本機信任紀錄。
-  內建小工具也能移除（實際上是隱藏，設定保留），可用「系統」頁的「還原內建小工具」找回。
+  內建小工具也能解除安裝：外觀與選項保留，它自己的資料（列在 `deskkit-common/src/widget_data.rs`）在 20 秒的復原時限後刪除；可以從小工具庫的「更多小工具」裝回。
 - `wgt uninstall` 只刪除套件資料夾，設定檔與資料夾會保留。
 
 > **給使用者的提醒也請轉達**：DeskKit 只執行在使用者自己電腦上由 `widget.wasm` 編譯的 `.cwasm`（以及隨主程式發行的官方套件），

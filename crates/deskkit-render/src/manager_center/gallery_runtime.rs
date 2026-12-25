@@ -472,8 +472,10 @@ pub fn manager_thumbnail_requests(
     ui.dpi_scale = dpi_scale.max(0.5);
     let palette = gallery_paint::thumb_palette(&ui);
     let global_font = (!ui.widget_font.is_empty()).then(|| ui.widget_font.clone());
+    let more = ui.available.iter().map(|more| &more.entry);
     ui.widgets
         .iter()
+        .chain(more)
         .flat_map(|entry| {
             let eff_font = entry.font_override.clone().or_else(|| global_font.clone());
             let mut looks = vec![WidgetLook::default()];
@@ -705,6 +707,7 @@ impl WindowRuntime<'_, '_> {
                 gallery_paint::toggle_others(&mut self.ui, &id);
                 false
             }
+            HitId::ShelfInstall(w) => self.install_from_more(w),
             HitId::ShelfFoldAll => {
                 gallery_paint::fold_all(&mut self.ui);
                 self.ui.animating = true;
@@ -724,6 +727,22 @@ impl WindowRuntime<'_, '_> {
             }
             _ => false,
         }
+    }
+
+    /// 「安裝」：請宿主把這個官方小工具放進小工具庫。回傳是否要送出；連按兩下只算一次，不會連
+    /// 遞補上來的下一列一起安裝。
+    fn install_from_more(&mut self, w: usize) -> bool {
+        let Some(widget) = self.ui.more(w).map(|more| &more.entry.manifest.widget) else {
+            return false;
+        };
+        let (id, name) = (widget.id.clone(), widget.name.clone());
+        if self.repeated_press(&HitId::ShelfInstall(w)) {
+            return false;
+        }
+        self.clear_all_undos();
+        self.ui.install_bundled_ids.push(id);
+        self.ui.status_banner = Some(format!("已安裝「{name}」，可以從小工具庫加到桌面"));
+        true
     }
 
     /// 點側邊欄的類別：列出它，同時展開它底下的內容；已經選中時切換展開與收合。
@@ -836,7 +855,7 @@ impl WindowRuntime<'_, '_> {
             .a11y_items
             .iter()
             .filter(|i| i.region == Region::GalleryList && i.focusable && i.enabled)
-            .find(|i| matches!(i.hit, Some(HitId::ShelfAdd(..))))
+            .find(|i| matches!(i.hit, Some(HitId::ShelfAdd(..) | HitId::ShelfInstall(_))))
             .or_else(|| {
                 self.ui
                     .a11y_items
@@ -1380,7 +1399,7 @@ impl WindowRuntime<'_, '_> {
         known_revision: Option<u64>,
         may_defer: bool,
     ) -> ThumbReply {
-        let Some(entry) = self.ui.widgets.get(want.widget) else {
+        let Some(entry) = self.ui.entry(want.widget) else {
             return ThumbReply::New(ThumbState::Failed("小工具已不存在".to_string()));
         };
         let mut request = ManagerThumbnailRequest {
@@ -2118,6 +2137,54 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert_eq!(
             thumb_state_from(Err("x".into())),
             ThumbState::Failed("x".into())
+        );
+    }
+
+    /// 「更多小工具」：只列出沒安裝的；按「安裝」送出一次，不會同時放到桌面。
+    #[test]
+    fn the_more_page_installs_once_and_never_places_a_card() {
+        let mut input = shelf_input();
+        let mut entry = input.widgets[0].clone();
+        entry.manifest.widget.id = "com.example.other".to_string();
+        entry.manifest.widget.name = "其他".to_string();
+        entry.instance_key.clone_from(&entry.manifest.widget.id);
+        input.available = vec![super::super::ManagerAvailableWidget {
+            entry,
+            removed: true,
+        }];
+        let mut ui = super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY);
+        ui.entrance = super::super::SpringVal::new(1.0);
+        ui.shelf.category = super::super::ia::SHELF_MORE.to_string();
+        let gpu = crate::SharedGpuDevice::new_warp().expect("WARP device");
+        super::super::tests::paint_offscreen(&gpu, &mut ui);
+        let has = |ui: &super::super::ManagerUiState, test: fn(&HitId) -> bool| {
+            ui.hits.iter().any(|z| test(&z.id))
+        };
+        assert!(has(&ui, |id| matches!(id, HitId::ShelfInstall(_))));
+        assert!(!has(&ui, |id| matches!(id, HitId::ShelfAdd(..))));
+        let install = ui
+            .hits
+            .iter()
+            .find(|z| matches!(z.id, HitId::ShelfInstall(_)))
+            .map(|z| z.id.clone())
+            .expect("install");
+        let sent = std::cell::RefCell::new(Vec::new());
+        super::super::tests::with_runtime(
+            ui,
+            &mut |event| {
+                if let super::super::ManagerHostEvent::LiveChange(result) = event {
+                    sent.borrow_mut().push((
+                        result.install_bundled_ids.clone(),
+                        result.add_instances.len(),
+                    ));
+                }
+                false
+            },
+            |rt| {
+                rt.handle_click(HWND::default(), install.clone());
+                rt.handle_click(HWND::default(), install);
+                assert_eq!(*sent.borrow(), [(vec!["com.example.other".to_string()], 0)]);
+            },
         );
     }
 }

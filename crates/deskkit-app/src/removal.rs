@@ -17,6 +17,8 @@ use deskkit_desktop::{PersistedLayout, RemovedInstances};
 use deskkit_render::UNDO_REMOVAL_WINDOW;
 use deskkit_runtime::sanitize_widget_dir_name;
 
+use crate::smart_stack::StackSnapshot;
+
 /// 宿主真正刪除前多等的時間：管理中心的「復原」按鈕消失後才刪，避免邊界時序。
 const FINALIZE_MARGIN: Duration = Duration::from_secs(2);
 
@@ -39,6 +41,8 @@ pub struct PendingRemoval {
     pub was_enabled: bool,
     /// 移除前在桌面上的其他實例鍵（`套件 ID#n`，`FP-30`；復原時一併放回）
     pub extra_instances: Vec<String>,
+    /// 移除前每個桌面上的實例所在的堆疊、位置與排列順序（復原時一併放回）
+    pub stacks: Vec<StackSnapshot>,
     /// 逾時後真正刪除
     pub deadline: Instant,
 }
@@ -57,6 +61,7 @@ impl PendingRemoval {
             was_hidden_bundled,
             was_enabled,
             extra_instances: Vec::new(),
+            stacks: Vec::new(),
             deadline: Instant::now() + UNDO_REMOVAL_WINDOW + FINALIZE_MARGIN,
         }
     }
@@ -81,6 +86,15 @@ impl RemovalQueue {
         Some(self.items.remove(idx))
     }
 
+    /// 官方小工具在復原時限內又重新安裝：不再提供復原。暫存中的第三方套件不動（逾時仍要刪除）。
+    /// 回傳是否真的還在時限內。
+    pub fn forget_unstaged(&mut self, widget_id: &str) -> bool {
+        let before = self.items.len();
+        self.items
+            .retain(|p| p.widget_id != widget_id || p.staged_package);
+        before != self.items.len()
+    }
+
     /// 取出所有已逾時的移除。
     pub fn take_due(&mut self, now: Instant) -> Vec<PendingRemoval> {
         let (due, keep): (Vec<_>, Vec<_>) = self.items.drain(..).partition(|p| p.deadline <= now);
@@ -93,9 +107,12 @@ impl RemovalQueue {
         self.items.iter().map(|p| p.deadline).min()
     }
 
-    /// 取出全部（程式結束前完成刪除）。
-    pub fn take_all(&mut self) -> Vec<PendingRemoval> {
-        std::mem::take(&mut self.items)
+    /// 程式結束前要完成刪除的第三方套件。官方小工具的留在清單裡：登出被取消時還能復原，真的結束時
+    /// 由 [`crate::own_data`] 的紀錄在下次啟動接著刪。
+    pub fn take_for_exit(&mut self) -> Vec<PendingRemoval> {
+        let (staged, keep) = self.items.drain(..).partition(|p| p.staged_package);
+        self.items = keep;
+        staged
     }
 }
 
@@ -364,7 +381,7 @@ pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
 /// 回傳使用者安裝的套件是否已真正刪除（呼叫端據此清掉隱藏清單中的殘留 ID）。
 pub fn finalize_removal(item: &PendingRemoval, paths: &RemovalPaths) -> bool {
     if !item.staged_package {
-        // 內建套件只是隱藏（可還原），不刪除使用者資料
+        // 官方小工具沒有套件檔案要刪；它自己的資料由 [`crate::own_data`] 刪除，外觀與選項留著
         return false;
     }
     finalize_staged_id(&item.widget_id, paths)
@@ -644,7 +661,7 @@ mod tests {
         queue.push(a.clone());
         assert_eq!(queue.take_due(now), vec![a]);
         assert_eq!(queue.take("com.example.b"), Some(b));
-        assert_eq!(queue.take_all(), Vec::new());
+        assert_eq!(queue.take_for_exit(), Vec::new());
     }
 
     #[test]

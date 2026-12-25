@@ -1034,3 +1034,53 @@ fn keyboard_goes_down_the_list_and_stays_inside_the_sheet() {
         assert!(!rt.ui.accounts.sheet_open() && !rt.done);
     });
 }
+
+#[test]
+fn uninstalling_asks_first_and_says_what_is_lost() {
+    let host = RefCell::new(Vec::<Vec<String>>::new());
+    with_runtime(
+        ui_with(official(FOCUS, &[]), nothing_linked()),
+        &mut |event| {
+            if let ManagerHostEvent::LiveChange(result) = event {
+                host.borrow_mut().push(result.uninstall_widget_ids.clone());
+            }
+            false
+        },
+        |rt| {
+            rt.ui.ask_uninstall(0);
+            let confirm = rt.ui.accounts.confirm.clone().expect("sheet");
+            assert_eq!(confirm.title, "要解除安裝「待辦」嗎？");
+            assert!(confirm.body.contains("待辦事項與完成統計會全部刪除"));
+            assert!(
+                confirm
+                    .body
+                    .contains("Google、Microsoft 或 iCloud 帳號裡的待辦不受影響")
+            );
+            assert!(confirm.body.contains("從桌面移除"));
+            assert_eq!(confirm.dismiss_label(), "取消");
+            // 取消：什麼都沒有發生
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            assert!(rt.ui.undo.is_none() && host.borrow().is_empty());
+            rt.ui.ask_uninstall(0);
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+            assert_eq!(*host.borrow(), [vec![FOCUS.to_string()]]);
+            let undo = rt.ui.undo.as_ref().expect("undo");
+            // 停在原分頁也準時收起：之後資料真的會刪除
+            assert!(!undo.is_over(std::time::Instant::now()));
+            assert!(undo.is_over(undo.until));
+        },
+    );
+}
+
+#[test]
+fn a_widget_without_data_does_not_mention_any() {
+    let plain = uninstall_confirm(&official("com.deskkit.media", &[]));
+    assert!(!plain.body.contains("刪除。"), "{}", plain.body);
+    let mut mine = official("com.deskkit.media", &[]);
+    mine.source = PackageSource::UserInstalled;
+    assert!(
+        uninstall_confirm(&mine)
+            .body
+            .contains("設定與資料會一起刪除")
+    );
+}
