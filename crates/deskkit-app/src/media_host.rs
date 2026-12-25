@@ -185,6 +185,16 @@ pub fn dress_sample(nodes: &mut [FlatUiNode]) {
     }
 }
 
+/// 量測用：第 `step` 格的唱片角度與頻譜高度，以及示意的封面。
+pub fn dress_frame(nodes: &mut [FlatUiNode], step: u8) {
+    dress_sample(nodes);
+    fill(nodes, f32::from(step) * TURN, |count| {
+        let mut levels = sample_levels(count);
+        levels.rotate_left(usize::from(step) % count.max(1));
+        levels
+    });
+}
+
 /// 標明這張圖要用示意的封面（畫圖時忽略）。
 const SAMPLE_COVER: &str = ":sample@";
 

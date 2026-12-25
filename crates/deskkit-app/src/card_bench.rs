@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use deskkit_common::package::{PackageRegistry, serialize_config_kv};
-use deskkit_common::{FlatUiNode, SemanticColor, ThemeMode, UiNode, WidgetSize, WidgetToneConfig};
+use deskkit_common::{
+    FlatNodeKind, FlatUiNode, SemanticColor, ThemeMode, UiNode, WidgetSize, WidgetToneConfig,
+};
 use deskkit_desktop::PerfProcessSample;
 use deskkit_render::{
     BenchSurface, Drawn, GAUGE_STEP, PaintResourceCache, RenderPacket, SharedGpuDevice,
@@ -68,7 +70,7 @@ fn packet(
         font_family: None,
         tile_images: None,
         photos: None,
-        cover: None,
+        cover: crate::media_host::sample_cover(nodes),
         card_hover: 0.0,
     }
 }
@@ -263,6 +265,9 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
     if opts.bench_scenario.as_deref() == Some("card-faces") {
         return faces(opts, registry, &gpu, wallpaper.as_ref());
     }
+    if opts.bench_scenario.as_deref() == Some("card-live") {
+        return live(opts, registry, &gpu, wallpaper.as_ref());
+    }
     if opts.bench_scenario.as_deref() == Some("card-check") {
         return crate::card_check::run(opts, registry, &gpu, wallpaper.as_ref());
     }
@@ -368,6 +373,67 @@ fn faces(
             let label = format!("{style}（每 {} 秒）", step / 1_000);
             bench.measure(&label, size, &trees)?;
         }
+    }
+    Ok(())
+}
+
+/// `card-live`：會動的風格每一格的成本；乘上每秒幾格就是播放時的成本。停下來時一格都不畫。
+fn live(
+    opts: &CliOptions,
+    registry: &PackageRegistry,
+    gpu: &SharedGpuDevice,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<()> {
+    const MEDIA: &str = "com.deskkit.media";
+    let bench = Bench {
+        gpu,
+        wallpaper,
+        rounds: usize::try_from(opts.duration_secs.unwrap_or(120))?,
+    };
+    let host = new_wasm_host(opts, None)?;
+    for (style, label) in [
+        ("vinyl", "唱片（每秒 4 格）"),
+        ("spectrum", "頻譜（每秒約 12 格）"),
+        ("lyrics", "歌詞（每行一次）"),
+    ] {
+        for size in SIZES {
+            let mut trees = Vec::with_capacity(8);
+            for step in 0..8_u8 {
+                let words = format!(
+                    "ok;{step};一\u{1f}二\u{1f}三\u{1f}四\u{1f}五\u{1f}六\u{1f}七\u{1f}八\u{1f}九"
+                );
+                let config = [
+                    ("mode", "now-playing"),
+                    ("display_style", style),
+                    ("lyrics_state", words.as_str()),
+                ];
+                let mut widget = load(&host, registry, MEDIA, &config)?;
+                let mut nodes = render(&mut widget, size, DEMO_NOW_MS)?;
+                crate::media_host::dress_frame(
+                    &mut nodes,
+                    if style == "lyrics" { 0 } else { step },
+                );
+                trees.push(nodes);
+            }
+            bench.measure(label, size, &trees)?;
+        }
+    }
+    let config = [("mode", "overview"), ("chart_style", "rings4")];
+    let mut widget = load(&host, registry, "com.deskkit.system-monitor", &config)?;
+    for size in SIZES {
+        let nodes = render(&mut widget, size, DEMO_NOW_MS)?;
+        let trees: Vec<Vec<FlatUiNode>> = (0..8_u8)
+            .map(|step| {
+                let mut nodes = nodes.clone();
+                for node in &mut nodes {
+                    if let FlatNodeKind::RingGauge { ratio, .. } = &mut node.kind {
+                        *ratio = (*ratio + f32::from(step % 4) * 0.03).min(1.0);
+                    }
+                }
+                nodes
+            })
+            .collect();
+        bench.measure("四環（每次讀數）", size, &trees)?;
     }
     Ok(())
 }
