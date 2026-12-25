@@ -16,9 +16,9 @@ pub mod worker;
 
 pub use audio_mixer::{
     AudioOutputDevice, OutputKind, OutputsUnavailable, SwitchReport, control_audio_device,
-    current_output_devices, enumerate_audio_output_devices, request_output_switch,
-    serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
-    watch_audio_devices,
+    current_output_devices, enumerate_audio_output_devices, last_output_devices,
+    recheck_audio_devices, request_output_switch, serialize_audio_devices_state,
+    take_audio_devices_changed, take_switch_report, watch_audio_devices,
 };
 pub use collectors::{
     AudioControlCommand, WindowsTelemetryProvider, control_master_audio, is_listed_drive,

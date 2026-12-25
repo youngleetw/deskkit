@@ -138,9 +138,10 @@ use deskkit_telemetry::{
     AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
     TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, WirelessPolicy,
     control_audio_device, control_master_audio, current_output_devices,
-    enumerate_audio_output_devices, fetch_live_weather_state, request_output_switch,
-    send_media_command, serialize_audio_devices_state, take_audio_devices_changed,
-    take_switch_report, watch_audio_devices,
+    enumerate_audio_output_devices, fetch_live_weather_state, last_output_devices,
+    recheck_audio_devices, request_output_switch, send_media_command,
+    serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
+    watch_audio_devices,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
@@ -299,7 +300,22 @@ fn load_widget_config_state_dpapi(
         instance_key,
     ));
     let cipher = WindowsDpapiCipher;
-    load_instance_config_state(configs_dir, manifest, instance_key, Some(&cipher))
+    let mut loaded = load_instance_config_state(configs_dir, manifest, instance_key, Some(&cipher));
+    // 舊版會把輸出裝置清單一起存進設定檔；那是當時的裝置，不是現在的
+    loaded.values.remove(AUDIO_DEVICES_KEY);
+    loaded
+}
+
+/// 寫進設定檔的內容：不含目前的輸出裝置清單。
+fn values_for_disk(
+    values: &BTreeMap<String, String>,
+) -> std::borrow::Cow<'_, BTreeMap<String, String>> {
+    if !values.contains_key(AUDIO_DEVICES_KEY) {
+        return std::borrow::Cow::Borrowed(values);
+    }
+    let mut kept = values.clone();
+    kept.remove(AUDIO_DEVICES_KEY);
+    std::borrow::Cow::Owned(kept)
 }
 
 fn load_widget_config_dpapi(
@@ -321,7 +337,7 @@ fn save_widget_config_dpapi(
     deskkit_common::widget_config::save_widget_config_with_cipher(
         configs_dir,
         widget_id,
-        values,
+        &values_for_disk(values),
         Some(&cipher),
     )
 }
@@ -343,7 +359,7 @@ fn save_user_edited_widget_config_dpapi(
                 configs_dir,
                 widget_id,
                 defaults,
-                values,
+                &values_for_disk(values),
                 Some(&cipher),
             )
         },
@@ -6026,6 +6042,17 @@ fn step_desktop_widgets_frame(
                 || deskkit_desktop::is_remote_session(),
         );
         device_options::settle(widgets, &snap, configs_dir, false);
+        if fresh.contains(deskkit_telemetry::TelemetryChannel::AudioVolume)
+            && snap.audio.is_some()
+            && widgets.iter().any(|w| {
+                w.pkg.manifest.has_telemetry_permission("audio.volume")
+                    && lacks_output_devices(&w.config_values)
+            })
+        {
+            // 讀得到音量就一定有輸出裝置：清單是空的或還沒有，趁這次取樣再讀一次
+            recheck_audio_devices();
+            let _ = refresh_audio_devices(widgets);
+        }
         (Some(snap), fresh)
     } else {
         (None, deskkit_telemetry::ChannelSet::default())
@@ -11855,8 +11882,8 @@ fn inject_audio_devices(
     if pkg.manifest.has_telemetry_permission("audio.volume") {
         // 之後的插拔與切換由 Windows 通知（見 `refresh_audio_devices`）
         watch_audio_devices(deskkit_desktop::wake_ui_thread);
-        // 讀不到（與沒有裝置不同）時不推送，讀到後由 `refresh_audio_devices` 補上
-        let Some(devs) = current_output_devices() else {
+        // 現在讀不到（與沒有裝置不同）時先用最後一次的清單，讀到後由 `refresh_audio_devices` 更新
+        let Some(devs) = current_output_devices().or_else(last_output_devices) else {
             return;
         };
         // 空清單也要推送（明確的「目前沒有輸出裝置」狀態）：小工具收到空字串會清除
@@ -12016,10 +12043,13 @@ fn refreshed_widget_config(w: &ActiveWidget, configs_dir: &Path) -> BTreeMap<Str
 }
 
 /// 從磁碟重新讀到的設定，補上執行期注入、沒有寫進設定檔的值（即時天氣、音訊裝置等）。
+///
+/// 輸出裝置清單一律用目前的：只有插拔時才會更新，被檔案裡的舊清單蓋掉就要等到下一次插拔。
 fn merge_runtime_config(
     mut fresh: BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
+    fresh.remove(AUDIO_DEVICES_KEY);
     for (key, value) in current {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }
@@ -12520,6 +12550,13 @@ fn dodge_overlapping_desktop_icons(
 const AUDIO_DEVICES_KEY: &str = "audio_devices_state";
 /// 附在清單後面、告訴小工具「剛才的切換沒有成功」的標記；不留在設定裡。
 const AUDIO_SWITCH_FAILED: &str = ";!switch-failed";
+
+/// 卡片上沒有任何輸出裝置（清單是空的，或還沒有收到過）。
+fn lacks_output_devices(values: &BTreeMap<String, String>) -> bool {
+    values
+        .get(AUDIO_DEVICES_KEY)
+        .is_none_or(|state| state.trim().is_empty())
+}
 
 /// 讀取系統最新音訊輸出端點清單並即時推送回小工具（供音量與混音器毫秒級同步硬體狀態）。
 fn sync_audio_devices_into_widget(widget: &mut ActiveWidget) {
@@ -13158,6 +13195,65 @@ label = "開始／暫停"
         assert!(
             authorize_host_request(&report, &open("deskkit-action://devices/copy-report")).is_ok()
         );
+    }
+
+    /// 存檔時一起寫進設定檔的舊裝置清單，之後重新讀設定（加減卡片、換堆疊成員、改設定）時不可以蓋掉目前的清單。
+    #[test]
+    fn a_saved_device_list_never_replaces_the_current_one() {
+        const KEY: &str = "com.deskkit.media";
+        let dir = std::env::temp_dir().join(format!("deskkit-audio-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let manifest = manifest_with_permissions("telemetry = [\"audio.volume\"]");
+        let list = |state: &str, step: &str| {
+            BTreeMap::from([
+                (AUDIO_DEVICES_KEY.to_string(), state.to_string()),
+                ("volume_step".to_string(), step.to_string()),
+            ])
+        };
+        let current = list("spk|喇叭|50|0|1;hp|耳機|40|0|0", "5");
+        for stale in ["", "rdp|遠端音訊|30|0|1"] {
+            // 舊版寫好的設定檔（清單在檔案裡）與這一版的存檔都一樣
+            let old = deskkit_common::widget_config::save_widget_config_with_cipher(
+                &dir,
+                KEY,
+                &list(stale, "10"),
+                None,
+            );
+            assert!(old.is_ok());
+            for _ in 0..2 {
+                let read = load_widget_config_dpapi(&dir, &manifest, KEY);
+                let fresh = merge_runtime_config(read, &current);
+                assert_eq!(fresh.get(AUDIO_DEVICES_KEY), current.get(AUDIO_DEVICES_KEY));
+                assert_eq!(fresh.get("volume_step").map(String::as_str), Some("10"));
+                let saved = save_user_edited_widget_config_dpapi(
+                    &dir,
+                    KEY,
+                    &BTreeMap::new(),
+                    &list(stale, "10"),
+                );
+                assert!(saved.is_ok());
+            }
+            let path = deskkit_common::widget_config::widget_config_path(&dir, KEY);
+            let text = fs::read_to_string(path).unwrap_or_default();
+            assert!(!text.contains(AUDIO_DEVICES_KEY), "{text}");
+            // 背景合併好的設定（情境、匯入）直接套用時也一樣
+            let merged = merge_runtime_config(list(stale, "10"), &current);
+            assert_eq!(
+                merged.get(AUDIO_DEVICES_KEY),
+                current.get(AUDIO_DEVICES_KEY)
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 沒有清單或清單是空的才需要對照音量再讀一次；有裝置時不讀。
+    #[test]
+    fn only_a_missing_or_empty_device_list_is_read_again() {
+        let state =
+            |state: &str| BTreeMap::from([(AUDIO_DEVICES_KEY.to_string(), state.to_string())]);
+        assert!(lacks_output_devices(&BTreeMap::new()));
+        assert!(lacks_output_devices(&state("")));
+        assert!(!lacks_output_devices(&state("a|喇叭|50|0|1")));
     }
 
     /// 失敗標記只出現在那一次推送，不留在設定裡；裝置代碼原樣經過動作路徑。
