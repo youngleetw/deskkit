@@ -107,6 +107,29 @@ fn cards_without_a_timeline_stay_asleep() {
     }
 }
 
+/// 音量混音器的卡片在播放音樂時也不每秒醒來；切回正在播放就恢復。
+#[test]
+fn a_mixer_card_is_not_woken_while_music_plays() {
+    let mut w = crate::MediaWidget::default();
+    assert!(
+        w.on_init(&format!("mode = volume-mixer\n{DEVICES}"))
+            .is_ok()
+    );
+    let wire = format!("{STATE_KEY} = {}", line(98_400, AT).to_wire());
+    assert!(w.on_config_changed(&wire).is_ok());
+    let mut batch = track("Midnight City", "M83", "Hurry Up");
+    batch.timestamp_ms = AT;
+    let _ = w.on_telemetry(&batch);
+    assert!(w.now_playing.is_playing());
+    assert_eq!(w.now_playing.next_tick(AT), AT + IDLE_WAKE_MS);
+
+    assert!(w.on_config_changed("mode = now-playing").is_ok());
+    assert_eq!(w.now_playing.next_tick(AT), AT + 600);
+    assert!(w.on_wakeup(AT + 600));
+    assert!(w.on_config_changed("mode = volume-mixer").is_ok());
+    assert_eq!(w.now_playing.next_tick(AT + 600), AT + 600 + IDLE_WAKE_MS);
+}
+
 #[test]
 fn a_new_track_and_a_jump_are_shown_at_once() {
     let size = WidgetSize::Medium4x2;

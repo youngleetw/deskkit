@@ -46,6 +46,8 @@ pub struct NowPlayingMode {
     scrub: playhead::Scrub,
     /// 位置可以往回走：換了一段內容，或播放器回報往回跳
     may_go_back: bool,
+    /// 卡片正在顯示另一個模式
+    hidden: bool,
     /// 主音量；尚未收到音訊遙測或裝置清單時為 `None`
     volume_pct: Option<u8>,
     muted: bool,
@@ -66,6 +68,7 @@ impl Default for NowPlayingMode {
             timeline_drawn: Cell::new(true),
             scrub: playhead::Scrub::default(),
             may_go_back: false,
+            hidden: false,
             volume_pct: None,
             muted: false,
             style: PlayerStyle::Classic,

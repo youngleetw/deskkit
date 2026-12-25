@@ -53,6 +53,8 @@ impl Widget for MediaWidget {
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
         self.mode = MediaMode::from_config(config).unwrap_or_default();
+        self.now_playing
+            .set_hidden(self.mode != MediaMode::NowPlaying);
         self.now_playing.on_init(config)?;
         self.mixer.on_init(config)
     }
@@ -64,6 +66,7 @@ impl Widget for MediaWidget {
                 self.mixer.close_outputs();
             }
             self.mode = mode;
+            self.now_playing.set_hidden(mode != MediaMode::NowPlaying);
         }
         self.now_playing.on_config_changed(config)?;
         self.mixer.on_config_changed(config)
