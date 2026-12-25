@@ -116,6 +116,11 @@ value = "compact_cards"
 label = "只有數字"
 picture = "values_two"
 
+[[config.options]]
+value = "quality"
+label = "網路品質"
+picture = "link_quality"
+
 [[config]]
 key = "show_free"
 label = "顯示剩餘空間"
