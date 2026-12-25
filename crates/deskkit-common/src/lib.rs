@@ -70,6 +70,8 @@ pub mod atomic_file;
 pub mod archive;
 
 /// 社群小工具預覽圖的 PNG 解碼（純 Rust，只收固定的格式與大小；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod preview_png;
 
 /// 社群小工具清單：驗簽、解析、防重放與撤銷比對（僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]

@@ -387,6 +387,7 @@ dependencies = [
  "deskkit-render",
  "deskkit-runtime",
  "deskkit-telemetry",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "tracing",
@@ -430,6 +431,7 @@ name = "deskkit-connect"
 version = "0.11.0"
 dependencies = [
  "deskkit-common",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "sha2 0.11.3",

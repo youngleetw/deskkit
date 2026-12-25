@@ -38,6 +38,13 @@ impl ArchiveLimits {
         max_file_bytes: 32 * MIB,
         max_total_bytes: 40 * MIB,
     };
+    /// 社群小工具的預覽圖（`previews.zip`）：每種樣式 × 尺寸 × 深淺色一張。
+    pub const STORE_PREVIEWS: Self = Self {
+        max_archive_bytes: 2 * MIB,
+        max_entries: 224,
+        max_file_bytes: MIB,
+        max_total_bytes: 4 * MIB,
+    };
     /// 應用程式內更新的發行安裝包（主程式、`wgt` 與全部內建套件）。
     pub const RELEASE_BUNDLE: Self = Self {
         max_archive_bytes: 200 * MIB,
@@ -613,6 +620,22 @@ fn write_entries(bytes: &[u8], entries: &[ParsedEntry], dest: &Path) -> Result<(
     Ok(())
 }
 
+/// 把壓縮檔的檔案解到記憶體 `(路徑, 內容)`；資料夾項目略過。先完整驗證，解開時每個檔案的實際長度
+/// 不得超過（也必須等於）已通過上限檢查的長度。
+///
+/// # Errors
+/// 壓縮檔不合法或超過 `limits` 時回傳 [`ArchiveError`]。
+pub fn read_entries(
+    bytes: &[u8],
+    limits: &ArchiveLimits,
+) -> Result<Vec<(String, Vec<u8>)>, ArchiveError> {
+    parse_archive(bytes, limits)?
+        .iter()
+        .filter(|entry| !entry.is_dir)
+        .map(|entry| Ok((entry.segments.join("/"), decode_entry(bytes, entry)?)))
+        .collect()
+}
+
 /// 把壓縮檔解到**新建立的** `dest` 資料夾（已存在即拒絕）。先完整驗證，任何失敗都刪除 `dest`。
 ///
 /// # Errors
@@ -832,6 +855,38 @@ mod tests {
         assert!(check(&err), "{tag}: unexpected error {err:?}");
         assert!(!dest.exists(), "{tag}: nothing may be written");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn entries_are_read_into_memory_within_the_limits() {
+        let limits = ArchiveLimits {
+            max_archive_bytes: 10_000,
+            max_entries: 2,
+            max_file_bytes: 100,
+            max_total_bytes: 150,
+        };
+        let read = |files: &[(&str, &[u8])]| read_entries(&write_zip(files).unwrap(), &limits);
+        let picture = [1_u8; 80];
+        assert_eq!(
+            read(&[("a.png", &picture[..70]), ("b.png", &picture)]).unwrap(),
+            [
+                ("a.png".to_string(), picture[..70].to_vec()),
+                ("b.png".to_string(), picture.to_vec())
+            ]
+        );
+        assert!(matches!(
+            read(&[("a.png", &[0; 101])]),
+            Err(ArchiveError::EntryTooLarge { .. })
+        ));
+        assert!(matches!(
+            read(&[("a.png", &picture), ("b.png", &picture)]),
+            Err(ArchiveError::TotalTooLarge { .. })
+        ));
+        assert!(matches!(
+            read(&[("a", b"x"), ("b", b"x"), ("c", b"x")]),
+            Err(ArchiveError::TooManyEntries { .. })
+        ));
+        assert!(read_entries(b"not a zip", &limits).is_err());
     }
 
     #[test]

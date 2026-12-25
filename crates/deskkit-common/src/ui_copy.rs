@@ -657,6 +657,23 @@ pub const PACKAGE_FILE_MISSING: &str =
 pub const PACKAGE_FILE_NOT_FOUND: &str =
     "找不到 .dkwidget 套件檔：{path}。請確認檔案仍在原處後再試。";
 
+// ── 社群小工具 ──
+
+/// 安裝失敗：連不上。
+pub const STORE_FAIL_OFFLINE: &str = "無法連線，沒有安裝。";
+/// 安裝失敗：大小或雜湊與清單不同。
+pub const STORE_FAIL_MISMATCH: &str = "下載的內容與清單不符，沒有安裝。";
+/// 安裝失敗：伺服器錯誤。
+pub const STORE_FAIL_SERVER: &str = "GitHub 暫時無法提供檔案，沒有安裝。";
+/// 安裝失敗：磁碟。
+pub const STORE_FAIL_DISK: &str = "無法寫入磁碟，沒有安裝。請確認磁碟空間。";
+/// 安裝失敗：背景工作無法開始或中止。
+pub const STORE_FAIL_BUSY: &str = "系統資源不足，沒有安裝。請稍後再試。";
+/// 安裝失敗：這個版本在同意之後被撤銷。
+pub const STORE_FAIL_REVOKED: &str = "倉庫已停用這個版本，沒有安裝。";
+/// 撤銷沒有寫原因時的說明。
+pub const STORE_REVOKED_NO_REASON: &str = "沒有說明原因";
+
 // ── 小對話框與卡片右鍵選單 ──
 
 /// 小工具沒有指定時，輸入框的確認按鈕。

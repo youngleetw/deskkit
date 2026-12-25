@@ -66,6 +66,7 @@ mod shared_settings;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
+mod store_host;
 mod style_matrix;
 mod thumb_bench;
 mod thumbnails;
