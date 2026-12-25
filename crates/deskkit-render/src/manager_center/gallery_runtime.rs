@@ -1661,6 +1661,22 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
+    fn a_folded_row_is_repainted_when_its_preview_arrives_later() {
+        use super::super::{retained::Damage, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        paint_offscreen(&gpu, &mut ui);
+        assert!(!ui.thumb_wants.is_empty());
+        for want in ui.thumb_wants.clone() {
+            assert!(!want.live, "收合的列不做即時更新");
+            let Damage::Areas(areas) = ui.thumb_damage([&want.key].into_iter()) else {
+                panic!("只重畫那一列");
+            };
+            assert!(!areas.is_empty(), "{:?}", want.key);
+        }
+    }
+
+    #[test]
     fn a_category_with_few_contents_starts_unfolded() {
         let mut ui = shelf_ui();
         let cpu = gallery::ContentId {

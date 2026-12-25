@@ -1508,6 +1508,16 @@ unsafe fn paint_row(
         (label, hit, place)
     });
     let visible = in_view(ui, bounds, list_clip);
+    if visible && closed > 0.001 {
+        // 每次都登記，不論這次重畫有沒有碰到這一列：縮圖晚點才到時要知道重畫哪裡。
+        // 範圍是整列，名稱旁的「示意」也會跟著更新
+        for ((look, _), place) in content.looks.iter().zip(&previews) {
+            if let Some(key) = thumb_key(ui, w, size, look) {
+                let card = CardFrame::new(key, None, w, rect(bounds), rect(*place));
+                ui.frame.cards.push(card);
+            }
+        }
+    }
     if visible && !culled(&rect(bounds)) {
         let hovered = !row.fixed && ui.hovered.as_ref() == Some(&hit);
         // SAFETY: 呼叫端確保位於有效繪製階段。
@@ -1625,8 +1635,6 @@ unsafe fn paint_row(
                     continue;
                 };
                 sample |= key_is_sample(ui, &key);
-                let card = CardFrame::new(key.clone(), None, w, rect(*place), rect(*place));
-                ui.frame.cards.push(card);
                 with_opacity(page, place.inflate(6.0), closed, || {
                     draw_thumbnail(page, ui, &key, *place, block.preview_scale, None)
                 })?;
