@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -118,25 +118,25 @@ fn confirm_switch(
 
 /// 重試登記通知與讀取清單，兩者都成功、而且每個裝置都讀得到就停止。
 ///
-/// `read` 回傳清單與它是否完整。清單第一次讀到時就交給 `deliver`；登記比較晚成功時再交一次，
-/// 補上登記之前錯過的改變；之後才讀到完整的清單時也再交一次。回傳是否都成功。
+/// `read` 回傳清單與還讀不到的裝置數。清單第一次讀到時就交給 `deliver`；登記比較晚成功時再交一次，
+/// 補上登記之前錯過的改變；之後讀不到的裝置變少時也再交一次，沒有進展就不打擾宿主。回傳是否都成功。
 fn recover<T>(
     register: &mut dyn FnMut() -> bool,
-    read: &mut dyn FnMut() -> Option<(T, bool)>,
+    read: &mut dyn FnMut() -> Option<(T, usize)>,
     deliver: &mut dyn FnMut(T),
     wait: &mut dyn FnMut(Duration),
 ) -> bool {
-    let (mut delivered, mut delivered_complete) = (false, false);
+    // 上次交出的清單：當時是否已登記、還有幾個裝置讀不到
+    let mut delivered: Option<(bool, usize)> = None;
     for delay in RECOVER_DELAYS {
         wait(delay);
         let registered = register();
-        if let Some((list, complete)) = read() {
-            if registered || !delivered || (complete && !delivered_complete) {
+        if let Some((list, missing)) = read() {
+            if delivered.is_none_or(|(known, before)| (registered && !known) || missing < before) {
                 deliver(list);
-                delivered = true;
-                delivered_complete |= complete;
+                delivered = Some((registered, missing));
             }
-            if registered && complete {
+            if registered && missing == 0 {
                 return true;
             }
         }
@@ -158,6 +158,14 @@ struct SyncState {
     recovered: Option<(u64, Vec<AudioOutputDevice>)>,
     /// 最近一次可靠的清單；還沒讀到過時為 `None`
     last: Option<Vec<AudioOutputDevice>>,
+    /// 目前的 [`RETRY_CAUSE`]
+    cause: u64,
+    /// 最近一次要求重試時的 [`RETRY_CAUSE`]
+    asked_cause: Option<u64>,
+    /// 重試一輪仍讀不到的裝置：有新的原因之前不再重試，也不顯示舊的音量
+    given_up: Vec<String>,
+    /// 重試一輪仍讀不到整份清單
+    given_up_all: bool,
 }
 
 /// 背景重試的狀態。
@@ -202,6 +210,68 @@ impl SyncState {
     }
 }
 
+impl SyncState {
+    /// 換了原因（裝置通知、解除鎖定或喚醒）：之前放棄的裝置再試一次。
+    fn note_cause(&mut self, cause: u64) {
+        if cause != self.cause {
+            self.cause = cause;
+            self.given_up.clear();
+            self.given_up_all = false;
+        }
+    }
+
+    /// 收下一次讀取：暫時讀不到的裝置補上最後一次的樣子；回傳清單與還讀不到的裝置代碼，不含已經放棄的。
+    /// `None` 表示整份清單都讀不到。
+    fn accept(
+        &mut self,
+        cause: u64,
+        reading: Option<OutputReading>,
+    ) -> Option<(Vec<AudioOutputDevice>, Vec<String>)> {
+        self.note_cause(cause);
+        let mut reading = reading?;
+        self.given_up_all = false;
+        reading
+            .unreadable
+            .retain(|(id, _)| !self.given_up.contains(id));
+        let missing = reading
+            .unreadable
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let devices = fill_unreadable(reading, self.last.as_deref());
+        self.last = Some(devices.clone());
+        Some((devices, missing))
+    }
+
+    /// 這次讀取之後要不要重試。同一個原因只重試一輪；重試途中又讀不到，由這一輪回答。
+    fn should_retry(&mut self, missing: Option<usize>) -> bool {
+        let wanted = missing.map_or(!self.given_up_all, |count| count > 0)
+            && (!self.recovery.running || self.asked_cause != Some(self.cause));
+        if wanted {
+            self.asked_cause = Some(self.cause);
+        }
+        wanted
+    }
+
+    /// 一輪重試結束，不再繼續。`left` 為仍讀不到的裝置，`None` 表示整份清單都讀不到。
+    /// 回傳卡片上是否還有它們的舊資料，要請宿主更新。
+    fn give_up(&mut self, left: Option<Vec<String>>) -> bool {
+        let Some(left) = left else {
+            self.given_up_all = true;
+            return false;
+        };
+        let shown = self
+            .last
+            .as_ref()
+            .is_some_and(|last| last.iter().any(|d| left.contains(&d.id)));
+        if shown {
+            self.recovered = None;
+        }
+        self.given_up.extend(left);
+        shown
+    }
+}
+
 impl Recovery {
     /// 要求重試；回傳是否要啟動新的執行緒。
     const fn begin(&mut self) -> bool {
@@ -239,7 +309,19 @@ static STATE: Mutex<SyncState> = Mutex::new(SyncState {
     },
     recovered: None,
     last: None,
+    cause: 0,
+    asked_cause: None,
+    given_up: Vec::new(),
+    given_up_all: false,
 });
+
+/// 值得再試一輪的原因發生過幾次；沒有新的原因時，讀不到的裝置只重試一輪。
+static RETRY_CAUSE: AtomicU64 = AtomicU64::new(0);
+
+/// 記下一個新的原因；由 Windows 的通知呼叫，不得久留。
+pub(super) fn allow_new_round() {
+    RETRY_CAUSE.fetch_add(1, Ordering::AcqRel);
+}
 
 fn state() -> MutexGuard<'static, SyncState> {
     // 每次持有鎖都只改幾個欄位，中途不會留下不一致的內容
@@ -262,7 +344,13 @@ pub fn take_audio_devices_changed() -> bool {
         && DEVICES_CHANGED.swap(false, Ordering::AcqRel)
 }
 
-/// 請宿主下一輪重新讀一次清單：工作階段恢復，或卡片上的清單與其他讀數互相矛盾時使用，不必等下一則通知。
+/// 解除鎖定或從睡眠醒來：重新讀一次清單，先前放棄的裝置也再試一輪。
+pub fn resume_audio_devices() {
+    allow_new_round();
+    recheck_audio_devices();
+}
+
+/// 請宿主下一輪重新讀一次清單：卡片上的清單與其他讀數互相矛盾時使用，不必等下一則通知。
 /// 還沒有卡片用過清單（[`super::watch_audio_devices`]）時不做事。
 pub fn recheck_audio_devices() {
     if WAKE_HOST.get().is_some() {
@@ -276,18 +364,15 @@ pub fn last_output_devices() -> Option<Vec<AudioOutputDevice>> {
     state().last.clone()
 }
 
-/// 把暫時讀不到內容的裝置補上最後一次的樣子；回傳清單與它是否完整。
-///
-/// 從來沒讀到過的裝置補不了，等重試。
+/// 把暫時讀不到內容的裝置補上最後一次的樣子；從來沒讀到過的裝置補不了，等重試。
 fn fill_unreadable(
     reading: OutputReading,
     last: Option<&[AudioOutputDevice]>,
-) -> (Vec<AudioOutputDevice>, bool) {
+) -> Vec<AudioOutputDevice> {
     let OutputReading {
         mut devices,
         unreadable,
     } = reading;
-    let complete = unreadable.is_empty();
     for (id, is_default) in unreadable {
         if let Some(known) = last.and_then(|last| last.iter().find(|d| d.id == id)) {
             devices.push(AudioOutputDevice {
@@ -297,7 +382,7 @@ fn fill_unreadable(
         }
     }
     sort_outputs(&mut devices);
-    (devices, complete)
+    devices
 }
 
 /// 取走最近一次切換的結果。
@@ -322,24 +407,21 @@ pub fn current_output_devices() -> Option<Vec<AudioOutputDevice>> {
     if let Some((generation, devices)) = recovered
         && generation == default_output_generation()
     {
-        state().last = Some(devices.clone());
         return Some(devices);
     }
-    let reading = read_outputs();
-    let filled = {
+    let cause = RETRY_CAUSE.load(Ordering::Acquire);
+    let reading = read_outputs().ok();
+    let (accepted, retry) = {
         let mut state = state();
-        let filled = reading
-            .ok()
-            .map(|reading| fill_unreadable(reading, state.last.as_deref()));
-        if let Some((devices, _)) = &filled {
-            state.last = Some(devices.clone());
-        }
-        filled
+        let accepted = state.accept(cause, reading);
+        let missing = accepted.as_ref().map(|(_, missing)| missing.len());
+        let retry = state.should_retry(missing);
+        (accepted, retry)
     };
-    if !filled.as_ref().is_some_and(|(_, complete)| *complete) {
+    if retry {
         start_recovery();
     }
-    filled.map(|(devices, _)| devices)
+    accepted.map(|(devices, _)| devices)
 }
 
 /// 替小工具 `requester` 改用輸出裝置 `id`；結果以 [`take_switch_report`] 取得，宿主會被叫醒。
@@ -391,15 +473,27 @@ pub(super) fn start_recovery() {
         .spawn(|| {
             let _com = WorkerApartment::enter();
             loop {
+                // 最近一次讀取後仍讀不到的裝置；整份清單都讀不到時為 `None`
+                let mut left = None;
+                // 每輪第一次、以及讀不到清單之後才讓主音量重新取得裝置
+                let mut renew = true;
                 let succeeded = recover(
                     &mut register_from_worker,
                     &mut || {
                         state().recovery.before_read();
-                        // 先換代再讀：主音量重新取得裝置；讀取期間有新通知時，這份清單就不再採用
-                        let generation = DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-                        let reading = read_outputs().ok()?;
-                        let (devices, complete) = fill_unreadable(reading, state().last.as_deref());
-                        Some(((generation, devices), complete))
+                        // 先換代再讀：讀取期間有新通知時，這份清單就不再採用
+                        let generation = if renew {
+                            DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+                        } else {
+                            default_output_generation()
+                        };
+                        let cause = RETRY_CAUSE.load(Ordering::Acquire);
+                        let reading = read_outputs().ok();
+                        renew = reading.is_none();
+                        let accepted = state().accept(cause, reading);
+                        left = accepted.as_ref().map(|(_, missing)| missing.clone());
+                        let (devices, missing) = accepted?;
+                        Some(((generation, devices), missing.len()))
                     },
                     &mut |list| {
                         state().recovered = Some(list);
@@ -407,9 +501,17 @@ pub(super) fn start_recovery() {
                     },
                     &mut std::thread::sleep,
                 );
-                if !state().recovery.end_round(succeeded) {
-                    return;
+                let stale = {
+                    let mut state = state();
+                    if state.recovery.end_round(succeeded) {
+                        continue;
+                    }
+                    state.give_up(left)
+                };
+                if stale {
+                    mark_changed_and_wake();
                 }
+                return;
             }
         });
     if started.is_err() {
