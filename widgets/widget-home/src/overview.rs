@@ -2,10 +2,11 @@
 
 use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 
-use crate::model::Device;
+use crate::model::{Device, Link};
 use crate::view::{
-    GAP, View, blank, caption, card, centered, column, device_line, device_strip, device_tile,
-    header, icon, label, pager, power_switch, refresh_button, row, scene_pill, status, tone, value,
+    GAP, View, blank, button, caption, card, cells, centered, column, device_line, device_strip,
+    device_tile, halves, header, icon, label, pager, power_switch, refresh_button, row, scene_pill,
+    status, tone, value,
 };
 
 /// 裝置磚與房間小標的高度，用來決定一頁放得下幾排。
@@ -15,6 +16,10 @@ const ROOM_GAP: f32 = 8.0;
 
 /// 依尺寸排版。
 pub fn build(view: &View) -> UiNode {
+    // 只有一台時整張卡片都給它
+    if let [device] = view.home.devices.as_slice() {
+        return crate::single::build(view, device);
+    }
     match view.size {
         WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => single(view, view.home.devices.first()),
         WidgetSize::Small2x2 => tiles(view, 2),
@@ -31,39 +36,30 @@ pub fn single(view: &View, device: Option<&Device>) -> UiNode {
         return card(view.size, 0.0, Vec::new());
     };
     if view.size == WidgetSize::Short2x1 {
-        let (text, color) = status(view, device, 80.0);
+        let (text, color) = status(view, device, 70.0);
+        let key = if device.link == Link::TokenInvalid {
+            Some(rejoin(device))
+        } else {
+            device.on.map(|_| power_switch(view, device))
+        };
+        let words = vec![
+            label(&device.name, 12.5, 500, SemanticColor::Primary),
+            value(text, 12.0, 500, color),
+        ];
+        let mut line = vec![
+            icon(device.icon, 20, tone(view, device)),
+            column(1.0, words).with_flex_share(1.0),
+        ];
+        line.extend(key);
         return card(
             view.size,
             0.0,
-            vec![
-                UiNode::Spacer,
-                row(
-                    6.0,
-                    vec![
-                        column(
-                            2.0,
-                            vec![
-                                label(&device.name, 13.0, 500, SemanticColor::Primary),
-                                value(text, 12.0, 500, color),
-                            ],
-                        )
-                        .with_flex_share(1.0),
-                        if device.on.is_some() {
-                            power_switch(view, device)
-                        } else {
-                            icon(device.icon, 22, tone(view, device))
-                        },
-                    ],
-                ),
-                UiNode::Spacer,
-            ],
+            vec![UiNode::Spacer, row(7.0, line), UiNode::Spacer],
         );
     }
+    // 圖示、文字與開關上下平均分布
     let (text, color) = status(view, device, 52.0);
-    let mut children = vec![
-        blank(4.0),
-        centered(icon(device.icon, 24, tone(view, device))),
-        blank(4.0),
+    let words = vec![
         label(
             format!("[center]{}", device.name),
             12.0,
@@ -71,12 +67,30 @@ pub fn single(view: &View, device: Option<&Device>) -> UiNode {
             SemanticColor::Primary,
         ),
         value(format!("[center]{text}"), 11.5, 500, color),
+    ];
+    let mut children = vec![
+        UiNode::Spacer,
+        centered(icon(device.icon, 30, tone(view, device))),
+        UiNode::Spacer,
+        column(1.0, words),
         UiNode::Spacer,
     ];
-    if device.on.is_some() {
+    if device.link == Link::TokenInvalid {
+        children.push(rejoin(device));
+    } else if device.on.is_some() {
         children.push(centered(power_switch(view, device)));
     }
-    card(view.size, 2.0, children)
+    card(view.size, 0.0, children)
+}
+
+/// 小卡片上的「重新加入」：開啟管理中心的那台裝置。
+fn rejoin(device: &Device) -> UiNode {
+    button(
+        format!("manage:{}", device.id),
+        "加入",
+        Some(":primary"),
+        30.0,
+    )
 }
 
 /// 這一頁的範圍與總頁數。
@@ -88,14 +102,9 @@ fn paged(count: usize, room: usize, page: usize) -> (std::ops::Range<usize>, usi
 }
 
 /// 一排磚；不足的格子留白，磚的寬度不變。
-fn tile_row(view: &View, devices: &[&Device], width: f32) -> UiNode {
-    row(
-        GAP,
-        devices
-            .iter()
-            .map(|d| device_tile(view, d, width))
-            .collect(),
-    )
+fn tile_row(view: &View, devices: &[&Device], columns: usize, width: f32) -> UiNode {
+    let tiles = devices.iter().map(|d| device_tile(view, d, width));
+    cells(tiles.collect(), columns)
 }
 
 /// 2×2 與 4×2：標題與兩排磚。放不下時最後一格換成翻頁鍵。
@@ -110,14 +119,14 @@ fn tiles(view: &View, columns: usize) -> UiNode {
         columns * 2
     };
     let (range, page, pages) = paged(devices.len(), room, view.page);
-    let mut cells: Vec<UiNode> = devices[range]
+    let mut tiles: Vec<UiNode> = devices[range]
         .iter()
         .map(|d| device_tile(view, d, width))
         .collect();
     if pages > 1 {
-        cells.resize_with(room, || blank(TILE - 2.0).with_width(width));
+        tiles.resize_with(room, || blank(TILE - 2.0).with_width(width));
         let more = format!("+{}", devices.len() - room);
-        cells.push(
+        tiles.push(
             UiNode::VStack {
                 gap: 1.0,
                 padding: 7.0,
@@ -138,16 +147,16 @@ fn tiles(view: &View, columns: usize) -> UiNode {
         );
     }
     let mut children = vec![header(view, view.width()), UiNode::Spacer];
-    let mut cells = cells.into_iter();
+    let mut tiles = tiles.into_iter();
     for at in 0..2 {
-        let line: Vec<UiNode> = cells.by_ref().take(columns).collect();
+        let line: Vec<UiNode> = tiles.by_ref().take(columns).collect();
         if line.is_empty() {
             break;
         }
         if at > 0 {
             children.push(blank(GAP));
         }
-        children.push(row(GAP, line));
+        children.push(cells(line, columns));
     }
     if view.home.devices.len() <= columns {
         children.push(UiNode::Spacer);
@@ -174,7 +183,7 @@ fn strips(view: &View) -> UiNode {
         children.push(centered(pager(page, pages)));
     } else if !view.home.scenes.is_empty() {
         let scenes = view.home.scenes.iter().take(1);
-        children.extend(scenes.map(|s| scene_pill(view, s, view.width(), 28.0)));
+        children.extend(scenes.map(|s| scene_pill(view, s, view.width())));
     }
     card(view.size, 0.0, children)
 }
@@ -198,7 +207,7 @@ fn sections<'a>(view: &View<'a>, columns: usize, height: f32) -> Vec<Vec<Section
             devices = sensors;
             String::new()
         } else {
-            let online = |d: &&&Device| d.link == crate::model::Link::Online;
+            let online = |d: &&&Device| d.link == Link::Online;
             let texts = sensors.iter().filter(online).flat_map(|d| d.readings());
             texts
                 .map(|(_, t)| t)
@@ -236,7 +245,19 @@ fn sections<'a>(view: &View<'a>, columns: usize, height: f32) -> Vec<Vec<Section
 }
 
 /// 分組的磚格。
-fn groups(view: &View, page: &[Section], columns: usize, width: f32) -> UiNode {
+fn groups(view: &View, page: &[Section], columns: usize, width: f32, height: f32) -> UiNode {
+    // 用剩的高度平均放在房間之間，卡片下半部不會空一大塊
+    let used: f32 = page
+        .iter()
+        .map(|s| {
+            #[allow(clippy::cast_precision_loss)] // 一頁最多十幾排
+            let rows = s.devices.len().div_ceil(columns) as f32;
+            LABEL + rows * (TILE + GAP) - GAP
+        })
+        .sum();
+    #[allow(clippy::cast_precision_loss)]
+    let between = page.len().saturating_sub(1).max(1) as f32;
+    let gap = ((height - used) / between).clamp(ROOM_GAP, 22.0);
     let list = page
         .iter()
         .map(|section| {
@@ -257,12 +278,12 @@ fn groups(view: &View, page: &[Section], columns: usize, width: f32) -> UiNode {
                 section
                     .devices
                     .chunks(columns)
-                    .map(|line| tile_row(view, line, width)),
+                    .map(|line| tile_row(view, line, columns, width)),
             );
             column(GAP, lines)
         })
         .collect();
-    column(ROOM_GAP, list)
+    column(gap, list)
 }
 
 /// 4×4：依房間分組的三欄磚格，底列是場景與重新整理。
@@ -276,7 +297,7 @@ fn large(view: &View) -> UiNode {
         .scenes
         .iter()
         .take(room)
-        .map(|s| scene_pill(view, s, 84.0, 28.0))
+        .map(|s| scene_pill(view, s, 84.0))
         .collect();
     footer.push(UiNode::Spacer);
     if pages.len() > 1 {
@@ -289,7 +310,7 @@ fn large(view: &View) -> UiNode {
         vec![
             header(view, view.width()),
             blank(6.0),
-            groups(view, shown, 3, 98.0),
+            groups(view, shown, 3, 98.0, 246.0),
             UiNode::Spacer,
             row(6.0, footer),
         ],
@@ -298,25 +319,29 @@ fn large(view: &View) -> UiNode {
 
 /// 6×4：左邊依房間分組的磚格，右邊場景與正在使用的裝置。
 fn wide(view: &View) -> UiNode {
-    const LEFT: f32 = 304.0;
-    const RIGHT: f32 = 151.0;
+    const LEFT: f32 = 292.0;
+    const RIGHT: f32 = 167.0;
     let pages = sections(view, 3, 281.0);
     let page = view.page % pages.len().max(1);
     let shown = pages.get(page).map_or(&[][..], Vec::as_slice);
-    let left = column(6.0, vec![header(view, LEFT), groups(view, shown, 3, 98.0)]).with_width(LEFT);
+    let left = column(
+        6.0,
+        vec![header(view, LEFT), groups(view, shown, 3, 94.0, 281.0)],
+    )
+    .with_width(LEFT);
 
     let mut right = Vec::new();
     let scenes = &view.home.scenes;
     if !scenes.is_empty() {
         right.push(caption("場景"));
         for pair in scenes.iter().take(6).collect::<Vec<_>>().chunks(2) {
-            let pair = pair.iter().map(|s| scene_pill(view, s, 73.0, 30.0));
-            right.push(row(GAP, pair.collect()));
+            let pair = pair.iter().map(|s| scene_pill(view, s, 81.0));
+            right.push(cells(pair.collect(), 2));
         }
         right.push(blank(4.0));
     }
     // 場景用掉幾列，剩下的高度就少放幾台
-    let room = 5 - scenes.len().min(6).div_ceil(2);
+    let room = 6 - scenes.len().min(6).div_ceil(2);
     let open: Vec<&Device> = running(view).take(room + 1).collect();
     right.push(caption("現在開著"));
     if open.is_empty() {
@@ -331,22 +356,11 @@ fn wide(view: &View) -> UiNode {
     footer.push(UiNode::Spacer);
     footer.push(refresh_button(view));
     right.push(row(0.0, footer));
-    card(
-        view.size,
-        0.0,
-        vec![row(
-            12.0,
-            vec![
-                left,
-                UiNode::Divider { vertical: true },
-                column(6.0, right).with_width(RIGHT),
-            ],
-        )],
-    )
+    halves(view.size, left, column(5.0, right).with_width(RIGHT))
 }
 
 /// 開著的裝置。
 pub fn running<'a>(view: &View<'a>) -> impl Iterator<Item = &'a Device> {
-    let online = |d: &&Device| d.on == Some(true) && d.link == crate::model::Link::Online;
+    let online = |d: &&Device| d.on == Some(true) && d.link == Link::Online;
     view.home.devices.iter().filter(online)
 }

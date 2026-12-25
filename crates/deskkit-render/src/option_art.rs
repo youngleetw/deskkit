@@ -723,7 +723,7 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             }
         }
         "home_scenes" => {
-            for (x, icon) in [(9.0, "moon"), (36.0, "sun"), (63.0, "film")] {
+            for (x, icon) in [(9.0, "night"), (36.0, "day"), (63.0, "film")] {
                 s.push(block(x, 14.0, 24.0, 36.0, Track));
                 s.push(Shape::Icon(icon, x + 5.0, 19.0, 14.0, Accent));
                 s.push(block(x + 5.0, 40.0, 14.0, 4.0, Strong));

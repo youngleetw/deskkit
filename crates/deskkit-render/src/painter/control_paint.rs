@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use deskkit_common::ColorRgba;
+use deskkit_common::{ColorRgba, ThemeMode};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
@@ -17,7 +17,7 @@ use super::{make_brush, mix_color};
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::glass::luma;
-use crate::layout::DrawPrimitive;
+use crate::layout::{DrawPrimitive, PrimitiveKind};
 use crate::theme::ThemePalette;
 
 /// 開關的膠囊寬、高與圓鈕直徑 (DIP)。
@@ -122,6 +122,64 @@ pub(super) unsafe fn draw_cover(
     Ok(())
 }
 
+/// 這一張卡片上點亮的底板；沒有時不配置記憶體。
+pub(super) struct LitPanels(Vec<[f32; 4]>);
+
+impl LitPanels {
+    pub(super) fn new(primitives: &[DrawPrimitive]) -> Self {
+        let lit = |p: &&DrawPrimitive| {
+            matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+                if crate::icons::panel(icon.as_deref()).is_some_and(|p| p.lit.is_some()))
+        };
+        let edges = |p: &DrawPrimitive| [p.x, p.y, p.x + p.width, p.y + p.height];
+        Self(primitives.iter().filter(lit).map(edges).collect())
+    }
+
+    /// 這個原語畫在點亮的底板上（底板本身不算）。
+    pub(super) fn holds(&self, p: &DrawPrimitive) -> bool {
+        let is_panel = || {
+            matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+                if crate::icons::panel(icon.as_deref()).is_some())
+        };
+        let (x, y) = (p.x + p.width * 0.5, p.y + p.height * 0.5);
+        let inside = |[left, top, right, bottom]: &[f32; 4]| {
+            (*left..=*right).contains(&x) && (*top..=*bottom).contains(&y)
+        };
+        self.0.iter().any(inside) && !is_panel()
+    }
+}
+
+/// 點亮的底板上的配色：不論卡片是深是淺，一律是淺色底配深色字；高對比維持系統的顏色。
+pub(super) fn lit_palette(palette: &ThemePalette) -> ThemePalette {
+    if palette.high_contrast {
+        return *palette;
+    }
+    ThemePalette {
+        // 線條圖示在淺色底上要比系統的橘色深一點才清楚
+        warning: ColorRgba::new(0.88, 0.48, 0.0, 1.0),
+        ..ThemePalette::for_mode(ThemeMode::Light)
+    }
+}
+
+/// 點亮的底板底色：深色與透明卡片上是接近白色的亮底；淺色卡片本身就是白的，改用淡淡的色調。
+fn lit_fill(palette: &ThemePalette, tone: &str) -> ColorRgba {
+    if palette.clear <= 0.001 && !palette.has_dark_ink() {
+        return ColorRgba::new(0.955, 0.96, 0.97, 1.0);
+    }
+    if palette.clear > 0.001 {
+        return ColorRgba::new(1.0, 1.0, 1.0, 0.88);
+    }
+    let light = ThemePalette::for_mode(ThemeMode::Light);
+    let hue = match tone {
+        "warning" => light.warning,
+        "success" => light.success,
+        "coral" => light.coral,
+        "water" => light.water,
+        _ => light.accent,
+    };
+    mix_color(ColorRgba::new(1.0, 1.0, 1.0, 1.0), hue, 0.24)
+}
+
 /// 卡片裡一格的底板：與一般按鍵同一套底色、細邊與回饋，圓角固定。
 ///
 /// # Safety
@@ -130,6 +188,7 @@ pub(super) unsafe fn draw_panel(
     ctx: &ID2D1DeviceContext,
     primitive: &DrawPrimitive,
     palette: &ThemePalette,
+    lit: Option<&str>,
     hover: f32,
     press: f32,
 ) -> Result<(), RenderError> {
@@ -146,11 +205,17 @@ pub(super) unsafe fn draw_panel(
         radiusX: radius,
         radiusY: radius,
     };
-    let color = mix_color(
-        mix_color(palette.button_bg, palette.button_hover_bg, hover),
-        palette.button_pressed_bg,
-        press,
-    );
+    let color = match lit.filter(|_| !palette.high_contrast) {
+        Some(tone) => {
+            let shade = ColorRgba::new(0.35, 0.35, 0.40, 1.0);
+            mix_color(lit_fill(palette, tone), shade, hover * 0.06 + press * 0.12)
+        }
+        None => mix_color(
+            mix_color(palette.button_bg, palette.button_hover_bg, hover),
+            palette.button_pressed_bg,
+            press,
+        ),
+    };
     // SAFETY: 呼叫端保證位於 BeginDraw / EndDraw 之間；shape 為區域變數，筆刷由同一個 ctx 建立。
     unsafe {
         let brush = make_brush(ctx, color)?;

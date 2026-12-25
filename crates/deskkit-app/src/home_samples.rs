@@ -86,14 +86,7 @@ fn purifier() -> Value {
         reading("humidity", "濕度", 58.0, "%"),
         reading("filter", "濾網剩餘", 76.0, "%"),
     ]);
-    device(
-        "d3",
-        "空氣清淨機",
-        "客廳",
-        "purifier",
-        Some(true),
-        &controls,
-    )
+    device("d3", "清淨機", "客廳", "purifier", Some(true), &controls)
 }
 
 /// 八台裝置、三個房間。
@@ -152,7 +145,7 @@ fn house() -> Vec<Value> {
         ),
         device(
             "d8",
-            "掃地機器人",
+            "掃地機",
             "書房",
             "vacuum",
             None,
