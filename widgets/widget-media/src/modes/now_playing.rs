@@ -20,12 +20,20 @@ use crate::shared::{
 
 mod compact;
 mod large;
+mod live;
+mod lyrics;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayerStyle {
     Classic,
     Minimal,
     Studio,
+    /// 唱片
+    Vinyl,
+    /// 歌詞
+    Lyrics,
+    /// 頻譜
+    Spectrum,
 }
 
 /// 媒體正在播放小工具（支援全部七種尺寸；1×2、2×1、2×2 與 2×4 在 `compact`）。
@@ -42,6 +50,10 @@ pub struct NowPlayingMode {
     outputs: OutputPicker,
     /// 調整單一裝置時每次增減的百分比
     volume_step: u8,
+    /// 宿主找到的歌詞
+    lyrics: lyrics::Lyrics,
+    /// 這次聽過的其他歌，新的在前
+    recent: Vec<(String, String)>,
 }
 
 impl Default for NowPlayingMode {
@@ -56,6 +68,8 @@ impl Default for NowPlayingMode {
             devices: Vec::new(),
             outputs: OutputPicker::default(),
             volume_step: 5,
+            lyrics: lyrics::Lyrics::default(),
+            recent: Vec::new(),
         }
     }
 }
@@ -86,9 +100,13 @@ impl NowPlayingMode {
                         self.style = match val {
                             "minimal" => PlayerStyle::Minimal,
                             "studio" => PlayerStyle::Studio,
+                            "vinyl" => PlayerStyle::Vinyl,
+                            "lyrics" => PlayerStyle::Lyrics,
+                            "spectrum" => PlayerStyle::Spectrum,
                             _ => PlayerStyle::Classic,
                         };
                     }
+                    "lyrics_state" => self.lyrics = lyrics::Lyrics::parse(val),
                     "show_source_app" => {
                         self.show_source_app = val == "true" || val == "1";
                     }
@@ -590,6 +608,7 @@ impl Widget for NowPlayingMode {
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         let mut changed = self.outputs.tick(batch.timestamp_ms);
         if self.media != batch.media {
+            self.remember_song(batch.media.as_ref());
             self.media.clone_from(&batch.media);
             changed = true;
         }
@@ -669,9 +688,13 @@ impl Widget for NowPlayingMode {
                 self.style = match self.style {
                     PlayerStyle::Classic => PlayerStyle::Minimal,
                     PlayerStyle::Minimal => PlayerStyle::Studio,
-                    PlayerStyle::Studio => PlayerStyle::Classic,
+                    _ => PlayerStyle::Classic,
                 };
                 true
+            }
+            "pick_lyrics" => {
+                let _ = host_open_uri("deskkit-action://lyrics/pick-folder");
+                false
             }
             "refresh_devices" => {
                 let _ = host_open_uri("deskkit-action://audio/refresh-devices");
@@ -702,6 +725,12 @@ impl Widget for NowPlayingMode {
             return self.outputs.render(ctx, &self.devices);
         }
         let width = ctx.width_dip - 2.0 * ctx.size.card_padding();
+        if matches!(
+            self.style,
+            PlayerStyle::Vinyl | PlayerStyle::Lyrics | PlayerStyle::Spectrum
+        ) {
+            return self.render_live(ctx.size, width);
+        }
         match ctx.size {
             WidgetSize::Narrow1x2 => self.render_narrow(width),
             WidgetSize::Short2x1 => self.render_short(width),

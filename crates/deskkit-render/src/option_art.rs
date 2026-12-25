@@ -658,6 +658,43 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             }
             transport(&mut s, 48.0, 49.5);
         }
+        "vinyl" => {
+            s.push(Shape::Dot(34.0, 28.0, 22.0, Track));
+            s.push(Shape::Ring(34.0, 28.0, 16.0, 1.2, 1.0, Soft));
+            s.push(Shape::Dot(34.0, 28.0, 9.0, Accent));
+            s.push(Shape::Dot(34.0, 28.0, 1.8, Strong));
+            s.push(block(64.0, 18.0, 22.0, 4.0, Strong));
+            s.push(block(64.0, 27.0, 15.0, 3.0, Soft));
+            meter(&mut s, 64.0, 37.0, 22.0, 3.0, 0.4, Accent);
+        }
+        "lyrics" => {
+            s.push(block(14.0, 8.0, 40.0, 3.0, Track));
+            s.push(block(14.0, 17.0, 50.0, 3.0, Soft));
+            s.push(block(14.0, 26.0, 66.0, 5.0, Accent));
+            s.push(block(14.0, 37.0, 46.0, 3.0, Soft));
+            s.push(block(14.0, 46.0, 56.0, 3.0, Track));
+        }
+        "spectrum" => {
+            for (x, h) in [
+                (13.0, 16.0),
+                (21.0, 30.0),
+                (29.0, 38.0),
+                (37.0, 24.0),
+                (45.0, 34.0),
+                (53.0, 18.0),
+                (61.0, 26.0),
+                (69.0, 12.0),
+                (77.0, 17.0),
+            ] {
+                s.push(block(x, 47.0 - h, 5.0, h, Accent));
+            }
+        }
+        "link_quality" => {
+            s.push(block(12.0, 10.0, 20.0, 9.0, Strong));
+            s.push(block(35.0, 15.0, 9.0, 4.0, Soft));
+            s.push(block(66.0, 12.0, 18.0, 5.0, Accent));
+            trend(&mut s, 12.0, 27.0, 70.0, 18.0, Soft);
+        }
         "player_cover" => {
             s.push(block(8.0, 9.0, 38.0, 46.0, Track));
             s.push(Shape::Icon("music", 17.0, 22.0, 20.0, Accent));
@@ -1120,6 +1157,10 @@ mod tests {
         "player",
         "player_volume",
         "player_cover",
+        "vinyl",
+        "lyrics",
+        "spectrum",
+        "link_quality",
         "weather_forecast",
         "weather_now",
         "weather_details",

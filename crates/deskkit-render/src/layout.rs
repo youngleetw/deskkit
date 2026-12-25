@@ -1291,7 +1291,9 @@ impl LayoutEngine {
                 } else {
                     48.0_f32
                 });
-                let (width, height) = scene.unwrap_or((dim, dim));
+                let (width, height) = scene
+                    .or_else(|| crate::live_art::box_of(asset_id))
+                    .unwrap_or((dim, dim));
                 let style = Style {
                     size: Size {
                         width: length(width),

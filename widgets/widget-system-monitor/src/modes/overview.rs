@@ -22,6 +22,8 @@ use crate::shared::{
 };
 use crate::slim::{Look, Slim};
 
+mod four;
+
 const HEADING: &str = "系統";
 const TOP_CPU: &str = "最耗 CPU";
 const TOP_RAM: &str = "最耗 RAM";
@@ -59,6 +61,8 @@ enum ChartStyle {
     Rings,
     Bars,
     Trend,
+    /// 處理器、記憶體、顯示卡與磁碟四個圓環
+    Four,
 }
 
 /// 單一指標在畫面上需要的內容。
@@ -101,6 +105,8 @@ pub struct Overview {
     cpu: Option<Reading>,
     gpu: Option<Reading>,
     ram: Option<Reading>,
+    /// 系統磁碟的用量（只有四環風格收得到）
+    disk: Option<Reading>,
     gpu_presence: Presence,
     gpu_missing: bool,
     /// 上一次繪製的版面有沒有時脈、容量等明細
@@ -108,6 +114,7 @@ pub struct Overview {
     cpu_history: History,
     gpu_history: History,
     ram_history: History,
+    disk_history: History,
     ranking: Ranking,
     /// 視訊記憶體的已用與總量；總量 0 為未知
     vram: (u64, u64),
@@ -130,12 +137,14 @@ impl Default for Overview {
             cpu: None,
             gpu: None,
             ram: None,
+            disk: None,
             gpu_presence: Presence::default(),
             gpu_missing: false,
             details_drawn: Cell::new(true),
             cpu_history: History::seconds(),
             gpu_history: History::seconds(),
             ram_history: History::seconds(),
+            disk_history: History::seconds(),
             ranking: Ranking::default(),
             vram: (0, 0),
             gpu_ms: 0,
@@ -162,6 +171,7 @@ impl Overview {
                 self.style = match value {
                     "bars" => ChartStyle::Bars,
                     "sparkline_combo" => ChartStyle::Trend,
+                    "rings4" => ChartStyle::Four,
                     _ => ChartStyle::Rings,
                 };
             }
@@ -187,7 +197,7 @@ impl Overview {
                 self.style = match self.style {
                     ChartStyle::Rings => ChartStyle::Bars,
                     ChartStyle::Bars => ChartStyle::Trend,
-                    ChartStyle::Trend => ChartStyle::Rings,
+                    ChartStyle::Trend | ChartStyle::Four => ChartStyle::Rings,
                 };
                 true
             }
@@ -201,6 +211,7 @@ impl Overview {
         self.gpu = None;
         self.vram = (0, 0);
         self.ram = None;
+        self.disk = None;
         self.gpu_presence = Presence::default();
         self.gpu_missing = false;
         self.ranking.clear();
@@ -313,6 +324,18 @@ impl Overview {
             };
             let on = shows(Shown::Ram);
             update(&mut self.ram, &mut self.ram_history, next, on);
+        }
+        // 磁碟不是每一批都有（約半分鐘一次）；沒有的那幾批沿用上一次的用量
+        if let Some(volume) = batch.disk.as_ref().and_then(|d| d.volumes.first()) {
+            let next = Reading {
+                pct: whole_pct(volume.used_pct),
+                used: display_bytes(volume.used_bytes),
+                total: volume.total_bytes,
+                ..Reading::default()
+            };
+            let changed = self.disk.as_ref() != Some(&next);
+            self.disk = Some(next);
+            dirty |= changed && self.shown == Shown::All && self.style == ChartStyle::Four;
         }
         // 顯示卡被移除或停用：不再顯示最後一次的讀數
         let missing = self.gpu_presence.missing(now, batch.gpu.is_some());
@@ -442,10 +465,26 @@ impl Overview {
         self.details_drawn.set(match size {
             _ if self.shown != Shown::All => true,
             WidgetSize::Narrow1x2 | WidgetSize::Short2x1 | WidgetSize::Small2x2 => false,
-            WidgetSize::Medium4x2 => self.style == ChartStyle::Bars,
+            WidgetSize::Medium4x2 => matches!(self.style, ChartStyle::Bars | ChartStyle::Four),
             WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => true,
         });
         let (heading, metric) = match self.shown {
+            Shown::All if self.is_four() => {
+                let metrics: Vec<Metric> = [
+                    self.cpu_metric(),
+                    self.ram_metric(),
+                    self.gpu_metric(),
+                    self.disk_metric(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                return if self.has_data() {
+                    self.render_four(size, &metrics)
+                } else {
+                    self.empty_all(size, waiting)
+                };
+            }
             Shown::All => {
                 let metrics: Vec<Metric> =
                     [self.cpu_metric(), self.gpu_metric(), self.ram_metric()]
@@ -473,9 +512,13 @@ impl Overview {
 
     /// 還沒有任何讀數時的總覽。
     fn empty_all(&self, size: WidgetSize, waiting: &str) -> UiNode {
+        if self.is_four() {
+            let names = &["CPU", "RAM", "GPU", four::DISK];
+            return empty_card(size, HEADING, waiting, Blank::Rings(names));
+        }
         let names = &["CPU", "GPU", "RAM"];
         let blank = match self.style {
-            ChartStyle::Rings => Blank::Rings(names),
+            ChartStyle::Rings | ChartStyle::Four => Blank::Rings(names),
             ChartStyle::Bars => Blank::Tracks(names),
             ChartStyle::Trend => Blank::Chart(names),
         };
@@ -485,7 +528,7 @@ impl Overview {
     /// 只看一項、而那一項沒有資料時的骨架。
     const fn empty_single(&self) -> Blank<'static> {
         match self.style {
-            ChartStyle::Rings => Blank::Ring(&[]),
+            ChartStyle::Rings | ChartStyle::Four => Blank::Ring(&[]),
             ChartStyle::Bars => Blank::Tracks(&[""]),
             ChartStyle::Trend => Blank::Chart(&[]),
         }
@@ -508,7 +551,9 @@ impl Overview {
             (WidgetSize::Narrow1x2, _) => self.narrow_all(metrics),
             (WidgetSize::Short2x1, _) => self.short_all(metrics),
             (WidgetSize::Small2x2, ChartStyle::Trend) => self.small_trend(metrics),
-            (WidgetSize::Small2x2, ChartStyle::Rings) => self.small_rings(metrics),
+            (WidgetSize::Small2x2, ChartStyle::Rings | ChartStyle::Four) => {
+                self.small_rings(metrics)
+            }
             (WidgetSize::Small2x2, ChartStyle::Bars) => {
                 let text_size = if metrics.len() > 2 { TITLE_SIZE } else { 15.0 };
                 let rows = metrics
@@ -525,7 +570,7 @@ impl Overview {
                     .collect();
                 card(0.0, Self::balanced(rows, metrics.len()))
             }
-            (WidgetSize::Medium4x2, ChartStyle::Rings) => {
+            (WidgetSize::Medium4x2, ChartStyle::Rings | ChartStyle::Four) => {
                 split_card(20.0, self.ring_columns(metrics))
             }
             (WidgetSize::Medium4x2, ChartStyle::Bars) => {
@@ -534,10 +579,14 @@ impl Overview {
             }
             (WidgetSize::Medium4x2, ChartStyle::Trend) => self.medium_trend(metrics),
             (WidgetSize::Tall2x4, _) => self.tall_all(metrics),
-            (WidgetSize::Large4x4, ChartStyle::Rings) => self.large_rings(metrics),
+            (WidgetSize::Large4x4, ChartStyle::Rings | ChartStyle::Four) => {
+                self.large_rings(metrics)
+            }
             (WidgetSize::Large4x4, ChartStyle::Bars) => self.large_bars(metrics),
             (WidgetSize::Large4x4, ChartStyle::Trend) => self.large_trends(metrics),
-            (WidgetSize::XLarge6x4, ChartStyle::Rings) => self.wide_rings(metrics),
+            (WidgetSize::XLarge6x4, ChartStyle::Rings | ChartStyle::Four) => {
+                self.wide_rings(metrics)
+            }
             (WidgetSize::XLarge6x4, ChartStyle::Bars) => self.wide_bars(metrics),
             (WidgetSize::XLarge6x4, ChartStyle::Trend) => self.wide_trends(metrics),
         }
@@ -557,7 +606,7 @@ impl Overview {
             let value = centered(percent(m.pct), 17.0, 600, self.levels().text_color(m.pct));
             let name = centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary);
             match self.style {
-                ChartStyle::Rings => vec![
+                ChartStyle::Rings | ChartStyle::Four => vec![
                     row(
                         0.0,
                         vec![
@@ -594,7 +643,7 @@ impl Overview {
     /// 橫條：三個小圓環、三列橫條，或處理器的走勢。
     fn short_all(&self, metrics: &[Metric]) -> UiNode {
         match self.style {
-            ChartStyle::Rings => {
+            ChartStyle::Rings | ChartStyle::Four => {
                 let rings = metrics
                     .iter()
                     .map(|m| {
@@ -636,7 +685,7 @@ impl Overview {
         .render(
             size,
             match self.style {
-                ChartStyle::Rings => Look::Ring,
+                ChartStyle::Rings | ChartStyle::Four => Look::Ring,
                 ChartStyle::Bars => Look::Bar,
                 ChartStyle::Trend => Look::Trend,
             },
@@ -687,7 +736,7 @@ impl Overview {
         let blocks: Vec<UiNode> = metrics
             .iter()
             .map(|m| match self.style {
-                ChartStyle::Rings => {
+                ChartStyle::Rings | ChartStyle::Four => {
                     let mut words = vec![title(m.name)];
                     words.extend(m.short.iter().map(note));
                     if m.short.len() < 2 {
@@ -1104,7 +1153,7 @@ impl Overview {
         let trend = |grid| trend_block("", m.history, SemanticColor::Accent, grid);
         let focus = |number_size: f32| -> Vec<UiNode> {
             match self.style {
-                ChartStyle::Rings => vec![self.metric_ring("", m)],
+                ChartStyle::Rings | ChartStyle::Four => vec![self.metric_ring("", m)],
                 ChartStyle::Bars => vec![self.metric_hero(m, number_size), self.metric_bar(m)],
                 ChartStyle::Trend => vec![self.metric_hero(m, number_size)],
             }
@@ -1115,7 +1164,7 @@ impl Overview {
             WidgetSize::Small2x2 => {
                 let mut children = vec![title(m.name)];
                 match self.style {
-                    ChartStyle::Rings => {
+                    ChartStyle::Rings | ChartStyle::Four => {
                         children.push(self.metric_ring("", m));
                         children.extend(Self::centered_detail(m));
                     }
@@ -1134,7 +1183,7 @@ impl Overview {
                 card(3.0, children)
             }
             WidgetSize::Medium4x2 => {
-                let left = if self.style == ChartStyle::Rings {
+                let left = if matches!(self.style, ChartStyle::Rings | ChartStyle::Four) {
                     vec![self.metric_ring("", m)]
                 } else {
                     let mut left = vec![title(m.name)];
@@ -1143,7 +1192,7 @@ impl Overview {
                     left
                 };
                 let mut right = Vec::new();
-                if self.style == ChartStyle::Rings {
+                if matches!(self.style, ChartStyle::Rings | ChartStyle::Four) {
                     right.push(title(m.name));
                     right.extend(detail());
                 }
@@ -1161,7 +1210,7 @@ impl Overview {
     /// 只看一項時的焦點：圓環，或大數字（橫條風格再加一條橫條）。
     fn single_focus(&self, m: &Metric) -> UiNode {
         match self.style {
-            ChartStyle::Rings => self.metric_ring("", m),
+            ChartStyle::Rings | ChartStyle::Four => self.metric_ring("", m),
             ChartStyle::Bars => stack(
                 0.0,
                 vec![self.metric_hero(m, LARGE_HERO), self.metric_bar(m)],
@@ -1239,7 +1288,7 @@ impl Overview {
 
     fn large_single(&self, m: &Metric) -> UiNode {
         let facts = Self::single_facts(m);
-        let top = if self.style == ChartStyle::Rings {
+        let top = if matches!(self.style, ChartStyle::Rings | ChartStyle::Four) {
             stack(
                 8.0,
                 vec![title(m.name), ring_summary(self.single_focus(m), facts)],

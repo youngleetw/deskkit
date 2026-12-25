@@ -42,7 +42,7 @@ const LAUNCHER_ITEMS: [&str; 6] = [
     "Figma | https://www.figma.com",
 ];
 /// 示意內容不採用使用者這些設定：帳號、私人網址，以及會讓示意裝置被濾掉的條件。
-const DROPPED_KEYS: [&str; 8] = [
+const DROPPED_KEYS: [&str; 9] = [
     "ics_url",
     "google_client_id",
     "google_client_secret",
@@ -51,6 +51,7 @@ const DROPPED_KEYS: [&str; 8] = [
     "apple_app_password",
     "device_keyword",
     "folder",
+    "lyrics_folder",
 ];
 
 /// 宿主目前的資料。

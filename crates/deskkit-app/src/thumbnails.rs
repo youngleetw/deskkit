@@ -293,6 +293,7 @@ pub fn rasterize(
         font_family: req.font_family.clone(),
         tile_images: backdrop.tiles.clone(),
         photos: crate::album_host::sample_photos(nodes),
+        cover: crate::media_host::sample_cover(nodes),
         card_hover: 0.0,
     };
     let failure = |err: RenderError| {
@@ -504,7 +505,10 @@ impl PreviewThumbnails {
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: DEMO_NOW_MS,
             })
-            .map(|(nodes, _)| nodes)
+            .map(|(mut nodes, _)| {
+                crate::media_host::dress_sample(&mut nodes);
+                nodes
+            })
             .map_err(|err| {
                 tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
                 failed()

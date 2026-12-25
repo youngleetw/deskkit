@@ -931,7 +931,7 @@ impl LiveInstance {
             None
         } else {
             let (width_dip, height_dip) = req.size.dip_dimensions();
-            let (nodes, _) = self
+            let (mut nodes, _) = self
                 .sandbox
                 .on_render(ComponentFrameContext {
                     size: req.size,
@@ -946,6 +946,9 @@ impl LiveInstance {
                     tracing::warn!(id = %self.package, error = %err, "產生小工具預覽失敗");
                     ui_copy::THUMB_RENDER_FAILED.to_string()
                 })?;
+            if matches!(self.content, Content::Sample(_)) {
+                crate::media_host::dress_sample(&mut nodes);
+            }
             Some(nodes)
         };
         let epoch = self.epoch;

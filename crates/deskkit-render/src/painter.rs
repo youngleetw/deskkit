@@ -72,6 +72,7 @@ use ink_looks::{
 mod bench_surface;
 mod control_paint;
 mod ink_looks;
+mod live_paint;
 mod moon_paint;
 mod motion;
 mod photo_paint;
@@ -189,6 +190,8 @@ pub struct PaintResourceCache {
     ink: Option<ID2D1DeviceContext>,
     /// 透明卡片繪製中：白字與深墨字各自的文字層
     inks: Option<[ID2D1DeviceContext; 2]>,
+    /// 目前這張卡片的專輯封面
+    cover: Option<std::sync::Arc<crate::photo::PhotoImage>>,
     /// 目前這張卡片上一次選的字色；桌面視窗畫每一幀前後換入換出，離屏繪製不保留
     held: InkMemory,
     /// 透明卡片上，目前這個圓環下方標籤的配色與字色（可與圓環不同）
@@ -307,6 +310,7 @@ impl PaintResourceCache {
             heavier: std::cell::Cell::new(0),
             ink: None,
             inks: None,
+            cover: None,
             held: InkMemory::default(),
             caption: None,
             glyph: std::cell::Cell::new(None),
@@ -1940,6 +1944,7 @@ unsafe fn draw_part(
             }
             let photo_scene = photo_paint::PhotoScene::new(primitives);
             let photos = packet.photos.as_deref();
+            resources.cover.clone_from(&packet.cover);
             if let Some(scene) = photo_scene.as_ref().filter(|_| backdrop) {
                 let caption = primitives
                     .iter()
@@ -2980,6 +2985,16 @@ unsafe fn draw_primitive(
                     radiusX: *corner_radius,
                     radiusY: *corner_radius,
                 };
+                if let Some(art) = crate::live_art::LiveArt::parse(asset_id) {
+                    let stage = live_paint::Stage {
+                        ctx,
+                        gpu,
+                        resources,
+                        palette,
+                        surface: icon_surface,
+                    };
+                    return stage.draw(&art, resources.cover.as_deref(), primitive, *corner_radius);
+                }
                 let (asset_id, _) = crate::layout::split_asset_size(asset_id);
                 if let Some(rest) = asset_id.strip_prefix("icon:") {
                     // `icon:<名稱>[:<色調>][:plain]`：預設畫在淡色圓角色塊上（像 App 圖示）；

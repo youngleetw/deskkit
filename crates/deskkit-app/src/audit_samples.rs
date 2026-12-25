@@ -279,6 +279,8 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
         "com.deskkit.timer" => vec![timer_wires(now_ms)],
+        "com.deskkit.media" => vec![format!("lyrics_state = {DEMO_LYRICS}")],
+        "com.deskkit.io-network" => vec![format!("net_quality_state = {DEMO_LINK}")],
         _ => Vec::new(),
     }
 }
@@ -1027,6 +1029,9 @@ fn io_network() -> Vec<AuditSample> {
             }
         })
     };
+    let link = |name, state: &str| {
+        AuditSample::new(name, &["network"]).push(format!("net_quality_state = {state}"))
+    };
     let drive = |name: &str, read, write, active_pct| DiskIoDevice {
         name: name.to_string(),
         read_bytes_per_sec: read,
@@ -1044,6 +1049,13 @@ fn io_network() -> Vec<AuditSample> {
             .tune(|batch, _| {
                 batch.network = Some(NetworkSnapshot::default());
             }),
+        link("link-measuring", ""),
+        link("link-offline", "v1;4.5.3.n.n;14:02;14:02,14:03"),
+        link("link-silent", "v1;x.x.x;;14:01,14:02"),
+        link(
+            "link-unstable",
+            "v1;120.x.480.95._._.1000.x.x.210.640.x.88.1000;23:59;22:01,22:14,22:31,22:48,23:02,23:17,23:40,23:58",
+        ),
         volumes("no-volumes", Vec::new()),
         volumes("one-volume", vec![volume("C", 871, 952)]),
         volumes(
@@ -1503,6 +1515,9 @@ fn media() -> Vec<AuditSample> {
         AuditSample::new(name, modes).push(format!("audio_devices_state = {devices}"))
     };
     let demo = DEMO_AUDIO_DEVICES;
+    let lyrics = |name, state: &str| {
+        sample(name, &["now-playing"], demo).push(format!("lyrics_state = {state}"))
+    };
     vec![
         sample("no-output", &["volume-mixer"], "").tune(|batch, _| batch.audio = None),
         AuditSample::new("waiting", &["now-playing", "volume-mixer"]).waiting(),
@@ -1551,6 +1566,23 @@ fn media() -> Vec<AuditSample> {
         sample("nine-outputs-last-page", &[], NINE_OUTPUTS)
             .step(Step::Action("outputs_open"))
             .step(Step::Action("outputs_prev")),
+        // 歌詞的其他狀態；其他風格不受影響
+        lyrics("lyrics-no-folder", "pick;-1;"),
+        lyrics("lyrics-missing", "none;-1;"),
+        lyrics("lyrics-looking", "wait;-1;"),
+        lyrics(
+            "lyrics-before-first",
+            "ok;-1;第一行還沒開始唱\u{1f}第二行\u{1f}第三行",
+        ),
+        lyrics("lyrics-last-line", "ok;1;倒數第二行\u{1f}最後一行"),
+        lyrics(
+            "lyrics-no-position",
+            "still;-1;窗外的雨慢慢停了\u{1f}街燈一盞一盞亮起\u{1f}我們沿著河堤散步",
+        ),
+        lyrics(
+            "lyrics-long-lines",
+            "ok;2;And I would walk another hundred quiet streets before the morning comes\u{1f}這一行歌詞特別長，長到一定要換成兩行才放得下，而且還有一點點放不進去的部分\u{1f}Somewhere between the last train and the first light we keep on singing the same old song\u{1f}這一行歌詞特別長，長到一定要換成兩行才放得下\u{1f}短",
+        ),
         // 切換失敗：勾號回到原來的裝置
         sample("switch-failed", &[], demo)
             .step(Step::Action("outputs_open"))
@@ -1566,6 +1598,11 @@ fn media() -> Vec<AuditSample> {
 const FIVE_OUTPUTS: &str = "d1|喇叭 (Realtek(R) Audio)|100|0|1;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0|display";
 /// 九個輸出裝置，使用中的排在最後。
 const NINE_OUTPUTS: &str = "d1|喇叭 (Realtek(R) Audio)|100|0|0;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0|display;d6|LG OLED55C3|20|0|0|display;d7|Meeting Room Wireless Conference Speakerphone Extended Edition|64|0|0;d8|WH-1000XM5|33|1|0;d9|錄音室監聽喇叭左右聲道專用數位介面第三代|100|1|1";
+
+/// 示意的歌詞（自己寫的句子）：`<狀態>;<目前行>;<各行，以 U+001F 分隔>`。
+const DEMO_LYRICS: &str = "ok;4;窗外的雨慢慢停了\u{1f}街燈一盞一盞亮起\u{1f}我們沿著河堤散步\u{1f}風裡有剛泡好的茶香\u{1f}今晚的月亮很近\u{1f}近得像伸手就能碰到\u{1f}你說明天還要早起\u{1f}卻捨不得先說再見\u{1f}所以再走一段路吧\u{1f}直到故事慢慢說完\u{1f}把今天收進口袋裡\u{1f}留一點光給回家的人\u{1f}晚安，這座小小的城市";
+/// 示意的連線品質：最近 15 分鐘，每 30 秒一次。
+const DEMO_LINK: &str = "v1;3.4.3.5.4.3.4.6.5.4.3.4.8.5.4.4.3.5.4.3.4.4.6.4.3.4.5.4.3.4;14:32;";
 
 /// 一般示意資料的輸出裝置清單（`<id>|<名稱>|<音量>|<靜音>|<預設>[|<種類>]`）。
 pub const DEMO_AUDIO_DEVICES: &str =

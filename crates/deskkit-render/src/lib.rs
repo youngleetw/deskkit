@@ -18,6 +18,7 @@ pub(crate) mod icons_time;
 pub(crate) mod icons_weather;
 mod ink_rows;
 pub mod layout;
+pub mod live_art;
 pub mod manager_center;
 mod moon_bake;
 mod option_art;
@@ -133,6 +134,8 @@ pub struct RenderPacket<'a> {
     pub tile_images: Option<std::sync::Arc<TileImages>>,
     /// 宿主提供給 `photo:` 圖片的照片（相簿）；`None` 時照片的位置畫中性底色
     pub photos: Option<std::sync::Arc<photo::PhotoSet>>,
+    /// 正在播放的專輯封面，給 `vinyl` 與 `cover` 圖形；`None` 時畫音符
+    pub cover: Option<std::sync::Arc<photo::PhotoImage>>,
     /// 滑鼠停在這張卡片上的進度（`0.0..=1.0`）：`:hover` 按鈕的不透明度
     pub card_hover: f32,
 }
@@ -275,6 +278,7 @@ impl RenderPacket<'_> {
             font_family: None,
             tile_images: None,
             photos: None,
+            cover: None,
             card_hover: 0.0,
         }
     }
