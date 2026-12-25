@@ -36,6 +36,7 @@ enum PlayerStyle {
 
 /// 媒體正在播放小工具（支援全部七種尺寸；1×2、2×1、2×2 與 2×4 在 `compact`）。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的設定與狀態
 pub struct NowPlayingMode {
     media: Option<MediaSnapshot>,
     /// 播放位置的時間軸；播放器沒有回報總長時為 `None`

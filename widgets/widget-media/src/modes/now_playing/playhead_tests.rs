@@ -259,7 +259,7 @@ fn dragging_follows_the_pointer_and_seeks_once_on_release() {
     assert!(has(&w, size, "03:02"));
     // 沒有按住就放開：不送
     assert!(!drag(&mut w, "end:0.1000:0.5000"));
-    assert!(seeks().is_empty());
+    assert_eq!(seeks(), Vec::<String>::new());
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn players_that_cannot_seek_show_the_plain_bar() {
         assert_eq!(seek_bars(&w, size), 0, "{size:?}");
     }
     assert!(!drag(&mut w, "pos:0.2000:0.5000") && !drag(&mut w, "end:0.2000:0.5000"));
-    assert!(seeks().is_empty());
+    assert_eq!(seeks(), Vec::<String>::new());
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn a_track_change_or_an_interruption_drops_the_drag() {
     assert!(feed(&mut w, "Wait", line(0, AT + 1_000), AT + 1_000));
     assert!(has(&w, size, "00:00"));
     assert!(!drag(&mut w, "pos:0.8000:0.5000") && !drag(&mut w, "end:0.8000:0.5000"));
-    assert!(seeks().is_empty());
+    assert_eq!(seeks(), Vec::<String>::new());
     // 下一次拖曳照常
     assert!(drag(&mut w, "pos:0.5000:0.5000"));
     assert!(!drag(&mut w, "cancel"));
@@ -439,7 +439,7 @@ fn seek_payloads_are_strict_and_bounded() {
         assert!(!drag(&mut w, bad), "{bad}");
     }
     assert!(!w.on_action("media_seek"));
-    assert!(seeks().is_empty());
+    assert_eq!(seeks(), Vec::<String>::new());
     // 拖到底停在最後一秒，不會直接跳到下一首
     for (rx, wanted) in [("1.0000", 242_000), ("0.0000", 0)] {
         assert!(drag(&mut w, &format!("pos:{rx}:0.5000")));
