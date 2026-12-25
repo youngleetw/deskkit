@@ -458,6 +458,7 @@ impl GalleryDrop {
             result: None,
             may_defer: false,
             deferred: false,
+            preparing: false,
             pending: false,
             on_gpu: false,
         })

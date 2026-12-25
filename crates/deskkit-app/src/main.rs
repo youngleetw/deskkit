@@ -73,6 +73,7 @@ mod stack_ops;
 mod store_previews;
 mod style_matrix;
 mod thumb_bench;
+mod thumb_prepare;
 mod thumbnails;
 mod tray_commands;
 mod updater;

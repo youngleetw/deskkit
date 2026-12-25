@@ -396,6 +396,8 @@ pub struct ManagerThumbnailRequest {
     pub may_defer: bool,
     /// 宿主已做完一部分：`result` 留空，管理中心處理完輸入與畫格後立刻再問
     pub deferred: bool,
+    /// 宿主正在背景準備（載入程式碼、畫示意圖片）：`result` 留空，管理中心先做別的，稍後再問
+    pub preparing: bool,
     /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
     /// 可以直接給共用繪圖裝置上的圖（[`ManagerThumbnail::image`]），不必回讀像素

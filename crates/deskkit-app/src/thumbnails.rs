@@ -291,28 +291,7 @@ pub fn rasterize(
     nodes: &[FlatUiNode],
     backdrop: &Backdrop<'_>,
 ) -> Result<ManagerThumbnail, RenderFailure> {
-    let (width_dip, height_dip) = req.size.dip_dimensions();
-    let packet = RenderPacket {
-        width_dip,
-        height_dip,
-        dpi_scale: req.pixels_per_dip,
-        theme: req.theme,
-        screen_origin_px: backdrop.origin_px,
-        nodes: nodes.into(),
-        opacity: 1.0,
-        sonoma_fade: 0.0,
-        stack: deskkit_render::StackVisual::default(),
-        scale: 1.0,
-        outset_dip: req.outset_dip,
-        lift: 0.0,
-        button_states: Vec::new(),
-        high_contrast: req.high_contrast,
-        tone: req.tone,
-        font_family: req.font_family.clone(),
-        tile_images: backdrop.tiles.clone(),
-        photos: crate::album_host::sample_photos(nodes),
-        card_hover: 0.0,
-    };
+    let packet = packet_of(req, nodes, backdrop);
     let failure = |err: RenderError| {
         tracing::warn!(id = %req.widget_id, error = %err, "繪製小工具預覽失敗");
         if matches!(err, RenderError::DeviceLost(_)) {
@@ -341,6 +320,36 @@ pub fn rasterize(
         revision: 0,
         sample: false,
     })
+}
+
+/// 一張預覽的繪製參數。
+pub fn packet_of<'a>(
+    req: &ManagerThumbnailRequest,
+    nodes: &'a [FlatUiNode],
+    backdrop: &Backdrop<'_>,
+) -> RenderPacket<'a> {
+    let (width_dip, height_dip) = req.size.dip_dimensions();
+    RenderPacket {
+        width_dip,
+        height_dip,
+        dpi_scale: req.pixels_per_dip,
+        theme: req.theme,
+        screen_origin_px: backdrop.origin_px,
+        nodes: nodes.into(),
+        opacity: 1.0,
+        sonoma_fade: 0.0,
+        stack: deskkit_render::StackVisual::default(),
+        scale: 1.0,
+        outset_dip: req.outset_dip,
+        lift: 0.0,
+        button_states: Vec::new(),
+        high_contrast: req.high_contrast,
+        tone: req.tone,
+        font_family: req.font_family.clone(),
+        tile_images: backdrop.tiles.clone(),
+        photos: crate::album_host::sample_photos(nodes),
+        card_hover: 0.0,
+    }
 }
 
 /// 餵入示意資料的沙盒與它目前的設定。

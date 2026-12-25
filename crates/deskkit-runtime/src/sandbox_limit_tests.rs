@@ -689,6 +689,62 @@ fn ephemeral_instances_share_the_cache_but_never_add_to_it_or_touch_disk() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn previews_prepared_in_the_background_need_no_file_and_keep_every_trust_check() {
+    let root = temp_data_root("prepared");
+    std::fs::create_dir_all(&root).expect("dir");
+    let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+    let id = "com.example.hostapi";
+    let msha = sha256_hex(b"manifest");
+    let cwasm = host
+        .precompile_component(host_api_wat().as_bytes())
+        .expect("precompile");
+    let path = root.join("widget.cwasm");
+    std::fs::write(&path, &cwasm).expect("write");
+    let prepare = |loader: crate::PreviewLoader| {
+        let (msha, path) = (msha.clone(), path.clone());
+        std::thread::spawn(move || loader.prepare(id, &msha, &path))
+            .join()
+            .expect("thread")
+    };
+
+    // 不受信任的檔案在背景一樣拒絕
+    assert!(matches!(
+        prepare(host.preview_loader()),
+        Err(RuntimeError::UntrustedArtifact(_))
+    ));
+    assert!(!host.preview_is_prepared(id, &msha));
+
+    host.trust_artifact(id, &sha256_hex(&cwasm), &msha);
+    prepare(host.preview_loader()).expect("prepare");
+    assert!(host.preview_is_prepared(id, &msha));
+    let no_file = || Err(RuntimeError::WasmEngine("no file".into()));
+    host.instantiate_precompiled_ephemeral(host_api_manifest(), &msha, no_file)
+        .expect("備好之後不必讀檔")
+        .on_init("")
+        .expect("init");
+    assert_eq!(host.cached_component_count(id), 0, "不佔桌面共用的快取");
+
+    // 信任被撤銷後，記憶體裡備好的也不能用
+    host.set_trusted_artifacts(deskkit_common::trust::TrustedArtifacts::new());
+    assert!(matches!(
+        host.instantiate_precompiled_ephemeral(host_api_manifest(), &msha, || Ok(cwasm.clone())),
+        Err(RuntimeError::UntrustedArtifact(_))
+    ));
+    host.trust_artifact(id, &sha256_hex(&cwasm), &msha);
+
+    // 釋放、移除之前就開始的背景載入，結果直接丟棄
+    let late = host.preview_loader();
+    host.release_preview_components();
+    prepare(late).expect("prepare");
+    assert!(!host.preview_is_prepared(id, &msha));
+    let late = host.preview_loader();
+    host.evict_widget(id);
+    prepare(late).expect("prepare");
+    assert!(!host.preview_is_prepared(id, &msha));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 只用來確認有沒有接上的通知處理。
 struct NoopSink;
 
