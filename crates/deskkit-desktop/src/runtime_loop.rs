@@ -166,6 +166,13 @@ impl PerfProcessSample {
     }
 }
 
+/// 開機後經過的毫秒數：包含睡眠，不受調整系統時間影響。
+#[must_use]
+pub fn uptime_ms() -> u64 {
+    // SAFETY: 沒有參數、不會失敗的查詢。
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
 /// `STATUS_INFO_LENGTH_MISMATCH`：`NtQuerySystemInformation` 緩衝區不足。
 const STATUS_INFO_LENGTH_MISMATCH: i32 = i32::from_ne_bytes(0xC000_0004_u32.to_ne_bytes());
 

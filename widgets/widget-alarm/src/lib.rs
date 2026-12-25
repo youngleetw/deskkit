@@ -18,7 +18,7 @@ mod tests;
 
 use std::cell::Cell;
 
-use deskkit_sdk::time::{HOST_TZ_CONFIG_KEY, config_pairs};
+use deskkit_sdk::time::{HOST_TZ_CONFIG_KEY, HOST_TZ_NEXT_CONFIG_KEY, config_pairs, parse_tz_next};
 use deskkit_sdk::time_text::parse_clock;
 use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FlatNodeKind, FlatUiNode, FrameContext,
@@ -37,8 +37,6 @@ pub const PACKAGE_ID: &str = "com.deskkit.alarm";
 /// 以 `|` 分隔的鬧鐘，後面可接 `@ring=<id>`、`@snooze=<id>`、`@missed=<id>`、`@game=<id>`、`@unanswered=<id>`、
 /// `@edit=<id>`、`@armed=<id>`。
 const PREVIEW_KEY: &str = "alarm_preview_state";
-/// 宿主附加的下一次時差變動。
-const TZ_NEXT_KEY: &str = "host_tz_next";
 const KV_ALARMS: &str = "alarms_v1";
 const KV_STATE: &str = "alarm_state_v1";
 
@@ -147,11 +145,7 @@ impl AlarmWidget {
                     }
                 }
                 HOST_TZ_CONFIG_KEY => zone.offset = value.parse().unwrap_or(zone.offset),
-                TZ_NEXT_KEY => {
-                    zone.next = value
-                        .split_once(';')
-                        .and_then(|(at, after)| Some((at.parse().ok()?, after.parse().ok()?)));
-                }
+                HOST_TZ_NEXT_CONFIG_KEY => zone.next = parse_tz_next(value),
                 NOTIFY_EVENTS_CONFIG_KEY if self.preview.is_none() => {
                     if self.book.apply(&parse_notify_events(value)) {
                         self.replan = true;

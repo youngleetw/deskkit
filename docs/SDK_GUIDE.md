@@ -513,8 +513,15 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 `days_in_month`、`weekday_from_days`（0 = 週一）、`parse_date("YYYY-MM-DD")`、`LocalDateTime::day_of_year`、
 `seconds_of_day`。
 
+同時宣告 `local_time = true` 與通知權限的小工具另外收到：
+
+- `host_tz_next=<UNIX ms>;<之後的分鐘數>`：下一次時差變動（日光節約），以 `parse_tz_next` 解析；沒有時為空。預約未來的通知時用
+  `deskkit_sdk::time::Zone { offset, next }.at(day, hour, minute)` 換算，變動之後的時間才會正確。
+- `host_clock_step_ms=<毫秒>`：系統時間被往前（正）或往回（負）調整的累計量，以 `parse_clock_step` 解析；沒有調整過時不附加，睡眠不算。
+  以時間長度計時的小工具記住上次的值，把差額加到自己記著的時間點上。
+
 鬧鐘（`[notifications] style = "alarm"`）只開放給官方小工具：通知會留在畫面上並持續響鈴，宿主把每次的結果以
-`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面，另附下一次時差變動 `host_tz_next=<UNIX ms>;<之後的分鐘數>`。
+`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面。
 `games_setting` 指向一個 `bool` 設定：值為 `true` 時，全螢幕遊戲進行中到期的鬧鐘不響，結果為 `in-game`（之後不補響）；沒有填時照常響。
 其他小工具宣告這個樣式時，manifest 驗證會失敗。
 

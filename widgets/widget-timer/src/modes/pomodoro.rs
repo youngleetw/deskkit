@@ -401,6 +401,14 @@ impl PomodoroMode {
         }
     }
 
+    /// 系統時間被調整了 `step_ms`：結束的時間點跟著移動，剩餘時間不變。
+    pub fn shift_clock(&mut self, step_ms: i64) {
+        if let Some(end) = self.end_ms.filter(|_| self.running) {
+            self.end_ms = Some(end.saturating_add_signed(step_ms));
+            self.persist();
+        }
+    }
+
     /// 推進計時；畫面需要改變時回傳 `true`。
     pub fn on_wakeup(&mut self, now_ms: u64, clock: &Clock, notify: bool) -> bool {
         if !self.running {

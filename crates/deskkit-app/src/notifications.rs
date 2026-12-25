@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use deskkit_common::notify_policy::{
-    Admit, ClickAction, Notification, NotifyError, NotifyLimiter, NotifySchedule, NotifyStore,
-    ScheduleChangeBudget, ScheduledNotification, StoreLoad, Urgency,
+    Admit, ClickAction, MAX_BODY_CHARS, Notification, NotifyError, NotifyLimiter, NotifySchedule,
+    NotifyStore, ScheduleChangeBudget, ScheduledNotification, StoreLoad, Urgency, sanitize_text,
 };
 use deskkit_common::ui_copy;
 use deskkit_desktop::{
@@ -42,6 +42,7 @@ use crate::instances::desktop_name;
 use crate::smart_stack;
 
 mod alarm_host;
+mod clock_host;
 
 pub(super) use alarm_host::AlarmTargets;
 
@@ -51,6 +52,8 @@ const STARTUP_HOLD_MS: u64 = 5_000;
 const SAVE_DEBOUNCE_MS: u64 = 2_000;
 /// 記住多少則已送出的通知（點擊目標與送出失敗時的系統匣備援）。
 const RECENT_DELIVERIES: usize = 32;
+/// 幾則通知合成一則時最多列出幾個。
+const LISTED_IN_ONE: usize = 3;
 /// 通知設定檔名（版面檔旁）。
 pub(super) const NOTIFY_FILE_NAME: &str = "notifications.json";
 
@@ -196,6 +199,10 @@ impl NotifyCenter {
 
     /// 送出到期的排程（啟動穩定期內不送）。回傳是否改變了排程。
     pub(super) fn poll(&mut self, now_ms: u64) -> bool {
+        // 系統時間往回調：穩定期最多就是這麼長，不會等到時間追上為止
+        self.hold_until_ms = self
+            .hold_until_ms
+            .min(now_ms.saturating_add(STARTUP_HOLD_MS));
         if now_ms < self.hold_until_ms || self.schedule.next_due_ms().is_none_or(|due| due > now_ms)
         {
             return false;
@@ -211,6 +218,7 @@ impl NotifyCenter {
         for entry in due.missed {
             self.alarm_dropped(&entry, now_ms);
         }
+        let mut shared: Vec<ScheduledNotification> = Vec::new();
         for entry in due.fire {
             if entry.alarm {
                 if self.may_ring(&entry, now_ms) {
@@ -223,11 +231,16 @@ impl NotifyCenter {
                 }
                 continue;
             }
-            // 兩張卡片預約了同一則：先到期的送出，其餘略過
-            if self.store.already_sent(&entry) {
+            if entry.is_shared() {
+                // 兩張卡片預約了同一則：先到期的送出，其餘略過
+                let twin = |e: &ScheduledNotification| {
+                    e.id == entry.id && e.widget_id() == entry.widget_id()
+                };
+                if !self.store.already_sent(&entry) && !shared.iter().any(twin) {
+                    shared.push(entry);
+                }
                 continue;
             }
-            self.store.mark_sent(&entry, now_ms);
             let ScheduledNotification {
                 instance_key,
                 notification,
@@ -237,9 +250,36 @@ impl NotifyCenter {
                 tracing::info!(instance = %instance_key, reason = %err, "排程通知超出頻率上限，未送出");
             }
         }
+        self.send_shared(shared, now_ms);
         self.mark_dirty(now_ms);
         self.save_now = true;
         true
+    }
+
+    /// 送出共用的提醒：同時到期的合成一則（只用一次額度）。真的被接受才記為已送出，
+    /// 超出頻率上限的稍後再試，直到過期。
+    fn send_shared(&mut self, mut waiting: Vec<ScheduledNotification>, now_ms: u64) {
+        while let Some(first) = waiting.first() {
+            let widget_id = first.widget_id().to_string();
+            let instance_key = first.instance_key.clone();
+            let (group, rest): (Vec<_>, Vec<_>) = waiting
+                .into_iter()
+                .partition(|e| e.widget_id() == widget_id);
+            waiting = rest;
+            match self.send_now(&instance_key, combined(&group), now_ms) {
+                Ok(()) => {
+                    for entry in &group {
+                        self.store.mark_sent(entry, now_ms);
+                    }
+                }
+                Err(err) => {
+                    tracing::info!(widget_id, count = group.len(), reason = %err, "提醒超出頻率上限，稍後再試");
+                    for entry in group.into_iter().filter_map(|e| e.postponed(now_ms)) {
+                        self.schedule.put_back(entry);
+                    }
+                }
+            }
+        }
     }
 
     /// 只保留 `keep(實例鍵)` 的排程（小工具移除、解除安裝、更新後不再要求通知權限）。
@@ -301,6 +341,41 @@ impl NotifyCenter {
     }
 }
 
+/// 幾則同時到期的提醒要送出的內容；只有一則時原樣送出。
+fn combined(group: &[ScheduledNotification]) -> Notification {
+    if let [only] = group {
+        return only.notification.clone();
+    }
+    let expires = group.iter().map(|e| e.notification.expires_ms()).min();
+    Notification {
+        title: ui_copy::REMINDERS_TITLE.replace("{count}", &group.len().to_string()),
+        body: list_of(group),
+        urgency: Urgency::Normal,
+        on_click: ClickAction::RevealWidget,
+        expires_after_secs: expires.and_then(|ms| u32::try_from(ms / 1_000).ok()),
+    }
+}
+
+/// 幾則通知合成一則時的內文：「標題 內文；標題 內文；…等 N 個」。
+fn list_of(entries: &[ScheduledNotification]) -> String {
+    let mut lines: Vec<String> = entries
+        .iter()
+        .take(LISTED_IN_ONE)
+        .map(|entry| {
+            let n = &entry.notification;
+            if n.body.is_empty() || n.body == ui_copy::ALARM_NO_LABEL {
+                n.title.clone()
+            } else {
+                format!("{} {}", n.title, n.body)
+            }
+        })
+        .collect();
+    if entries.len() > LISTED_IN_ONE {
+        lines.push(ui_copy::NOTIFY_MORE.replace("{count}", &entries.len().to_string()));
+    }
+    sanitize_text(&lines.join("；"), MAX_BODY_CHARS)
+}
+
 /// 掛在沙盒宿主上的同步通知處理。
 #[derive(Clone)]
 pub(super) struct CenterHandle(Arc<Mutex<NotifyCenter>>);
@@ -331,6 +406,7 @@ impl NotifySink for CenterHandle {
                 at_ms,
                 notification: n,
                 alarm: origin.alarm,
+                sealed: None,
             },
             crate::current_unix_ms(),
         )
@@ -383,6 +459,8 @@ pub(super) struct Notifier {
     warned_no_channel: bool,
     /// 上次查詢下一次時差變動的時間
     zone_checked_ms: u64,
+    /// 時區與系統時間的變動
+    clock: clock_host::ClockWatch,
     /// 前景是不是全螢幕遊戲（只在鬧鐘到期或有鬧鐘被留住時查詢）
     games: deskkit_desktop::GameCheck,
 }
@@ -424,6 +502,7 @@ impl Notifier {
             next_token: 1,
             warned_no_channel: false,
             zone_checked_ms: 0,
+            clock: clock_host::ClockWatch::default(),
             games: deskkit_desktop::GameCheck::default(),
         }
     }
@@ -692,9 +771,11 @@ fn silent_in_game(instance_key: &str, playing: impl FnOnce() -> bool) -> bool {
 }
 
 fn save_store(path: &Path, store: &NotifyStore) {
-    if let Err(err) =
-        deskkit_common::atomic_file::write_atomic(path, store.to_json().as_bytes(), false)
-    {
+    // 行程名稱、地點與標籤以帳號資料的方式加密（Windows DPAPI）：重新啟動後仍寫得出完整的提醒
+    let json = store
+        .sealed(&deskkit_desktop::dpapi::WindowsDpapiCipher)
+        .to_json();
+    if let Err(err) = deskkit_common::atomic_file::write_atomic(path, json.as_bytes(), false) {
         tracing::warn!(error = %err, "寫入通知設定失敗");
     }
 }
@@ -702,7 +783,7 @@ fn save_store(path: &Path, store: &NotifyStore) {
 /// 讀取 `notifications.json`。檔案損壞或版本較新時先備份成 `.bad`（之後的寫入會覆寫原檔），
 /// 並沿用 [`NotifyStore::load_json`] 的保守結果（讀不懂時全域開關視為關閉）。
 /// 第二個值表示全域開關因此被關閉，管理中心要提示使用者（不讓通知無聲無息地停掉）；第三個值表示
-/// 內容在這裡才換成整併後的鍵（整併時檔案寫不進去），需要寫回。
+/// 內容在這裡才換成整併後的鍵（整併時檔案寫不進去）、或還有未加密的文字，需要寫回。
 fn load_store(path: &Path) -> (NotifyStore, bool, bool) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return (NotifyStore::default(), false, false);
@@ -711,7 +792,11 @@ fn load_store(path: &Path) -> (NotifyStore, bool, bool) {
     let renamed = crate::package_migration::rename_pending_notifications(data_dir, &raw);
     let was_renamed = renamed.is_some();
     let raw = renamed.unwrap_or(raw);
-    let (store, state) = NotifyStore::load_json(&raw);
+    let (mut store, state) = NotifyStore::load_json(&raw);
+    let plain = store.unseal(
+        &deskkit_desktop::dpapi::WindowsDpapiCipher,
+        ui_copy::REMINDER_FALLBACK_TITLE,
+    );
     let reset_notice = state != StoreLoad::Intact && !store.global_enabled;
     if state != StoreLoad::Intact {
         let backup = path.with_extension("json.bad");
@@ -724,7 +809,7 @@ fn load_store(path: &Path) -> (NotifyStore, bool, bool) {
             "通知設定檔損壞或版本較新：已備份，保留讀得懂的開關"
         );
     }
-    (store, reset_notice, was_renamed)
+    (store, reset_notice, was_renamed || plain)
 }
 
 /// 使用者點了通知：`reveal-widget` 在桌面上顯示它（堆疊中換到它並輕輕提示一下）；
@@ -1109,6 +1194,7 @@ mod tests {
             at_ms,
             notification: note("會議"),
             alarm: false,
+            sealed: None,
         };
         let (first, second) = ("com.deskkit.time", "com.deskkit.time#2");
         assert_eq!(h.lock().schedule_entry(shared(first, t0), t0), Ok(()));
@@ -1133,6 +1219,91 @@ mod tests {
         assert_eq!(h.lock().schedule_entry(other, t0), Ok(()));
         assert!(h.lock().poll(t0 + 400_000));
         assert_eq!(h.lock().take_outbox().len(), 1);
+    }
+
+    fn event(i: usize, at_ms: u64) -> ScheduledNotification {
+        ScheduledNotification {
+            instance_key: "com.deskkit.time".to_string(),
+            id: format!("shared:event-{i}"),
+            at_ms,
+            notification: Notification {
+                body: "14:00 開始".to_string(),
+                urgency: Urgency::Normal,
+                ..note(&format!("會議{i}"))
+            },
+            alarm: false,
+            sealed: None,
+        }
+    }
+
+    #[test]
+    fn four_events_that_start_together_are_all_announced() {
+        let t0 = crate::current_unix_ms() + STARTUP_HOLD_MS + 1;
+        let mut c = NotifyCenter::new(NotifyStore::default(), 0);
+        for i in 1..=4 {
+            assert_eq!(c.schedule_entry(event(i, t0), t0 - 1), Ok(()));
+        }
+        assert!(c.poll(t0));
+        let out = c.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].notification.title, "4 個提醒");
+        assert_eq!(
+            out[0].notification.body,
+            "會議1 14:00 開始；會議2 14:00 開始；會議3 14:00 開始；…等 4 個"
+        );
+        assert!((1..=4).all(|i| c.store.already_sent(&event(i, t0))));
+    }
+
+    /// 超出頻率上限的提醒不算已送出：稍後再試，直到過期。
+    #[test]
+    fn a_reminder_over_the_limit_is_tried_again() {
+        let t0 = crate::current_unix_ms() + STARTUP_HOLD_MS + 1;
+        let mut c = NotifyCenter::new(NotifyStore::default(), 0);
+        for i in 1..=4 {
+            let at = t0 + i as u64 * 1_000;
+            assert_eq!(c.schedule_entry(event(i, at), t0), Ok(()));
+            assert!(c.poll(at));
+        }
+        assert_eq!(c.take_outbox().len(), 3);
+        assert!(!c.store.already_sent(&event(4, t0)));
+        let mut now = t0 + 4_000;
+        let mut sent = 0;
+        for _ in 0..8 {
+            now += deskkit_common::notify_policy::RETRY_MS;
+            c.poll(now);
+            sent += c.take_outbox().len();
+        }
+        assert_eq!(sent, 1);
+        assert!(c.store.already_sent(&event(4, t0)) && c.schedule.is_empty());
+    }
+
+    /// 行程名稱與地點不以明文留在磁碟上；重新啟動後提醒仍是完整的。
+    #[test]
+    fn reminder_texts_are_protected_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskkit-notify-sealed-{}-{}",
+            std::process::id(),
+            crate::current_unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(NOTIFY_FILE_NAME);
+        let store = NotifyStore {
+            scheduled: vec![event(1, 1_900_000_000_000)],
+            ..NotifyStore::default()
+        };
+        save_store(&path, &store);
+        let raw = std::fs::read_to_string(&path).expect("written");
+        assert!(!raw.contains("會議") && !raw.contains("14:00"), "{raw}");
+        assert_eq!(load_store(&path), (store.clone(), false, false));
+        // 舊版寫下的明文：讀得出來，並要求寫回
+        std::fs::write(&path, store.to_json()).expect("plain");
+        assert_eq!(load_store(&path), (store.clone(), false, true));
+        // 換了電腦或使用者而解不開：仍然提醒
+        let broken = raw.replace("dpapi", "other");
+        std::fs::write(&path, broken).expect("broken");
+        let (read, _, _) = load_store(&path);
+        assert_eq!(read.scheduled[0].notification.title, "提醒");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn note(title: &str) -> Notification {
@@ -1240,7 +1411,8 @@ mod tests {
         let path = dir.join(NOTIFY_FILE_NAME);
         assert!(flush_pending(&mut h.lock(), &path), "結束時立即寫入");
         let raw = std::fs::read_to_string(&path).expect("written");
-        let (saved, _) = NotifyStore::load_json(&raw);
+        assert!(!raw.contains("專注結束"), "文字不以明文保存：{raw}");
+        let (saved, _, _) = load_store(&path);
         assert_eq!(saved.to_json(), h.lock().to_store().to_json());
         assert!(raw.contains("phase-end"));
         assert!(!flush_pending(&mut h.lock(), &path), "沒有變更時不再寫");
@@ -1337,6 +1509,7 @@ mod tests {
             at_ms: nine,
             notification: reminder,
             alarm: false,
+            sealed: None,
         };
         assert!(c.schedule_entry(saved, nine - 3_600_000).is_ok());
         let raw = c.to_store().to_json();
@@ -1359,6 +1532,7 @@ mod tests {
             at_ms,
             notification: note(title),
             alarm: false,
+            sealed: None,
         }
     }
 

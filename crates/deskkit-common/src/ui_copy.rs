@@ -670,10 +670,14 @@ pub const ALARM_SNOOZE: &str = "稍後提醒";
 pub const ALARM_DISMISS: &str = "關閉";
 /// 沒有標籤的鬧鐘通知內文。
 pub const ALARM_NO_LABEL: &str = "時間到了";
+/// 同時到期的多則提醒合成一則時的標題（`{count}`）。
+pub const REMINDERS_TITLE: &str = "{count} 個提醒";
+/// 通知內文放不下全部時的結尾（`{count}` = 全部幾個）。
+pub const NOTIFY_MORE: &str = "…等 {count} 個";
+/// 保存的提醒文字讀不出來時的標題。
+pub const REMINDER_FALLBACK_TITLE: &str = "提醒";
 /// 遊戲結束後的通知標題（`{count}`）。
 pub const ALARM_HELD_TITLE: &str = "玩遊戲時有 {count} 個鬧鐘沒有響";
-/// 遊戲結束後的通知內文放不下時的結尾（`{count}` = 全部幾個）。
-pub const ALARM_HELD_MORE: &str = "…等 {count} 個";
 
 #[cfg(test)]
 mod tests {
