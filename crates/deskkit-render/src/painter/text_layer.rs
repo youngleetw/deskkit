@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::PaintResourceCache;
+use super::{PLACE_NUDGE, PaintResourceCache};
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::glass::{ShadowLayer, TextShadow};
@@ -162,6 +162,8 @@ pub(super) struct Layers {
     pub content: bool,
     /// 文字只在這個範圍內（卡片座標，DIP）；`None` 為整張卡片
     pub bounds: Option<D2D_RECT_F>,
+    /// 只會看到這個範圍（卡片座標，DIP）：更外面、陰影也取樣不到的舊內容不必清掉
+    pub near: Option<D2D_RECT_F>,
 }
 
 impl Layers {
@@ -169,11 +171,14 @@ impl Layers {
         air: true,
         content: true,
         bounds: None,
+        near: None,
     };
 }
 
 /// 貼近字緣的陰影取樣最多到多遠（DIP）。
 const CONTACT_REACH: f32 = 4.0;
+/// 散開的陰影也算在內，另留模糊時縮小取樣的餘地。
+const AIR_REACH: f32 = 64.0;
 
 /// 以「文字陰影 → 圖形 → 文字」的順序畫出卡片內容。`content` 以傳入的裝置內容畫圖形；
 /// 文字與圖示由 [`PaintResourceCache::ink`] 轉到文字層；`content` 畫每一組之前以 [`PaintResourceCache::inks`] 切換。
@@ -208,8 +213,9 @@ pub(super) unsafe fn draw(
         ctx.GetDpi(&raw mut dpi, &raw mut dpi_y);
         let scale = dpi / 96.0;
         // 位圖對齊目標的像素格，貼回去時一個像素對一個像素，文字與直接繪製一樣銳利
-        let left = (transform.M31 * scale).floor() / scale;
-        let top = (transform.M32 * scale).floor() / scale;
+        // 位移換算成 DIP 有誤差：差一點點就到整數像素時算作那個像素，每次更新才切在同一處
+        let whole = |dip: f32| dip.mul_add(scale, PLACE_NUDGE).floor() / scale;
+        let (left, top) = (whole(transform.M31), whole(transform.M32));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let px = |dip: f32| ((dip * scale).ceil() + 1.0).clamp(1.0, 8192.0) as u32;
         let size = (px(width * transform.M11), px(height * transform.M22));
@@ -233,14 +239,10 @@ pub(super) unsafe fn draw(
                 ink.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 ink.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 ink.SetTransform(&(transform * Matrix3x2::translation(-left, -top)));
-                if let Some(b) = layers.bounds {
-                    // 陰影取樣得到的範圍都要清掉；更外面的舊內容不會用到
-                    let around = D2D_RECT_F {
-                        left: b.left - CONTACT_REACH,
-                        top: b.top - CONTACT_REACH,
-                        right: b.right + CONTACT_REACH,
-                        bottom: b.bottom + CONTACT_REACH,
-                    };
+                // 陰影取樣得到的範圍都要清掉；更外面的舊內容不會用到
+                let near = layers.bounds.map(|b| (b, CONTACT_REACH));
+                if let Some((b, by)) = near.or(layers.near.map(|b| (b, AIR_REACH))) {
+                    let around = super::repaint::grow(b, by);
                     ink.PushAxisAlignedClip(&raw const around, D2D1_ANTIALIAS_MODE_ALIASED);
                     ink.Clear(None);
                     ink.PopAxisAlignedClip();
@@ -283,6 +285,12 @@ pub(super) unsafe fn draw(
             right: width,
             bottom: height,
         });
+        let card = D2D_RECT_F {
+            left: card.left + PLACE_NUDGE,
+            top: card.top + PLACE_NUDGE,
+            right: card.right + PLACE_NUDGE,
+            bottom: card.bottom + PLACE_NUDGE,
+        };
         ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
         ctx.SetTransform(&Matrix3x2::translation(left, top));
         let cast: Result<(), RenderError> = (|| {

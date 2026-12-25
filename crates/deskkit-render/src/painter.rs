@@ -16,19 +16,19 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_DASH_STYLE_CUSTOM, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_UNKNOWN,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext,
+    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry1,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
@@ -37,7 +37,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    IDWriteFactory, IDWriteTextFormat,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -69,11 +69,13 @@ use ink_looks::{
     BlockLooks, GAUGE_LABEL_BAND, InkMemory, block_looks, caption_rect, heavier_for, quiet_type,
 };
 
+mod album;
 mod bench_surface;
 mod control_paint;
 mod ink_looks;
 mod motion;
 mod photo_paint;
+mod reach;
 mod repaint;
 mod text_layer;
 mod tile_paint;
@@ -203,6 +205,8 @@ pub struct PaintResourceCache {
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
     fitted_sizes: std::cell::RefCell<HashMap<FitKey, f32>>,
+    /// 量過的文字筆畫範圍（見 `reach`）
+    inks_seen: reach::InkCache,
     /// 圖示磚點陣圖示的 GPU 點陣圖快取（見 `tile_paint`）
     tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
     /// 相簿照片的 GPU 點陣圖快取（見 `photo_paint`）
@@ -311,6 +315,7 @@ impl PaintResourceCache {
             text_layer: None,
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
+            inks_seen: reach::InkCache::default(),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
             photo_bitmaps: std::cell::RefCell::new(photo_paint::PhotoBitmapCache::default()),
         }
@@ -325,6 +330,7 @@ impl PaintResourceCache {
     pub fn reload_custom_fonts(&mut self, font_files: &[std::path::PathBuf]) {
         self.formats.borrow_mut().clear();
         self.fitted_sizes.borrow_mut().clear();
+        self.inks_seen.clear();
         self.fonts.reload_custom_fonts(font_files);
         self.fonts_epoch = next_epoch();
     }
@@ -1625,30 +1631,50 @@ unsafe fn fill_shape_with_bitmap(
     bitmap: &ID2D1Bitmap1,
     src: D2D_RECT_F,
     opacity: f32,
-) {
-    // SAFETY: 由呼叫端保證位於繪製區間內；遮罩的 COM 參考在最後釋放。
+) -> Result<(), RenderError> {
+    // SAFETY: 由呼叫端保證位於繪製區間內。
     unsafe {
-        let mut layer_params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: card_rect,
-            geometricMask: std::mem::ManuallyDrop::new(Some(shape.clone())),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
-            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-        };
-        ctx.PushLayer(&raw const layer_params, None);
-        ctx.DrawBitmap(
-            bitmap,
-            Some(&raw const card_rect),
-            opacity,
-            D2D1_INTERPOLATION_MODE_LINEAR,
-            Some(&raw const src),
-            None,
-        );
-        ctx.PopLayer();
-        std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
-        std::mem::ManuallyDrop::drop(&mut layer_params.opacityBrush);
+        let brush = bitmap_brush(ctx, bitmap, src, card_rect, opacity)?;
+        ctx.FillGeometry(shape, &brush, None);
+    }
+    Ok(())
+}
+
+/// 把點陣圖的 `src` 對到 `dest` 的筆刷：直接填進形狀，不必為了裁切另開圖層。
+///
+/// # Safety
+/// `ctx` 必須是有效的裝置內容，與 `bitmap` 屬於同一個裝置。
+unsafe fn bitmap_brush(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    src: D2D_RECT_F,
+    dest: D2D_RECT_F,
+    opacity: f32,
+) -> Result<ID2D1BitmapBrush1, RenderError> {
+    let (x, y) = (
+        (dest.right - dest.left) / (src.right - src.left).max(0.001),
+        (dest.bottom - dest.top) / (src.bottom - src.top).max(0.001),
+    );
+    let sampling = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+    };
+    let place = D2D1_BRUSH_PROPERTIES {
+        opacity,
+        transform: Matrix3x2 {
+            M11: x,
+            M12: 0.0,
+            M21: 0.0,
+            M22: y,
+            M31: src.left.mul_add(-x, dest.left),
+            M32: src.top.mul_add(-y, dest.top),
+        },
+    };
+    // SAFETY: 由呼叫端保證；兩組屬性在呼叫期間存活。
+    unsafe {
+        ctx.CreateBitmapBrush(bitmap, Some(&raw const sampling), Some(&raw const place))
+            .map_err(|e| classify_dx_error("CreateBitmapBrush(card)", &e))
     }
 }
 
@@ -1714,16 +1740,25 @@ enum Part<'a> {
     Still(&'a [bool]),
     /// 只有會動的原語（畫在已經貼好的底圖上）
     Moving(&'a [bool]),
-    /// 底色與標出的原語，畫在裁切好的範圍裡（其他的不會碰到那個範圍）
-    Only(&'a [bool]),
+    /// 底色與標出的原語，畫在裁切好的範圍裡（卡片座標，DIP；其他的不會碰到那個範圍）
+    Only(&'a [bool], D2D_RECT_F),
+    /// 底色與照片，標出的格子除外；沒有其他內容
+    Under(&'a [bool]),
+    /// 標出的格子的照片與標出的原語（畫在已經貼好的底圖上）
+    Over(&'a [bool], &'a [bool]),
+    /// 底色、桌布、投影與邊框，沒有內容
+    Glass,
+    /// 只有內容，畫在透明的底上
+    Content,
 }
 
 impl Part<'_> {
     fn draws(self, primitive: usize) -> bool {
         match self {
-            Part::All => true,
+            Part::All | Part::Content => true,
+            Part::Under(_) | Part::Glass => false,
             Part::Still(moving) => !moving.get(primitive).copied().unwrap_or(false),
-            Part::Moving(wanted) | Part::Only(wanted) => {
+            Part::Moving(wanted) | Part::Only(wanted, _) | Part::Over(_, wanted) => {
                 wanted.get(primitive).copied().unwrap_or(false)
             }
         }
@@ -1746,7 +1781,8 @@ unsafe fn draw_part(
     part: Part<'_>,
 ) -> Result<(), RenderError> {
     let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
-    let backdrop = !matches!(part, Part::Moving(_));
+    let clears = !matches!(part, Part::Moving(_) | Part::Over(..));
+    let backdrop = clears && !matches!(part, Part::Content);
     let (palette, src_rect) = (look.palette, look.src_rect);
     let blur_opacity = look.blur;
     {
@@ -1761,7 +1797,7 @@ unsafe fn draw_part(
     unsafe {
         ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        if backdrop {
+        if clears {
             ctx.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -1875,7 +1911,7 @@ unsafe fn draw_part(
                             sharp.bitmap(),
                             src,
                             1.0,
-                        );
+                        )?;
                     }
                     if blur_opacity > 0.001 {
                         fill_shape_with_bitmap(
@@ -1885,7 +1921,7 @@ unsafe fn draw_part(
                             wp.bitmap(),
                             src_rect,
                             blur_opacity,
-                        );
+                        )?;
                     }
                     palette.surface_bg
                 } else if blur_opacity <= 0.001 {
@@ -1935,11 +1971,18 @@ unsafe fn draw_part(
             }
             let photo_scene = photo_paint::PhotoScene::new(primitives);
             let photos = packet.photos.as_deref();
-            if let Some(scene) = photo_scene.as_ref().filter(|_| backdrop) {
+            let cells = match part {
+                Part::Moving(_) | Part::Glass => None,
+                Part::Under(changing) => Some(photo_paint::Cells::Except(changing)),
+                Part::Over(changing, _) => Some(photo_paint::Cells::Only(changing)),
+                _ => Some(photo_paint::Cells::All),
+            };
+            if let Some((scene, cells)) = photo_scene.as_ref().zip(cells) {
                 let caption = primitives
                     .iter()
                     .find(|p| matches!(p.kind, PrimitiveKind::Text { .. }));
-                let drawn = scene.draw(ctx, resources, packet, &palette, &card_shape, caption);
+                let to = (ctx, &card_shape);
+                let drawn = scene.draw(to, resources, packet, &palette, caption, cells);
                 if let Err(e) = drawn {
                     if content_layer {
                         ctx.SetTransform(&raw const content_base);
@@ -1947,6 +1990,9 @@ unsafe fn draw_part(
                     }
                     return Err(e);
                 }
+            }
+            if matches!(part, Part::Under(_) | Part::Glass) {
+                return Ok(());
             }
             let only_air = std::cell::Cell::new(false);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
@@ -2022,7 +2068,7 @@ unsafe fn draw_part(
             };
             let mut shadows = blocks.as_ref().map(|b| b.shadows);
             let layered = shadows.is_some_and(|s| !backdrop || s.iter().any(Option::is_some));
-            if let (Some([light, dark]), Part::Moving(moving) | Part::Only(moving)) =
+            if let (Some([light, dark]), Part::Moving(moving) | Part::Only(moving, _)) =
                 (&mut shadows, part)
             {
                 // 只有圖形時不必動用文字層；仍經由同一種圖層畫，邊緣的像素才與整張重畫完全相同
@@ -2035,6 +2081,9 @@ unsafe fn draw_part(
             }
             // 動畫中散開的陰影留在底圖上，每一格只畫會動的文字與它貼近字緣的陰影
             let mut layers = text_layer::Layers::ALL;
+            if let (Some(_), Part::Only(_, area)) = (&shadows, part) {
+                layers.near = Some(area);
+            }
             match (&shadows, part) {
                 (Some(_), Part::Moving(moving)) => {
                     layers.air = false;
@@ -2075,7 +2124,7 @@ unsafe fn draw_part(
             }
             draw_result?;
 
-            if !backdrop {
+            if matches!(part, Part::Moving(_)) {
                 return Ok(());
             }
             // 5. Smart Stack：右側留白正中的頁碼圓點，以及拖移時「放開以疊成堆疊」提示膠囊
@@ -2285,68 +2334,14 @@ unsafe fn draw_primitive(
                     let dot_brush =
                         make_brush(ctx, palette.resolve_semantic(SemanticColor::Secondary))?;
                     ctx.FillEllipse(&raw const dot, &dot_brush);
-                } else if let Some(centered_text) = content.strip_prefix("[center]").map(str::trim)
-                {
-                    draw_text(
-                        ctx,
-                        gpu,
-                        resources,
-                        centered_text,
-                        *size,
-                        weight,
-                        tabular_nums,
-                        *ellipsis,
-                        D2D_RECT_F {
-                            left: primitive.x,
-                            top: primitive.y,
-                            right: primitive.x + primitive.width,
-                            bottom: primitive.y + primitive.height,
-                        },
-                        text_col,
-                        1,
-                    )?;
                 } else {
-                    let (icon_opt, text_part) = split_inline_icon(content);
-                    let mut left_x = primitive.x;
-                    if let Some(icon_name) = icon_opt {
-                        let icon_sz = inline_icon_size(*size);
-                        let iy = primitive.y + (primitive.height - icon_sz).max(0.0) * 0.5;
-                        draw_icon(
-                            ctx,
-                            gpu,
-                            resources,
-                            icon_name,
-                            D2D_RECT_F {
-                                left: left_x,
-                                top: iy,
-                                right: left_x + icon_sz,
-                                bottom: iy + icon_sz,
-                            },
-                            glyph.unwrap_or(text_col),
-                            icon_surface,
-                        )?;
-                        left_x += icon_sz + INLINE_ICON_GAP;
+                    let (icon, job) =
+                        text_job(primitive, content, *size, weight, tabular_nums, *ellipsis);
+                    if let Some((name, rect)) = icon {
+                        let color = glyph.unwrap_or(text_col);
+                        draw_icon(ctx, gpu, resources, name, rect, color, icon_surface)?;
                     }
-                    if !text_part.is_empty() {
-                        draw_text(
-                            ctx,
-                            gpu,
-                            resources,
-                            text_part,
-                            *size,
-                            weight,
-                            tabular_nums,
-                            *ellipsis,
-                            D2D_RECT_F {
-                                left: left_x,
-                                top: primitive.y,
-                                right: primitive.x + primitive.width,
-                                bottom: primitive.y + primitive.height,
-                            },
-                            text_col,
-                            0,
-                        )?;
-                    }
+                    draw_text_job(ctx, gpu, resources, &job, text_col)?;
                 }
             }
             PrimitiveKind::RingGauge {
@@ -2517,11 +2512,11 @@ unsafe fn draw_primitive(
                 )?;
 
                 let is_bar_only = label.is_empty() && value_text.is_empty();
-                let bar_h = if is_bar_only { 8.0 } else { 6.0 };
+                let bar_h = bar_height(is_bar_only);
                 let bar_y = if is_bar_only {
                     primitive.y + (primitive.height - bar_h) * 0.5
                 } else {
-                    primitive.y + 21.0
+                    primitive.y + BAR_TOP + 1.0
                 };
                 let bar_r = bar_h * 0.5;
                 let track = track_shape(palette, primitive, bar_y, bar_h);
@@ -2544,8 +2539,8 @@ unsafe fn draw_primitive(
                     ctx.FillRoundedRectangle(&raw const track, &track_brush);
                 }
 
-                if *ratio > 0.005 {
-                    let fill_w = (primitive.width * ratio.clamp(0.0, 1.0)).max(bar_h);
+                let fill_w = filled_width(*ratio, primitive.width, bar_h);
+                if fill_w > 0.0 {
                     let fill = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: primitive.x,
@@ -3709,6 +3704,81 @@ impl Curve<'_> {
     }
 }
 
+/// 有標籤的進度條：標題列以下、長條開始的位置（DIP，含 1 DIP 的反鋸齒）。
+const BAR_TOP: f32 = 20.0;
+
+/// 進度條的粗細（DIP）；`alone` 為沒有標題列。
+const fn bar_height(alone: bool) -> f32 {
+    if alone { 8.0 } else { 6.0 }
+}
+
+/// 進度條填滿的長度（DIP）；接近空的時候不畫。
+fn filled_width(ratio: f32, width: f32, height: f32) -> f32 {
+    if ratio > 0.005 {
+        (width * ratio.clamp(0.0, 1.0)).max(height)
+    } else {
+        0.0
+    }
+}
+
+/// 要畫的一段文字與它的框。
+struct TextJob<'a> {
+    content: &'a str,
+    size: f32,
+    weight: u16,
+    tabular_nums: bool,
+    ellipsis: bool,
+    rect: D2D_RECT_F,
+    /// 0 靠左、1 置中、2 靠右
+    align: u8,
+}
+
+/// 一般文字（可帶行內圖示）與 `[center]` 文字：圖示的名稱與位置，以及其後的文字。
+fn text_job<'a>(
+    p: &DrawPrimitive,
+    content: &'a str,
+    size: f32,
+    weight: u16,
+    tabular_nums: bool,
+    ellipsis: bool,
+) -> (Option<(&'a str, D2D_RECT_F)>, TextJob<'a>) {
+    let mut rect = D2D_RECT_F {
+        left: p.x,
+        top: p.y,
+        right: p.x + p.width,
+        bottom: p.y + p.height,
+    };
+    let centered = content.strip_prefix("[center]").map(str::trim);
+    let (icon, text) = centered.map_or_else(|| split_inline_icon(content), |text| (None, text));
+    let icon = icon.map(|name| {
+        let side = inline_icon_size(size);
+        let top = p.y + (p.height - side).max(0.0) * 0.5;
+        let place = D2D_RECT_F {
+            left: p.x,
+            top,
+            right: p.x + side,
+            bottom: top + side,
+        };
+        rect.left += side + INLINE_ICON_GAP;
+        (name, place)
+    });
+    let job = TextJob {
+        content: text,
+        size,
+        weight,
+        tabular_nums,
+        ellipsis,
+        rect,
+        align: u8::from(centered.is_some()),
+    };
+    (icon, job)
+}
+
+/// 每次更新時系統給的繪圖位置都不同（表面在共用材質裡的位移），換算成 DIP 有浮點誤差；
+/// 文字基線剛好落在兩個像素正中間時，會隨位移的誤差與奇偶忽上忽下跳一個像素。
+/// 先往同一邊偏一點點（DIP，遠小於一個像素、也看不出來），每一次就都取到同一個像素。
+const PLACE_NUDGE: f32 = 1.0 / 256.0;
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text(
     ctx: &ID2D1DeviceContext,
@@ -3723,10 +3793,34 @@ unsafe fn draw_text(
     color: ColorRgba,
     align: u8,
 ) -> Result<(), RenderError> {
-    if content.is_empty() {
-        return Ok(());
-    }
-    let ctx = resources.ink.as_ref().unwrap_or(ctx);
+    let job = TextJob {
+        content,
+        size: font_size,
+        weight,
+        tabular_nums,
+        ellipsis,
+        rect,
+        align,
+    };
+    // SAFETY: 由呼叫端保證位於繪製區間內。
+    unsafe { draw_text_job(ctx, gpu, resources, &job, color) }
+}
+
+/// 排好一段文字；傳回版面與實際的框（自訂字型縮小時往下移一點）。
+fn lay_text(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    job: &TextJob<'_>,
+) -> Result<(IDWriteTextLayout, D2D_RECT_F), RenderError> {
+    let &TextJob {
+        content,
+        size: font_size,
+        weight,
+        tabular_nums,
+        ellipsis,
+        rect,
+        align,
+    } = job;
     let wide: Vec<u16> = content.encode_utf16().collect();
     let active_family = resources.active_font_family.borrow();
     let family_opt = (!active_family.is_empty()).then_some(active_family.as_str());
@@ -3802,9 +3896,33 @@ unsafe fn draw_text(
             &wide,
             glass::clear_cjk_weight(heavier, eff_weight),
         );
+        Ok((layout, rect))
+    }
+}
 
+/// 畫一段文字；透明卡片上畫到文字層。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_text_job(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    job: &TextJob<'_>,
+    color: ColorRgba,
+) -> Result<(), RenderError> {
+    if job.content.is_empty() {
+        return Ok(());
+    }
+    let ctx = resources.ink.as_ref().unwrap_or(ctx);
+    let (layout, rect) = match resources.inks_seen.take(resources, job) {
+        Some(ready) => ready,
+        None => lay_text(gpu, resources, job)?,
+    };
+    // SAFETY: 由呼叫端保證位於繪製區間內；`layout` 在呼叫期間有效。
+    unsafe {
         let brush = make_brush(ctx, color)?;
-        if let (Some(glyph), Some('▲' | '▼')) = (resources.glyph.get(), content.chars().next())
+        if let (Some(glyph), Some('▲' | '▼')) = (resources.glyph.get(), job.content.chars().next())
         {
             let glyph = make_brush(ctx, glyph)?;
             let first = DWRITE_TEXT_RANGE {
@@ -3816,8 +3934,8 @@ unsafe fn draw_text(
         }
         ctx.DrawTextLayout(
             Vector2 {
-                X: rect.left,
-                Y: rect.top,
+                X: rect.left + PLACE_NUDGE,
+                Y: rect.top + PLACE_NUDGE,
             },
             &layout,
             &brush,
@@ -4329,28 +4447,20 @@ unsafe fn draw_card_shadow(
         // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間；`bmp` 與 `ctx` 共用同一個 `ID2D1Device`。
         unsafe {
             if let Some(clip) = clip_geom {
-                let layer_params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: dest,
-                    geometricMask: std::mem::ManuallyDrop::new(Some(clip.into())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                let D2D_SIZE_F {
+                    width: right,
+                    height: bottom,
+                } = bmp.GetSize();
+                let whole = D2D_RECT_F {
+                    right,
+                    bottom,
+                    ..D2D_RECT_F::default()
                 };
-                ctx.PushLayer(&raw const layer_params, None);
-                ctx.DrawBitmap(
-                    &bmp,
-                    Some(&raw const dest),
-                    opacity,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-                ctx.PopLayer();
-                let mut owned = layer_params;
-                std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
-                std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+                let brush = bitmap_brush(ctx, &bmp, whole, dest, opacity)?;
+                // 投影圖以外的地方沒有投影，不可把圖的邊緣拉出去
+                ctx.PushAxisAlignedClip(&raw const dest, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx.FillGeometry(&clip, &brush, None);
+                ctx.PopAxisAlignedClip();
             } else {
                 ctx.DrawBitmap(
                     &bmp,
@@ -6114,6 +6224,77 @@ mod tests {
                     BorderStrength::ALL.map(|border| frame(WidgetToneConfig { border, ..at }));
                 assert!(borders[0] != borders[1] && borders[1] != borders[2]);
             }
+        }
+    }
+
+    /// 筆刷填出來的圖與直接畫點陣圖在同一個位置、同樣的縮放，形狀以外沒有東西。
+    #[test]
+    fn a_bitmap_filled_into_a_shape_lands_where_the_bitmap_would() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut packet = RenderPacket::from_tree(
+            160.0,
+            120.0,
+            1.0,
+            deskkit_common::ThemeMode::Dark,
+            (0, 0),
+            &UiNode::text("", 12.0, false),
+        );
+        packet.outset_dip = 0.0;
+        let bitmap = motion::target(&gpu, &packet).expect("bitmap");
+        let rect = |left, top, right, bottom| D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        motion::draw_on(&gpu, &packet, &bitmap, &mut |ctx| {
+            for at in 0..20_u8 {
+                let (left, shade) = (f32::from(at) * 8.0, f32::from(at) / 20.0);
+                let color = ColorRgba::new(shade, 1.0 - shade, 0.5, 1.0);
+                // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
+                unsafe {
+                    let brush = make_brush(ctx, color)?;
+                    ctx.FillRectangle(&rect(left, 0.0, left + 8.0, 120.0), &brush);
+                }
+            }
+            Ok(())
+        })
+        .expect("stripes");
+        for (src, dest) in [
+            (rect(0.0, 0.0, 100.0, 80.0), rect(20.0, 10.0, 120.0, 90.0)),
+            (rect(13.0, 7.0, 63.0, 47.0), rect(20.0, 10.0, 120.0, 90.0)),
+        ] {
+            let paint = |filled: bool| {
+                // SAFETY: `capture_offscreen` 在有效的繪製區間內呼叫，裝置相同。
+                unsafe {
+                    capture_offscreen(&gpu, 160, 120, 96.0, &mut |ctx| {
+                        ctx.Clear(None);
+                        if filled {
+                            let shape = gpu
+                                .d2d_factory
+                                .CreateRectangleGeometry(&raw const dest)
+                                .map_err(|e| classify_dx_error("geometry", &e))?;
+                            let brush = bitmap_brush(ctx, &bitmap, src, dest, 0.8)?;
+                            ctx.FillGeometry(&shape, &brush, None);
+                        } else {
+                            ctx.DrawBitmap(
+                                &bitmap,
+                                Some(&raw const dest),
+                                0.8,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                Some(&raw const src),
+                                None,
+                            );
+                        }
+                        Ok(())
+                    })
+                }
+                .expect("frame")
+            };
+            let (a, b) = (paint(true), paint(false));
+            let pairs = a.bgra_pixels.iter().zip(&b.bgra_pixels);
+            let worst = pairs.map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(2), "{src:?} → {dest:?}：差 {worst:?}");
         }
     }
 
