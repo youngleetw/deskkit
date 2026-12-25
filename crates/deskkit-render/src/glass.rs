@@ -3,8 +3,8 @@
 //! 桌布直接透出來時沒有底色可用，卡片也不加底色或模糊，改由以下幾點維持可讀：
 //!
 //! - **極性**：卡片依後方桌布平均色的亮度 [`luma`] 與 [`FLIP_LUMA`] 選白字或深墨字（[`card_ink`]）；
-//!   卡片裡的每一組內容（`ink_blocks`）再看自己後方的桌布，另一種字色明顯清楚得多時才換；
-//!   重複的幾列排成的同一欄一起決定，不會一列白一列黑（[`column_ink`]）；
+//!   卡片裡的每一行內容（`ink_rows`）各看自己後方的桌布，同一行與相鄰的幾行彼此牽制；
+//!   差別不大時維持同一種，真的看不清楚才換；
 //! - **文字陰影**：白字與深墨字各合併成一層再投影（[`TextShadow`]，由 `painter::text_layer` 繪製），
 //!   顏色取自桌布平均色並壓暗，不用純黑，也不逐字疊加；
 //! - **漲跌與狀態**：依文字後方的桌布選鮮明的亮色版或深色版，不往白色調淡；兩種都不清楚時數字改用一般字色，
@@ -18,20 +18,21 @@
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
 
-use crate::theme::{StatusInk, ThemePalette, mix_rgb, wcag_contrast_ratio};
+use crate::theme::{AccentPlace, StatusInk, ThemePalette, mix_rgb, wcag_contrast_ratio};
 
 /// 平均亮度超過這個值就改用深墨字。
 const FLIP_LUMA: f32 = 0.58;
 /// 已經選了一種字色後，亮度要越過門檻這麼多才換：拖移與桌布投影片切換時不會來回閃。
 const FLIP_HOLD: f32 = 0.025;
-/// 一組內容改用另一種字色時，對比（偏重最差的部分）至少要好上這個倍數。
-const BLOCK_GAIN: f32 = 1.35;
-/// 已經換過的一組，好處低於這個倍數才換回來。
-const BLOCK_KEEP: f32 = 1.12;
-/// 同一欄用同一種字色時，最差的一組至少要有的對比；兩種字色都做不到才在中間換一次。
-const COLUMN_ENOUGH: f32 = 3.0;
-/// 兩種字色都不夠清楚時，在中間換一次要好上的倍數；門檻較低，因為單用一種已經看不清楚。
-const SPLIT_GAIN: f32 = 1.12;
+/// 對比到這個值就不算難讀；選字色時以此計算兩種字色各有多難讀。
+const READABLE: f32 = 4.5;
+/// 中等亮度的底上，對比公式低估白字、高估深字（門檻 [`FLIP_LUMA`] 處白字約 3:1、深墨字約 6:1，看起來卻差不多）；
+/// 選字色時白字的對比乘上這個倍數。
+const LIGHT_LOOKS: f32 = 1.45;
+/// 低於這個對比就很難讀，每差一倍另加這麼多：真的看不清楚時才拆開同一行。
+const HARD_TO_READ: (f32, f32) = (3.0, 1.5);
+/// 狀態色在兩種版本都不夠清楚時，與字色同樣深淺的一版乘上這個倍數再比。
+const OWN_LOOKS: f32 = 1.5;
 /// 對比高於這個值就夠清楚了，再高也不多算。
 const ENOUGH: f32 = 6.0;
 /// 次要文字的對比（偏重最差的部分）低於第一個值時開始加濃，到第二個值與主要文字一樣濃。
@@ -84,9 +85,10 @@ const WHITE: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
 /// 一種極性的全部參數；除了 `ink` 都是疊在 `ink` 顏色上的不透明度。
 struct Tokens {
     ink: ColorRgba,
-    text_primary: f32,
-    /// 次要與第三層文字
-    text_secondary: f32,
+    /// 主要、次要、第三層文字：桌布單純時，以及桌布雜亂或中等亮度時（三層一起加濃，仍分得出主次）
+    text_primary: (f32, f32),
+    text_secondary: (f32, f32),
+    text_tertiary: (f32, f32),
     /// 卡片外框（1 DIP，內縮 0.5 DIP）
     border: f32,
     /// 進度條與圓環的軌道
@@ -104,8 +106,9 @@ struct Tokens {
 /// 深色與中等桌布上的白字。
 const ON_DARK: Tokens = Tokens {
     ink: WHITE,
-    text_primary: 0.96,
-    text_secondary: 0.82,
+    text_primary: (0.96, 1.0),
+    text_secondary: (0.82, 0.88),
+    text_tertiary: (0.62, 0.70),
     border: 0.22,
     track: 0.24,
     separator: 0.20,
@@ -117,8 +120,9 @@ const ON_DARK: Tokens = Tokens {
 /// 淺色桌布上的深墨字。
 const ON_LIGHT: Tokens = Tokens {
     ink: DARK_INK,
-    text_primary: 0.90,
-    text_secondary: 0.68,
+    text_primary: (0.90, 0.98),
+    text_secondary: (0.68, 0.80),
+    text_tertiary: (0.52, 0.62),
     border: 0.14,
     track: 0.17,
     separator: 0.14,
@@ -237,6 +241,11 @@ fn tint_alpha(toned: &ThemePalette, tone: WidgetToneConfig) -> f32 {
     toned.surface_bg.a * (1.0 - tone.clear_factor())
 }
 
+/// 卡片底色越濃，每一段內容越應該跟著整張卡片的字色（見 `ink_rows::choose`）。
+pub(crate) fn settle(tone: WidgetToneConfig) -> f32 {
+    2.9 * tone.frost_factor()
+}
+
 /// 整張卡片要不要用深墨字；`held` 為上一次的結果。不使用這裡的配色時為 `None`。
 pub(crate) fn card_ink(
     toned: &ThemePalette,
@@ -276,8 +285,12 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
-    fn with(self, dark_ink: bool) -> f32 {
-        self.firmed[usize::from(dark_ink)]
+    /// 用白字、深墨字各有多難讀：`0.0` 為清楚；夠清楚之後再好的部分只算一點點。
+    pub(crate) fn cost(self) -> [f32; 2] {
+        let short = |of: f32, c: f32| (of / c).log2().max(0.0);
+        [self.firmed[0] * LIGHT_LOOKS, self.firmed[1]].map(|c| {
+            short(READABLE, c) + 0.1 * short(ENOUGH, c) + HARD_TO_READ.1 * short(HARD_TO_READ.0, c)
+        })
     }
 
     /// 兩段文字中較差的對比。
@@ -313,10 +326,10 @@ pub(crate) fn seen(
                 .clamp(1.0, ENOUGH)
                 .powi(-4)
         };
-        light += score(&ON_DARK, ON_DARK.text_secondary) * area;
-        dark += score(&ON_LIGHT, ON_LIGHT.text_secondary) * area;
+        light += score(&ON_DARK, ON_DARK.text_secondary.0) * area;
+        dark += score(&ON_LIGHT, ON_LIGHT.text_secondary.0) * area;
         for (sum, t) in firmed.iter_mut().zip([&ON_DARK, &ON_LIGHT]) {
-            *sum += score(t, t.text_primary) * area;
+            *sum += score(t, t.text_primary.1) * area;
         }
         weight += area;
     });
@@ -372,10 +385,11 @@ pub(crate) fn status_picks(column: &[(bool, StatusSeen)]) -> Vec<StatusPick> {
     let best = |(dark_ink, seen): &(bool, StatusSeen)| {
         let order: [usize; 3] = if *dark_ink { [1, 2, 0] } else { [0, 1, 2] };
         let enough = order.into_iter().find(|v| seen[*v] >= STATUS_ENOUGH.0);
+        let looks = |v: usize| seen[v] * if v == order[0] { OWN_LOOKS } else { 1.0 };
         enough.unwrap_or_else(|| {
             order
                 .into_iter()
-                .reduce(|a, b| if seen[b] > seen[a] { b } else { a })
+                .reduce(|a, b| if looks(b) > looks(a) { b } else { a })
                 .unwrap_or(0)
         })
     };
@@ -393,103 +407,6 @@ pub(crate) fn status_picks(column: &[(bool, StatusSeen)]) -> Vec<StatusPick> {
             }
         })
         .collect()
-}
-
-/// 並排的幾個標籤各用哪種字色：共用的一種對每一個都清楚才共用，否則各自選。
-pub(crate) fn sibling_ink(
-    card: bool,
-    siblings: &[Option<Seen>],
-    held: Option<&[bool]>,
-) -> Vec<bool> {
-    let worst = |dark: bool| {
-        siblings
-            .iter()
-            .flatten()
-            .map(|s| s.with(dark))
-            .fold(f32::INFINITY, f32::min)
-    };
-    let keep = |dark: bool| {
-        let kept = held.is_some_and(|h| h.iter().all(|h| *h == dark));
-        worst(dark) >= COLUMN_ENOUGH * if kept { 1.0 / BLOCK_KEEP } else { 1.0 }
-    };
-    if let Some(shared) = [card, !card].into_iter().find(|dark| keep(*dark)) {
-        return vec![shared; siblings.len()];
-    }
-    siblings
-        .iter()
-        .enumerate()
-        .map(|(at, seen)| {
-            let now = held.and_then(|h| h.get(at)).copied().unwrap_or(card);
-            seen.map_or(card, |s| {
-                if s.with(!now) > s.with(now) * SPLIT_GAIN {
-                    !now
-                } else {
-                    now
-                }
-            })
-        })
-        .collect()
-}
-
-/// 同一欄由上到下的幾組內容各用哪種字色（`true` 為深墨字）；只有一組時就是單獨決定。
-///
-/// 整欄用同一種，以其中最差的一組比較；差不多時跟著卡片。兩種都不夠清楚時才換色，而且只換一次。
-/// `held` 為上一次的結果，已經換過的要明顯變差才換回來。
-pub(crate) fn column_ink(
-    tone: WidgetToneConfig,
-    card: bool,
-    column: &[Option<Seen>],
-    held: Option<&[bool]>,
-) -> Vec<bool> {
-    let worst = |inks: &[bool]| {
-        column
-            .iter()
-            .zip(inks)
-            .filter_map(|(seen, ink)| seen.map(|s| s.with(*ink)))
-            .fold(f32::INFINITY, f32::min)
-    };
-    let own = vec![card; column.len()];
-    // 越接近主題預設，卡片底色已經夠清楚，越不需要換
-    let settle = (2.0 * tone.frost_factor()).exp();
-    let value = |inks: &[bool], gain: f32, keep: f32| {
-        let needed = if held == Some(inks) { keep } else { gain };
-        worst(inks) / (needed * settle)
-    };
-    let mut best = (worst(&own), own);
-    if !best.0.is_finite() {
-        return best.1;
-    }
-    let other = vec![!card; column.len()];
-    let one = best.0.max(worst(&other));
-    // 原本的字色已經看不清楚時，只要好一些就換
-    let gain = if best.0 < COLUMN_ENOUGH {
-        SPLIT_GAIN
-    } else {
-        BLOCK_GAIN
-    };
-    // 已經換過的留一段餘裕，兩種字色差不多時不會來回換
-    let keep = if best.0 < COLUMN_ENOUGH * BLOCK_GAIN {
-        SPLIT_GAIN * BLOCK_KEEP / BLOCK_GAIN
-    } else {
-        BLOCK_KEEP
-    };
-    let score = value(&other, gain, keep);
-    if score > best.0 {
-        best = (score, other);
-    }
-    let split_before = held.is_some_and(|h| h.windows(2).any(|w| w[0] != w[1]));
-    if one < COLUMN_ENOUGH * if split_before { BLOCK_KEEP } else { 1.0 } {
-        for at in 1..column.len() {
-            for top in [card, !card] {
-                let inks: Vec<bool> = (0..column.len()).map(|i| (i < at) == top).collect();
-                let score = value(&inks, SPLIT_GAIN, 1.0);
-                if score > best.0 {
-                    best = (score, inks);
-                }
-            }
-        }
-    }
-    best.1
 }
 
 /// 替通透的卡片換上這裡的配色，整張同一種字色。`average` 為卡片後方桌布的平均色（`None` 為沒有桌布圖片）。
@@ -527,7 +444,7 @@ pub(crate) struct Choice {
     pub status: [Option<StatusPick>; 3],
 }
 
-/// 同 [`apply`]，字色與次要文字的加濃已經由 [`card_ink`] 或 [`column_ink`] 決定；`local` 為這一組內容後方的平均色，
+/// 同 [`apply`]，字色與次要文字的加濃已經由 [`card_ink`] 或 `ink_rows` 決定；`local` 為這一組內容後方的平均色，
 /// 有意義的顏色依它調整明暗，陰影則依整張卡片的 `average`。
 pub(crate) fn apply_ink(
     toned: &ThemePalette,
@@ -543,11 +460,10 @@ pub(crate) fn apply_ink(
     let average = average.unwrap_or(UNKNOWN);
     let tint_alpha = tint_alpha(toned, tone);
     let under = mix_rgb(local.unwrap_or(average), toned.surface_bg, tint_alpha);
-    let own_dark = toned.has_dark_ink();
     let tokens = if dark_ink { &ON_LIGHT } else { &ON_DARK };
 
     let mut out = *toned;
-    if dark_ink != own_dark {
+    if dark_ink != toned.has_dark_ink() {
         out = ThemePalette {
             surface_bg: toned.surface_bg,
             surface_bg_fallback: toned.surface_bg_fallback,
@@ -574,10 +490,13 @@ pub(crate) fn apply_ink(
     let ink = |alpha: f32| with_alpha(tokens.ink, alpha);
     // 離開主題預設後很快換成這裡的字色，中途不會突然變色
     let blend = (thin * 4.0).min(1.0);
-    out.text_primary = toward(out.text_primary, ink(tokens.text_primary), blend);
-    let secondary = ink(lerp(tokens.text_secondary, tokens.text_primary, firm));
-    out.text_secondary = toward(out.text_secondary, secondary, blend);
-    out.text_tertiary = toward(out.text_tertiary, secondary, blend);
+    for (slot, (calm, busy)) in [
+        (&mut out.text_primary, tokens.text_primary),
+        (&mut out.text_secondary, tokens.text_secondary),
+        (&mut out.text_tertiary, tokens.text_tertiary),
+    ] {
+        *slot = toward(*slot, ink(lerp(calm, busy, firm)), blend);
+    }
     out.gauge_track = toward(out.gauge_track, ink(tokens.track), blend);
 
     // 只屬於透明玻璃的部分：隨著毛玻璃出現淡出
@@ -603,6 +522,10 @@ pub(crate) fn apply_ink(
 
     // 狀態色調到看得清楚；品牌色（coral、teal、purple、hues）只依字色換成深淺版本，不調淡，才認得出是哪一家
     let vivid = |c: ColorRgba| mix_rgb(c, legible(c, tokens.ink, under), blend);
+    out.place = Some(AccentPlace {
+        under,
+        accent: out.accent,
+    });
     for slot in [&mut out.accent, &mut out.water] {
         *slot = vivid(*slot);
     }
@@ -827,43 +750,6 @@ mod tests {
         assert!((glow.contact.color.a - 0.45).abs() < 0.001);
     }
 
-    /// 同一欄一起決定：差不多時跟著卡片、看最差的一組、最多換一次，而且不會來回閃。
-    #[test]
-    fn a_column_shares_one_ink_and_splits_at_most_once() {
-        let clear = WidgetToneConfig {
-            glass_pct: 0,
-            ..WidgetToneConfig::default()
-        };
-        let see = |v: f32| {
-            let grey = ColorRgba::new(v, v, v, 1.0);
-            seen(&ThemePalette::for_mode(ThemeMode::Dark), clear, |visit| {
-                visit(grey, 1.0);
-            })
-        };
-        let ink = |card: bool, greys: &[f32], held: Option<&[bool]>| {
-            let column: Vec<_> = greys.iter().map(|v| see(*v)).collect();
-            column_ink(clear, card, &column, held)
-        };
-        assert_eq!(ink(false, &[0.2, 0.5, 0.2], None), [false; 3]);
-        assert_eq!(
-            ink(true, &[0.2, 0.5, 0.3], None),
-            [false; 3],
-            "深底多，整欄白字"
-        );
-        assert_eq!(ink(false, &[0.9, 0.6, 0.9], None), [true; 3]);
-        assert_eq!(ink(false, &[0.05, 0.1, 0.95], None), [false, false, true]);
-        let checkered = ink(false, &[0.05, 0.95, 0.05, 0.95], None);
-        assert!(checkered.windows(2).filter(|w| w[0] != w[1]).count() <= 1);
-        // 換過之後稍微變差仍保持
-        let edge = (40..80_u8)
-            .map(|v| f32::from(v) / 100.0)
-            .find(|v| ink(false, &[*v], None)[0])
-            .expect("亮底用深墨字");
-        assert!(ink(false, &[edge - 0.02], Some(&[true]))[0]);
-        assert!(!ink(false, &[edge - 0.02], None)[0]);
-        assert_eq!(column_ink(clear, true, &[None, None], None), [true, true]);
-    }
-
     #[test]
     fn meaningful_colours_keep_their_hue_or_leave_it_to_the_glyph() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -915,28 +801,36 @@ mod tests {
         );
     }
 
-    /// 並排的標籤只有在共用的字色對每一個都清楚時才共用。
+    /// 三層文字在兩種墨色、任何底色上都分得出來：強的更強，弱的仍看得清楚。
     #[test]
-    fn sibling_labels_share_an_ink_only_when_every_one_is_readable() {
-        let see = |light: f32, dark: f32| {
-            Some(Seen {
-                light,
-                dark,
-                firmed: [light, dark],
-            })
-        };
-        assert_eq!(
-            sibling_ink(true, &[see(1.5, 5.0), see(1.8, 3.2)], None),
-            [true, true]
-        );
-        assert_eq!(
-            sibling_ink(true, &[see(4.0, 1.6), see(1.5, 5.0), None], None),
-            [false, true, true]
-        );
-        assert_eq!(
-            sibling_ink(true, &[see(4.0, 2.0), see(3.5, 4.0)], None),
-            [false, false]
-        );
+    fn three_tones_stay_apart_in_both_inks() {
+        for dark in [false, true] {
+            for firm in [0.0, 0.5, 1.0] {
+                for v in [0.0, 0.2, 0.35, 0.45, 0.6, 0.75, 1.0] {
+                    let choice = Choice {
+                        dark,
+                        firm,
+                        ..Choice::default()
+                    };
+                    let tone = WidgetToneConfig {
+                        glass_pct: 0,
+                        ..WidgetToneConfig::default()
+                    };
+                    let base = ThemePalette::for_mode(ThemeMode::Dark);
+                    let under = Some(gray(v));
+                    let (p, _) = apply_ink(&base, ThemeMode::Dark, tone, under, under, &choice);
+                    let [a, b, c] =
+                        [p.text_primary, p.text_secondary, p.text_tertiary].map(|c| c.a);
+                    assert!(a - b >= 0.09 && b - c >= 0.15, "{dark} {firm} {a} {b} {c}");
+                    let see = |c: ColorRgba| wcag_contrast_ratio(mix_rgb(gray(v), c, c.a), gray(v));
+                    // 選得到這種字色的底上，最淡的一層仍有基本的對比
+                    if see(p.text_primary) >= READABLE {
+                        assert!(see(p.text_tertiary) >= 2.0, "{dark} {firm} {v}");
+                        assert!(see(p.text_primary) >= see(p.text_tertiary) * 1.4);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

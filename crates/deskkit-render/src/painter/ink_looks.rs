@@ -1,0 +1,585 @@
+//! 透明卡片上每一段內容的配色：量後方的桌布、選字色（`ink_rows`）、再換成調色盤（`glass`）。
+//!
+//! 結果跟著桌布、位置、外觀與排版走；這些都沒變時直接沿用上一次的，不會每一格重算。
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
+
+use super::{CardLook, card_tone};
+use crate::RenderPacket;
+use crate::glass::{self, TextShadow};
+use crate::ink_rows::{self, Box4, Segment};
+use crate::layout::{DrawPrimitive, PrimitiveKind};
+use crate::theme::ThemePalette;
+use crate::wallpaper::WallpaperBlurCache;
+
+/// 圓環下方保留給標籤的高度（DIP）。
+pub(super) const GAUGE_LABEL_BAND: f32 = 18.0;
+/// 同一欄的邊緣最多相差多少（DIP）。
+const ALIGNED: f32 = 2.0;
+/// 圖形比文字容易辨認，選字色時算得比較輕；主要按鈕與開關有自己的底色，跟著同一行就好。
+const FIGURE_WEIGHT: f32 = 0.7;
+const FILLED_WEIGHT: f32 = 0.2;
+
+/// 上一次選的字色（`true` 為深墨字）與算好的配色。
+#[derive(Clone, Default)]
+pub(super) struct InkMemory {
+    /// 整張卡片
+    pub card: Option<bool>,
+    /// 每一段內容
+    inks: Vec<bool>,
+    ready: Option<(Key, Arc<BlockLooks>)>,
+}
+
+/// 決定配色的全部條件。
+#[derive(Clone, PartialEq)]
+struct Key {
+    /// 桌布的小格平均色存放的位置與大小；換桌布時整個快取重建
+    grid: Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, [u32; 4])>,
+    theme: ThemeMode,
+    tone: WidgetToneConfig,
+    size: [u32; 3],
+    card: bool,
+    /// 排版結果（位置、種類、字數與顏色）
+    layout: u64,
+}
+
+/// 每一段內容的配色與字色。
+#[derive(Clone)]
+pub(super) struct BlockLooks {
+    /// 每個原語屬於哪一段
+    of: Vec<usize>,
+    looks: Vec<(ThemePalette, bool)>,
+    /// 圓環下方標籤的配色（原語索引）
+    pub captions: Vec<(usize, (ThemePalette, bool))>,
+    /// 白字與深墨字的陰影；沒有用到的為 `None`
+    pub shadows: [Option<TextShadow>; 2],
+}
+
+impl BlockLooks {
+    pub(super) fn palette(&self, primitive: usize) -> Option<&(ThemePalette, bool)> {
+        self.looks.get(*self.of.get(primitive)?)
+    }
+}
+
+fn edges(p: &DrawPrimitive) -> Box4 {
+    [p.x, p.y, p.x + p.width, p.y + p.height]
+}
+
+/// 文字真正著墨的寬度（粗估）。
+fn text_width(content: &str, size: f32) -> f32 {
+    let em: f32 = content
+        .chars()
+        .map(|c| if c.is_ascii() { 0.6 } else { 1.05 })
+        .sum();
+    em * size
+}
+
+/// 看得見的範圍：排版給的寬度常常比字寬，靠左的字只看左邊那一段，置中的看中間。
+fn inked(p: &DrawPrimitive) -> Box4 {
+    let mut out = edges(p);
+    match &p.kind {
+        PrimitiveKind::Text { content, size, .. } => {
+            let centered = content
+                .strip_prefix("[center]")
+                .or_else(|| content.strip_prefix("[today]"))
+                .or_else(|| content.strip_prefix("[dot]"));
+            let width = text_width(centered.unwrap_or(content).trim(), *size).min(p.width);
+            if centered.is_some() {
+                out[0] += (p.width - width) * 0.5;
+            }
+            out[2] = out[0] + width;
+        }
+        // 按鈕只看中間的文字或圖示，外圍是自己的底色
+        PrimitiveKind::Button { label, icon, .. } => {
+            let width = if label.is_empty() {
+                16.0
+            } else {
+                let icon = if icon.is_some() { 20.0 } else { 0.0 };
+                text_width(label, 12.0) + icon
+            }
+            .min(p.width);
+            let height = 16.0_f32.min(p.height);
+            let (x, y) = (p.x + p.width * 0.5, p.y + p.height * 0.5);
+            out = [
+                x - width * 0.5,
+                y - height * 0.5,
+                x + width * 0.5,
+                y + height * 0.5,
+            ];
+        }
+        // 圓環的文字只在正中央
+        PrimitiveKind::RingGauge { value_text, .. }
+        | PrimitiveKind::ArcGauge { value_text, .. }
+            if !value_text.is_empty() =>
+        {
+            let middle = p.y + (p.height - GAUGE_LABEL_BAND) * 0.5;
+            let half = p.width.min(p.height) * 0.24;
+            let center = p.x + p.width * 0.5;
+            out = [
+                center - half,
+                middle - half * 0.5,
+                center + half,
+                middle + half * 0.5,
+            ];
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 圓環下方標籤的範圍。
+pub(super) fn caption_rect(p: &DrawPrimitive) -> Option<Box4> {
+    let (PrimitiveKind::RingGauge { label, .. } | PrimitiveKind::ArcGauge { label, .. }) = &p.kind
+    else {
+        return None;
+    };
+    let width: f32 = label
+        .chars()
+        .map(|c| if c.is_ascii() { 7.0 } else { 11.5 })
+        .sum();
+    let width = width.min(p.width);
+    // 與 `draw_radial_gauge` 相同的位置：緊貼圓環下緣
+    let avail = p.width.min(p.height - GAUGE_LABEL_BAND);
+    let left = p.x + (p.width - width) * 0.5;
+    let top = p.y + f32::midpoint(p.height - GAUGE_LABEL_BAND, avail) + 4.0;
+    (!label.is_empty()).then_some([left, top, left + width, top + 13.0])
+}
+
+/// 用到成功、警告、危險色的文字與圖形：[`glass::status_seen`] 的編號。
+fn status_of(p: &DrawPrimitive) -> Option<usize> {
+    let (PrimitiveKind::Text { color, .. }
+    | PrimitiveKind::Sparkline { color, .. }
+    | PrimitiveKind::RingGauge { color, .. }
+    | PrimitiveKind::ArcGauge { color, .. }
+    | PrimitiveKind::ProgressBar { color, .. }) = &p.kind
+    else {
+        return None;
+    };
+    match color {
+        SemanticColor::Success => Some(0),
+        SemanticColor::Warning => Some(1),
+        SemanticColor::Danger => Some(2),
+        _ => None,
+    }
+}
+
+/// 整塊可以點的範圍（`:cover`）。
+fn is_cover(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+        if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
+}
+
+fn is_text(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Text { content, .. } if !matches!(content.as_str(), "[bar]" | "[col]"))
+}
+
+/// 選字色時這一項有多重要；有文字的為 `1.0`。
+fn weight_of(p: &DrawPrimitive) -> f32 {
+    match &p.kind {
+        PrimitiveKind::Text { .. } if is_text(p) => 1.0,
+        PrimitiveKind::RingGauge { .. } | PrimitiveKind::ArcGauge { .. } => 1.0,
+        PrimitiveKind::Button { icon, .. } => match icon.as_deref() {
+            Some(icon) if icon.contains(":primary") || icon.starts_with("switch_") => FILLED_WEIGHT,
+            _ => 1.0,
+        },
+        _ => FIGURE_WEIGHT,
+    }
+}
+
+/// 排版結果的指紋（FNV-1a）：內容只有寬度與顏色會影響選色。
+fn fingerprint(primitives: &[DrawPrimitive]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut put = |v: u32| {
+        hash = (hash ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3);
+    };
+    for p in primitives {
+        for v in inked(p).into_iter().chain(edges(p)) {
+            put(v.to_bits());
+        }
+        put(status_of(p).map_or(9, |s| u32::try_from(s).unwrap_or(9)));
+        put(match &p.kind {
+            PrimitiveKind::Text { .. } => 1 + u32::from(is_text(p)),
+            PrimitiveKind::Divider { vertical } => 3 + u32::from(*vertical),
+            PrimitiveKind::RingGauge { label, .. } | PrimitiveKind::ArcGauge { label, .. } => {
+                u32::try_from(label.len()).unwrap_or(0) + 16
+            }
+            _ => 5,
+        });
+    }
+    hash
+}
+
+/// 透明卡片：每一段內容依後方的桌布選字色；其他卡片為 `None`。
+pub(super) fn block_looks(
+    packet: &RenderPacket,
+    wallpaper: Option<&WallpaperBlurCache>,
+    look: &CardLook,
+    primitives: &[DrawPrimitive],
+    held: &mut InkMemory,
+) -> Option<Arc<BlockLooks>> {
+    let Some(card) = look.ink else {
+        *held = InkMemory::default();
+        return None;
+    };
+    let key = Key {
+        grid: wallpaper.zip(look.src_rect).map(|(w, r)| {
+            let place = [r.left, r.top, r.right, r.bottom].map(f32::to_bits);
+            (w.bitmap().clone(), place)
+        }),
+        theme: packet.theme,
+        tone: card_tone(packet),
+        size: [packet.width_dip, packet.height_dip, packet.sonoma_fade].map(f32::to_bits),
+        card,
+        layout: fingerprint(primitives),
+    };
+    if let Some((before, ready)) = &held.ready {
+        if *before == key {
+            return Some(Arc::clone(ready));
+        }
+    }
+    let (looks, inks) = decide(packet, wallpaper, look, primitives, card, held);
+    let looks = Arc::new(looks);
+    *held = InkMemory {
+        card: Some(card),
+        inks,
+        ready: Some((key, Arc::clone(&looks))),
+    };
+    Some(looks)
+}
+
+/// 一段內容後方的桌布。
+struct Behind {
+    seen: Option<glass::Seen>,
+    /// 平均色
+    local: Option<ColorRgba>,
+    statuses: [Option<glass::StatusSeen>; 3],
+}
+
+#[allow(clippy::too_many_lines)]
+fn decide(
+    packet: &RenderPacket,
+    wallpaper: Option<&WallpaperBlurCache>,
+    look: &CardLook,
+    primitives: &[DrawPrimitive],
+    card: bool,
+    held: &InkMemory,
+) -> (BlockLooks, Vec<bool>) {
+    let tone = card_tone(packet);
+    // 卡片上的範圍（DIP）換算成桌布快取的範圍
+    let place = |[left, top, right, bottom]: Box4| {
+        look.src_rect.map(|src| {
+            let x = (src.right - src.left) / packet.width_dip.max(1.0);
+            let y = (src.bottom - src.top) / packet.height_dip.max(1.0);
+            [
+                src.left + left * x,
+                src.top + top * y,
+                src.left + right * x,
+                src.top + bottom * y,
+            ]
+        })
+    };
+    let visit = |area: Box4, f: &mut dyn FnMut(ColorRgba, f32)| {
+        if let (Some(rect), Some(wallpaper)) = (place(area), wallpaper) {
+            wallpaper.grid().each(rect, f);
+        }
+    };
+
+    // 每個原語一項，圓環下方的標籤接在後面；點擊範圍平時不畫東西，不參與選色
+    let drawn: Vec<usize> = (0..primitives.len())
+        .filter(|&at| !is_cover(&primitives[at]))
+        .collect();
+    let mut items: Vec<(Box4, bool)> = drawn
+        .iter()
+        .map(|&at| &primitives[at])
+        .map(|p| {
+            (
+                inked(p),
+                !is_text(p) && !matches!(p.kind, PrimitiveKind::Image { .. }),
+            )
+        })
+        .collect();
+    let mut captions = Vec::new();
+    for &at in &drawn {
+        if let Some(rect) = caption_rect(&primitives[at]) {
+            captions.push((at, items.len()));
+            items.push((rect, true));
+        }
+    }
+    let (of, count) = ink_rows::merge(&items);
+    let mut behind: Vec<Behind> = (0..count)
+        .map(|_| Behind {
+            seen: None,
+            local: None,
+            statuses: [None; 3],
+        })
+        .collect();
+    let mut segments = vec![
+        Segment {
+            bounds: [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+            cost: [0.0; 2],
+        };
+        count
+    ];
+    let mut sums = vec![([0.0_f32; 3], 0.0_f32); count];
+    let mut weights = vec![0.0_f32; count];
+    for (at, ((area, _), segment)) in items.iter().zip(&of).enumerate() {
+        let (p, own) = (
+            drawn.get(at).map(|&at| &primitives[at]),
+            &mut behind[*segment],
+        );
+        // 沒有對應原語的是圓環標籤
+        weights[*segment] = weights[*segment].max(p.map_or(1.0, weight_of));
+        let sum = &mut sums[*segment];
+        let seen = glass::seen(&look.toned, tone, |see| {
+            visit(*area, &mut |cell, size| {
+                for (total, v) in sum.0.iter_mut().zip([cell.r, cell.g, cell.b]) {
+                    *total += v * size;
+                }
+                sum.1 += size;
+                see(cell, size);
+            });
+        });
+        // 一段裡以最難讀的一項為準
+        own.seen = match (own.seen, seen) {
+            (Some(a), Some(b)) => Some(a.worse(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(status) = p.and_then(status_of) {
+            let seen = glass::status_seen(&look.toned, tone, status, |see| {
+                visit(*area, &mut |cell, size| see(cell, size));
+            });
+            if let Some(seen) = seen {
+                let slot = &mut own.statuses[status];
+                *slot = Some(slot.map_or(seen, |s| std::array::from_fn(|v| s[v].min(seen[v]))));
+            }
+        }
+        let bounds = &mut segments[*segment].bounds;
+        *bounds = [
+            bounds[0].min(area[0]),
+            bounds[1].min(area[1]),
+            bounds[2].max(area[2]),
+            bounds[3].max(area[3]),
+        ];
+    }
+    for (at, own) in behind.iter_mut().enumerate() {
+        let (sum, weight) = sums[at];
+        if weight > 0.0 {
+            let [r, g, b] = sum.map(|total| total / weight);
+            own.local = Some(ColorRgba::new(r, g, b, 1.0));
+        }
+        segments[at].cost = own
+            .seen
+            .map_or([0.0; 2], |s| s.cost().map(|cost| cost * weights[at]));
+    }
+
+    let walls: Vec<Box4> = primitives
+        .iter()
+        .filter(|p| matches!(p.kind, PrimitiveKind::Divider { vertical: true }))
+        .map(edges)
+        .collect();
+    let before = (held.card == Some(card) && held.inks.len() == count).then_some(&*held.inks);
+    let inks = ink_rows::choose(&segments, &walls, card, glass::settle(tone), before);
+    // 同一片的字一樣濃
+    let patches = ink_rows::patches(&segments, &walls, &inks);
+    let mut firm = vec![0.0_f32; count];
+    for (at, patch) in patches.iter().enumerate() {
+        if let (Some(seen), true) = (behind[at].seen, weights[at] >= 1.0) {
+            firm[*patch] = firm[*patch].max(seen.firm(inks[at]));
+        }
+    }
+    let mut choices: Vec<glass::Choice> = (0..count)
+        .map(|at| glass::Choice {
+            dark: inks[at],
+            firm: firm[patches[at]],
+            ..glass::Choice::default()
+        })
+        .collect();
+    for (at, status, pick) in pick_statuses(&segments, &behind, &inks) {
+        choices[at].status[status] = Some(pick);
+    }
+
+    let mut shadows = [None, None];
+    let looks: Vec<(ThemePalette, bool)> = behind
+        .iter()
+        .zip(&choices)
+        .map(|(own, choice)| {
+            let (palette, shadow) = glass::apply_ink(
+                &look.toned,
+                packet.theme,
+                tone,
+                look.average,
+                own.local.or(look.average),
+                choice,
+            );
+            shadows[usize::from(choice.dark)] = shadow;
+            (palette.apply_sonoma_fade(packet.sonoma_fade), choice.dark)
+        })
+        .collect();
+    let captions = captions
+        .into_iter()
+        .filter_map(|(at, item)| Some((at, *looks.get(*of.get(item)?)?)))
+        .collect();
+    // 點擊範圍跟著它蓋住的內容（排在它前面）
+    let mut by_primitive = vec![0; primitives.len()];
+    for (item, &at) in drawn.iter().enumerate() {
+        let end = drawn.get(item + 1).copied().unwrap_or(primitives.len());
+        by_primitive[at..end].fill(of[item]);
+    }
+    let looks = BlockLooks {
+        of: by_primitive,
+        looks,
+        captions,
+        shadows,
+    };
+    (looks, inks)
+}
+
+/// 漲跌、警告的畫法：左緣或右緣對齊的一欄一起決定。
+fn pick_statuses(
+    segments: &[Segment],
+    behind: &[Behind],
+    inks: &[bool],
+) -> Vec<(usize, usize, glass::StatusPick)> {
+    let all: Vec<(usize, usize, glass::StatusSeen)> = behind
+        .iter()
+        .enumerate()
+        .flat_map(|(at, own)| {
+            let of = own.statuses.iter().enumerate();
+            of.filter_map(move |(status, seen)| Some((at, status, (*seen)?)))
+        })
+        .collect();
+    let near = |a: usize, b: usize| {
+        let (a, b) = (segments[a].bounds, segments[b].bounds);
+        (a[0] - b[0]).abs() <= ALIGNED || (a[2] - b[2]).abs() <= ALIGNED
+    };
+    let mut columns: Vec<Vec<(usize, usize, glass::StatusSeen)>> = Vec::new();
+    for entry in all {
+        match columns.iter_mut().find(|c| near(c[0].0, entry.0)) {
+            Some(column) => column.push(entry),
+            None => columns.push(vec![entry]),
+        }
+    }
+    columns
+        .iter()
+        .flat_map(|column| {
+            let entries: Vec<_> = column.iter().map(|(at, _, s)| (inks[*at], *s)).collect();
+            let picks = glass::status_picks(&entries);
+            let of = column.iter().zip(picks);
+            of.map(|((at, status, _), pick)| (*at, *status, pick))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{ApproxTextMeasurer, LayoutEngine};
+    use crate::{SharedGpuDevice, UiNode};
+
+    fn row(name: &str, value: &str) -> UiNode {
+        UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                UiNode::text(name, 13.0, false),
+                UiNode::Spacer,
+                UiNode::text(value, 13.0, false),
+            ],
+        }
+    }
+
+    /// 桌布、位置與排版都沒變時沿用同一份結果；任何一項改變才重算。
+    #[test]
+    fn looks_are_reused_until_something_changes() {
+        let file = std::path::Path::new(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !file.is_file() {
+            return;
+        }
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper =
+            WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper");
+        let tree = |last: &str| UiNode::VStack {
+            gap: 6.0,
+            padding: 14.0,
+            children: (0..12)
+                .map(|i| row("名稱", if i == 11 { last } else { "12:30" }))
+                .collect(),
+        };
+        let packet = |at: (i32, i32), last: &str| {
+            let mut packet =
+                RenderPacket::from_tree(336.0, 336.0, 1.0, ThemeMode::Dark, at, &tree(last));
+            packet.tone.glass_pct = 0;
+            packet
+        };
+        let mut held = InkMemory::default();
+        let mut run = |packet: &RenderPacket| {
+            let primitives = LayoutEngine::default()
+                .compute_flat_uncached(&packet.nodes, 336.0, 336.0, &ApproxTextMeasurer)
+                .expect("layout");
+            let look = super::super::card_palette(packet, Some(&wallpaper), held.card);
+            let start = std::time::Instant::now();
+            let found = block_looks(packet, Some(&wallpaper), &look, &primitives, &mut held);
+            (found.expect("clear card"), start.elapsed())
+        };
+        let (first, cold) = run(&packet((800, 400), "12:30"));
+        let (again, warm) = run(&packet((800, 400), "12:30"));
+        // 只換數字、寬度不變：沿用
+        let (digits, _) = run(&packet((800, 400), "12:31"));
+        let (moved, _) = run(&packet((820, 400), "12:30"));
+        let (wider, _) = run(&packet((820, 400), "112:30"));
+        println!(
+            "選字色 {} 段：重算 {cold:?}，沿用 {warm:?}",
+            first.looks.len()
+        );
+        assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &digits));
+        assert!(!Arc::ptr_eq(&digits, &moved) && !Arc::ptr_eq(&moved, &wider));
+    }
+
+    /// 可以點的一列平時看起來和不能點的一樣：分段與每一項的字色都相同。
+    #[test]
+    fn clickable_rows_do_not_change_the_colours() {
+        let tree = |clickable: bool| UiNode::VStack {
+            gap: 6.0,
+            padding: 14.0,
+            children: (0..4)
+                .map(|_| {
+                    let line = row("名稱", "12:30");
+                    if clickable { line.clickable("a") } else { line }
+                })
+                .collect(),
+        };
+        let run = |clickable: bool| {
+            let mut packet = RenderPacket::from_tree(
+                160.0,
+                160.0,
+                1.0,
+                ThemeMode::Dark,
+                (0, 0),
+                &tree(clickable),
+            );
+            packet.tone.glass_pct = 0;
+            let primitives = LayoutEngine::default()
+                .compute_flat_uncached(&packet.nodes, 160.0, 160.0, &ApproxTextMeasurer)
+                .expect("layout");
+            let look = super::super::card_palette(&packet, None, None);
+            let mut held = InkMemory::default();
+            let looks = block_looks(&packet, None, &look, &primitives, &mut held);
+            let looks = looks.expect("clear card");
+            let of: Vec<usize> = primitives
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !is_cover(p))
+                .map(|(at, _)| looks.of[at])
+                .collect();
+            let inks: Vec<bool> = looks.looks.iter().map(|(_, dark)| *dark).collect();
+            (of, inks)
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
