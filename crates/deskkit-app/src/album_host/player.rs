@@ -208,6 +208,7 @@ enum Pending {
 
 /// 一張相簿卡片。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 彼此獨立的旗標
 pub struct Player {
     settings: Settings,
     cursor: Cursor,
@@ -643,9 +644,9 @@ impl Player {
     }
 
     fn show(&mut self, pending: Pending, shots: Vec<Shot>, prefs: MotionPrefs, now: Now) {
-        let lost = self.lost;
+        let was_lost = self.lost;
         if pending == Pending::Fill {
-            if lost && shots.is_empty() && self.total() > 0 {
+            if was_lost && shots.is_empty() && self.total() > 0 {
                 // 暫時讀不到（例如隨身碟剛被拔掉）：稍後重新讀取資料夾
                 self.missing(now);
                 return;
@@ -681,7 +682,7 @@ impl Player {
             let before = slot.take();
             let previous_date = before.as_ref().and_then(|b| b.date);
             let motion = before
-                .filter(|_| !length.is_zero() && !lost)
+                .filter(|_| !length.is_zero() && !was_lost)
                 .map(|b| Motion {
                     previous: b.image,
                     kind,

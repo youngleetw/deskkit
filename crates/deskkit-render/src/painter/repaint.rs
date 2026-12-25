@@ -27,7 +27,6 @@ use super::{
 use crate::device::SharedGpuDevice;
 use crate::glass::TextShadow;
 use crate::layout::{DrawPrimitive, PrimitiveKind};
-use crate::photo::PhotoSet;
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket, StackIndicator, TileImages};
 
@@ -157,8 +156,8 @@ pub(super) struct Frame {
     indicator: Option<StackIndicator>,
     buttons: Vec<ButtonVisualState>,
     tiles: Shared<TileImages>,
-    photos: Shared<PhotoSet>,
-    /// 每一格照片的樣子
+    has_photos: bool,
+    /// 每一格照片的樣子；宿主換了一份內容相同的清單不算改變
     pub(super) cells: album::Cells,
 }
 
@@ -204,7 +203,7 @@ impl Frame {
             indicator: packet.stack.indicator,
             buttons,
             tiles: Shared::new(packet.tile_images.as_ref()),
-            photos: Shared::new(packet.photos.as_ref()),
+            has_photos: packet.photos.is_some(),
             cells: album::Cells::new(packet.photos.as_ref()),
         }
     }
@@ -213,7 +212,7 @@ impl Frame {
     pub(super) fn splits(&self) -> bool {
         self.scene.calm()
             && self.tiles.0.is_none()
-            && self.photos.0.is_none()
+            && !self.has_photos
             && f32::from_bits(self.scene.card_hover) <= 0.0
     }
 
@@ -241,7 +240,6 @@ impl Frame {
         let still_there = Self {
             origin: before.origin,
             wallpaper: before.wallpaper.clone(),
-            photos: before.photos.clone(),
             ..self.clone()
         };
         let stack = &self.scene.stack;
@@ -387,8 +385,8 @@ impl Painted {
         ruler: &Ruler<'_>,
     ) -> Change {
         // 照片畫在內容底下，日期的字色也看照片：有任何不同就整張重畫
-        let photos = self.frame.photos != frame.photos;
-        if photos
+        if self.frame.has_photos != frame.has_photos
+            || self.frame.cells != frame.cells
             || self.frame.scene != frame.scene
             || !self.look.same_surface(look, &self.frame, frame)
         {
@@ -410,17 +408,14 @@ impl Painted {
                 let still = self.look.of(at) == look.of(at)
                     && self.look.caption(at) == look.caption(at)
                     && self.frame.same_extras(frame, new);
-                match reach::between(old, new).filter(|_| still) {
-                    // 位置與配色不變：只看真正不同的部分
-                    Some(part) => {
-                        if let Some(rect) = look.cast(part, new, at, Cast::Whole) {
-                            add(rect);
-                        }
+                // 位置與配色不變：只看真正不同的部分
+                if let Some(part) = reach::between(old, new).filter(|_| still) {
+                    if let Some(rect) = look.cast(part, new, at, Cast::Whole) {
+                        add(rect);
                     }
-                    None => {
-                        add(self.look.extent(ruler, old, at));
-                        add(look.extent(ruler, new, at));
-                    }
+                } else {
+                    add(self.look.extent(ruler, old, at));
+                    add(look.extent(ruler, new, at));
                 }
             }
         } else {
@@ -448,7 +443,7 @@ impl Painted {
         }
         match area {
             None => Change::Nothing,
-            Some(_) if !frame.scene.calm() || frame.photos.0.is_some() => Change::Whole,
+            Some(_) if !frame.scene.calm() || frame.has_photos => Change::Whole,
             Some(area) => Change::Area(area),
         }
     }

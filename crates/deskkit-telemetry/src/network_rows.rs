@@ -130,12 +130,11 @@ impl NetworkRows {
             .listed
             .take()
             .filter(|(_, at)| now.saturating_duration_since(*at) < LIST_MAX_AGE);
-        let (luids, at) = match fresh {
-            Some(listed) => listed,
-            None => {
-                let table = IfTable::query(MibIfTableNormalWithoutStatistics)?;
-                (table.relevant().map(luid_of).collect(), now)
-            }
+        let (luids, at) = if let Some(listed) = fresh {
+            listed
+        } else {
+            let table = IfTable::query(MibIfTableNormalWithoutStatistics)?;
+            (table.relevant().map(luid_of).collect(), now)
         };
         if luids.len() <= MAX_SINGLE_READS
             && let Some(rows) = luids
@@ -207,8 +206,8 @@ mod tests {
         let real = rows.read(now).expect("rows");
         // 清單裡有一張已經拔掉的網卡
         rows.listed = Some((vec![0xDEAD_BEEF], now));
-        let read = rows.read(now).expect("rows");
-        assert_eq!(names(&read), names(&real));
+        let again = rows.read(now).expect("rows");
+        assert_eq!(names(&again), names(&real));
         assert_eq!(names(&rows.read(now).expect("rows")), names(&real));
         // 通知有變動、清單太舊時重新找
         let empty = (Vec::new(), now);

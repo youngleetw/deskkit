@@ -287,14 +287,14 @@ fn a_rebuilt_gpu_shows_the_same_photos_again() {
     stage.pass(10_000);
     stage.run();
     assert!(stage.transition(0).is_some());
-    let (before, state) = (stage.shown(), stage.state());
+    let (before, status) = (stage.shown(), stage.state());
     let old = stage.player.photos(stage.now.at).expect("photos");
     let due = stage.player.next_due(stage.now);
 
     stage.player.gpu_lost();
     assert_eq!(stage.transition(0), None, "換掉的照片也不在了");
     assert_eq!(stage.run(), 1, "只重新解碼一次");
-    assert_eq!((stage.shown(), stage.state()), (before, state));
+    assert_eq!((stage.shown(), stage.state()), (before, status));
     assert_eq!(stage.player.next_due(stage.now), due, "換片時間不變");
     let new = stage.player.photos(stage.now.at).expect("photos");
     for (old, new) in old.cells.iter().zip(&new.cells) {

@@ -1451,7 +1451,7 @@ impl StackToast {
 /// 或其他程式的視窗蓋住卡片。
 fn toast_blocked(hidden_all: bool, rect: RectI32) -> bool {
     hidden_all
-        || query_fullscreen_pause_state().should_suspend()
+        || deskkit_desktop::query_fullscreen_pause_state().should_suspend()
         || deskkit_desktop::foreground_cover(rect) != deskkit_desktop::ForegroundCover::Clear
 }
 

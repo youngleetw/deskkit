@@ -141,7 +141,7 @@ impl Ruler<'_> {
                     } else {
                         whole
                     }),
-                    text: labelled.then(|| D2D_RECT_F {
+                    text: labelled.then_some(D2D_RECT_F {
                         bottom: p.y + BAR_LABEL_ROW,
                         ..whole
                     }),

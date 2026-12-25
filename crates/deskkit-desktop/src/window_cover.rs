@@ -673,7 +673,7 @@ mod tests {
                 "形狀是矩形而且夠大",
                 card,
                 vec![with(&|w| {
-                    w.shape = Shape::Rect(RectI32::new(0, 0, 900, 900))
+                    w.shape = Shape::Rect(RectI32::new(0, 0, 900, 900));
                 })],
                 true,
             ),
@@ -681,7 +681,7 @@ mod tests {
                 "形狀是矩形但不夠大",
                 card,
                 vec![with(&|w| {
-                    w.shape = Shape::Rect(RectI32::new(0, 0, 300, 900))
+                    w.shape = Shape::Rect(RectI32::new(0, 0, 300, 900));
                 })],
                 false,
             ),

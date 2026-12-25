@@ -132,6 +132,6 @@ mod tests {
         notes.remove("a");
         notes.remove("b");
         assert!(unplaced.log_changes(&notes));
-        assert!(unplaced.logged.is_empty());
+        assert_eq!(unplaced.logged.len(), 0);
     }
 }

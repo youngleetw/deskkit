@@ -3766,15 +3766,15 @@ fn text_job<'a>(
     let centered = content.strip_prefix("[center]").map(str::trim);
     let (icon, text) = centered.map_or_else(|| split_inline_icon(content), |text| (None, text));
     let icon = icon.map(|name| {
-        let side = inline_icon_size(size);
-        let top = p.y + (p.height - side).max(0.0) * 0.5;
+        let edge = inline_icon_size(size);
+        let top = p.y + (p.height - edge).max(0.0) * 0.5;
         let place = D2D_RECT_F {
             left: p.x,
             top,
-            right: p.x + side,
-            bottom: top + side,
+            right: p.x + edge,
+            bottom: top + edge,
         };
-        rect.left += side + INLINE_ICON_GAP;
+        rect.left += edge + INLINE_ICON_GAP;
         (name, place)
     });
     let job = TextJob {
