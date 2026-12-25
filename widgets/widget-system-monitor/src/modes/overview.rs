@@ -9,6 +9,7 @@ use deskkit_sdk::{
     UiNode, WidgetSize,
 };
 
+use crate::gap::GpuGap;
 use crate::history::{History, Presence, visible_slots};
 use crate::modes::gpu::{engine_lines, engine_rows};
 use crate::ranking::{Ranking, Shape, SortBy};
@@ -116,6 +117,10 @@ pub struct Overview {
     ram_history: History,
     disk_history: History,
     ranking: Ranking,
+    /// 最近一批的時間
+    now_ms: u64,
+    /// 顯示卡細項短暫缺漏時沿用的讀數
+    gpu_gap: GpuGap,
     /// 視訊記憶體的已用與總量；總量 0 為未知
     vram: (u64, u64),
     /// 最近一筆顯示卡使用率的時間
@@ -146,6 +151,8 @@ impl Default for Overview {
             ram_history: History::seconds(),
             disk_history: History::seconds(),
             ranking: Ranking::default(),
+            now_ms: 0,
+            gpu_gap: GpuGap::default(),
             vram: (0, 0),
             gpu_ms: 0,
             vram_history: History::seconds(),
@@ -216,29 +223,27 @@ impl Overview {
         self.gpu_missing = false;
         self.ranking.clear();
         self.engines.clear();
+        self.gpu_gap = GpuGap::default();
     }
 
     /// 收下同一批的進階效能資料（程式排行）；回傳看得見的內容是否改變。
     pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
         let mut dirty = self.ranking.performance(batch);
         // 整台電腦的視訊記憶體用量只有細項才有；沒有細項時是未知，不拿摘要裡的數字充當
-        let vram = batch.gpu_detail.as_ref().map_or((0, 0), |detail| {
-            (
-                display_bytes(detail.dedicated_used_bytes),
-                detail.dedicated_total_bytes,
-            )
-        });
-        dirty |= self.set_vram(vram);
-        if let Some(detail) = &batch.gpu_detail {
-            let mut next = detail.engines.clone();
-            next.truncate(MAX_ENGINES);
-            for engine in &mut next {
-                engine.utilization_pct = whole_pct(engine.utilization_pct);
-            }
-            if self.engines != next {
-                self.engines = next;
-                dirty |= self.engines_drawn.get();
-            }
+        let mut detail = batch.gpu_detail.clone().unwrap_or_default();
+        self.gpu_gap.bridge(self.now_ms, &mut detail);
+        dirty |= self.set_vram((
+            display_bytes(detail.dedicated_used_bytes),
+            detail.dedicated_total_bytes,
+        ));
+        let mut next = detail.engines;
+        next.truncate(MAX_ENGINES);
+        for engine in &mut next {
+            engine.utilization_pct = whole_pct(engine.utilization_pct);
+        }
+        if self.engines != next {
+            self.engines = next;
+            dirty |= self.engines_drawn.get();
         }
         dirty
     }
@@ -273,6 +278,7 @@ impl Overview {
     /// 收下一筆遙測；回傳看得見的內容是否改變。
     pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         let now = batch.timestamp_ms;
+        self.now_ms = now;
         let details = self.details_drawn.get();
         let mut dirty = false;
         let mut update = |slot: &mut Option<Reading>, history: &mut History, next: Reading, on| {
@@ -348,6 +354,13 @@ impl Overview {
             self.gpu_history.clear();
             self.vram_history.clear();
             self.engines.clear();
+            self.gpu_gap = GpuGap::default();
+        }
+        if let (None, Some(gpu)) = (&batch.gpu, &self.gpu) {
+            // 短暫讀不到：數字不變，走勢照常前進，下一筆到時才不會一次移兩格
+            self.gpu_ms = now;
+            dirty |= self.gpu_history.record(now, gpu.pct)
+                && matches!(self.shown, Shown::All | Shown::Gpu);
         }
         dirty
     }

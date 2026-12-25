@@ -22,7 +22,7 @@ use deskkit_common::{
 use deskkit_runtime::SandboxedComponentWidget;
 
 use crate::style_matrix::StyleCase;
-use crate::thumbnails::{DEMO_NOW_MS, demo_performance_batch, demo_telemetry_batch};
+use crate::thumbnails::{DEMO_NOW_MS, demo_performance_batch, demo_telemetry_batch, demo_timeline};
 use crate::{TelemetrySeries, feed_telemetry_series};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -1607,8 +1607,12 @@ fn media() -> Vec<AuditSample> {
                 media.position_secs = 0;
                 media.duration_secs = 0;
             }
+            batch.media_timeline = None;
         }),
-        sample("nothing-playing", &["now-playing"], demo).tune(|batch, _| batch.media = None),
+        sample("nothing-playing", &["now-playing"], demo).tune(|batch, _| {
+            batch.media = None;
+            batch.media_timeline = None;
+        }),
         sample("long-title", &["now-playing"], demo).tune(|batch, _| {
             batch.media = Some(MediaSnapshot {
                 title: "雨夜的便利商店與最後一班開往海邊的電車（2026 年巡迴演唱會完整版）"
@@ -1621,6 +1625,7 @@ fn media() -> Vec<AuditSample> {
                 position_secs: 3_905,
                 duration_secs: 12_345,
             });
+            batch.media_timeline = Some(demo_timeline(3_905, 12_345, DEMO_NOW_MS));
         }),
         sample(
             "muted",

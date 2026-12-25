@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use deskkit_common::package::PackageRegistry;
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{CARD_SHADOW_OUTSET_DIP, ThemeMode, WidgetSize, WidgetToneConfig, package_of};
 use deskkit_desktop::{
     CancelReason, DragCommand, DragEnv, DragEvent, DragItem, DropPreviewWindow, DropResult,
@@ -76,7 +77,7 @@ pub struct Surroundings<'a> {
 #[derive(Debug, Clone)]
 struct Look {
     package: String,
-    mode: Option<String>,
+    shown: WidgetLook,
     size: WidgetSize,
     config: BTreeMap<String, String>,
     tone: WidgetToneConfig,
@@ -179,12 +180,12 @@ impl GalleryDrop {
             .map(|(x, y, width, height)| RectI32::new(x, y, width, height));
         let item = DragItem {
             package_id: start.package.clone(),
-            mode: start.mode.clone(),
+            mode: start.look.mode.clone(),
             size: start.size,
         };
         self.look = Some(Look {
             package: start.package,
-            mode: start.mode,
+            shown: start.look,
             size: start.size,
             config: start.config_values,
             tone: start.tone,
@@ -449,7 +450,7 @@ impl GalleryDrop {
             pixels_per_dip,
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             config_values: look.config.clone(),
-            mode: look.mode.clone(),
+            shown: look.shown.clone(),
             // 這張圖會畫在桌面上：不用示意內容
             allow_sample: false,
             known_revision: picture.revision,
@@ -659,7 +660,7 @@ mod tests {
         fn start(&mut self) -> ManagerDragView {
             self.input(ManagerDragInput::Start(Box::new(ManagerDragStart {
                 package: PACKAGE.to_string(),
-                mode: Some("memory".to_string()),
+                look: WidgetLook::of_mode(Some("memory")),
                 size: WidgetSize::Small2x2,
                 config_values: BTreeMap::new(),
                 tone: WidgetToneConfig::default(),

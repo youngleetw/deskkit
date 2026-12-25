@@ -32,8 +32,9 @@ use crate::collectors::AudioControlCommand;
 
 mod output_sync;
 pub use output_sync::{
-    OutputEndpoints, SwitchOutcome, SwitchReport, current_output_devices, request_output_switch,
-    switch_output, take_audio_devices_changed, take_switch_report,
+    OutputEndpoints, SwitchOutcome, SwitchReport, current_output_devices, last_output_devices,
+    recheck_audio_devices, request_output_switch, resume_audio_devices, switch_output,
+    take_audio_devices_changed, take_switch_report,
 };
 
 /// `PKEY_Device_FriendlyName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 14)。
@@ -141,11 +142,29 @@ pub fn serialize_audio_devices_state(devices: &[AudioOutputDevice]) -> String {
         .join(";")
 }
 
+/// 讀到的輸出裝置，加上 Windows 列出但暫時讀不到內容的裝置。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct OutputReading {
+    pub(crate) devices: Vec<AudioOutputDevice>,
+    /// 仍在使用中、但讀不到音量的裝置：（代碼, 是否為預設裝置）
+    pub(crate) unreadable: Vec<(String, bool)>,
+}
+
+/// 只依名稱排序：改用另一個裝置時只有勾號移動，各列的位置不變。
+fn sort_outputs(devices: &mut [AudioOutputDevice]) {
+    devices.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
+}
+
 /// 列舉本機所有啟用中 (`DEVICE_STATE_ACTIVE`) 之音訊輸出端點與其即時音量／靜音狀態。
 ///
 /// # Errors
 /// 音訊服務沒有回應時回傳 [`OutputsUnavailable`]；沒有裝置則是空清單。
 pub fn enumerate_audio_output_devices() -> Result<Vec<AudioOutputDevice>, OutputsUnavailable> {
+    read_outputs().map(|reading| reading.devices)
+}
+
+/// 列舉輸出裝置，並分開記下暫時讀不到內容的裝置。
+fn read_outputs() -> Result<OutputReading, OutputsUnavailable> {
     // SAFETY: 標準 Core Audio COM 唯讀枚舉；若執行緒已初始化其他公寓模式安全沿用。
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -167,13 +186,26 @@ pub fn enumerate_audio_output_devices() -> Result<Vec<AudioOutputDevice>, Output
             .and_then(|collection| Ok((collection.GetCount()?, collection)));
         let (count, collection) = count.map_err(|_| OutputsUnavailable)?;
 
+        if contradictory(count, default_id.is_some()) {
+            return Err(OutputsUnavailable);
+        }
+
         let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(32));
+        let mut unreadable = Vec::new();
         for idx in 0..count.min(32) {
             let Ok(dev) = collection.Item(idx) else {
                 continue;
             };
             if let Some(info) = read_audio_device_info(&dev, default_id.as_deref()) {
                 out.push(info);
+            } else if dev
+                .GetState()
+                .is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
+                && let Some(id) = read_device_id(&dev)
+            {
+                // 列舉之後才拔除的裝置不在此列：它真的不在了
+                let is_default = default_id.as_deref() == Some(id.as_str());
+                unreadable.push((id, is_default));
             }
         }
 
@@ -181,14 +213,20 @@ pub fn enumerate_audio_output_devices() -> Result<Vec<AudioOutputDevice>, Output
             return Err(OutputsUnavailable);
         }
 
-        // 只依名稱排序：改用另一個裝置時只有勾號移動，各列的位置不變
-        out.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
-        Ok(out)
+        sort_outputs(&mut out);
+        Ok(OutputReading {
+            devices: out,
+            unreadable,
+        })
     }
 }
 
+/// 有預設輸出裝置、清單卻是空的：正在改變（例如遠端桌面剛連上），不是沒有裝置。
+const fn contradictory(listed: u32, has_default: bool) -> bool {
+    listed == 0 && has_default
+}
+
 /// Windows 列出了裝置但一個都讀不到：音訊服務沒有回應，不是沒有裝置。
-/// 只有部分讀不到時（例如剛拔除）照常使用其餘的裝置。
 const fn all_unreadable(listed: u32, readable: usize) -> bool {
     listed > 0 && readable == 0
 }
@@ -294,6 +332,7 @@ pub(crate) fn default_output_generation() -> u64 {
 
 /// 留下記號並叫醒宿主；一次插拔會連續收到好幾則通知，宿主處理之前只叫醒一次。
 fn note_devices_changed() {
+    output_sync::allow_new_round();
     DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel);
     if !DEVICES_CHANGED.swap(true, Ordering::AcqRel)
         && let Some(wake) = WAKE_HOST.get()
@@ -573,6 +612,9 @@ mod tests {
         assert!(all_unreadable(2, 0));
         assert!(!all_unreadable(0, 0));
         assert!(!all_unreadable(2, 1));
+        assert!(contradictory(0, true), "有預設裝置卻列不出來：稍後再讀");
+        assert!(!contradictory(0, false), "真的沒有裝置");
+        assert!(!contradictory(1, true));
     }
 
     #[test]

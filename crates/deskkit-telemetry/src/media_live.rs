@@ -25,6 +25,8 @@ pub struct LiveMedia {
     pub playing: bool,
     /// 播放位置與讀到它的時間；播放器沒有回報時為 `None`
     pub position: Option<(Duration, Instant)>,
+    /// 前進速度，千分之一為單位（正常速度為 1000）
+    pub rate_permille: u32,
     /// 封面的檔案內容
     pub cover: Option<Arc<[u8]>>,
 }
@@ -35,10 +37,16 @@ impl LiveMedia {
     pub fn position_at(&self, now: Instant) -> Option<Duration> {
         let (position, read_at) = self.position?;
         Some(if self.playing {
-            position + now.saturating_duration_since(read_at)
+            position + now.saturating_duration_since(read_at) * self.rate_permille / 1_000
         } else {
             position
         })
+    }
+
+    /// 從現在起過了多久才會再前進 `ahead`；沒有在前進時為 `None`。
+    #[must_use]
+    pub fn time_until(&self, ahead: Duration) -> Option<Duration> {
+        (self.playing && self.rate_permille > 0).then(|| ahead * 1_000 / self.rate_permille)
     }
 
     fn same_track(&self, other: &Self) -> bool {
@@ -57,6 +65,7 @@ static STORE: Mutex<Store> = Mutex::new(Store {
         artist: String::new(),
         playing: false,
         position: None,
+        rate_permille: 0,
         cover: None,
     },
     tries: 0,
@@ -114,17 +123,6 @@ pub(crate) fn clear() {
     store.tries = 0;
 }
 
-/// 播放器最後一次回報位置之後又過了多久（`updated` 與 `now` 為 1601 年起的 100 奈秒）；
-/// 沒有回報時間或明顯不合理時為 0。
-pub(crate) fn age_of(updated: i64, now: i64) -> Duration {
-    const DAY: i64 = 24 * 3_600 * 10_000_000;
-    let age = now.saturating_sub(updated);
-    if updated <= 0 || !(0..DAY).contains(&age) {
-        return Duration::ZERO;
-    }
-    Duration::from_nanos(age.unsigned_abs() * 100)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,14 +141,6 @@ mod tests {
         assert_eq!(live.position_at(later), Some(Duration::from_secs(10)));
         live.position = None;
         assert_eq!(live.position_at(later), None);
-    }
-
-    #[test]
-    fn stale_report_times_are_ignored() {
-        assert_eq!(age_of(0, 50), Duration::ZERO);
-        assert_eq!(age_of(100, 50), Duration::ZERO);
-        assert_eq!(age_of(1, i64::MAX), Duration::ZERO);
-        assert_eq!(age_of(10_000_000, 30_000_000), Duration::from_secs(2));
     }
 
     #[test]

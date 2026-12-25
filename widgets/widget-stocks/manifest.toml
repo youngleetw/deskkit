@@ -66,6 +66,7 @@ picture = "quotes_list"
 [[config.options]]
 value = "focus"
 label = "只看第一檔"
+same_at = ["narrow_1x2", "short_2x1", "small_2x2"]
 picture = "quote_chart"
 
 [[actions]]

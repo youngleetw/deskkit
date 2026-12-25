@@ -59,26 +59,31 @@ presentation = "tiles"
 [[config.options]]
 value = "overview"
 label = "系統總覽"
+description = "處理器、記憶體與顯示卡一起看"
 picture = "icon:activity"
 
 [[config.options]]
 value = "cpu"
 label = "處理器"
+description = "使用率、時脈與各核心"
 picture = "icon:cpu"
 
 [[config.options]]
 value = "memory"
 label = "記憶體"
+description = "用了多少、還剩多少"
 picture = "icon:ram"
 
 [[config.options]]
 value = "gpu"
 label = "顯示卡"
+description = "使用率與顯示記憶體"
 picture = "icon:gpu"
 
 [[config.options]]
 value = "processes"
 label = "程式排行"
+description = "最耗資源的應用程式"
 picture = "icon:processes"
 
 [[config]]

@@ -96,8 +96,8 @@ impl TelemetryChannel {
     /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
     ///
     /// 500 ms 以下的頻道跟著使用者選的更新速度（[`crate::pace`]）；GPU 與記憶體細項最快每秒一次。
-    /// 處理序排行每 2 秒（列舉最貴）；播放中的媒體改變時 Windows 會通知並立即讀取，每 2 秒一次只用來更新
-    /// 播放進度，並補上沒有通知的播放器。節拍都落在整秒或半秒，2 秒在每一種更新速度都剛好對齊。
+    /// 處理序排行每 2 秒（列舉最貴）；播放中的媒體改變時 Windows 會通知並立即讀取，每 2 秒一次只用來
+    /// 補上沒有通知的播放器（兩次之間的播放位置由時間軸推算）。節拍都落在整秒或半秒，2 秒在每一種更新速度都剛好對齊。
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
@@ -163,6 +163,10 @@ impl ChannelSet {
         );
         keep(&mut batch.gpu, has(TelemetryChannel::GpuEngine));
         keep(&mut batch.media, has(TelemetryChannel::MediaNowPlaying));
+        keep(
+            &mut batch.media_timeline,
+            has(TelemetryChannel::MediaNowPlaying),
+        );
         let perf = performance;
         keep(&mut perf.cpu_cores, has(TelemetryChannel::CpuCores));
         keep(&mut perf.processes, has(TelemetryChannel::ProcessTop));
@@ -182,6 +186,9 @@ impl ChannelSet {
     }
 }
 
+/// 行程排行的第二次取樣離第一次多久，以整拍計；第一次不在整拍上時，實際可能短到約 0.3 秒，
+/// 使用率以實際經過的時間計算。
+pub const SECOND_SAMPLE_MS: u64 = 500;
 /// 只為了背景工作（低電量通知）需要的頻道多久讀一次。
 pub const BACKGROUND_INTERVAL_MS: u64 = 5 * 60 * 1_000;
 /// 背景讀取無線電量之後多久取回結果：詢問裝置與收聽廣播需要幾秒。
@@ -606,9 +613,26 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         for (channel, sampler) in samplers {
             if self.channel_due(channel, timestamp_ms) {
                 sampler(&mut self.provider, &mut self.latest_performance);
-                self.mark(channel, timestamp_ms);
+                // 行程的處理器排行要兩次取樣才算得出來：第一次之後不等完整的間隔，下一拍就再讀
+                let early = channel == TelemetryChannel::ProcessTop && self.awaits_cpu_ranking();
+                let lead = if early {
+                    channel
+                        .default_min_interval_ms()
+                        .saturating_sub(SECOND_SAMPLE_MS)
+                } else {
+                    0
+                };
+                self.mark(channel, timestamp_ms.saturating_sub(lead));
             }
         }
+    }
+
+    /// 已經有行程清單，但還沒有處理器排行。
+    fn awaits_cpu_ranking(&self) -> bool {
+        self.latest_performance
+            .processes
+            .as_ref()
+            .is_some_and(|p| p.top_cpu.is_empty() && !p.top_memory.is_empty())
     }
 
     /// 取得最近一次採集之進階效能批次（未遮罩；跨沙盒邊界前由執行期依 Manifest 遮罩）。
@@ -751,6 +775,49 @@ mod tests {
         }
     }
 
+    /// 第一次讀取只有記憶體排行：下一拍就讀第二次，之後回到原本的間隔。
+    #[test]
+    fn the_first_cpu_ranking_does_not_wait_for_a_full_interval() {
+        #[derive(Default)]
+        struct Processes(Vec<u64>, u64);
+        impl TelemetryProvider for Processes {
+            fn sample_cpu(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_memory(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_network(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_battery(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_disk(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_audio(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_system(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_processes(&mut self, perf: &mut PerformanceBatch) {
+                self.0.push(self.1);
+                let list = vec![deskkit_common::ProcessSample {
+                    name: "app".to_string(),
+                    instances: 1,
+                    cpu_pct: 1.0,
+                    memory_bytes: 1,
+                }];
+                perf.processes = Some(deskkit_common::ProcessSnapshot {
+                    top_cpu: if self.0.len() > 1 {
+                        list.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    top_memory: list,
+                    ..deskkit_common::ProcessSnapshot::default()
+                });
+            }
+        }
+        let mut hub = TelemetryHub::new(Processes::default());
+        hub.subscribe(TelemetryChannel::ProcessTop);
+        hub.provider.1 = 10_300;
+        hub.tick_between(10_300);
+        for now in (10_500..=16_000).step_by(500) {
+            hub.provider.1 = now;
+            hub.tick(now);
+        }
+        assert_eq!(hub.provider.0, [10_300, 11_000, 13_000, 15_000]);
+    }
+
     #[test]
     fn performance_channels_poll_only_when_subscribed_and_respect_intervals() {
         let mut hub = TelemetryHub::new(CountingMockProvider::default());
@@ -878,6 +945,7 @@ preferred_interval_ms = 1000
         ]);
         hub.tick(1_000);
         hub.latest.media = Some(deskkit_common::MediaSnapshot::default());
+        hub.latest.media_timeline = Some(deskkit_common::media_timeline::MediaTimeline::default());
         hub.latest_performance.disk_io = Some(deskkit_common::DiskIoSnapshot::default());
         assert!(hub.latest().network.is_some() && hub.latest().battery.is_some());
 
@@ -885,6 +953,7 @@ preferred_interval_ms = 1000
         assert!(hub.latest().memory.is_some());
         assert_eq!(hub.latest().network, None);
         assert_eq!(hub.latest().media, None);
+        assert_eq!(hub.latest().media_timeline, None);
         assert!(hub.latest_performance().is_empty());
         assert!(hub.latest().battery.is_some(), "背景仍要的電量");
         // 所有卡片都關掉這個設定

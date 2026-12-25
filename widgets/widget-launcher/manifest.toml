@@ -41,6 +41,7 @@ picture = "icon:app_grid"
 [[config.options]]
 value = "list"
 label = "清單"
+same_at = ["narrow_1x2", "short_2x1"]
 picture = "icon:checklist"
 
 [[config.options]]

@@ -579,8 +579,8 @@ fn describe(lines: Option<&[Line]>, live: &LiveMedia, now: Instant) -> (String, 
     let at = lyrics::current(lines, position);
     let next = lines
         .get(at.map_or(0, |at| at + 1))
-        .filter(|_| live.playing)
-        .map(|line| now + line.at.saturating_sub(position) + Duration::from_millis(5));
+        .and_then(|line| live.time_until(line.at.saturating_sub(position)))
+        .map(|wait| now + wait + Duration::from_millis(5));
     (format!("ok;{}", lyrics::window(lines, at)), next)
 }
 
@@ -638,11 +638,16 @@ mod tests {
             title: "t".to_string(),
             playing: true,
             position: Some((Duration::from_secs(2), now)),
+            rate_permille: 1_000,
             ..LiveMedia::default()
         };
         let (state, next) = describe(Some(&lines), &live, now);
         assert_eq!(state, "ok;0;a\u{1f}b");
         assert_eq!(next, Some(now + Duration::from_millis(3_005)));
+        // 兩倍速：等一半的時間
+        live.rate_permille = 2_000;
+        let (_, next) = describe(Some(&lines), &live, now);
+        assert_eq!(next, Some(now + Duration::from_millis(1_505)));
         // 暫停與最後一行之後都不再醒來
         live.playing = false;
         assert_eq!(describe(Some(&lines), &live, now).1, None);

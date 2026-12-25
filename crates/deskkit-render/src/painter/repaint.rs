@@ -477,7 +477,10 @@ fn nearly(a: &DrawPrimitive, b: &DrawPrimitive, scale: f32) -> bool {
         (
             PrimitiveKind::ProgressBar { ratio: from, .. },
             PrimitiveKind::ProgressBar { ratio: to, .. },
-        ) => (*from, to, a.width),
+        )
+        | (PrimitiveKind::Slider { ratio: from, .. }, PrimitiveKind::Slider { ratio: to, .. }) => {
+            (*from, to, a.width)
+        }
         _ => return false,
     };
     // 接近空或滿時畫法不同，照實畫
