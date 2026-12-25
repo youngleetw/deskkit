@@ -107,11 +107,9 @@ pub fn handle(widget: &ActiveWidget, action_path: &str) -> bool {
             host.page = Some(widget.id().to_string());
             return;
         }
-        let act = parse_act(action);
-        let accepted = match (&host.engine, act) {
-            (Some(engine), Some(act)) => engine.act(act),
-            _ => false,
-        };
+        // 看不懂的也交給引擎：卡片在等結果，一定要有新的狀態
+        let act = parse_act(action).unwrap_or(Act::Unknown);
+        let accepted = host.engine.as_ref().is_some_and(|engine| engine.act(act));
         if !accepted {
             tracing::warn!(widget_id = widget.id(), "家庭動作沒有執行");
         }
@@ -251,12 +249,13 @@ pub fn manager_closed() {
 /// 「單一裝置」可以選擇的裝置；引擎沒有執行時為 `None`。
 pub fn options() -> Option<HostOptionList> {
     HOST.with_borrow(|host| {
-        let snapshot = host.engine.as_ref()?.snapshot();
-        let devices = snapshot.devices.iter();
-        Some(home_devices(
-            devices.map(|d| (d.id.as_str(), d.name.as_str(), d.room.as_str())),
-        ))
+        Some(device_options(&host.engine.as_ref()?.snapshot()))
     })
+}
+
+fn device_options(snapshot: &Snapshot) -> HostOptionList {
+    let devices = snapshot.devices.iter();
+    home_devices(devices.map(|d| (d.id.as_str(), d.name.as_str(), d.room.as_str())))
 }
 
 /// 管理中心查詢家庭頁；`seen` 為 `None` 表示這一頁沒有顯示。沒有安裝家庭小工具時一律當作沒有顯示。
@@ -516,6 +515,45 @@ mod tests {
             assert!(add(address, token).is_err(), "{address}");
         }
         assert!(add("192.168.1.20", "0011").is_err());
+    }
+
+    /// 「裝置」下拉選單列出每一台：值是本機編號，附上房間。
+    #[test]
+    fn the_device_menu_lists_every_device() {
+        let device = |id: &str, name: &str, room: &str| DeviceView {
+            id: id.to_string(),
+            name: name.to_string(),
+            room: room.to_string(),
+            kind: "light",
+            link: Link::Offline,
+            on: None,
+            busy: false,
+            ask: false,
+            error: String::new(),
+            seen: 0,
+            controls: Vec::new(),
+            basic: false,
+            unsupported: false,
+        };
+        let snapshot = Snapshot {
+            devices: vec![
+                device("00000000000000aa", "落地燈", "客廳"),
+                device("00000000000000bb", "插座", ""),
+            ],
+            ..Snapshot::default()
+        };
+        let list = device_options(&snapshot);
+        assert_eq!(list.source, "home.devices");
+        let shown: Vec<_> = list
+            .options
+            .iter()
+            .map(|o| (o.value.as_str(), o.label.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("00000000000000aa", "落地燈"), ("00000000000000bb", "插座")]
+        );
+        assert_eq!(list.options[0].extra.detail, "客廳");
     }
 
     #[test]

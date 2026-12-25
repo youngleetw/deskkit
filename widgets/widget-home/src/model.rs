@@ -317,6 +317,8 @@ pub struct Device {
     pub on: Option<bool>,
     /// 宿主正在等裝置回應
     pub busy: bool,
+    /// 宿主要使用者再點一次才執行（打開電暖器）
+    pub ask: bool,
     /// 上一次操作失敗的原因；沒有時為空字串
     pub error: String,
     /// 最後一次回應的時間（UNIX ms）
@@ -340,6 +342,7 @@ impl Device {
             link: Link::Offline,
             on: None,
             busy: false,
+            ask: false,
             error: String::new(),
             seen_ms: None,
             raw_controls: String::new(),
@@ -366,6 +369,7 @@ impl Device {
                 }
                 "on" => device.on = value.flag(),
                 "busy" => device.busy = value.flag() == Some(true),
+                "ask" => device.ask = value.flag() == Some(true),
                 "error" => device.error = shown(value.text()),
                 "seen" => {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -437,6 +441,8 @@ pub struct Scene {
     pub name: String,
     /// 圖示名稱
     pub icon: &'static str,
+    /// 宿主要使用者再點一次才執行（會打開電暖器）
+    pub ask: bool,
 }
 
 impl Scene {
@@ -444,12 +450,14 @@ impl Scene {
     #[allow(clippy::option_option)]
     fn read(reader: &mut Reader) -> Option<Option<Self>> {
         let (mut id, mut title, mut icon) = (None, String::new(), "scene");
+        let mut ask = false;
         reader.object(&mut |r, name| {
             let value = r.scalar()?;
             match name {
                 "id" => id = identifier(value.text()),
                 "name" => title = shown(value.text()),
                 "icon" => icon = scene_icon(value.text()),
+                "ask" => ask = value.flag() == Some(true),
                 _ => {}
             }
             Some(())
@@ -458,6 +466,7 @@ impl Scene {
             id,
             name: title,
             icon,
+            ask,
         }))
     }
 }

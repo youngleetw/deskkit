@@ -86,7 +86,7 @@ fn hero_text(text: &str, size: f32, width: f32) -> UiNode {
 
 /// 第二行的說明：等待、失敗與需要處理的狀態優先，其次是數值的名稱。
 fn note(view: &View, device: &Device, name: &str, width: f32) -> UiNode {
-    let troubled = view.is_busy(device) || !device.error.is_empty();
+    let troubled = view.is_busy(device) || device.ask || !device.error.is_empty();
     if view.is_offline() {
         return label("沒有連上網路", 12.0, 500, SemanticColor::Warning);
     }

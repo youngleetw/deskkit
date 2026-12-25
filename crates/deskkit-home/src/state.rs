@@ -49,6 +49,9 @@ pub struct DeviceView {
     pub on: Option<bool>,
     /// 有指令正在等裝置確認
     pub busy: bool,
+    /// 等使用者再點一次才會執行（打開電暖器）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
     /// 上一個指令失敗的原因；沒有時為空字串
     pub error: String,
     /// 最近一次回應的時間（unix 毫秒）；沒有回應過為 0
@@ -74,6 +77,9 @@ pub struct SceneView {
     pub icon: &'static str,
     /// 正在執行
     pub busy: bool,
+    /// 等使用者再點一次才會執行（會打開電暖器）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
 }
 
 /// 整體狀態。
@@ -220,6 +226,7 @@ mod tests {
             link: Link::Online,
             on: Some(true),
             busy: false,
+            ask: false,
             error: String::new(),
             seen: 5,
             controls: Vec::new(),

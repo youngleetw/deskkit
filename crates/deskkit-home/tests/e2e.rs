@@ -56,6 +56,7 @@ fn quick() -> Pace {
         after_error: Duration::from_millis(800),
         no_network: Duration::from_millis(400),
         fresh: Duration::from_millis(1),
+        ask: Duration::from_millis(1500),
     }
 }
 
@@ -498,6 +499,224 @@ fn unsupported_models_can_only_be_seen() {
         );
         assert_eq!(b.fetches.load(Ordering::Relaxed), 0);
     }
+}
+
+// ── 每個操作都有結果 ─────────────────────────────────────────────────────────
+
+impl Bench {
+    /// 卡片的等待規則：送出之後有新的狀態，而且這台裝置（不見了也算）與所有場景都不再忙碌。
+    fn ends(&self, what: &str, id: &str, act: Act) {
+        let before = self.engine.snapshot().updated;
+        assert!(self.engine.act(act));
+        wait(what, || {
+            let s = self.engine.snapshot();
+            s.updated > before
+                && s.devices.iter().all(|d| d.id != id || !d.busy)
+                && s.scenes.iter().all(|scene| !scene.busy)
+        });
+        // 宿主只在文字不同時才送給卡片
+        let text = self.json();
+        assert!(text.contains(&format!("\"updated\":{}", self.engine.snapshot().updated)));
+    }
+}
+
+/// 裝置正常、沒有回應、回覆遺失、金鑰換了與不改變時，每一種操作最後都有結果。
+#[test]
+fn every_action_ends_whatever_the_device_does() {
+    for (at, trouble) in ["none", "mute", "drop", "token", "stuck", "odd"]
+        .into_iter()
+        .enumerate()
+    {
+        let lamp = sim(40 + at as u64);
+        let b = bench(&format!("ends-{trouble}"));
+        let id = b.add(&lamp, "燈", "");
+        b.engine.watch(true);
+        wait("上線", || b.device(&id).on == Some(false));
+        let _ = b.engine.edit(Edit::SaveScene {
+            name: "場景".to_string(),
+            devices: vec![id.clone()],
+        });
+        wait("儲存", || b.engine.snapshot().scenes.len() == 1);
+        let scene = b.engine.snapshot().scenes[0].id.clone();
+        let acts = [
+            Act::Power {
+                id: id.clone(),
+                on: true,
+            },
+            Act::Set {
+                id: id.clone(),
+                key: "2.2".to_string(),
+                value: "40".to_string(),
+            },
+            Act::Set {
+                id: id.clone(),
+                key: "junk".to_string(),
+                value: String::new(),
+            },
+            Act::Run {
+                id: id.clone(),
+                key: "a9.9".to_string(),
+            },
+            Act::Scene { id: scene },
+            Act::Refresh,
+            Act::Unknown,
+        ];
+        for act in acts {
+            {
+                let mut st = lamp.state();
+                match trouble {
+                    "mute" => st.mute = true,
+                    "drop" => st.drop_replies = 1,
+                    "token" => st.token = Token::new([9; 16]),
+                    "stuck" => st.stuck = true,
+                    "odd" => st.hostile = Some(Hostile::OddShape),
+                    _ => {}
+                }
+            }
+            b.ends(&format!("{trouble}：{act:?}"), &id, act);
+        }
+        let _ = std::fs::remove_dir_all(&b.dir);
+    }
+}
+
+/// 操作進行中移除裝置、換金鑰，或沒有人在看：卡片不會一直等。
+#[test]
+fn an_action_ends_when_the_device_goes_away_meanwhile() {
+    let lamp = sim(50);
+    let b = bench("gone");
+    let id = b.add(&lamp, "燈", "");
+    b.engine.watch(true);
+    wait("上線", || b.device(&id).on == Some(false));
+    let on = Act::Power {
+        id: id.clone(),
+        on: true,
+    };
+    // 被蓋住時仍會做完
+    assert!(b.engine.act(on.clone()));
+    b.engine.watch(false);
+    wait("做完", || {
+        let d = b.device(&id);
+        !d.busy && d.on == Some(true)
+    });
+    // 沒有人在看時的重新整理也馬上有回應
+    b.ends("沒有人在看", &id, Act::Refresh);
+    b.engine.watch(true);
+    // 執行到一半換金鑰（同一台重新加入）
+    lamp.state().mute = true;
+    assert!(b.engine.act(on.clone()));
+    wait("忙碌", || b.device(&id).busy);
+    lamp.state().mute = false;
+    let _ = b.engine.edit(Edit::Add {
+        addr: lamp.addr,
+        token: token(),
+        name: String::new(),
+        room: String::new(),
+    });
+    wait("不再忙碌", || !b.device(&id).busy);
+    // 執行到一半移除
+    lamp.state().mute = true;
+    assert!(b.engine.act(on.clone()));
+    wait("忙碌", || b.device(&id).busy);
+    let _ = b.engine.edit(Edit::Remove(id.clone()));
+    wait("移除", || b.engine.snapshot().devices.is_empty());
+    b.ends("已移除的裝置", &id, on);
+}
+
+/// 按重新整理時正在執行操作：操作完成後馬上更新，不等下一次輪詢。
+#[test]
+fn a_refresh_during_an_action_does_not_wait_for_the_next_poll() {
+    let lamp = sim(51);
+    let pace = Pace {
+        online: Duration::from_secs(300),
+        ..quick()
+    };
+    let b = bench_in(dir("refresh"), pace);
+    let id = b.add(&lamp, "燈", "");
+    b.engine.watch(true);
+    wait("上線", || b.device(&id).on == Some(false));
+    assert!(b.engine.act(Act::Power {
+        id: id.clone(),
+        on: true,
+    }));
+    wait("忙碌", || b.device(&id).busy);
+    b.ends("重新整理", &id, Act::Refresh);
+}
+
+/// 打開電暖器要在幾秒內再點一次；關閉與其他裝置點一下就好。
+#[test]
+fn a_heater_is_only_turned_on_by_a_second_tap() {
+    let heater = Sim::start(52, token(), "test.heater.one").unwrap();
+    let lamp = sim(53);
+    let b = bench("heater");
+    let id = b.add(&heater, "電暖器", "");
+    let light = b.add(&lamp, "燈", "");
+    b.engine.watch(true);
+    wait("上線", || {
+        b.device(&id).on == Some(false) && b.device(&light).on == Some(false)
+    });
+    assert_eq!(b.device(&id).kind, "heater");
+    let sent = || heater.count("set_properties");
+    let on = Act::Power {
+        id: id.clone(),
+        on: true,
+    };
+    // 第一下：只問，不送出；連點兩下也不算
+    b.ends("第一下", &id, on.clone());
+    assert!(b.device(&id).ask && b.json().contains("\"ask\":true"));
+    b.ends("連點", &id, on.clone());
+    assert!(b.device(&id).ask);
+    assert_eq!(sent(), 0);
+    // 太久沒有再點：恢復，之後又從第一下開始
+    wait("恢復", || !b.device(&id).ask);
+    assert!(!b.json().contains("\"ask\""));
+    b.ends("重新開始", &id, on.clone());
+    assert!(b.device(&id).ask);
+    // 中間做了別的事：重新開始
+    b.ends("別的操作", &light, Act::Refresh);
+    assert!(!b.device(&id).ask);
+    assert_eq!(sent(), 0);
+    // 以控制項的寫法打開也一樣要問
+    let raw = Act::Set {
+        id: id.clone(),
+        key: "2.1".to_string(),
+        value: "true".to_string(),
+    };
+    b.ends("控制項", &id, raw);
+    assert!(b.device(&id).ask);
+    assert_eq!(sent(), 0);
+    // 隔一下再點第二下：打開
+    b.ends("第一下", &id, on.clone());
+    std::thread::sleep(Duration::from_millis(500));
+    b.ends("第二下", &id, on.clone());
+    assert_eq!(b.device(&id).on, Some(true));
+    assert!(!b.device(&id).ask);
+
+    // 場景會打開它時也要問；它已經開著時不用
+    let _ = b.engine.edit(Edit::SaveScene {
+        name: "回家".to_string(),
+        devices: vec![id.clone(), light.clone()],
+    });
+    wait("儲存", || b.engine.snapshot().scenes.len() == 1);
+    let scene = Act::Scene {
+        id: b.engine.snapshot().scenes[0].id.clone(),
+    };
+    let writes = sent();
+    b.ends("已經開著", &id, scene.clone());
+    assert!(sent() > writes);
+    // 關閉：一下就好
+    let off = Act::Power {
+        id: id.clone(),
+        on: false,
+    };
+    b.ends("關閉", &id, off);
+    assert_eq!(b.device(&id).on, Some(false));
+    let writes = sent();
+    b.ends("場景第一下", &id, scene.clone());
+    assert!(b.engine.snapshot().scenes[0].ask);
+    assert_eq!(sent(), writes);
+    std::thread::sleep(Duration::from_millis(500));
+    b.ends("場景第二下", &id, scene);
+    assert_eq!(b.device(&id).on, Some(true));
 }
 
 // ── 惡意或損壞的封包 ─────────────────────────────────────────────────────────

@@ -601,6 +601,7 @@ fn the_real_host_state_can_be_read_and_answered() {
             link: SentLink::Online,
             on: Some(true),
             busy: false,
+            ask: false,
             error: String::new(),
             seen: 0,
             controls: vec![
@@ -693,4 +694,36 @@ fn long_texts_end_at_their_own_quote() {
             assert_eq!(reader.raw_list(), Some(&list[..list.len() - 4]));
         }
     }
+}
+
+/// 打開電暖器：宿主要求再點一次時，同一個位置說明，第二下送出同樣的操作。
+#[test]
+fn a_heater_asks_for_a_second_tap_in_the_same_place() {
+    let cold = [
+        ("\"kind\":\"light\"", "\"kind\":\"heater\""),
+        ("\"on\":true", "\"on\":false"),
+    ];
+    let mut asked = cold.to_vec();
+    asked.push(("\"busy\":false", "\"busy\":false,\"ask\":true"));
+    let send = ["deskkit-action://home/power?id=a&on=1"];
+    for size in WidgetSize::ALL {
+        let mut w = widget("overview", &state(&cold));
+        let place = spots(&w, size);
+        assert!(w.on_action("power:a"));
+        assert_eq!(take_open_uri_calls(), send);
+        w.on_config_changed(&state(&asked)).expect("asked");
+        let words = texts(&w, size);
+        assert!(
+            words.iter().any(|t| t.starts_with("再點")),
+            "{size:?} {words:?}"
+        );
+        assert_eq!(spots(&w, size), place, "{size:?}");
+        assert!(w.on_action("power:a"));
+        assert_eq!(take_open_uri_calls(), send);
+    }
+    let scene = [("\"icon\":\"moon\"", "\"icon\":\"moon\",\"ask\":true")];
+    let mut w = widget("scenes", &state(&scene));
+    assert!(texts(&w, WidgetSize::Medium4x2).contains(&"再點一次".to_string()));
+    assert!(w.on_action("scene:s1"));
+    assert_eq!(take_open_uri_calls(), ["deskkit-action://home/scene?id=s1"]);
 }

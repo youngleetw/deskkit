@@ -242,6 +242,12 @@ pub fn status(view: &View, device: &Device, width: f32) -> (String, SemanticColo
         };
         return (pick(&[words, "…"]), quiet);
     }
+    if device.ask {
+        return (
+            pick(&["再點一次開啟", "再點一次", "再點"]),
+            SemanticColor::Warning,
+        );
+    }
     if !device.error.is_empty() {
         return (pick(&[&device.error, "失敗"]), SemanticColor::Warning);
     }
@@ -504,7 +510,12 @@ pub fn scene_state<'a>(view: &View, scene: &'a Scene) -> (&'a str, &'static str,
         (&scene.name, "tertiary", None)
     } else {
         let action = Some(format!("scene:{}", scene.id));
-        (&scene.name, "primary", action)
+        let name = if scene.ask {
+            "再點一次"
+        } else {
+            &scene.name
+        };
+        (name, "primary", action)
     }
 }
 

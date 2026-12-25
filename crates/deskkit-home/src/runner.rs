@@ -114,6 +114,10 @@ impl Runner {
         device_kind(&self.spec)
     }
 
+    pub fn power_prop(&self) -> Option<Prop> {
+        self.spec.power()
+    }
+
     pub fn power(&self) -> Option<bool> {
         self.values.get(&self.spec.power()?)?.as_bool()
     }

@@ -41,6 +41,9 @@ pub const MAX_QUEUE: usize = 16;
 /// 還沒處理的操作總數上限。
 const MAX_PENDING: usize = 128;
 
+/// 第二下至少要隔這麼久：連點兩下不算確認。
+const ASK_GAP: Duration = Duration::from_millis(400);
+
 /// 更新的步調。
 #[derive(Debug, Clone, Copy)]
 pub struct Pace {
@@ -58,6 +61,8 @@ pub struct Pace {
     pub no_network: Duration,
     /// 剛更新過的裝置不重複更新
     pub fresh: Duration,
+    /// 打開電暖器時，要在多久之內再點一次
+    pub ask: Duration,
 }
 
 impl Default for Pace {
@@ -70,6 +75,7 @@ impl Default for Pace {
             after_error: Duration::from_secs(6),
             no_network: Duration::from_secs(60),
             fresh: Duration::from_secs(2),
+            ask: Duration::from_secs(5),
         }
     }
 }
@@ -130,6 +136,8 @@ pub enum Act {
     },
     /// 立即更新
     Refresh,
+    /// 看不懂的操作：什麼都不做，但仍要回應（卡片在等結果）
+    Unknown,
 }
 
 /// 管理中心的操作。
@@ -319,6 +327,7 @@ impl Engine {
             network: true,
             unreadable: false,
             answer: false,
+            asked: None,
         };
         let seen = Arc::clone(&pending);
         std::thread::Builder::new()
@@ -397,6 +406,8 @@ struct Slot {
     polled: Option<Instant>,
     fails: u32,
     error: String,
+    /// 主電源
+    power: Option<Prop>,
     view: DeviceView,
     steps: Vec<(String, Value)>,
 }
@@ -412,6 +423,7 @@ impl Slot {
                 link: Link::Checking,
                 on: None,
                 busy: false,
+                ask: false,
                 error: String::new(),
                 seen: 0,
                 controls: Vec::new(),
@@ -428,6 +440,7 @@ impl Slot {
             polled: None,
             fails: 0,
             error: String::new(),
+            power: None,
             steps: Vec::new(),
         };
         slot.settle(Box::new(runner));
@@ -442,12 +455,18 @@ impl Slot {
         self.view.seen = runner.seen;
         self.view.controls = runner.shown_controls();
         self.view.basic = runner.basic;
+        self.power = runner.power_prop();
         self.steps = runner.scene_steps();
         self.runner = Some(runner);
     }
 
     fn busy(&self) -> bool {
         self.refreshing || self.running.is_some() || !self.queue.is_empty()
+    }
+
+    /// 目前沒有開著的電暖器：打開前要再確認一次。
+    fn is_cold_heater(&self) -> bool {
+        self.view.kind == "heater" && self.view.on != Some(true) && self.view.link == Link::Online
     }
 
     fn runs_scene(&self, id: &str) -> bool {
@@ -503,6 +522,8 @@ struct Core {
     unreadable: bool,
     /// 使用者的操作有了進展：即使內容相同也要送出新的狀態（卡片在等回應）
     answer: bool,
+    /// 等使用者再點一次才會執行的操作，以及第一下的時間
+    asked: Option<(Act, Instant)>,
 }
 
 impl Core {
@@ -524,6 +545,7 @@ impl Core {
         self.publish();
         loop {
             self.dispatch();
+            self.forget_ask();
             if self.answer {
                 self.publish();
             }
@@ -551,12 +573,79 @@ impl Core {
     }
 
     /// 下一次輪詢；沒有人在看時為 `None`。
+    ///
+    /// 等使用者再點一次時，另外只有那一次的期限。
     fn next_due(&self) -> Option<Instant> {
-        if !self.active {
-            return None;
-        }
         let idle = self.slots.iter().filter(|s| s.runner.is_some());
-        idle.map(|s| s.due).min()
+        let polls = idle.filter(|_| self.active).map(|s| s.due);
+        let asked = self.asked.iter().map(|(_, at)| *at + self.setup.pace.ask);
+        polls.chain(asked).min()
+    }
+
+    /// 沒有再點第二下：恢復原狀。
+    fn forget_ask(&mut self) {
+        let over = |(_, at): &(Act, Instant)| at.elapsed() >= self.setup.pace.ask;
+        if self.asked.as_ref().is_some_and(over) {
+            self.asked = None;
+            self.answer = true;
+        }
+    }
+
+    /// 這個操作會不會打開目前關著的電暖器。種類還不知道的裝置無法判斷。
+    fn starts_heating(&self, act: &Act) -> bool {
+        let cold = |id: &str| {
+            let slot = self.slots.iter().find(|s| s.device.id == id);
+            slot.filter(|s| s.is_cold_heater())
+        };
+        let is_power = |slot: &Slot, key: &str| {
+            slot.power
+                .is_some_and(|p| parse_key(key) == Some(Target::Prop(p)))
+        };
+        match act {
+            Act::Power { id, on } => *on && cold(id).is_some(),
+            Act::Set { id, key, value } => {
+                cold(id).is_some_and(|s| is_power(s, key) && value.trim() != "false")
+            }
+            // 動作可能就是「切換」或「啟動」
+            Act::Run { id, .. } => cold(id).is_some(),
+            Act::Scene { id } => self.scene_starts_heating(id),
+            Act::Refresh | Act::Unknown => false,
+        }
+    }
+
+    fn scene_starts_heating(&self, id: &str) -> bool {
+        let scene = self.scenes.iter().find(|s| s.id == id);
+        scene.into_iter().flat_map(|s| &s.steps).any(|step| {
+            let slot = self.slots.iter().find(|s| s.device.id == step.device);
+            slot.filter(|s| s.is_cold_heater()).is_some_and(|s| {
+                step.value == Value::Bool(true)
+                    && s.power
+                        .is_some_and(|p| parse_key(&step.key) == Some(Target::Prop(p)))
+            })
+        })
+    }
+
+    /// 可以執行時回傳 `true`；要再點一次時記下這一下。
+    fn confirmed(&mut self, act: &Act) -> bool {
+        let first = self.asked.take().filter(|(asked, _)| asked == act);
+        if !self.starts_heating(act) {
+            return true;
+        }
+        match first {
+            Some((_, at)) if at.elapsed() >= self.setup.pace.ask => {
+                self.asked = Some((act.clone(), Instant::now()));
+                false
+            }
+            Some((_, at)) if at.elapsed() >= ASK_GAP => true,
+            Some(first) => {
+                self.asked = Some(first);
+                false
+            }
+            None => {
+                self.asked = Some((act.clone(), Instant::now()));
+                false
+            }
+        }
     }
 
     fn dispatch(&mut self) {
@@ -619,6 +708,11 @@ impl Core {
             };
             if !spawn("deskkit-home-io", job) {
                 self.rebuild(&id);
+                if let Some(slot) = self.slot(&id) {
+                    slot.error = "電腦目前太忙，請再試一次".to_string();
+                    slot.due = now + self.setup.pace.after_error;
+                }
+                self.answer = true;
             }
         }
     }
@@ -682,6 +776,7 @@ impl Core {
         }
         self.active = on;
         if !on {
+            self.answer |= self.asked.take().is_some();
             for slot in &mut self.slots {
                 self.answer |= std::mem::take(&mut slot.refreshing);
             }
@@ -714,7 +809,11 @@ impl Core {
 
     fn act(&mut self, act: Act) {
         self.answer = true;
+        if !self.confirmed(&act) {
+            return;
+        }
         match act {
+            Act::Unknown => {}
             Act::Refresh => {
                 // 沒有人在看時不輪詢，也就不會有結果
                 for slot in self.slots.iter_mut().filter(|_| self.active) {
@@ -785,7 +884,8 @@ impl Core {
             slot.error = reason;
             slot.due = now + pace.after_error;
         }
-        if moved {
+        // 操作期間按了重新整理：接著就更新，不等下一次輪詢
+        if moved || slot.refreshing {
             slot.due = now;
         }
         self.answer |= answered;
@@ -1073,6 +1173,17 @@ impl Core {
     /// 有改變時換上新的內容並通知宿主。
     fn publish(&mut self) {
         let answer = std::mem::take(&mut self.answer);
+        // 只有還會打開電暖器時才問（可能已經從別的地方打開、離線或移除）
+        let asked = self.asked.as_ref().map(|(act, _)| act);
+        let asked = asked.filter(|act| self.starts_heating(act));
+        let asked_device = match asked {
+            Some(Act::Power { id, .. } | Act::Set { id, .. } | Act::Run { id, .. }) => id.as_str(),
+            _ => "",
+        };
+        let asked_scene = match asked {
+            Some(Act::Scene { id }) => id.as_str(),
+            _ => "",
+        };
         let mut devices: Vec<DeviceView> = self
             .slots
             .iter()
@@ -1082,6 +1193,7 @@ impl Core {
                     name: s.device.name.clone(),
                     room: s.device.room.clone(),
                     busy: s.busy(),
+                    ask: s.device.id == asked_device,
                     error: if unsupported {
                         "不支援這款裝置".to_string()
                     } else {
@@ -1109,6 +1221,7 @@ impl Core {
                 name: s.name.clone(),
                 icon: scene_icon(&s.name),
                 busy: self.slots.iter().any(|slot| slot.runs_scene(&s.id)),
+                ask: s.id == asked_scene,
             })
             .collect();
         self.manage.details = self
