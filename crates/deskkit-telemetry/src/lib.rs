@@ -5,6 +5,7 @@
 pub mod audio_mixer;
 pub mod collectors;
 pub mod hub;
+mod media_clock;
 pub mod media_smtc;
 mod media_watch;
 pub mod pace;
@@ -16,7 +17,8 @@ pub mod worker;
 
 pub use audio_mixer::{
     AudioOutputDevice, OutputKind, OutputsUnavailable, SwitchReport, control_audio_device,
-    current_output_devices, enumerate_audio_output_devices, request_output_switch,
+    current_output_devices, enumerate_audio_output_devices, last_output_devices,
+    recheck_audio_devices, request_output_switch, resume_audio_devices,
     serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
     watch_audio_devices,
 };
@@ -26,7 +28,7 @@ pub use collectors::{
 /// 使用者對無線電量採集的選擇。
 pub use deskkit_battery::Policy as WirelessPolicy;
 pub use deskkit_common::RingBuffer;
-pub use hub::{ChannelSet, TelemetryChannel, TelemetryHub, TelemetryProvider};
+pub use hub::{ChannelSet, SECOND_SAMPLE_MS, TelemetryChannel, TelemetryHub, TelemetryProvider};
 pub use media_smtc::{MediaControlCommand, control_media_playback};
 pub use media_watch::send_media_command;
 pub use weather_client::{DailyForecastItem, WeatherLiveState, fetch_live_weather_state};

@@ -183,6 +183,9 @@ impl WindowRuntime<'_, '_> {
         if self.try_slider_nav_key(hwnd, key) {
             return true;
         }
+        if self.try_fold_key(hwnd, key) {
+            return true;
+        }
         let consent_open = self.ui.consent.is_some();
         match key {
             NavKey::Escape => {
@@ -198,9 +201,6 @@ impl WindowRuntime<'_, '_> {
                     self.close_import_sheet(super::ManagerImportChoice::Cancel);
                     self.after_input(hwnd);
                 } else if self.escape_accounts(hwnd) || self.escape_list(hwnd) {
-                    self.after_input(hwnd);
-                } else if self.ui.active_tab == super::MANAGER_TAB_GALLERY && self.close_content() {
-                    // 小工具庫打開一種內容時：Esc = 返回清單
                     self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
@@ -280,6 +280,27 @@ impl WindowRuntime<'_, '_> {
                 true
             }
         }
+    }
+
+    /// 焦點在小工具庫的列或側邊欄的類別上：→ 展開、← 收合（與檔案總管的樹相同）。
+    fn try_fold_key(&mut self, hwnd: HWND, key: NavKey) -> bool {
+        let open = match key {
+            NavKey::Next => true,
+            NavKey::Previous => false,
+            _ => return false,
+        };
+        let Some(item) = self.focused_item().filter(|i| i.expanded == Some(!open)) else {
+            return false;
+        };
+        let hit = match &item.hit {
+            Some(HitId::ShelfCategory(id)) => HitId::ShelfTree(id.clone()),
+            Some(hit @ HitId::ShelfFold(..)) => hit.clone(),
+            _ => return false,
+        };
+        self.ui.focus.visible = true;
+        self.handle_click(hwnd, hit);
+        self.after_input(hwnd);
+        true
     }
 
     /// PageUp／PageDown 與 Home／End 捲動的區域：同意面板開啟時是權限清單；焦點在側邊欄清單時是側邊欄；否則是內容。

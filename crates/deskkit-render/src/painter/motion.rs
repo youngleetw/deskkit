@@ -386,15 +386,6 @@ pub(super) fn target(
     gpu: &SharedGpuDevice,
     packet: &RenderPacket,
 ) -> Result<ID2D1Bitmap1, RenderError> {
-    target_with(gpu, packet, (0, 0))
-}
-
-/// 與 [`target`] 相同，右邊與下方另外多出 `more` 像素。
-pub(super) fn target_with(
-    gpu: &SharedGpuDevice,
-    packet: &RenderPacket,
-    more: (u32, u32),
-) -> Result<ID2D1Bitmap1, RenderError> {
     let scale = packet.dpi_scale.max(0.5);
     let outset = packet.outset_dip.max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -416,8 +407,8 @@ pub(super) fn target_with(
             .and_then(|ctx| {
                 ctx.CreateBitmap(
                     D2D_SIZE_U {
-                        width: px(packet.width_dip) + more.0,
-                        height: px(packet.height_dip) + more.1,
+                        width: px(packet.width_dip),
+                        height: px(packet.height_dip),
                     },
                     None,
                     0,
@@ -466,8 +457,13 @@ mod tests {
         scale: f32,
         glass_pct: u8,
         values: [u32; 2],
+        picture: Option<&std::path::Path>,
     ) -> Vec<(OffscreenFrame, OffscreenFrame, Drawn)> {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper = picture.map(|file| {
+            WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper")
+        });
         let mut resources = PaintResourceCache::new(&gpu);
         let mut animator = WidgetAnimator::new_with_entrance(false);
         let start = Instant::now();
@@ -505,11 +501,11 @@ mod tests {
         let (mut surface, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
         let draw = |(packet, moving): &(RenderPacket<'_>, Vec<usize>)| {
             let drawn = surface
-                .draw_frame(&gpu, &mut resources, packet, None, moving)
+                .draw_frame(&gpu, &mut resources, packet, wallpaper.as_ref(), moving)
                 .expect("split");
             whole.forget();
             whole
-                .draw_frame(&gpu, &mut resources, packet, None, &[])
+                .draw_frame(&gpu, &mut resources, packet, wallpaper.as_ref(), &[])
                 .expect("full");
             let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
             (pixels(&surface), pixels(&whole), drawn)
@@ -525,7 +521,7 @@ mod tests {
     #[test]
     fn a_sliding_chart_redraws_only_itself_and_matches_a_full_redraw() {
         for (scale, glass) in [(1.0, 80), (1.25, 0), (1.5, 80), (1.5, 0), (1.75, 40)] {
-            let frames = play(scale, glass, [45, 45]);
+            let frames = play(scale, glass, [45, 45], None);
             for (at, (split, full, drawn)) in frames.iter().enumerate() {
                 assert_eq!(
                     differs(split, full),
@@ -662,6 +658,20 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 毛玻璃沒有文字陰影，但有桌布時仍會挑字色：跳動中的數字每一格都要看得到。
+    #[test]
+    fn a_counting_number_stays_visible_on_frosted_glass() {
+        let picture = std::path::Path::new(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !picture.is_file() {
+            return;
+        }
+        for glass in [9, 20, 40, 79] {
+            let frames = play(1.5, glass, [31, 78], Some(picture));
+            let worst = frames.iter().map(|(a, b, _)| differs(a, b)).max();
+            assert!(worst <= Some(12), "玻璃 {glass}：動畫中最多差 {worst:?}");
         }
     }
 
@@ -835,7 +845,7 @@ mod tests {
     #[test]
     fn a_counting_number_moves_with_the_chart_and_settles_exactly() {
         for (glass, near) in [(80, 0), (0, 12)] {
-            let frames = play(1.5, glass, [31, 78]);
+            let frames = play(1.5, glass, [31, 78], None);
             let redrawn = frames
                 .iter()
                 .filter(|(.., drawn)| *drawn == Drawn::Whole)

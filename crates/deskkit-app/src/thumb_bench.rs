@@ -131,15 +131,15 @@ fn one_card_per_mode(requests: Vec<ManagerThumbnailRequest>) -> Vec<ManagerThumb
     let mut seen = HashSet::new();
     let has_modes: HashSet<String> = requests
         .iter()
-        .filter(|r| r.mode.is_some())
+        .filter(|r| r.shown.mode.is_some())
         .map(|r| r.widget_id.clone())
         .collect();
     let mut groups: Vec<Vec<ManagerThumbnailRequest>> = Vec::new();
     for req in requests {
-        if req.mode.is_none() && has_modes.contains(&req.widget_id) {
+        if req.shown.mode.is_none() && has_modes.contains(&req.widget_id) {
             continue;
         }
-        if seen.insert((req.widget_id.clone(), req.mode.clone())) {
+        if seen.insert((req.widget_id.clone(), req.shown.mode.clone())) {
             groups.push(Vec::new());
         }
         if let Some(group) = groups.last_mut() {

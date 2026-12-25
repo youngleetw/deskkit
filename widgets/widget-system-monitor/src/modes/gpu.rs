@@ -8,7 +8,8 @@ use deskkit_sdk::{
     UiNode, WidgetSize, known_pct,
 };
 
-use crate::history::{History, Presence, visible_slots};
+use crate::gap::GpuGap;
+use crate::history::{History, MAX_GAP_MS, Presence, visible_slots};
 use crate::shared::{
     Blank, Fact, LABEL_SIZE, LARGE_HERO, Levels, card, celsius, chart, display_bytes, empty_card,
     fact_rows, fixed_column, flex_column, format_bytes, format_pair, hero, line_meter, meter, note,
@@ -32,6 +33,10 @@ pub struct Gpu {
     high_load_threshold: f32,
     show_temperature: bool,
     detail: Option<GpuDetailSnapshot>,
+    /// 最近一次收到細項的時間
+    detail_ms: u64,
+    /// 短暫缺漏的項目沿用的讀數
+    gap: GpuGap,
     history: History,
     /// 視訊記憶體的佔用（專用記憶體；內建顯示卡為共用記憶體）
     memory_history: History,
@@ -49,6 +54,8 @@ impl Default for Gpu {
             high_load_threshold: 85.0,
             show_temperature: true,
             detail: None,
+            detail_ms: 0,
+            gap: GpuGap::default(),
             history: History::seconds(),
             memory_history: History::seconds(),
             presence: Presence::default(),
@@ -139,6 +146,7 @@ impl Gpu {
     /// 模式切換後捨棄舊讀數；走勢依時間戳判斷是否還接得上。
     pub fn suspend(&mut self) {
         self.detail = None;
+        self.gap = GpuGap::default();
         self.presence = Presence::default();
         self.arrived = false;
         self.missing = false;
@@ -158,21 +166,54 @@ impl Gpu {
         let missing = self.presence.missing(self.now_ms, arrived);
         let changed = missing != self.missing;
         self.missing = missing;
-        if missing && self.detail.take().is_some() {
-            self.history.clear();
-            self.memory_history.clear();
+        if missing {
+            self.forget();
         }
         changed
+    }
+
+    /// 真的沒有顯示卡資料了：不留下舊的數字與曲線。
+    fn forget(&mut self) {
+        self.detail = None;
+        self.gap = GpuGap::default();
+        self.history.clear();
+        self.memory_history.clear();
+    }
+
+    /// 這一批沒有細項：短暫的缺漏沿用上一批，走勢照常前進；隔太久的不當成現在的讀數。
+    fn hold(&mut self) -> bool {
+        let Some(detail) = self.detail.take() else {
+            return false;
+        };
+        if self.now_ms.abs_diff(self.detail_ms) >= MAX_GAP_MS {
+            self.forget();
+            return true;
+        }
+        let scrolled = self.record(&detail);
+        self.detail = Some(detail);
+        scrolled
+    }
+
+    /// 把負載與記憶體佔用記進走勢；回傳畫面上的走勢是否改變。
+    fn record(&mut self, d: &GpuDetailSnapshot) -> bool {
+        let mut scrolled = overall_pct(d).is_some_and(|pct| self.history.record(self.now_ms, pct));
+        if let Some((_, used, total)) = Self::memory_pools(d).first() {
+            let pct = whole_pct(ratio_of(*used, *total) * 100.0);
+            scrolled |= self.memory_history.record(self.now_ms, pct);
+        }
+        scrolled
     }
 
     /// 收下同一批的進階效能資料；回傳看得見的內容是否改變。
     pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
         let Some(detail) = &batch.gpu_detail else {
-            return false;
+            return self.hold();
         };
         self.arrived = true;
         self.missing = false;
+        self.detail_ms = self.now_ms;
         let mut next = detail.clone();
+        self.gap.bridge(self.now_ms, &mut next);
         for engine in &mut next.engines {
             engine.utilization_pct = whole_pct(engine.utilization_pct);
         }
@@ -182,12 +223,7 @@ impl Gpu {
             .temperature_c
             .filter(|c| self.show_temperature && c.is_finite())
             .map(f32::round);
-        let mut scrolled =
-            overall_pct(&next).is_some_and(|pct| self.history.record(self.now_ms, pct));
-        if let Some((_, used, total)) = Self::memory_pools(&next).first() {
-            let pct = whole_pct(ratio_of(*used, *total) * 100.0);
-            scrolled |= self.memory_history.record(self.now_ms, pct);
-        }
+        let scrolled = self.record(&next);
         let changed = self.detail.as_ref() != Some(&next);
         self.detail = Some(next);
         changed || scrolled

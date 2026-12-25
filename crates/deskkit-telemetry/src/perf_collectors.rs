@@ -45,7 +45,9 @@ const TOP_PROCESS_COUNT: usize = 8;
 /// GPU 引擎類型最多回報的數量。
 const MAX_GPU_ENGINE_KINDS: usize = 8;
 /// 顯示卡靜態資訊（名稱、LUID、記憶體總量）快取秒數。
-const GPU_ADAPTER_CACHE_SECS: u64 = 60;
+const GPU_ADAPTER_CACHE: Duration = Duration::from_secs(60);
+/// 目前的顯示卡持續沒有任何計數器這麼久，才算真的不再回報。
+const GPU_SILENT: Duration = Duration::from_secs(5);
 /// `STATUS_INFO_LENGTH_MISMATCH`：`NtQuerySystemInformation` 緩衝區不足。
 const STATUS_INFO_LENGTH_MISMATCH: i32 = i32::from_ne_bytes(0xC000_0004_u32.to_ne_bytes());
 
@@ -544,16 +546,20 @@ fn clean_thermal_zone_name(raw: &str) -> String {
 struct GpuAdapterInfo {
     name: String,
     luid: LUID,
+    /// Windows 以處理器模擬的顯示卡
+    software: bool,
     dedicated_total: u64,
     shared_total: u64,
 }
 
-/// 列舉實體顯示卡並挑選專用視訊記憶體最大者（與 `gpu.engine` 頻道一致）。
-fn query_primary_adapter() -> Option<GpuAdapterInfo> {
+/// 列舉全部顯示卡，含 Windows 的軟體顯示卡；要看哪一張見 [`choose_adapter`]。
+fn list_adapters() -> Vec<GpuAdapterInfo> {
+    let mut found = Vec::new();
     // SAFETY: 標準唯讀 DXGI 列舉；所有 COM 介面由 `windows` crate 以 RAII 釋放。
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best: Option<GpuAdapterInfo> = None;
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return found;
+        };
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             idx += 1;
@@ -561,31 +567,67 @@ fn query_primary_adapter() -> Option<GpuAdapterInfo> {
                 continue;
             };
             let software_flag = u32::try_from(DXGI_ADAPTER_FLAG_SOFTWARE.0).unwrap_or(0);
-            if (desc.Flags & software_flag) != 0 {
-                continue;
-            }
             let end = desc
                 .Description
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(desc.Description.len());
-            let info = GpuAdapterInfo {
+            found.push(GpuAdapterInfo {
                 name: crate::collectors::clean_gpu_adapter_name(&String::from_utf16_lossy(
                     &desc.Description[..end],
                 )),
                 luid: desc.AdapterLuid,
+                software: (desc.Flags & software_flag) != 0,
                 dedicated_total: desc.DedicatedVideoMemory as u64,
                 shared_total: desc.SharedSystemMemory as u64,
-            };
-            if best
-                .as_ref()
-                .is_none_or(|prev| info.dedicated_total > prev.dedicated_total)
-            {
-                best = Some(info);
-            }
+            });
         }
-        best
     }
+    found
+}
+
+/// Windows 對一張顯示卡回報了什麼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reports {
+    Nothing,
+    /// 只有記憶體用量，沒有任何引擎的負載
+    Memory,
+    Engines,
+}
+
+/// 從 `adapters` 挑出要顯示的那一張；`current` 為目前看的，`settled` 為目前那張的負載是否已經持續消失
+/// （不是漏掉一拍）。
+///
+/// 實體顯示卡優先，專用視訊記憶體最大者為主。遠端桌面與虛擬機器裡列得出來的實體顯示卡可能都沒有負載，
+/// 全部記在軟體顯示卡上：這時才看軟體顯示卡，有實體顯示卡回報負載時就換回去。
+fn choose_adapter(
+    adapters: &[GpuAdapterInfo],
+    reports: impl Fn(LUID) -> Reports,
+    current: Option<LUID>,
+    settled: bool,
+) -> Option<&GpuAdapterInfo> {
+    let is_current = |a: &&GpuAdapterInfo| Some(a.luid) == current;
+    if let Some(kept) = adapters.iter().find(is_current) {
+        if !settled && reports(kept.luid) != Reports::Engines {
+            return Some(kept);
+        }
+    }
+    let best = |software: bool, least: Reports| {
+        let fits = adapters
+            .iter()
+            .filter(|a| a.software == software && reports(a.luid) >= least);
+        // 一樣大時留在目前那張，其次是列在前面的
+        fits.reduce(|best, a| {
+            let bigger = a.dedicated_total > best.dedicated_total;
+            let tie = a.dedicated_total == best.dedicated_total && is_current(&a);
+            if bigger || tie { a } else { best }
+        })
+    };
+    // 筆電的獨立顯示卡閒置時只有記憶體用量：內建顯示卡有負載就不是遠端桌面，仍以較大的那張為主
+    best(false, Reports::Engines)
+        .and_then(|_| best(false, Reports::Memory))
+        .or_else(|| best(true, Reports::Engines))
+        .or_else(|| best(false, Reports::Nothing))
 }
 
 /// RAII 封裝的 `D3DKMT` 顯示卡控制代碼（使用者模式圖形核心介面，免提權、免驅動）。
@@ -637,6 +679,40 @@ impl Drop for KmtAdapter {
     }
 }
 
+/// 一種引擎這一輪的使用率。
+struct EngineBucket {
+    kind: String,
+    /// 同一種裡每一個引擎的（編號、各程式的合計）
+    nodes: Vec<((u32, u32), f64)>,
+    /// 最忙的那一個引擎，與工作管理員相同：同一種可能有好幾個，加起來會超過實際的負載
+    value: Option<f64>,
+    /// 有實例，但這一輪讀不到
+    unreadable: bool,
+}
+
+impl EngineBucket {
+    fn add(&mut self, node: (u32, u32), value: f64) {
+        let at = self.nodes.iter().position(|(of, _)| *of == node);
+        let total = if let Some(at) = at {
+            self.nodes[at].1 += value;
+            self.nodes[at].1
+        } else {
+            self.nodes.push((node, value));
+            value
+        };
+        self.value = Some(self.value.map_or(total, |busiest| busiest.max(total)));
+    }
+}
+
+/// 實例名稱裡的實體顯示卡與引擎編號（`…_phys_0_eng_3_engtype_3D`）。
+fn engine_node(instance: &str) -> (u32, u32) {
+    let number = |label: &str| {
+        let rest = instance.split_once(label)?.1;
+        rest.split('_').next()?.parse().ok()
+    };
+    (number("_phys_").unwrap_or(0), number("_eng_").unwrap_or(0))
+}
+
 /// GPU 各引擎使用率與視訊記憶體細項查詢（PDH `GPU Engine` / `GPU Adapter Memory` + DXGI + `D3DKMT`）。
 struct GpuDetailQuery {
     query: PdhQuery,
@@ -645,9 +721,12 @@ struct GpuDetailQuery {
     shared_usage: Option<PDH_HCOUNTER>,
     reader: PdhArrayReader,
     name_buf: String,
-    /// 引擎種類與這一輪的使用率；`None` 為這一輪沒有讀到
-    buckets: Vec<(String, Option<f64>)>,
+    buckets: Vec<EngineBucket>,
     adapter: Option<(Instant, Option<GpuAdapterInfo>)>,
+    /// 目前這張顯示卡從什麼時候起沒有任何引擎的負載
+    silent_since: Option<Instant>,
+    /// 沒有負載之後已經重新挑選過
+    repicked: bool,
     kmt: Option<KmtAdapter>,
 }
 
@@ -666,22 +745,68 @@ impl GpuDetailQuery {
             name_buf: String::new(),
             buckets: Vec::new(),
             adapter: None,
+            silent_since: None,
+            repicked: false,
             kmt: None,
         })
     }
 
-    /// 取得（必要時重新整理）主顯示卡靜態資訊。
+    /// 取得（必要時重新整理）主顯示卡靜態資訊；要在 [`PdhQuery::collect_rates`] 之後呼叫。
     fn adapter_info(&mut self) -> Option<GpuAdapterInfo> {
+        // 目前這張不再回報（遠端桌面連線或中斷、驅動更新）：不等快取到期就重新挑選
+        let silent = self
+            .silent_since
+            .is_some_and(|since| since.elapsed() >= GPU_SILENT);
+        // 一直閒置的顯示卡只提早挑選一次，之後照平常的間隔
+        let early = silent && !self.repicked;
+        let limit = if early { GPU_SILENT } else { GPU_ADAPTER_CACHE };
         let fresh = self
             .adapter
             .as_ref()
-            .is_some_and(|(at, _)| at.elapsed().as_secs() < GPU_ADAPTER_CACHE_SECS);
+            .is_some_and(|(at, _)| at.elapsed() < limit);
         if !fresh {
-            let info = query_primary_adapter();
+            let engines = self.instance_names(Some(self.engines));
+            let mut memory = self.instance_names(self.dedicated_usage);
+            memory.extend(self.instance_names(self.shared_usage));
+            let reports = |luid: LUID| {
+                let key = luid_instance_key(luid);
+                let has = |names: &[String]| {
+                    let mut names = names.iter();
+                    names.any(|name| instance_matches_luid(name, Some(&key)))
+                };
+                if has(&engines) {
+                    Reports::Engines
+                } else if has(&memory) {
+                    Reports::Memory
+                } else {
+                    Reports::Nothing
+                }
+            };
+            let current = self.adapter.take().and_then(|(_, info)| info);
+            let luid = current.map(|a| a.luid);
+            let adapters = list_adapters();
+            let info = choose_adapter(&adapters, reports, luid, silent).cloned();
+            if info.as_ref().map(|a| a.luid) != luid {
+                // 換了一張：前一張的引擎與讀數都不是它的
+                self.buckets.clear();
+                self.silent_since = None;
+            }
+            self.repicked = silent;
             self.kmt = info.as_ref().and_then(|a| KmtAdapter::open(a.luid));
             self.adapter = Some((Instant::now(), info));
         }
         self.adapter.as_ref().and_then(|(_, info)| info.clone())
+    }
+
+    /// 一種計數器目前的實例名稱。
+    fn instance_names(&mut self, counter: Option<PDH_HCOUNTER>) -> Vec<String> {
+        let Some(counter) = counter else {
+            return Vec::new();
+        };
+        let items = self.reader.read(counter).iter();
+        items
+            .map(|item| String::from_utf16_lossy(item_name(item)))
+            .collect()
     }
 
     fn sample(&mut self) -> Option<GpuDetailSnapshot> {
@@ -690,11 +815,18 @@ impl GpuDetailQuery {
         }
         let adapter = self.adapter_info();
         let luid_key = adapter.as_ref().map(|a| luid_instance_key(a.luid));
+        let mut heard = false;
 
         for bucket in &mut self.buckets {
-            bucket.1 = None;
+            bucket.nodes.clear();
+            bucket.value = None;
+            bucket.unreadable = false;
         }
+        // 任何一張顯示卡讀得到負載：目前這張沒有實例就是閒置，不是讀不到
+        let mut readable = false;
         for item in self.reader.read(self.engines) {
+            let value = item_value(item).map(|v| v.max(0.0));
+            readable |= value.is_some();
             decode_into(&mut self.name_buf, item_name(item));
             if !instance_matches_luid(&self.name_buf, luid_key.as_deref()) {
                 continue;
@@ -706,14 +838,24 @@ impl GpuDetailQuery {
             else {
                 continue;
             };
+            heard = true;
             // 讀不到的實例略過：全部讀不到時沒有引擎資料，不是 0%
-            let Some(value) = item_value(item).map(|v| v.max(0.0)) else {
-                continue;
-            };
-            if let Some(bucket) = self.buckets.iter_mut().find(|(k, _)| k == kind) {
-                bucket.1 = Some(bucket.1.unwrap_or(0.0) + value);
+            let at = self.buckets.iter().position(|b| b.kind == kind);
+            let bucket = if let Some(at) = at {
+                &mut self.buckets[at]
             } else {
-                self.buckets.push((kind.to_string(), Some(value)));
+                self.buckets.push(EngineBucket {
+                    kind: kind.to_string(),
+                    nodes: Vec::new(),
+                    value: None,
+                    unreadable: false,
+                });
+                let last = self.buckets.len() - 1;
+                &mut self.buckets[last]
+            };
+            match value {
+                Some(value) => bucket.add(engine_node(&self.name_buf), value),
+                None => bucket.unreadable = true,
             }
         }
 
@@ -737,20 +879,16 @@ impl GpuDetailQuery {
             }
         }
 
-        if adapter.is_none() && self.buckets.iter().all(|(_, value)| value.is_none()) {
+        self.silent_since = match self.silent_since {
+            _ if heard => None,
+            Some(since) => Some(since),
+            None => Some(Instant::now()),
+        };
+        if adapter.is_none() && self.buckets.iter().all(|b| b.value.is_none()) {
             return None;
         }
 
-        let mut engines: Vec<GpuEngineUsage> = self
-            .buckets
-            .iter()
-            .filter_map(|(kind, value)| {
-                value.map(|value| GpuEngineUsage {
-                    kind: kind.clone(),
-                    utilization_pct: pct_f32(value),
-                })
-            })
-            .collect();
+        let mut engines = engine_usages(&self.buckets, readable);
         engines.sort_by(|a, b| {
             b.utilization_pct
                 .total_cmp(&a.utilization_pct)
@@ -774,6 +912,19 @@ impl GpuDetailQuery {
             temperature_c,
         })
     }
+}
+
+/// 每種引擎的使用率（未排序）。讀過的引擎現在沒有程式在用時是 0%：清單的行數才不會隨著程式開關跳動；
+/// 有實例卻讀不到的，以及整輪都讀不到時（`readable` 為 `false`），是未知而不列出。
+fn engine_usages(buckets: &[EngineBucket], readable: bool) -> Vec<GpuEngineUsage> {
+    let usage = |b: &EngineBucket| {
+        let value = b.value.or((readable && !b.unreadable).then_some(0.0))?;
+        Some(GpuEngineUsage {
+            kind: b.kind.clone(),
+            utilization_pct: pct_f32(value),
+        })
+    };
+    buckets.iter().filter_map(usage).collect()
 }
 
 /// 由細項整理出摘要：使用率為最忙的引擎（與工作管理員相同），視訊記憶體為整台電腦的用量。
@@ -1260,6 +1411,134 @@ mod tests {
         if let Some(old) = ago(600) {
             sampler.sampled_at = Some(old);
             assert!(sampler.sample().is_some_and(|s| s.top_cpu.is_empty()));
+        }
+    }
+
+    fn adapter(luid: u32, software: bool, dedicated_total: u64) -> GpuAdapterInfo {
+        GpuAdapterInfo {
+            name: format!("GPU {luid}"),
+            luid: LUID {
+                LowPart: luid,
+                HighPart: 0,
+            },
+            software,
+            dedicated_total,
+            shared_total: 1,
+        }
+    }
+
+    /// 遠端桌面與虛擬機器：列得出來的實體顯示卡沒有計數器，負載記在軟體顯示卡上。
+    #[test]
+    fn the_software_adapter_is_used_only_when_no_real_one_reports() {
+        let pick = |all: &[GpuAdapterInfo], busy: &[u32], current: Option<u32>, settled| {
+            let current = current.map(|low| LUID {
+                LowPart: low,
+                HighPart: 0,
+            });
+            // 每張都有記憶體用量：不能因此當成有負載
+            let reports = |l: LUID| {
+                if busy.contains(&l.LowPart) {
+                    Reports::Engines
+                } else {
+                    Reports::Memory
+                }
+            };
+            choose_adapter(all, reports, current, settled).map(|a| a.luid.LowPart)
+        };
+        let remote = [
+            adapter(1, true, 0),
+            adapter(2, false, 0),
+            adapter(3, false, 0),
+        ];
+        assert_eq!(pick(&remote, &[1], None, false), Some(1));
+        assert_eq!(pick(&remote, &[1], Some(1), false), Some(1));
+        // 有實體顯示卡回報：不看軟體顯示卡，專用記憶體大的優先
+        let real = [
+            adapter(1, true, 0),
+            adapter(2, false, 0),
+            adapter(3, false, 8),
+        ];
+        assert_eq!(pick(&real, &[1, 2, 3], None, false), Some(3));
+        assert_eq!(pick(&real, &[1, 2, 3], Some(1), false), Some(3));
+        // 漏掉一拍不換來換去，持續沒有才換
+        assert_eq!(pick(&real, &[1], Some(3), false), Some(3));
+        assert_eq!(pick(&real, &[], Some(1), false), Some(1));
+        assert_eq!(pick(&real, &[1], Some(3), true), Some(1));
+        // 獨立顯示卡閒置、內建顯示卡有負載：留在獨立顯示卡
+        assert_eq!(pick(&real, &[1, 2], Some(3), true), Some(3));
+        // 目前那張已經不在（遠端桌面中斷）：立刻換
+        assert_eq!(pick(&real[..2], &[2], Some(3), false), Some(2));
+        // 一樣大時不因列舉順序改變而更換
+        assert_eq!(pick(&remote, &[2, 3], Some(3), false), Some(3));
+        assert_eq!(pick(&remote, &[], None, false), Some(2));
+        assert_eq!(pick(&[], &[], None, false), None);
+    }
+
+    /// 用某種引擎的程式結束後那一行寫 0%，不會少一行而讓走勢圖跳動；讀不到的才不列出。
+    #[test]
+    fn an_idle_engine_stays_listed_and_an_unreadable_one_does_not() {
+        let bucket = |kind: &str, value, unreadable| EngineBucket {
+            kind: kind.to_string(),
+            nodes: Vec::new(),
+            value,
+            unreadable,
+        };
+        let list = |buckets: &[EngineBucket], readable| -> Vec<(String, f32)> {
+            engine_usages(buckets, readable)
+                .into_iter()
+                .map(|e| (e.kind, e.utilization_pct))
+                .collect()
+        };
+        let running = [
+            bucket("3D", Some(12.0), false),
+            bucket("VideoDecode", None, false),
+            bucket("Copy", None, true),
+        ];
+        assert_eq!(
+            list(&running, true),
+            [("3D".to_string(), 12.0), ("VideoDecode".to_string(), 0.0)]
+        );
+        let idle = [bucket("3D", None, true), bucket("Copy", None, false)];
+        assert_eq!(list(&idle, false), []);
+    }
+
+    /// 同一種有兩個引擎時看最忙的那個，同一個引擎才把各程式加起來；與工作管理員相同。
+    #[test]
+    fn engines_of_one_kind_are_not_added_together() {
+        let mut copy = EngineBucket {
+            kind: "Copy".to_string(),
+            nodes: Vec::new(),
+            value: None,
+            unreadable: false,
+        };
+        for (name, value) in [
+            ("pid_4_luid_0x0_0x1_phys_0_eng_1_engtype_Copy", 30.0),
+            ("pid_8_luid_0x0_0x1_phys_0_eng_1_engtype_Copy", 25.0),
+            ("pid_8_luid_0x0_0x1_phys_0_eng_12_engtype_Copy", 40.0),
+        ] {
+            copy.add(engine_node(name), value);
+        }
+        assert_eq!(copy.value, Some(55.0));
+    }
+
+    /// 真實的讀數：有任何一張顯示卡回報負載時，就讀得到使用率。
+    #[test]
+    fn a_reporting_adapter_is_never_left_out() {
+        let Some(mut query) = GpuDetailQuery::open() else {
+            return;
+        };
+        let detail = query.sample();
+        let names = query.instance_names(Some(query.engines));
+        let busy = |a: &GpuAdapterInfo| {
+            let key = luid_instance_key(a.luid);
+            names.iter().any(|n| instance_matches_luid(n, Some(&key)))
+        };
+        let adapters = list_adapters();
+        let chosen = query.adapter.as_ref().and_then(|(_, a)| a.as_ref());
+        if adapters.iter().any(busy) {
+            assert!(detail.is_some());
+            let real_busy = adapters.iter().any(|a| !a.software && busy(a));
+            assert!(chosen.is_some_and(|a| busy(a) || (real_busy && !a.software)));
         }
     }
 

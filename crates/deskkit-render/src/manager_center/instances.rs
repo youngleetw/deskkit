@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{WidgetManifest, WidgetSize};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -246,7 +247,7 @@ pub fn row_labels(
                 let entry = widgets.get(*w)?;
                 Some((*w, (row_name(entry), entry.selected_size)))
             }
-            gallery::SidebarRow::Category(_) => None,
+            gallery::SidebarRow::Category(_) | gallery::SidebarRow::Content(_) => None,
         })
         .unzip();
     let tags = row_tags(&rows);
@@ -381,25 +382,35 @@ pub unsafe fn paint_row_tip(
         bottom: top + height,
     };
     // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe { paint_tip_bubble(page.ctx, page.gpu, page.colors, &text, bounds) }
+}
+
+/// 浮出說明的外框與文字。
+pub unsafe fn paint_tip_bubble(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    colors: &ManagerColors,
+    text: &str,
+    bounds: D2D_RECT_F,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let bubble = D2D1_ROUNDED_RECT {
             rect: bounds,
             radiusX: 7.0,
             radiusY: 7.0,
         };
-        let colors = page.colors;
-        page.ctx
-            .FillRoundedRectangle(&raw const bubble, &solid(page.ctx, colors.window_bg)?);
+        ctx.FillRoundedRectangle(&raw const bubble, &solid(ctx, colors.window_bg)?);
         let edge = if colors.high_contrast {
             colors.text_primary
         } else {
             colors.hairline
         };
-        stroke_inset_rounded(page.ctx, bounds, 7.0, edge, 1.0)?;
+        stroke_inset_rounded(ctx, bounds, 7.0, edge, 1.0)?;
         draw_ui_paragraph_top(
-            page.ctx,
-            dwrite,
-            &text,
+            ctx,
+            &gpu.dwrite_factory,
+            text,
             12.0,
             D2D_RECT_F {
                 left: bounds.left + 10.0,
@@ -891,7 +902,7 @@ impl WindowRuntime<'_, '_> {
         let add = ManagerInstanceAdd {
             package: entry.manifest.widget.id.clone(),
             size: entry.selected_size,
-            mode: None,
+            look: WidgetLook::default(),
             copy_of: Some(entry.instance_key.clone()),
         };
         if let Some(key) = self.request_instance(&source, add) {
@@ -936,7 +947,7 @@ impl WindowRuntime<'_, '_> {
             .iter()
             .filter_map(|(row, _)| match row {
                 gallery::SidebarRow::Widget(i) => Some(*i),
-                gallery::SidebarRow::Category(_) => None,
+                gallery::SidebarRow::Category(_) | gallery::SidebarRow::Content(_) => None,
             })
             .collect();
         let at = rows.iter().position(|&i| i == w)?;
@@ -1088,14 +1099,18 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
+    #[allow(clippy::panic)]
     fn page_of_a_widget_not_on_the_desktop_highlights_its_category() {
-        use super::super::gallery_paint::highlighted_category;
+        use super::super::gallery::SidebarRow;
+        use super::super::gallery_paint::highlighted_row;
         let input = desktop_input();
         // 第 4 個不在桌面上：側邊欄改列「小工具庫」並標出它的類別
         let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB + 3);
         a11y::refresh(&mut ui);
         assert_eq!(ui.sidebar_view, SidebarView::Library);
-        let category = highlighted_category(&ui).expect("category");
+        let Some(SidebarRow::Category(category)) = highlighted_row(&ui) else {
+            panic!("category");
+        };
         assert_ne!(category, crate::manager_center::ia::SHELF_CATEGORY_ALL);
         let selected = |ui: &ManagerUiState| {
             ui.a11y_items
@@ -1119,7 +1134,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             selected(&ui),
             [Some(HitId::NavTab(MANAGER_FIRST_WIDGET_TAB + 3))]
         );
-        assert_eq!(highlighted_category(&ui), None);
+        assert_eq!(highlighted_row(&ui), None);
         // 一開始就在桌面上的：維持「桌面中」
         let ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
         assert_eq!(ui.sidebar_view, SidebarView::OnDesktop);
@@ -1134,7 +1149,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let requests = super::super::manager_thumbnail_requests(&input, 1.0);
         let asked: Vec<&str> = requests
             .iter()
-            .filter(|r| r.mode.is_none() && r.size == size)
+            .filter(|r| r.shown == WidgetLook::default() && r.size == size)
             .map(|r| r.config_values["mode"].as_str())
             .collect();
         assert_eq!(asked, ["cpu", "cpu", "memory", "cpu"]);
@@ -1145,7 +1160,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 .map(|r| super::super::ManagerPreviewThumbnail {
                     widget_id: r.widget_id.clone(),
                     size: r.size,
-                    mode: r.mode.clone(),
+                    shown: r.shown.clone(),
                     result: Err(r.config_values["mode"].clone()),
                 })
                 .collect(),
@@ -1154,7 +1169,8 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
         super::super::store_preview_thumbnails(&mut ui, &overlay);
         for (w, mode) in ["cpu", "cpu", "memory", "cpu"].into_iter().enumerate() {
-            let key = super::super::gallery_paint::thumb_key(&ui, w, size, None).expect("key");
+            let key = super::super::gallery_paint::thumb_key(&ui, w, size, &WidgetLook::default())
+                .expect("key");
             assert!(
                 matches!(ui.thumbs.lookup(&key), gallery::ThumbLookup::Exact(gallery::ThumbState::Failed(m)) if m == mode),
                 "{w}"

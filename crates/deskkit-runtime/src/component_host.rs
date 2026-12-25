@@ -12,12 +12,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use deskkit_common::media_timeline::{self, MediaTimeline};
 use deskkit_common::notify_policy::NOTIFY_EVENTS_CONFIG_KEY;
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
     AlignMode, BatteryPartKind, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, Hue, JustifyMode,
     MaskedTelemetryBatch, PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps,
-    ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceKind,
+    ThemeMode, WidgetConfigField, WidgetManifest, WidgetSize, WirelessDeviceKind,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
@@ -140,6 +141,8 @@ pub struct QueuedHostAction {
 
 /// 每次回呼最多排隊的宿主動作數。
 const MAX_PENDING_ACTIONS: usize = 8;
+/// 重建後只補送這麼久以內的遙測（與小工具判定「真的沒有資料」的時間相同）。
+const TELEMETRY_REPLAY_MAX_AGE: Duration = Duration::from_secs(5);
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的外部連結數。
 pub(crate) const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的剪貼簿寫入數（含會寫入剪貼簿的宿主動作）。
@@ -1193,7 +1196,9 @@ impl WasmComponentHost {
             epoch_gate: Arc::clone(&self.epoch_gate),
             poisoned: false,
             last_config: None,
+            last_telemetry: None,
             host_state: None,
+            media_timeline: None,
             config_generation: next_config_generation(),
             limits: self.limits,
             breaker,
@@ -1308,8 +1313,12 @@ pub struct SandboxedComponentWidget {
     poisoned: bool,
     /// 最近一次 `on-init` / `on-config-changed` 的設定字串（重建時重跑 `on-init` 用）
     last_config: Option<String>,
+    /// 最近一次成功送達的遙測（已依權限遮罩）：重建後補送，卡片才不會空一拍
+    last_telemetry: Option<(Instant, MaskedTelemetryBatch, PerformanceBatch)>,
     /// 宿主附加在設定字串末尾的狀態行（`鍵=值`），不會存進設定檔；重建實例時一併重送
     host_state: Option<String>,
+    /// 這個實例最近收到的 [`media_timeline::STATE_KEY`]；重建後重送
+    media_timeline: Option<String>,
     /// 設定世代：建立與每次 `on-init` / `on-config-changed` 時取得行程內唯一的新值，宿主據此
     /// 判斷設定是否改變，不必每一輪重新比對設定內容
     config_generation: u64,
@@ -1616,13 +1625,39 @@ impl SandboxedComponentWidget {
                     .map_err(RuntimeError::WasmEngine)?;
             }
         }
+        self.replay_telemetry(&mut store, &bindings)?;
         self.store = store;
         self.bindings = bindings;
         self.poisoned = false;
+        self.media_timeline = None;
         tracing::info!(
             widget_id = %self.manifest.widget.id,
             "小工具於 WASM 陷阱後已在新的沙盒實例中重建"
         );
+        Ok(())
+    }
+
+    /// 把重建前最近的遙測送給新的實例；太久以前的不送，免得把舊數字當成現在的。
+    fn replay_telemetry(
+        &mut self,
+        store: &mut Store<ComponentStoreState>,
+        bindings: &wit_host::Widget,
+    ) -> Result<(), RuntimeError> {
+        // 先取出：若這一批本身就會造成陷阱，下一次重建不再送
+        let Some((at, batch, performance)) = self.last_telemetry.take() else {
+            return Ok(());
+        };
+        if self.now().saturating_duration_since(at) >= TELEMETRY_REPLAY_MAX_AGE {
+            return Ok(());
+        }
+        store
+            .set_fuel(self.limits.max_fuel_per_call)
+            .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
+        store.set_epoch_deadline(self.limits.max_epoch_ticks);
+        bindings
+            .call_on_telemetry(store, &to_wit_batch(&batch, &performance))
+            .map_err(|e| classify_component_error(&e))?;
+        self.last_telemetry = Some((at, batch, performance));
         Ok(())
     }
 
@@ -1707,6 +1742,7 @@ impl SandboxedComponentWidget {
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
+        self.media_timeline = None;
         self.config_generation = next_config_generation();
         let epoch = self.prepare_call_with(false, CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
@@ -1761,14 +1797,41 @@ impl SandboxedComponentWidget {
         full_batch: &MaskedTelemetryBatch,
         full_performance: &PerformanceBatch,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        let epoch = self.prepare_call(CallKind::Frequent)?;
         let masked = full_batch.mask_for_manifest(&self.manifest);
+        self.push_media_timeline(masked.media_timeline)?;
+        let epoch = self.prepare_call(CallKind::Frequent)?;
         let masked_performance = full_performance.mask_for_manifest(&self.manifest);
         let wit_batch = to_wit_batch(&masked, &masked_performance);
         let started = Instant::now();
         let res = self.bindings.call_on_telemetry(&mut self.store, &wit_batch);
         drop(epoch);
-        self.finish_call(CallKind::Frequent, started, res)
+        let done = self.finish_call(CallKind::Frequent, started, res)?;
+        self.last_telemetry = Some((self.now(), masked, masked_performance));
+        Ok(done)
+    }
+
+    /// 播放位置的時間軸改變時，先於遙測以 [`media_timeline::STATE_KEY`] 單獨送出這一行設定；
+    /// 只給宣告了這個設定鍵的小工具，其他小工具照舊只收到遙測裡的秒數。
+    fn push_media_timeline(&mut self, timeline: Option<MediaTimeline>) -> Result<(), RuntimeError> {
+        let declared = |f: &WidgetConfigField| f.key.trim() == media_timeline::STATE_KEY;
+        if !self.manifest.has_telemetry_permission("media.now_playing")
+            || !self.manifest.config.iter().any(declared)
+        {
+            return Ok(());
+        }
+        let wire = timeline.map_or_else(|| media_timeline::NONE.to_string(), |t| t.to_wire());
+        if self.media_timeline.as_ref() == Some(&wire) {
+            return Ok(());
+        }
+        let epoch = self.prepare_call(CallKind::Occasional)?;
+        let line = format!("{} = {wire}", media_timeline::STATE_KEY);
+        let started = Instant::now();
+        let res = self.bindings.call_on_config_changed(&mut self.store, &line);
+        drop(epoch);
+        let (inner, _) = self.finish_call(CallKind::Occasional, started, res)?;
+        inner.map_err(RuntimeError::WasmEngine)?;
+        self.media_timeline = Some(wire);
+        Ok(())
     }
 
     /// 觸發小工具預約喚醒 `on-wakeup(timestamp-ms)`。

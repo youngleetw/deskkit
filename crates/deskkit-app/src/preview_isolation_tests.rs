@@ -216,14 +216,16 @@ fn nothing_a_preview_asks_for_is_carried_out_or_reaches_the_desktop() {
     assert!(on_disk.keys().any(|path| path.ends_with("kv.json")));
 
     // 示意內容：每次送入最多收下兩批要求，重複到清單走過好幾輪
-    let mut sample = LiveInstance::load(&host, &pkg, String::new(), true, &defaults).expect("load");
+    let mut sample =
+        LiveInstance::load(&host, &pkg, (String::new(), None), true, &defaults).expect("load");
     for round in 0..12 {
         sample.content = Content::Sample(None);
         sample.show_sample(&pkg.manifest, &BTreeMap::new(), 1_800_000_000_000 + round);
         assert_eq!(drain(&mut sample.sandbox), Vec::<String>::new(), "{round}");
     }
     // 使用真實資料的預覽
-    let mut real = LiveInstance::load(&host, &pkg, String::new(), false, &defaults).expect("load");
+    let mut real =
+        LiveInstance::load(&host, &pkg, (String::new(), None), false, &defaults).expect("load");
     for round in 0..12 {
         let config = PreviewConfig {
             values: BTreeMap::from([("round".to_string(), round.to_string())]),
