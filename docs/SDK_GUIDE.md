@@ -807,10 +807,11 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 | :--- | :--- | :--- |
 | 記憶體 | 8 MiB | 該次呼叫失敗 |
 | 單次呼叫的運算量 | 200 萬步（fuel） | 該次呼叫中止 |
-| 單次呼叫的時間：`on_render`、`on_telemetry`、`on_wakeup`、`on_suspend`／`on_resume` | 約 100–200 ms（牆鐘保底，時鐘每 100 ms 一跳、2 跳） | 該次呼叫中止 |
-| 單次呼叫的時間：`on_init`、`on_config_changed`、`on_action` | 約 1 秒（10 跳） | 該次呼叫中止 |
-| 成功但太慢的呼叫：`on_render` 等常態呼叫 | 50 ms | 回傳結果照用，但記一次失敗 |
-| 成功但太慢的呼叫：`on_init` 等偶發呼叫 | 500 ms | 回傳結果照用，但記一次失敗 |
+| 單次呼叫的時間：`on_render`、`on_telemetry`、`on_wakeup`、`on_suspend`／`on_resume` | 約 100–200 ms（時鐘每 100 ms 一跳、2 跳）；到時自己用掉的處理器時間還不到 50 ms 就延長，最久約 1 秒 | 該次呼叫中止；因延長到底而中止的不算失敗 |
+| 單次呼叫的時間：`on_init`、`on_config_changed`、`on_action` | 約 1 秒（10 跳）；到時處理器時間還不到 500 ms 就延長，最久約 1.8 秒 | 同上 |
+| 在回呼裡睡眠（`std::thread::sleep` 等） | 不允許 | 該次呼叫中止；要在之後醒來請用 `host_request_wakeup` |
+| 成功但太慢的呼叫：`on_render` 等常態呼叫 | 50 ms 處理器時間 | 回傳結果照用，但記一次失敗 |
+| 成功但太慢的呼叫：`on_init` 等偶發呼叫 | 500 ms 處理器時間 | 回傳結果照用，但記一次失敗 |
 | `on_render` 回傳的節點數 | 512 | 整次輸出作廢並記一次失敗（不會截斷） |
 | `on_render` 回傳的文字總量 | 64 KiB | 同上 |
 | `on_render` 單一字串（文字、圖示、顏色） | 4 KiB | 同上 |
