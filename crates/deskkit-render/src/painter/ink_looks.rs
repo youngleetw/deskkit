@@ -487,10 +487,12 @@ fn decide(
         })
         .collect();
     // 還是看不清楚的次要文字換成上一層的濃度
-    let mut quiet: Vec<Quiet> = primitives
+    let mut quiet: Vec<Quiet> = drawn
         .iter()
         .enumerate()
-        .filter_map(|(at, p)| quiet_text(p).map(|(level, size)| (at, level, size)))
+        .filter_map(|(item, &at)| {
+            quiet_text(&primitives[at]).map(|(level, size)| (item, level, size))
+        })
         .chain(captions.iter().map(|(_, item)| (*item, 1, 0.0)))
         .map(|(item, level, size)| {
             let area = items[item].0;
@@ -747,6 +749,8 @@ mod tests {
                     let line = row("名稱", "12:30");
                     if clickable { line.clickable("a") } else { line }
                 })
+                // 次要文字排在點擊範圍後面：編號不能錯開
+                .chain([UiNode::caption("還有 5 項", 12.0, false)])
                 .collect(),
         };
         let run = |clickable: bool| {
