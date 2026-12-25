@@ -68,6 +68,15 @@ fn whole_secs(ms: u64) -> u32 {
 }
 
 impl NowPlayingMode {
+    /// 卡片是否正在顯示另一個模式：那時照樣記住位置，但不每秒醒來。
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden && !hidden {
+            // 還沒畫過，先當作看得到進度
+            self.timeline_drawn.set(true);
+        }
+        self.hidden = hidden;
+    }
+
     /// 宿主送來的時間軸；空字串是設定的預設值，不代表任何狀態。
     pub(super) fn apply_timeline(&mut self, raw: &str) {
         if raw.is_empty() {
@@ -248,6 +257,9 @@ impl NowPlayingMode {
     /// 下一次需要醒來的時間：看得到進度而且正在播放時是下一秒，否則不需要。
     pub(super) fn next_tick(&self, now_ms: u64) -> u64 {
         let idle = now_ms.saturating_add(IDLE_WAKE_MS);
+        if self.hidden {
+            return idle;
+        }
         match self.scrub {
             Scrub::Dragging(_) => return idle,
             Scrub::Released { until, .. } => {
