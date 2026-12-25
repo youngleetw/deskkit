@@ -149,7 +149,7 @@ impl LauncherWidget {
             out.push(space(4.0));
         }
         for slot in shown.iter().skip(4) {
-            out.push(self.item_row(slot, 20, 27.0));
+            out.push(Self::item_row(slot, 20, 27.0));
         }
         out.push(UiNode::Spacer);
         out.extend(self.poster_foot(7));
@@ -381,7 +381,7 @@ impl LauncherWidget {
                 let mut cells: Vec<UiNode> = line
                     .iter()
                     .map(|slot| {
-                        column(0.0, vec![self.item_row(slot, 28, 40.0)]).with_flex_share(1.0)
+                        column(0.0, vec![Self::item_row(slot, 28, 40.0)]).with_flex_share(1.0)
                     })
                     .collect();
                 while cells.len() < columns {

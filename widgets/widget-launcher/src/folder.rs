@@ -330,7 +330,7 @@ impl LauncherWidget {
                     ],
                 ),
                 space(8.0),
-                self.icon_grid(slots.into_iter(), look.columns, look.side, look.gap, false),
+                Self::icon_grid(slots.into_iter(), look.columns, look.side, look.gap, false),
                 space(blank),
                 UiNode::Button {
                     action_id: format!("{GROUP_ACTION_PREFIX}{at}"),
@@ -344,7 +344,7 @@ impl LauncherWidget {
     /// 收合時的縮圖格：最前面的幾個圖示，不寫名稱。
     fn tray(&self, columns: u8, rows: u8, side: u8, gap: f32, padding: f32) -> UiNode {
         let shown = usize::from(columns) * usize::from(rows);
-        let grid = self.icon_grid(self.slots.iter().take(shown), columns, side, gap, false);
+        let grid = Self::icon_grid(self.slots.iter().take(shown), columns, side, gap, false);
         tray_of(padding, vec![grid])
     }
 
@@ -389,7 +389,7 @@ impl LauncherWidget {
                 let all: Vec<&Slot> = self.slots.iter().collect();
                 let (shown, foot) = self.footed(&all, 7);
                 let mut out = vec![open_head(self.folder_name())];
-                out.extend(shown.iter().map(|slot| self.item_row(slot, 24, 34.0)));
+                out.extend(shown.iter().map(|slot| Self::item_row(slot, 24, 34.0)));
                 out.extend([UiNode::Spacer, foot]);
                 out
             }
@@ -411,7 +411,7 @@ impl LauncherWidget {
         vec![
             open_head(name),
             space(4.0),
-            self.icon_grid(shown.into_iter(), columns, side, gap, true),
+            Self::icon_grid(shown.into_iter(), columns, side, gap, true),
             UiNode::Spacer,
             foot,
         ]
@@ -482,7 +482,6 @@ impl LauncherWidget {
     }
 
     fn icon_grid<'a>(
-        &self,
         slots: impl Iterator<Item = &'a Slot>,
         columns: u8,
         side: u8,
@@ -517,7 +516,7 @@ impl LauncherWidget {
     }
 
     /// 清單的一列：圖示、名稱，整列可以點。
-    pub(crate) fn item_row(&self, slot: &Slot, side: u8, height: f32) -> UiNode {
+    pub(crate) fn item_row(slot: &Slot, side: u8, height: f32) -> UiNode {
         let mut cells: Vec<UiNode> = Self::folder_tiles(&[slot], side, false)
             .into_iter()
             .map(|tile| tile.with_width(f32::from(side)))

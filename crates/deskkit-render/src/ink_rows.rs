@@ -262,33 +262,46 @@ pub(crate) fn stacked(lines: &[(usize, Box4)]) -> Vec<(usize, usize)> {
     out.into_iter().map(|(_, a, b)| (a, b)).collect()
 }
 
-/// 依序把 `pairs` 的兩群併成一塊。`needs` 是每一群裡有沒有只能用白字、只能用深墨字的部分；
-/// 併起來會兩種都有的不併，否則一定有一部分看不見。
-pub(crate) fn unite(
-    groups: Vec<Vec<usize>>,
-    pairs: &[(usize, usize)],
-    mut needs: Vec<[bool; 2]>,
-) -> Vec<Vec<usize>> {
-    let mut of: Vec<usize> = (0..groups.len()).collect();
+/// 把 `pairs` 連在一起的列（共 `count` 列）歸成一塊；傳回兩列以上的塊。
+pub(crate) fn unite(count: usize, pairs: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut of: Vec<usize> = (0..count).collect();
     for &(a, b) in pairs {
-        let (a, b) = (of[a].min(of[b]), of[a].max(of[b]));
-        let both = [needs[a][0] || needs[b][0], needs[a][1] || needs[b][1]];
-        if a == b || both == [true; 2] {
-            continue;
-        }
-        needs[a] = both;
+        let (to, from) = (of[a].min(of[b]), of[a].max(of[b]));
         for slot in &mut of {
-            if *slot == b {
-                *slot = a;
+            if *slot == from {
+                *slot = to;
             }
         }
     }
-    let mut out = vec![Vec::new(); groups.len()];
-    for (group, to) in groups.into_iter().zip(of) {
-        out[to].extend(group);
+    let mut out = vec![Vec::new(); count];
+    for (row, to) in of.into_iter().enumerate() {
+        out[to].push(row);
     }
-    out.retain(|group: &Vec<usize>| !group.is_empty());
+    out.retain(|block: &Vec<usize>| block.len() > 1);
     out
+}
+
+/// 同一塊裡字色不同時改成一致：要換色的每一列換過去都不能比原本難讀（`no_worse(列, 深墨字)`），
+/// 做不到就維持分開。兩種都可以時用卡片的字色。
+pub(crate) fn agree(
+    inks: &mut [bool],
+    block: &[usize],
+    card: bool,
+    no_worse: &dyn Fn(usize, bool) -> bool,
+) {
+    if block.windows(2).all(|two| inks[two[0]] == inks[two[1]]) {
+        return;
+    }
+    let fits = |ink: &bool| {
+        block
+            .iter()
+            .all(|row| inks[*row] == *ink || no_worse(*row, *ink))
+    };
+    if let Some(ink) = [card, !card].into_iter().find(fits) {
+        for row in block {
+            inks[*row] = ink;
+        }
+    }
 }
 
 /// 同一行的牽制依距離減弱。
@@ -581,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn stacked_lines_are_one_block_unless_they_need_opposite_inks() {
+    fn stacked_lines_are_one_block() {
         let lines = [
             (0, at(10.0, 10.0, 90.0, 24.0)),
             (1, at(10.0, 36.0, 60.0, 17.0)),
@@ -591,17 +604,22 @@ mod tests {
         ];
         let pairs = stacked(&lines);
         assert_eq!(pairs, [(0, 1)]);
-        let groups = || (0..4).map(|i| vec![i]).collect::<Vec<_>>();
-        let free = vec![[false; 2]; 4];
-        assert_eq!(
-            unite(groups(), &pairs, free.clone()),
-            [vec![0, 1], vec![2], vec![3]]
-        );
-        let mut needs = free;
-        needs[0] = [true, false];
-        assert_eq!(unite(groups(), &pairs, needs.clone()).len(), 3);
-        needs[1] = [false, true];
-        assert_eq!(unite(groups(), &pairs, needs).len(), 4);
+        assert_eq!(unite(4, &pairs), [vec![0, 1]]);
+        assert_eq!(unite(4, &[(2, 3), (1, 2)]), [vec![1, 2, 3]]);
+    }
+
+    #[test]
+    fn a_block_shares_one_ink_only_when_nothing_gets_harder_to_read() {
+        let mut inks = [false, true, true];
+        // 第一列換成深墨字會變差、第二列換成白字也會變差：維持分開
+        agree(&mut inks, &[0, 1], false, &|_, _| false);
+        assert_eq!(inks, [false, true, true]);
+        // 只有換成深墨字不會變差
+        agree(&mut inks, &[0, 1], false, &|_, dark| dark);
+        assert_eq!(inks, [true, true, true]);
+        inks[0] = false;
+        agree(&mut inks, &[0, 1, 2], false, &|_, _| true);
+        assert_eq!(inks, [false; 3]);
     }
 
     /// 清單由亮處往下進入暗處：上半深字、下半白字，中間只換一次。

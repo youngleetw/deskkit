@@ -306,8 +306,8 @@ mod tests {
         );
         assert_eq!(window(&lines, at(0)), "-1;a\u{1f}b\u{1f}c");
         assert_eq!(window(&lines, at(2_500)), "1;a\u{1f}b\u{1f}c");
-        let many: String = (0..30).map(|i| format!("[00:{i:02}.00]{i}\n")).collect();
-        let many = parse(&many);
+        let many: Vec<String> = (0..30).map(|i| format!("[00:{i:02}.00]{i}")).collect();
+        let many = parse(&many.join("\n"));
         let shown = window(&many, Some(20));
         assert!(shown.starts_with("4;16\u{1f}17"), "{shown}");
         assert!(shown.ends_with("\u{1f}29"), "{shown}");
@@ -350,6 +350,7 @@ mod tests {
 
     #[test]
     fn network_folders_are_never_opened() {
-        assert!(find(Path::new(r"\\203.0.113.5\share"), "a", "b").is_empty());
+        let shared = find(Path::new(r"\\203.0.113.5\share"), "a", "b");
+        assert_eq!(shared.len(), 0);
     }
 }

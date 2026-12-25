@@ -478,7 +478,7 @@ fn the_live_styles_can_change_the_position() {
             assert!(w.on_init(&format!("display_style = {style}")).is_ok());
             assert!(feed(&mut w, "Midnight City", line(98_400, AT), AT));
             let seek = flat(&w, *size).iter().any(|node| {
-                matches!(&node.kind, FlatNodeKind::Slider { action_id, .. } if action_id == playhead::SEEK)
+                matches!(&node.kind, FlatNodeKind::Slider { action_id, .. } if action_id == super::playhead::SEEK)
             });
             assert!(seek, "{style} {size:?}");
             let next = w.next_tick(AT);

@@ -315,7 +315,7 @@ impl Host {
         self.watch_cover(live);
 
         let still = system_prefs::reduce_motion() || system_prefs::plain_motion();
-        let (spin, listen) = moving(vinyl, spectrum, live.playing, still);
+        let (spin, listen) = moving([vinyl, spectrum], live.playing && !still);
         let turned = spin && due(self.turned_at, TURN_TIME, now);
         if turned {
             self.turn = (self.turn + TURN).fract();
@@ -544,8 +544,7 @@ impl Host {
 }
 
 /// 唱片要不要轉、要不要讀聲音畫頻譜：看不見、沒在播放、省電模式或使用者關閉動畫時都停下來。
-const fn moving(vinyl: bool, spectrum: bool, playing: bool, still: bool) -> (bool, bool) {
-    let run = playing && !still;
+const fn moving([vinyl, spectrum]: [bool; 2], run: bool) -> (bool, bool) {
     (vinyl && run, spectrum && run)
 }
 
@@ -617,10 +616,9 @@ mod tests {
 
     #[test]
     fn nothing_moves_when_hidden_paused_or_saving_power() {
-        assert_eq!(moving(true, true, true, false), (true, true));
-        assert_eq!(moving(false, false, true, false), (false, false));
-        assert_eq!(moving(true, true, false, false), (false, false));
-        assert_eq!(moving(true, true, true, true), (false, false));
+        assert_eq!(moving([true, true], true), (true, true));
+        assert_eq!(moving([false, false], true), (false, false));
+        assert_eq!(moving([true, true], false), (false, false));
     }
 
     #[test]

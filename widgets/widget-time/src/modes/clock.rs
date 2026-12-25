@@ -281,7 +281,6 @@ impl Clock {
             return face.large();
         }
         match self.style {
-            Style::Classic => face.classic(),
             Style::WorldClock => face.world(),
             Style::MinimalGiant => face.giant(),
             Style::EditorialLunar => face.editorial(),
