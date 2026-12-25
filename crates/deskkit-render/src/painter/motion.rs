@@ -665,6 +665,175 @@ mod tests {
         }
     }
 
+    /// 純色與左右各半的桌布。
+    fn wallpapers(gpu: &SharedGpuDevice) -> Vec<(&'static str, WallpaperBlurCache)> {
+        let (width, height) = (320_u32, 180_u32);
+        let mut made = Vec::new();
+        for (name, left, right) in [
+            ("淺色", 236_u8, 236_u8),
+            ("深色", 18, 18),
+            ("深淺各半", 14, 242),
+        ] {
+            let mut frame = OffscreenFrame {
+                width_px: width,
+                height_px: height,
+                bgra_pixels: Vec::new(),
+            };
+            for _ in 0..height {
+                for x in 0..width {
+                    let shade = if x < width / 2 { left } else { right };
+                    frame.bgra_pixels.extend([shade, shade, shade, 255]);
+                }
+            }
+            let file = std::env::temp_dir().join(format!(
+                "deskkit-ink-{}-{left}-{right}.png",
+                std::process::id()
+            ));
+            frame.save_png(&file).expect("png");
+            let built = WallpaperBlurCache::build_from_file(gpu, file.clone(), 1280, 720, 28.0);
+            let _ = std::fs::remove_file(&file);
+            made.push((name, built.expect("wallpaper")));
+        }
+        made
+    }
+
+    /// 每一種玻璃刻度、桌布與內容，不論整張、分開或局部畫，任何一格的文字都與整張重畫相同。
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn no_text_goes_missing_at_any_glass_strength() {
+        type Scene = fn(u32) -> UiNode;
+        #[allow(clippy::cast_precision_loss)]
+        fn ring(label: &str, value: u32) -> UiNode {
+            UiNode::RingGauge {
+                label: label.to_string(),
+                ratio: value as f32 / 100.0,
+                value_text: format!("{value}%"),
+                color: SemanticColor::Accent,
+            }
+        }
+        let scenes: [(&str, Scene); 4] = [
+            ("圓環", |v| ring("", v)),
+            ("大數字", |v| UiNode::VStack {
+                gap: 4.0,
+                padding: 14.0,
+                children: vec![
+                    UiNode::text("處理器", 12.0, false),
+                    UiNode::text(format!("{v}%"), 30.0, true),
+                ],
+            }),
+            ("數值列", |v| UiNode::VStack {
+                gap: 6.0,
+                padding: 14.0,
+                children: vec![
+                    UiNode::HStack {
+                        gap: 8.0,
+                        padding: 0.0,
+                        children: vec![
+                            UiNode::text("使用中", 13.0, false),
+                            UiNode::text(format!("{v}.4 GB"), 18.0, true),
+                        ],
+                    },
+                    #[allow(clippy::cast_precision_loss)]
+                    UiNode::ProgressBar {
+                        label: "記憶體".to_string(),
+                        ratio: v as f32 / 100.0,
+                        value_text: format!("{v}%"),
+                        color: SemanticColor::Accent,
+                    },
+                ],
+            }),
+            ("圓環與標籤", |v| UiNode::HStack {
+                gap: 8.0,
+                padding: 10.0,
+                children: vec![ring("處理器", v), ring("記憶體", 100 - v)],
+            }),
+        ];
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpapers = wallpapers(&gpu);
+        let mut failures = Vec::new();
+        for glass_pct in [0, 9, 13, 19, 20, 47, 79, 80] {
+            // 透明卡片動畫中，旁邊文字的陰影留在底圖上，途中只是近似
+            let near = |how: &str| {
+                if glass_pct < 20 && how.starts_with("動畫") {
+                    14
+                } else {
+                    2
+                }
+            };
+            for (behind, wallpaper) in &wallpapers {
+                for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                    for (name, scene) in scenes {
+                        let mut resources = PaintResourceCache::new(&gpu);
+                        let (mut card, mut whole) =
+                            (BenchSurface::scribbling(), BenchSurface::default());
+                        let mut last: Vec<deskkit_common::FlatUiNode> = Vec::new();
+                        // (數值, 怎麼畫)：減少動態效果時每次都直接落在新值，與「局部」相同
+                        for (at, (value, how)) in [
+                            (41, "整張"),
+                            (47, "動畫第一格"),
+                            (58, "動畫中"),
+                            (58, "停下"),
+                            (9, "局部（減少動態效果）"),
+                            (77, "動畫第一格"),
+                            (12, "動畫中斷後局部"),
+                            (12, "整張"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let nodes = scene(value).to_flat_nodes();
+                            let pairs = nodes.iter().zip(&last).enumerate();
+                            let changed: Vec<usize> = pairs
+                                .filter(|(_, (a, b))| a.kind != b.kind)
+                                .map(|(at, _)| at)
+                                .collect();
+                            let moving: &[usize] =
+                                if how.starts_with("動畫") && !how.ends_with("局部") {
+                                    &changed
+                                } else {
+                                    &[]
+                                };
+                            let mut packet = RenderPacket::from_tree(
+                                300.0,
+                                150.0,
+                                1.25,
+                                theme,
+                                (490, 200),
+                                &UiNode::text("", 11.0, false),
+                            );
+                            packet.nodes = nodes.clone().into();
+                            packet.outset_dip = 12.0;
+                            packet.tone.glass_pct = glass_pct;
+                            if at == 7 {
+                                card.forget();
+                            }
+                            card.draw_frame(&gpu, &mut resources, &packet, Some(wallpaper), moving)
+                                .expect("card");
+                            whole.forget();
+                            whole
+                                .draw_frame(&gpu, &mut resources, &packet, Some(wallpaper), &[])
+                                .expect("whole");
+                            let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
+                            let worst = differs(&pixels(&card), &pixels(&whole));
+                            if worst > near(how) {
+                                failures.push(format!(
+                                    "玻璃 {glass_pct} {behind} {theme:?} {name} {how}：差 {worst}"
+                                ));
+                            }
+                            last = nodes;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} 格不同：\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn a_counting_number_moves_with_the_chart_and_settles_exactly() {
         for (glass, near) in [(80, 0), (0, 12)] {
