@@ -565,7 +565,7 @@ type = "choice"                       # bool / choice / text / number
 default = "bars"
 presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text / list / folder），見下方說明
 tier = "basic"                        # 選填：advanced 收在「進階設定」；internal 不在設定頁顯示（小工具自己維護的狀態）
-host_only = false                     # 選填：true 表示只有宿主使用（例如資料夾路徑），不會送給小工具
+host_only = false                     # 選填：true 表示只有宿主使用（例如資料夾路徑），不會送給小工具，也不隨版面檔匯出或匯入
 [[config.options]]                    # 只有 choice 需要
 value = "bars"
 label = "進度條"
@@ -640,7 +640,8 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **資料夾（`presentation = "folder"`）**：設定頁顯示路徑與「選擇資料夾…」。只能用在 `type = "text"`，而且必須同時寫
-`host_only = true`：小工具不會收到路徑，由宿主讀取內容。DeskKit、Windows 與程式安裝資料夾不能選。
+`host_only = true`：小工具不會收到路徑，由宿主讀取內容。DeskKit、Windows 與程式安裝資料夾、
+以及 `\\伺服器\共用` 這類網路位置不能選（連線成磁碟機代號後可以）。只在雲端的檔案會略過，不會觸發下載。
 
 **照片**：`photo:<格>:fill` 或 `photo:<格>:<左>,<上>,<寬>,<高>`（DIP，格為 0–2）的 `Image` 由宿主畫上目前的照片，後面加 `:shade`
 會依亮度壓暗上緣讓文字清楚，加 `:probe` 只告訴宿主格子大小。宿主以設定鍵 `album_state` 送回

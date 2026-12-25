@@ -1984,7 +1984,7 @@ unsafe fn draw_part(
                                 let state = button_visual_state(&packet.button_states, action_id);
                                 let hover = packet.card_hover;
                                 photo_paint::draw_key(
-                                    target, gpu, resources, &palette, primitive, y, state, hover,
+                                    target, gpu, resources, &palette, primitive, state, hover,
                                 )?;
                                 continue;
                             }

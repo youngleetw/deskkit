@@ -1,6 +1,7 @@
 //! 七種尺寸的版面：照片格、日期、播放鍵，以及沒有照片時的說明。
 //!
-//! 播放鍵的位置只看尺寸：暫停、日期、只有一張照片或換版面都不會讓它們移動。
+//! 播放鍵的位置只看尺寸與選的版面：暫停、日期或只有一張照片都不會讓它們移動。拼貼時整組都在
+//! 第一張照片裡，不壓在照片之間的細縫上。
 
 use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_BODY_MIN_DIP, FlatNodeKind, FlatUiNode,
@@ -15,6 +16,10 @@ const KEY_DIP: f32 = 32.0;
 const KEY_GAP_DIP: f32 = 8.0;
 /// 播放鍵離卡片下緣的距離 (DIP)。
 const KEY_BOTTOM_DIP: f32 = 12.0;
+/// 兩格寬、四格高以上沒有照片時，按鈕離文字與離卡片下緣的距離 (DIP)。
+/// 按鈕的位置固定，文字行數不同時往上長。
+const TEXT_GAP_DIP: f32 = 12.0;
+const TALL_KEY_BOTTOM_DIP: f32 = 120.0;
 /// 右上角暫停記號的邊長 (DIP)。
 const MARK_DIP: f32 = 28.0;
 /// 沒有照片時底部按鈕的高度 (DIP)。
@@ -89,8 +94,9 @@ fn photos(size: WidgetSize, settings: Settings, state: &AlbumState) -> UiNode {
     let flag = if caption.is_some() { ":shade" } else { "" };
     let mut children = cells(size, settings, one, flag);
 
-    // 橫條卡片太矮，右上角放不下記號：暫停時中間的繼續鍵一直顯示
-    let mark = state.paused && !short;
+    // 最小的兩種卡片右上角放不下記號：暫停時繼續鍵一直顯示
+    let small = narrow || short;
+    let mark = state.paused && !small;
     if !short {
         let mut top = vec![margin(12.0)];
         if let Some(caption) = caption {
@@ -114,24 +120,38 @@ fn photos(size: WidgetSize, settings: Settings, state: &AlbumState) -> UiNode {
         let off = if off { ":disabled" } else { "" };
         icon_key(id, &format!("{icon}:hover{off}"), KEY_DIP)
     };
-    let mut keys = vec![UiNode::Spacer];
-    if !narrow {
-        keys.push(hover("prev", "prev", one));
-        let icon = if state.paused { "play" } else { "pause" };
-        keys.push(if short && state.paused {
-            icon_key("toggle", icon, KEY_DIP)
+    let icon = if state.paused { "play" } else { "pause" };
+    let toggle = if small && state.paused {
+        icon_key("toggle", icon, KEY_DIP)
+    } else {
+        hover("toggle", icon, one || settings.manual)
+    };
+    let next = hover("next", "next", one);
+    if narrow {
+        // 一格寬只放得下一個鍵：暫停在上、下一張在下
+        for (key, below) in [(toggle, KEY_GAP_DIP), (next, KEY_BOTTOM_DIP)] {
+            children.push(row(0.0, vec![UiNode::Spacer, key, UiNode::Spacer]));
+            children.push(space(below));
+        }
+    } else {
+        let (_, height) = size.dip_dimensions();
+        let (left, bottom) = match collage(size).first() {
+            Some((x, y, w, h)) if settings.collage => {
+                let keys = KEY_DIP * 3.0 + KEY_GAP_DIP * 2.0;
+                // 取整數才不會讓圖示模糊
+                (Some((x + (w - keys) * 0.5).round()), height - y - h)
+            }
+            _ => (None, 0.0),
+        };
+        let mut keys = vec![left.map_or(UiNode::Spacer, |x| margin(x - KEY_GAP_DIP))];
+        keys.extend([hover("prev", "prev", one), toggle, next, UiNode::Spacer]);
+        children.push(row(KEY_GAP_DIP, keys));
+        children.push(if short {
+            UiNode::Spacer
         } else {
-            hover("toggle", icon, one || settings.manual)
+            space(bottom + KEY_BOTTOM_DIP)
         });
     }
-    keys.push(hover("next", "next", one));
-    keys.push(UiNode::Spacer);
-    children.push(row(KEY_GAP_DIP, keys));
-    children.push(if short {
-        UiNode::Spacer
-    } else {
-        space(KEY_BOTTOM_DIP)
-    });
     UiNode::VStack {
         gap: 0.0,
         padding: 0.0,
@@ -166,6 +186,9 @@ fn words(phase: Phase, width: Width) -> (&'static str, &'static [&'static str]) 
             "這些照片的格式無法顯示",
             &["可能需要安裝 HEIF 或 AVIF 影像延伸模組"],
         ),
+        (Phase::Cloud, Width::Narrow) => ("在雲端", &[]),
+        (Phase::Cloud, Width::Short) => ("照片在雲端", &[]),
+        (Phase::Cloud, _) => ("照片只在雲端", &["請先下載到這台電腦"]),
     }
 }
 
@@ -250,8 +273,16 @@ fn message(size: WidgetSize, settings: Settings, phase: Option<Phase>) -> UiNode
                 children.push(space(2.0));
                 children.push(centred(line, 12.0, 400, SemanticColor::Secondary));
             }
-            children.push(UiNode::Spacer);
+            let tall = size.dip_dimensions().1 > 200.0;
+            children.push(if tall {
+                space(TEXT_GAP_DIP)
+            } else {
+                UiNode::Spacer
+            });
             children.push(row(8.0, bottom_keys(phase, width)));
+            if tall {
+                children.push(space(TALL_KEY_BOTTOM_DIP - CARD_PADDING_DIP));
+            }
             stack(CARD_PADDING_DIP, children)
         }
     }
@@ -278,7 +309,7 @@ fn bottom_keys(phase: Phase, width: Width) -> Vec<UiNode> {
         keys.push(UiNode::Spacer);
     }
     match (phase, width) {
-        (Phase::Missing, Width::Wide) => {
+        (Phase::Missing | Phase::Cloud, Width::Wide) => {
             keys.push(
                 UiNode::Button {
                     action_id: "rescan".to_string(),
@@ -291,7 +322,7 @@ fn bottom_keys(phase: Phase, width: Width) -> Vec<UiNode> {
             keys.push(pick(112.0));
         }
         // 兩格寬放不下兩個有字的按鈕：重試只用圖示
-        (Phase::Missing, _) => {
+        (Phase::Missing | Phase::Cloud, _) => {
             keys.push(icon_key("rescan", "refresh", TEXT_KEY_DIP));
             keys.push(pick(90.0));
         }
@@ -348,7 +379,8 @@ const fn space(dip: f32) -> UiNode {
 
 /// 橫列中固定寬度的空白。
 fn margin(dip: f32) -> UiNode {
-    space(dip).with_width(dip)
+    // 沒有高度，才不會把整列撐高
+    row(0.0, Vec::new()).with_width(dip)
 }
 
 fn text(content: String, size: f32, weight: u16) -> UiNode {

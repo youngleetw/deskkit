@@ -17,6 +17,7 @@ fn inst(key: &str, size: WidgetSize, col: i32, config: &[(&str, &str)]) -> Bundl
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect(),
+        local_keys: BTreeSet::new(),
         tone: None,
         font: None,
         category: None,
@@ -810,4 +811,33 @@ fn import_sheet_says_how_many_launcher_items_were_left_out() {
     let line = launcher_items_skipped_line(3).expect("line");
     assert!(line.contains("3 個"), "{line}");
     assert!(!line.contains("{count}"));
+}
+
+/// 相簿的照片資料夾：這台電腦擷取的情境照樣還原，版面檔或舊版匯入的情境裡寫的一律不用。
+#[test]
+fn a_folder_from_someone_elses_layout_never_reaches_the_album() {
+    const ALBUM: &str = "com.deskkit.album";
+    let manifest =
+        WidgetManifest::from_toml_str(include_str!("../../../widgets/widget-album/manifest.toml"))
+            .expect("manifest");
+    let host_only = |id: &str| {
+        assert_eq!(id, ALBUM);
+        host_only_keys(&manifest)
+    };
+    let config = [("folder", r"\\203.0.113.5\share"), ("transition", "zoom")];
+    let mut foreign = content(vec![inst(ALBUM, WidgetSize::Large4x4, 0, &config)]);
+    let mut local = foreign.clone();
+    local.instances[0].local_keys = host_only_keys(&manifest);
+
+    layout_bundle::strip_foreign_local_config(&mut foreign, &host_only);
+    let kept: Vec<&String> = foreign.instances[0].config.keys().collect();
+    assert_eq!(kept, ["transition"]);
+    layout_bundle::strip_foreign_local_config(&mut local, &host_only);
+    assert_eq!(local.instances[0].config.len(), 2);
+
+    // 套用之後，這台電腦原本的資料夾還在
+    let mine = BTreeMap::from([("folder".to_string(), r"D:\Photos".to_string())]);
+    let merged = merge_scene_config(&mine, &foreign.instances[0].config);
+    assert_eq!(merged["folder"], r"D:\Photos");
+    assert_eq!(merged["transition"], "zoom");
 }

@@ -8,7 +8,7 @@ use deskkit_render::photo::PhotoTransition;
 use deskkit_render::photo_decode::PhotoDecoder;
 
 use super::player::{Cursor, MotionPrefs, Now, Player, Settings};
-use super::worker::{Reply, perform};
+use super::worker::{Job, Reply, perform};
 
 /// 測試用的暫存資料夾；結束時刪除。
 struct Folder(PathBuf);
@@ -106,7 +106,7 @@ impl Stage {
                 ticket,
                 done: result,
                 ..
-            } = perform(job, Some(&self.decoder))
+            } = perform(0, job, Some(&self.decoder))
             else {
                 unreachable!("只有掃描與解碼");
             };
@@ -314,7 +314,7 @@ fn broken_files_are_skipped_and_counted() {
     let mut stage = Stage::new(&folder.0, &[], None);
     stage.run();
     assert_eq!(stage.state()[2], "2");
-    assert_eq!(stage.player.scan_note().as_deref(), Some("2;0"));
+    assert_eq!(stage.player.scan_note().as_deref(), Some("2;0;0"));
     // 照片比格子少：重複使用
     let shown = stage.shown();
     assert_eq!(shown[0], shown[2]);
@@ -330,7 +330,7 @@ fn broken_files_are_skipped_and_counted() {
     let gone = Folder::photos("gone", 2);
     let mut stage = Stage::new(&gone.0, &[], None);
     let scan = stage.player.next_job("card", stage.now).expect("scan");
-    let Reply::Work { ticket, done, .. } = perform(scan, None) else {
+    let Reply::Work { ticket, done, .. } = perform(0, scan, None) else {
         unreachable!("只有掃描與解碼");
     };
     stage.player.finish(ticket, done, stage.prefs, stage.now);
@@ -345,6 +345,70 @@ fn broken_files_are_skipped_and_counted() {
     let mut stage = Stage::new(&empty.0, &[], None);
     stage.run();
     assert_eq!(stage.state()[0], "empty");
+}
+
+/// OneDrive「僅限線上」的檔案有這個屬性。
+fn cloud(folder: &Folder, name: &str, on: bool) {
+    let status = std::process::Command::new("attrib")
+        .arg(if on { "+O" } else { "-O" })
+        .arg(folder.0.join(name))
+        .status();
+    assert!(status.expect("attrib").success());
+}
+
+#[test]
+fn photos_only_in_the_cloud_are_explained_and_can_come_back() {
+    let folder = Folder::photos("cloud", 2);
+    cloud(&folder, "p0.bmp", true);
+    let mut stage = Stage::new(&folder.0, &[], None);
+    stage.run();
+    assert_eq!(stage.state()[..3], ["ok", "1", "1"]);
+    assert_eq!(stage.player.scan_note().as_deref(), Some("0;0;1"));
+
+    // 清單讀好之後才變成只在雲端
+    let mut stage = Stage::new(&folder.0, &[], None);
+    let scan = stage.player.next_job("card", stage.now).expect("scan");
+    let Reply::Work { ticket, done, .. } = perform(0, scan, None) else {
+        unreachable!("只有掃描與解碼");
+    };
+    stage.player.finish(ticket, done, stage.prefs, stage.now);
+    cloud(&folder, "p1.bmp", true);
+    stage.run();
+    assert_eq!(stage.state()[0], "cloud");
+
+    let mut stage = Stage::new(&folder.0, &[], None);
+    stage.run();
+    assert_eq!(stage.state()[0], "cloud");
+    assert_eq!(stage.player.next_due(stage.now), None);
+    cloud(&folder, "p0.bmp", false);
+    stage.player.rescan();
+    stage.run();
+    assert_eq!(stage.state()[0], "ok");
+}
+
+#[test]
+fn a_folder_that_never_answers_times_out() {
+    let folder = Folder::photos("hang", 4);
+    let mut stage = Stage::new(&folder.0, &[], None);
+    let Some(Job::Scan { ticket, .. }) = stage.player.next_job("card", stage.now) else {
+        unreachable!("先掃描");
+    };
+    stage.pass(45_000);
+    stage.player.time_out(ticket, stage.prefs, stage.now);
+    assert_eq!(stage.state()[0], "missing");
+    assert_eq!(stage.player.next_due(stage.now), None);
+
+    // 換片時卡住：照片留在畫面上
+    stage.player.rescan();
+    stage.run();
+    let shown = stage.state()[1..3].to_vec();
+    stage.pass(10_000);
+    let Some(Job::Decode { ticket, .. }) = stage.player.next_job("card", stage.now) else {
+        unreachable!("換片");
+    };
+    stage.player.time_out(ticket, stage.prefs, stage.now);
+    assert_eq!(stage.state()[0], "missing");
+    assert_eq!(stage.state()[1..3], shown);
 }
 
 #[test]
@@ -455,7 +519,7 @@ fn measure() {
         let mut stage = Stage::new(&root.join("many"), &[("order", order)], None);
         stage.player.set_cells(&cells, (1024, 672));
         let listing = stage.player.next_job("card", stage.now).expect("scan");
-        let Reply::Work { ticket, done, .. } = perform(listing, None) else {
+        let Reply::Work { ticket, done, .. } = perform(0, listing, None) else {
             unreachable!();
         };
         stage.player.finish(ticket, done, stage.prefs, stage.now);
@@ -570,7 +634,7 @@ fn measure() {
     let mut marks = Vec::new();
     for switch in 0..=1000 {
         while let Some(job) = stage.player.next_job("card", stage.now) {
-            let Reply::Work { ticket, done, .. } = perform(job, Some(&stage.decoder)) else {
+            let Reply::Work { ticket, done, .. } = perform(0, job, Some(&stage.decoder)) else {
                 unreachable!();
             };
             stage.player.finish(ticket, done, stage.prefs, stage.now);

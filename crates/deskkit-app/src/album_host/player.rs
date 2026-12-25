@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,8 @@ enum Trouble {
     Missing,
     Denied,
     Unreadable,
+    /// 照片都只在雲端
+    Cloud,
 }
 
 /// 目前的時間。
@@ -268,7 +270,11 @@ impl Player {
     pub fn scan_note(&self) -> Option<String> {
         let listing = self.listing.as_ref()?;
         let skipped = listing.skipped + self.bad_count();
-        Some(format!("{skipped};{}", u8::from(listing.limited)))
+        Some(format!(
+            "{skipped};{};{}",
+            u8::from(listing.limited),
+            listing.cloud
+        ))
     }
 
     fn bad_count(&self) -> usize {
@@ -325,6 +331,22 @@ impl Player {
             .as_ref()
             .map_or(0, |l| l.files.len())
             .saturating_sub(self.bad_count())
+    }
+
+    /// 資料夾裡有照片，但全部只在雲端。
+    fn only_cloud(&self) -> bool {
+        self.listing
+            .as_ref()
+            .is_some_and(|l| l.files.is_empty() && l.cloud > 0)
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.settings.source.folder
+    }
+
+    /// 最近一次送出的工作太久沒有結果：當作讀不到，畫面上的照片留著。
+    pub fn time_out(&mut self, ticket: u64, prefs: MotionPrefs, now: Now) {
+        self.finish(ticket, Done::Listed(Err(ScanError::Missing)), prefs, now);
     }
 
     fn only_one(&self) -> bool {
@@ -519,9 +541,12 @@ impl Player {
                 }
                 self.restart_interval(now);
             }
-            Done::Decoded { shots, bad } => {
+            Done::Decoded { shots, bad, cloud } => {
                 self.bad = bad;
                 self.show(pending, shots, prefs, now);
+                if cloud && self.trouble == Some(Trouble::Unreadable) {
+                    self.trouble = Some(Trouble::Cloud);
+                }
             }
         }
     }
@@ -532,7 +557,7 @@ impl Player {
         }
         self.known = self.total();
         let Some(last) = shots.iter().map(|s| s.pos).max() else {
-            // 一張都讀不出來（包括全部打不開，例如離線時只在雲端的檔案）
+            // 一張都讀不出來（包括全部打不開）
             if self.total() == 0 || !self.has_photos() {
                 self.trouble = Some(Trouble::Unreadable);
                 self.frames.clear();
@@ -634,6 +659,8 @@ impl Player {
             Some(Trouble::Missing) => "missing",
             Some(Trouble::Denied) => "denied",
             Some(Trouble::Unreadable) => "unreadable",
+            Some(Trouble::Cloud) => "cloud",
+            None if self.only_cloud() => "cloud",
             None if self.listing.is_some() && self.total() == 0 => "empty",
             None if shown => "ok",
             None => match self.pending {

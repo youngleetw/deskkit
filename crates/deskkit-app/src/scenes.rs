@@ -280,6 +280,7 @@ pub(super) fn capture_desktop(
             name: pkg.manifest.widget.name.clone(),
             default_size: pkg.manifest.widget.default_size,
             config,
+            local_keys: host_only_keys(&pkg.manifest),
         })
     };
     layout_bundle::capture_content(
@@ -290,6 +291,12 @@ pub(super) fn capture_desktop(
         previous,
     )
     .0
+}
+
+/// Manifest 宣告為 `host_only` 的鍵：值只屬於這台電腦。
+pub(super) fn host_only_keys(manifest: &WidgetManifest) -> BTreeSet<String> {
+    let fields = manifest.config.iter().filter(|f| f.host_only);
+    fields.map(|f| f.key.clone()).collect()
 }
 
 /// 設定檔的路徑（與 `deskkit_common::widget_config` 相同的規則：儲存名稱 + `.toml`）。
