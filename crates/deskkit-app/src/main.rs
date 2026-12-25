@@ -10328,7 +10328,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         (
             "launcher_1200",
-            only("tools", "launcher", Some("grid"), in_window(1200.0, 1000.0)),
+            only("ai-tools", "launcher", None, in_window(1200.0, 1000.0)),
         ),
         (
             "overview_1200",
@@ -10341,7 +10341,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ),
         (
             "sticky_1200",
-            only("focus", "sticky", Some("sticky"), in_window(1200.0, 1000.0)),
+            only("focus", "sticky", None, in_window(1200.0, 1000.0)),
         ),
         ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
         ("search_memory", searching("記憶體", (1000.0, 720.0))),
