@@ -5728,6 +5728,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         &mut desktop_fonts_loaded,
                         &mut widgets,
                     );
+                    album_host::gpu_lost();
                     wallpaper = rebuilt.wallpaper;
                     gpu_lost = None;
                     gpu_retry.rebuilt(gpu_recovery::any_missing(&widgets), Instant::now());
