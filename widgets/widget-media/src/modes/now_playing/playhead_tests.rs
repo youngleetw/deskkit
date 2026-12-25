@@ -349,12 +349,24 @@ fn every_visible_bar_can_be_dragged() {
     ] {
         let mut w = player(&format!("display_style = {style}\n{DEVICES}"));
         assert!(feed(&mut w, "Midnight City", line(98_400, AT), AT));
+        let mut plain = player(&format!("display_style = {style}\n{DEVICES}"));
+        let no_seek = MediaTimeline {
+            can_seek: false,
+            ..line(98_400, AT)
+        };
+        assert!(feed(&mut plain, "Midnight City", no_seek, AT));
+        // 音量也用進度條：不能拖曳時多出來的那幾條才是播放進度
+        let bars = |w: &NowPlayingMode, size| {
+            flat(w, size)
+                .iter()
+                .filter(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+                .count()
+        };
         for size in SIZES {
-            let nodes = flat(&w, size);
-            assert!(
-                !nodes
-                    .iter()
-                    .any(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+            assert_eq!(
+                bars(&plain, size),
+                bars(&w, size) + seek_bars(&w, size),
+                "{style} {size:?}"
             );
             assert_eq!(
                 seek_bars(&w, size),
