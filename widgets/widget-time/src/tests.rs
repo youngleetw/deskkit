@@ -51,15 +51,21 @@ fn manifest() -> WidgetManifest {
     WidgetManifest::from_toml_str(include_str!("../manifest.toml")).expect("manifest")
 }
 
-/// 某模式下管理中心會顯示的欄位（所有條件都直接掛在 `mode` 上）。
+/// 某模式下、其餘設定為預設值時，管理中心會顯示的欄位。
 fn visible_keys(manifest: &WidgetManifest, mode: &str) -> Vec<String> {
     manifest
         .config
         .iter()
         .filter(|f| {
             f.visible_when.as_ref().is_none_or(|w| {
-                assert_eq!(w.key, "mode", "{}", f.key);
-                w.equals == mode || w.any_of.iter().any(|m| m == mode)
+                // 秒數與秒針看時鐘的風格；風格本身只在時鐘模式出現
+                let value = if w.key == "mode" {
+                    mode
+                } else {
+                    assert_eq!(w.key, "clock_display_style", "{}", f.key);
+                    if mode == "clock" { "classic" } else { "" }
+                };
+                (!value.is_empty() && w.equals == value) || w.any_of.iter().any(|m| m == value)
             })
         })
         .map(|f| f.key.clone())
@@ -898,6 +904,47 @@ fn refreshing_turns_the_button_and_ends_with_the_host_result() {
         assert!(w.on_action("sync_calendar"));
         assert!(has(&texts(&w, WidgetSize::Tall2x4), "剛更新過"), "{style}");
     }
+}
+
+/// 直排農曆：每個字一列，由右往左是年、月日；`冬月初一` 不分今天是哪個尺寸都讀得到。
+#[test]
+fn vertical_lunar_spells_out_the_day_in_every_size() {
+    let w = widget("calendar_display_style = lunar_vertical");
+    for size in ALL_SIZES {
+        let all = texts(&w, size).concat();
+        assert!(all.contains("冬月初一"), "{size:?}: {all}");
+    }
+}
+
+/// 一年點陣：一天一點，今天之前的都算過去；閏年 366 點。
+#[test]
+fn year_dots_count_every_day() {
+    let art = |now_ms: u64, size: WidgetSize| {
+        let mut w = widget("mode = progress\nprogress_display_style = year_dots");
+        let _ = w.on_wakeup(now_ms);
+        flat(&w, size)
+            .into_iter()
+            .find_map(|n| match n.kind {
+                FlatNodeKind::Image { asset_id, .. } => Some(asset_id),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    // 2026-12-09 是第 343 天
+    assert_eq!(
+        art(TS, WidgetSize::Small2x2),
+        "icon:year_dots:23.16.342.365@128x98"
+    );
+    assert_eq!(
+        art(TS, WidgetSize::Narrow1x2),
+        "icon:year_dots:5.11.48.53@46x96"
+    );
+    // 2028-02-29
+    let leap = 21_243 * 86_400_000;
+    assert_eq!(
+        art(leap, WidgetSize::Small2x2),
+        "icon:year_dots:23.16.59.366@128x98"
+    );
 }
 
 /// 剛加入來源時說「更新中」；宿主一直沒有回應就不再等。

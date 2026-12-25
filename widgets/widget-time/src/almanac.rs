@@ -178,6 +178,8 @@ pub(crate) struct DayStyle<'a> {
     pub(crate) today: i64,
     /// 日期下方加上農曆、節日與節氣
     pub(crate) notes: bool,
+    /// 小字只寫在今天、初一、十五、節日與節氣
+    pub(crate) sparse: bool,
     /// 月曆至少排幾週（並排的兩個月列高一致）
     pub(crate) min_weeks: usize,
     /// 這一天是否有行程
@@ -217,7 +219,10 @@ fn day_cell(epoch_day: i64, style: DayStyle<'_>, holidays: &[Holiday]) -> UiNode
     if !style.notes {
         return number;
     }
-    let (note, strong) = cell_note(epoch_day, holidays).unwrap_or_default();
+    let (mut note, strong) = cell_note(epoch_day, holidays).unwrap_or_default();
+    if style.sparse && !strong && !is_today && note != "十五" {
+        note = " ".to_string();
+    }
     vstack(
         1.0,
         vec![

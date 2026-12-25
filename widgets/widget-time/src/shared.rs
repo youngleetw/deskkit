@@ -35,6 +35,31 @@ pub(crate) fn weekday_text(epoch_day: i64) -> &'static str {
     WEEKDAYS[weekday_from_days(epoch_day) as usize % 7]
 }
 
+/// 宿主畫的圖形：`name` 為 `<名稱>:<參數>`，寬高為 DIP。
+pub(crate) fn scene(name: &str, width: f32, height: f32) -> UiNode {
+    UiNode::Image {
+        asset_id: format!("icon:{name}@{width}x{height}"),
+        corner_radius: 0.0,
+    }
+}
+
+/// 圖形的朗讀說明；一般圖示為 `None`。
+pub(crate) fn scene_label(asset_id: &str) -> Option<String> {
+    let (name, rest) = asset_id.strip_prefix("icon:")?.split_once(':')?;
+    let mut numbers = rest.split([':', '@']).next()?.split('.');
+    match name {
+        "dial_digits" | "dial_square" | "dial_simple" => {
+            Some(format!("{}:{}", numbers.next()?, numbers.next()?))
+        }
+        "year_dots" => {
+            let (done, total) = (numbers.nth(2)?.parse::<u32>().ok()?, numbers.next()?);
+            Some(format!("今年的進度，第 {} 格，共 {total} 格", done + 1))
+        }
+        "day_bar" => Some("上班時段在本地一天裡的位置".to_string()),
+        _ => None,
+    }
+}
+
 /// 固定不截斷的文字。
 pub(crate) fn text(
     content: impl Into<String>,
