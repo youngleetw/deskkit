@@ -3483,7 +3483,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             left += 48.0;
         }
         for (mode, left) in [("cpu", 248.0), ("memory", 530.0)] {
-            let look = gallery::WidgetLook::of_mode(Some(mode));
+            let look = deskkit_common::widget_look::WidgetLook::of_mode(Some(mode));
             let mode = Some(mode.to_string());
             let mut at = |id: HitId, l: f32, t: f32, r: f32, b: f32| {
                 let id = zone(id, left + l, t - scroll, left + r, b - scroll);
@@ -3553,9 +3553,13 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 sample,
             }))
         };
-        let key =
-            gallery_paint::thumb_key(&ui, 0, medium, &gallery::WidgetLook::of_mode(Some("cpu")))
-                .expect("key");
+        let key = gallery_paint::thumb_key(
+            &ui,
+            0,
+            medium,
+            &deskkit_common::widget_look::WidgetLook::of_mode(Some("cpu")),
+        )
+        .expect("key");
         ui.store_thumbnail(key.clone(), picture(true));
         refresh(&mut ui);
         assert_eq!(
@@ -3672,7 +3676,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             scrolled.hit_at(270.0, 100.0),
             Some(HitId::ShelfCard(
                 0,
-                gallery::WidgetLook::of_mode(Some("cpu")),
+                deskkit_common::widget_look::WidgetLook::of_mode(Some("cpu")),
                 WidgetSize::Medium4x2
             ))
         );
