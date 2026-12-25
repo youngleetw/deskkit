@@ -10082,7 +10082,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         // 載入失敗：整列說明原因
         shots.push((
             preview_failed_input(&input),
-            category("ai-tools", in_window(820.0, 580.0)),
+            category("all", in_window(820.0, 1200.0)),
             MANAGER_TAB_GALLERY,
             format!("manager_shelf_failed_{tag}"),
         ));
@@ -10175,9 +10175,19 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
             ));
         }
         for (input, target, tab, name) in cases {
+            // 「加入」只在展開的列上：選一個預設展開的類別
+            let overlay = if matches!(target, ManagerPreviewFocus::ShelfAdd(_)) {
+                ManagerPreviewOverlay {
+                    sidebar_library: true,
+                    shelf_category: "ai-tools".to_string(),
+                    ..focus(target)
+                }
+            } else {
+                focus(target)
+            };
             shots.push((
                 themed(input),
-                focus(target),
+                overlay,
                 tab,
                 format!("manager_focus_{name}_{tag}"),
             ));

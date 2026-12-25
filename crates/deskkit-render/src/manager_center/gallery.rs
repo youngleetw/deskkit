@@ -436,7 +436,8 @@ impl Default for ShelfState {
     }
 }
 
-/// 一種內容在 `size` 看得出不同的每種樣子與名稱；沒有樣式可選時只有一個，名稱是空的。
+/// 一種內容在 `size` 看得出不同的每種樣子與名稱；只有一個時名稱是空的：沒有別的可以比較，
+/// 樣式名稱說的特徵在這個尺寸也未必看得到，由呼叫端改用內容的名稱。
 #[must_use]
 pub fn shelf_looks(
     manifest: &WidgetManifest,
@@ -447,9 +448,11 @@ pub fn shelf_looks(
     if styles.is_empty() {
         return vec![(WidgetLook::of_mode(mode), String::new())];
     }
+    let single = styles.len() == 1;
     styles
         .into_iter()
         .map(|(style, name)| {
+            let name = if single { String::new() } else { name };
             let look = WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style),
@@ -1297,7 +1300,8 @@ mod tests {
                 for size in SHELF_SIZES {
                     let looks = shelf_looks(&manifest, mode, Some(size));
                     let named = looks.iter().filter(|(_, name)| !name.is_empty()).count();
-                    assert!(named == looks.len() || looks.len() == 1, "{at} {size:?}");
+                    let expected = if looks.len() == 1 { 0 } else { looks.len() };
+                    assert_eq!(named, expected, "{at} {size:?}");
                 }
             }
         }
