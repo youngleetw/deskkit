@@ -364,7 +364,8 @@ impl TodoMode {
     /// 項目的文字，固定占兩行；點文字也可以修改。
     fn edit_text(item: &TodoItem, width: f32, size: f32) -> UiNode {
         let mut lines = wrap_two(&item.text, size, width);
-        lines.resize(2, " ".to_string());
+        // 全形空白：空的那一行與中文一樣高，下面的按鍵不會移動
+        lines.resize(2, "\u{3000}".to_string());
         let lines = lines.into_iter().map(|line| UiNode::Text {
             content: line,
             size,
@@ -421,9 +422,9 @@ impl TodoMode {
         key(&format!("due:{change}"), label, icon, width)
     }
 
-    fn due_clear(item: &TodoItem, label: &str, width: f32) -> UiNode {
+    fn due_clear(item: &TodoItem, width: f32) -> UiNode {
         let icon = if item.due.is_some() { "" } else { ":disabled" };
-        key("due:none", label, icon, width)
+        key("due:none", "清除日期", icon, width)
     }
 
     fn delete_key(&self) -> UiNode {
@@ -432,19 +433,25 @@ impl TodoMode {
         key("edit_delete", "", icon, KEY)
     }
 
-    /// 2×2。
+    /// 2×2：文字右邊有一支筆，看得出可以修改。
     pub(super) fn edit_small(&self, item: &TodoItem) -> UiNode {
         column(
             0.0,
             vec![
-                Self::edit_text(item, 128.0, 13.0),
+                row(
+                    4.0,
+                    vec![
+                        Self::edit_text(item, 96.0, 13.0).with_width(96.0),
+                        key("edit_text", "", "pencil", KEY),
+                    ],
+                ),
                 UiNode::Spacer,
                 self.due_stepper(item, 128.0),
                 UiNode::Spacer,
                 row(
                     0.0,
                     vec![
-                        Self::due_clear(item, "清除日期", 72.0),
+                        Self::due_clear(item, 72.0),
                         UiNode::Spacer,
                         self.delete_key(),
                     ],
@@ -453,7 +460,7 @@ impl TodoMode {
         )
     }
 
-    /// 4×2，也是 4×4 的上半部：左為文字，右為到期日。
+    /// 4×2，也是 4×4 的上半部：左為文字，右為到期日；刪除鍵與其他尺寸一樣在右下角。
     pub(super) fn edit_medium(&self, item: &TodoItem) -> UiNode {
         let left = column(
             0.0,
@@ -462,21 +469,26 @@ impl TodoMode {
                 UiNode::Spacer,
                 row(
                     0.0,
-                    vec![
-                        key("edit_text", "修改文字", "", 84.0),
-                        UiNode::Spacer,
-                        self.delete_key(),
-                    ],
+                    vec![key("edit_text", "修改文字", "", 84.0), UiNode::Spacer],
                 ),
             ],
         );
         let chips = ["today", "tomorrow", "monday"].map(|day| self.due_chip(item, day, 46.0));
         let right = column(
-            3.0,
+            0.0,
             vec![
                 row(5.0, chips.into()),
+                UiNode::Spacer,
                 self.due_stepper(item, 148.0),
-                Self::due_clear(item, "清除日期", 148.0),
+                UiNode::Spacer,
+                row(
+                    0.0,
+                    vec![
+                        Self::due_clear(item, 100.0),
+                        UiNode::Spacer,
+                        self.delete_key(),
+                    ],
+                ),
             ],
         );
         row(20.0, vec![left.with_width(136.0), right.with_width(148.0)])
@@ -509,7 +521,7 @@ impl TodoMode {
                     6.0,
                     vec![
                         self.due_chip(item, "monday", half),
-                        Self::due_clear(item, "清除", half),
+                        Self::due_clear(item, half),
                     ],
                 ),
                 space(6.0),
