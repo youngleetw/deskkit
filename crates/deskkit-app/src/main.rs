@@ -2986,6 +2986,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 小工具通知（`FP-34`）：宿主保存的排程與送出；只有桌面上的宿主會送出通知
     let mut notifier = notifications::Notifier::start(&wasm_host, &layout_path, current_unix_ms());
     let mut low_battery = low_battery::LowBattery::default();
+    let mut used_days = removal::UsedDays::default();
     let is_first_run = !persisted.onboarding_completed;
     if is_first_run && persisted.enabled_widgets.is_empty() {
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
@@ -3516,6 +3517,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             });
         }
 
+        // 執行中過了午夜：已移除小工具的保留期限多算一天
+        if used_days.tick(
+            &mut persisted,
+            current_unix_ms(),
+            deskkit_desktop::uptime_ms(),
+        ) && let Err(err) = persist::save_layout_debounced(&layout_path, &persisted)
+        {
+            tracing::warn!(error = %err, "記錄使用日期失敗");
+        }
         // 低電量通知：卡片被蓋住、收在堆疊後面或暫停中也照樣判斷
         low_battery.tick(&worker, &notifier, &registry, &persisted, &configs_dir);
         // 小工具通知（`FP-34`）：送出到期的排程

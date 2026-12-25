@@ -95,16 +95,16 @@ impl TelemetryChannel {
 
     /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
     ///
-    /// 500 ms 以下的頻道跟著使用者選的更新速度（[`crate::pace`]）；GPU 與記憶體細項最快每秒一次，
-    /// 處理序排行與播放中的媒體 1.5 秒（列舉與逐項查詢最貴）。
+    /// 500 ms 以下的頻道跟著使用者選的更新速度（[`crate::pace`]）；GPU 與記憶體細項最快每秒一次。
+    /// 處理序排行每 2 秒（列舉最貴）；播放中的媒體改變時 Windows 會通知並立即讀取，每 2 秒一次只用來更新
+    /// 播放進度，並補上沒有通知的播放器。節拍都落在整秒或半秒，2 秒在每一種更新速度都剛好對齊。
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
             Self::CpuUtility | Self::NetworkThroughput | Self::AudioVolume => 250,
             Self::CpuCores | Self::DiskIo | Self::MemorySummary | Self::GpuEngine => 500,
             Self::GpuDetail | Self::MemoryDetail => 1_000,
-            Self::ProcessTop => 1_500,
-            Self::MediaNowPlaying => 1_450,
+            Self::ProcessTop | Self::MediaNowPlaying => 2_000,
             Self::ThermalZones => 4_900,
             Self::BatteryStatus => 10_000,
             Self::DiskSpace | Self::SystemUptime => 30_000,
@@ -136,6 +136,40 @@ impl ChannelSet {
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// 清掉這一組以外的頻道的數值。
+    pub(crate) fn clear_others(
+        self,
+        batch: &mut MaskedTelemetryBatch,
+        performance: &mut PerformanceBatch,
+    ) {
+        fn keep<T>(value: &mut Option<T>, wanted: bool) {
+            if !wanted {
+                *value = None;
+            }
+        }
+        let has = |channel| self.contains(channel);
+        keep(&mut batch.cpu, has(TelemetryChannel::CpuUtility));
+        keep(&mut batch.memory, has(TelemetryChannel::MemorySummary));
+        keep(&mut batch.network, has(TelemetryChannel::NetworkThroughput));
+        keep(&mut batch.battery, has(TelemetryChannel::BatteryStatus));
+        keep(&mut batch.disk, has(TelemetryChannel::DiskSpace));
+        keep(&mut batch.audio, has(TelemetryChannel::AudioVolume));
+        keep(&mut batch.system, has(TelemetryChannel::SystemUptime));
+        keep(
+            &mut batch.wireless_devices,
+            has(TelemetryChannel::WirelessDevices),
+        );
+        keep(&mut batch.gpu, has(TelemetryChannel::GpuEngine));
+        keep(&mut batch.media, has(TelemetryChannel::MediaNowPlaying));
+        let perf = performance;
+        keep(&mut perf.cpu_cores, has(TelemetryChannel::CpuCores));
+        keep(&mut perf.processes, has(TelemetryChannel::ProcessTop));
+        keep(&mut perf.disk_io, has(TelemetryChannel::DiskIo));
+        keep(&mut perf.gpu_detail, has(TelemetryChannel::GpuDetail));
+        keep(&mut perf.memory_detail, has(TelemetryChannel::MemoryDetail));
+        keep(&mut perf.thermal_zones, has(TelemetryChannel::ThermalZones));
     }
 
     /// 是否有小工具宣告的權限（`permissions.telemetry`）能讀到的頻道。
@@ -282,6 +316,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             if *count <= 1 {
                 self.ref_counts.remove(&channel);
                 self.last_sampled_ms.remove(&channel);
+                self.clear_unused();
             } else {
                 *count -= 1;
             }
@@ -306,14 +341,35 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         if !channels.contains(&TelemetryChannel::MediaNowPlaying) {
             self.provider.release_media();
         }
+        self.clear_unused();
+    }
+
+    /// 清掉沒有人要的頻道留下的數值：之後再加回來的卡片不會先看到很久以前的速率或曲目。
+    fn clear_unused(&mut self) {
+        let wanted = self.wanted();
+        wanted.clear_others(&mut self.latest, &mut self.latest_performance);
+    }
+
+    /// 卡片或背景工作要的頻道。
+    #[must_use]
+    pub fn wanted(&self) -> ChannelSet {
+        let mut wanted = ChannelSet::default();
+        for &channel in self.ref_counts.keys().chain(&self.background) {
+            wanted.insert(channel);
+        }
+        wanted
     }
 
     /// 設定沒有卡片顯示也要每 [`BACKGROUND_INTERVAL_MS`] 讀一次的頻道。
     pub fn set_background(&mut self, channels: &[TelemetryChannel]) {
+        if self.background == channels {
+            return;
+        }
         self.background = channels.to_vec();
         let shown = &self.ref_counts;
         self.last_sampled_ms
             .retain(|ch, _| shown.contains_key(ch) || channels.contains(ch));
+        self.clear_unused();
     }
 
     /// 是否有背景工作需要的頻道。
@@ -712,7 +768,7 @@ mod tests {
         assert_eq!(hub.provider.cores, 1);
         assert_eq!(hub.provider.processes, 1);
 
-        // 1 秒後：每核心 (500ms) 再採一次，處理序排行 (1500ms) 尚未到期
+        // 1 秒後：每核心 (500ms) 再採一次，處理序排行 (2 秒) 尚未到期
         hub.tick(3_000);
         assert_eq!(hub.provider.cores, 2);
         assert_eq!(hub.provider.processes, 1);
@@ -808,6 +864,74 @@ preferred_interval_ms = 1000
         assert!(!hub.is_active(TelemetryChannel::CpuUtility));
         hub.tick(30_000);
         assert_eq!(hub.provider.cpu, 2);
+    }
+
+    /// 退訂的頻道不留下舊的數值；低電量通知還要的電量照常保留。
+    #[test]
+    fn values_of_dropped_channels_are_cleared_unless_the_background_needs_them() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+        hub.set_background(&[TelemetryChannel::BatteryStatus]);
+        hub.set_channels(&[
+            TelemetryChannel::NetworkThroughput,
+            TelemetryChannel::BatteryStatus,
+            TelemetryChannel::MemorySummary,
+        ]);
+        hub.tick(1_000);
+        hub.latest.media = Some(deskkit_common::MediaSnapshot::default());
+        hub.latest_performance.disk_io = Some(deskkit_common::DiskIoSnapshot::default());
+        assert!(hub.latest().network.is_some() && hub.latest().battery.is_some());
+
+        hub.set_channels(&[TelemetryChannel::MemorySummary]);
+        assert!(hub.latest().memory.is_some());
+        assert_eq!(hub.latest().network, None);
+        assert_eq!(hub.latest().media, None);
+        assert!(hub.latest_performance().is_empty());
+        assert!(hub.latest().battery.is_some(), "背景仍要的電量");
+        // 所有卡片都關掉這個設定
+        hub.set_background(&[]);
+        assert_eq!(hub.latest().battery, None);
+        hub.unsubscribe(TelemetryChannel::MemorySummary);
+        assert_eq!(hub.latest().memory, None);
+    }
+
+    /// 宣稱的間隔就是實際的間隔：每一種更新速度下，媒體與處理序排行都是每 2 秒一次。
+    #[test]
+    fn media_and_processes_are_read_every_two_seconds_at_every_rate() {
+        #[derive(Default)]
+        struct Counting(Vec<u64>, u64);
+        impl TelemetryProvider for Counting {
+            fn sample_cpu(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_memory(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_network(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_battery(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_disk(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_audio(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_system(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_media(&mut self, _: &mut MaskedTelemetryBatch) {
+                self.0.push(self.1);
+            }
+            fn sample_processes(&mut self, _: &mut PerformanceBatch) {
+                self.0.push(self.1);
+            }
+        }
+        for beat in [500, 1_000, 2_000] {
+            for channel in [
+                TelemetryChannel::MediaNowPlaying,
+                TelemetryChannel::ProcessTop,
+            ] {
+                let mut hub = TelemetryHub::new(Counting::default());
+                hub.subscribe(channel);
+                for now in (10_000..=16_000).step_by(beat) {
+                    hub.provider.1 = now;
+                    hub.tick(now);
+                }
+                assert_eq!(
+                    hub.provider.0,
+                    [10_000, 12_000, 14_000, 16_000],
+                    "{channel:?} {beat}"
+                );
+            }
+        }
     }
 
     /// 看不到卡片時，只有背景要的頻道每 5 分鐘讀一次；暫停中也一樣，其他頻道完全不讀。
@@ -1094,7 +1218,8 @@ preferred_interval_ms = 10000
 
         // 細項早已採集，之後才加入摘要的卡片：不必等下一次細項
         hub.set_channels(&[TelemetryChannel::GpuDetail]);
-        hub.latest.gpu = None;
+        assert_eq!(hub.latest().gpu, None);
+        assert!(hub.latest_performance().gpu_detail.is_some());
         hub.set_channels(&[TelemetryChannel::GpuDetail, TelemetryChannel::GpuEngine]);
         hub.tick_between(6_000);
         assert!(hub.last_tick_sampled() && hub.latest().gpu.is_some());

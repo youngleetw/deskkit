@@ -12,7 +12,12 @@ use crate::reading::{Sighting, Source};
 pub fn combine(sightings: Vec<Sighting>, now_unix_ms: u64) -> Vec<WirelessDeviceBattery> {
     let mut kept: Vec<Sighting> = sightings
         .into_iter()
-        .filter(|s| s.reading.percent.is_some() && !s.name.trim().is_empty())
+        .map(|s| Sighting {
+            name: short_name(&s.name),
+            ..s
+        })
+        // 沒有名稱（或只有看不見的字元）的裝置不列出，不顯示空白的一列
+        .filter(|s| s.reading.percent.is_some() && !s.name.is_empty())
         .collect();
     kept = one_source_per_place(kept);
     kept = one_link_per_unit(kept);
@@ -147,10 +152,12 @@ fn drop_duplicate_xinput(all: &mut Vec<Sighting>) {
 pub const MAX_NAME_CHARS: usize = 64;
 
 /// 整理成可以顯示與儲存的名稱：控制字元換成空白，太長時截斷並加上「…」。
+/// 只有空白與控制字元時為空字串，由呼叫端決定要顯示什麼。
 #[must_use]
 pub fn short_name(raw: &str) -> String {
+    let blank = |c: char| c.is_whitespace() || c.is_control();
     let mut chars = raw
-        .trim()
+        .trim_matches(blank)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c });
     let mut name: String = chars.by_ref().take(MAX_NAME_CHARS).collect();
@@ -164,7 +171,7 @@ pub fn short_name(raw: &str) -> String {
 fn finish(s: Sighting, now_unix_ms: u64) -> WirelessDeviceBattery {
     let reading = s.reading;
     let mut device = WirelessDeviceBattery {
-        name: short_name(&s.name),
+        name: s.name,
         kind: s.kind,
         percent: reading.percent.unwrap_or(0),
         charging: reading.charging == Some(true),
@@ -231,6 +238,16 @@ mod tests {
         let fits = "a".repeat(MAX_NAME_CHARS);
         assert_eq!(short_name(&fits), fits);
         assert_eq!(short_name(" A\nB "), "A B");
+    }
+
+    #[test]
+    fn a_name_without_anything_visible_is_never_shown_as_a_blank() {
+        for raw in ["", "  ", "\0\0\0", "\u{1}\n\u{7f}", " \t\0 "] {
+            assert_eq!(short_name(raw), "", "{raw:?}");
+            let found = list(vec![sighting(Source::Bluetooth, 1, raw, 50)]);
+            assert_eq!(found, [], "{raw:?}");
+        }
+        assert_eq!(short_name("\0滑鼠\0"), "滑鼠");
     }
 
     #[test]

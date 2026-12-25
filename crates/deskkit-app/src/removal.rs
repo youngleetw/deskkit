@@ -241,6 +241,37 @@ fn count_today(removed: &mut RemovedInstances, now_ms: u64) {
     }
 }
 
+/// 系統時間與開機時間相差超過這麼多就是被調整過。
+const CLOCK_STEP_MS: u64 = 60_000;
+
+/// 執行中過了午夜（UTC 日期，與 [`count_today`] 相同）時記下新的一天。電腦只睡眠、很少重新啟動
+/// DeskKit 時，用過的日子才算得到。只在主迴圈本來就醒來時比對，沒有自己的計時器。
+#[derive(Debug, Default)]
+pub struct UsedDays {
+    /// 上次看到的（系統時間, 開機後經過的時間，含睡眠）
+    last: Option<(u64, u64)>,
+}
+
+impl UsedDays {
+    /// 回傳是否記下了新的一天（要存檔）。
+    ///
+    /// 日期因為時鐘被調整而改變時不記：這裡只認得真的經過的午夜，調快時鐘不會讓資料更早被清除。
+    pub fn tick(&mut self, persisted: &mut PersistedLayout, now_ms: u64, uptime_ms: u64) -> bool {
+        let Some((then, uptime)) = self.last.replace((now_ms, uptime_ms)) else {
+            return false;
+        };
+        let expected = then.saturating_add(uptime_ms.saturating_sub(uptime));
+        if now_ms / DAY_MS <= then / DAY_MS || now_ms.abs_diff(expected) > CLOCK_STEP_MS {
+            return false;
+        }
+        let removed = &mut persisted.removed_instances;
+        let days = |removed: &RemovedInstances| removed.days.values().map(Vec::len).sum::<usize>();
+        let before = days(removed);
+        count_today(removed, now_ms);
+        days(removed) != before
+    }
+}
+
 /// 版面改變時呼叫：回到桌面的實例不再計算保留期限（之後再移除時重新算起），並記下看過的最晚時間。
 pub fn note_enabled_instances(persisted: &mut PersistedLayout, now_ms: u64) {
     let enabled = &persisted.enabled_widgets;
@@ -515,6 +546,63 @@ mod tests {
         sweep_removed_instances(&[], &mut layout, &paths, DAY);
         let swept = sweep_removed_instances(&[], &mut layout, &paths, 40 * DAY);
         assert_eq!(swept, Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn days_that_pass_while_running_count_without_a_restart() {
+        const HOUR: u64 = DAY / 24;
+        let (root, paths) = sweep_fixture("running");
+        let start = 1_000 * DAY + 20 * HOUR;
+        let mut layout = PersistedLayout::default();
+        assert_eq!(
+            sweep_removed_instances(&[], &mut layout, &paths, start),
+            Vec::<String>::new()
+        );
+        let mut days = UsedDays::default();
+        let mut counted = 0;
+        // 每小時醒來一次，連續八天多
+        for hour in 0..=8 * 24 + 6 {
+            let passed = hour * HOUR;
+            counted += u32::from(days.tick(&mut layout, start + passed, 5_000 + passed));
+        }
+        assert_eq!(counted, 9, "每個午夜一次");
+        let later = start + 9 * DAY;
+        assert_eq!(
+            sweep_removed_instances(&[], &mut layout, &paths, later).len(),
+            3
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wrong_clock_never_counts_a_day_while_running() {
+        const HOUR: u64 = DAY / 24;
+        let (root, paths) = sweep_fixture("running-wrong");
+        let start = 1_000 * DAY + 20 * HOUR;
+        let mut layout = PersistedLayout::default();
+        sweep_removed_instances(&[], &mut layout, &paths, start);
+        let mut days = UsedDays::default();
+        let mut uptime = 0;
+        assert!(!days.tick(&mut layout, start, uptime));
+        // 往前調各種天數再調回來，停在那裡一個小時
+        for ahead in 1..=30 {
+            for now in [start + ahead * DAY, start + ahead * DAY + HOUR, start] {
+                uptime += if now % DAY == 21 * HOUR { HOUR } else { 1_000 };
+                assert!(!days.tick(&mut layout, now, uptime), "調快 {ahead} 天");
+            }
+        }
+        assert!(layout.removed_instances.days.values().all(Vec::is_empty));
+        // 睡了三天：真的經過，但只用到今天
+        uptime += 3 * DAY;
+        assert!(days.tick(&mut layout, start + 3 * DAY, uptime));
+        assert!(
+            layout
+                .removed_instances
+                .days
+                .values()
+                .all(|used| used.len() == 1)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
