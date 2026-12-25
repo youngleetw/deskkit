@@ -63,6 +63,7 @@ mod updater;
 mod virtual_desktops;
 mod wake_plan;
 mod widget_menu_host;
+mod window_rest;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -3132,6 +3133,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let weather_rx = spawn_waking_relay(weather_rx);
     // 前景變更時喚醒主迴圈（Sonoma 淡化、全螢幕偵測不再靠每秒輪詢；`FP-13`）
     let _foreground_hook = deskkit_desktop::ForegroundWakeHook::install();
+    let mut window_rest = window_rest::WindowRest::new(persisted.rest_behind_windows);
     let mut last_telemetry_ts: u64 = 0;
     // 只在這次啟動會自動開啟管理中心（顯示歡迎說明）時保留；關閉歡迎說明或管理中心即放行
     if persisted.welcome_pending
@@ -3313,6 +3315,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         let any_live_widget = widgets.iter().any(|w| {
             w.uses_wakeup_timer()
                 && !w.covered
+                && !w.behind.hidden()
                 && w.next_wakeup_due_ms.saturating_sub(live_vsync_horizon_ms)
                     <= LIVE_VSYNC_WINDOW_MS
         });
@@ -3746,12 +3749,30 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 ManagerHostEvent::Covers(area) => {
                                     manager_covers = area;
                                     if area.is_none() {
-                                        manager_cover::update(&mut widgets, None, false);
+                                        manager_cover::update(
+                                            &mut widgets,
+                                            None,
+                                            peeking,
+                                            &window_rest,
+                                        );
                                     }
                                     false
                                 }
                                 ManagerHostEvent::DesktopTick => {
-                                    manager_cover::update(&mut widgets, manager_covers, peeking);
+                                    if !(hidden_all || away.any() || last_suspended) {
+                                        window_rest.tick(
+                                            Instant::now(),
+                                            &widgets,
+                                            &monitors,
+                                            peeking,
+                                        );
+                                    }
+                                    manager_cover::update(
+                                        &mut widgets,
+                                        manager_covers,
+                                        peeking,
+                                        &window_rest,
+                                    );
                                     // 在推進小工具與送出通知之前
                                     notifier.sync_clock(&mut widgets, &persisted, &registry);
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
@@ -5632,6 +5653,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
         }
 
+        window_rest.tick(Instant::now(), &widgets, &monitors, peeking);
+        manager_cover::update(&mut widgets, None, peeking, &window_rest);
         let (_, device_lost) = step_desktop_widgets_frame(
             &gpu,
             &mut paint_resources,
@@ -6397,7 +6420,11 @@ fn step_desktop_widgets_frame(
             if w.sandbox.on_wakeup(ts).is_ok_and(|(dirty, _)| dirty) {
                 w.dirty = true;
             }
-            w.next_wakeup_due_ms = next_wakeup_due(ts, w.sandbox.take_next_wakeup_ms());
+            w.next_wakeup_due_ms = manager_cover::calmer_wakeup(
+                w.behind.hidden(),
+                ts,
+                next_wakeup_due(ts, w.sandbox.take_next_wakeup_ms()),
+            );
         }
         let wake_actions = w.sandbox.take_host_actions();
         if !wake_actions.is_empty()

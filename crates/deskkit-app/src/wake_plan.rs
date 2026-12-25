@@ -315,6 +315,13 @@ pub fn desktop_inputs(
         .iter()
         .filter(|w| !w.covered && !w.behind.hidden())
         .filter_map(|w| w.animator.next_step())
+        // 在其他視窗後面、兩次重畫隔得太近而先等著的內容
+        .chain(
+            widgets
+                .iter()
+                .filter(|w| !w.covered)
+                .filter_map(|w| w.behind.pending_due()),
+        )
         .min();
     [
         WakeInput::active(after_ms(now, widget_ms), WakeReason::WidgetWakeup),

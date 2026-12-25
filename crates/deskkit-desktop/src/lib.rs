@@ -35,6 +35,7 @@ pub(crate) mod undo_key;
 pub mod virtual_desktop;
 pub mod widget_menu;
 pub mod window;
+pub mod window_cover;
 
 use thiserror::Error;
 
