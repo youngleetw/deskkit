@@ -1060,10 +1060,15 @@ default = ""
         let in_use = [PACKAGE.to_string()];
         let day = 24 * 60 * 60 * 1_000;
         let config = paths.configs_dir.join(format!("{copy}.toml"));
-        for (at, expected) in [(day, &[][..]), (8 * day, std::slice::from_ref(&copy))] {
+        for at in 1..=10 {
+            let expected = if at < 10 {
+                &[][..]
+            } else {
+                std::slice::from_ref(&copy)
+            };
             assert_eq!(persisted.widget_sizes.contains_key(&copy), config.exists());
             assert!(config.exists());
-            let swept = removal::sweep_removed_instances(&in_use, &mut persisted, &paths, at);
+            let swept = removal::sweep_removed_instances(&in_use, &mut persisted, &paths, at * day);
             assert_eq!(swept, expected);
         }
         assert!(persisted.widget_fonts.contains_key(&copy));

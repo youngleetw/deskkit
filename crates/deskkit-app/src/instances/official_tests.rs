@@ -469,7 +469,11 @@ fn startup_migrates_before_sweeping_and_keeps_old_files_while_an_update_can_roll
     let mut saved = load_layout(&layout_path);
     let since = saved.removed_instances.since_ms.get_mut(&battery).unwrap();
     assert_eq!(layout.removed_instances.since_ms[&battery], *since);
-    *since -= 7 * 24 * 60 * 60 * 1_000;
+    let day = 24 * 60 * 60 * 1_000;
+    let today = *since / day;
+    *since -= 9 * day;
+    let days = (today - 8..today).collect();
+    saved.removed_instances.days.insert(battery.clone(), days);
     save_layout_atomic(&layout_path, &saved).unwrap();
     layout = saved;
     launch(&mut layout);

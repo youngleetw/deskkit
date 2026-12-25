@@ -52,6 +52,13 @@ impl Behind {
         }
     }
 
+    /// 畫面沒有了（表面剛重建）：被擋住也不等，下一幀就畫。
+    pub fn repaint(&mut self, now: Instant) {
+        if let Some(due) = &mut self.due {
+            *due = now;
+        }
+    }
+
     /// 要重畫時決定怎麼畫。
     pub fn paint(&mut self, now: Instant) -> Paint {
         match self.due {
@@ -120,6 +127,21 @@ mod tests {
         card.set(true, at(6_000));
         card.set(false, at(6_100));
         assert_eq!(card.paint(at(6_900)), Paint::Normal);
+    }
+
+    #[test]
+    fn a_rebuilt_card_is_painted_at_once_even_when_hidden() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut card = Behind::default();
+        card.repaint(start);
+        assert!(!card.hidden());
+        card.set(true, start);
+        assert_eq!(card.paint(start), Paint::Settled);
+        assert_eq!(card.paint(at(100)), Paint::Later);
+        card.repaint(at(200));
+        assert_eq!(card.paint(at(200)), Paint::Settled);
+        assert_eq!(card.paint(at(300)), Paint::Later, "只多畫這一次");
     }
 
     #[test]

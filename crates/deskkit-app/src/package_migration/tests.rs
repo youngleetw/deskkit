@@ -677,9 +677,11 @@ fn 換鍵後的細節() {
     );
     let mut swept_layout = layout.clone();
     let day = 24 * 60 * 60 * 1_000;
-    for (at, expected) in [(day, vec![]), (8 * day, vec![id("battery#4")])] {
-        let swept = crate::removal::sweep_removed_instances(&keep, &mut swept_layout, &removal, at);
-        assert_eq!(swept, expected);
+    for at in 1..=10 {
+        let swept =
+            crate::removal::sweep_removed_instances(&keep, &mut swept_layout, &removal, at * day);
+        assert_eq!(swept.is_empty(), at < 10);
+        assert!(swept.iter().all(|key| *key == id("battery#4")));
     }
     assert!(dir.config(&countdown).values.contains_key(MARK));
     assert!(

@@ -232,6 +232,9 @@ pub struct RemovedInstances {
     /// 實例鍵 → 從什麼時候開始計算保留期限（UNIX ms）
     #[serde(default)]
     pub since_ms: BTreeMap<String, u64>,
+    /// 實例鍵 → 之後實際使用過 DeskKit 的日子（UNIX 日數，不重複）。只看時鐘的話，一次調快就會提早清除
+    #[serde(default)]
+    pub days: BTreeMap<String, Vec<u64>>,
 }
 
 impl RemovedInstances {
