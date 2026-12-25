@@ -8,7 +8,9 @@
 
 use std::time::Instant;
 
-use deskkit_common::media_timeline::{MAX_LENGTH_MS, MediaTimeline, NORMAL_RATE};
+use deskkit_common::media_timeline::{
+    MAX_LENGTH_MS, MediaTimeline, NORMAL_RATE, SeekRequest, track_token,
+};
 
 /// 2000-01-01 的 UNIX 毫秒：更早的時間戳記是沒有填。
 const OLDEST_STAMP_MS: u64 = 946_684_800_000;
@@ -47,13 +49,20 @@ fn ticks_to_ms(ticks: i64) -> u64 {
     u64::try_from(ticks / 10_000).unwrap_or(0)
 }
 
-/// 跳到 `position_ms`（從內容開頭算起）時要交給播放器的刻度；不知道總長時為 `None`。
+/// 跳轉時要交給播放器的刻度；`track` 是現在這一段的代號，不是要求的那一段或不知道總長時為 `None`。
 /// `range` 是播放器允許跳轉的範圍，沒有填（兩者相同）時只以頭尾為界。
-pub(crate) fn seek_target(raw: &RawTimeline, range: (i64, i64), position_ms: u64) -> Option<i64> {
-    if raw.length_ms() == 0 {
+pub(crate) fn seek_target(
+    raw: &RawTimeline,
+    range: (i64, i64),
+    track: u64,
+    request: &SeekRequest,
+) -> Option<i64> {
+    if raw.length_ms() == 0 || !request.is_for(track, raw.length_ms()) {
         return None;
     }
-    let offset = i64::try_from(position_ms).ok()?.checked_mul(10_000)?;
+    let offset = i64::try_from(request.position_ms)
+        .ok()?
+        .checked_mul(10_000)?;
     let target = raw.start.checked_add(offset)?.min(raw.end);
     let (min, max) = range;
     Some(if min < max {
@@ -107,6 +116,8 @@ struct Anchor {
     at_ms: u64,
     /// 換曲之後播放器還沒回報新的位置：總長可能是上一首的，不能跳轉
     stale: bool,
+    /// 播放器回報過幾次往回跳
+    jumps: u32,
 }
 
 impl Anchor {
@@ -135,8 +146,8 @@ impl Anchor {
 #[derive(Debug, Default)]
 pub(crate) struct MediaClock {
     anchor: Option<Anchor>,
-    /// 拒絕過跳轉的播放器與曲名：換一首之前不再提供
-    refused: Option<(String, String)>,
+    /// 拒絕過跳轉的那一段（代號）：換一首之前不再提供
+    refused: Option<u64>,
 }
 
 impl MediaClock {
@@ -145,12 +156,9 @@ impl MediaClock {
         *self = Self::default();
     }
 
-    /// 播放器拒絕了跳轉：這一首不再顯示可以拖曳。
-    pub(crate) fn refuse_seek(&mut self) {
-        self.refused = self
-            .anchor
-            .as_ref()
-            .map(|a| (a.app.clone(), a.title.clone()));
+    /// 播放器拒絕在 `track` 這一段跳轉：這一首不再顯示可以拖曳。
+    pub(crate) const fn refuse_seek(&mut self, track: u64) {
+        self.refused = Some(track);
     }
 
     /// 記下一次讀取，回傳時間軸；總長未知時 `length_ms` 為 0。
@@ -171,6 +179,14 @@ impl MediaClock {
             a.app == reading.app && (a.title == reading.title || a.title.is_empty())
         });
         let (position_ms, stale) = self.place(&reading, same_track, rate, now, now_ms);
+
+        // 播放器給的位置比上一次給的小，算到現在也落後，才是真的往回跳
+        let jumps = self.anchor.as_ref().map_or(0, |a| {
+            let back = same_track
+                && reading.raw.position_ms() + SAME_LINE_MS < a.raw.position_ms()
+                && position_ms + SAME_LINE_MS < a.position(now);
+            a.jumps.wrapping_add(u32::from(back))
+        });
 
         let keeps = |a: &Anchor| {
             same_track
@@ -196,10 +212,11 @@ impl MediaClock {
                 since: now,
                 at_ms: now_ms,
                 stale,
+                jumps,
             },
         };
-        self.refused
-            .take_if(|(app, title)| *app != anchor.app || *title != anchor.title);
+        let track = track_token(&anchor.app, &anchor.title);
+        self.refused = self.refused.filter(|refused| *refused == track);
         let timeline = MediaTimeline {
             position_ms: anchor.position_ms,
             at_ms: anchor.at_ms,
@@ -209,6 +226,8 @@ impl MediaClock {
                 && anchor.length_ms > 0
                 && !anchor.stale
                 && self.refused.is_none(),
+            track,
+            jumps: anchor.jumps,
         };
         self.anchor = Some(anchor);
         timeline
@@ -486,8 +505,12 @@ mod tests {
     #[test]
     fn a_refused_seek_hides_the_knob_until_the_next_track() {
         let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        let line = p.read();
+        assert!(line.can_seek);
+        // 上一首的拒絕晚到：與這一首無關
+        p.clock.refuse_seek(line.track ^ 1);
         assert!(p.read().can_seek);
-        p.clock.refuse_seek();
+        p.clock.refuse_seek(line.track);
         assert_eq!(p.after(5_000), 35);
         assert!(!p.read().can_seek);
         p.title = "B";
@@ -504,14 +527,66 @@ mod tests {
             start: 100_000_000,
             ..raw(0, 70, None)
         };
-        assert_eq!(seek_target(&line, (0, 0), 0), Some(100_000_000));
-        assert_eq!(seek_target(&line, (0, 0), 5_000), Some(150_000_000));
-        assert_eq!(seek_target(&line, (0, 0), 900_000), Some(700_000_000));
+        let target = |range, position_ms| {
+            let request = SeekRequest {
+                position_ms,
+                track: 7,
+                length_ms: 60_000,
+            };
+            seek_target(&line, range, 7, &request)
+        };
+        assert_eq!(target((0, 0), 0), Some(100_000_000));
+        assert_eq!(target((0, 0), 5_000), Some(150_000_000));
+        assert_eq!(target((0, 0), 900_000), Some(700_000_000));
         let range = (200_000_000, 300_000_000);
-        assert_eq!(seek_target(&line, range, 5_000), Some(200_000_000));
-        assert_eq!(seek_target(&line, range, 50_000), Some(300_000_000));
-        assert_eq!(seek_target(&line, (0, 0), u64::MAX), None);
-        assert_eq!(seek_target(&raw(0, 0, None), (0, 0), 5_000), None);
+        assert_eq!(target(range, 5_000), Some(200_000_000));
+        assert_eq!(target(range, 50_000), Some(300_000_000));
+        assert_eq!(target((0, 0), u64::MAX), None);
+    }
+
+    /// 放開之後才換歌或換播放器：不可以把新的一段跳走。
+    #[test]
+    fn a_seek_for_another_track_or_player_is_dropped() {
+        let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        let request = p.read().seek_to(98_000);
+        let target =
+            |line: MediaTimeline, raw: &RawTimeline| seek_target(raw, (0, 0), line.track, &request);
+        assert_eq!(target(p.read(), &p.raw), Some(980_000_000));
+        p.title = "B";
+        assert_eq!(target(p.read(), &p.raw), None, "另一首一樣長的");
+        p.title = "A";
+        p.raw = raw(0, 180, Some(NOW_MS));
+        assert_eq!(target(p.read(), &p.raw), None, "同名但不一樣長");
+        p.raw = raw(0, 0, None);
+        assert_eq!(target(p.read(), &p.raw), None, "不知道總長");
+        let other_player = track_token("other", "A");
+        let same = raw(30, 243, Some(NOW_MS));
+        assert_eq!(seek_target(&same, (0, 0), other_player, &request), None);
+    }
+
+    /// 回報慢了一點與真的往回跳要分得出來：卡片只在後者往回走。
+    #[test]
+    fn only_a_reported_step_back_counts_as_a_jump() {
+        let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        assert_eq!(p.after(10_000), 40);
+        // 暫停時回報的位置比推算的少一秒
+        p.playing = false;
+        p.raw = raw(39, 243, Some(p.wall()));
+        assert_eq!(p.after(0), 39);
+        assert_eq!(p.read().jumps, 0);
+        // 同一條線改用較早的起點回報
+        p.playing = true;
+        p.raw = raw(41, 243, Some(p.wall()));
+        assert_eq!(p.after(5_000), 46);
+        p.raw = raw(36, 243, Some(p.wall() - 10_000));
+        assert_eq!(p.after(0), 46);
+        assert_eq!(p.read().jumps, 0);
+        // 使用者在播放器裡往回一秒
+        p.raw = raw(35, 243, Some(p.wall() - 10_000));
+        assert_eq!(p.after(0), 45);
+        assert_eq!(p.read().jumps, 1);
+        assert_eq!(p.after(5_000), 50);
+        assert_eq!(p.read().jumps, 1);
     }
 
     #[test]
