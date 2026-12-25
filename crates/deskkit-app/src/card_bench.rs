@@ -259,6 +259,9 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
         .as_deref()
         .map(|path| build_wallpaper(&gpu, path))
         .transpose()?;
+    if opts.bench_scenario.as_deref() == Some("card-faces") {
+        return faces(opts, registry, &gpu, wallpaper.as_ref());
+    }
     if opts.bench_scenario.as_deref() == Some("card-check") {
         return crate::card_check::run(opts, registry, &gpu, wallpaper.as_ref());
     }
@@ -273,6 +276,99 @@ fn build_wallpaper(gpu: &SharedGpuDevice, path: &Path) -> Result<WallpaperBlurCa
         1080,
         28.0,
     )?)
+}
+
+/// 載入一個套件並套用設定，餵入示意資料。
+fn load(
+    host: &deskkit_runtime::WasmComponentHost,
+    registry: &PackageRegistry,
+    id: &str,
+    extra: &[(&str, &str)],
+) -> Result<SandboxedComponentWidget> {
+    let pkg = registry.get(id).with_context(|| format!("沒有 {id}"))?;
+    let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
+    let (mut sandbox, mut config): (_, BTreeMap<String, String>) =
+        load_preview_sandbox(host, pkg, &defaults)?;
+    for (key, value) in extra {
+        config.insert((*key).to_string(), (*value).to_string());
+    }
+    sandbox.on_config_changed(&serialize_config_kv(&config))?;
+    feed_preview_samples(
+        &mut sandbox,
+        pkg,
+        &demo_telemetry_batch(DEMO_NOW_MS),
+        &demo_performance_batch(),
+        DEMO_NOW_MS,
+        &config,
+        false,
+    );
+    Ok(sandbox)
+}
+
+/// `card-faces`：各種時間與天空風格每次更新的成本；乘上每分鐘更新幾次就是每分鐘的成本。
+fn faces(
+    opts: &CliOptions,
+    registry: &PackageRegistry,
+    gpu: &SharedGpuDevice,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<()> {
+    /// `(設定鍵, 風格, 模式, 顯示秒數)`。
+    const FACES: [(&str, &str, &str, &str); 15] = [
+        ("clock_display_style", "classic", "clock", "false"),
+        ("clock_display_style", "classic", "clock", "true"),
+        ("clock_display_style", "analog_full", "clock", "false"),
+        ("clock_display_style", "dial_digits", "clock", "false"),
+        ("clock_display_style", "dial_digits", "clock", "true"),
+        ("clock_display_style", "dial_square", "clock", "false"),
+        ("clock_display_style", "dial_square", "clock", "true"),
+        ("clock_display_style", "dial_simple", "clock", "false"),
+        ("clock_display_style", "dial_simple", "clock", "true"),
+        ("clock_display_style", "big_digits", "clock", "false"),
+        ("clock_display_style", "big_digits", "clock", "true"),
+        ("clock_display_style", "world_dials", "clock", "false"),
+        ("clock_display_style", "world_dials", "clock", "true"),
+        ("display_style", "sun_arc", "", "false"),
+        ("display_style", "moon_real", "", "false"),
+    ];
+    let bench = Bench {
+        gpu,
+        wallpaper,
+        rounds: usize::try_from(opts.duration_secs.unwrap_or(120))?,
+    };
+    let host = new_wasm_host(opts, None)?;
+    for (key, style, mode, seconds) in FACES {
+        let id = if mode.is_empty() {
+            "com.deskkit.weather"
+        } else {
+            "com.deskkit.time"
+        };
+        let config = [
+            (key, style),
+            ("mode", mode),
+            ("show_seconds", seconds),
+            ("show_second_hand", seconds),
+        ];
+        let mut widget = load(&host, registry, id, &config)?;
+        // 每秒更新的風格一次一秒；其餘每次跳到畫面會變的下一刻
+        let per_second = seconds == "true" || style == "analog_full";
+        let step = match style {
+            _ if per_second => 1_000,
+            "sun_arc" => 5 * 60_000,
+            "moon_real" => 60 * 60_000,
+            _ => 60_000,
+        };
+        for size in SIZES {
+            let mut trees = Vec::with_capacity(8);
+            for at in 0..8 {
+                let now = DEMO_NOW_MS + at * step;
+                widget.on_wakeup(now)?;
+                trees.push(render(&mut widget, size, now)?);
+            }
+            let label = format!("{style}（每 {} 秒）", step / 1_000);
+            bench.measure(&label, size, &trees)?;
+        }
+    }
+    Ok(())
 }
 
 fn cost(
@@ -293,31 +389,18 @@ fn cost(
         bench.rounds
     );
     let host = new_wasm_host(opts, None)?;
-    let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
-    let load = |id: &str, extra: &[(&str, &str)]| -> Result<SandboxedComponentWidget> {
-        let pkg = registry.get(id).with_context(|| format!("沒有 {id}"))?;
-        let (mut sandbox, mut config): (_, BTreeMap<String, String>) =
-            load_preview_sandbox(&host, pkg, &defaults)?;
-        for (key, value) in extra {
-            config.insert((*key).to_string(), (*value).to_string());
-        }
-        sandbox.on_config_changed(&serialize_config_kv(&config))?;
-        feed_preview_samples(
-            &mut sandbox,
-            pkg,
-            &demo_telemetry_batch(DEMO_NOW_MS),
-            &demo_performance_batch(),
-            DEMO_NOW_MS,
-            &config,
-            false,
-        );
-        Ok(sandbox)
-    };
     let mut clock = load(
+        &host,
+        registry,
         "com.deskkit.time",
         &[("mode", "clock"), ("show_seconds", "true")],
     )?;
-    let mut monitor = load("com.deskkit.system-monitor", &[("mode", "overview")])?;
+    let mut monitor = load(
+        &host,
+        registry,
+        "com.deskkit.system-monitor",
+        &[("mode", "overview")],
+    )?;
     for size in SIZES {
         let mut seconds = Vec::new();
         for second in 0..8 {

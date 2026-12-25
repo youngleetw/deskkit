@@ -191,6 +191,86 @@ const CARDS: [Placed; 26] = [
     ),
 ];
 
+/// `--bench-scenario faces`：時間與天空的風格，每種風格的七種尺寸排成一個畫面。
+const FACES: [(&str, &[(&str, &str)]); 9] = [
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "dial_digits")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "dial_square")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "dial_simple")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "big_digits")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "world_dials")],
+    ),
+    (
+        "com.deskkit.time",
+        &[
+            ("mode", "calendar"),
+            ("calendar_display_style", "lunar_vertical"),
+        ],
+    ),
+    (
+        "com.deskkit.time",
+        &[
+            ("mode", "progress"),
+            ("progress_display_style", "year_dots"),
+        ],
+    ),
+    ("com.deskkit.weather", &[("display_style", "moon_real")]),
+    ("com.deskkit.weather", &[("display_style", "sun_arc")]),
+];
+
+/// 一種風格的七種尺寸在畫面上的位置。
+const FACE_PLACES: [(WidgetSize, (f32, f32)); 7] = [
+    (WidgetSize::XLarge6x4, (40.0, 40.0)),
+    (WidgetSize::Large4x4, (564.0, 40.0)),
+    (WidgetSize::Tall2x4, (912.0, 40.0)),
+    (WidgetSize::Narrow1x2, (1084.0, 40.0)),
+    (WidgetSize::Short2x1, (1084.0, 216.0)),
+    (WidgetSize::Medium4x2, (40.0, 392.0)),
+    (WidgetSize::Small2x2, (564.0, 392.0)),
+];
+
+/// 各種月相的 4×4 卡片（接在 [`FACES`] 之後）：`(幾天後, 位置)`，依序是細月牙、上弦、凸月、望與朔。
+const MOONS: [(u64, (f32, f32)); 5] = [
+    (2, (40.0, 40.0)),
+    (6, (388.0, 40.0)),
+    (9, (736.0, 40.0)),
+    (14, (40.0, 392.0)),
+    (28, (388.0, 392.0)),
+];
+
+fn face_cards() -> Vec<Placed> {
+    let moon = FACES[7];
+    FACES
+        .iter()
+        .flat_map(|(id, config)| FACE_PLACES.map(|(size, at)| (*id, *config, size, at)))
+        .chain(MOONS.map(|(_, at)| (moon.0, moon.1, WidgetSize::Large4x4, at)))
+        .collect()
+}
+
+/// 第 `n` 張卡片的時刻：錶面是 10:09:36，指針不遮住 12 與 6；月亮是照亮約四分之三的那一天。
+fn face_time(n: usize) -> u64 {
+    const DAY_MS: u64 = 86_400_000;
+    let style = n / FACE_PLACES.len();
+    match n.checked_sub(FACES.len() * FACE_PLACES.len()) {
+        Some(moon) => DEMO_NOW_MS + MOONS.get(moon).map_or(0, |(days, _)| days * DAY_MS),
+        None if style == 7 => DEMO_NOW_MS + 9 * DAY_MS,
+        None => DEMO_NOW_MS - (20 * 60 + 24) * 1_000,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn run(
     opts: &CliOptions,
@@ -217,7 +297,14 @@ pub fn run(
     )?;
     let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
     let mut index = String::new();
-    for (n, (id, config, size, (x, y))) in CARDS.iter().enumerate() {
+    let faces = opts.bench_scenario.as_deref() == Some("faces");
+    let cards = if faces { face_cards() } else { CARDS.to_vec() };
+    let glass_steps: &[u8] = if faces {
+        &[0, 80]
+    } else {
+        &[0, 7, 13, 20, 40, 60, 70, 80, 100]
+    };
+    for (n, (id, config, size, (x, y))) in cards.iter().enumerate() {
         let Some(pkg) = registry.get(id) else {
             println!("[GLASS] 沒有 {id}，略過");
             continue;
@@ -233,7 +320,11 @@ pub fn run(
         let alarms = crate::audit_samples::samples_for(id)
             .into_iter()
             .find(|sample| sample.name == wanted);
-        let now_ms = alarms.as_ref().map_or(DEMO_NOW_MS, |sample| sample.now_ms);
+        let now_ms = if faces {
+            face_time(n)
+        } else {
+            alarms.as_ref().map_or(DEMO_NOW_MS, |sample| sample.now_ms)
+        };
         if let Some(sample) = alarms {
             sample.apply(&mut sandbox, &values)?;
         } else {
@@ -247,6 +338,9 @@ pub fn run(
                 false,
             );
         }
+        if faces {
+            sandbox.on_wakeup(now_ms)?;
+        }
         let (width_dip, height_dip) = size.dip_dimensions();
         for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
             let (nodes, _) = sandbox.on_render(ComponentFrameContext {
@@ -258,7 +352,7 @@ pub fn run(
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
-            for glass_pct in [0, 7, 13, 20, 40, 60, 70, 80, 100] {
+            for &glass_pct in glass_steps {
                 #[allow(clippy::cast_possible_truncation)]
                 let at = |v: f32| (v * SCALE).round() as i32;
                 let packet = RenderPacket {
