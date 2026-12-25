@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "sequence": 5,
+  "generated": "2026-12-25T02:12:00Z",
+  "widgets": [],
+  "revoked": [
+    {
+      "id": "io.github.sample-dev.example",
+      "wasm_sha256": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "reason": "樣本：會把使用者帶到誤導的網站",
+      "date": "2026-12-20"
+    }
+  ]
+}

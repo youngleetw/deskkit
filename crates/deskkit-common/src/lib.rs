@@ -61,6 +61,10 @@ pub mod widget_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_look;
 
+/// 社群倉庫的上架資料：樣式、預覽圖檔名與預覽設定（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_listing;
+
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic_file;
@@ -3231,6 +3235,10 @@ pub struct WidgetManifest {
     /// 通知的呈現方式（`[notifications]`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications: Option<ManifestNotificationsSection>,
+    /// 倉庫預覽圖用的設定值（`[preview.<樣式>]`，`[preview.all]` 套用到全部樣式）。
+    /// 只影響 `wgt preview` 產生的圖片，不影響安裝後的小工具（見 `store_listing`）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preview: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl ManifestPermissionsSection {
@@ -3392,6 +3400,8 @@ impl WidgetManifest {
         widget_config::check_config_visibility(&self.config)?;
         self.check_telemetry_by_mode()?;
         self.check_notifications()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        store_listing::check_preview(self)?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(

@@ -105,6 +105,7 @@ pub fn uninstall_facts(
             .into_iter()
             .map(str::to_string)
             .collect(),
+        local_programs: deskkit_connect::accounts::uses_local_programs(id, data_dir),
     }
 }
 

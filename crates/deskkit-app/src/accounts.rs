@@ -5,23 +5,30 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use deskkit_common::WidgetManifest;
 use deskkit_common::account_services::{self, AccountGroup};
 use deskkit_common::package::{PackageRegistry, PackageSource};
-use deskkit_connect::accounts::{self as link, Account, AccountState, AiRequest};
+use deskkit_connect::accounts::{
+    self as link, Account, AccountState, AiRequest, Quiet, SignInWait,
+};
 use deskkit_connect::{ActionContext, LiveUpdate};
 use deskkit_render::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
+    ManagerLocalSource, ManagerSignInWait,
 };
+use deskkit_runtime::HostActionRequest;
 
 use super::{ActiveWidget, load_widget_config_dpapi};
 
 /// 多久看一次用量快取檔有沒有改變（卡片自己的定時更新）。
 const CACHE_CHECK_GAP: Duration = Duration::from_secs(1);
+/// 多久看一次官方程式裝好了沒（只查看磁碟，不執行）。
+const PROGRAM_CHECK_GAP: Duration = Duration::from_secs(5);
 /// 「立即更新」最多顯示多久的「連線中」。
 const SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 /// 等待登入或登出完成、再更新其他卡片的上限。
@@ -36,7 +43,7 @@ fn account_of(service: &str) -> Option<Account> {
 fn sync_path(package: &str) -> Option<(&'static str, bool)> {
     let group = group(package)?;
     let account = account_of(group.services.first()?.id)?;
-    Some((account.sync_action(), account.is_ai()))
+    Some((account.sync_now_action(), account.is_ai()))
 }
 
 fn group(package: &str) -> Option<&'static AccountGroup> {
@@ -141,11 +148,58 @@ const fn view_state(state: AccountState) -> ManagerAccountState {
         AccountState::NotLinked => ManagerAccountState::NotLinked,
         AccountState::Connecting => ManagerAccountState::Connecting,
         AccountState::WaitingBrowser => ManagerAccountState::WaitingBrowser,
+        AccountState::ReadingUsage => ManagerAccountState::ReadingUsage,
         AccountState::Linked => ManagerAccountState::Linked,
         AccountState::NeedsSignIn => ManagerAccountState::NeedsSignIn,
         AccountState::Failed => ManagerAccountState::Failed,
+        AccountState::NoUsage => ManagerAccountState::NoUsage,
         AccountState::SigningOut => ManagerAccountState::SigningOut,
     }
+}
+
+const fn view_wait(wait: SignInWait) -> ManagerSignInWait {
+    match wait {
+        SignInWait::Fresh => ManagerSignInWait::Fresh,
+        SignInWait::Slow => ManagerSignInWait::Slow,
+        SignInWait::PageError => ManagerSignInWait::PageError,
+    }
+}
+
+/// Windows 省電模式目前是否開啟（主迴圈收到新的電池資料時更新）。
+static BATTERY_SAVER: AtomicBool = AtomicBool::new(false);
+
+pub fn set_battery_saver(on: bool) {
+    BATTERY_SAVER.store(on, Ordering::Relaxed);
+}
+
+/// 送出 AI 動作之前：告訴連結層現在能不能執行官方程式（遊戲與省電時不能）。
+pub fn update_quiet(action_path: &str) {
+    if !action_path.trim_start().starts_with("ai/") {
+        return;
+    }
+    link::set_quiet(if BATTERY_SAVER.load(Ordering::Relaxed) {
+        Some(Quiet::BatterySaver)
+    } else if deskkit_desktop::GameCheck::default().is_playing() {
+        Some(Quiet::Game)
+    } else {
+        None
+    });
+}
+
+/// 使用者點了卡片上的「立即更新」才算使用者要求的更新；小工具自己寫的不算。
+pub fn mark_user_fetch(request: &HostActionRequest, user_gesture: bool) -> HostActionRequest {
+    let HostActionRequest::OpenUri(uri) = request else {
+        return request.clone();
+    };
+    let is_fetch = uri
+        .strip_prefix(deskkit_common::HOST_ACTION_SCHEME)
+        .is_some_and(|path| deskkit_common::host_actions::host_action_verb(path) == "ai/fetch");
+    if !is_fetch {
+        return request.clone();
+    }
+    let suffix = if user_gesture { "?now" } else { "" };
+    let scheme = deskkit_common::HOST_ACTION_SCHEME;
+    HostActionRequest::OpenUri(format!("{scheme}ai/fetch{suffix}"))
 }
 
 /// 執行操作需要的宿主狀態。
@@ -248,6 +302,21 @@ impl AccountEnv<'_> {
     }
 }
 
+/// 可以改從官方程式讀取的服務。
+fn local_sources(data_dir: &Path) -> Vec<ManagerLocalSource> {
+    let services = account_services::groups().iter().flat_map(|g| g.services);
+    services
+        .filter_map(|s| {
+            let source = link::local_source(account_of(s.id)?, data_dir)?;
+            Some(ManagerLocalSource {
+                service: s.id.to_string(),
+                program: source.name.to_string(),
+                found: source.found,
+            })
+        })
+        .collect()
+}
+
 impl Instance {
     fn with_context<T>(&self, data_dir: &Path, run: impl FnOnce(&ActionContext<'_>) -> T) -> T {
         run(&ActionContext {
@@ -304,6 +373,9 @@ pub struct AccountDesk {
     /// 已經處理過的登入失敗訊息
     link_notices: BTreeMap<Account, u64>,
     notice_seq: u64,
+    /// 這台電腦上的官方程式與上次查看的時間
+    local: Vec<ManagerLocalSource>,
+    local_checked: Option<Instant>,
     /// 讀取 `offers` 時桌面上的實例
     instances: Vec<String>,
 }
@@ -356,6 +428,15 @@ impl AccountDesk {
             stale |= stamp != self.cache_stamp;
             self.cache_stamp = stamp;
         }
+        if self
+            .local_checked
+            .is_none_or(|at| now.saturating_duration_since(at) >= PROGRAM_CHECK_GAP)
+        {
+            self.local_checked = Some(now);
+            let local = local_sources(data_dir);
+            stale |= local != self.local;
+            self.local = local;
+        }
         let instances: Vec<String> = env.widgets.iter().map(|w| w.id().to_string()).collect();
         if instances != self.instances {
             self.instances = instances;
@@ -390,6 +471,10 @@ impl AccountDesk {
                         service: service.id.to_string(),
                         state,
                         code: link::device_code(account),
+                        wait: link::sign_in_wait(account).map(view_wait),
+                        detail: link::detail(account, data_dir),
+                        local: link::reads_locally(account, data_dir),
+                        signed_in: link::sign_in_saved(account, data_dir),
                         unsaved: link::unsaved_edits(account, group.package, data_dir),
                     });
                 }
@@ -398,8 +483,11 @@ impl AccountDesk {
                 match &latest {
                     Some((id, text)) if seen != Some(*id) => {
                         self.link_notices.insert(account, *id);
-                        // 開啟管理中心之前的失敗不再提起
-                        if !first {
+                        // 開啟管理中心之前的失敗不再提起；剛剛才發生的 AI 登入結果例外，
+                        // 使用者可能在瀏覽器登入時關掉了管理中心
+                        let recent =
+                            || account.is_ai() && link::notice_is_recent(account, group.package);
+                        if !first || recent() {
                             notice = Some(self.new_notice(
                                 group.package,
                                 Some(service.id),
@@ -427,6 +515,7 @@ impl AccountDesk {
             signing_in,
             notice,
             offers: env.offers(),
+            local: self.local.clone(),
             page: self.view.page.clone(),
         };
         self.set_view(view);
@@ -498,6 +587,9 @@ impl AccountDesk {
             (ManagerAccountAction::Cancel, Some(account)) => {
                 let _ = link::cancel(account, &command.package);
             }
+            (ManagerAccountAction::Reopen, Some(account)) => {
+                let _ = link::reopen(account);
+            }
             (ManagerAccountAction::SignIn { notice_accepted }, Some(account)) => {
                 let unread = account
                     .connect_action()
@@ -512,6 +604,12 @@ impl AccountDesk {
                     let request = AiRequest::SignIn { notice_accepted };
                     self.sign(account, request, command, env, data_dir);
                 }
+            }
+            (ManagerAccountAction::UseLocal, Some(account)) => {
+                self.sign(account, AiRequest::UseLocal, command, env, data_dir);
+            }
+            (ManagerAccountAction::UseBrowser, Some(account)) => {
+                self.sign(account, AiRequest::UseBrowser, command, env, data_dir);
             }
             (ManagerAccountAction::CopyCode, Some(account)) => {
                 if let Some(code) = link::device_code(account) {
@@ -542,6 +640,7 @@ impl AccountDesk {
         };
         instance.with_context(data_dir, |ctx| {
             if account.is_ai() {
+                update_quiet("ai/");
                 link::dispatch_ai_when_idle(account, request, ctx, env.tx);
             } else {
                 let path = if sign_out {
@@ -583,6 +682,7 @@ impl AccountDesk {
                 return;
             }
         }
+        update_quiet(path);
         let count = link::sync_count(package);
         if let Some(instance) = env.instance(package, &command.instance_key) {
             let _ =

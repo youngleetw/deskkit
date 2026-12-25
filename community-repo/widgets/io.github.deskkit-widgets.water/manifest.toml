@@ -1,0 +1,48 @@
+[widget]
+id = "io.github.deskkit-widgets.water"
+name = "喝水紀錄"
+version = "1.0.0"
+min_host_version = "0.11.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "點一下記一杯，看今天喝了多少"
+author = "DeskKit Widgets"
+accent_color = "#40C8E0"
+category = "life"
+
+[permissions]
+telemetry = []
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+type = "choice"
+default = "ring"
+presentation = "tiles"
+
+[[config.options]]
+value = "ring"
+label = "圓環"
+
+[[config.options]]
+value = "cups"
+label = "杯數"
+
+[[config.options]]
+value = "week"
+label = "本週"
+
+[[config]]
+key = "goal"
+label = "每天目標（杯）"
+type = "number"
+default = "8"
+min = 1
+max = 20
+step = 1

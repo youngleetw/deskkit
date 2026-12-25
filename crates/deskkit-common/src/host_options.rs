@@ -21,6 +21,14 @@ use crate::{
 pub const POWER_DEVICES: &str = "power.devices";
 /// 來源：使用者加入的家庭裝置。值為本機編號。
 pub const HOME_DEVICES: &str = "home.devices";
+/// 來源：認得、但現在沒有讀數的裝置（[`power_unread`]）。只供設定頁說明，不是可以選的項目。
+pub const POWER_UNREAD: &str = "power.unread";
+/// 來源：同廠牌、但不認得或沒有可用通道的裝置（[`power_unknown`]），一部一項。
+pub const POWER_UNKNOWN: &str = "power.unknown";
+/// [`power_unread`] 中等著使用者開啟「嘗試讀取未實測的裝置」的項目的值。
+pub const UNREAD_WAITING: &str = "waiting";
+/// 宿主傳給裝置電量小工具的設定鍵：有幾個裝置等著使用者開啟讀取。
+pub const DEVICES_WAITING_KEY: &str = "devices_waiting";
 /// 使用 [`POWER_DEVICES`] 需要的遙測權限。
 pub const POWER_DEVICES_PERMISSION: &str = "power.wireless_devices";
 /// 以前另外指定裝置名稱的設定；[`upgrade`] 把它併進選項的值。
@@ -264,6 +272,35 @@ pub fn power_devices(
         source: POWER_DEVICES.to_string(),
         options: host.into_iter().chain(devices).collect(),
         names: wireless.iter().map(|dev| dev.name.clone()).collect(),
+    }
+}
+
+/// [`POWER_UNREAD`] 的清單：每一項為（產品名稱, 原因, 是否等著使用者開啟讀取）。
+pub fn power_unread(items: impl Iterator<Item = (String, &'static str, bool)>) -> HostOptionList {
+    let row = |(name, why, waiting): (String, &str, bool)| {
+        let value = if waiting { UNREAD_WAITING } else { "" };
+        let extra = OptionExtra {
+            origin: OptionOrigin::Host,
+            detail: why.to_string(),
+            disabled: true,
+            ..OptionExtra::default()
+        };
+        option(value.to_string(), clean(&name), extra)
+    };
+    HostOptionList {
+        source: POWER_UNREAD.to_string(),
+        options: items.map(row).collect(),
+        names: Vec::new(),
+    }
+}
+
+/// [`POWER_UNKNOWN`] 的清單；只有數量，內容在使用者要複製時才讀取。
+#[must_use]
+pub fn power_unknown(count: usize) -> HostOptionList {
+    HostOptionList {
+        source: POWER_UNKNOWN.to_string(),
+        options: vec![ConfigChoiceOption::default(); count],
+        names: Vec::new(),
     }
 }
 

@@ -438,3 +438,23 @@ fn unfinished_migration_backups_are_cleared_after_it_finishes() {
     assert!(!folder.exists(), "清除後不留下記錄");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 只有使用者點擊的更新才算「立即更新」；小工具自己寫的標記不算，其他動作不變。
+#[test]
+fn only_a_click_counts_as_an_update_now() {
+    let uri = |text: &str| HostActionRequest::OpenUri(text.to_string());
+    let plain = "deskkit-action://ai/fetch";
+    let now = "deskkit-action://ai/fetch?now";
+    for asked in [plain, now] {
+        assert_eq!(mark_user_fetch(&uri(asked), true), uri(now));
+        assert_eq!(mark_user_fetch(&uri(asked), false), uri(plain));
+    }
+    for other in [
+        "deskkit-action://ai/login?kimi",
+        "https://example.com/ai/fetch",
+    ] {
+        assert_eq!(mark_user_fetch(&uri(other), true), uri(other));
+    }
+    assert_eq!(sync_path(AI), Some(("ai/fetch?now", true)));
+    assert_eq!(sync_path(TIME), Some(("calendar/sync", false)));
+}

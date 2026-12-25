@@ -1,0 +1,6 @@
+/widgets/*/target/
+/widgets/*/dist/
+__pycache__/
+/out/
+*.pem
+*.key

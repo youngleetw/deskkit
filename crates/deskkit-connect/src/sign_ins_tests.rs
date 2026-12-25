@@ -123,6 +123,9 @@ fn a_locked_sign_in_is_reported_not_used_and_tried_again() {
 /// AI 用量：每個服務的登入與金鑰、這台電腦的識別碼、用量快取與備份副本；晚到的結果不會重建快取。
 #[test]
 fn ai_usage_leaves_nothing_behind() {
+    let _turn = crate::local_program::TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = Dir::new("ai");
     for service in ["codex", "openrouter", "poe"] {
         save(&dir.0, &ai_login::secret_name(service), "{}").expect("save");
@@ -131,6 +134,9 @@ fn ai_usage_leaves_nothing_behind() {
     dir.write("ai-usage.json");
     dir.write("backups/b/secrets/ai-codex.bin");
     dir.write("ai-usage-notes.txt");
+    // 官方程式的選擇與工作資料夾也是 DeskKit 的
+    crate::ai_login::choose_local_for_test("gemini", &dir.0).expect("choose");
+    dir.write("ai-local-work/left.txt");
     assert_eq!(
         names(AI, &dir.0, &|_| true),
         ["ChatGPT / Codex", "OpenRouter", "Poe"]
@@ -143,6 +149,9 @@ fn ai_usage_leaves_nothing_behind() {
     assert!(left.is_empty(), "{left:?}");
     assert!(!dir.has("ai-usage.json") && !dir.has("backups/b/secrets/ai-codex.bin"));
     assert!(dir.has("ai-usage-notes.txt"));
+    // 解除安裝前已經開始的選擇：現在才完成也不會寫回來
+    assert!(crate::ai_login::choose_local_for_test("gemini", &dir.0).is_err());
+    assert!(!dir.has("ai-local-sources.json") && !dir.has("ai-local-work"));
     // 重新安裝後照常記錄
     reopen(AI, &dir.0);
     ai_login::record_late_result(&dir.0, "codex");

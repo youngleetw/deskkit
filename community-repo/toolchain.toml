@@ -1,0 +1,12 @@
+# CI 與作者使用的工具版本。改動這個檔案等於改變檢查規則，只能由維護者修改。
+
+[rust]
+version = "1.100.1"
+
+[deskkit]
+repo = "youngleetw/deskkit"
+# 提供 wgt.exe 與 deskkit-app.exe 的正式發行版（例如 "0.12.0"），必須是有 `wgt check` 的版本。
+version = ""
+# DeskKit-<版本>-windows-x64.zip 的 SHA-256（64 個小寫十六進位字元），從發行頁的 .sha256 抄來並自己核對。
+# 版本或雜湊空白時，所有檢查與發布都會停在安裝工具那一步。
+sha256 = ""

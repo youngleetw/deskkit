@@ -1223,6 +1223,58 @@ impl OffscreenRenderer {
         self.render_to_frame(gpu, packet, wallpaper)
     }
 
+    /// 這張透明卡片要用、還沒解碼的清楚桌布。先在背景執行緒 [`SharpSource::decode`] 再交給
+    /// [`Self::put_wallpaper`]，繪製時就不必停下來解碼。
+    ///
+    /// [`SharpSource::decode`]: crate::wallpaper::SharpSource::decode
+    #[must_use]
+    pub fn missing_wallpaper(
+        &self,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Option<crate::wallpaper::SharpSource> {
+        let here = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
+        here.filter(|_| card_palette(packet, here, None).blur < 0.999)
+            .and_then(|here| self.resources.under_glass.missing(here))
+    }
+
+    /// 放入背景解碼好的清楚桌布。
+    pub fn put_wallpaper(&mut self, gpu: &SharedGpuDevice, pixels: &crate::wallpaper::SharpPixels) {
+        self.resources.under_glass.put(gpu, pixels);
+    }
+
+    /// 先排好版面；接著繪製同一個 `packet` 時直接沿用。
+    ///
+    /// # Errors
+    /// 排版失敗時回傳 [`RenderError`]。
+    pub fn lay_out(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+    ) -> Result<(), RenderError> {
+        self.primitives_of(gpu, packet).map(drop)
+    }
+
+    fn primitives_of(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+    ) -> Result<Vec<DrawPrimitive>, RenderError> {
+        let measurer = DirectWriteMeasurer {
+            dwrite: &gpu.dwrite_factory,
+            formats: &self.resources.formats,
+            fonts: &self.resources.fonts,
+            audit_family: None,
+            heavier: card_heavier(packet),
+        };
+        self.resources.layout_engine.compute_flat(
+            &packet.nodes,
+            packet.width_dip,
+            packet.height_dip,
+            &measurer,
+        )
+    }
+
     fn prepare_under_glass(
         &mut self,
         gpu: &SharedGpuDevice,
@@ -1306,19 +1358,7 @@ impl OffscreenRenderer {
             .max(1.0) as u32;
         let dpi = dpi_scale * 96.0;
 
-        let measurer = DirectWriteMeasurer {
-            dwrite: &gpu.dwrite_factory,
-            formats: &self.resources.formats,
-            fonts: &self.resources.fonts,
-            audit_family: None,
-            heavier: card_heavier(packet),
-        };
-        let primitives = self.resources.layout_engine.compute_flat(
-            &packet.nodes,
-            packet.width_dip,
-            packet.height_dip,
-            &measurer,
-        )?;
+        let primitives = self.primitives_of(gpu, packet)?;
 
         let resources = &mut self.resources;
         // 每張離屏圖互不相關，不沿用上一張的字色

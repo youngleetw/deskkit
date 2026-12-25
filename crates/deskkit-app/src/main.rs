@@ -72,8 +72,10 @@ mod shared_settings;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
+mod store_previews;
 mod style_matrix;
 mod thumb_bench;
+mod thumb_prepare;
 mod thumbnails;
 mod tray_commands;
 mod updater;
@@ -100,6 +102,7 @@ use deskkit_common::package::{
     WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
     load_package_source_dir, serialize_config_kv, stage_package_removal,
 };
+use deskkit_common::store_listing::{PREVIEW_ALL, listed_styles, preview_config};
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::widget_config::{
@@ -324,19 +327,29 @@ fn load_widget_config_state_dpapi(
     let cipher = WindowsDpapiCipher;
     let mut loaded = load_instance_config_state(configs_dir, manifest, instance_key, Some(&cipher));
     // 舊版會把輸出裝置清單一起存進設定檔；那是當時的裝置，不是現在的
-    loaded.values.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        loaded.values.remove(key);
+    }
     loaded
 }
 
-/// 寫進設定檔的內容：不含目前的輸出裝置清單。
+/// 只在執行期有意義、不寫進設定檔的設定：目前的輸出裝置清單與等著開啟讀取的裝置數量。
+const LIVE_ONLY_KEYS: [&str; 2] = [
+    AUDIO_DEVICES_KEY,
+    deskkit_common::host_options::DEVICES_WAITING_KEY,
+];
+
+/// 寫進設定檔的內容：不含 [`LIVE_ONLY_KEYS`]。
 fn values_for_disk(
     values: &BTreeMap<String, String>,
 ) -> std::borrow::Cow<'_, BTreeMap<String, String>> {
-    if !values.contains_key(AUDIO_DEVICES_KEY) {
+    if !LIVE_ONLY_KEYS.iter().any(|key| values.contains_key(*key)) {
         return std::borrow::Cow::Borrowed(values);
     }
     let mut kept = values.clone();
-    kept.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        kept.remove(key);
+    }
     std::borrow::Cow::Owned(kept)
 }
 
@@ -585,6 +598,8 @@ struct CliOptions {
     audit_png_dir: Option<PathBuf>,
     /// `--render-glass <輸出資料夾> <桌布檔>`：把示意小工具以各種玻璃設定疊在桌布上，並量測文字對比
     render_glass: Option<(PathBuf, PathBuf)>,
+    /// `--render-store-previews <目錄> [100|150]`：社群倉庫用的預覽圖（見 [`store_previews`]）
+    store_previews: Option<store_previews::StorePreviewOptions>,
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
     quit: bool,
@@ -696,6 +711,7 @@ impl CliOptions {
             audit_strict: false,
             audit_png_dir: None,
             render_glass: None,
+            store_previews: None,
             open_manager: false,
             quit: false,
             install_file: None,
@@ -772,6 +788,14 @@ impl CliOptions {
                     if let (Some(dir), Some(file)) = (args.get(i + 1), args.get(i + 2)) {
                         opts.render_glass = Some((PathBuf::from(dir), PathBuf::from(file)));
                         i += 2;
+                    }
+                }
+                "--render-store-previews" => {
+                    if let Some((preview, used)) =
+                        store_previews::StorePreviewOptions::parse(&args[i + 1..])
+                    {
+                        opts.store_previews = Some(preview);
+                        i += used;
                     }
                 }
                 "--open-manager" => opts.open_manager = true,
@@ -2127,6 +2151,9 @@ fn print_usage() {
     println!(
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
     );
+    println!(
+        "      --render-store-previews <目錄> [100|150]  輸出社群倉庫用的預覽圖（每個樣式 × 尺寸 × 深淺色；由 wgt preview 呼叫）"
+    );
     println!("      --audit-strict          搭配 --audit-layout：字級過小與走勢圖抖動也視為失敗");
     println!(
         "      --text-scale <百分比>   搭配 --audit-layout：另外稽核管理中心在此 Windows 文字大小（100–225，預設 150）"
@@ -2306,6 +2333,7 @@ const fn is_resident_mode(opts: &CliOptions) -> bool {
         && opts.render_preview_dir.is_none()
         && !opts.audit_layout
         && opts.render_glass.is_none()
+        && opts.store_previews.is_none()
         && !opts.benchmark
         && !opts.bench_thumbnails
         && !opts.quit
@@ -2563,6 +2591,10 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     if let Some(ref preview_dir) = opts.render_preview_dir {
         run_render_preview(opts, &registry, preview_dir)?;
         return Ok(());
+    }
+
+    if let Some(preview) = &opts.store_previews {
+        return store_previews::run(opts, &registry, preview);
     }
 
     if let Some((dir, file)) = &opts.render_glass {
@@ -4710,9 +4742,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     true
                                 }
                                 ManagerHostEvent::QueryHostOptions(seen, slot) => {
+                                    let notes = deskkit_telemetry::wireless_notes();
                                     *slot = option_desk.query(
                                         seen,
                                         &worker.latest_snapshot(),
+                                        notes,
                                         home_host::options(),
                                     );
                                     false
@@ -5491,6 +5525,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     });
                                     false
                                 }
+                                ManagerHostEvent::CopyDeviceList(copied) => {
+                                    *copied = device_options::copy_unknown();
+                                    false
+                                }
                                 // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
                                 ManagerHostEvent::CopyToClipboard(text) => {
                                     let _ = write_clipboard_text(text.as_str());
@@ -6202,12 +6240,14 @@ fn step_desktop_widgets_frame(
         *last_telemetry_ts = snap.timestamp_ms;
         if let Some(ref bat) = snap.battery {
             worker.set_power_saver_mode(bat.battery_saver);
+            accounts::set_battery_saver(bat.battery_saver);
         }
         deskkit_common::system_prefs::set_plain_motion(
             snap.battery.as_ref().is_some_and(|b| b.battery_saver)
                 || deskkit_desktop::is_remote_session(),
         );
         device_options::settle(widgets, &snap, configs_dir, false);
+        device_options::sync_waiting(widgets);
         if fresh.contains(deskkit_telemetry::TelemetryChannel::AudioVolume)
             && snap.audio.is_some()
             && widgets.iter().any(|w| {
@@ -7312,7 +7352,7 @@ fn dispatch_host_actions(
             key,
             queued.user_gesture,
             now_ms,
-            queued.request.clone(),
+            accounts::mark_user_fetch(&queued.request, queued.user_gesture),
         ) {
             GateDecision::Dispatch(req) => allowed.push(req),
             GateDecision::Deferred { due_ms } => tracing::debug!(
@@ -7471,6 +7511,7 @@ fn execute_host_actions(
                             data_dir,
                             host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
+                        accounts::update_quiet(action_path);
                         if deskkit_connect::dispatch(action_path, &ctx, tx) {
                             accounts::clear_for_action(
                                 configs_dir,
@@ -7485,6 +7526,7 @@ fn execute_host_actions(
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
                         || home_host::handle(widget, action_path)
+                        || device_options::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -8306,6 +8348,7 @@ fn render_manager_previews(
     shots.extend(settings_preview_shots(&base));
     shots.extend(device_menu_shots(&base));
     shots.extend(home_host::preview::shots(&base));
+    shots.extend(device_notes_shots(&base));
     shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
@@ -9115,6 +9158,62 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 overlay,
                 MANAGER_FIRST_WIDGET_TAB + idx,
                 format!("manager_settings_menu_device_{name}_{theme_name}"),
+            ));
+        }
+    }
+    shots
+}
+
+/// 裝置電量設定頁中沒有讀到的裝置：等著開啟讀取、剛打開，以及其他原因。
+fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    use deskkit_common::host_options::{power_unknown, power_unread};
+    use deskkit_telemetry::Why;
+    let found = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.power");
+    let Some(idx) = found else {
+        return Vec::new();
+    };
+    let waiting = [
+        ("HECATE G5 Wireless", Why::NeedsSwitch),
+        ("PMO Aurora80", Why::NeedsSwitch),
+    ];
+    let reasons = [
+        ("HECATE G5 Wireless", Why::Silent),
+        ("PMO Aurora80", Why::NoPlace),
+        ("雷柏 VT9 Pro", Why::Away),
+        ("ATK N9", Why::Closed),
+    ];
+    let mut shots = Vec::new();
+    for (name, rows, on, unknown, content_scroll) in [
+        ("waiting", waiting.as_slice(), false, 0, 0.0),
+        ("reading", waiting.as_slice(), true, 0, 100_000.0),
+        ("reasons", reasons.as_slice(), true, 1, 100_000.0),
+    ] {
+        let rows = rows.iter();
+        let rows = rows.map(|(name, why)| {
+            let waiting = *why == Why::NeedsSwitch;
+            ((*name).to_string(), why.text(), waiting)
+        });
+        let lists = vec![power_unread(rows), power_unknown(unknown)];
+        for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut input = base.clone();
+            input.theme = theme;
+            input.widgets[idx].config_values.insert(
+                deskkit_render::TRY_UNVERIFIED_KEY.to_string(),
+                on.to_string(),
+            );
+            let overlay = ManagerPreviewOverlay {
+                host_options: lists.clone(),
+                content_scroll,
+                ..ManagerPreviewOverlay::default()
+            };
+            shots.push((
+                input,
+                overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_settings_devices_{name}_{tag}"),
             ));
         }
     }
@@ -10307,6 +10406,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         let sign_ins: &[&str] = match id {
             "focus" => &["Google 工作", "Microsoft To Do"],
             "time" => &["Google 日曆"],
+            "ai-usage" => &["Google Antigravity"],
             _ => &[],
         };
         let row = base
@@ -10319,6 +10419,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 uninstall_facts: deskkit_common::widget_data::UninstallFacts {
                     unsent: true,
                     sign_ins: sign_ins.iter().map(ToString::to_string).collect(),
+                    local_programs: id == "ai-usage",
                 },
                 ..deskkit_render::ManagerPreviewAccounts::default()
             }),
@@ -10354,7 +10455,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 format!("manager_store_{name}_{tag}"),
             ));
         }
-        for id in ["focus", "launcher", "media", "time"] {
+        for id in ["focus", "launcher", "media", "time", "ai-usage"] {
             if let Some((overlay, tab)) = confirm(id) {
                 let name = format!("manager_store_uninstall_{id}_{tag}");
                 shots.push((themed(base), overlay, tab, name));
@@ -10796,6 +10897,10 @@ fn audit_look_alikes(
             if let Some((_, filled)) = launcher_preview::audit_styles(pkg.id(), &config).first() {
                 config.clone_from(filled);
             }
+            // 同理：預設是空白狀態的小工具，以作者在 [preview.all] 寫的內容比較
+            if let Some(content) = manifest.preview.get(PREVIEW_ALL) {
+                config.extend(content.clone());
+            }
             WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style.clone()),
@@ -11108,6 +11213,17 @@ fn run_layout_audit(
         let (mut sandbox, base_config) = load_preview_sandbox(&wasm_host, pkg, &configs_dir)?;
         // 每個模式的預設樣式 + 每個版面相關選項
         let mut styles = style_matrix::style_cases(&pkg.manifest, &base_config);
+        // 有 [preview] 的套件：預覽圖用的內容也要排得下
+        if !pkg.manifest.preview.is_empty() {
+            styles.extend(listed_styles(&pkg.manifest).iter().map(|style| {
+                style_matrix::StyleCase {
+                    name: format!("preview={}", style.value),
+                    config: preview_config(&pkg.manifest, style),
+                    is_base: false,
+                    is_toggle: false,
+                }
+            }));
+        }
         styles.extend(
             launcher_preview::audit_styles(pkg.id(), &base_config)
                 .into_iter()
@@ -12468,7 +12584,9 @@ fn merge_runtime_config(
     mut fresh: BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    fresh.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        fresh.remove(key);
+    }
     for (key, value) in current {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }

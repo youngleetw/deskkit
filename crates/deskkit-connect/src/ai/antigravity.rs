@@ -73,9 +73,13 @@ impl Service for Antigravity {
 
     /// 憑證缺少專案識別碼時先開通（登入時開通失敗的補救）；被拒絕時不再送出用量請求。
     fn read(&self, link: &Link<'_>, saved: &mut GeminiCredential) -> Result<UsageSnapshot, Fault> {
-        if saved.project_id.is_empty() {
+        let recently = link.now().saturating_sub(saved.onboarded_at) < ONBOARD_GAP_SECS;
+        if saved.project_id.is_empty() && !recently {
             match onboard(link, &saved.access_token) {
-                Ok(account) => adopt(saved, account),
+                Ok(account) => {
+                    saved.onboarded_at = link.now();
+                    adopt(saved, account);
+                }
                 Err(fault @ (Fault::Expired | Fault::Refused | Fault::Later { .. })) => {
                     return Err(fault);
                 }
@@ -97,6 +101,12 @@ impl Service for Antigravity {
     }
 }
 
+/// 開通完成但服務沒有給專案時，隔多久再試一次；每次更新用量都重做只會更快被限流。
+const ONBOARD_GAP_SECS: i64 = 86_400;
+/// 開通的查詢次數與間隔（間隔與公開的 `google-gemini/gemini-cli` 相同）。
+const ONBOARD_TRIES: u32 = 4;
+const ONBOARD_WAIT: Duration = Duration::from_secs(5);
+
 fn adopt(saved: &mut GeminiCredential, account: AntigravityAccount) {
     if !account.project_id.is_empty() {
         saved.project_id = account.project_id;
@@ -110,13 +120,13 @@ fn token(link: &Link<'_>, fields: &[(&str, &str)]) -> Result<Value, Fault> {
     link.token(&Call::form(host, path, fields))
 }
 
-/// 用授權碼換取權杖。這個用戶端有公開的 client secret（所有安裝共用），交換時一併送出。
+/// 用授權碼換取權杖，並取得專案；另外回傳開通時遇到的失敗。這個用戶端有公開的 client secret（所有安裝共用），交換時一併送出。
 pub(in crate::ai_login) fn exchange(
     link: &Link<'_>,
     code: &str,
     verifier: &str,
     redirect_uri: &str,
-) -> Result<GeminiCredential, String> {
+) -> Result<(GeminiCredential, Option<Fault>), String> {
     let fields = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -128,20 +138,26 @@ pub(in crate::ai_login) fn exchange(
     let parsed = token(link, &fields).map_err(Fault::text)?;
     let (access_token, refresh_token, expires_at) =
         token_set_from_value(&parsed, link.now()).ok_or("權杖回應欄位不完整")?;
-    // 開通失敗時仍保存憑證，之後抓取用量時會再試一次並回報錯誤
-    let account = onboard(link, &access_token).unwrap_or_default();
-    Ok(GeminiCredential {
+    // 開通失敗時仍保存憑證；原因交給呼叫端，被限流或拒絕時不會緊接著又送一次
+    let (account, trouble) = match onboard(link, &access_token) {
+        Ok(account) => (account, None),
+        Err(fault) => (AntigravityAccount::default(), Some(fault)),
+    };
+    let onboarded_at = if trouble.is_none() { link.now() } else { 0 };
+    let credential = GeminiCredential {
         access_token,
         refresh_token,
         expires_at,
         project_id: account.project_id,
         tier_id: account.tier_id,
         plan_name: account.plan_name,
-    })
+        onboarded_at,
+    };
+    Ok((credential, trouble))
 }
 
 /// 先以 `loadCodeAssist` 查詢既有專案；沒有時以 `onboardUser` 建立並輪詢至完成
-/// （最多 6 次、每次間隔 2 秒）。仍沒有專案時回傳已取得的欄位。
+/// （次數有上限）。服務說完成就不再送出，即使沒有給專案；這時回傳已取得的欄位。
 fn onboard(link: &Link<'_>, access_token: &str) -> Result<AntigravityAccount, Fault> {
     let metadata = json!({
         "ideType": "IDE_UNSPECIFIED",
@@ -163,7 +179,10 @@ fn onboard(link: &Link<'_>, access_token: &str) -> Result<AntigravityAccount, Fa
         "tier_id": tier_id_or_default(&account.tier_id),
         "metadata": metadata,
     });
-    for _ in 0..6 {
+    for attempt in 0..ONBOARD_TRIES {
+        if attempt > 0 && link.world.pause(ONBOARD_WAIT).is_err() {
+            break;
+        }
         let parsed: Value =
             serde_json::from_str(&post(GEMINI_ONBOARD_PATH, &request)?).unwrap_or(Value::Null);
         if parsed.get("done").and_then(Value::as_bool) == Some(true) {
@@ -175,10 +194,7 @@ fn onboard(link: &Link<'_>, access_token: &str) -> Result<AntigravityAccount, Fa
                 if !done.plan_name.is_empty() {
                     account.plan_name = done.plan_name;
                 }
-                break;
             }
-        }
-        if link.world.pause(Duration::from_secs(2)).is_err() {
             break;
         }
     }

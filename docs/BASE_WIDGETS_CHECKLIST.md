@@ -119,6 +119,8 @@
   - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi（Apex 5／6、Vader 5 Pro）、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP，以及格式有公開資料佐證的代工方案滑鼠與鍵盤（`crates/deskkit-battery/src/odm`）。
   - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT／V30 系列滑鼠（第一代的 `BB` 與第二代的 `07` 報告）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
   - 預設關閉（「嘗試讀取未實測的裝置」；在「電力與裝置」的設定頁，適用於所有裝置電量小工具，切換後立即生效；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、較舊的 Flydigi（04B4:2412）、Keychron Nape Pro、雷柏 MT760／MT760 NL／VT7 ULTRA NL、VT3SE 系列、V500 Pro 鍵盤，與只有型號清單的雷柏機種。
+  - 沒有讀到的裝置（只以模擬的介面測試，尚未實機驗證）：認得的產品與原因列在設定頁（`Engine::unread`、`Buds::unread`），等著開啟讀取的數量以 `devices_waiting` 傳給卡片，只在沒有任何裝置可顯示時才說。關閉開關時不列舉序列埠，所以 ATK N9 不會列為「可以開啟讀取」。「列出偵測到的裝置」按下時才另外讀取產品名稱（USB 字串，不送出報告），藍牙裝置的名稱不列。
+  - 實機確認過的產品記在 `deskkit_battery::registry::VERIFIED`（產品 ID、名稱、日期、來源），加了一行就預設讀取；目前是空的。雷柏 VT9 Pro 只聽不問，本來就預設讀取，不需要這一行。
   - 藍牙耳機與喇叭（`crates/deskkit-battery/src/buds`，全部未在實機驗證）：
     - 預設開啟，只接收：Windows 自己的藍牙電量（0 視為未知；耳機斷線後不再顯示留下的舊數值）、Fast Pair 廣播（發送位址必須就是已連接的那部裝置，因此很少收得到；數值最多保留 5 分鐘）。
     - 預設關閉（同一個「嘗試讀取未實測的裝置」開關）：任何由 DeskKit 開啟的連線。先收聽 Fast Pair 訊息流（不送出任何東西）；它沒有電量時才用廠商的服務：Samsung Galaxy Buds、Nothing／CMF、Sony、Soundcore、華為／榮耀、Moto Buds。EMBERTON II 與 JBL（Charge 6、Flip 7、Live 770NC）的電量在低功耗藍牙那一側，只在 Windows 已顯示該側連上時才讀，因此多半不會有數值。

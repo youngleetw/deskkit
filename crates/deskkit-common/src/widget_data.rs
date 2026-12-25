@@ -36,7 +36,12 @@ pub struct UninstallFacts {
     pub unsent: bool,
     /// 會一併移除的登入（服務名稱）
     pub sign_ins: Vec<String>,
+    /// 正從使用者安裝的官方程式讀取（`agy`、Claude Code）
+    pub local_programs: bool,
 }
+
+/// 確認文字：官方程式自己的登入不是 `DeskKit` 的，解除安裝時不碰。
+const PROGRAMS_UNTOUCHED: &str = "agy 與 Claude Code 自己的登入不受影響。";
 
 /// 有自己資料的官方小工具。沒列出的沒有要刪除的資料，確認文字也不提。
 pub const WIDGET_DATA: &[WidgetData] = &[
@@ -192,6 +197,9 @@ impl WidgetData {
             text.extend(["這個小工具的帳號登入也會移除：", &names, "。"]);
         }
         text.push_str(self.untouched.unwrap_or_default());
+        if facts.local_programs {
+            text.push_str(PROGRAMS_UNTOUCHED);
+        }
         if self.in_scenes {
             // 情境是使用者自己存的桌面，不是 DeskKit 的備份
             text.push_str("已儲存的情境會留著自己的一份。");
@@ -309,6 +317,15 @@ mod tests {
         }
         assert_eq!(left, Vec::<String>::new());
         assert!(gone > 40, "{gone}");
+    }
+
+    #[test]
+    fn official_programs_are_mentioned_only_when_used() {
+        let ai = data_of("com.deskkit.ai-usage").expect("ai");
+        let mut facts = UninstallFacts::default();
+        assert!(!ai.describe_loss(&facts).contains("Claude Code"));
+        facts.local_programs = true;
+        assert!(ai.describe_loss(&facts).ends_with(PROGRAMS_UNTOUCHED));
     }
 
     #[test]

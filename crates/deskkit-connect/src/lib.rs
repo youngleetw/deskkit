@@ -10,6 +10,8 @@ pub mod calendar;
 mod calendar_sys;
 pub mod credential_files;
 pub mod http;
+mod job_object;
+mod local_program;
 mod local_time;
 pub(crate) mod secret_store;
 pub mod sign_ins;
@@ -124,7 +126,15 @@ fn dispatch_ai(
     tx: &Sender<LiveUpdate>,
     notice_accepted: bool,
 ) -> bool {
-    run_ai(action_path, ctx, tx, notice_accepted) != ai_login::Handled::NotMine
+    let handled = run_ai(action_path, ctx, tx, notice_accepted);
+    // 卡片上的登入不能因為正在更新或有放棄的登入就沒有反應
+    if handled == ai_login::Handled::Busy
+        && let Some(account) = accounts::sign_in_target(action_path)
+    {
+        let path = action_path.to_string();
+        accounts::queue_sign_in(account, path, ctx, tx, notice_accepted);
+    }
+    handled != ai_login::Handled::NotMine
 }
 
 /// 同 [`dispatch_ai`]，回傳實際的處理結果（例如因為忙碌而沒有開始）。
@@ -137,7 +147,7 @@ fn run_ai(
     accounts::before_ai_dispatch(action_path, ctx.data_dir);
     let handled = ai_login::handle(action_path, ctx, tx, notice_accepted);
     if handled == ai_login::Handled::Started {
-        accounts::after_ai_dispatch(action_path, ctx.widget_id, ctx.data_dir);
+        accounts::after_ai_dispatch();
     }
     handled
 }

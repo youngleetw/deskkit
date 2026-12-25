@@ -1,0 +1,209 @@
+{
+  "repo": "example-org/deskkit-widgets",
+  "public_key": "b50e00c6e9541397f81c7b4505471742779d04d29fa1e1be140b13d80555498d",
+  "host_version": "0.12.0",
+  "wit_version": "0.6.0",
+  "seen_sequence": 4,
+  "files": {
+    "package": "files/water-1.0.0.dkwidget",
+    "previews": "files/previews.zip"
+  },
+  "cases": [
+    {
+      "name": "valid",
+      "expect": "accept",
+      "why": "正確的索引；files/ 裡的兩個檔案與它的雜湊相符",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [
+        "io.github.deskkit-widgets.water"
+      ],
+      "generator_accepts": true
+    },
+    {
+      "name": "bad-signature",
+      "expect": "reject",
+      "why": "內容在簽章之後改過一個字",
+      "revoked": [],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "short-signature",
+      "expect": "reject",
+      "why": "簽章不是 64 個位元組",
+      "revoked": [],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "newer-schema",
+      "expect": "reject",
+      "why": "看不懂的 schema",
+      "revoked": [],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "old-sequence",
+      "expect": "reject",
+      "why": "sequence 比看過的 4 小（重放舊索引）",
+      "revoked": [],
+      "installable": [],
+      "generator_accepts": true
+    },
+    {
+      "name": "no-widgets",
+      "expect": "accept",
+      "why": "清單是空的，撤銷仍然有效",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": true
+    },
+    {
+      "name": "other-repo-url",
+      "expect": "reject_list",
+      "why": "套件的網址在別的倉庫",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "source-without-commit",
+      "expect": "reject_list",
+      "why": "source 指到分支而不是完整的提交雜湊",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "prerelease-version",
+      "expect": "reject_list",
+      "why": "版本帶有後綴",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "uppercase-hash",
+      "expect": "reject_list",
+      "why": "雜湊用了大寫",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "official-id",
+      "expect": "reject_list",
+      "why": "用了官方保留的 ID 前綴",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "hidden-character",
+      "expect": "reject_list",
+      "why": "名稱裡有改變文字方向的字元",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "duplicate-widget",
+      "expect": "reject_list",
+      "why": "同一個 ID 出現兩次",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "clashing-styles",
+      "expect": "reject_list",
+      "why": "兩個樣式的 value 只差大小寫",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "network-permission",
+      "expect": "reject_list",
+      "why": "permissions 有不認得的欄位（連網）",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "large-package",
+      "expect": "reject_list",
+      "why": "套件超過 2 MiB",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": false
+    },
+    {
+      "name": "unknown-channel-newer-host",
+      "expect": "accept",
+      "why": "這一版不認識的頻道，但小工具本來就要更新的 DeskKit：列出，不能安裝",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": true
+    },
+    {
+      "name": "unknown-channel-same-host",
+      "expect": "reject_list",
+      "why": "這一版不認識的頻道，min_host_version 卻說裝得上；撤銷仍然要套用",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [],
+      "generator_accepts": true
+    },
+    {
+      "name": "withdrawn",
+      "expect": "accept",
+      "why": "明確取消撤銷",
+      "revoked": [],
+      "installable": [
+        "io.github.deskkit-widgets.water"
+      ],
+      "generator_accepts": true
+    },
+    {
+      "name": "revoked-and-withdrawn",
+      "expect": "accept",
+      "why": "同一個雜湊同時撤銷與取消：以撤銷為準（產生器不會產生這種索引）",
+      "revoked": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "installable": [
+        "io.github.deskkit-widgets.water"
+      ],
+      "generator_accepts": false
+    }
+  ]
+}

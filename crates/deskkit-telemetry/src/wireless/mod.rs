@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskkit_battery::buds::{Buds, Headphones};
-use deskkit_battery::{Engine, Policy, Reading, Sighting, Source, airpods, merge};
+use deskkit_battery::registry::{self, Unknown};
+use deskkit_battery::{Engine, Policy, Reading, Sighting, Source, Unread, airpods, merge};
 use deskkit_common::{BatteryEvidence, WirelessDeviceBattery, WirelessDeviceKind};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -128,6 +129,35 @@ pub fn last_wireless_batteries() -> Vec<WirelessDeviceBattery> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+}
+
+/// 最近一輪沒有電量可顯示的裝置，供設定頁說明原因。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WirelessNotes {
+    /// 認得、但現在沒有讀數的裝置
+    pub unread: Vec<Unread>,
+    /// 同廠牌、但不認得或沒有可用通道的裝置有幾部
+    pub unknown: usize,
+}
+
+static NOTES: Mutex<WirelessNotes> = Mutex::new(WirelessNotes {
+    unread: Vec::new(),
+    unknown: 0,
+});
+
+/// 最近一輪的 [`WirelessNotes`]；不詢問裝置，立即返回。不可寫進記錄或報告（可能含自訂名稱）。
+#[must_use]
+pub fn wireless_notes() -> WirelessNotes {
+    NOTES.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// 列舉同廠牌、但不認得或沒有可用通道的裝置，並讀取它們的產品名稱；不送出任何報告。
+/// 每個沒有回應的裝置最多等 0.3 秒，不要在畫面執行緒上呼叫。
+#[must_use]
+pub fn read_unknown_devices() -> Vec<Unknown> {
+    let mut hids = hid::HidList::with_names();
+    hids.refresh(false);
+    registry::unknown_devices(&hids.interfaces())
 }
 
 /// 無線裝置電量的採集器。複製品共用同一條背景執行緒與結果，最後一個釋放時停止。
@@ -246,10 +276,11 @@ fn work(shared: &Shared, bell: &Receiver<()>) {
             try_unverified: shared.try_unverified.load(Ordering::Acquire),
             phone_link: shared.phone_link.load(Ordering::Acquire),
         };
-        let devices = round.run(policy, &shared.cancel);
+        let (devices, notes) = round.run(policy, &shared.cancel);
         if shared.cancel.is_set() {
             break;
         }
+        *NOTES.lock().unwrap_or_else(PoisonError::into_inner) = notes;
         LATEST
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -274,7 +305,11 @@ struct Round {
 }
 
 impl Round {
-    fn run(&mut self, policy: Policy, cancel: &Arc<Cancel>) -> Vec<WirelessDeviceBattery> {
+    fn run(
+        &mut self,
+        policy: Policy,
+        cancel: &Arc<Cancel>,
+    ) -> (Vec<WirelessDeviceBattery>, WirelessNotes) {
         let bluetooth = bluetooth::bluetooth_devices();
         let mut seen = bluetooth_sightings(&bluetooth);
         seen.extend(system::xinput_batteries().into_iter().map(xinput_sighting));
@@ -305,6 +340,7 @@ impl Round {
             }
         }
         seen.extend(asked);
+        let mut unread = self.engine.unread();
         if !cancel.is_set() {
             let air = self.listen(&bluetooth, cancel);
             seen.extend(self.apple_sightings(&bluetooth, &air));
@@ -320,8 +356,17 @@ impl Round {
             for change in self.buds.take_changes() {
                 tracing::info!("藍牙耳機電量：{change}");
             }
+            let now = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let has_level = |d: &Headphones| {
+                d.place
+                    .is_some_and(|at| seen.iter().any(|s| s.place == Some(at)))
+            };
+            unread.extend(self.buds.unread(connected, policy, now, has_level));
         }
-        merge::combine(seen, unix_ms())
+        let devices = merge::combine(seen, unix_ms());
+        unread.retain(|item| devices.iter().all(|dev| dev.name != item.name));
+        let unknown = registry::unknown_devices(&interfaces).len();
+        (devices, WirelessNotes { unread, unknown })
     }
 
     /// 被動收聽廣播；沒有連接會送出電量的耳機時完全不掃描。
@@ -439,6 +484,29 @@ mod tests {
         assert!(collector.newer_than(0).is_none());
         let inner = collector.inner.as_ref().expect("採集器");
         assert!(inner.bell.lock().expect("門鈴").is_none());
+    }
+
+    /// 剛讀完一輪就打開開關：下一個要求不受最短間隔限制，馬上開始。
+    #[test]
+    fn turning_the_switch_on_is_not_held_back_by_the_minimum_gap() {
+        let collector = WirelessCollector::default();
+        let inner = collector.inner.as_ref().expect("採集器");
+        let (sender, rings) = sync_channel(1);
+        *inner.bell.lock().expect("門鈴") = Some((sender, Instant::now()));
+        collector.request();
+        assert!(rings.try_recv().is_err(), "剛讀過");
+        collector.set_policy(Policy::default());
+        collector.request();
+        assert!(rings.try_recv().is_err(), "設定沒有改變");
+        collector.set_policy(Policy {
+            try_unverified: true,
+            phone_link: false,
+        });
+        collector.request();
+        assert!(rings.try_recv().is_ok());
+        assert!(inner.shared.try_unverified.load(Ordering::Acquire));
+        collector.request();
+        assert!(rings.try_recv().is_err(), "只提前一次");
     }
 
     /// 在這台電腦上執行完整的一輪：沒有對照表中的裝置時不送出任何報告。

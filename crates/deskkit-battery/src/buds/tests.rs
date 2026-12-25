@@ -229,6 +229,32 @@ fn refusals_back_off_and_never_switch_to_another_service() {
     assert_eq!(buds.take_changes().len(), 1, "同一種狀態只記一次");
 }
 
+/// 開關關閉時說得出有耳機可以讀；讀不到時說得出原因。
+#[test]
+fn earbuds_without_a_level_are_listed_with_the_reason() {
+    let mut radio = FakeRadio::new(|_| Err(OpenError::InUse));
+    let mut buds = Buds::new();
+    let devices = [
+        device("Pixel Buds", &[fastpair::STREAM]),
+        // 不認得的耳機不提
+        device("Plain", &[]),
+    ];
+    let why = |buds: &Buds, policy| -> Vec<(String, Why)> {
+        let list = buds.unread(&devices, policy, 0, |_| false);
+        list.into_iter().map(|u| (u.name, u.why)).collect()
+    };
+    buds.round(&devices, &[], OFF, &mut radio);
+    let name = "Pixel Buds".to_string();
+    assert_eq!(why(&buds, OFF), [(name.clone(), Why::NeedsSwitch)]);
+    assert!(
+        buds.unread(&devices, OFF, 0, |_| true).is_empty(),
+        "系統已有電量"
+    );
+    assert_eq!(why(&buds, ON), [], "還沒有問過");
+    minutes(&mut buds, &mut radio, &devices, 2);
+    assert_eq!(why(&buds, ON), [(name, Why::Closed)]);
+}
+
 #[test]
 fn a_service_used_by_another_program_is_left_alone() {
     let mut radio = FakeRadio::new(|_| Err(OpenError::InUse));

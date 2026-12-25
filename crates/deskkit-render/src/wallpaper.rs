@@ -299,37 +299,18 @@ impl WallpaperBlurCache {
         })
     }
 
-    /// 重新解碼出沒有模糊的桌布（只給管理中心的預覽圖，不長期保留）。
+    /// 這個螢幕沒有模糊的桌布要怎麼解碼（只給管理中心的預覽圖，不長期保留）。
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss
     )]
-    pub(crate) fn sharp(&self, gpu: &SharedGpuDevice) -> Result<SharpWallpaper, RenderError> {
+    pub(crate) fn sharp_source(&self) -> SharpSource {
         let half = |v: u32| ((v as f32) * SHARP_DOWNSCALE).round().max(16.0) as u32;
-        let area = (half(self.width_px), half(self.height_px));
-        // SAFETY: COM 單執行緒初始化後解碼並上傳為 Direct2D 點陣圖，沒有借用外部指標。
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let wic: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)
-                    .map_err(|e| RenderError::DeviceInit(format!("WIC factory: {e}")))?;
-            let decoded = decode_scaled(&wic, &self.source, area)?;
-            let ctx = gpu
-                .d2d_device
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .map_err(|e| classify_dx_error("CreateDeviceContext wallpaper", &e))?;
-            let bitmap = ctx
-                .CreateBitmapFromWicBitmap(&decoded.bitmap, None)
-                .map_err(|e| classify_dx_error("CreateBitmapFromWicBitmap", &e))?;
-            Ok(SharpWallpaper {
-                bitmap,
-                scale: (
-                    area.0 as f32 / self.cache_w as f32,
-                    area.1 as f32 / self.cache_h as f32,
-                ),
-                offset: (decoded.crop.0 as f32, decoded.crop.1 as f32),
-            })
+        SharpSource {
+            source: self.source.clone(),
+            area: (half(self.width_px), half(self.height_px)),
+            cache: (self.cache_w, self.cache_h),
         }
     }
 
@@ -651,6 +632,97 @@ unsafe fn decode_scaled(
 /// 管理中心的預覽用的清楚桌布相對於螢幕的大小。
 const SHARP_DOWNSCALE: f32 = 0.5;
 
+/// 一張還沒解碼的清楚桌布；可移到背景執行緒解碼。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SharpSource {
+    source: Source,
+    area: (u32, u32),
+    /// 模糊快取的大小
+    cache: (u32, u32),
+}
+
+/// 解碼好、還沒放上繪圖裝置的清楚桌布。
+pub struct SharpPixels {
+    from: SharpSource,
+    /// 讀不出來時為 `None`
+    image: Option<SharpImage>,
+}
+
+struct SharpImage {
+    pixels: Vec<u8>,
+    size: (u32, u32),
+    /// 螢幕範圍的左上角
+    crop: (u32, u32),
+}
+
+impl SharpSource {
+    /// 讀檔並解碼（數十到上百毫秒）。
+    #[must_use]
+    pub fn decode(self) -> SharpPixels {
+        // SAFETY: 在目前的執行緒初始化 COM 後解碼；WIC 物件不離開這個函式。
+        let decoded = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_ALL)
+                .ok()
+                .and_then(|wic| decode_scaled(&wic, &self.source, self.area).ok())
+        };
+        SharpPixels {
+            image: decoded.map(|d| SharpImage {
+                pixels: d.pixels,
+                size: d.size,
+                crop: d.crop,
+            }),
+            from: self,
+        }
+    }
+}
+
+impl SharpPixels {
+    pub(crate) const fn from(&self) -> &SharpSource {
+        &self.from
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn upload(&self, gpu: &SharedGpuDevice) -> Option<SharpWallpaper> {
+        let SharpImage { pixels, size, crop } = self.image.as_ref()?;
+        let (width, height) = *size;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        if pixels.len() < width as usize * height as usize * 4 {
+            return None;
+        }
+        // SAFETY: `pixels` 在呼叫期間有效，長度已確認涵蓋 `height` 列、每列 `width * 4` 位元組。
+        let bitmap = unsafe {
+            gpu.d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .and_then(|ctx| {
+                    ctx.CreateBitmap(
+                        D2D_SIZE_U { width, height },
+                        Some(pixels.as_ptr().cast()),
+                        width * 4,
+                        &raw const props,
+                    )
+                })
+                .ok()?
+        };
+        Some(SharpWallpaper {
+            bitmap,
+            scale: (
+                self.from.area.0 as f32 / self.from.cache.0 as f32,
+                self.from.area.1 as f32 / self.from.cache.1 as f32,
+            ),
+            offset: (crop.0 as f32, crop.1 as f32),
+        })
+    }
+}
+
 /// 沒有模糊的桌布：桌面上的透明卡片直接透出真正的桌布，管理中心的預覽圖則要自己畫。
 pub(crate) struct SharpWallpaper {
     bitmap: ID2D1Bitmap1,
@@ -689,7 +761,21 @@ impl SharpWallpapers {
         all: &WallpaperBlurCache,
         here: &WallpaperBlurCache,
     ) {
-        self.prepare_with(all, here, || here.sharp(gpu).ok());
+        self.prepare_with(all, here, || here.sharp_source().decode().upload(gpu));
+    }
+
+    /// `here` 的清楚桌布還沒備好時，回傳要解碼的來源。
+    pub(crate) fn missing(&self, here: &WallpaperBlurCache) -> Option<SharpSource> {
+        let ready = self.0.iter().any(|(source, _)| *source == here.source);
+        (!ready).then(|| here.sharp_source())
+    }
+
+    /// 放入在別處解碼好的清楚桌布。
+    pub(crate) fn put(&mut self, gpu: &SharedGpuDevice, pixels: &SharpPixels) {
+        let source = &pixels.from().source;
+        if !self.0.iter().any(|(known, _)| known == source) {
+            self.0.push((source.clone(), pixels.upload(gpu)));
+        }
     }
 
     fn prepare_with(
@@ -1192,7 +1278,7 @@ mod tests {
             let here = all.at(x, 50);
             sharp.prepare_with(all, here, || {
                 decodes.set(decodes.get() + 1);
-                here.sharp(&gpu).ok().filter(|_| ok)
+                here.sharp_source().decode().upload(&gpu).filter(|_| ok)
             });
             sharp.get(here).is_some()
         };

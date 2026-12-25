@@ -427,6 +427,8 @@ dependencies = [
  "anyhow",
  "deskkit-common",
  "deskkit-runtime",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
