@@ -1234,6 +1234,7 @@ impl StocksWidget {
             self.symbol_title_row(first, 10, self.refresh_hint(), now_ms),
             self.spark_or_spacer(first),
         ];
+        let mut gap = 3.0;
         if self.is_empty() {
             children.push(self.empty_message(now_ms));
         } else {
@@ -1243,11 +1244,14 @@ impl StocksWidget {
             } else {
                 price.push(self.status_node(now_ms));
             }
-            children.push(opens(first, column(3.0, price)));
+            // 提示自成一行時多一列：間距收 1 DIP，走勢線不必更矮
+            if price.len() > 2 {
+                gap = 2.0;
+            }
+            children.push(opens(first, column(gap, price)));
         }
         UiNode::VStack {
-            // 提示自成一行時多一列：間距收 1 DIP，走勢線不必更矮
-            gap: if children.len() > 4 { 2.0 } else { 3.0 },
+            gap,
             padding: CARD_PADDING_DIP,
             children,
         }
