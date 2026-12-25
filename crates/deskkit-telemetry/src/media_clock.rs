@@ -582,11 +582,7 @@ mod tests {
         assert_eq!(p.after(0), 46);
         assert_eq!(p.read().jumps, 0);
         // 使用者在播放器裡往回一秒
-<<<<<<< HEAD
-        p.raw = raw(35, 243, Some(p.wall() - 10_000));
-=======
         p.raw = raw(34, 243, Some(p.wall() - 11_000));
->>>>>>> p12-media-seek
         assert_eq!(p.after(0), 45);
         assert_eq!(p.read().jumps, 1);
         assert_eq!(p.after(5_000), 50);
