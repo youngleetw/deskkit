@@ -206,12 +206,12 @@ impl PanelAsset {
                 mark: sheet.is_none().then(|| with(1.0)),
             };
         }
-        let (alpha, (line_alpha, width)) = (TRAY_ALPHA, TRAY_LINE);
+        let (alpha, (line_alpha, thick)) = (TRAY_ALPHA, TRAY_LINE);
         let frosted = if luma(ink) > 0.5 { alpha.0 } else { alpha.1 };
         let clear = palette.clear.clamp(0.0, 1.0);
         PanelLook {
             fill: Some(with(frosted + (alpha.2 - frosted) * clear)),
-            line: (clear > 0.001).then(|| (with(line_alpha * clear), width)),
+            line: (clear > 0.001).then(|| (with(line_alpha * clear), thick)),
             mark: None,
         }
     }

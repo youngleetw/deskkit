@@ -216,10 +216,11 @@ impl NowPlayingMode {
         label(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_lyrics(&self, size: WidgetSize, width: f32) -> UiNode {
         match size {
             // 太窄放不下歌詞：封面、歌名與播放鍵
-            WidgetSize::Narrow1x2 => self.live_narrow(self.live_cover(52)),
+            WidgetSize::Narrow1x2 => self.live_narrow(Self::live_cover(52)),
             WidgetSize::Short2x1 => {
                 let words = width - 44.0;
                 let body = if self.lyrics.readable() || self.lyrics.status == Status::NoFolder {
@@ -313,7 +314,7 @@ impl NowPlayingMode {
                     gap: 16.0,
                     padding: CARD_PADDING_DIP,
                     children: vec![
-                        self.live_cover(128),
+                        Self::live_cover(128),
                         column(0.0, right).with_flex_share(1.0),
                     ],
                 }
@@ -373,7 +374,7 @@ impl NowPlayingMode {
                     gap: 24.0,
                     padding: CARD_PADDING_DIP,
                     children: vec![
-                        self.live_side(self.live_cover(150), 150.0),
+                        self.live_side(Self::live_cover(150), 150.0),
                         column(0.0, right).with_flex_share(1.0),
                     ],
                 }

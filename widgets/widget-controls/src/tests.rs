@@ -22,7 +22,6 @@ fn heard(widget: &mut ControlsWidget, percent: u8, muted: bool) {
         audio: Some(AudioSnapshot {
             volume_pct: percent,
             muted,
-            ..Default::default()
         }),
         ..Default::default()
     };
@@ -65,7 +64,7 @@ fn a_press_asks_for_the_opposite_state_once() {
     // 等 Windows 回報之前不會再送出，也不先畫成已開啟
     assert_eq!(w.panel.look(Item::Wifi), Look::Waiting);
     assert!(!w.on_action("switch:wifi"));
-    assert!(calls().is_empty());
+    assert_eq!(calls(), [""; 0]);
     w.on_config_changed("controls_state=wifi:on;bluetooth:off;hdr:off;dark:off")
         .expect("config");
     w.on_action("switch:wifi");
@@ -83,7 +82,7 @@ fn dark_mode_and_locked_items_open_windows_settings() {
     }
     w.on_action("switch:dark");
     w.on_action("switch:wifi");
-    assert!(calls().is_empty());
+    assert_eq!(calls(), [""; 0]);
     w.on_action("settings:colors");
     w.on_action("settings:wifi");
     w.on_action("settings:privacy");
@@ -105,7 +104,7 @@ fn settings_and_imported_layouts_never_do_anything() {
     for size in WidgetSize::ALL {
         let _ = drawn(&w, size);
     }
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
 }
 
 #[test]
@@ -124,7 +123,7 @@ fn sliders_send_the_position_and_ignore_repeats() {
     assert!(!desktop.on_action_with_payload("brightness_set", Some("pos:0.5:0.5")));
     assert!(!desktop.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
     assert!(!desktop.on_action("mute"));
-    assert!(calls().is_empty());
+    assert_eq!(calls(), [""; 0]);
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! 便條紙的內容：最多八則，每則有顏色、文字與最後編輯的時間。
 
+use std::fmt::Write as _;
+
 /// 一張卡片最多幾則。
 pub const MAX_NOTES: usize = 8;
 /// 一則最多幾個字（與輸入框相同）。
@@ -87,7 +89,7 @@ impl Board {
         })
     }
 
-    pub const fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> bool {
         self.notes.len() >= MAX_NOTES
     }
 
@@ -192,7 +194,7 @@ impl Board {
         for note in &self.notes {
             let text = note.text.replace('\\', "\\\\").replace('\n', "\\r");
             wire.push('\n');
-            wire.push_str(&format!("{};{};{text}", note.tint.id(), note.edited_ms));
+            let _ = write!(wire, "{};{};{text}", note.tint.id(), note.edited_ms);
         }
         wire
     }

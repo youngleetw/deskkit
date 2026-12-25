@@ -199,13 +199,7 @@ impl WeatherWidget {
     }
 
     /// 今天起 `count` 天的日出與日落；沒有的那一天略過。
-    fn sun_days(
-        &self,
-        here: &Here,
-        known: bool,
-        data: Option<&WeatherData>,
-        count: usize,
-    ) -> Vec<SunDay> {
+    fn sun_days(here: &Here, known: bool, data: Option<&WeatherData>, count: usize) -> Vec<SunDay> {
         let compute = known && here.place.is_some();
         (0..count)
             .filter_map(|index| {
@@ -224,6 +218,7 @@ impl WeatherWidget {
     // ---- 日出日落 ----
 
     /// 日出日落風格；連今天的時刻都不知道時為 `None`，由呼叫端顯示「無資料」。
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_sun(
         &self,
         size: WidgetSize,
@@ -231,7 +226,7 @@ impl WeatherWidget {
         now_ms: u64,
     ) -> Option<UiNode> {
         let (here, known) = self.here(now_ms);
-        let days = self.sun_days(&here, known, data, 10);
+        let days = Self::sun_days(&here, known, data, 10);
         let today = *days.first().filter(|day| day.day == here.today)?;
         let share = |minute: f64| minute / DAY_MINUTES;
         let now = here.now_secs - here.midnight(here.today);
@@ -517,6 +512,7 @@ impl WeatherWidget {
 
     // ---- 月相 ----
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_moon(&self, size: WidgetSize, now_ms: u64) -> UiNode {
         let (here, _) = self.here(now_ms);
         let now = moon_at(here.now_secs);

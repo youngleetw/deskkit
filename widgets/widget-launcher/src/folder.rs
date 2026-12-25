@@ -337,7 +337,7 @@ impl LauncherWidget {
 
     fn small_icons(&self, range: std::ops::Range<usize>, side: u8) -> Vec<UiNode> {
         let slots: Vec<&Slot> = self.slots.iter().take(range.end).collect();
-        self.folder_tiles(&slots, side, false)
+        Self::folder_tiles(&slots, side, false)
             .into_iter()
             .map(|tile| tile.with_width(f32::from(side)))
             .collect()
@@ -426,7 +426,7 @@ impl LauncherWidget {
     /// 沒有底列的尺寸：放不下時最後一格是「下一頁」。
     fn paged_tiles(&self, capacity: usize, side: u8, labels: bool) -> Vec<UiNode> {
         if self.slots.len() <= capacity {
-            return self.folder_tiles(&self.slots.iter().collect::<Vec<_>>(), side, labels);
+            return Self::folder_tiles(&self.slots.iter().collect::<Vec<_>>(), side, labels);
         }
         let per_page = capacity - 1;
         let (at, _) = self.page.of(self.slots.len(), per_page);
@@ -436,7 +436,7 @@ impl LauncherWidget {
             .skip(at * per_page)
             .take(per_page)
             .collect();
-        let mut tiles = self.folder_tiles(&shown, side, labels);
+        let mut tiles = Self::folder_tiles(&shown, side, labels);
         // 最後一頁沒有放滿時，「下一頁」仍在同一格
         while tiles.len() < per_page {
             tiles.push(UiNode::HStack {
@@ -485,12 +485,12 @@ impl LauncherWidget {
             columns,
             gap,
             padding: 0.0,
-            children: self.folder_tiles(&slots.collect::<Vec<_>>(), side, labels),
+            children: Self::folder_tiles(&slots.collect::<Vec<_>>(), side, labels),
         }
     }
 
     /// 圖示磚；`labels` 為 `false` 時不寫名稱（朗讀仍有名稱）。
-    pub(crate) fn folder_tiles(&self, slots: &[&Slot], side: u8, labels: bool) -> Vec<UiNode> {
+    pub(crate) fn folder_tiles(slots: &[&Slot], side: u8, labels: bool) -> Vec<UiNode> {
         let names: Vec<&str> = slots.iter().map(|slot| slot.label()).collect();
         let monograms = launcher::monograms(&names);
         slots
@@ -510,8 +510,7 @@ impl LauncherWidget {
 
     /// 清單的一列：圖示、名稱，整列可以點。
     pub(crate) fn item_row(&self, slot: &Slot, side: u8, height: f32) -> UiNode {
-        let mut cells: Vec<UiNode> = self
-            .folder_tiles(&[slot], side, false)
+        let mut cells: Vec<UiNode> = Self::folder_tiles(&[slot], side, false)
             .into_iter()
             .map(|tile| tile.with_width(f32::from(side)))
             .collect();
@@ -533,8 +532,7 @@ impl LauncherWidget {
         let recents: Vec<(&Slot, Recent)> = self.recents(5);
         for (slot, recent) in recents {
             let detail = self.last_opened(recent);
-            let mut cells: Vec<UiNode> = self
-                .folder_tiles(&[slot], 28, false)
+            let mut cells: Vec<UiNode> = Self::folder_tiles(&[slot], 28, false)
                 .into_iter()
                 .map(|tile| tile.with_width(28.0))
                 .collect();

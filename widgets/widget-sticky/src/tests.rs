@@ -89,7 +89,7 @@ fn settings_and_imported_layouts_never_carry_text_or_actions() {
     let _ = take_open_uri_calls();
     let w = widget("color=blue\nedit=惡意\nadd=惡意\nsticky_v1=v1;0;pink;\\npink;1;惡意");
     assert!(w.board.shown().is_none());
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
     let manifest = include_str!("../manifest.toml");
     assert_eq!(manifest.matches("[[config]]").count(), 1, "設定裡只有顏色");
 }
@@ -150,7 +150,7 @@ fn lines_break_like_chinese_text() {
     let lines = wrap::lines("今天要買牛奶，雞蛋。", 10.0, 60.0, 4);
     assert_eq!(lines, ["今天要買牛", "奶，雞蛋。"], "句讀不放到行首");
     assert_eq!(wrap::lines("一二三四五六七八", 10.0, 40.0, 1), ["一二三…"]);
-    assert!(wrap::lines("   ", 10.0, 40.0, 2).is_empty());
+    assert_eq!(wrap::lines("   ", 10.0, 40.0, 2), [""; 0]);
     let link = "https://example.com/".repeat(4);
     assert!(
         wrap::lines(&link, 10.0, 60.0, 20).len() > 4,

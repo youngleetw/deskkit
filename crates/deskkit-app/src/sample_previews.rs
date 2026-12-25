@@ -89,14 +89,16 @@ pub fn needs_sample(
             on("show_events") && !wire("calendar_events_state").contains(";ev=")
         }
         // 待辦與便條紙的內容不帶進預覽（`preview_settings`），也讀不到卡片上的計時、紀錄與鬧鐘，
-        // 使用者的照片只出現在桌面的卡片上：預覽永遠沒有真實內容
+        // 使用者的照片只出現在桌面的卡片上，開關的狀態也只送到那裡：預覽永遠沒有真實內容
         (
-            "com.deskkit.focus" | "com.deskkit.timer" | "com.deskkit.alarm" | "com.deskkit.album"
-            | "com.deskkit.sticky",
+            "com.deskkit.focus"
+            | "com.deskkit.timer"
+            | "com.deskkit.alarm"
+            | "com.deskkit.album"
+            | "com.deskkit.sticky"
+            | "com.deskkit.controls",
             _,
         ) => true,
-        // 開關的狀態由宿主直接送到桌面的卡片，預覽只畫示意
-        ("com.deskkit.controls", _) => true,
         ("com.deskkit.media", "now-playing") => {
             t.media.as_ref().is_none_or(|m| m.title.trim().is_empty())
         }

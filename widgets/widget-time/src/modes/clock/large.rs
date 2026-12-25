@@ -28,8 +28,6 @@ impl Face<'_> {
     pub(super) fn large(&self) -> UiNode {
         let wide = self.size == WidgetSize::XLarge6x4;
         match (self.clock.style, wide) {
-            (Style::Classic, false) => self.classic_large(),
-            (Style::Classic, true) => self.classic_wide(),
             (Style::WorldClock, false) => self.world_grid(2, 4),
             (Style::WorldClock, true) => self.world_grid(3, 3),
             (Style::MinimalGiant, false) => self.giant_large(),
@@ -42,7 +40,7 @@ impl Face<'_> {
             (Style::AnalogHands, true) => self.faces(3, 2),
             (Style::Digits, false) => self.figures_large(),
             (Style::Digits, true) => self.figures_wide(),
-            // 其餘風格各有自己的大尺寸版面（見 `dials`）
+            // 經典；其餘風格各有自己的大尺寸版面（見 `dials`），不會走到這裡
             (_, false) => self.classic_large(),
             (_, true) => self.classic_wide(),
         }

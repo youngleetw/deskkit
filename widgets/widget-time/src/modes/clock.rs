@@ -107,6 +107,7 @@ const OPTICAL_PAD_MIN_HERO_DIP: f32 = 55.0;
 
 /// 時鐘模式的狀態。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 各自對應一個設定
 pub(crate) struct Clock {
     memory: ConfigMemory,
     use_24h: bool,
@@ -1345,7 +1346,7 @@ mod tests {
                         // 刻度數字的小錶面放不下秒的刻度
                         let too_small = style == "dial_digits" && !id.contains("@1");
                         let dial = id.starts_with("icon:dial_");
-                        let tick = on && !(too_small && !id.contains("@212"));
+                        let tick = on && (!too_small || id.contains("@212"));
                         assert!(!dial || moving == tick, "{style} {on} {size:?} {id}");
                     }
                 }

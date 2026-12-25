@@ -75,7 +75,7 @@ fn contrast(albedo: u8) -> u8 {
 )]
 fn sample(plane: &[u8], side: usize, x: f32, y: f32) -> f32 {
     let last = side - 2;
-    let spot = |v: f32| ((v + 1.0) * 0.5 * side as f32 - 0.5).clamp(0.0, last as f32 + 0.999);
+    let spot = |v: f32| (f32::midpoint(v, 1.0) * side as f32 - 0.5).clamp(0.0, last as f32 + 0.999);
     let (x, y) = (spot(x), spot(y));
     let (left, top) = (x as usize, y as usize);
     let (fx, fy) = (x - left as f32, y - top as f32);

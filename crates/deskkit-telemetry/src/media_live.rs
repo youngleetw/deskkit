@@ -160,7 +160,8 @@ mod tests {
             ..LiveMedia::default()
         };
         want_cover(false);
-        note(song("a"), || panic!("沒有卡片要封面"));
+        note(song("a"), || Some(vec![9]));
+        assert_eq!(live_media().cover, None, "沒有卡片要封面");
         want_cover(true);
         note(song("a"), || Some(vec![1, 2]));
         let first = live_media().cover.expect("cover");

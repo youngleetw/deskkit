@@ -330,7 +330,7 @@ impl Stage<'_> {
             let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
             self.ctx
                 .DrawLine(at(p.x, base), at(p.x + p.width, base), &floor, 0.75, None);
-            let mut last: Option<Vector2> = None;
+            let mut before: Option<Vector2> = None;
             for (index, ping) in pings.iter().enumerate() {
                 #[allow(clippy::cast_precision_loss)]
                 let x = (index as f32).mul_add(step, p.x + 3.0);
@@ -340,21 +340,21 @@ impl Stage<'_> {
                     radiusY: radius,
                 };
                 match ping {
-                    Ping::Unknown => last = None,
+                    Ping::Unknown => before = None,
                     Ping::Lost => {
-                        last = None;
+                        before = None;
                         self.ctx.FillEllipse(&dot(base, 2.5), &lost);
                     }
                     Ping::Delay(ms) => {
                         let here = at(x, base - tall * f32::from(*ms) / span);
-                        if let Some(from) = last {
+                        if let Some(from) = before {
                             let round = self.resources.round_stroke.as_ref();
                             self.ctx.DrawLine(from, here, &line, stroke, round);
                         } else {
                             // 只有一筆也看得到
                             self.ctx.FillEllipse(&dot(here.Y, stroke * 0.5), &line);
                         }
-                        last = Some(here);
+                        before = Some(here);
                     }
                 }
             }

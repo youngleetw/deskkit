@@ -1098,6 +1098,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // 每種原語一筆
     fn kinds() -> Vec<PrimitiveKind> {
         let text = |content: &str, size| PrimitiveKind::Text {
             content: content.to_string(),

@@ -178,10 +178,10 @@ fn ratio(value: &str) -> Option<f32> {
 /// 結尾的 `@<邊長>` 或 `@<寬>x<高>`。
 fn split_box(asset_id: &str) -> Option<(&str, (f32, f32))> {
     let (base, size) = asset_id.rsplit_once('@')?;
-    let side = |v: &str| number(v).map(|v| v.clamp(SIDE_DIP.0, SIDE_DIP.1));
+    let length = |v: &str| number(v).map(|v| v.clamp(SIDE_DIP.0, SIDE_DIP.1));
     let size = match size.split_once('x') {
-        Some((width, height)) => (side(width)?, side(height)?),
-        None => (side(size)?, side(size)?),
+        Some((width, height)) => (length(width)?, length(height)?),
+        None => (length(size)?, length(size)?),
     };
     Some((base, size))
 }

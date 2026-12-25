@@ -164,6 +164,7 @@ impl GridSpec {
 
 /// 啟動器小工具實例狀態。
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // 各自對應一個設定或狀態
 pub struct LauncherWidget {
     slots: Vec<Slot>,
     /// 顯示方式為清單（否則為圖示）

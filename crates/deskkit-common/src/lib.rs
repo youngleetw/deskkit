@@ -3958,11 +3958,10 @@ mod tests {
             ))
         };
         let parsed = hidden("all]\n\"cpu.utility\" = [\"small_2x2\"]").expect("valid");
-        let shown = |mode: &str, size| -> Vec<&str> {
-            parsed
-                .shown_telemetry(&with(mode), size)
-                .map(String::as_str)
-                .collect()
+        let shown = |mode: &str, size| -> Vec<String> {
+            let values = with(mode);
+            let found = parsed.shown_telemetry(&values, size);
+            found.cloned().collect()
         };
         assert_eq!(shown("all", WidgetSize::Small2x2), ["disk.space"]);
         assert_eq!(shown("all", WidgetSize::Large4x4).len(), 2);

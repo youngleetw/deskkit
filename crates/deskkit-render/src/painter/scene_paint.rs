@@ -193,7 +193,7 @@ impl Scene<'_> {
         unsafe {
             self.city_plate(dial, center, radius)?;
             match dial.face {
-                Face::Digits => return self.digits(dial, center, radius * inset, palette),
+                Face::Digits => return self.digits(*dial, center, radius * inset, palette),
                 Face::Square => {
                     for tick in 0..60_u8 {
                         let hour = tick % 5 == 0;
@@ -217,11 +217,11 @@ impl Scene<'_> {
                         };
                         self.line(at(turn, edge - 1.0), at(turn, edge - length), width, color)?;
                     }
-                    let size = radius * 0.25;
-                    if size >= NUMERAL_MIN {
+                    let numeral = radius * 0.25;
+                    if numeral >= NUMERAL_MIN {
                         for (turn, text) in [(0.0, "12"), (0.25, "3"), (0.5, "6"), (0.75, "9")] {
                             let place = at(turn, radius * 0.66);
-                            self.label(text, place, (size, 400), palette.text_secondary)?;
+                            self.label(text, place, (numeral, 400), palette.text_secondary)?;
                         }
                     }
                 }
@@ -254,7 +254,7 @@ impl Scene<'_> {
                     }
                 }
             }
-            self.hands(dial, radius, palette, &at)
+            self.hands(*dial, radius, palette, &at)
         }
     }
 
@@ -313,10 +313,9 @@ impl Scene<'_> {
             _ => None,
         };
         let line = match (self.has_plate(), night) {
-            (true, _) => 1.0,
             (false, true) if palette.high_contrast => 3.0,
             (false, true) => 0.0,
-            (false, false) => 1.0,
+            _ => 1.0,
         };
         // SAFETY: 由呼叫端保證位於繪製區間內；圖形結構皆為區域變數。
         unsafe {
@@ -342,7 +341,7 @@ impl Scene<'_> {
 
     unsafe fn hands(
         &self,
-        dial: &Dial,
+        dial: Dial,
         radius: f32,
         palette: &ThemePalette,
         at: &dyn Fn(f32, f32) -> Vector2,
@@ -386,7 +385,7 @@ impl Scene<'_> {
     /// 中央數字，外圈 60 格刻度走到目前的分（顯示秒時走到目前的秒）。
     unsafe fn digits(
         &self,
-        dial: &Dial,
+        dial: Dial,
         center: Vector2,
         radius: f32,
         palette: &ThemePalette,

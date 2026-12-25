@@ -327,7 +327,7 @@ impl LauncherWidget {
             // 最小的兩種只放得下一項與兩顆鍵
             let slot = self.page_of_slots(1).first();
             let tiles: Vec<UiNode> = slot
-                .map(|slot| self.folder_tiles(&[slot], 32, false))
+                .map(|slot| Self::folder_tiles(&[slot], 32, false))
                 .unwrap_or_default();
             let next = key(NEXT_ACTION_ID, "chevron_right", FOOT_DIP);
             if size == WidgetSize::Narrow1x2 {

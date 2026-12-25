@@ -117,8 +117,8 @@ mod tests {
     #[test]
     fn the_sheen_is_two_opposite_wedges() {
         let light = |ux: f32, uy: f32| {
-            (60..90)
-                .map(|d| shade(d as f32, 100.0, (ux, uy)))
+            (60_u8..90)
+                .map(|d| shade(f32::from(d), 100.0, (ux, uy)))
                 .sum::<f32>()
                 / 30.0
         };

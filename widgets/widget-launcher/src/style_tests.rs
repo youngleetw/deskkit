@@ -2,6 +2,8 @@
 
 use deskkit_sdk::ThemeMode;
 use deskkit_sdk::notify_stub::take_open_uri_calls;
+use std::fmt::Write as _;
+
 use deskkit_sdk::poster_tile::PosterTile;
 
 use super::*;
@@ -9,7 +11,7 @@ use super::*;
 fn widget(style: &str, count: usize) -> LauncherWidget {
     let mut config = format!("display_style={style}");
     for i in 1..=count {
-        config.push_str(&format!("\nitem_{i}=App {i} | C:\\Apps\\app{i}.exe"));
+        let _ = write!(config, "\nitem_{i}=App {i} | C:\\Apps\\app{i}.exe");
     }
     let mut widget = LauncherWidget::default();
     widget.on_init(&config).expect("init");
@@ -169,7 +171,7 @@ fn changing_a_poster_never_opens_the_item() {
             ["deskkit-action://launcher/poster?slot=2"]
         );
         assert!(!w.poster_editing);
-        assert!(w.recents(4).is_empty());
+        assert_eq!(w.recents(4).len(), 0);
     }
 }
 
@@ -200,5 +202,5 @@ fn settings_never_open_anything() {
     )
     .expect("config");
     let _ = buttons(&w, WidgetSize::Large4x4);
-    assert!(take_open_uri_calls().is_empty());
+    assert_eq!(take_open_uri_calls(), [""; 0]);
 }

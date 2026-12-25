@@ -172,14 +172,14 @@ unsafe fn upload(
         bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
         ..Default::default()
     };
-    let size = D2D_SIZE_U {
+    let extent = D2D_SIZE_U {
         width: u32::from(side),
         height: u32::from(side),
     };
     // SAFETY: `bake` 傳回 `side × side × 4` 個位元組，`pitch` 為一列的位元組數；Direct2D 只在呼叫期間讀取。
     unsafe {
         ctx.CreateBitmap(
-            size,
+            extent,
             Some(pixels.as_ptr().cast()),
             u32::from(side) * 4,
             &raw const props,

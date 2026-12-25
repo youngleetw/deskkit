@@ -307,6 +307,7 @@ fn same_digits(a: &str, b: &str) -> bool {
 /// 判斷兩個節點是否「排版等價」：只差在不影響任何節點位置與尺寸的內容。
 ///
 /// 儀表的比例與中央數值、進度條的比例、時鐘的時間、走勢圖的資料，以及等寬數字之中的數字。
+#[allow(clippy::too_many_lines)] // 每種節點一段
 fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
     if a.id != b.id || a.parent != b.parent || a.style != b.style {
         return false;
@@ -400,7 +401,10 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
                 asset_id: second,
                 corner_radius: b,
             },
-        ) => a == b && (first == second || crate::scene_art::same_box(first, second)),
+        ) => {
+            a.to_bits() == b.to_bits()
+                && (first == second || crate::scene_art::same_box(first, second))
+        }
         (
             FlatNodeKind::Slider {
                 action_id: aa,
@@ -496,7 +500,7 @@ fn patch_live_content(
                 *auto_scale = *live;
             }
             (PrimitiveKind::Image { asset_id, .. }, FlatNodeKind::Image { asset_id: live, .. }) => {
-                asset_id.clone_from(live)
+                asset_id.clone_from(live);
             }
             (
                 PrimitiveKind::ProgressBar { ratio, .. },

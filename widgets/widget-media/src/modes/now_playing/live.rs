@@ -37,7 +37,7 @@ impl NowPlayingMode {
     }
 
     /// 專輯封面；沒有時宿主畫音符。
-    pub(super) fn live_cover(&self, side: u16) -> UiNode {
+    pub(super) fn live_cover(side: u16) -> UiNode {
         UiNode::Image {
             asset_id: format!("cover@{side}"),
             corner_radius: (f32::from(side) * 0.1).clamp(8.0, 14.0),
@@ -92,7 +92,7 @@ impl NowPlayingMode {
             lines.push(self.source_node());
         }
         let mut children = vec![
-            self.live_cover(side),
+            Self::live_cover(side),
             column(1.0, lines).with_flex_share(1.0),
         ];
         children.extend(outputs::output_key(&self.devices).filter(|_| width > 200.0));
@@ -279,6 +279,7 @@ impl NowPlayingMode {
             .map_or_else(String::new, |d| d.name.clone())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_spectrum(&self, size: WidgetSize, width: f32) -> UiNode {
         match size {
             WidgetSize::Narrow1x2 => slim_card(
@@ -338,7 +339,7 @@ impl NowPlayingMode {
                 ],
             ),
             WidgetSize::Tall2x4 => {
-                let mut items = vec![self.live_cover(128), UiNode::Spacer];
+                let mut items = vec![Self::live_cover(128), UiNode::Spacer];
                 items.push(self.title_block(width, &[15.0, 14.0, 13.0], 1, false));
                 items.extend(self.byline(FONT_SECONDARY_MIN_DIP, false));
                 items.extend([
@@ -380,7 +381,7 @@ impl NowPlayingMode {
                     gap: 24.0,
                     padding: CARD_PADDING_DIP,
                     children: vec![
-                        self.live_side(self.live_cover(150), 150.0),
+                        self.live_side(Self::live_cover(150), 150.0),
                         column(5.0, right).with_flex_share(1.0),
                     ],
                 }

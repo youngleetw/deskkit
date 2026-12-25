@@ -68,7 +68,7 @@ impl Calendar {
     /// 直排的農曆，由右往左讀：年在最右邊，接著月日，最左邊是今天的節日或節氣。
     ///
     /// 超出農曆表範圍（2101 年之後）時改為直排的星期。
-    fn vertical_lunar(today: &Today, size: f32, side: f32, with_year: bool) -> UiNode {
+    fn vertical_lunar(today: &Today, size: f32, small: f32, with_year: bool) -> UiNode {
         let Some(lunar) = Self::lunar_words(today) else {
             let weekday = weekday_text(today.date.epoch_day);
             return column(weekday, size, 600, SemanticColor::Primary);
@@ -76,8 +76,8 @@ impl Calendar {
         let mut columns = Vec::with_capacity(3);
         let mut width = 0.0;
         if let Some(name) = Self::occasion_today(today) {
-            columns.push(column(&name, side, 600, SemanticColor::Accent));
-            width += column_width(side) + COLUMN_GAP;
+            columns.push(column(&name, small, 600, SemanticColor::Accent));
+            width += column_width(small) + COLUMN_GAP;
         }
         // 閏月多一個字：略縮，仍在同樣的高度裡
         let size = if lunar.day.chars().count() > 4 {
@@ -88,20 +88,20 @@ impl Calendar {
         columns.push(column(&lunar.day, size, 600, SemanticColor::Primary));
         width += column_width(size);
         if with_year {
-            columns.push(column(&lunar.year, side, 500, SemanticColor::Secondary));
-            width += COLUMN_GAP + column_width(side);
+            columns.push(column(&lunar.year, small, 500, SemanticColor::Secondary));
+            width += COLUMN_GAP + column_width(small);
         }
         hstack(COLUMN_GAP, columns).with_width(width)
     }
 
     /// 三行直排的寬度；今天沒有節日或節氣時是兩行。
-    fn vertical_width(today: &Today, size: f32, side: f32) -> f32 {
+    fn vertical_width(today: &Today, size: f32, small: f32) -> f32 {
         let sides: f32 = if Self::occasion_today(today).is_some() {
             2.0
         } else {
             1.0
         };
-        sides.mul_add(column_width(side) + COLUMN_GAP, column_width(size))
+        sides.mul_add(column_width(small) + COLUMN_GAP, column_width(size))
     }
 
     /// 星期（紅色）與月份一行。
@@ -125,6 +125,7 @@ impl Calendar {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_vertical(&self, size: WidgetSize, today: &Today) -> UiNode {
         let day = today.date.epoch_day;
         match size {

@@ -48,13 +48,13 @@ pub fn box_of(asset_id: &str) -> Option<(f32, f32)> {
     ) {
         return None;
     }
-    let side = |raw: &str| {
+    let length = |raw: &str| {
         let value = raw.parse::<f32>().ok().filter(|v| v.is_finite())?;
         Some(value.clamp(SIDE_DIP.0, SIDE_DIP.1))
     };
     match size.split_once('x') {
-        Some((w, h)) => Some((side(w)?, side(h)?)),
-        None => side(size).map(|s| (s, s)),
+        Some((w, h)) => Some((length(w)?, length(h)?)),
+        None => length(size).map(|s| (s, s)),
     }
 }
 

@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(analyzer.levels(12), vec![0; 12]);
         analyzer.push([f32::NAN, f32::INFINITY, 0.0]);
         assert_eq!(analyzer.levels(12), vec![0; 12]);
-        assert!(analyzer.levels(0).is_empty());
+        assert_eq!(analyzer.levels(0).len(), 0);
     }
 
     #[test]
