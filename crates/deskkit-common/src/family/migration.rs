@@ -1557,6 +1557,7 @@ mod tests {
             notifications: None,
             config: Vec::new(),
             actions: Vec::new(),
+            preview: std::collections::BTreeMap::new(),
         }
     }
 
