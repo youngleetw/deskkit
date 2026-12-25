@@ -81,8 +81,8 @@ fn connected_name(speak: &str) -> Option<String> {
                     .iter()
                     .any(|w| w.ends_with(['腦', '脑']) || *w == "PC")
         });
-    let name = name.trim();
-    (connected && !name.is_empty()).then(|| merge::short_name(name))
+    let name = merge::short_name(name);
+    (connected && !name.is_empty()).then_some(name)
 }
 
 /// 中文的連線字樣可以用到的詞。沒有「未」「無法」「中斷」，所以沒有連線的說法一定不符。
@@ -292,6 +292,7 @@ mod tests {
         let speak = format!("{} - Connected to your PC", "n".repeat(100_000));
         let name = connected_name(&speak).expect("名稱");
         assert_eq!(name.chars().count(), merge::MAX_NAME_CHARS);
+        assert_eq!(connected_name("\0\u{1} - Connected to your PC"), None);
     }
 
     #[test]

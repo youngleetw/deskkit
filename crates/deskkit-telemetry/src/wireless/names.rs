@@ -138,12 +138,12 @@ pub fn clean_bluetooth_device_name(raw: &str) -> String {
     while let Some(shorter) = SERVICES.iter().find_map(|service| without(name, service)) {
         name = shorter;
     }
-    let name = if name.is_empty() {
-        "藍牙裝置"
+    let name = merge::short_name(name);
+    if name.is_empty() {
+        "藍牙裝置".to_string()
     } else {
         name
-    };
-    merge::short_name(name)
+    }
 }
 
 /// `name` 以空白加上 `service` 結尾時，回傳前面不是空的部分。
@@ -246,6 +246,7 @@ mod tests {
     fn a_very_long_bluetooth_name_is_cut() {
         let cleaned = clean_bluetooth_device_name(&"n".repeat(5_000));
         assert_eq!(cleaned.chars().count(), merge::MAX_NAME_CHARS);
+        assert_eq!(clean_bluetooth_device_name("\0\u{1}"), "藍牙裝置");
     }
 
     #[test]
