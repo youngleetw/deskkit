@@ -16,19 +16,19 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
-    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_DASH_STYLE_CUSTOM, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_UNKNOWN,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext,
+    ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry1,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
@@ -1631,30 +1631,50 @@ unsafe fn fill_shape_with_bitmap(
     bitmap: &ID2D1Bitmap1,
     src: D2D_RECT_F,
     opacity: f32,
-) {
-    // SAFETY: 由呼叫端保證位於繪製區間內；遮罩的 COM 參考在最後釋放。
+) -> Result<(), RenderError> {
+    // SAFETY: 由呼叫端保證位於繪製區間內。
     unsafe {
-        let mut layer_params = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: card_rect,
-            geometricMask: std::mem::ManuallyDrop::new(Some(shape.clone())),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
-            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-        };
-        ctx.PushLayer(&raw const layer_params, None);
-        ctx.DrawBitmap(
-            bitmap,
-            Some(&raw const card_rect),
-            opacity,
-            D2D1_INTERPOLATION_MODE_LINEAR,
-            Some(&raw const src),
-            None,
-        );
-        ctx.PopLayer();
-        std::mem::ManuallyDrop::drop(&mut layer_params.geometricMask);
-        std::mem::ManuallyDrop::drop(&mut layer_params.opacityBrush);
+        let brush = bitmap_brush(ctx, bitmap, src, card_rect, opacity)?;
+        ctx.FillGeometry(shape, &brush, None);
+    }
+    Ok(())
+}
+
+/// 把點陣圖的 `src` 對到 `dest` 的筆刷：直接填進形狀，不必為了裁切另開圖層。
+///
+/// # Safety
+/// `ctx` 必須是有效的裝置內容，與 `bitmap` 屬於同一個裝置。
+unsafe fn bitmap_brush(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    src: D2D_RECT_F,
+    dest: D2D_RECT_F,
+    opacity: f32,
+) -> Result<ID2D1BitmapBrush1, RenderError> {
+    let (x, y) = (
+        (dest.right - dest.left) / (src.right - src.left).max(0.001),
+        (dest.bottom - dest.top) / (src.bottom - src.top).max(0.001),
+    );
+    let sampling = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+    };
+    let place = D2D1_BRUSH_PROPERTIES {
+        opacity,
+        transform: Matrix3x2 {
+            M11: x,
+            M12: 0.0,
+            M21: 0.0,
+            M22: y,
+            M31: src.left.mul_add(-x, dest.left),
+            M32: src.top.mul_add(-y, dest.top),
+        },
+    };
+    // SAFETY: 由呼叫端保證；兩組屬性在呼叫期間存活。
+    unsafe {
+        ctx.CreateBitmapBrush(bitmap, Some(&raw const sampling), Some(&raw const place))
+            .map_err(|e| classify_dx_error("CreateBitmapBrush(card)", &e))
     }
 }
 
@@ -1891,7 +1911,7 @@ unsafe fn draw_part(
                             sharp.bitmap(),
                             src,
                             1.0,
-                        );
+                        )?;
                     }
                     if blur_opacity > 0.001 {
                         fill_shape_with_bitmap(
@@ -1901,7 +1921,7 @@ unsafe fn draw_part(
                             wp.bitmap(),
                             src_rect,
                             blur_opacity,
-                        );
+                        )?;
                     }
                     palette.surface_bg
                 } else if blur_opacity <= 0.001 {
@@ -4427,28 +4447,20 @@ unsafe fn draw_card_shadow(
         // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間；`bmp` 與 `ctx` 共用同一個 `ID2D1Device`。
         unsafe {
             if let Some(clip) = clip_geom {
-                let layer_params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: dest,
-                    geometricMask: std::mem::ManuallyDrop::new(Some(clip.into())),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(None),
-                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                let D2D_SIZE_F {
+                    width: right,
+                    height: bottom,
+                } = bmp.GetSize();
+                let whole = D2D_RECT_F {
+                    right,
+                    bottom,
+                    ..D2D_RECT_F::default()
                 };
-                ctx.PushLayer(&raw const layer_params, None);
-                ctx.DrawBitmap(
-                    &bmp,
-                    Some(&raw const dest),
-                    opacity,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-                ctx.PopLayer();
-                let mut owned = layer_params;
-                std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
-                std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+                let brush = bitmap_brush(ctx, &bmp, whole, dest, opacity)?;
+                // 投影圖以外的地方沒有投影，不可把圖的邊緣拉出去
+                ctx.PushAxisAlignedClip(&raw const dest, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx.FillGeometry(&clip, &brush, None);
+                ctx.PopAxisAlignedClip();
             } else {
                 ctx.DrawBitmap(
                     &bmp,
@@ -6212,6 +6224,77 @@ mod tests {
                     BorderStrength::ALL.map(|border| frame(WidgetToneConfig { border, ..at }));
                 assert!(borders[0] != borders[1] && borders[1] != borders[2]);
             }
+        }
+    }
+
+    /// 筆刷填出來的圖與直接畫點陣圖在同一個位置、同樣的縮放，形狀以外沒有東西。
+    #[test]
+    fn a_bitmap_filled_into_a_shape_lands_where_the_bitmap_would() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut packet = RenderPacket::from_tree(
+            160.0,
+            120.0,
+            1.0,
+            deskkit_common::ThemeMode::Dark,
+            (0, 0),
+            &UiNode::text("", 12.0, false),
+        );
+        packet.outset_dip = 0.0;
+        let bitmap = motion::target(&gpu, &packet).expect("bitmap");
+        let rect = |left, top, right, bottom| D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        motion::draw_on(&gpu, &packet, &bitmap, &mut |ctx| {
+            for at in 0..20_u8 {
+                let (left, shade) = (f32::from(at) * 8.0, f32::from(at) / 20.0);
+                let color = ColorRgba::new(shade, 1.0 - shade, 0.5, 1.0);
+                // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
+                unsafe {
+                    let brush = make_brush(ctx, color)?;
+                    ctx.FillRectangle(&rect(left, 0.0, left + 8.0, 120.0), &brush);
+                }
+            }
+            Ok(())
+        })
+        .expect("stripes");
+        for (src, dest) in [
+            (rect(0.0, 0.0, 100.0, 80.0), rect(20.0, 10.0, 120.0, 90.0)),
+            (rect(13.0, 7.0, 63.0, 47.0), rect(20.0, 10.0, 120.0, 90.0)),
+        ] {
+            let paint = |filled: bool| {
+                // SAFETY: `capture_offscreen` 在有效的繪製區間內呼叫，裝置相同。
+                unsafe {
+                    capture_offscreen(&gpu, 160, 120, 96.0, &mut |ctx| {
+                        ctx.Clear(None);
+                        if filled {
+                            let shape = gpu
+                                .d2d_factory
+                                .CreateRectangleGeometry(&raw const dest)
+                                .map_err(|e| classify_dx_error("geometry", &e))?;
+                            let brush = bitmap_brush(ctx, &bitmap, src, dest, 0.8)?;
+                            ctx.FillGeometry(&shape, &brush, None);
+                        } else {
+                            ctx.DrawBitmap(
+                                &bitmap,
+                                Some(&raw const dest),
+                                0.8,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                Some(&raw const src),
+                                None,
+                            );
+                        }
+                        Ok(())
+                    })
+                }
+                .expect("frame")
+            };
+            let (a, b) = (paint(true), paint(false));
+            let pairs = a.bgra_pixels.iter().zip(&b.bgra_pixels);
+            let worst = pairs.map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(2), "{src:?} → {dest:?}：差 {worst:?}");
         }
     }
 
