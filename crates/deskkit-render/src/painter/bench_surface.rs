@@ -21,6 +21,8 @@ pub struct BenchSurface {
     frames: CardFrames,
     /// 更新之前先把那個範圍塗成雜色，漏畫的像素才看得出來（真正的表面不保證留著舊內容）
     scribble: bool,
+    /// 上一次畫出的圖元（診斷用重播比較走勢圖）
+    pub prims: Vec<crate::layout::DrawPrimitive>,
 }
 
 impl BenchSurface {
@@ -65,7 +67,7 @@ impl BenchSurface {
         let size = unsafe { bitmap.GetPixelSize() };
         let scale = packet.dpi_scale.max(0.5);
         let scribble = self.scribble;
-        self.frames.draw(
+        self.prims = self.frames.draw(
             gpu,
             resources,
             packet,
