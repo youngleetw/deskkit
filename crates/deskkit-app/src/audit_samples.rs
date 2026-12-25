@@ -276,6 +276,7 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
         "com.deskkit.album" => vec![album_wire("ok;1;24;0;2024-10-03;0")],
+        "com.deskkit.home" => vec![crate::home_samples::demo()],
         "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
         "com.deskkit.timer" => vec![timer_wires(now_ms)],
@@ -568,6 +569,7 @@ pub fn samples_for(package_id: &str) -> Vec<AuditSample> {
         "com.deskkit.alarm" => alarm(),
         "com.deskkit.timer" => timer(),
         "com.deskkit.album" => album(),
+        "com.deskkit.home" => home(),
         _ => Vec::new(),
     }
 }
@@ -1441,6 +1443,17 @@ fn album() -> Vec<AuditSample> {
     .collect()
 }
 
+fn home() -> Vec<AuditSample> {
+    use crate::home_samples::{PENDING, demo, states};
+    let state = |(name, wire): (&'static str, String)| AuditSample::new(name, &[]).push(wire);
+    let pending = PENDING.map(|(name, action)| {
+        AuditSample::new(name, &[])
+            .push(demo())
+            .step(Step::Action(action))
+    });
+    states().into_iter().map(state).chain(pending).collect()
+}
+
 fn timer() -> Vec<AuditSample> {
     let countdown = |name, state: String| {
         AuditSample::new(name, &["timer"])
@@ -1583,7 +1596,7 @@ mod tests {
     use crate::style_matrix::style_cases;
 
     /// 有示意狀態的套件（套件 ID 去掉前綴，同時是 `widgets/widget-*` 的資料夾名稱）。
-    const PACKAGES: [&str; 11] = [
+    const PACKAGES: [&str; 12] = [
         "ai-usage",
         "stocks",
         "weather",
@@ -1595,6 +1608,7 @@ mod tests {
         "media",
         "album",
         "alarm",
+        "home",
     ];
 
     fn manifest(name: &str) -> WidgetManifest {

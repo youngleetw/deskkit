@@ -135,6 +135,14 @@ pub const FAMILIES: &[WidgetFamily] = &[
         official: true,
     },
     WidgetFamily {
+        id: "home",
+        name: "家庭",
+        category_id: "life",
+        package_id: "com.deskkit.home",
+        aliases: &["智慧家庭", "家電"],
+        official: true,
+    },
+    WidgetFamily {
         id: "stocks",
         name: "財經市場",
         category_id: "finance",
@@ -365,6 +373,15 @@ pub const VARIANTS: &[WidgetVariant] = &[
         package_id: "com.deskkit.album",
         family_id: "album",
         aliases: &["照片", "相片", "圖片", "幻燈片", "相框", "Photos"],
+    },
+    // com.deskkit.home
+    WidgetVariant {
+        id: "home",
+        name: "家庭",
+        icon: "home",
+        package_id: "com.deskkit.home",
+        family_id: "home",
+        aliases: &["智慧家庭", "家電", "電燈", "插座", "場景", "Smart Home"],
     },
     // com.deskkit.stocks
     WidgetVariant {
@@ -627,6 +644,7 @@ mod tests {
             ),
             ("com.deskkit.weather", "天氣與生活", &["forecast"]),
             ("com.deskkit.album", "相簿", &["album"]),
+            ("com.deskkit.home", "家庭", &["home"]),
             ("com.deskkit.stocks", "財經市場", &["watchlist"]),
             ("com.deskkit.ai-usage", "AI 與開發", &["usage"]),
             ("com.deskkit.launcher", "系統工具", &["grid"]),
@@ -676,6 +694,7 @@ mod tests {
             "focus-tasks",
             "weather",
             "album",
+            "home",
             "stocks",
             "ai-usage",
             "launcher",
@@ -719,6 +738,7 @@ mod tests {
             ("碼錶", "timer", "stopwatch"),
             ("鬧鈴", "alarm", "alarm"),
             ("相片", "album", "album"),
+            ("智慧家庭", "home", "home"),
         ];
         for (query, family_id, variant_id) in cases {
             let hits = search(query);
@@ -739,7 +759,7 @@ mod tests {
         assert_eq!(hits[0].family.id, "hardware-performance");
         assert_eq!(hits[0].variant.map(|variant| variant.id), Some("gpu"));
         let hits = search("  ");
-        assert_eq!(hits.len(), 13);
+        assert_eq!(hits.len(), 14);
         assert!(hits.iter().all(|hit| hit.family.official));
         assert!(hits.iter().all(|hit| hit.variant.is_some()));
         assert_eq!(search("zzz-不存在-zzz").len(), 0);

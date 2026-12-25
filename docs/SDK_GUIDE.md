@@ -635,6 +635,7 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
+| 家庭 | `home_overview`、`home_device`、`home_scenes` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |

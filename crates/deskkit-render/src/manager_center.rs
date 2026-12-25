@@ -1473,6 +1473,7 @@ fn third_party_icon(widget_id: &str) -> &'static str {
         ("timer", "timer"),
         ("stopwatch", "stopwatch"),
         ("album", "photo"),
+        ("home", "home"),
         ("photo", "photo"),
         ("audio", "speaker"),
         ("storage", "drive"),
@@ -18708,6 +18709,10 @@ label = "重新整理"
             (
                 "album",
                 include_str!("../../../widgets/widget-album/manifest.toml"),
+            ),
+            (
+                "home",
+                include_str!("../../../widgets/widget-home/manifest.toml"),
             ),
             (
                 "focus",

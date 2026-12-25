@@ -691,6 +691,44 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             photo_frame(&mut s, 8.0, 14.0, 36.0, 36.0);
             s.push(block(52.0, 14.0, 36.0, 36.0, Track));
         }
+        // ---- 家庭 ----
+        "home_overview" => {
+            // 四格裝置，兩格開著
+            for (x, y, icon, on) in [
+                (10.0, 8.0, "light", true),
+                (50.0, 8.0, "fan", false),
+                (10.0, 34.0, "plug", false),
+                (50.0, 34.0, "purifier", true),
+            ] {
+                s.push(block(x, y, 36.0, 22.0, Track));
+                let ink = if on { Accent } else { Soft };
+                s.push(Shape::Icon(icon, x + 4.0, y + 5.0, 12.0, ink));
+                s.push(block(
+                    x + 20.0,
+                    y + 9.0,
+                    12.0,
+                    4.0,
+                    if on { Strong } else { Soft },
+                ));
+            }
+        }
+        "home_device" => {
+            // 一盞燈與它的滑桿
+            s.push(Shape::Icon("light", 10.0, 8.0, 18.0, Accent));
+            s.push(block(34.0, 11.0, 26.0, 4.0, Strong));
+            s.push(block(34.0, 20.0, 18.0, 3.0, Soft));
+            for (y, w) in [(37.0, 48.0), (51.0, 30.0)] {
+                s.push(block(10.0, y, 76.0, 6.0, Track));
+                s.push(block(10.0, y, w, 6.0, Accent));
+            }
+        }
+        "home_scenes" => {
+            for (x, icon) in [(9.0, "moon"), (36.0, "sun"), (63.0, "film")] {
+                s.push(block(x, 14.0, 24.0, 36.0, Track));
+                s.push(Shape::Icon(icon, x + 5.0, 19.0, 14.0, Accent));
+                s.push(block(x + 5.0, 40.0, 14.0, 4.0, Strong));
+            }
+        }
         // ---- 番茄鐘 ----
         "timer_ring" => {
             s.push(Shape::Ring(31.0, 32.0, 19.0, 5.0, 0.7, Accent));
@@ -988,6 +1026,9 @@ mod tests {
         "album_slide",
         "album_zoom",
         "album_none",
+        "home_overview",
+        "home_device",
+        "home_scenes",
         "todo_list",
         "todo_grid",
         "todo_focus",

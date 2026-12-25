@@ -583,6 +583,7 @@ mod tests {
         for empty in [false, true] {
             for id in [
                 "focus", "timer", "alarm", "album", "weather", "stocks", "ai-usage", "launcher",
+                "home",
             ] {
                 let id = format!("com.deskkit.{id}");
                 assert!(lacks_data(&id, &none, empty), "{id} {empty}");

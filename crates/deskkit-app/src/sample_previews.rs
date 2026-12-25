@@ -81,6 +81,7 @@ pub fn needs_sample(
         ("com.deskkit.weather", _) => !has_weather(wire("weather_live_state")),
         ("com.deskkit.stocks", _) => !has_quote(wire("stocks_live_state")),
         ("com.deskkit.ai-usage", _) => !has_usage(wire(AI_STATE_KEY)),
+        ("com.deskkit.home", _) => !wire(crate::home_samples::STATE_KEY).contains("\"id\""),
         ("com.deskkit.launcher", _) => !values
             .iter()
             .any(|(key, value)| key.starts_with("item_") && !value.trim().is_empty()),
@@ -422,6 +423,14 @@ mod tests {
             (("alarm", "", ""), &[("", true)]),
             (("timer", "pomodoro", ""), &[("", true)]),
             (("album", "", "folder"), &[("", true), ("D:\\照片", true)]),
+            (
+                ("home", "", "home_state"),
+                &[
+                    ("", true),
+                    (r#"{"v":1,"status":"no_devices","devices":[]}"#, true),
+                    (r#"{"v":1,"status":"ok","devices":[{"id":"d1"}]}"#, false),
+                ],
+            ),
             (
                 ("launcher", "", "item_1"),
                 &[(" ", true), ("GitHub | https://github.com", false)],

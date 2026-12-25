@@ -24,6 +24,7 @@ members = [
     "widgets/widget-timer",
     "widgets/widget-album",
     "widgets/widget-media",
+    "widgets/widget-home",
 ]
 
 [workspace.package]

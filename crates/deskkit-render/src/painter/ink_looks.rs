@@ -198,6 +198,12 @@ fn is_cover(p: &DrawPrimitive) -> bool {
         if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
 }
 
+/// 內容的底板（`panel:cover`）。
+fn is_panel(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+        if crate::icons::panel(icon.as_deref()).is_some())
+}
+
 fn is_text(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Text { content, .. } if !matches!(content.as_str(), "[bar]" | "[col]"))
 }
@@ -602,6 +608,14 @@ fn decide(
     for (item, &at) in drawn.iter().enumerate() {
         let end = drawn.get(item + 1).copied().unwrap_or(primitives.len());
         by_primitive[at..end].fill(of[item]);
+    }
+    // 底板排在它的內容前面：跟著後面第一段內容
+    for at in (0..primitives.len()).rev() {
+        if is_panel(&primitives[at]) {
+            if let Some(next) = by_primitive.get(at + 1).copied() {
+                by_primitive[at] = next;
+            }
+        }
     }
     let looks = BlockLooks {
         of: by_primitive,

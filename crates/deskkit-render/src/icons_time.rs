@@ -27,13 +27,13 @@ pub(crate) fn is_time_icon(name: &str) -> bool {
             | "tomato"
             | "switch_on"
             | "switch_off"
-    )
+    ) || crate::icons_home::is_home_icon(name)
 }
 
 /// 半徑倍率座標的一段三次貝茲曲線（兩個控制點與終點）；三點相同時就是直線。
-type Curve = [(f32, f32); 3];
+pub(crate) type Curve = [(f32, f32); 3];
 
-const fn line_to(x: f32, y: f32) -> Curve {
+pub(crate) const fn line_to(x: f32, y: f32) -> Curve {
     [(x, y), (x, y), (x, y)]
 }
 
@@ -41,7 +41,7 @@ const fn line_to(x: f32, y: f32) -> Curve {
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
-unsafe fn curve(
+pub(crate) unsafe fn curve(
     pen: &IconPen<'_>,
     start: (f32, f32),
     curves: &[Curve],
@@ -177,7 +177,7 @@ pub(crate) unsafe fn draw_time_icon(pen: &IconPen<'_>, name: &str) -> Result<boo
                 curve(pen, (0.0, -0.40), &left, false, false)?;
                 curve(pen, (0.0, -0.40), &right, false, false)?;
             }
-            _ => return Ok(false),
+            _ => return crate::icons_home::draw_home_icon(pen, name),
         }
     }
     Ok(true)

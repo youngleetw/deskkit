@@ -41,6 +41,7 @@ const PERMISSIONS: [&str; 19] = [
     ha::PERM_DISK_OPEN,
     ha::PERM_CALENDAR_OPEN,
     ha::PERM_ALBUM_CONTROL,
+    ha::PERM_HOME_CONTROL,
 ];
 
 /// 每一種宿主動作，加上外部連結。
