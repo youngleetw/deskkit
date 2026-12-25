@@ -85,6 +85,21 @@ pub(crate) struct AccentPlace {
     pub under: ColorRgba,
     /// 原本的強調色
     pub accent: ColorRgba,
+    /// 次要或第三層文字換成上幾層的濃度（`0` 為沒有換）
+    pub raised: u8,
+    /// 換過濃度的是第三層文字：改用較細的字分出主次
+    pub thin: bool,
+}
+
+impl AccentPlace {
+    pub(crate) const fn new(under: ColorRgba, accent: ColorRgba) -> Self {
+        Self {
+            under,
+            accent,
+            raised: 0,
+            thin: false,
+        }
+    }
 }
 
 /// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
@@ -785,19 +800,24 @@ pub(crate) fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
 /// 計算兩個不透明 sRGB 色彩的 WCAG 2.1 相對亮度對比度（1.0..=21.0）。
 #[must_use]
 pub(crate) fn wcag_contrast_ratio(a: ColorRgba, b: ColorRgba) -> f32 {
-    fn rel_luma(c: ColorRgba) -> f32 {
-        let lin = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            if v <= 0.040_45 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-    }
-    let l1 = rel_luma(a);
-    let l2 = rel_luma(b);
+    contrast_of(relative_luminance(a), relative_luminance(b))
+}
+
+/// WCAG 2.1 相對亮度。
+pub(crate) fn relative_luminance(c: ColorRgba) -> f32 {
+    let lin = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// 兩個相對亮度的對比度；與同一個底色比很多次時，底色只需要算一次亮度。
+pub(crate) fn contrast_of(l1: f32, l2: f32) -> f32 {
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
 }

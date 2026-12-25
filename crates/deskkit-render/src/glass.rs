@@ -18,7 +18,10 @@
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
 
-use crate::theme::{AccentPlace, StatusInk, ThemePalette, mix_rgb, wcag_contrast_ratio};
+use crate::theme::{
+    AccentPlace, StatusInk, ThemePalette, contrast_of, mix_rgb, relative_luminance,
+    wcag_contrast_ratio,
+};
 
 /// 平均亮度超過這個值就改用深墨字。
 const FLIP_LUMA: f32 = 0.58;
@@ -29,8 +32,10 @@ const READABLE: f32 = 4.5;
 /// 中等亮度的底上，對比公式低估白字、高估深字（門檻 [`FLIP_LUMA`] 處白字約 3:1、深墨字約 6:1，看起來卻差不多）；
 /// 選字色時白字的對比乘上這個倍數。
 const LIGHT_LOOKS: f32 = 1.45;
-/// 低於這個對比就很難讀，每差一倍另加這麼多：真的看不清楚時才拆開同一行。
-const HARD_TO_READ: (f32, f32) = (3.0, 1.5);
+/// 實際對比低於這個值就很難讀，每差一倍另加這麼多（不套用 [`LIGHT_LOOKS`]）：這時才拆開同一行。
+const HARD_TO_READ: (f32, f32) = (3.2, 6.0);
+/// 次要與第三層文字至少要有的對比；不到就換成上一層的濃度（[`Seen`] 的算法，偏重最差的部分）。
+const LEAST_TEXT_CONTRAST: f32 = 3.1;
 /// 狀態色在兩種版本都不夠清楚時，與字色同樣深淺的一版乘上這個倍數再比。
 const OWN_LOOKS: f32 = 1.5;
 /// 對比高於這個值就夠清楚了，再高也不多算。
@@ -288,8 +293,12 @@ impl Seen {
     /// 用白字、深墨字各有多難讀：`0.0` 為清楚；夠清楚之後再好的部分只算一點點。
     pub(crate) fn cost(self) -> [f32; 2] {
         let short = |of: f32, c: f32| (of / c).log2().max(0.0);
-        [self.firmed[0] * LIGHT_LOOKS, self.firmed[1]].map(|c| {
-            short(READABLE, c) + 0.1 * short(ENOUGH, c) + HARD_TO_READ.1 * short(HARD_TO_READ.0, c)
+        [(0, LIGHT_LOOKS), (1, 1.0)].map(|(at, looks)| {
+            let real = self.firmed[at];
+            let c = real * looks;
+            short(READABLE, c)
+                + 0.1 * short(ENOUGH, c)
+                + HARD_TO_READ.1 * short(HARD_TO_READ.0, real)
         })
     }
 
@@ -320,12 +329,8 @@ pub(crate) fn seen(
     let tint = tint_alpha(toned, tone);
     behind(&mut |cell, area| {
         let under = mix_rgb(cell, toned.surface_bg, tint);
-        let score = |t: &Tokens, alpha: f32| {
-            let shown = mix_rgb(under, t.ink, alpha);
-            wcag_contrast_ratio(shown, under)
-                .clamp(1.0, ENOUGH)
-                .powi(-4)
-        };
+        let base = relative_luminance(under);
+        let score = |t: &Tokens, alpha: f32| hardness(mix_rgb(under, t.ink, alpha), base, ENOUGH);
         light += score(&ON_DARK, ON_DARK.text_secondary.0) * area;
         dark += score(&ON_LIGHT, ON_LIGHT.text_secondary.0) * area;
         for (sum, t) in firmed.iter_mut().zip([&ON_DARK, &ON_LIGHT]) {
@@ -340,6 +345,47 @@ pub(crate) fn seen(
         dark: contrast(dark),
         firmed: firmed.map(contrast),
     })
+}
+
+/// `1 / 對比⁴`；`base` 為底色的相對亮度，高於 `enough` 的對比不多算。
+fn hardness(shown: ColorRgba, base: f32, enough: f32) -> f32 {
+    contrast_of(relative_luminance(shown), base)
+        .clamp(1.0, enough)
+        .powi(-4)
+}
+
+/// 一段文字後方由桌布與卡片底色疊成的顏色、相對亮度與面積。
+pub(crate) type Under = Vec<(ColorRgba, f32, f32)>;
+
+/// 收集一段文字後方的底色，之後可以比較好幾種濃度。
+pub(crate) fn under(
+    toned: &ThemePalette,
+    tone: WidgetToneConfig,
+    behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
+) -> Under {
+    let tint = tint_alpha(toned, tone);
+    let mut out = Vec::new();
+    behind(&mut |cell, area| {
+        let under = mix_rgb(cell, toned.surface_bg, tint);
+        out.push((under, relative_luminance(under), area));
+    });
+    out
+}
+
+/// 次要（`tones` 兩種）或第三層（三種）文字要往上換幾層才夠清楚：由淡到濃逐一試，都不夠時用最濃的。
+pub(crate) fn steps_up(under: &Under, tones: &[ColorRgba]) -> usize {
+    let weight: f32 = under.iter().map(|(.., area)| area).sum();
+    let clear = |ink: ColorRgba| {
+        let sum: f32 = under
+            .iter()
+            .map(|(c, base, area)| hardness(mix_rgb(*c, ink, ink.a), *base, ENOUGH) * area)
+            .sum();
+        weight <= 0.0 || (weight / sum).sqrt().sqrt() >= LEAST_TEXT_CONTRAST
+    };
+    tones
+        .iter()
+        .position(|ink| clear(*ink))
+        .unwrap_or(tones.len().saturating_sub(1))
 }
 
 /// 一段狀態文字用 [`STATUS`] 三個版本的對比，偏重最差的部分。
@@ -522,10 +568,7 @@ pub(crate) fn apply_ink(
 
     // 狀態色調到看得清楚；品牌色（coral、teal、purple、hues）只依字色換成深淺版本，不調淡，才認得出是哪一家
     let vivid = |c: ColorRgba| mix_rgb(c, legible(c, tokens.ink, under), blend);
-    out.place = Some(AccentPlace {
-        under,
-        accent: out.accent,
-    });
+    out.place = Some(AccentPlace::new(under, out.accent));
     for slot in [&mut out.accent, &mut out.water] {
         *slot = vivid(*slot);
     }
@@ -666,6 +709,27 @@ mod tests {
             Some(luma(behind)),
         );
         apply(&toned, mode, tone, Some(behind))
+    }
+
+    /// 看得清楚的維持原本的濃度，不清楚的一次只往上一層；都不夠時用最濃的。
+    #[test]
+    fn quiet_text_steps_up_only_as_far_as_needed() {
+        let toned = ThemePalette::for_mode(ThemeMode::Dark);
+        let clear = WidgetToneConfig {
+            glass_pct: 0,
+            ..WidgetToneConfig::default()
+        };
+        let levels = [ON_DARK.text_tertiary.0, ON_DARK.text_secondary.0, 1.0]
+            .map(|a| ColorRgba::new(1.0, 1.0, 1.0, a));
+        let steps = |v: f32| {
+            let under = under(&toned, clear, |see| see(gray(v), 1.0));
+            steps_up(&under, &levels)
+        };
+        assert_eq!(steps(0.1), 0);
+        assert_eq!(steps(0.95), 2);
+        let all: Vec<usize> = (0..20_u8).map(|i| steps(f32::from(i) * 0.05)).collect();
+        assert!(all.is_sorted() && all.contains(&1), "{all:?}");
+        assert_eq!(steps_up(&Vec::new(), &levels), 0);
     }
 
     const MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted];

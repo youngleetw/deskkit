@@ -15,7 +15,7 @@ const FAR: f32 = 140.0;
 /// 同一行兩段的牽制：緊鄰、很遠。
 const ROW_PULL: (f32, f32) = (1.6, 1.2);
 /// 上下兩行的牽制：同一項的兩行、清單的相鄰兩列、隔開的兩塊。
-const LINE_PULL: [(f32, f32); 3] = [(4.0, 0.39), (16.0, 0.22), (40.0, 0.07)];
+const LINE_PULL: [(f32, f32); 3] = [(4.0, 0.7), (16.0, 0.4), (40.0, 0.13)];
 /// 上一次的選擇有這麼多優勢：拖移與換桌布時不會來回換。
 const HOLD: f32 = 0.16;
 /// 差不多時跟著整張卡片：中等亮度的桌布上，一張卡片裡不會深淺交雜。
@@ -37,6 +37,12 @@ fn overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
 fn same_line(a: &Box4, b: &Box4) -> bool {
     let shorter = (a[3] - a[1]).min(b[3] - b[1]);
     overlap(a[1], a[3], b[1], b[3]) >= shorter * 0.5
+}
+
+/// 同一行，而且上下的中心相近：旁邊疊著兩行小字的大字不把那兩行連成一段。
+fn level(a: &Box4, b: &Box4) -> bool {
+    let taller = (a[3] - a[1]).max(b[3] - b[1]);
+    same_line(a, b) && ((a[1] + a[3] - b[1] - b[3]) * 0.5).abs() <= taller * 0.28
 }
 
 /// 左右相隔多遠；重疊時為負。
@@ -61,7 +67,7 @@ pub(crate) fn merge(items: &[(Box4, bool)]) -> (Vec<usize>, usize) {
             for (other, (bounds, alone)) in items.iter().enumerate() {
                 if of[other] == usize::MAX
                     && !alone
-                    && same_line(&items[at].0, bounds)
+                    && level(&items[at].0, bounds)
                     && apart(&items[at].0, bounds) <= TOGETHER
                 {
                     of[other] = count;
@@ -249,6 +255,18 @@ mod tests {
         assert_eq!(&of[..7], &[0; 7]);
         assert_eq!(&of[7..], &[1, 2, 3]);
         assert_eq!(count, 4);
+        // 大字右邊疊著名稱與星期兩行：三段各看各的；數值與較小的單位仍是一段
+        let stacked = [
+            (at(0.0, 0.0, 66.0, 25.0), false),
+            (at(70.0, -6.0, 40.0, 16.0), false),
+            (at(70.0, 14.0, 130.0, 16.0), false),
+        ];
+        assert_eq!(merge(&stacked).1, 3);
+        let unit = [
+            (at(0.0, 0.0, 60.0, 34.0), false),
+            (at(64.0, 14.0, 30.0, 17.0), false),
+        ];
+        assert_eq!(merge(&unit).1, 1);
     }
 
     /// 清單由亮處往下進入暗處：上半深字、下半白字，中間只換一次。
