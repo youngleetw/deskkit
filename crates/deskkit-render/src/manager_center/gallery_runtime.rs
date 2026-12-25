@@ -1073,7 +1073,7 @@ impl WindowRuntime<'_, '_> {
             return;
         }
         match self.render_thumbnail(&want, None, true) {
-            ThumbReply::New(state) => self.ui.store_thumbnail(want.key, state),
+            ThumbReply::New(state) => self.ui.store_thumbnail(&want.key, state),
             ThumbReply::Started => {}
             // 還在等讀數：先問其他的，全部問過一輪後再回來；幾次都沒有就等捲到附近時再問
             ThumbReply::Pending | ThumbReply::Unchanged => {
@@ -1180,7 +1180,7 @@ impl WindowRuntime<'_, '_> {
                     refresh.done(want.key.clone(), slot);
                     refresh.dirty_since.get_or_insert(began);
                     refresh.changed.push(want.key.clone());
-                    self.ui.store_thumbnail(want.key, state);
+                    self.ui.store_thumbnail(&want.key, state);
                     let left = total - asked - 1;
                     if left > 0 {
                         // 下一張等一下再做，中間讓出畫格
@@ -1298,7 +1298,7 @@ impl WindowRuntime<'_, '_> {
                 self.ui.animating = true;
             }
         }
-        self.ui.store_thumbnail(key, state);
+        self.ui.store_thumbnail(&key, state);
     }
 
     /// 這一輪要的縮圖全部完成：回報量測結果給宿主（記錄在日誌）。
@@ -1750,7 +1750,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 assert!(!old.is_empty() && !rt.poll_backdrop());
                 for key in old.clone() {
                     rt.ui
-                        .store_thumbnail(key, ThumbState::Failed("測試".to_string()));
+                        .store_thumbnail(&key, ThumbState::Failed("測試".to_string()));
                 }
                 assert!(!rt.ui.thumbnails_outstanding());
                 signature.set(8);

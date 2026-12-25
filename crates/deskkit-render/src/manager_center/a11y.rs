@@ -3560,7 +3560,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             &deskkit_common::widget_look::WidgetLook::of_mode(Some("cpu")),
         )
         .expect("key");
-        ui.store_thumbnail(key.clone(), picture(true));
+        ui.store_thumbnail(&key, picture(true));
         refresh(&mut ui);
         assert_eq!(
             item(&ui, "g0:card:cpu:4x2").name,
@@ -3571,7 +3571,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             item(&ui, "g0:card:memory:4x2").name,
             "預覽：記憶體，中型 4×2"
         );
-        ui.store_thumbnail(key, picture(false));
+        ui.store_thumbnail(&key, picture(false));
         refresh(&mut ui);
         assert_eq!(item(&ui, "g0:card:cpu:4x2").name, "預覽：處理器，中型 4×2");
     }

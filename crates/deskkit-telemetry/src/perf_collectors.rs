@@ -795,17 +795,16 @@ impl GpuDetailQuery {
             // 讀不到的實例略過：全部讀不到時沒有引擎資料，不是 0%
             let value = item_value(item).map(|v| v.max(0.0));
             let at = self.buckets.iter().position(|b| b.kind == kind);
-            let bucket = match at {
-                Some(at) => &mut self.buckets[at],
-                None => {
-                    self.buckets.push(EngineBucket {
-                        kind: kind.to_string(),
-                        value: None,
-                        unreadable: false,
-                    });
-                    let last = self.buckets.len() - 1;
-                    &mut self.buckets[last]
-                }
+            let bucket = if let Some(at) = at {
+                &mut self.buckets[at]
+            } else {
+                self.buckets.push(EngineBucket {
+                    kind: kind.to_string(),
+                    value: None,
+                    unreadable: false,
+                });
+                let last = self.buckets.len() - 1;
+                &mut self.buckets[last]
             };
             match value {
                 Some(value) => bucket.value = Some(bucket.value.unwrap_or(0.0) + value),
@@ -1445,7 +1444,10 @@ mod tests {
             list(&running),
             [("3D".to_string(), 12.0), ("VideoDecode".to_string(), 0.0)]
         );
-        assert!(list(&[bucket("3D", None, true), bucket("Copy", None, false)]).is_empty());
+        assert_eq!(
+            list(&[bucket("3D", None, true), bucket("Copy", None, false)]),
+            []
+        );
     }
 
     /// 真實的讀數：有任何一張顯示卡回報負載時，就讀得到使用率。
