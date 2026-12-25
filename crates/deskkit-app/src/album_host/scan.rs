@@ -100,7 +100,7 @@ pub fn scan(source: &Source) -> Result<Listing, ScanError> {
     Ok(out)
 }
 
-/// 逐層列出；到了 `max_entries` 或 `deadline` 就整個停下。另外回傳看了幾個項目。
+/// 逐層列出；到了 `max_entries` 或 `deadline` 就整個停下。另外回傳打開了幾個資料夾。
 fn walk(
     folder: PathBuf,
     subfolders: bool,
@@ -113,10 +113,16 @@ fn walk(
     };
     // 先看完上層再往下：有上限時優先使用上層的照片
     let mut level = vec![folder];
-    let mut seen = 0_usize;
+    let (mut seen, mut opened) = (0_usize, 0_usize);
+    let full = |seen: usize| seen >= max_entries || Instant::now() >= deadline;
     'all: for depth in 0..=MAX_DEPTH {
         let mut below = Vec::new();
         for (i, folder) in level.iter().enumerate() {
+            if full(seen) {
+                out.limited = true;
+                break 'all;
+            }
+            opened += 1;
             let entries = match fs::read_dir(folder) {
                 Ok(entries) => entries,
                 // 只有選到的資料夾讀不到才算失敗；子資料夾讀不到就略過
@@ -124,7 +130,7 @@ fn walk(
                 Err(_) => continue,
             };
             for entry in entries.flatten() {
-                if out.limited || seen >= max_entries || Instant::now() >= deadline {
+                if out.limited || full(seen) {
                     out.limited = true;
                     break 'all;
                 }
@@ -138,7 +144,7 @@ fn walk(
         below.sort();
         level = below;
     }
-    Ok((out, seen))
+    Ok((out, opened))
 }
 
 fn take(entry: &DirEntry, out: &mut Listing, below: &mut Vec<PathBuf>) {
@@ -381,15 +387,15 @@ mod tests {
             temp.file(&format!("f{i}/p.jpg"));
         }
         let later = Instant::now() + Duration::from_secs(60);
-        // 上層 20 個資料夾，再看 5 個檔案就停：不會每個資料夾都再打開一次
-        let (listing, seen) = walk(temp.0.clone(), true, 25, later).expect("walk");
-        assert_eq!((seen, listing.files.len(), listing.limited), (25, 5, true));
-        let (listing, seen) = walk(temp.0.clone(), true, 1_000, Instant::now()).expect("walk");
-        assert_eq!((seen, listing.limited), (0, true));
-        let (listing, seen) = walk(temp.0.clone(), true, 1_000, later).expect("walk");
+        // 上層列出 20 個資料夾，再看 5 個檔案就停：其餘 15 個資料夾不會打開
+        let (listing, opened) = walk(temp.0.clone(), true, 25, later).expect("walk");
+        assert_eq!((opened, listing.files.len(), listing.limited), (6, 5, true));
+        let (listing, opened) = walk(temp.0.clone(), true, 1_000, Instant::now()).expect("walk");
+        assert_eq!((opened, listing.limited), (0, true));
+        let (listing, opened) = walk(temp.0.clone(), true, 1_000, later).expect("walk");
         assert_eq!(
-            (seen, listing.files.len(), listing.limited),
-            (40, 20, false)
+            (opened, listing.files.len(), listing.limited),
+            (21, 20, false)
         );
     }
 
