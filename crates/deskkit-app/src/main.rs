@@ -6032,6 +6032,7 @@ fn step_desktop_widgets_frame(
         *last_telemetry_ts = snap.timestamp_ms;
         if let Some(ref bat) = snap.battery {
             worker.set_power_saver_mode(bat.battery_saver);
+            accounts::set_battery_saver(bat.battery_saver);
         }
         deskkit_common::system_prefs::set_plain_motion(
             snap.battery.as_ref().is_some_and(|b| b.battery_saver)
@@ -7122,7 +7123,7 @@ fn dispatch_host_actions(
             key,
             queued.user_gesture,
             now_ms,
-            queued.request.clone(),
+            accounts::mark_user_fetch(&queued.request, queued.user_gesture),
         ) {
             GateDecision::Dispatch(req) => allowed.push(req),
             GateDecision::Deferred { due_ms } => tracing::debug!(
@@ -7281,6 +7282,7 @@ fn execute_host_actions(
                             data_dir,
                             host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
+                        accounts::update_quiet(action_path);
                         if deskkit_connect::dispatch(action_path, &ctx, tx) {
                             accounts::clear_for_action(
                                 configs_dir,

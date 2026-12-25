@@ -22,10 +22,11 @@ use serde_json::Value;
 
 use super::{
     CALLBACK_TIMEOUT, CallbackOutcome, FIVE_HOURS, FetchOutcome, LOGIN_CANCEL, LOGIN_CANCELLED,
-    MAX_GROUP_CHARS, ONE_MONTH, ONE_WEEK, Quota, REFUSED, TOKEN_MARGIN_SECS, USAGE_MAX_BODY_BYTES,
-    UsageSnapshot, Window, base64url_decode, clean_label, code_challenge_s256, days_from_civil,
-    delete_credential, form_encode, now_unix, parse_hms, parse_iso8601_unix, percent,
-    random_base64url, wait_for_callback,
+    LOGIN_DENIED, LOGIN_NOT_SAVED, LOGIN_TIMED_OUT, MAX_GROUP_CHARS, ONE_MONTH, ONE_WEEK, Quota,
+    REFUSED, TOKEN_MARGIN_SECS, USAGE_MAX_BODY_BYTES, UsageSnapshot, Window, base64url_decode,
+    bind_loopback, clean_label, code_challenge_s256, days_from_civil, delete_credential,
+    form_encode, now_unix, parse_hms, parse_iso8601_unix, percent, random_base64url,
+    wait_for_sign_in,
 };
 use crate::http::{self, HttpRequest};
 use crate::secret_store::{Claim, CommitError, Missing};
@@ -36,6 +37,7 @@ pub(super) mod codex;
 mod huggingface;
 mod kilo;
 mod kimi;
+pub(super) mod local;
 mod minimax;
 mod mistral;
 mod opencode;
@@ -107,7 +109,15 @@ pub(super) enum Fault {
     Lost(String),
 }
 
+/// 服務回 429。
+const TOO_MANY: &str = "要求太頻繁，稍後再試";
+
 impl Fault {
+    /// 服務只是要求慢一點，不是拒絕這項要求。
+    fn is_rate_limit(&self) -> bool {
+        matches!(self, Self::Later { text, .. } if text == TOO_MANY)
+    }
+
     pub(super) fn text(self) -> String {
         match self {
             Self::Expired => "登入已失效".to_string(),
@@ -253,7 +263,7 @@ impl Reply {
             401 => Err(Fault::Expired),
             403 => Err(Fault::Refused),
             429 => Err(Fault::Later {
-                text: "要求太頻繁，稍後再試".to_string(),
+                text: TOO_MANY.to_string(),
                 wait: self.wait,
             }),
             // 其他 4xx 再送一次也不會不同；5xx 只有服務說了要等多久才拉長間隔
@@ -460,7 +470,9 @@ impl<'a> Link<'a> {
                 unsent: true,
             });
         }
-        self.world.send(call, self.hosts)
+        let result = self.world.send(call, self.hosts);
+        log_reply(call, result.as_ref().ok());
+        result
     }
 
     /// 送出請求並取得 JSON。
@@ -535,7 +547,7 @@ impl<'a> Link<'a> {
         loop {
             waited += interval;
             if waited > limit {
-                return Err("等待授權逾時，請重新登入".to_string());
+                return Err(LOGIN_TIMED_OUT.to_string());
             }
             self.world.pause(interval)?;
             let slower = (interval + SLOW_DOWN).min(MAX_POLL);
@@ -546,12 +558,36 @@ impl<'a> Link<'a> {
             match reply.oauth_error() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => interval = slower,
-                Some("access_denied") => return Err("授權被拒絕或已取消".to_string()),
+                Some("access_denied") => return Err(LOGIN_DENIED.to_string()),
                 Some("expired_token") => return Err("登入代碼已過期，請重新登入".to_string()),
                 _ if reply.status == 429 || reply.status >= 500 => interval = slower,
                 _ => return reply.into_token().map_err(Fault::text),
             }
         }
+    }
+}
+
+/// 記下請求的結果：只有主機、端點路徑（不含查詢字串）、狀態碼與要求的等待時間。
+///
+/// 路徑都是固定的端點名稱；帳號、組織與權杖只在標頭或本文，不會出現在這裡。
+fn log_reply(call: &Call<'_>, reply: Option<&Reply>) {
+    let endpoint = call.path.split('?').next().unwrap_or_default();
+    let host = call.host;
+    let Some(reply) = reply else {
+        tracing::info!(host, endpoint, "請求沒有收到回應");
+        return;
+    };
+    let status = reply.status;
+    // 裝置授權等待使用者同意時，每隔幾秒就有一個「還沒同意」
+    let waiting = matches!(
+        reply.oauth_error(),
+        Some("authorization_pending" | "slow_down")
+    );
+    if (200..300).contains(&status) || waiting {
+        tracing::debug!(host, endpoint, status, "請求完成");
+    } else {
+        let retry_after = reply.wait.map(|w| w.as_secs());
+        tracing::info!(host, endpoint, status, ?retry_after, "請求沒有成功");
     }
 }
 
@@ -639,34 +675,87 @@ fn https_url(host: &str, path: &str, query: &[(&str, &str)]) -> String {
     format!("https://{host}{path}?{}", form_encode(query))
 }
 
-/// 服務拒絕或限流之後，下一次嘗試前要等的時間：15 分鐘起，每次加倍，最長 6 小時；
-/// 服務以 `Retry-After` 要求等更久時照做。所有 AI 服務共用。
+/// 服務拒絕或限流之後，下一次嘗試前要等的時間；服務以 `Retry-After` 要求等更久時照做。
+/// 所有 AI 服務共用。
+///
+/// - 限流（429）：1、5、15 分鐘，之後維持 15 分鐘（一般的更新間隔）。
+/// - 拒絕與其他不會很快改變的錯誤：15 分鐘起，每次加倍，最長 6 小時。
 #[derive(Debug, Default)]
-pub(super) struct Backoff(Mutex<BTreeMap<&'static str, (u32, Instant)>>);
+pub(super) struct Backoff(Mutex<BTreeMap<&'static str, Hold>>);
+
+/// 一個服務目前的等待。
+#[derive(Debug, Clone)]
+struct Hold {
+    times: u32,
+    until: Instant,
+    /// 比一般的更新間隔短：由連結層自己安排下一次，不等卡片的定時更新
+    early: bool,
+    /// 開始等待的原因（固定文字）
+    text: String,
+}
+
+/// 限流時前幾次的間隔（秒）。
+const LIMITED_WAITS: [u64; 3] = [60, 300, 900];
 
 impl Backoff {
     const fn new() -> Self {
         Self(Mutex::new(BTreeMap::new()))
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, (u32, Instant)>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<&'static str, Hold>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn holds(&self, id: &str, now: Instant) -> bool {
-        self.entries()
-            .get(id)
-            .is_some_and(|(_, until)| now < *until)
+        self.held(id, now).is_some()
     }
 
-    fn extend(&self, id: &'static str, now: Instant, asked: Option<Duration>) {
+    /// 還在等待時，開始等待的原因。
+    fn held(&self, id: &str, now: Instant) -> Option<String> {
+        let entries = self.entries();
+        let hold = entries.get(id).filter(|hold| now < hold.until)?;
+        Some(hold.text.clone())
+    }
+
+    /// 依失敗的種類拉長間隔；不需要等待的失敗不改變。
+    fn extend(&self, id: &'static str, now: Instant, fault: &Fault) {
+        if !fault.backs_off() {
+            return;
+        }
+        let limited = fault.is_rate_limit();
         let mut entries = self.entries();
-        let times = entries.get(id).map_or(0, |(times, _)| *times);
-        let own = Duration::from_secs((900_u64 << times.min(5)).min(21_600));
-        let wait = asked.map_or(own, |asked| own.max(asked));
-        entries.insert(id, (times.saturating_add(1), now + wait));
+        let times = entries.get(id).map_or(0, |hold| hold.times);
+        let own = Duration::from_secs(if limited {
+            LIMITED_WAITS[usize::try_from(times).unwrap_or(usize::MAX).min(2)]
+        } else {
+            (900_u64 << times.min(5)).min(21_600)
+        });
+        let wait = fault.asked_wait().map_or(own, |asked| own.max(asked));
+        let hold = Hold {
+            times: times.saturating_add(1),
+            until: now + wait,
+            early: limited && wait < Duration::from_secs(LIMITED_WAITS[2]),
+            text: fault.clone().text(),
+        };
+        entries.insert(id, hold);
+    }
+
+    /// 最早要提早再試一次的服務與時間。
+    fn next_early(&self) -> Option<(&'static str, Instant)> {
+        self.entries()
+            .iter()
+            .filter(|(_, hold)| hold.early)
+            .map(|(id, hold)| (*id, hold.until))
+            .min_by_key(|(_, until)| *until)
+    }
+
+    /// 不再提早重試（已經試過，或帳號已經不用這個方式）；間隔照舊。
+    fn settle(&self, id: &str, until: Instant) {
+        if let Some(hold) = self.entries().get_mut(id).filter(|h| h.until == until) {
+            hold.early = false;
+        }
     }
 
     fn clear(&self, id: &str) {
@@ -675,6 +764,16 @@ impl Backoff {
 }
 
 static BACKOFF: Backoff = Backoff::new();
+
+/// 最早要提早再試一次的服務與時間（見 [`Backoff`]）。
+pub(super) fn next_early_retry() -> Option<(&'static str, Instant)> {
+    BACKOFF.next_early()
+}
+
+/// 這一次的提早重試已經處理。
+pub(super) fn settle_early_retry(id: &str, until: Instant) {
+    BACKOFF.settle(id, until);
+}
 
 /// 取得用量的共用流程需要知道的事；[`Connector`] 都有這個實作。
 pub(super) trait Service {
@@ -742,14 +841,28 @@ pub(super) fn begin(id: &str, data_dir: &Path) -> Result<Claim, String> {
 }
 
 /// 保存登入取得的憑證；登入途中已登出時不保存。
+///
+/// `trouble` 是登入成功之後、準備帳號時遇到的失敗：被限流時要從那一刻開始等，不能接著又送一次。
 pub(super) fn keep<T: serde::Serialize>(
     mut claim: Claim,
     id: &'static str,
     saved: &T,
+    trouble: Option<&Fault>,
 ) -> Result<(), String> {
-    write_back(&mut claim, saved).map_err(Fault::text)?;
+    save_new(&mut claim, saved)?;
     BACKOFF.clear(id);
+    if let Some(fault) = trouble {
+        BACKOFF.extend(id, Instant::now(), fault);
+    }
     Ok(())
+}
+
+/// 保存剛登入取得的憑證；存不進去時說明是保存的問題，不是登入失敗。
+fn save_new<T: serde::Serialize>(claim: &mut Claim, saved: &T) -> Result<(), String> {
+    write_back(claim, saved).map_err(|fault| match fault {
+        Fault::Gone => fault.text(),
+        other => format!("{LOGIN_NOT_SAVED}：{}", other.text()),
+    })
 }
 
 fn write_back<T: serde::Serialize>(claim: &mut Claim, saved: &T) -> Result<(), Fault> {
@@ -774,22 +887,40 @@ fn sign_in_with(
     if session.access.is_empty() {
         return Err("權杖回應欄位不完整".to_string());
     }
-    write_back(&mut claim, &session).map_err(Fault::text)?;
+    save_new(&mut claim, &session)?;
     backoff.clear(connector.id());
     Ok(())
 }
 
 /// 讀取用量。
-pub(super) fn fetch<S: Service + ?Sized>(service: &S, data_dir: &Path) -> FetchOutcome {
-    fetch_with(service, &System, data_dir, &BACKOFF, Instant::now())
+///
+/// `fresh` 表示剛登入：權杖才剛發出，用量端點不接受它不代表登入失效，保留登入並回報被拒絕。
+pub(super) fn fetch<S: Service + ?Sized>(
+    service: &S,
+    data_dir: &Path,
+    fresh: bool,
+) -> FetchOutcome {
+    fetch_as(service, &System, data_dir, &BACKOFF, Instant::now(), fresh)
 }
 
+#[cfg(test)]
 fn fetch_with<S: Service + ?Sized>(
     service: &S,
     world: &dyn World,
     data_dir: &Path,
     backoff: &Backoff,
     at: Instant,
+) -> FetchOutcome {
+    fetch_as(service, world, data_dir, backoff, at, false)
+}
+
+fn fetch_as<S: Service + ?Sized>(
+    service: &S,
+    world: &dyn World,
+    data_dir: &Path,
+    backoff: &Backoff,
+    at: Instant,
+    fresh: bool,
 ) -> FetchOutcome {
     let id = service.key();
     let name = secret_name(id);
@@ -803,8 +934,13 @@ fn fetch_with<S: Service + ?Sized>(
     let Ok(saved) = serde_json::from_str(&text) else {
         return FetchOutcome::SignedOut;
     };
-    if backoff.holds(id, at) {
-        return FetchOutcome::Later;
+    if let Some(reason) = backoff.held(id, at) {
+        // 剛登入就要等：還沒有任何結果可以保留，直接說明原因
+        return if fresh {
+            FetchOutcome::Err(reason)
+        } else {
+            FetchOutcome::Later
+        };
     }
     let link = Link::requests(world, service.reach());
     let result = read_usage(service, &link, saved, &mut claim);
@@ -815,6 +951,10 @@ fn fetch_with<S: Service + ?Sized>(
             Err(Missing::Absent | Missing::Damaged) => FetchOutcome::SignedOut,
         };
     }
+    let result = match result {
+        Err(Fault::Expired) if fresh => Err(Fault::Refused),
+        other => other,
+    };
     match result {
         Ok(snapshot) => {
             backoff.clear(id);
@@ -831,9 +971,7 @@ fn fetch_with<S: Service + ?Sized>(
             FetchOutcome::SignedOut
         }
         Err(fault) => {
-            if fault.backs_off() {
-                backoff.extend(id, at, fault.asked_wait());
-            }
+            backoff.extend(id, at, &fault);
             FetchOutcome::Err(fault.text())
         }
     }
@@ -977,7 +1115,7 @@ impl World for System {
     }
 
     fn browse(&self, url: &str) -> Result<(), String> {
-        crate::calendar_sys::open_in_browser(url)
+        super::open_login_page(url)
     }
 
     fn show_code(&self, code: &str, prefilled: bool) {
@@ -1007,17 +1145,7 @@ impl World for System {
     }
 
     fn listen(&self, port: Option<u16>) -> Result<Box<dyn Listener>, String> {
-        let socket = std::net::TcpListener::bind(("127.0.0.1", port.unwrap_or(0)))
-            .map_err(|_| "無法在本機開啟回呼連接埠".to_string())?;
-        let port = socket
-            .local_addr()
-            .map_err(|_| "無法在本機開啟回呼連接埠".to_string())?
-            .port();
-        let mut sockets = vec![socket];
-        // 回呼網址用 `localhost` 時可能先連到 IPv6
-        if let Ok(v6) = std::net::TcpListener::bind(("::1", port)) {
-            sockets.push(v6);
-        }
+        let (sockets, port) = bind_loopback(port)?;
         Ok(Box::new(Loopback { sockets, port }))
     }
 }
@@ -1033,12 +1161,10 @@ impl Listener for Loopback {
     }
 
     fn wait(self: Box<Self>, path: &str, state: &str) -> Result<Grant, String> {
-        let deadline = Instant::now() + CALLBACK_TIMEOUT;
-        match wait_for_callback(&self.sockets, path, state, deadline, &LOGIN_CANCEL)? {
+        let service = crate::accounts::ai_sign_in_service();
+        match wait_for_sign_in(service, &self.sockets, path, state)? {
             CallbackOutcome::Code { code, issuer, .. } => Ok(Grant { code, issuer }),
-            CallbackOutcome::Denied | CallbackOutcome::Ignore => {
-                Err("授權被拒絕或已取消".to_string())
-            }
+            _ => Err(LOGIN_DENIED.to_string()),
         }
     }
 }

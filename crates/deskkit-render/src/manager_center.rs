@@ -133,7 +133,7 @@ mod update_ui;
 pub use accounts::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerPreviewAccounts,
+    ManagerLocalSource, ManagerPreviewAccounts, ManagerSignInWait,
 };
 pub use colors::HighContrastPalette;
 pub use gallery::instance_mode as manager_instance_mode;

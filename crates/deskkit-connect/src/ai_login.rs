@@ -1,6 +1,7 @@
 //! AI 使用量小工具的官方用量同步：以預設瀏覽器進行 `OAuth` 授權，本機 loopback 接收回呼。
 //!
-//! 這是 AI 使用量小工具唯一的資料來源：沒有手動輸入、也不讀取其他工具產生的本機檔案。
+//! AI 使用量小工具的資料只有兩種來源：這裡的官方登入，以及使用者選擇後執行官方命令列程式
+//! （見 [`ai::local`]）。沒有手動輸入，也不讀取其他工具的登入資料或產生的本機檔案。
 //!
 //! 宿主本身**不載入任何 `WebView` 元件**：
 //! - ChatGPT／Codex 走 `OpenAI` Sign in with ChatGPT（SIWC）授權；用量取自
@@ -51,6 +52,8 @@ use crate::calendar_sys;
 use crate::http;
 use crate::secret_store;
 use crate::{ActionContext, LiveUpdate, report_refresh, spawn_job, try_spawn_job};
+use ai::local::Ask;
+pub use ai::local::Quiet;
 use deskkit_common::refresh::Outcome;
 
 // 每個服務的連線各有一個檔案；放在這個模組之下，共用這裡的額度型別、本機回呼與編碼函式。
@@ -70,11 +73,17 @@ const MIN_FETCH_GAP: Duration = Duration::from_secs(60);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// 權杖剩餘效期低於此值時先刷新再使用。
 const TOKEN_MARGIN_SECS: i64 = 90;
-/// 本機回呼 HTTP 連線的讀寫逾時。
+/// 回呼請求送到一半就停住時最多等多久；送出回應的逾時也相同。
 const CALLBACK_IO_TIMEOUT: Duration = Duration::from_secs(3);
-/// 回呼請求本文上限（避免單筆請求耗盡記憶體；必須大於 `MAX_CODE_LEN` 加請求行開銷，
-/// 否則查詢字串會在授權碼中途被切斷）。
-const MAX_REQUEST_BYTES: usize = 8 * 1024;
+/// 只連線、還沒送出任何內容的連線保留多久（瀏覽器會預先連線，之後才用同一條送出請求）。
+const CALLBACK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 同時保留的回呼連線數。
+const MAX_CALLBACK_CONNECTIONS: usize = 16;
+/// 一次登入最多記錄幾次沒有採用的回呼。
+const MAX_CALLBACK_LOGS: u32 = 5;
+/// 回呼請求標頭上限。瀏覽器會附上其他本機網頁留下的 Cookie，8 KB 不一定夠；
+/// 沒有讀完就關閉連線時，瀏覽器會看不到說明頁。
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// 回呼查詢字串中授權碼的長度上限。
 const MAX_CODE_LEN: usize = 4096;
 /// 用量端點回應本文上限。
@@ -94,6 +103,8 @@ const CODEX_USAGE_PATH: &str = "/backend-api/wham/usage";
 /// Codex 申請的範圍。
 const CODEX_SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+/// 使用 `ChatGPT` 方案的範圍：使用者可以只同意登入、不同意這一項。
+const CODEX_USAGE_SCOPE: &str = "chatgpt.tokens.use.direct";
 /// Claude 授權、權杖與用量端點（與官方 Claude Code CLI 相同）。
 const CLAUDE_AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 const CLAUDE_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
@@ -137,7 +148,11 @@ enum Job {
     Login(&'static str),
     /// 登出（`ai/logout?<provider>` 或 `ai/logout?all`）。
     Logout(&'static str),
-    /// 抓取用量（`ai/fetch?<provider>`，可多次）。
+    /// 改由這台電腦上的官方程式讀取（`ai/local?<provider>`）。
+    Local(&'static str),
+    /// 從官方程式改回瀏覽器登入（`ai/browser?<provider>`）；登入資料還在才有用。
+    Browser(&'static str),
+    /// 抓取用量（`ai/fetch`；`ai/fetch?now` 表示使用者按了「立即更新」）。
     Fetch(Vec<&'static str>),
 }
 
@@ -172,23 +187,117 @@ impl Drop for BusyGuard {
     }
 }
 
+/// 忙碌旗標與帳號登錄表是整個程序共用的：會用到的測試一次只能執行一個。
+#[cfg(test)]
+pub(crate) static JOB_TESTS: Mutex<()> = Mutex::new(());
+
+/// 測試：假裝有工作正在進行，直到回傳值被丟棄。
+#[cfg(test)]
+pub(crate) fn hold_job() -> impl Drop {
+    BusyGuard::acquire().expect("idle")
+}
+
 /// 使用者要求取消等待中的登入（受理新的登入時清除）。
 static LOGIN_CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// 使用者重新開啟了登入頁：重新計算等待時間（開始新的登入時清除）。
+static LOGIN_REOPENED: AtomicBool = AtomicBool::new(false);
+
 /// 使用者取消登入時的結果文字（不算失敗）。
 const LOGIN_CANCELLED: &str = "已取消登入";
+/// 沒有等到登入結果。
+const LOGIN_TIMED_OUT: &str = "等待授權逾時，請重新登入";
+/// 登入頁回報使用者沒有同意。
+const LOGIN_DENIED: &str = "授權被拒絕或已取消";
+/// 登入頁回報其他錯誤。
+const LOGIN_PAGE_ERROR: &str = "登入頁回報錯誤";
+/// 換到的權杖沒有讀取用量需要的範圍。
+const LOGIN_NO_USAGE_SCOPE: &str = "沒有同意使用 ChatGPT 方案的權限";
+/// 登入成功，但登入資料存不進這台電腦。
+const LOGIN_NOT_SAVED: &str = "登入資料無法保存";
+
+/// 登入失敗的內部說明（開頭）與帳號清單要顯示的原因。
+///
+/// 內部說明可能含狀態碼或系統訊息，只寫進記錄；畫面只會出現這張表右邊的固定文字。
+const LOGIN_REASONS: [(&str, &str); 29] = [
+    (LOGIN_TIMED_OUT, "太久沒有收到登入結果，請重新登入"),
+    (LOGIN_DENIED, "登入頁沒有同意授權，請重新登入並選擇同意"),
+    (LOGIN_PAGE_ERROR, "登入頁回報錯誤，請稍後再試"),
+    (
+        LOGIN_NO_USAGE_SCOPE,
+        "登入時沒有同意使用 ChatGPT 方案的權限，無法讀取用量。請重新登入並同意這一項",
+    ),
+    (
+        LOGIN_NOT_SAVED,
+        "登入資料無法保存到這台電腦，請確認磁碟空間後再試",
+    ),
+    (REFUSED, "服務拒絕了 DeskKit 的連線，沒有完成登入"),
+    (
+        "無法開啟系統預設瀏覽器",
+        "無法開啟瀏覽器，請確認 Windows 的預設瀏覽器設定",
+    ),
+    ("無法在本機開啟回呼連接埠", CANNOT_LISTEN),
+    ("無法啟動本機回呼監聽", CANNOT_LISTEN),
+    ("本機回呼監聽中斷", CANNOT_LISTEN),
+    (
+        "本機的 8766 連接埠正在使用中",
+        "登入需要的 8766 連接埠正被其他程式使用，請稍後再試",
+    ),
+    ("這不是原本的帳號", "這不是原本的帳號；要換帳號請先登出"),
+    (
+        "回呼的用戶端識別碼與上次登入不一致",
+        "和上次的登入對不起來，請先登出再重新登入",
+    ),
+    ("登入途中已登出", "登入途中已登出，請重新登入"),
+    ("登入代碼已過期", "登入代碼已過期，請重新登入"),
+    ("登入已失效", NOT_ACCEPTED),
+    ("登入伺服器回報", NOT_ACCEPTED),
+    ("要求太頻繁", "登入服務要求稍等，請過幾分鐘再試"),
+    ("HTTP ", "登入服務暫時無法使用，請稍後再試"),
+    ("無法連線", OFFLINE),
+    ("傳送請求失敗", OFFLINE),
+    ("接收回應失敗", OFFLINE),
+    ("讀取回應失敗", OFFLINE),
+    ("登入回應不屬於", BAD_REPLY),
+    ("權杖回應欄位不完整", BAD_REPLY),
+    ("回應無法解析", BAD_REPLY),
+    ("裝置授權回應欄位不完整", BAD_REPLY),
+    ("登錄回應欄位不完整", BAD_REPLY),
+    ("交換回應缺少", BAD_REPLY),
+];
+const CANNOT_LISTEN: &str = "這台電腦無法接收登入結果，請重新啟動 DeskKit 再試";
+const NOT_ACCEPTED: &str = "登入服務沒有接受這次的授權，請重新登入";
+const OFFLINE: &str = "連不上登入服務，請檢查網路後再試";
+const BAD_REPLY: &str = "登入服務的回應不完整，請再試一次";
+
+/// 登入失敗時要顯示的原因；不認得的說明一律不顯示內容。
+fn shown_reason(error: &str) -> &'static str {
+    LOGIN_REASONS
+        .iter()
+        .find(|(start, _)| error.starts_with(start))
+        .map_or("登入沒有完成，請再試一次", |(_, shown)| shown)
+}
 
 /// 取消正在等待瀏覽器的登入（沒有登入時沒有作用）。
 pub(crate) fn cancel_login() {
     LOGIN_CANCEL.store(true, Ordering::SeqCst);
 }
 
+#[cfg(test)]
+pub(crate) fn cancel_requested() -> bool {
+    LOGIN_CANCEL.load(Ordering::SeqCst)
+}
+
 /// 服務不接受這個程式的連線（403，或剛更新的權杖仍被拒絕）。
 const REFUSED: &str = "服務拒絕了 DeskKit 的連線";
+/// 使用者按了「立即更新」。
+pub(crate) const FETCH_NOW: &str = "ai/fetch?now";
+/// 選擇官方程式時存不進設定。
+const CHOICE_NOT_SAVED: &str = "設定無法保存到這台電腦，請確認磁碟空間後再試";
 /// 更新用量被拒絕時，帳號清單顯示的說明。
 pub(crate) const FETCH_REFUSED: &str = "服務拒絕了 DeskKit 的連線，無法更新";
-/// 登入被拒絕時，帳號清單顯示的說明。
-const LOGIN_REFUSED: &str = "服務拒絕了 DeskKit 的連線，沒有完成登入";
+/// 服務回 429（見 [`ai::Reply`]）。
+const RATE_LIMITED: &str = "要求太頻繁";
 
 /// 上次用量抓取時間（節流用）。
 static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
@@ -309,6 +418,9 @@ struct GeminiCredential {
     /// 方案的官方顯示名稱（開通時取得；舊版憑證沒有這一欄，重新登入後才有）。
     #[serde(default)]
     plan_name: String,
+    /// 上次完成開通的時間（Unix 秒）：沒有拿到專案時不會每次更新都重做。
+    #[serde(default)]
+    onboarded_at: i64,
 }
 
 /// `OpenRouter` 憑證（DPAPI 加密後保存在 `secrets/ai-openrouter.bin`）。
@@ -351,7 +463,8 @@ fn ensure_host_id(data_dir: &Path) -> Result<String, String> {
         }
     }
     let value = format!("urn:uuid:{}", uuid_v4()?);
-    secret_store::save(data_dir, "ai-host-id", &value)?;
+    secret_store::save(data_dir, "ai-host-id", &value)
+        .map_err(|error| format!("{LOGIN_NOT_SAVED}：{error}"))?;
     Ok(value)
 }
 
@@ -1178,18 +1291,22 @@ enum FetchOutcome {
     Later,
 }
 
-/// 以識別碼抓取用量。
-fn fetch_by_id(id: &str, data_dir: &Path) -> FetchOutcome {
+/// 以識別碼抓取用量；使用者選擇了官方程式的服務不連網。
+fn fetch_by_id(id: &str, data_dir: &Path, ask: &Ask) -> FetchOutcome {
+    if let Some(program) = ai::local::program(id).filter(|_| ai::local::enabled(id, data_dir)) {
+        return ai::local::fetch(program, data_dir, ask);
+    }
+    let fresh = ask.fresh;
     if let Some(connector) = ai::find(id) {
-        return ai::fetch(connector, data_dir);
+        return ai::fetch(connector, data_dir, fresh);
     }
     Provider::from_arg(id).map_or_else(
         || FetchOutcome::Err("未知的供應商".to_string()),
         |provider| match provider {
-            Provider::Codex => ai::fetch(&ai::codex::Codex, data_dir),
-            Provider::Claude => ai::fetch(&ai::claude::Claude, data_dir),
-            Provider::Gemini => ai::fetch(&ai::antigravity::Antigravity, data_dir),
-            Provider::OpenRouter => ai::fetch(&ai::openrouter::OpenRouter, data_dir),
+            Provider::Codex => ai::fetch(&ai::codex::Codex, data_dir, fresh),
+            Provider::Claude => ai::fetch(&ai::claude::Claude, data_dir, fresh),
+            Provider::Gemini => ai::fetch(&ai::antigravity::Antigravity, data_dir, fresh),
+            Provider::OpenRouter => ai::fetch(&ai::openrouter::OpenRouter, data_dir, fresh),
         },
     )
 }
@@ -1210,6 +1327,12 @@ fn parse_job(action_path: &str, ctx: &ActionContext<'_>) -> Parsed {
     let arg = arg.trim();
     let job = match name {
         "ai/login" => known_provider(arg).map(Job::Login),
+        "ai/local" => known_provider(arg)
+            .filter(|id| ai::local::program(id).is_some())
+            .map(Job::Local),
+        "ai/browser" => known_provider(arg)
+            .filter(|id| ai::local::program(id).is_some())
+            .map(Job::Browser),
         "ai/logout" if arg == "all" => Some(Job::Logout("all")),
         // 登出不看這個版本能不能登入：其他版本留下的憑證也要能刪除
         "ai/logout" => crate::accounts::Account::from_service(arg).and_then(|a| match a {
@@ -1422,6 +1545,10 @@ pub(crate) fn logout(target: &str, data_dir: &Path) -> Result<(), String> {
         });
     }
     results.extend(ai::matching(target).map(|c| ai::sign_out(c, data_dir)));
+    // 從官方程式讀取的服務：不再執行它；官方程式自己的登入不受影響
+    for id in provider_ids().filter(|id| target == "all" || *id == target) {
+        results.push(ai::local::choose(id, false, data_dir));
+    }
     if results.is_empty() {
         return Err(format!("未知的供應商: {target}"));
     }
@@ -1459,21 +1586,23 @@ fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
     }
 }
 
-/// 抓取一個服務並記錄結果；回傳是否失敗。
-fn refresh_usage(provider: &str, data_dir: &Path) -> bool {
-    let outcome = fetch_by_id(provider, data_dir);
+/// 抓取一個服務並記錄結果；回傳是否失敗。原因留在快取，由帳號清單顯示（見 [`trouble`]）。
+fn refresh_usage(provider: &str, data_dir: &Path, ask: &Ask) -> bool {
+    let outcome = fetch_by_id(provider, data_dir, ask);
     record(data_dir, provider, &outcome);
     match &outcome {
         FetchOutcome::Err(error) => {
             // 錯誤文字只有固定說明、狀態碼與認得的代碼（見 `ai` 模組）
             tracing::info!(provider, %error, "用量沒有更新");
-            let refused = error.starts_with(REFUSED).then_some(FETCH_REFUSED);
-            crate::accounts::ai_fetch_refused(provider, refused);
+            // 剛登入就讀不到用量：帳號那一列會寫「已登入」與原因，不另外跳出像是登入失敗的說明
+            if error.starts_with(REFUSED) && !ask.fresh {
+                crate::accounts::ai_fetch_note(provider, Some(FETCH_REFUSED));
+            }
             true
         }
         FetchOutcome::Later => false,
         FetchOutcome::Ok(_) | FetchOutcome::SignedOut => {
-            crate::accounts::ai_fetch_refused(provider, None);
+            crate::accounts::ai_fetch_note(provider, None);
             false
         }
     }
@@ -1576,30 +1705,73 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std:
     deskkit_common::atomic_file::write_atomic(&path, &text, false).map(|_| ())
 }
 
-/// 登入成功後：同步抓取全部供應商並更新快取。
-fn record_fetch(data_dir: &Path) {
-    for provider in provider_ids() {
-        let _ = refresh_usage(provider, data_dir);
+/// 登入成功後：先抓取剛登入的服務，再抓取其他服務並更新快取。
+fn record_fetch(signed_in: &str, data_dir: &Path, ask: &Ask) {
+    // 卡片的定時更新不會緊接著又送一次同樣的請求
+    if let Ok(mut last) = LAST_FETCH.lock() {
+        *last = Some(Instant::now());
+    }
+    read_new_account(signed_in, data_dir, ask);
+    for provider in provider_ids().filter(|id| *id != signed_in) {
+        let _ = refresh_usage(provider, data_dir, ask);
     }
 }
 
+/// 剛登入（或剛選擇官方程式）的服務：第一次讀取用量，並立刻讓帳號清單看到結果。
+fn read_new_account(provider: &str, data_dir: &Path, ask: &Ask) -> bool {
+    crate::accounts::ai_reading();
+    let first = Ask {
+        by_user: true,
+        fresh: true,
+        ..*ask
+    };
+    let failed = refresh_usage(provider, data_dir, &first);
+    // 之後還要更新其他服務：這個帳號已經有結果，不必等它們
+    crate::accounts::ai_sign_in_done();
+    failed
+}
+
 /// 執行一個工作；回傳宿主狀態（`ok` / `failed`）。
-fn run_job(job: &Job, data_dir: &Path) -> &'static str {
+fn run_job(job: &Job, data_dir: &Path, ask: &Ask) -> &'static str {
     match job {
-        Job::Login(provider) => match login_by_id(provider, data_dir) {
-            Ok(()) => {
-                record_fetch(data_dir);
+        Job::Login(provider) => {
+            let started = Instant::now();
+            let result = login_by_id(provider, data_dir);
+            let seconds = started.elapsed().as_secs();
+            match result {
+                Ok(()) => {
+                    tracing::info!(provider, seconds, "登入完成");
+                    // 重新用瀏覽器登入：不再從官方程式讀取
+                    if let Err(error) = ai::local::choose(provider, false, data_dir) {
+                        tracing::warn!(provider, %error, "用量來源沒有切換");
+                    }
+                    record_fetch(provider, data_dir, ask);
+                    "ok"
+                }
+                Err(error) if error == LOGIN_CANCELLED => {
+                    tracing::info!(provider, seconds, "登入已取消");
+                    "ok"
+                }
+                Err(error) => {
+                    tracing::warn!(provider, seconds, %error, "登入未完成");
+                    crate::accounts::ai_sign_in_failed(shown_reason(&error));
+                    "failed"
+                }
+            }
+        }
+        Job::Local(provider) | Job::Browser(provider) => {
+            let local = matches!(job, Job::Local(_));
+            if let Err(error) = ai::local::choose(provider, local, data_dir) {
+                tracing::warn!(provider, %error, "用量來源沒有切換");
+                crate::accounts::ai_sign_in_failed(CHOICE_NOT_SAVED);
+                return "failed";
+            }
+            if read_new_account(provider, data_dir, ask) {
+                "failed"
+            } else {
                 "ok"
             }
-            Err(error) if error == LOGIN_CANCELLED => "ok",
-            Err(error) => {
-                tracing::warn!(provider, %error, "登入未完成");
-                if error.starts_with(REFUSED) {
-                    crate::accounts::ai_sign_in_refused(LOGIN_REFUSED);
-                }
-                "failed"
-            }
-        },
+        }
         // 平常由 `handle` 直接開始，不占用忙碌權
         Job::Logout(target) => match sign_out(target, data_dir) {
             Ok(()) => "ok",
@@ -1608,7 +1780,7 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
         Job::Fetch(providers) => {
             let mut failed = false;
             for provider in providers {
-                failed |= refresh_usage(provider, data_dir);
+                failed |= refresh_usage(provider, data_dir, ask);
             }
             if failed { "failed" } else { "ok" }
         }
@@ -1658,6 +1830,11 @@ pub(crate) fn handle(
         tracing::info!("這個服務要先讓使用者看過說明，沒有開始登入");
         return Handled::Skipped;
     }
+    // 小工具不能自己決定執行其他程式：只有帳號介面能選
+    if !notice_accepted && matches!(job, Job::Local(_) | Job::Browser(_)) {
+        tracing::info!("要在帳號清單選擇後才會執行官方程式");
+        return Handled::Skipped;
+    }
     if let Job::Logout(target) = job {
         start_sign_out(target, ctx, tx);
         return Handled::Started;
@@ -1677,24 +1854,84 @@ pub(crate) fn handle(
     }
     // 上一次取消登入的要求不影響這次的工作（忙碌權在手上，沒有別的登入）
     LOGIN_CANCEL.store(false, Ordering::SeqCst);
+    LOGIN_REOPENED.store(false, Ordering::SeqCst);
+    // 工作執行緒會回報進度：登錄表要先知道是哪個帳號
+    if let Job::Login(provider) | Job::Local(provider) | Job::Browser(provider) = job {
+        crate::accounts::begin_ai_sign_in(provider, ctx.widget_id, ctx.data_dir);
+    }
+    let ask = Ask {
+        by_user: action_path.trim() == FETCH_NOW,
+        fresh: false,
+        quiet: crate::accounts::quiet(),
+        at: Instant::now(),
+    };
+    let shown: Vec<&'static str> = provider_ids()
+        .filter(|p| is_on(ctx, &format!("show_{p}"), true))
+        .collect();
     let widget_id = ctx.instance_key.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
     let tx = tx.clone();
     spawn_job("ai-login", move || {
-        let _guard = guard;
-        // 只有真的開始向官方網站取得時才回報「同步中」；被忙碌或節流擋下的要求不會走到這裡
-        if fetching {
-            publish(&tx, &widget_id, &data_dir, "syncing");
-        }
-        let host_status = run_job(&job, &data_dir);
-        publish(&tx, &widget_id, &data_dir, host_status);
-        if fetching {
-            let done = host_status == "ok";
-            let outcome = if done { Outcome::Done } else { Outcome::Failed };
-            report_refresh(&tx, &widget_id, outcome);
-        }
+        let work = move || {
+            // 只有真的開始向官方網站取得時才回報「同步中」；被忙碌或節流擋下的要求不會走到這裡
+            if fetching {
+                publish(&tx, &widget_id, &data_dir, "syncing");
+            }
+            let host_status = run_job(&job, &data_dir, &ask);
+            publish(&tx, &widget_id, &data_dir, host_status);
+            if fetching {
+                let done = host_status == "ok";
+                let outcome = if done { Outcome::Done } else { Outcome::Failed };
+                report_refresh(&tx, &widget_id, outcome);
+            }
+            (tx, widget_id, data_dir)
+        };
+        let (tx, widget_id, data_dir) = {
+            let _guard = guard;
+            work()
+        };
+        retry_early(&shown, &tx, &widget_id, &data_dir);
     });
     Handled::Started
+}
+
+/// 已經有執行緒在等著提早重試。
+static RETRYING: AtomicBool = AtomicBool::new(false);
+
+/// 被限流的服務不等卡片下一次定時更新：在 1 與 5 分鐘後各再試一次（見 [`ai::Backoff`]）。
+/// 沒有要重試的服務時立即返回。
+fn retry_early(shown: &[&'static str], tx: &Sender<LiveUpdate>, instance: &str, data_dir: &Path) {
+    if ai::next_early_retry().is_none() || RETRYING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    while let Some((id, at)) = ai::next_early_retry() {
+        let left = at.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            // 等待期間可能登出、重新登入或由卡片更新：定時重新看一次
+            std::thread::sleep(left.min(Duration::from_secs(15)));
+            continue;
+        }
+        let Some(_guard) = BusyGuard::acquire() else {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        ai::settle_early_retry(id, at);
+        // 已登出、不顯示，或已改用官方程式：不再連網
+        let wanted = shown.contains(&id)
+            && has_credential(id, data_dir)
+            && !ai::local::enabled(id, data_dir);
+        if wanted {
+            let ask = Ask {
+                by_user: false,
+                fresh: false,
+                quiet: None,
+                at: Instant::now(),
+            };
+            let failed = refresh_usage(id, data_dir, &ask);
+            publish(tx, instance, data_dir, if failed { "failed" } else { "ok" });
+        }
+    }
+    RETRYING.store(false, Ordering::SeqCst);
 }
 
 /// 立即開始登出：不排隊，也不會因為別的工作正在進行而略過（它們之後寫不回權杖）。
@@ -1746,24 +1983,59 @@ enum CallbackOutcome {
         /// 授權伺服器的識別（RFC 9207 的 `iss`；多數服務沒有附上）。
         issuer: Option<String>,
     },
-    /// 授權伺服器回報錯誤（例如使用者按「拒絕」）。
-    Denied,
-    /// 與本次授權無關的請求（例如 favicon 或 `state` 不符）。
+    /// 授權伺服器回報錯誤（`state` 已驗證），例如使用者按「拒絕」。
+    Denied(CallbackParams),
+    /// 送到回呼路徑、但不能當成這次登入結果的請求：說明情況，繼續等待。
+    Stray(CallbackParams),
+    /// 與登入無關的請求（例如 favicon）。
     Ignore,
 }
 
-/// 解析回呼 HTTP 請求（只看請求行）；`state` 不符者一律忽略。
+/// 回呼帶了哪些參數。只有「有沒有」與標準的錯誤代碼，可以寫進記錄。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // 各參數是否出現，彼此獨立
+struct CallbackParams {
+    state: bool,
+    code: bool,
+    error: bool,
+    client_id: bool,
+    /// 標準的錯誤代碼；其他內容一律不保留
+    known_error: Option<&'static str>,
+}
+
+/// 授權端點可以回報的錯誤代碼：RFC 6749 §4.1.2.1 與 `OpenID Connect Core` §3.1.2.6。
+const CALLBACK_ERRORS: [&str; 11] = [
+    "access_denied",
+    "invalid_request",
+    "unauthorized_client",
+    "unsupported_response_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "interaction_required",
+    "login_required",
+    "account_selection_required",
+    "consent_required",
+];
+
+impl CallbackParams {
+    /// 登入頁回報的錯誤對應的失敗說明。
+    fn failure(self) -> &'static str {
+        match self.known_error {
+            Some("access_denied" | "consent_required") => LOGIN_DENIED,
+            _ => LOGIN_PAGE_ERROR,
+        }
+    }
+}
+
+/// 解析回呼 HTTP 請求（只看請求行）；`state` 不符者一律不採用。
 fn parse_callback(request: &str, expected_path: &str, expected_state: &str) -> CallbackOutcome {
     let mut parts = request.lines().next().unwrap_or("").split(' ');
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
         return CallbackOutcome::Ignore;
     };
-    let Some((call_path, query)) = target.split_once('?') else {
-        tracing::debug!(req_target = %target, "回呼路徑沒有查詢字串，忽略");
-        return CallbackOutcome::Ignore;
-    };
+    let (call_path, query) = target.split_once('?').unwrap_or((target, ""));
     if call_path != expected_path {
-        tracing::debug!(req_path = %call_path, expected = %expected_path, "回呼路徑不符，忽略");
         return CallbackOutcome::Ignore;
     }
     let query = query.split('#').next().unwrap_or("");
@@ -1774,33 +2046,31 @@ fn parse_callback(request: &str, expected_path: &str, expected_state: &str) -> C
             .find(|(k, _)| *k == name)
             .map(|(_, v)| percent_decode(v))
     };
-    let state_ok = lookup("state").is_some_and(|s| s == expected_state);
-    if !state_ok {
-        // 診斷逾時問題的關鍵：記錄回呼是否帶了 state／code／error（只記有無，不記值）。
-        tracing::debug!(
-            has_state = lookup("state").is_some(),
-            has_code = lookup("code").is_some(),
-            has_error = lookup("error").is_some(),
-            "回呼 state 不符，忽略"
-        );
-        return CallbackOutcome::Ignore;
+    let (state, code, error) = (lookup("state"), lookup("code"), lookup("error"));
+    let client_id = lookup("client_id").filter(|id| !id.is_empty());
+    let params = CallbackParams {
+        state: state.is_some(),
+        code: code.is_some(),
+        error: error.is_some(),
+        client_id: client_id.is_some(),
+        known_error: error
+            .as_deref()
+            .and_then(|text| CALLBACK_ERRORS.into_iter().find(|known| *known == text)),
+    };
+    // 本機的任何網頁都能送出這種請求：`state` 不符就不能影響登入
+    if state.as_deref() != Some(expected_state) {
+        return CallbackOutcome::Stray(params);
     }
-    if lookup("error").is_some() {
-        return CallbackOutcome::Denied;
+    if params.error {
+        return CallbackOutcome::Denied(params);
     }
-    match lookup("code") {
+    match code {
         Some(code) if !code.is_empty() && code.len() <= MAX_CODE_LEN => CallbackOutcome::Code {
             code,
-            client_id: lookup("client_id").filter(|id| !id.is_empty()),
+            client_id,
             issuer: lookup("iss").filter(|iss| !iss.is_empty()),
         },
-        other => {
-            tracing::debug!(
-                code_len = other.map_or(0, |code| code.len()),
-                "回呼缺少可用授權碼，忽略"
-            );
-            CallbackOutcome::Ignore
-        }
+        _ => CallbackOutcome::Stray(params),
     }
 }
 
@@ -1821,115 +2091,309 @@ fn respond(stream: &mut TcpStream, status: &str, message: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn read_request_head(stream: &mut TcpStream) -> String {
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while data.len() < MAX_REQUEST_BYTES && !data.windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => data.extend_from_slice(chunk.get(..n).unwrap_or(&[])),
-        }
+/// 瀏覽器分頁上的 `(HTTP 狀態, 說明)`；只有固定文字，不重複請求裡的任何內容。
+fn callback_page(outcome: &CallbackOutcome) -> (&'static str, &'static str) {
+    match outcome {
+        CallbackOutcome::Code { .. } => (
+            "200 OK",
+            "已收到授權，DeskKit 正在完成登入。可以關閉這個分頁，回到 DeskKit 查看結果。",
+        ),
+        CallbackOutcome::Denied(params) if params.failure() == LOGIN_DENIED => (
+            "200 OK",
+            "沒有同意授權，登入沒有完成。可以關閉這個分頁；要再試一次，請回到 DeskKit 重新登入。",
+        ),
+        CallbackOutcome::Denied(_) => (
+            "200 OK",
+            "登入服務回報錯誤，登入沒有完成。可以關閉這個分頁，稍後回到 DeskKit 重新登入。",
+        ),
+        CallbackOutcome::Stray(params) if params.error => (
+            "400 Bad Request",
+            "登入服務回報沒有完成授權。請回到 DeskKit，按「重新開啟登入頁」再試一次，或按「取消」。",
+        ),
+        CallbackOutcome::Stray(params) if params.code => (
+            "400 Bad Request",
+            "這個分頁不屬於目前的登入，沒有採用。請使用最新開啟的登入頁，或回到 DeskKit 按「重新開啟登入頁」。",
+        ),
+        CallbackOutcome::Stray(_) => (
+            "400 Bad Request",
+            "登入服務沒有帶回登入結果。請回到 DeskKit，按「重新開啟登入頁」再試一次，或按「取消」。",
+        ),
+        CallbackOutcome::Ignore => ("404 Not Found", "找不到頁面。"),
     }
-    String::from_utf8_lossy(&data).into_owned()
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    expected_path: &str,
-    expected_state: &str,
-) -> CallbackOutcome {
-    // Windows 上 accept 出來的 socket 會繼承監聽端的非阻塞模式，需明確改回阻塞 + 逾時。
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(CALLBACK_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CALLBACK_IO_TIMEOUT));
-    let outcome = parse_callback(
-        &read_request_head(&mut stream),
-        expected_path,
-        expected_state,
-    );
-    match &outcome {
-        CallbackOutcome::Code { .. } => {
-            respond(
-                &mut stream,
-                "200 OK",
-                "授權完成，可以關閉這個分頁並回到桌面。",
-            );
-        }
-        CallbackOutcome::Denied => {
-            respond(&mut stream, "200 OK", "授權未完成，請關閉這個分頁後重試。");
-        }
-        CallbackOutcome::Ignore => {
-            respond(&mut stream, "404 Not Found", "找不到頁面。");
-        }
-    }
-    outcome
+/// 一條還沒送完請求的回呼連線。瀏覽器會預先連線卻不送內容，也可能把請求分成好幾段。
+struct CallbackConnection {
+    stream: TcpStream,
+    data: Vec<u8>,
+    /// 最近一次收到內容（或剛連線）的時間
+    active: Instant,
 }
 
-/// 在 loopback 監聽端等待授權回呼，直到取得授權碼、被拒絕或逾時。
+/// 讀取一次之後的狀況。
+enum CallbackRead {
+    /// 還沒送完
+    Partial,
+    /// 可以解析
+    Ready,
+    /// 沒有可用的內容就結束了
+    Gone,
+}
+
+impl CallbackConnection {
+    fn new(stream: TcpStream) -> Option<Self> {
+        stream.set_nonblocking(true).ok()?;
+        Some(Self {
+            stream,
+            data: Vec::new(),
+            active: Instant::now(),
+        })
+    }
+
+    /// 讀取目前收到的內容，不等待。
+    fn read(&mut self) -> CallbackRead {
+        let mut chunk = [0u8; 4096];
+        loop {
+            if self.data.len() >= MAX_REQUEST_BYTES
+                || self.data.windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return CallbackRead::Ready;
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return self.ended(),
+                Ok(n) => {
+                    self.data.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+                    self.active = Instant::now();
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    let limit = if self.data.is_empty() {
+                        CALLBACK_IDLE_TIMEOUT
+                    } else {
+                        CALLBACK_IO_TIMEOUT
+                    };
+                    if self.active.elapsed() < limit {
+                        return CallbackRead::Partial;
+                    }
+                    return self.ended();
+                }
+                Err(_) => return self.ended(),
+            }
+        }
+    }
+
+    /// 不會再有內容：請求行完整才解析，否則授權碼可能只有一半。
+    fn ended(&self) -> CallbackRead {
+        if self.data.contains(&b'\n') {
+            CallbackRead::Ready
+        } else {
+            CallbackRead::Gone
+        }
+    }
+
+    fn answer(mut self, wait: &CallbackWait<'_>) -> CallbackOutcome {
+        let request = String::from_utf8_lossy(&self.data);
+        let outcome = parse_callback(&request, wait.path, wait.state);
+        let _ = self.stream.set_nonblocking(false);
+        let _ = self.stream.set_write_timeout(Some(CALLBACK_IO_TIMEOUT));
+        let (status, message) = callback_page(&outcome);
+        respond(&mut self.stream, status, message);
+        outcome
+    }
+}
+
+/// 等待一次授權回呼需要的條件。
+struct CallbackWait<'a> {
+    /// 服務識別碼（只用於記錄）
+    service: &'a str,
+    path: &'a str,
+    state: &'a str,
+    timeout: Duration,
+    cancel: &'a AtomicBool,
+    /// 使用者重新開啟了登入頁：重新計算等待時間
+    reopened: &'a AtomicBool,
+}
+
+/// 在 loopback 監聽端等待授權回呼，直到取得授權碼、被拒絕、取消或逾時。
+///
+/// 全部連線輪流處理，沒有一條會擋住其他連線或取消。
 fn wait_for_callback(
     listeners: &[TcpListener],
-    expected_path: &str,
-    expected_state: &str,
-    deadline: Instant,
-    cancel: &AtomicBool,
+    wait: &CallbackWait<'_>,
 ) -> Result<CallbackOutcome, String> {
     for listener in listeners {
         listener
             .set_nonblocking(true)
             .map_err(|_| "無法啟動本機回呼監聽".to_string())?;
     }
-    while Instant::now() < deadline {
-        if cancel.load(Ordering::SeqCst) {
+    let started = Instant::now();
+    let mut deadline = started + wait.timeout;
+    let mut logs_left = MAX_CALLBACK_LOGS;
+    let mut open: Vec<CallbackConnection> = Vec::new();
+    loop {
+        if wait.cancel.load(Ordering::SeqCst) {
             return Err(LOGIN_CANCELLED.to_string());
         }
-        let mut idle = true;
+        if wait.reopened.swap(false, Ordering::SeqCst) {
+            deadline = Instant::now() + wait.timeout;
+        }
+        if Instant::now() >= deadline {
+            return Err(LOGIN_TIMED_OUT.to_string());
+        }
         for listener in listeners {
             match listener.accept() {
-                Ok((stream, peer)) => {
-                    idle = false;
-                    if !peer.ip().is_loopback() {
-                        tracing::debug!(%peer, "回呼連線來自非 loopback 位址，忽略");
-                        continue;
+                Ok((stream, peer)) if peer.ip().is_loopback() => {
+                    if open.len() >= MAX_CALLBACK_CONNECTIONS {
+                        open.remove(0);
                     }
-                    let outcome = handle_connection(stream, expected_path, expected_state);
-                    match outcome {
-                        CallbackOutcome::Code { .. } => return Ok(outcome),
-                        CallbackOutcome::Denied => return Err("授權被拒絕或已取消".to_string()),
-                        CallbackOutcome::Ignore => {}
-                    }
+                    open.extend(CallbackConnection::new(stream));
                 }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                Ok(_) => {}
+                // 對方在接受之前就放棄了那條連線：監聽端仍然可用
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::Interrupted
+                    ) => {}
                 Err(_) => return Err("本機回呼監聽中斷".to_string()),
             }
         }
-        if idle {
-            std::thread::sleep(Duration::from_millis(60));
+        for mut connection in std::mem::take(&mut open) {
+            match connection.read() {
+                CallbackRead::Partial => open.push(connection),
+                CallbackRead::Gone => {}
+                CallbackRead::Ready => {
+                    let outcome = connection.answer(wait);
+                    log_callback(wait.service, started, &outcome, &mut logs_left);
+                    match outcome {
+                        CallbackOutcome::Code { .. } => return Ok(outcome),
+                        CallbackOutcome::Denied(params) => {
+                            return Err(params.failure().to_string());
+                        }
+                        CallbackOutcome::Stray(_) => crate::accounts::ai_page_error(),
+                        CallbackOutcome::Ignore => {}
+                    }
+                }
+            }
         }
+        std::thread::sleep(Duration::from_millis(if open.is_empty() { 60 } else { 15 }));
     }
-    Err("等待授權逾時，請重新登入".to_string())
 }
 
-/// 監聽 loopback：回傳監聽端與埠號；Claude 的回呼 URI 用 `localhost`，
-/// 可能先解析為 IPv6，因此同一埠也嘗試監聽 `[::1]`（失敗則略過）。
-fn bind_loopback(provider: Provider) -> Result<(Vec<TcpListener>, u16), String> {
-    let primary =
-        TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "無法在本機開啟回呼連接埠".to_string())?;
-    let port = primary
-        .local_addr()
-        .map_err(|_| "無法在本機開啟回呼連接埠".to_string())?
-        .port();
-    let mut listeners = vec![primary];
-    if provider == Provider::Claude {
-        if let Ok(v6) = TcpListener::bind(("::1", port)) {
-            listeners.push(v6);
+/// 記錄收到的回呼：只有參數的有無、經過時間與標準的錯誤代碼，沒有任何內容。
+fn log_callback(service: &str, started: Instant, outcome: &CallbackOutcome, left: &mut u32) {
+    let seconds = started.elapsed().as_secs();
+    let (params, message) = match outcome {
+        CallbackOutcome::Ignore => return,
+        CallbackOutcome::Code { .. } => {
+            tracing::info!(service, seconds, "收到授權，開始換取登入資料");
+            return;
+        }
+        CallbackOutcome::Denied(params) => (params, "登入頁回報錯誤"),
+        CallbackOutcome::Stray(params) => (params, "收到回呼但不屬於這次登入，繼續等待"),
+    };
+    if *left == 0 {
+        return;
+    }
+    *left -= 1;
+    tracing::warn!(
+        service,
+        seconds,
+        has_state = params.state,
+        has_code = params.code,
+        has_error = params.error,
+        has_client_id = params.client_id,
+        error = params.known_error.unwrap_or("-"),
+        "{message}"
+    );
+}
+
+/// 由系統選擇連接埠時，同一個埠的 IPv6 被別的程式占用就換一個，最多試幾次。
+const MAX_PORT_TRIES: u32 = 10;
+
+/// 監聽 loopback：回傳監聽端與埠號；`port` 為 `None` 時由系統選擇。
+///
+/// 回呼網址是 `localhost` 時瀏覽器可能先連 IPv6，因此同一埠也監聽 `[::1]`。
+fn bind_loopback(port: Option<u16>) -> Result<(Vec<TcpListener>, u16), String> {
+    bind_loopback_with(port, &|port| TcpListener::bind(("::1", port)))
+}
+
+fn bind_loopback_with(
+    port: Option<u16>,
+    bind_v6: &dyn Fn(u16) -> std::io::Result<TcpListener>,
+) -> Result<(Vec<TcpListener>, u16), String> {
+    let failed = |_| "無法在本機開啟回呼連接埠".to_string();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let v4 = TcpListener::bind(("127.0.0.1", port.unwrap_or(0))).map_err(failed)?;
+        let bound = v4.local_addr().map_err(failed)?.port();
+        match bind_v6(bound) {
+            Ok(v6) => return Ok((vec![v4, v6], bound)),
+            // 別的程式占用了這個埠的 IPv6：`localhost` 的回呼會送到那裡去，換一個埠
+            Err(err)
+                if port.is_none()
+                    && tries < MAX_PORT_TRIES
+                    && matches!(
+                        err.kind(),
+                        ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+                    ) => {}
+            // 這台電腦沒有 IPv6：瀏覽器會改用 IPv4
+            Err(_) => return Ok((vec![v4], bound)),
         }
     }
-    Ok((listeners, port))
+}
+
+/// 以預設瀏覽器開啟登入頁，並讓帳號清單知道可以重新開啟它。
+fn open_login_page(url: &str) -> Result<(), String> {
+    // 準備期間使用者已經改登入別的服務：不再開啟這一頁
+    if LOGIN_CANCEL.load(Ordering::SeqCst) {
+        return Err(LOGIN_CANCELLED.to_string());
+    }
+    calendar_sys::open_in_browser(url)?;
+    crate::accounts::ai_page_opened(url);
+    Ok(())
+}
+
+/// 再開啟一次同一個登入頁；同一次登入的每一個分頁都有效。
+pub(crate) fn reopen_page(url: String, failed: impl FnOnce(&'static str) + Send + 'static) {
+    LOGIN_REOPENED.store(true, Ordering::SeqCst);
+    spawn_job("ai-reopen", move || {
+        if let Err(error) = calendar_sys::open_in_browser(&url) {
+            tracing::warn!(%error, "登入頁沒有重新開啟");
+            failed(shown_reason(&error));
+        }
+    });
+}
+
+/// 等待這次登入的回呼。
+fn wait_for_sign_in(
+    service: &str,
+    listeners: &[TcpListener],
+    path: &str,
+    state: &str,
+) -> Result<CallbackOutcome, String> {
+    let outcome = wait_for_callback(
+        listeners,
+        &CallbackWait {
+            service,
+            path,
+            state,
+            timeout: CALLBACK_TIMEOUT,
+            cancel: &LOGIN_CANCEL,
+            reopened: &LOGIN_REOPENED,
+        },
+    )?;
+    crate::accounts::ai_finishing();
+    Ok(outcome)
 }
 
 /// 執行登入流程：先開本機監聽、再開預設瀏覽器，阻塞至回呼、被拒或逾時。
 fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
-    let (listeners, port) = bind_loopback(provider)?;
+    let (listeners, port) = bind_loopback(None)?;
     // 開瀏覽器之前就記下：等待期間使用者登出的話，換到的權杖不保存
     let id = match provider {
         Provider::Codex => "codex",
@@ -1967,15 +2431,8 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
     };
     deskkit_common::net_guard::parse_outbound_url(&url)
         .map_err(|_| "授權網址未通過安全檢查".to_string())?;
-    calendar_sys::open_in_browser(&url)?;
-    let deadline = Instant::now() + CALLBACK_TIMEOUT;
-    let callback = wait_for_callback(
-        &listeners,
-        provider.callback_path(),
-        &state,
-        deadline,
-        &LOGIN_CANCEL,
-    )?;
+    open_login_page(&url)?;
+    let callback = wait_for_sign_in(id, &listeners, provider.callback_path(), &state)?;
     match callback {
         CallbackOutcome::Code {
             code, client_id, ..
@@ -2000,25 +2457,28 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
                     &nonce,
                     existing.as_ref(),
                 )?;
-                ai::keep(claim, id, &credential)
+                ai::keep(claim, id, &credential, None)
             }
             Provider::Claude => {
                 let link = ai::Link::online(ai::claude::HOSTS);
                 let credential = ai::claude::exchange(&link, &code, &verifier, &redirect_uri)?;
-                ai::keep(claim, id, &credential)
+                ai::keep(claim, id, &credential, None)
             }
             Provider::Gemini => {
                 let link = ai::Link::online(ai::antigravity::HOSTS);
-                let credential = ai::antigravity::exchange(&link, &code, &verifier, &redirect_uri)?;
-                ai::keep(claim, id, &credential)
+                let (credential, trouble) =
+                    ai::antigravity::exchange(&link, &code, &verifier, &redirect_uri)?;
+                ai::keep(claim, id, &credential, trouble.as_ref())
             }
             Provider::OpenRouter => {
                 let link = ai::Link::online(ai::openrouter::HOSTS);
                 let credential = ai::openrouter::exchange(&link, &code, &verifier)?;
-                ai::keep(claim, id, &credential)
+                ai::keep(claim, id, &credential, None)
             }
         },
-        CallbackOutcome::Denied | CallbackOutcome::Ignore => Err("授權被拒絕或已取消".to_string()),
+        CallbackOutcome::Denied(_) | CallbackOutcome::Stray(_) | CallbackOutcome::Ignore => {
+            Err(LOGIN_DENIED.to_string())
+        }
     }
 }
 
@@ -2119,20 +2579,92 @@ pub(crate) fn busy() -> bool {
     JOB_BUSY.load(Ordering::SeqCst)
 }
 
-/// 本機是否存有指定供應商的憑證（只看有沒有）。
+/// 指定供應商是否已連結：本機存有憑證（只看有沒有），或使用者選擇了從官方程式讀取。
 pub(crate) fn has_credential(provider: &str, data_dir: &Path) -> bool {
+    sign_in_saved(provider, data_dir)
+        || known_provider(provider).is_some_and(|p| ai::local::enabled(p, data_dir))
+}
+
+/// 用量快取裡指定供應商最近一次抓取的結果。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastFetch {
+    /// `ok`、`error` 或 `signed_out`；沒有抓取過時為空字串
+    pub(crate) status: String,
+    error: String,
+}
+
+impl LastFetch {
+    pub(crate) fn of(provider: &str, data_dir: &Path) -> Self {
+        let cache = std::fs::read_to_string(data_dir.join(CACHE_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        let text = |suffix: &str| {
+            cache
+                .as_ref()
+                .and_then(|c| c.get(format!("{provider}_{suffix}"))?.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        Self {
+            status: text("status"),
+            error: text("error"),
+        }
+    }
+
+    /// 登入有效，但服務不肯提供用量（拒絕或限流）：要顯示的原因。
+    pub(crate) fn usage_denied(&self) -> Option<&'static str> {
+        if self.status != "error" {
+            return None;
+        }
+        if self.error.starts_with(REFUSED) {
+            Some("服務拒絕了 DeskKit 的連線")
+        } else if self.error.starts_with(RATE_LIMITED) {
+            Some("服務說要求太頻繁，稍後會再試")
+        } else {
+            None
+        }
+    }
+
+    /// 官方程式沒有順利讀到用量的原因。
+    pub(crate) fn local_fault(&self, provider: &str) -> Option<&'static str> {
+        ai::local::known_text(provider, &self.error).filter(|_| self.status == "error")
+    }
+}
+
+/// 可以改用的官方程式與使用者的選擇。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSource {
+    /// 程式名稱
+    pub name: &'static str,
+    /// 這台電腦上找得到
+    pub found: bool,
+    /// 使用者選擇了從它讀取
+    pub enabled: bool,
+}
+
+pub(crate) fn local_source(provider: &str, data_dir: &Path) -> Option<LocalSource> {
+    let program = ai::local::program(provider)?;
+    Some(LocalSource {
+        name: program.name,
+        found: program.locate().is_some(),
+        enabled: ai::local::enabled(provider, data_dir),
+    })
+}
+
+/// 使用者選擇從官方程式讀取時，那個程式的名稱。
+pub(crate) fn local_program_in_use(provider: &str, data_dir: &Path) -> Option<&'static str> {
+    let program = ai::local::program(provider)?;
+    ai::local::enabled(provider, data_dir).then_some(program.name)
+}
+
+/// 本機是否存有瀏覽器登入的憑證（不看用量從哪裡讀取）。
+pub(crate) fn sign_in_saved(provider: &str, data_dir: &Path) -> bool {
     known_provider(provider)
         .is_some_and(|p| secret_store::load(data_dir, &format!("ai-{p}")).is_some())
 }
 
-/// 用量快取裡指定供應商最近一次抓取的狀態（`<供應商>_status`）。
-pub(crate) fn cached_status(provider: &str, data_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
-    let cache: Value = serde_json::from_str(&text).ok()?;
-    cache
-        .get(format!("{provider}_status"))?
-        .as_str()
-        .map(str::to_string)
+pub(crate) fn is_quiet_text(text: &str) -> bool {
+    ai::local::is_quiet_text(text)
 }
 
 /// 還要幾秒才能再抓一次用量（0＝現在就可以）。
@@ -2227,15 +2759,187 @@ mod tests {
         super::handle(path, ctx, tx, false) != Handled::NotMine
     }
 
+    static NEVER: AtomicBool = AtomicBool::new(false);
+
+    fn waiting(timeout: Duration) -> CallbackWait<'static> {
+        CallbackWait {
+            service: "test",
+            path: "/callback",
+            state: "good",
+            timeout,
+            cancel: &NEVER,
+            reopened: &NEVER,
+        }
+    }
+
+    /// 送出一個請求並讀回整頁回應；`pieces` 之間各停一下。
+    fn visit(address: std::net::SocketAddr, pieces: &[&str]) -> String {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        for piece in pieces {
+            stream.write_all(piece.as_bytes()).expect("send");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let mut page = String::new();
+        let _ = stream.read_to_string(&mut page);
+        page
+    }
+
+    fn get(address: std::net::SocketAddr, target: &str) -> String {
+        visit(
+            address,
+            &[&format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n")],
+        )
+    }
+
+    /// 沒有 `state` 的錯誤（例如 `OpenRouter` 按「拒絕」）、舊分頁與雜訊都說明情況、不結束登入；
+    /// 預先連線與分段送出的請求不影響結果。
+    #[test]
+    fn stray_callbacks_are_explained_and_do_not_end_the_sign_in() {
+        let (listeners, port) = bind_loopback(None).expect("bind");
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let browser = std::thread::spawn(move || {
+            // 預先連線：不送任何內容，一直開著
+            let idle: Vec<TcpStream> = (0..3)
+                .map(|_| TcpStream::connect(address).expect("connect"))
+                .collect();
+            let started = Instant::now();
+            let denied = get(address, "/callback?error=access_denied");
+            assert!(denied.starts_with("HTTP/1.1 400") && denied.contains("沒有完成授權"));
+            let evil = get(address, "/callback?error=%3Cscript%3Exyz&state=bad");
+            assert!(evil.contains("沒有完成授權") && !evil.contains("xyz"));
+            assert!(get(address, "/callback?code=old&state=old").contains("不屬於目前的登入"));
+            assert!(get(address, "/callback").contains("沒有帶回登入結果"));
+            assert!(get(address, "/favicon.ico").starts_with("HTTP/1.1 404"));
+            // 分成好幾段，另外附上很長的 Cookie
+            let cookie = format!("Cookie: a={}\r\n\r\n", "c".repeat(20_000));
+            let page = visit(
+                address,
+                &[
+                    "GET /callback?code=ab",
+                    "cd&state=go",
+                    "od HTTP/1.1\r\n",
+                    &cookie,
+                ],
+            );
+            assert!(page.starts_with("HTTP/1.1 200") && page.contains("已收到授權"));
+            drop(idle);
+            started.elapsed()
+        });
+        let outcome = wait_for_callback(&listeners, &waiting(Duration::from_secs(30)));
+        assert_eq!(
+            outcome,
+            Ok(CallbackOutcome::Code {
+                code: "abcd".to_string(),
+                client_id: None,
+                issuer: None,
+            })
+        );
+        // 沒有一條連線被預先連線擋住（以前每條要等 3 秒）
+        assert!(browser.join().expect("browser") < Duration::from_secs(3));
+    }
+
+    /// `state` 正確的錯誤立刻結束，並分得出是不同意還是服務出錯。
+    #[test]
+    fn a_verified_error_ends_the_sign_in_with_its_reason() {
+        for (error, expected) in [
+            ("access_denied", LOGIN_DENIED),
+            ("server_error", LOGIN_PAGE_ERROR),
+            ("something-else", LOGIN_PAGE_ERROR),
+        ] {
+            let (listeners, port) = bind_loopback(None).expect("bind");
+            let browser = std::thread::spawn(move || {
+                get(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                    &format!("/callback?error={error}&state=good"),
+                )
+            });
+            let result = wait_for_callback(&listeners, &waiting(Duration::from_secs(20)));
+            assert_eq!(result.err().as_deref(), Some(expected));
+            assert!(browser.join().expect("browser").contains("沒有完成"));
+        }
+    }
+
+    #[test]
+    fn reopening_the_page_restarts_the_clock() {
+        let (listeners, _) = bind_loopback(None).expect("bind");
+        let reopened = AtomicBool::new(false);
+        let timeout = Duration::from_millis(600);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                reopened.store(true, Ordering::SeqCst);
+            });
+            wait_for_callback(
+                &listeners,
+                &CallbackWait {
+                    reopened: &reopened,
+                    ..waiting(timeout)
+                },
+            )
+        });
+        assert_eq!(result.err().as_deref(), Some(LOGIN_TIMED_OUT));
+        assert!(started.elapsed() >= Duration::from_millis(1000));
+    }
+
+    /// `localhost` 可能是 IPv6：同一埠被別的程式占用時換一個埠，沒有 IPv6 時照常使用 IPv4。
+    #[test]
+    fn a_port_whose_ipv6_side_is_taken_is_not_used() {
+        let calls = std::cell::Cell::new(0);
+        let taken_twice = |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(ErrorKind::AddrInUse.into())
+            } else {
+                TcpListener::bind(("127.0.0.1", 0))
+            }
+        };
+        let (listeners, _) = bind_loopback_with(None, &taken_twice).expect("bind");
+        assert_eq!((listeners.len(), calls.get()), (2, 3));
+        let without = |_| Err(ErrorKind::AddrNotAvailable.into());
+        assert_eq!(bind_loopback_with(None, &without).expect("bind").0.len(), 1);
+        // 指定的埠不能換；被占用時說明原因
+        let (_held, port) = bind_loopback(None).expect("bind");
+        assert!(bind_loopback(Some(port)).is_err());
+    }
+
+    /// 顯示的原因只有固定文字：狀態碼、代碼與伺服器的內容都不會出現。
+    #[test]
+    fn shown_reasons_are_plain_and_never_repeat_the_error() {
+        for (error, part) in [
+            (LOGIN_TIMED_OUT, "太久沒有收到"),
+            (LOGIN_DENIED, "沒有同意"),
+            (LOGIN_NO_USAGE_SCOPE, "無法讀取用量"),
+            ("服務拒絕了 DeskKit 的連線（invalid_client）", "拒絕了"),
+            ("登入伺服器回報 invalid_request", "沒有接受"),
+            ("HTTP 503", "暫時無法使用"),
+            ("傳送請求失敗: 0x80072EE7", "檢查網路"),
+            ("登入資料無法保存：os error 112", "磁碟空間"),
+            ("token=SECRET", "登入沒有完成，請再試一次"),
+        ] {
+            let shown = shown_reason(error);
+            assert!(shown.contains(part), "{error} → {shown}");
+            for raw in ["invalid_", "HTTP", "0x", "os error", "SECRET", "123"] {
+                assert!(!shown.contains(raw), "{shown}");
+            }
+        }
+        for (start, _) in LOGIN_REASONS {
+            assert_ne!(shown_reason(start), shown_reason(""), "{start}");
+        }
+    }
+
     #[test]
     fn waiting_for_the_browser_can_be_cancelled() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let result = wait_for_callback(
             &[listener],
-            "/callback",
-            "state",
-            Instant::now() + Duration::from_secs(20),
-            &AtomicBool::new(true),
+            &CallbackWait {
+                cancel: &AtomicBool::new(true),
+                ..waiting(Duration::from_secs(20))
+            },
         );
         assert_eq!(result.err().as_deref(), Some(LOGIN_CANCELLED));
     }
@@ -2459,6 +3163,9 @@ mod tests {
 
     #[test]
     fn handle_ignores_foreign_paths_and_runs_jobs() {
+        let _serial = JOB_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir =
             std::env::temp_dir().join(format!("deskkit-ai-login-handle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2593,14 +3300,21 @@ mod tests {
                 issuer: None,
             }
         );
-        // state 不符、缺少 state、非 GET、路徑不符、沒有查詢字串：一律忽略
+        // state 不符或缺少、沒有查詢字串：不採用；非 GET、路徑不符：與登入無關
+        let stray = |state, code| {
+            CallbackOutcome::Stray(CallbackParams {
+                state,
+                code,
+                ..CallbackParams::default()
+            })
+        };
         assert_eq!(
             parse_callback(
                 "GET /auth/callback?code=abc&state=other HTTP/1.1",
                 "/auth/callback",
                 "xyz"
             ),
-            CallbackOutcome::Ignore
+            stray(true, true)
         );
         assert_eq!(
             parse_callback(
@@ -2608,7 +3322,7 @@ mod tests {
                 "/auth/callback",
                 "xyz"
             ),
-            CallbackOutcome::Ignore
+            stray(false, true)
         );
         assert_eq!(
             parse_callback(
@@ -2624,7 +3338,7 @@ mod tests {
         );
         assert_eq!(
             parse_callback("GET /auth/callback HTTP/1.1", "/auth/callback", "xyz"),
-            CallbackOutcome::Ignore
+            stray(false, false)
         );
         // 授權伺服器回報錯誤：拒絕
         assert_eq!(
@@ -2633,9 +3347,14 @@ mod tests {
                 "/auth/callback",
                 "xyz"
             ),
-            CallbackOutcome::Denied
+            CallbackOutcome::Denied(CallbackParams {
+                state: true,
+                error: true,
+                known_error: Some("access_denied"),
+                ..CallbackParams::default()
+            })
         );
-        // 授權碼過長：忽略
+        // 授權碼過長：不採用
         let long_code = "a".repeat(MAX_CODE_LEN + 1);
         assert_eq!(
             parse_callback(
@@ -2643,7 +3362,7 @@ mod tests {
                 "/auth/callback",
                 "xyz"
             ),
-            CallbackOutcome::Ignore
+            stray(true, true)
         );
         // state 為百分比編碼時解碼後比對
         assert_eq!(

@@ -77,6 +77,10 @@ fn view(package: &str, states: &[(&str, S)]) -> ManagerAccountsView {
                 service: (*service).to_string(),
                 state: *state,
                 code: None,
+                wait: None,
+                detail: None,
+                local: false,
+                signed_in: false,
             })
             .collect(),
         offers: account_services::groups()
@@ -282,7 +286,7 @@ fn feeds_are_named_by_host_and_counted_against_the_limit() {
     let models = rows(&v, group, &e);
     assert_eq!(models[0].name, "工作");
     assert_eq!(models[0].detail.as_deref(), Some("calendar.google.com"));
-    assert!(models[0].height() > models[1].height());
+    assert!(models[1].detail.is_none());
     assert_eq!(models[2].name, "calendar.google.com");
     let confirm = build_confirm(&v, &e, group, &AccountRow::Feed(0)).expect("confirm");
     assert_eq!(confirm.title, "要移除 工作 嗎？");
@@ -1032,5 +1036,186 @@ fn keyboard_goes_down_the_list_and_stays_inside_the_sheet() {
         // Esc 關閉工作表，不登出
         rt.handle_nav_key(w(), NavKey::Escape, false);
         assert!(!rt.ui.accounts.sheet_open() && !rt.done);
+    });
+}
+
+/// 等待瀏覽器：一開始就有「取消」與「重新開啟登入頁」，提示改變時按鈕與下面的內容都不移動；
+/// 這時可以直接開始別的登入。
+#[test]
+fn a_waiting_sign_in_can_be_reopened_and_nothing_moves() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    for code in [None, Some("WDJB-MJHT")] {
+        let mut places = Vec::new();
+        for wait in ManagerSignInWait::ALL {
+            let mut v = view(AI, &[("claude", S::WaitingBrowser)]);
+            v.signing_in = vec![AI.to_string()];
+            v.statuses[0].wait = Some(wait);
+            v.statuses[0].code = code.map(|text| DeviceCode {
+                text: text.to_string(),
+                prefilled: true,
+            });
+            let mut ui = ui_with(entry(AI, &[]), v);
+            ui.window_width_dip = 740.0;
+            ui.window_height_dip = 480.0;
+            paint_offscreen(&gpu, &mut ui);
+            assert!(names(&ui).iter().any(|n| n == wait.hint()));
+            let zones: Vec<(HitId, [f32; 4])> = ui
+                .hits
+                .iter()
+                .filter(|z| matches!(z.id, HitId::Account(..)))
+                .map(|z| {
+                    let r = z.rect;
+                    (z.id.clone(), [r.left, r.top, r.right, r.bottom])
+                })
+                .collect();
+            assert_eq!(zones.len(), if code.is_some() { 4 } else { 3 });
+            // 說明不會壓到按鈕
+            let hint = ui.info_zones.iter().find(|z| z.name == wait.hint());
+            let hint = hint.expect("hint").rect;
+            assert!(zones.iter().all(|(id, r)| {
+                matches!(id, HitId::Account(_, AccountHit::Add)) || r[0] >= hint.right
+            }));
+            assert!(hint.right - hint.left >= 120.0);
+            places.push(zones);
+        }
+        assert!(places.windows(2).all(|p| p[0] == p[1]));
+    }
+    let mut v = view(AI, &[("claude", S::WaitingBrowser)]);
+    v.signing_in = vec![AI.to_string()];
+    v.statuses[0].wait = Some(ManagerSignInWait::Slow);
+    drive(ui_with(entry(AI, &[]), v), |rt, host| {
+        rt.handle_account_click(w(), 0, AccountHit::Reopen("claude".to_string()));
+        pick(rt, &AccountMenu::Add, "openrouter");
+        let host = host.borrow();
+        let sent: Vec<_> = host.commands.iter().map(|c| c.action).collect();
+        assert_eq!(sent, [ManagerAccountAction::Reopen, sign_in(false)]);
+        let group = group_of(&rt.ui.widgets[0]).expect("group");
+        let add = add_entries(&rt.ui.accounts.view, group, &rt.ui.widgets[0]);
+        assert!(!item(&add, "codex").disabled);
+    });
+}
+
+/// 登入成功但讀不到用量：仍是已登入的一列，狀態寫明是用量的問題。
+#[test]
+fn an_ai_account_without_usage_says_so() {
+    let e = entry(AI, &[]);
+    let group = group_of(&e).expect("group");
+    let failed = rows(&view(AI, &[("codex", S::Failed)]), group, &e);
+    assert_eq!(failed[0].status_text(), "用量無法取得");
+    let e = entry(TIME, &[]);
+    let group = group_of(&e).expect("group");
+    let failed = rows(&view(TIME, &[("calendar_google", S::Failed)]), group, &e);
+    assert_eq!(failed[0].status_text(), "更新失敗");
+}
+
+/// 有官方程式可用的服務：不另外登入的方式排在瀏覽器登入前面；找不到程式時寫明要先安裝。
+#[test]
+fn official_programs_are_offered_without_a_sign_in() {
+    let e = entry(AI, &[("show_gemini", "false")]);
+    let group = group_of(&e).expect("group");
+    let mut v = nothing_linked();
+    v.local = [("gemini", "agy", true), ("claude", "Claude Code", false)]
+        .map(|(service, program, found)| ManagerLocalSource {
+            service: service.to_string(),
+            program: program.to_string(),
+            found,
+        })
+        .to_vec();
+    let add = add_entries(&v, group, &e);
+    let found = item(&add, "local:gemini");
+    assert!(!found.disabled);
+    assert_eq!(found.description, "使用這台電腦上的 agy");
+    let missing = item(&add, "local:claude");
+    assert!(missing.disabled && missing.description.contains("請先安裝"));
+    assert_eq!(item(&add, "gemini").description, "用瀏覽器登入");
+    assert_eq!(item(&add, "codex").description, "");
+    // 已用瀏覽器登入：可以改用官方程式；找不到程式時不提
+    let mut linked = ManagerAccountsView {
+        local: v.local.clone(),
+        ..view(AI, &[("gemini", S::NoUsage), ("claude", S::Linked)])
+    };
+    let menu = |v: &ManagerAccountsView, id: &str| {
+        labels(&row_entries(v, group, &e, &AccountRow::Service(id.into())))
+    };
+    assert!(menu(&linked, "gemini").contains(&"改用這台電腦上的 agy".to_string()));
+    assert!(
+        !menu(&linked, "claude")
+            .iter()
+            .any(|l| l.starts_with("改用"))
+    );
+    // 正在使用官方程式：沒有登入說明，也不是登出
+    let status = &mut linked.statuses[0];
+    status.local = true;
+    status.detail = Some("使用這台電腦上的 agy".to_string());
+    assert_eq!(
+        menu(&linked, "gemini"),
+        ["立即更新", "顯示在卡片上", "—", "移除"]
+    );
+    linked.statuses[0].signed_in = true;
+    let both = menu(&linked, "gemini");
+    assert!(both.contains(&"改回瀏覽器登入".to_string()) && both.contains(&"登出".to_string()));
+    linked.statuses[0].signed_in = false;
+    let row = AccountRow::Service("gemini".into());
+    let confirm = build_confirm(&linked, &e, group, &row).expect("confirm");
+    assert!(confirm.body.contains("本身的登入不受影響"));
+    linked.statuses[0].state = S::ReadingUsage;
+    let models = rows(&linked, group, &e);
+    let model = models.iter().find(|m| m.row == row).expect("row");
+    assert_eq!(model.status_text(), "正在取得用量…");
+    assert_eq!(model.detail.as_deref(), Some("使用這台電腦上的 agy"));
+    assert!(!has_menu(model, &linked, AI));
+
+    // 選了就直接開始，沒有風險說明；隱藏的服務重新顯示
+    drive(ui_with(e, v), |rt, host| {
+        pick(rt, &AccountMenu::Add, "local:gemini");
+        assert!(rt.ui.accounts.confirm.is_none());
+        let host = host.borrow();
+        assert_eq!(host.commands[0].action, ManagerAccountAction::UseLocal);
+        assert_eq!(host.commands[0].service.as_deref(), Some("gemini"));
+        assert_eq!(host.live[0]["show_gemini"], "true");
+    });
+}
+
+/// 瀏覽器登入成功之後：先寫正在取得用量，服務不給時仍寫已登入。
+#[test]
+fn a_finished_sign_in_says_so() {
+    let e = entry(AI, &[]);
+    let group = group_of(&e).expect("group");
+    for (state, text) in [
+        (S::ReadingUsage, "已登入，正在取得用量…"),
+        (S::NoUsage, "已登入，但服務暫時不提供用量"),
+    ] {
+        let models = rows(&view(AI, &[("gemini", state)]), group, &e);
+        assert_eq!(models[0].status_text(), text);
+    }
+}
+
+/// 登入成功但服務不給用量：同一列就有「改用…」一個按鈕；找不到程式時只說明原因。
+#[test]
+fn a_refused_usage_offers_the_official_program_in_the_row() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let mut v = view(AI, &[("gemini", S::NoUsage)]);
+    v.statuses[0].detail = Some("原因".to_string());
+    v.statuses[0].signed_in = true;
+    let source = |found| ManagerLocalSource {
+        service: "gemini".to_string(),
+        program: "agy".to_string(),
+        found,
+    };
+    let hit = HitId::Account(0, AccountHit::UseLocal("gemini".to_string()));
+    for (found, detail) in [(false, "原因"), (true, "改用這台電腦上的 agy 讀取")] {
+        v.local = vec![source(found)];
+        let e = entry(AI, &[]);
+        let models = rows(&v, group_of(&e).expect("group"), &e);
+        assert_eq!(models[0].detail.as_deref(), Some(detail));
+        let mut ui = ui_with(e, v.clone());
+        paint_offscreen(&gpu, &mut ui);
+        assert_eq!(ui.hits.iter().any(|z| z.id == hit), found);
+    }
+    drive(ui_with(entry(AI, &[]), v), |rt, host| {
+        rt.handle_account_click(w(), 0, AccountHit::UseLocal("gemini".to_string()));
+        assert!(rt.ui.accounts.confirm.is_none(), "一次就好");
+        let action = host.borrow().commands[0].action;
+        assert_eq!(action, ManagerAccountAction::UseLocal);
     });
 }
