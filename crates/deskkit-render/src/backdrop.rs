@@ -7,8 +7,8 @@
 
 use deskkit_common::ColorRgba;
 
-/// 小格邊長（快取像素；快取為螢幕的 1/4，因此約為 16 個螢幕像素，和一行文字差不多高）。
-const CELL_PX: u32 = 4;
+/// 小格邊長（快取像素；快取為螢幕的 1/4，因此約為 8 個螢幕像素，半個字大小）。
+const CELL_PX: u32 = 2;
 
 /// 整張桌布的小格平均色。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

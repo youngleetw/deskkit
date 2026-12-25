@@ -10,6 +10,9 @@ pub(crate) type Box4 = [f32; 4];
 
 /// 同一行裡左右相隔不超過這個距離（DIP）的是同一段（名稱與圖示、一到日七個字）。
 const TOGETHER: f32 = 16.0;
+/// 左右最多隔這麼遠（DIP）仍讀成同一行；很難讀時改用較近的距離。
+const WIDE_ROW: f32 = 140.0;
+const NEAR_ROW: f32 = 40.0;
 /// 同一行再遠的兩段：到這個距離（DIP）為止，牽制逐漸減弱。
 const FAR: f32 = 140.0;
 /// 同一行兩段的牽制：緊鄰、很遠。
@@ -78,6 +81,102 @@ pub(crate) fn merge(items: &[(Box4, bool)]) -> (Vec<usize>, usize) {
         count += 1;
     }
     (of, count)
+}
+
+/// 讀起來一體的一行（一個鬧鐘的時間、名稱與星期；表格的一列）：整行用同一種字色。
+///
+/// 由寬到窄三種分法，[`rows`] 依序試：整行、左右相近的、同一條基線上相近的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unit {
+    Row,
+    Near,
+    Line,
+}
+
+impl Unit {
+    fn holds(self, a: &Box4, b: &Box4, walls: &[Box4]) -> bool {
+        let (first, next) = if a[0] <= b[0] { (a, b) } else { (b, a) };
+        let (tall, low) = (
+            (a[3] - a[1]).max(b[3] - b[1]),
+            (a[3] - a[1]).min(b[3] - b[1]),
+        );
+        let walled = walls
+            .iter()
+            .any(|w| w[0] >= first[2] - 1.0 && w[2] <= next[0] + 1.0 && same_line(first, w));
+        // 大標題旁邊的好幾行小字不算同一行
+        !walled
+            && tall <= low * 2.0
+            && match self {
+                Self::Row => same_line(a, b) && apart(a, b) <= WIDE_ROW,
+                Self::Near => same_line(a, b) && apart(a, b) <= NEAR_ROW,
+                Self::Line => level(a, b) && apart(a, b) <= NEAR_ROW,
+            }
+    }
+
+    const fn narrower(self) -> Option<Self> {
+        match self {
+            Self::Row => Some(Self::Near),
+            Self::Near => Some(Self::Line),
+            Self::Line => None,
+        }
+    }
+}
+
+/// 把 `members` 分成幾群：群裡的每一段都經由相鄰的段落連在一起。
+fn groups(members: &[usize], bounds: &[Box4], walls: &[Box4], unit: Unit) -> Vec<Vec<usize>> {
+    let mut left = members.to_vec();
+    let mut out = Vec::new();
+    while let Some(first) = left.first().copied() {
+        left.remove(0);
+        let (mut group, mut next) = (vec![first], 0);
+        while let Some(at) = group.get(next).copied() {
+            next += 1;
+            left.retain(|other| {
+                let with = unit.holds(&bounds[at], &bounds[*other], walls);
+                if with {
+                    group.push(*other);
+                }
+                !with
+            });
+        }
+        out.push(group);
+    }
+    out
+}
+
+/// 每一行包含哪些段落。`joins` 為 `false` 的（圓環、走勢圖、開關）各自一群。
+///
+/// `only` 為幾段內容是不是只能用某一種字色。一行裡有的只能用白字、有的只能用深墨字，才把它拆開；
+/// 否則整行用哪一種字色都有一段會消失。
+pub(crate) fn rows(
+    bounds: &[Box4],
+    walls: &[Box4],
+    joins: &[bool],
+    only: &dyn Fn(&[usize]) -> Option<bool>,
+) -> Vec<Vec<usize>> {
+    let (text, alone): (Vec<usize>, Vec<usize>) = (0..bounds.len()).partition(|at| joins[*at]);
+    let mut out: Vec<Vec<usize>> = alone.into_iter().map(|at| vec![at]).collect();
+    let mut open: Vec<(Vec<usize>, Unit)> = groups(&text, bounds, walls, Unit::Row)
+        .into_iter()
+        .map(|group| (group, Unit::Row))
+        .collect();
+    while let Some((group, unit)) = open.pop() {
+        let Some(unit) = unit.narrower().filter(|_| group.len() > 1) else {
+            out.push(group);
+            continue;
+        };
+        let parts = groups(&group, bounds, walls, unit);
+        let needs = |dark: bool| parts.iter().any(|part| only(part) == Some(dark));
+        if needs(false) && needs(true) {
+            open.extend(parts.into_iter().map(|part| (part, unit)));
+        } else if unit == Unit::Near {
+            // 左右不衝突：再看上下兩行
+            open.push((group, unit));
+        } else {
+            out.push(group);
+        }
+    }
+    out
 }
 
 /// 同一行的牽制依距離減弱。
@@ -267,6 +366,37 @@ mod tests {
             (at(64.0, 14.0, 30.0, 17.0), false),
         ];
         assert_eq!(merge(&unit).1, 1);
+    }
+
+    /// 一個鬧鐘：左邊時間、右邊疊著名稱與星期，再過去一個選單。
+    #[test]
+    fn a_row_is_one_unit_unless_its_parts_need_opposite_inks() {
+        let alarm = [
+            at(0.0, 4.0, 50.0, 25.0),
+            at(76.0, 0.0, 30.0, 16.0),
+            at(76.0, 18.0, 120.0, 16.0),
+            at(300.0, 8.0, 16.0, 16.0),
+            // 下一列
+            at(0.0, 45.0, 50.0, 25.0),
+        ];
+        let joins = [true; 5];
+        let any = |_: &[usize]| None;
+        assert_eq!(rows(&alarm, &[], &joins, &any).len(), 2 + 1);
+        // 名稱只能用白字、星期只能用深墨字：拆成三行，左右仍不拆
+        let needs = |group: &[usize]| match group {
+            [1] => Some(false),
+            [2] => Some(true),
+            _ => None,
+        };
+        let mut split = rows(&alarm, &[], &joins, &needs);
+        split.sort();
+        assert_eq!(split, [vec![0], vec![1], vec![2], vec![3], vec![4]]);
+        // 圓環、開關與分隔線另一邊的不併入；大標題旁邊的小字也不併入
+        let wall = at(60.0, -5.0, 1.0, 90.0);
+        assert_eq!(rows(&alarm[..3], &[wall], &joins, &any).len(), 2);
+        assert_eq!(rows(&alarm[..3], &[], &[true, false, true], &any).len(), 2);
+        let hero = [at(0.0, 0.0, 80.0, 50.0), at(90.0, 2.0, 40.0, 16.0)];
+        assert_eq!(rows(&hero, &[], &joins, &any).len(), 2);
     }
 
     /// 清單由亮處往下進入暗處：上半深字、下半白字，中間只換一次。

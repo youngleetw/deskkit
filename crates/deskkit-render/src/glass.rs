@@ -6,7 +6,7 @@
 //!   卡片裡的每一行內容（`ink_rows`）各看自己後方的桌布，同一行與相鄰的幾行彼此牽制；
 //!   差別不大時維持同一種，真的看不清楚才換；
 //! - **文字陰影**：白字與深墨字各合併成一層再投影（[`TextShadow`]，由 `painter::text_layer` 繪製），
-//!   顏色取自桌布平均色並壓暗，不用純黑，也不逐字疊加；
+//!   顏色取自桌布平均色並壓暗，不用純黑，也不逐字疊加；白字有一小塊看不清楚的卡片，貼近字緣的一層再深一點；
 //! - **漲跌與狀態**：依文字後方的桌布選鮮明的亮色版或深色版，不往白色調淡；兩種都不清楚時數字改用一般字色，
 //!   只有 ▲▼ 留著顏色（[`status_picks`]）；
 //! - **圖形**：軌道、外框、格線、色塊都是半透明的單色（[`Tokens`]），沒有陰影與深色底。
@@ -33,7 +33,13 @@ const READABLE: f32 = 4.5;
 /// 選字色時白字的對比乘上這個倍數。
 const LIGHT_LOOKS: f32 = 1.45;
 /// 實際對比低於這個值就很難讀，每差一倍另加這麼多（不套用 [`LIGHT_LOOKS`]）：這時才拆開同一行。
-const HARD_TO_READ: (f32, f32) = (3.2, 6.0);
+const HARD_TO_READ: (f32, f32) = (3.2, 3.0);
+/// 整段都看不清楚時另加這麼多，依看不清楚的面積比例計算：兩種字色都有一小塊看不清楚時，看得清楚的部分多的優先。
+const LOST_PART: f32 = 5.0;
+/// 一種字色高於第一個值、另一種低於第二個值：這一段只能用前者。
+const ONLY: (f32, f32) = (2.8, 2.4);
+/// 一段內容最難讀的一小塊：依對比排序後最低的這個比例。平均值夠好的一行仍可能有兩三個字消失。
+const WORST_PART: f32 = 0.10;
 /// 次要與第三層文字至少要有的對比；不到就換成上一層的濃度（[`Seen`] 的算法，偏重最差的部分）。
 const LEAST_TEXT_CONTRAST: f32 = 3.1;
 /// 狀態色在兩種版本都不夠清楚時，與字色同樣深淺的一版乘上這個倍數再比。
@@ -143,6 +149,9 @@ const FROSTED_PLATE: f32 = 0.16;
 /// 全透明時軌道比填色細的比例。
 const TRACK_SLIM: f32 = 0.20;
 
+/// 看不清楚的卡片上，貼近字緣的陰影最多再濃這個比例。
+const CONTACT_MORE: f32 = 1.0;
+
 /// 文字陰影的一層。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ShadowLayer {
@@ -158,6 +167,16 @@ pub(crate) struct ShadowLayer {
 pub(crate) struct TextShadow {
     pub contact: ShadowLayer,
     pub air: Option<ShadowLayer>,
+}
+
+impl TextShadow {
+    /// 白字有一小塊看不清楚的卡片：貼近字緣的那一層加深（`by` 為 `0.0..=1.0`），位置與模糊不變，
+    /// 不會變成光暈；分幾階變化，內容小幅變動時不必整張重畫。
+    pub(crate) fn firmer(mut self, by: f32) -> Self {
+        let by = (by * 4.0).ceil() / 4.0;
+        self.contact.color.a *= 1.0 + by * CONTACT_MORE;
+        self
+    }
 }
 
 /// 亮度 `Y = 0.2126 R + 0.7152 G + 0.0722 B`，直接用 sRGB 編碼值計算（不換算成線性光）：
@@ -280,13 +299,19 @@ pub(crate) fn card_ink(
     Some(luma(under) > FLIP_LUMA + lean + stay)
 }
 
-/// 一組內容的次要文字在白字、深墨字下的對比，偏重最差的部分。
+/// 一組內容在白字、深墨字下的對比。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Seen {
+    /// 次要文字的整體對比，偏重最差的部分
     light: f32,
     dark: f32,
-    /// 加到最濃時的對比（白字、深墨字）；選字色看這個，因為不夠清楚的一定會加濃
+    /// 加到最濃時的整體對比（白字、深墨字）；選字色看這個，因為不夠清楚的一定會加濃
     firmed: [f32; 2],
+    /// 加到最濃時最難讀的那一小塊（[`WORST_PART`]）
+    worst: [f32; 2],
+    /// 低於 [`HARD_TO_READ`] 的面積，以及全部的面積
+    lost: [f32; 2],
+    area: f32,
 }
 
 impl Seen {
@@ -294,20 +319,51 @@ impl Seen {
     pub(crate) fn cost(self) -> [f32; 2] {
         let short = |of: f32, c: f32| (of / c).log2().max(0.0);
         [(0, LIGHT_LOOKS), (1, 1.0)].map(|(at, looks)| {
-            let real = self.firmed[at];
-            let c = real * looks;
+            let c = self.firmed[at] * looks;
             short(READABLE, c)
                 + 0.1 * short(ENOUGH, c)
-                + HARD_TO_READ.1 * short(HARD_TO_READ.0, real)
+                + HARD_TO_READ.1 * short(HARD_TO_READ.0, self.worst[at])
+                + LOST_PART * self.lost[at] / self.area.max(0.001)
         })
     }
 
-    /// 兩段文字中較差的對比。
+    /// 兩段內容合在一起：以較差的一段為準。
     pub(crate) fn worse(self, other: Self) -> Self {
+        let least = |a: [f32; 2], b: [f32; 2]| std::array::from_fn(|at| a[at].min(b[at]));
         Self {
             light: self.light.min(other.light),
             dark: self.dark.min(other.dark),
-            firmed: std::array::from_fn(|at| self.firmed[at].min(other.firmed[at])),
+            firmed: least(self.firmed, other.firmed),
+            worst: least(self.worst, other.worst),
+            lost: std::array::from_fn(|at| self.lost[at] + other.lost[at]),
+            area: self.area + other.area,
+        }
+    }
+
+    /// 只有一種字色（`true` 為深墨字）連最難讀的一小塊都清楚，另一種會有字消失；其他情形為 `None`。
+    pub(crate) fn only(self) -> Option<bool> {
+        let [light, dark] = self.worst;
+        if light >= ONLY.0 && dark < ONLY.1 {
+            Some(false)
+        } else if dark >= ONLY.0 && light < ONLY.1 {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// 白字最難讀的一小塊還差多少（`0.0..=1.0`）。
+    pub(crate) fn lacks(self) -> f32 {
+        ((LEAST_TEXT_CONTRAST - self.worst[0]) / (LEAST_TEXT_CONTRAST - 1.6)).clamp(0.0, 1.0)
+    }
+
+    /// 圖形的一部分（圓環）：只看整體，細小的一段看不清楚不影響數字。
+    pub(crate) fn overall(self) -> Self {
+        Self {
+            worst: [ENOUGH; 2],
+            lost: [0.0; 2],
+            area: 0.0,
+            ..self
         }
     }
 
@@ -318,100 +374,119 @@ impl Seen {
     }
 }
 
-/// 量一組內容；`behind` 逐一傳入它後方的桌布小格與面積。後方沒有桌布時為 `None`。
-pub(crate) fn seen(
-    toned: &ThemePalette,
-    tone: WidgetToneConfig,
-    behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
-) -> Option<Seen> {
-    let (mut light, mut dark, mut weight) = (0.0_f32, 0.0_f32, 0.0_f32);
-    let mut firmed = [0.0_f32; 2];
-    let tint = tint_alpha(toned, tone);
-    behind(&mut |cell, area| {
-        let under = mix_rgb(cell, toned.surface_bg, tint);
-        let base = relative_luminance(under);
-        let score = |t: &Tokens, alpha: f32| hardness(mix_rgb(under, t.ink, alpha), base, ENOUGH);
-        light += score(&ON_DARK, ON_DARK.text_secondary.0) * area;
-        dark += score(&ON_LIGHT, ON_LIGHT.text_secondary.0) * area;
-        for (sum, t) in firmed.iter_mut().zip([&ON_DARK, &ON_LIGHT]) {
-            *sum += score(t, t.text_primary.1) * area;
-        }
-        weight += area;
-    });
-    // `mean(1 / 對比⁴)`：看不清楚的那一小段影響最大，整列文字才不會有一端消失
-    let contrast = |sum: f32| (weight / sum).sqrt().sqrt();
-    (weight > 0.0).then(|| Seen {
-        light: contrast(light),
-        dark: contrast(dark),
-        firmed: firmed.map(contrast),
+/// sRGB 編碼值換算成線性光的對照表；一張卡片要比較上千次，不逐次計算次方。
+static LINEAR: std::sync::LazyLock<[f32; 257]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|at| {
+        let v = f32::from(u16::try_from(at).unwrap_or(u16::MAX)) / 256.0;
+        relative_luminance(ColorRgba::new(v, v, v, 1.0))
     })
+});
+
+/// 同 [`relative_luminance`]，查表內插（誤差小於 0.0001）。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn light_of(table: &[f32; 257], c: ColorRgba) -> f32 {
+    let linear = |v: f32| {
+        let at = v.clamp(0.0, 1.0) * 256.0;
+        let low = (at as usize).min(255);
+        lerp(table[low], table[low + 1], at - f32::from(low as u16))
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
 }
 
-/// `1 / 對比⁴`；`base` 為底色的相對亮度，高於 `enough` 的對比不多算。
-fn hardness(shown: ColorRgba, base: f32, enough: f32) -> f32 {
-    contrast_of(relative_luminance(shown), base)
-        .clamp(1.0, enough)
-        .powi(-4)
+/// 一段內容後方由桌布與卡片底色疊成的顏色、相對亮度與面積。
+pub(crate) struct Under {
+    cells: Vec<(ColorRgba, f32, f32)>,
+    area: f32,
 }
 
-/// 一段文字後方由桌布與卡片底色疊成的顏色、相對亮度與面積。
-pub(crate) type Under = Vec<(ColorRgba, f32, f32)>;
-
-/// 收集一段文字後方的底色，之後可以比較好幾種濃度。
+/// 收集一段內容後方的底色，之後可以比較好幾種顏色。
 pub(crate) fn under(
     toned: &ThemePalette,
     tone: WidgetToneConfig,
     behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
 ) -> Under {
     let tint = tint_alpha(toned, tone);
-    let mut out = Vec::new();
+    let table = &*LINEAR;
+    let (mut cells, mut total) = (Vec::new(), 0.0);
     behind(&mut |cell, area| {
         let under = mix_rgb(cell, toned.surface_bg, tint);
-        out.push((under, relative_luminance(under), area));
+        cells.push((under, light_of(table, under), area));
+        total += area;
     });
-    out
+    Under { cells, area: total }
 }
 
-/// 次要（`tones` 兩種）或第三層（三種）文字要往上換幾層才夠清楚：由淡到濃逐一試，都不夠時用最濃的。
-pub(crate) fn steps_up(under: &Under, tones: &[ColorRgba]) -> usize {
-    let weight: f32 = under.iter().map(|(.., area)| area).sum();
-    let clear = |ink: ColorRgba| {
-        let sum: f32 = under
-            .iter()
-            .map(|(c, base, area)| hardness(mix_rgb(*c, ink, ink.a), *base, ENOUGH) * area)
-            .sum();
-        weight <= 0.0 || (weight / sum).sqrt().sqrt() >= LEAST_TEXT_CONTRAST
-    };
-    tones
-        .iter()
-        .position(|ink| clear(*ink))
-        .unwrap_or(tones.len().saturating_sub(1))
+/// 一種顏色在一段內容後方的對比。
+struct Contrast {
+    /// `mean(1 / 對比⁴)`：看不清楚的那一小段影響最大
+    overall: f32,
+    worst: f32,
+    /// 低於 [`HARD_TO_READ`] 的面積
+    lost: f32,
 }
 
-/// 一段狀態文字用 [`STATUS`] 三個版本的對比，偏重最差的部分。
-pub(crate) type StatusSeen = [f32; 3];
-
-/// 量一段狀態文字；`status` 為 0 成功、1 警告、2 危險。
-pub(crate) fn status_seen(
-    toned: &ThemePalette,
-    tone: WidgetToneConfig,
-    status: usize,
-    behind: impl FnOnce(&mut dyn FnMut(ColorRgba, f32)),
-) -> Option<StatusSeen> {
-    let (mut sums, mut weight) = ([0.0_f32; 3], 0.0_f32);
-    let tint = tint_alpha(toned, tone);
-    behind(&mut |cell, area| {
-        let under = mix_rgb(cell, toned.surface_bg, tint);
-        for (sum, color) in sums.iter_mut().zip(STATUS[status]) {
-            *sum += wcag_contrast_ratio(color, under)
-                .clamp(1.0, ENOUGH)
-                .powi(-4)
-                * area;
+impl Under {
+    fn contrast(&self, ink: ColorRgba) -> Contrast {
+        let table = &*LINEAR;
+        let (mut sum, mut lost) = (0.0_f32, 0.0_f32);
+        let mut all: Vec<(f32, f32)> = Vec::with_capacity(self.cells.len());
+        for (under, base, area) in &self.cells {
+            let c = contrast_of(light_of(table, mix_rgb(*under, ink, ink.a)), *base);
+            let c = c.clamp(1.0, ENOUGH);
+            sum += area / (c * c * c * c);
+            if c < HARD_TO_READ.0 {
+                lost += area;
+            }
+            all.push((c, *area));
         }
-        weight += area;
-    });
-    (weight > 0.0).then(|| sums.map(|sum| (weight / sum).sqrt().sqrt()))
+        all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut left = self.area * WORST_PART;
+        let worst = all.iter().find(|(_, area)| {
+            left -= area;
+            left <= 0.0
+        });
+        Contrast {
+            overall: (self.area / sum).sqrt().sqrt(),
+            worst: worst.map_or(ENOUGH, |(c, _)| *c),
+            lost,
+        }
+    }
+
+    /// 量一組內容；後方沒有桌布時為 `None`。
+    pub(crate) fn seen(&self) -> Option<Seen> {
+        if self.area <= 0.0 {
+            return None;
+        }
+        let of = |t: &Tokens, alpha: f32| self.contrast(with_alpha(t.ink, alpha));
+        let [light, dark] = [&ON_DARK, &ON_LIGHT].map(|t| of(t, t.text_secondary.0).overall);
+        let firm = [&ON_DARK, &ON_LIGHT].map(|t| of(t, t.text_primary.1));
+        Some(Seen {
+            light,
+            dark,
+            firmed: [firm[0].overall, firm[1].overall],
+            worst: [firm[0].worst, firm[1].worst],
+            lost: [firm[0].lost, firm[1].lost],
+            area: self.area,
+        })
+    }
+
+    /// 次要（`tones` 兩種）或第三層（三種）文字要往上換幾層，最難讀的那一小塊才夠清楚：
+    /// 由淡到濃逐一試，都不夠時用最濃的。
+    pub(crate) fn steps_up(&self, tones: &[ColorRgba]) -> usize {
+        tones
+            .iter()
+            .position(|ink| self.contrast(*ink).worst >= LEAST_TEXT_CONTRAST)
+            .unwrap_or(tones.len().saturating_sub(1))
+    }
+
+    /// 量一段狀態文字；`status` 為 0 成功、1 警告、2 危險。
+    pub(crate) fn status_seen(&self, status: usize) -> Option<StatusSeen> {
+        (self.area > 0.0).then(|| STATUS[status].map(|color| self.contrast(color).worst))
+    }
 }
+
+/// 一段狀態文字用 [`STATUS`] 三個版本時，最難讀的那一小塊的對比。
+pub(crate) type StatusSeen = [f32; 3];
 
 /// 一組內容裡某種狀態色的畫法。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -467,7 +542,7 @@ pub(crate) fn apply(
     card_ink(toned, tone, average, None).map_or((*toned, None), |dark_ink| {
         let status = std::array::from_fn(|at| {
             let under = average.unwrap_or(UNKNOWN);
-            let seen = status_seen(toned, tone, at, |visit| visit(under, 1.0))?;
+            let seen = self::under(toned, tone, |visit| visit(under, 1.0)).status_seen(at)?;
             status_picks(&[(dark_ink, seen)]).first().copied()
         });
         let choice = Choice {
@@ -723,13 +798,71 @@ mod tests {
             .map(|a| ColorRgba::new(1.0, 1.0, 1.0, a));
         let steps = |v: f32| {
             let under = under(&toned, clear, |see| see(gray(v), 1.0));
-            steps_up(&under, &levels)
+            under.steps_up(&levels)
         };
         assert_eq!(steps(0.1), 0);
         assert_eq!(steps(0.95), 2);
         let all: Vec<usize> = (0..20_u8).map(|i| steps(f32::from(i) * 0.05)).collect();
         assert!(all.is_sorted() && all.contains(&1), "{all:?}");
-        assert_eq!(steps_up(&Vec::new(), &levels), 0);
+        assert_eq!(under(&toned, clear, |_| {}).steps_up(&levels), 0);
+        // 大半看得清楚，但有一小塊看不清楚：照樣換
+        let part = under(&toned, clear, |see| {
+            see(gray(0.1), 80.0);
+            see(gray(0.6), 20.0);
+        });
+        assert_ne!(part.steps_up(&levels), 0);
+    }
+
+    /// 平均夠清楚、但有一小塊消失的一行：以最難讀的那一小塊為準。
+    #[test]
+    fn a_line_is_judged_by_its_worst_part() {
+        let toned = ThemePalette::for_mode(ThemeMode::Dark);
+        let clear = WidgetToneConfig {
+            glass_pct: 0,
+            ..WidgetToneConfig::default()
+        };
+        let seen = |cells: &[(f32, f32)]| {
+            let under = under(&toned, clear, |see| {
+                for (v, area) in cells {
+                    see(gray(*v), *area);
+                }
+            });
+            under.seen().expect("cells")
+        };
+        let dark = seen(&[(0.1, 100.0)]);
+        let light = seen(&[(0.9, 100.0)]);
+        let mixed = seen(&[(0.1, 85.0), (0.9, 15.0)]);
+        assert_eq!((dark.only(), light.only()), (Some(false), Some(true)));
+        assert_eq!(mixed.only(), None);
+        assert!(mixed.lacks() > 0.9 && dark.lacks() <= 0.0);
+        // 兩種字色都有一塊看不清楚：看得清楚的部分多的優先
+        let [white, ink] = mixed.cost();
+        assert!(white < ink);
+        assert!(dark.worse(light).only().is_none());
+        assert!(under(&toned, clear, |_| {}).seen().is_none());
+    }
+
+    #[test]
+    fn the_quick_luminance_matches_the_exact_one() {
+        for i in 0..=100_u8 {
+            let v = f32::from(i) / 100.0;
+            let c = ColorRgba::new(v, 1.0 - v, v * 0.5, 1.0);
+            assert!((light_of(&LINEAR, c) - relative_luminance(c)).abs() < 1e-4);
+        }
+    }
+
+    /// 加深的只有貼近字緣的一層：位置、模糊與散開的一層都不變。
+    #[test]
+    fn a_firmer_shadow_stays_thin() {
+        let shadow = text_shadow(false, gray(0.1), 1.0).expect("shadow");
+        assert_eq!(shadow.firmer(0.0), shadow);
+        let firm = shadow.firmer(1.0);
+        assert_eq!(firm.air, shadow.air);
+        assert_eq!(
+            (firm.contact.dy.to_bits(), firm.contact.sigma.to_bits()),
+            (shadow.contact.dy.to_bits(), shadow.contact.sigma.to_bits())
+        );
+        assert!(firm.contact.color.a > shadow.contact.color.a && firm.contact.color.a < 0.7);
     }
 
     const MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted];

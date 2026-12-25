@@ -20,12 +20,14 @@ use crate::wallpaper::WallpaperBlurCache;
 pub(super) const GAUGE_LABEL_BAND: f32 = 18.0;
 /// 同一欄的邊緣最多相差多少（DIP）。
 const ALIGNED: f32 = 2.0;
+/// 圖示不和文字一起換濃度：代替字級的編號。
+const ICON_LEVEL: f32 = 0.5;
 /// 清單上下兩項最多隔這麼遠（DIP）；同一欄、同字級、同一層的文字一起換濃度。
 const LIST_GAP: f32 = 48.0;
 /// 同一行裡隔這麼遠（DIP）以內的同一層文字也算同一組。
 const ROW_GAP: f32 = 48.0;
 /// 圖形比文字容易辨認，選字色時算得比較輕；主要按鈕與開關有自己的底色，跟著同一行就好。
-const FIGURE_WEIGHT: f32 = 0.7;
+const FIGURE_WEIGHT: f32 = 0.25;
 const FILLED_WEIGHT: f32 = 0.2;
 
 /// 上一次選的字色（`true` 為深墨字）與算好的配色。
@@ -203,6 +205,11 @@ fn quiet_text(p: &DrawPrimitive) -> Option<(u32, f32)> {
             SemanticColor::Tertiary => Some((2, *size)),
             _ => None,
         },
+        // 沒有底色的圖示（重新整理、箭頭）用第三層的濃度，看不清楚時同樣加濃；停用的維持原樣
+        PrimitiveKind::Button { label, icon, .. } if label.is_empty() && weight_of(p) >= 1.0 => {
+            let off = icon.as_deref().is_some_and(|i| i.contains(":disabled"));
+            (!off).then_some((2, ICON_LEVEL))
+        }
         _ => None,
     }
 }
@@ -383,6 +390,8 @@ fn decide(
     ];
     let mut sums = vec![([0.0_f32; 3], 0.0_f32); count];
     let mut weights = vec![0.0_f32; count];
+    let mut joins = vec![false; count];
+    let mut unders = Vec::with_capacity(items.len());
     for (at, ((area, _), segment)) in items.iter().zip(&of).enumerate() {
         let (p, own) = (
             drawn.get(at).map(|&at| &primitives[at]),
@@ -391,8 +400,8 @@ fn decide(
         // 沒有對應原語的是圓環標籤
         weights[*segment] = weights[*segment].max(p.map_or(1.0, weight_of));
         let sum = &mut sums[*segment];
-        let seen = glass::seen(&look.toned, tone, |see| {
-            visit(*area, &mut |cell, size| {
+        let under = glass::under(&look.toned, tone, |see| {
+            visit(glyphs(*area), &mut |cell, size| {
                 for (total, v) in sum.0.iter_mut().zip([cell.r, cell.g, cell.b]) {
                     *total += v * size;
                 }
@@ -400,14 +409,16 @@ fn decide(
                 see(cell, size);
             });
         });
+        let seen = under.seen();
         // 圓環除了中間的數字，也要看環本身經過的地方
         let ring = p.and_then(ring_rect).and_then(|area| {
-            glass::seen(&look.toned, tone, |see| {
+            glass::under(&look.toned, tone, |see| {
                 visit(area, &mut |cell, size| see(cell, size));
             })
+            .seen()
         });
         let seen = match (seen, ring) {
-            (Some(a), Some(b)) => Some(a.worse(b)),
+            (Some(a), Some(b)) => Some(a.worse(b.overall())),
             (a, _) => a,
         };
         // 一段裡以最難讀的一項為準
@@ -416,14 +427,13 @@ fn decide(
             (a, b) => a.or(b),
         };
         if let Some(status) = p.and_then(status_of) {
-            let seen = glass::status_seen(&look.toned, tone, status, |see| {
-                visit(*area, &mut |cell, size| see(cell, size));
-            });
-            if let Some(seen) = seen {
+            if let Some(seen) = under.status_seen(status) {
                 let slot = &mut own.statuses[status];
                 *slot = Some(slot.map_or(seen, |s| std::array::from_fn(|v| s[v].min(seen[v]))));
             }
         }
+        unders.push(under);
+        joins[*segment] |= p.is_some_and(reads_with_its_row);
         let bounds = &mut segments[*segment].bounds;
         *bounds = [
             bounds[0].min(area[0]),
@@ -448,8 +458,16 @@ fn decide(
         .filter(|p| matches!(p.kind, PrimitiveKind::Divider { vertical: true }))
         .map(edges)
         .collect();
-    let before = (held.card == Some(card) && held.inks.len() == count).then_some(&*held.inks);
-    let inks = ink_rows::choose(&segments, &walls, card, glass::settle(tone), before);
+    let (groups, rows) = as_rows(&segments, &behind, &walls, &joins);
+    let before: Option<Vec<bool>> = (held.card == Some(card) && held.inks.len() == count)
+        .then(|| groups.iter().map(|group| held.inks[group[0]]).collect());
+    let chosen = ink_rows::choose(&rows, &walls, card, glass::settle(tone), before.as_deref());
+    let mut inks = vec![card; count];
+    for (group, ink) in groups.iter().zip(&chosen) {
+        for at in group {
+            inks[*at] = *ink;
+        }
+    }
     // 同一片的字一樣濃
     let patches = ink_rows::patches(&segments, &walls, &inks);
     let mut firm = vec![0.0_f32; count];
@@ -469,6 +487,13 @@ fn decide(
         choices[at].status[status] = Some(pick);
     }
 
+    // 白字也有一小塊看不清楚：陰影貼近字緣的那一層加深一點。深墨字的托光不加強，白邊一濃就成了光暈
+    let lacks = behind
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| weights[*at] >= 1.0 && !inks[*at])
+        .filter_map(|(_, own)| Some(own.seen?.lacks()))
+        .fold(0.0, f32::max);
     let mut shadows = [None, None];
     let mut looks: Vec<(ThemePalette, bool)> = behind
         .iter()
@@ -482,7 +507,8 @@ fn decide(
                 own.local.or(look.average),
                 choice,
             );
-            shadows[usize::from(choice.dark)] = shadow;
+            let firm = if choice.dark { 0.0 } else { lacks };
+            shadows[usize::from(choice.dark)] = shadow.map(|shadow| shadow.firmer(firm));
             (palette.apply_sonoma_fade(packet.sonoma_fade), choice.dark)
         })
         .collect();
@@ -502,9 +528,6 @@ fn decide(
                 palette.text_secondary,
                 palette.text_primary,
             ];
-            let under = glass::under(&look.toned, tone, |see| {
-                visit(area, &mut |cell, size| see(cell, size));
-            });
             let tones = &chain[usize::from(level == 1)..];
             Quiet {
                 item,
@@ -512,7 +535,7 @@ fn decide(
                 area,
                 level,
                 size,
-                steps: glass::steps_up(&under, tones),
+                steps: unders[item].steps_up(tones),
             }
         })
         .collect();
@@ -556,6 +579,65 @@ fn decide(
     (looks, inks)
 }
 
+/// 字真正經過的高度：上下的行距不算。
+fn glyphs([left, top, right, bottom]: Box4) -> Box4 {
+    let inset = (bottom - top) * 0.12;
+    [left, top + inset, right, bottom - inset]
+}
+
+/// 文字、圖示與沒有底色的按鈕跟著同一行；圓環、走勢圖、主要按鈕與開關各看各的。
+fn reads_with_its_row(p: &DrawPrimitive) -> bool {
+    match &p.kind {
+        PrimitiveKind::Text { .. } => is_text(p),
+        PrimitiveKind::Image { .. } => true,
+        PrimitiveKind::Button { .. } => weight_of(p) >= 1.0,
+        _ => false,
+    }
+}
+
+/// 把讀起來一體的一行併成一段再選字色，以這一行最難讀的部分為準；傳回每一行與它包含的段落。
+fn as_rows(
+    segments: &[Segment],
+    behind: &[Behind],
+    walls: &[Box4],
+    joins: &[bool],
+) -> (Vec<Vec<usize>>, Vec<Segment>) {
+    let bounds: Vec<Box4> = segments.iter().map(|s| s.bounds).collect();
+    let seen = |group: &[usize]| {
+        let each = group.iter().filter_map(|at| behind[*at].seen);
+        each.reduce(glass::Seen::worse)
+    };
+    let mut groups = ink_rows::rows(&bounds, walls, joins, &|group| {
+        seen(group).and_then(glass::Seen::only)
+    });
+    // 順序固定，上一次的結果才對得上
+    groups.iter_mut().for_each(|group| group.sort_unstable());
+    groups.sort_unstable();
+    let rows = groups.iter().map(|group| {
+        if let [only] = group[..] {
+            return segments[only];
+        }
+        let whole = |a: Box4, b: Box4| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
+        Segment {
+            bounds: group
+                .iter()
+                .map(|at| bounds[*at])
+                .reduce(whole)
+                .unwrap_or_default(),
+            cost: seen(group).map_or([0.0; 2], glass::Seen::cost),
+        }
+    });
+    let rows = rows.collect();
+    (groups, rows)
+}
+
 /// 一段次要或第三層文字，以及要往上換幾層濃度。
 struct Quiet {
     item: usize,
@@ -578,7 +660,9 @@ fn step_together(runs: &mut [Quiet]) {
         let aligned = (l - l2).abs() <= ALIGNED
             || (r - r2).abs() <= ALIGNED
             || (l + r - l2 - r2).abs() <= ALIGNED * 2.0;
-        a.segment == b.segment || (down < 0.0 && across <= ROW_GAP) || (aligned && down <= LIST_GAP)
+        a.segment == b.segment
+            || (down < 0.0 && (across <= ROW_GAP || (a.size == 0.0 && b.size == 0.0)))
+            || (aligned && down <= LIST_GAP)
     };
     let mut changed = true;
     while changed {
