@@ -625,6 +625,7 @@ mod tests {
                 "電力與裝置",
                 &["multi-device", "single-device"],
             ),
+            ("com.deskkit.home", "家庭", &["home"]),
             (
                 "com.deskkit.time",
                 "日期與時間",
@@ -644,7 +645,6 @@ mod tests {
             ),
             ("com.deskkit.weather", "天氣與生活", &["forecast"]),
             ("com.deskkit.album", "相簿", &["album"]),
-            ("com.deskkit.home", "家庭", &["home"]),
             ("com.deskkit.stocks", "財經市場", &["watchlist"]),
             ("com.deskkit.ai-usage", "AI 與開發", &["usage"]),
             ("com.deskkit.launcher", "系統工具", &["grid"]),
