@@ -42,8 +42,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PdhGetFormattedCounterValue,
 };
 use windows::Win32::System::Power::{
     BATTERY_INFORMATION, BATTERY_QUERY_INFORMATION, BatteryInformation, GUID_DEVICE_BATTERY,
@@ -57,8 +56,10 @@ use windows::Win32::System::Threading::GetActiveProcessorCount;
 use windows::core::{PCWSTR, w};
 
 use crate::WirelessCollector;
-use crate::hub::TelemetryProvider;
-use crate::perf_collectors::{Lazy, PerformanceCollectors, RATE_BASELINE};
+use crate::hub::{ChannelSet, TelemetryChannel, TelemetryProvider};
+use crate::media_smtc::MediaWatch;
+use crate::media_watch::MediaSignal;
+use crate::perf_collectors::{BASELINE_MAX_AGE, Lazy, PdhQuery, PerformanceCollectors};
 use crate::volume_watch::{VolumeSignal, WatchedEndpoint};
 
 /// `ALL_PROCESSOR_GROUPS` Win32 常數 (`0xFFFF`)。
@@ -108,74 +109,34 @@ impl Drop for MibIfTableGuard {
     }
 }
 
-/// RAII 封裝的 Windows PDH CPU 查詢器（`% Processor Utility` + 基礎頻率 + `% Processor Performance`）。
+/// Windows PDH CPU 查詢器（`% Processor Utility` + 基礎頻率 + `% Processor Performance`）。
 struct PdhCpuQuery {
-    query: PDH_HQUERY,
+    query: PdhQuery,
     utility_counter: PDH_HCOUNTER,
     base_freq_counter: Option<PDH_HCOUNTER>,
     perf_pct_counter: Option<PDH_HCOUNTER>,
-    primed: bool,
 }
 
 impl PdhCpuQuery {
     fn try_open() -> Option<Self> {
-        let mut query = PDH_HQUERY::default();
-        let mut utility_counter = PDH_HCOUNTER::default();
-        let mut base_freq_counter = PDH_HCOUNTER::default();
-        let mut perf_pct_counter = PDH_HCOUNTER::default();
-
-        // SAFETY: 所有 PDH 呼叫皆傳入有效指標與靜態寬字串；若主計數器失敗則立即釋放 `query`。
-        unsafe {
-            if PdhOpenQueryW(PCWSTR::null(), 0, &raw mut query) != 0 {
-                return None;
-            }
-            let status = PdhAddEnglishCounterW(
-                query,
-                w!(r"\Processor Information(_Total)\% Processor Utility"),
-                0,
-                &raw mut utility_counter,
-            );
-            if status != 0 {
-                let _ = PdhCloseQuery(query);
-                return None;
-            }
-
-            let has_base_freq = PdhAddEnglishCounterW(
-                query,
-                w!(r"\Processor Information(_Total)\Processor Frequency"),
-                0,
-                &raw mut base_freq_counter,
-            ) == 0;
-            let has_perf_pct = PdhAddEnglishCounterW(
-                query,
-                w!(r"\Processor Information(_Total)\% Processor Performance"),
-                0,
-                &raw mut perf_pct_counter,
-            ) == 0;
-
-            // PDH 差值型計數器需先預採一次基線
-            let _ = PdhCollectQueryData(query);
-            std::thread::sleep(RATE_BASELINE);
-
-            Some(Self {
-                query,
-                utility_counter,
-                base_freq_counter: has_base_freq.then_some(base_freq_counter),
-                perf_pct_counter: has_perf_pct.then_some(perf_pct_counter),
-                primed: true,
-            })
-        }
+        let query = PdhQuery::open()?;
+        Some(Self {
+            utility_counter: query
+                .add(w!(r"\Processor Information(_Total)\% Processor Utility"))?,
+            base_freq_counter: query.add(w!(r"\Processor Information(_Total)\Processor Frequency")),
+            perf_pct_counter: query.add(w!(
+                r"\Processor Information(_Total)\% Processor Performance"
+            )),
+            query,
+        })
     }
 
     fn sample(&mut self) -> Option<(f32, u32)> {
-        if !self.primed {
+        if !self.query.collect_rates() {
             return None;
         }
-        // SAFETY: `self.query` 與所有 counter 控制代碼在 `Drop` 前保證有效。
+        // SAFETY: 所有 counter 控制代碼在 `self.query` 釋放前保證有效。
         unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return None;
-            }
             let util = read_pdh_double(self.utility_counter)?.clamp(0.0, 100.0);
             let base_mhz: f64 = self
                 .base_freq_counter
@@ -206,18 +167,6 @@ unsafe fn read_pdh_double(counter: PDH_HCOUNTER) -> Option<f64> {
             Some(value.Anonymous.doubleValue)
         } else {
             None
-        }
-    }
-}
-
-impl Drop for PdhCpuQuery {
-    fn drop(&mut self) {
-        if !self.query.is_invalid() {
-            // SAFETY: 釋放由 `PdhOpenQueryW` 建立之查詢控制代碼。
-            unsafe {
-                let _ = PdhCloseQuery(self.query);
-            }
-            self.query = PDH_HQUERY::default();
         }
     }
 }
@@ -257,6 +206,20 @@ struct NetworkBaseline {
     sampled_at: Option<Instant>,
     per_luid: HashMap<u64, InterfaceCounters>,
     cached_route: Option<(Instant, u64, Option<String>)>,
+}
+
+impl NetworkBaseline {
+    /// 很久以前的讀數不能當基線（算出來是整段時間的平均）；丟掉時回傳 `true`。
+    fn drop_if_old(&mut self, now: Instant) -> bool {
+        let old = self
+            .sampled_at
+            .is_some_and(|at| now.duration_since(at) > BASELINE_MAX_AGE);
+        if old {
+            self.sampled_at = None;
+            self.per_luid.clear();
+        }
+        old
+    }
 }
 
 /// 透過 `GetBestRoute2` 查詢預設路由（`1.1.1.1`）對應之主網卡 `InterfaceLuid` 與本機 `IPv4`。
@@ -551,6 +514,8 @@ pub struct WindowsTelemetryProvider {
     audio_endpoint: Option<WatchedEndpoint<IAudioEndpointVolume>>,
     /// 音量改變時的通知；`None` 時每一拍讀取
     volume_signal: Option<Arc<VolumeSignal>>,
+    /// 播放中媒體的工作階段；改變時會通知
+    media: MediaWatch,
     /// 快取 `audio_endpoint` 時的 [`crate::audio_mixer::default_output_generation`]
     audio_generation: u64,
     /// 進階效能採集器（各頻道第一次被取樣時才開啟查詢，無人訂閱時零成本）
@@ -591,6 +556,7 @@ impl WindowsTelemetryProvider {
             audio_enumerator,
             audio_endpoint: None,
             volume_signal: None,
+            media: MediaWatch::default(),
             audio_generation: 0,
             performance: PerformanceCollectors::new(logical_cores),
         }
@@ -602,9 +568,27 @@ impl WindowsTelemetryProvider {
         self.volume_signal = Some(signal);
         self
     }
+
+    /// 播放中的媒體改變時以 `signal` 通知。
+    #[must_use]
+    pub(crate) fn notify_media(mut self, signal: Arc<MediaSignal>) -> Self {
+        self.media = MediaWatch::new(Some(signal));
+        self
+    }
 }
 
 impl TelemetryProvider for WindowsTelemetryProvider {
+    fn prepare(&mut self, due: ChannelSet) {
+        // 每個核心的同一次查詢已有合計
+        if due.contains(TelemetryChannel::CpuUtility)
+            && !due.contains(TelemetryChannel::CpuCores)
+            && let Some(cpu) = self.cpu_query.get_or_init(PdhCpuQuery::try_open)
+        {
+            cpu.query.renew();
+        }
+        self.performance.renew_baselines(due);
+    }
+
     fn sample_cpu(&mut self, batch: &mut MaskedTelemetryBatch) {
         // PDH 查詢或取樣失敗時不捏造 0 值快照，讓消費端如實顯示「無法使用」。
         if let Some((util, freq_mhz)) = self
@@ -651,6 +635,10 @@ impl TelemetryProvider for WindowsTelemetryProvider {
         };
 
         let now = Instant::now();
+        if self.net_baseline.drop_if_old(now) {
+            // 上一次的速率也是很久以前的：這一次只取基線，下一拍才有數字
+            batch.network = None;
+        }
         // 間隔太短算不出可信的速率：保留基線，等下一次取樣
         if self
             .net_baseline
@@ -905,6 +893,10 @@ impl TelemetryProvider for WindowsTelemetryProvider {
         self.audio_endpoint = None;
     }
 
+    fn release_media(&mut self) {
+        self.media.release();
+    }
+
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch) {
         // SAFETY: `GetTickCount64` 為零配置、無副作用之核心唯讀查詢。
         let uptime_secs = unsafe { GetTickCount64() } / 1_000;
@@ -930,7 +922,7 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 
     fn sample_media(&mut self, batch: &mut MaskedTelemetryBatch) {
-        batch.media = crate::media_smtc::sample_current_media();
+        batch.media = self.media.sample();
     }
 
     fn cpu_from_cores(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {
@@ -1070,6 +1062,27 @@ mod tests {
         );
         let sys = batch.system.expect("system snapshot");
         assert!(sys.uptime_secs > 0);
+    }
+
+    #[test]
+    fn a_network_baseline_from_long_ago_is_dropped() {
+        let now = Instant::now();
+        let counters = InterfaceCounters {
+            in_octets: 1,
+            out_octets: 1,
+        };
+        for (age, dropped) in [(3, false), (600, true)] {
+            let mut baseline = NetworkBaseline {
+                sampled_at: now.checked_sub(Duration::from_secs(age)),
+                per_luid: HashMap::from([(1, counters)]),
+                cached_route: None,
+            };
+            // 剛開機的電腦沒有十分鐘前
+            if baseline.sampled_at.is_some() {
+                assert_eq!(baseline.drop_if_old(now), dropped);
+                assert_eq!(baseline.per_luid.is_empty(), dropped);
+            }
+        }
     }
 
     #[test]

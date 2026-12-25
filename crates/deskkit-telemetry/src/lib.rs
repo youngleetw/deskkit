@@ -6,6 +6,7 @@ pub mod audio_mixer;
 pub mod collectors;
 pub mod hub;
 pub mod media_smtc;
+mod media_watch;
 pub mod pace;
 mod perf_collectors;
 mod volume_watch;
@@ -25,8 +26,9 @@ pub use collectors::{
 /// 使用者對無線電量採集的選擇。
 pub use deskkit_battery::Policy as WirelessPolicy;
 pub use deskkit_common::RingBuffer;
-pub use hub::{TelemetryChannel, TelemetryHub, TelemetryProvider};
+pub use hub::{ChannelSet, TelemetryChannel, TelemetryHub, TelemetryProvider};
 pub use media_smtc::{MediaControlCommand, control_media_playback};
+pub use media_watch::send_media_command;
 pub use weather_client::{DailyForecastItem, WeatherLiveState, fetch_live_weather_state};
 pub use wireless::{WirelessCollector, is_from_phone_link, last_wireless_batteries};
-pub use worker::{TelemetryWorker, TelemetryWorkerConfig, WM_APP_TELEMETRY};
+pub use worker::{PowerReadings, TelemetryWorker, TelemetryWorkerConfig, WM_APP_TELEMETRY};
