@@ -150,10 +150,16 @@ impl StoreHost {
         let configured = config.is_some();
         let dir = cache.dir().to_path_buf();
         Self {
-            settings: configured.then(|| Settings::load(&dir)).unwrap_or_default(),
-            installed: configured
-                .then(|| Installed::load(&dir))
-                .unwrap_or_default(),
+            settings: if configured {
+                Settings::load(&dir)
+            } else {
+                Settings::default()
+            },
+            installed: if configured {
+                Installed::load(&dir)
+            } else {
+                Installed::default()
+            },
             config,
             source,
             cache,

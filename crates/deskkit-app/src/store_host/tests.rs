@@ -394,11 +394,12 @@ fn the_golden_store_files_are_browsed_and_installed() {
     );
     bench.put(latest.previews.url.clone(), read("files/previews.zip"));
     let pack = loop {
-        match host.previews(&widget.id) {
-            PreviewLookup::Ready(pack) => break pack,
-            PreviewLookup::Missing => panic!("no previews"),
-            PreviewLookup::Pending => std::thread::sleep(Duration::from_millis(5)),
+        let found = host.previews(&widget.id);
+        assert!(!matches!(found, PreviewLookup::Missing), "no previews");
+        if let PreviewLookup::Ready(pack) = found {
+            break pack;
         }
+        std::thread::sleep(Duration::from_millis(5));
         host.poll(NOW, false);
     };
     for style in &latest.styles {
