@@ -76,6 +76,8 @@ struct Verse {
     pitch: f32,
     /// 目前行的字級
     size: f32,
+    /// 其他行的字級
+    rest: f32,
 }
 
 /// 高度固定的一格，裡面的文字垂直置中：換行時每一行的位置不變。
@@ -118,10 +120,7 @@ impl NowPlayingMode {
                 } else {
                     SemanticColor::Tertiary
                 };
-                slots.push(slot(
-                    look.pitch,
-                    Some(label(text, FONT_BODY_MIN_DIP, 500, color)),
-                ));
+                slots.push(slot(look.pitch, Some(label(text, look.rest, 500, color))));
                 used += 1;
                 continue;
             }
@@ -230,6 +229,7 @@ impl NowPlayingMode {
                         before: 0,
                         pitch: 20.0,
                         size: FONT_BODY_MIN_DIP,
+                        rest: FONT_BODY_MIN_DIP,
                     })
                 } else {
                     // 沒有歌詞時仍看得到在播什麼
@@ -275,46 +275,48 @@ impl NowPlayingMode {
                         before: 0,
                         pitch: 22.0,
                         size: 14.0,
+                        rest: FONT_BODY_MIN_DIP,
                     }),
                     UiNode::Spacer,
                     centered(self.transport(SMALL_KEYS)),
                 ],
             ),
             WidgetSize::Medium4x2 => {
-                let (elapsed, total) = self.timeline_ends();
-                let time = if self.has_length() {
-                    format!("{elapsed} / {total}")
-                } else {
-                    String::new()
-                };
-                card(
-                    0.0,
-                    vec![
-                        self.song_line(),
-                        UiNode::Spacer,
-                        self.verse_area(Verse {
-                            width,
-                            slots: 3,
-                            before: 1,
-                            pitch: 23.0,
-                            size: 16.0,
-                        }),
-                        UiNode::Spacer,
-                        row(
-                            8.0,
-                            vec![
-                                self.still_note().unwrap_or_else(|| Self::time_node(time)),
-                                UiNode::Spacer,
-                                self.transport(TransportKeys {
-                                    side: 34.0,
-                                    main: 52.0,
-                                    gap: 4.0,
-                                    height: Some(30.0),
-                                }),
-                            ],
-                        ),
+                let words = width - 128.0 - 16.0;
+                let mut right = vec![
+                    self.song_line(),
+                    UiNode::Spacer,
+                    self.verse_area(Verse {
+                        width: words,
+                        slots: 3,
+                        before: 1,
+                        pitch: 24.0,
+                        size: 17.0,
+                        rest: 14.0,
+                    }),
+                    UiNode::Spacer,
+                ];
+                let mut keys = vec![];
+                match self.still_note() {
+                    // 說明佔一行，控制鍵留在原處
+                    Some(note) => keys.push(note.with_flex_share(1.0)),
+                    None => keys.push(UiNode::Spacer),
+                }
+                keys.push(self.transport(TransportKeys {
+                    side: 30.0,
+                    main: 48.0,
+                    gap: 2.0,
+                    height: Some(28.0),
+                }));
+                right.push(row(4.0, keys));
+                UiNode::HStack {
+                    gap: 16.0,
+                    padding: CARD_PADDING_DIP,
+                    children: vec![
+                        self.live_cover(128),
+                        column(0.0, right).with_flex_share(1.0),
                     ],
-                )
+                }
             }
             WidgetSize::Tall2x4 => {
                 let mut items = vec![self.title_block(width, &[15.0, 14.0, 13.0], 1, false)];
@@ -327,6 +329,7 @@ impl NowPlayingMode {
                         before: 2,
                         pitch: 22.0,
                         size: 14.0,
+                        rest: FONT_BODY_MIN_DIP,
                     }),
                     UiNode::Spacer,
                     centered(self.transport(TALL_KEYS)),
@@ -339,10 +342,11 @@ impl NowPlayingMode {
                     UiNode::Spacer,
                     self.verse_area(Verse {
                         width,
-                        slots: 8,
+                        slots: 7,
                         before: 2,
-                        pitch: 23.0,
+                        pitch: 24.0,
                         size: 17.0,
+                        rest: FONT_BODY_MIN_DIP,
                     }),
                     UiNode::Spacer,
                 ];
@@ -357,10 +361,11 @@ impl NowPlayingMode {
                 let words = width - 150.0 - 24.0;
                 let mut right = vec![self.verse_area(Verse {
                     width: words,
-                    slots: 10,
-                    before: 3,
-                    pitch: 28.0,
-                    size: 20.0,
+                    slots: 7,
+                    before: 2,
+                    pitch: 40.0,
+                    size: 28.0,
+                    rest: 18.0,
                 })];
                 right.push(UiNode::Spacer);
                 right.extend(self.still_note());

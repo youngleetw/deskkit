@@ -153,6 +153,26 @@ impl Link {
         Some((steps.iter().sum::<u32>() + count / 2) / count)
     }
 
+    /// 每一段回應時間各有幾次，以及佔全部的比例；沒有量的時間不算。
+    fn spread(&self) -> [(&'static str, usize, f32); 5] {
+        let lost = self.probes.iter().filter(|p| **p == Probe::Lost).count();
+        let all = (lost + self.delays().count()).max(1);
+        let within =
+            |from: u16, to: u16| self.delays().filter(|ms| (from..=to).contains(ms)).count();
+        [
+            ("5 ms 以內", within(0, 5)),
+            ("6–20 ms", within(6, 20)),
+            ("21–50 ms", within(21, 50)),
+            ("超過 50 ms", within(51, u16::MAX)),
+            ("沒有回應", lost),
+        ]
+        .map(|(name, count)| {
+            #[allow(clippy::cast_precision_loss)]
+            let share = count as f32 / all as f32;
+            (name, count, share)
+        })
+    }
+
     fn verdict(&self) -> Verdict {
         let Some(last) = self.last() else {
             return Verdict::Measuring;
@@ -462,16 +482,17 @@ impl Network {
         ]
     }
 
-    /// 6×4 右半：最近一小時沒有回應的時間。
+    /// 6×4 右半：最近一小時沒有回應的時間，以及回應時間的分布。
     fn quality_side(&self) -> Vec<UiNode> {
         let mut nodes = vec![heading("最近一小時", None)];
         if self.link.lost_at.is_empty() {
             nodes.push(secondary(match self.link_verdict() {
                 Verdict::Measuring => "測量中…",
-                _ => "都穩定",
+                Verdict::Offline => "沒有連線，暫停測量",
+                _ => "每次都有回應",
             }));
         } else {
-            nodes.extend(self.link.lost_at.iter().rev().take(8).map(|at| {
+            nodes.extend(self.link.lost_at.iter().rev().take(3).map(|at| {
                 row(
                     8.0,
                     vec![
@@ -483,13 +504,34 @@ impl Network {
             }));
         }
         nodes.push(UiNode::Spacer);
+        nodes.push(heading("回應時間", Some("15 分鐘".to_string())));
+        nodes.extend(self.link.spread().map(|(name, count, share)| {
+            row(
+                8.0,
+                vec![
+                    column(0.0, vec![note(name)]).with_width(62.0),
+                    column(
+                        0.0,
+                        vec![UiNode::ProgressBar {
+                            label: String::new(),
+                            ratio: share,
+                            value_text: String::new(),
+                            color: SemanticColor::Accent,
+                        }],
+                    )
+                    .with_flex_share(1.0),
+                    row(0.0, vec![UiNode::Spacer, secondary(count.to_string())]).with_width(20.0),
+                ],
+            )
+        }));
+        nodes.push(UiNode::Spacer);
         if let Some(pct) = self.connected().and_then(|net| net.wifi_signal_pct) {
             nodes.push(detail_row("訊號", format!("{pct}%")));
         }
         if !self.link.last_ok.is_empty() {
             nodes.push(detail_row("上次正常", self.link.last_ok.clone()));
         }
-        vec![column(6.0, nodes).with_flex_share(1.0)]
+        vec![column(4.0, nodes).with_flex_share(1.0)]
     }
 }
 
@@ -544,7 +586,18 @@ mod tests {
         assert_eq!(link.highest(), Some(40));
         assert_eq!(link.jitter(), Some(10), "隔著空白的兩筆不算");
         assert_eq!(link.loss_pct(), Some(25));
+        assert_eq!(
+            link.spread().map(|(_, count, _)| count),
+            [0, 2, 1, 0, 1],
+            "每一次只算在一段"
+        );
         let empty = Link::parse("v1;n;;");
+        assert!(
+            empty
+                .spread()
+                .iter()
+                .all(|(_, n, share)| *n == 0 && *share < 0.01)
+        );
         assert_eq!(
             (empty.average(), empty.loss_pct(), empty.jitter()),
             (None, None, None)
