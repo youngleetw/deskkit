@@ -1,6 +1,6 @@
 //! 以正式的整合套件 Manifest 驗證：加入小工具時找回同一種、不動別種；啟動時的整併與清除順序。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -175,6 +175,7 @@ fn scene_with(keys: &[&str]) -> SceneFile {
                         col,
                         row: 0,
                         config: BTreeMap::new(),
+                        local_keys: BTreeSet::new(),
                         tone: None,
                         font: None,
                         category: None,

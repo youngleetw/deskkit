@@ -97,6 +97,11 @@ pub struct BundleInstance {
     /// 非機密設定（Manifest 宣告的鍵）
     #[serde(default)]
     pub config: BTreeMap<String, String>,
+    /// `config` 中由**這台電腦**擷取、只屬於這台電腦的鍵（Manifest 的 `host_only`，例如照片資料夾）。
+    /// 只留在情境裡：不寫進匯出檔，匯入檔裡寫的一律不算數。套用時沒有列在這裡的 `host_only` 值
+    /// 來源不明（別人的版面檔，或舊版匯入的情境），不會使用，見 [`strip_foreign_local_config`]。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub local_keys: BTreeSet<String>,
     /// 單一小工具的色調覆寫（`None` = 跟隨全域）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<WidgetToneConfig>,
@@ -261,17 +266,37 @@ pub fn is_machine_local_config_entry(package: &str, key: &str) -> bool {
     package == deskkit_common::launcher::LAUNCHER_WIDGET_ID && key.starts_with("item_")
 }
 
-/// 從版面內容去掉只屬於這台電腦的設定（見 [`is_machine_local_config_entry`]）；回傳去掉的數量。
+/// 從版面內容去掉只屬於這台電腦的設定（見 [`is_machine_local_config_entry`] 與
+/// [`BundleInstance::local_keys`]）；回傳去掉的啟動器項目數。
 pub fn strip_machine_local_config(content: &mut SceneContent) -> usize {
     let mut removed = 0;
     for inst in &mut content.instances {
         let package = package_of(&inst.key).to_string();
+        let local = std::mem::take(&mut inst.local_keys);
+        inst.config.retain(|k, _| !local.contains(k));
         let before = inst.config.len();
         inst.config
             .retain(|k, _| !is_machine_local_config_entry(&package, k));
         removed += before - inst.config.len();
     }
     removed
+}
+
+/// 套用前去掉不是在這台電腦擷取的 `host_only` 值；`host_only` 回傳套件宣告的這類鍵。
+///
+/// 照片資料夾這種值若照單全收，別人分享的版面檔就能讓 DeskKit 去讀任意位置，連網路位置都行
+/// （Windows 會自動向那台電腦登入）。匯入時套件可能還沒安裝、不知道哪些鍵是 `host_only`，
+/// 所以在每次套用時才判斷；舊版匯入後留在情境檔裡的值也一樣去掉。目標電腦原本的值不變。
+pub fn strip_foreign_local_config(
+    content: &mut SceneContent,
+    host_only: &dyn Fn(&str) -> BTreeSet<String>,
+) {
+    for inst in &mut content.instances {
+        let declared = host_only(package_of(&inst.key));
+        let local = &inst.local_keys;
+        inst.config
+            .retain(|k, _| !declared.contains(k) || local.contains(k));
+    }
 }
 
 /// 匯入時去掉的設定數量。
@@ -361,6 +386,8 @@ pub struct CapturedInstance {
     pub default_size: WidgetSize,
     /// 目前的設定（已只保留 Manifest 宣告的鍵；機密會在擷取時再去掉）
     pub config: BTreeMap<String, String>,
+    /// Manifest 宣告為 `host_only` 的鍵
+    pub local_keys: BTreeSet<String>,
 }
 
 /// 擷取時就套用匯入的長度與數量上限：擷取出的內容一律能通過 [`validate_scene_content`]
@@ -421,6 +448,43 @@ fn capture_stacks(
     stacks
 }
 
+/// 一個實例擷取到的名稱與設定。
+#[derive(Default)]
+struct CapturedSettings {
+    package_version: String,
+    name: String,
+    config: BTreeMap<String, String>,
+    local_keys: BTreeSet<String>,
+    /// 去掉的機密設定數
+    stripped: usize,
+}
+
+/// 已安裝的套件用目前的設定；沒有安裝的沿用上一次擷取的內容。
+fn captured_settings(
+    info: Option<&CapturedInstance>,
+    prev: Option<&BundleInstance>,
+) -> CapturedSettings {
+    let Some(info) = info else {
+        return prev.map_or_else(CapturedSettings::default, |prev| CapturedSettings {
+            package_version: prev.package_version.clone(),
+            name: prev.name.clone(),
+            config: prev.config.clone(),
+            local_keys: prev.local_keys.clone(),
+            stripped: 0,
+        });
+    };
+    let (config, stripped) = exportable_config(&info.config, None);
+    let config = bounded_config(config);
+    let local = info.local_keys.iter().filter(|k| config.contains_key(*k));
+    CapturedSettings {
+        package_version: info.package_version.clone(),
+        name: sanitize_label(&info.name, MAX_DISPLAY_NAME_CHARS),
+        local_keys: local.cloned().collect(),
+        config,
+        stripped,
+    }
+}
+
 /// 擷取目前的桌面為 [`SceneContent`]。
 ///
 /// - 位置取自 `persisted.monitor_layouts[monitor_fp]`（主機須先寫入目前位置；滑移中的卡片以終點計）；
@@ -465,23 +529,8 @@ pub fn capture_content(
         let prev = previous.and_then(|p| p.instance(key));
         let placement = placements.and_then(|list| list.iter().find(|p| p.stem == *key));
         let info = lookup(key);
-        let (package_version, name, config) = match (&info, prev) {
-            (Some(info), _) => {
-                let (config, n) = exportable_config(&info.config, None);
-                stripped += n;
-                (
-                    info.package_version.clone(),
-                    sanitize_label(&info.name, MAX_DISPLAY_NAME_CHARS),
-                    bounded_config(config),
-                )
-            }
-            (None, Some(prev)) => (
-                prev.package_version.clone(),
-                prev.name.clone(),
-                prev.config.clone(),
-            ),
-            (None, None) => (String::new(), String::new(), BTreeMap::new()),
-        };
+        let settings = captured_settings(info.as_ref(), prev);
+        stripped += settings.stripped;
         let size = persisted
             .widget_sizes
             .get(key)
@@ -513,13 +562,14 @@ pub fn capture_content(
         };
         instances.push(BundleInstance {
             key: key.clone(),
-            package_version,
-            name,
+            package_version: settings.package_version,
+            name: settings.name,
             size,
             monitor_ref,
             col,
             row,
-            config,
+            config: settings.config,
+            local_keys: settings.local_keys,
             tone: persisted.widget_tones.get(key).map(|t| t.sanitized()),
             font: persisted.widget_fonts.get(key).cloned(),
             category: persisted.widget_categories.get(package_of(key)).cloned(),
@@ -564,9 +614,10 @@ pub fn build_bundle(
 pub fn serialize_bundle(bundle: &LayoutBundle) -> Result<Vec<u8>, BundleError> {
     let has_secret = bundle.content.instances.iter().any(|i| {
         let package = package_of(&i.key);
-        i.config.iter().any(|(k, v)| {
-            !is_exportable_config_entry(k, v) || is_machine_local_config_entry(package, k)
-        })
+        !i.local_keys.is_empty()
+            || i.config.iter().any(|(k, v)| {
+                !is_exportable_config_entry(k, v) || is_machine_local_config_entry(package, k)
+            })
     });
     if has_secret {
         return Err(corrupt("refusing to export a sensitive setting"));
@@ -710,6 +761,8 @@ fn validate_instances(content: &mut SceneContent) -> Result<usize, BundleError> 
         if kept.iter().any(|k| k.key == inst.key) {
             continue;
         }
+        let config = &inst.config;
+        inst.local_keys.retain(|k| config.contains_key(k));
         let before = inst.config.len();
         inst.config.retain(|k, v| is_exportable_config_entry(k, v));
         stripped += before - inst.config.len();

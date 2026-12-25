@@ -89,6 +89,7 @@ fn lookup(key: &str) -> Option<CapturedInstance> {
         name: format!("小工具 {key}"),
         default_size: WidgetSize::Small2x2,
         config: sample_config(key),
+        local_keys: BTreeSet::new(),
     })
 }
 
@@ -750,4 +751,69 @@ fn scenes_keep_launcher_items_on_this_computer() {
     validate_scene_content(&mut content).expect("valid scene");
     let launcher = content.instance("com.deskkit.launcher").expect("launcher");
     assert_eq!(launcher.config.len(), 3, "情境不經過匯出過濾");
+}
+
+/// 有一個相簿的內容；資料夾是在這台電腦選的。
+fn content_with_album() -> SceneContent {
+    let mut layout = sample_layout();
+    layout.enabled_widgets.push("com.deskkit.album".into());
+    let with_folder = |key: &str| {
+        let mut info = lookup(key)?;
+        if key == "com.deskkit.album" {
+            info.config
+                .insert("folder".into(), r"D:\Family\Private".into());
+            info.local_keys = BTreeSet::from(["folder".into(), "not-set".into()]);
+        }
+        Some(info)
+    };
+    capture_content(&layout, "fp", &single_1080p(), &with_folder, None).0
+}
+
+#[test]
+fn host_only_settings_stay_in_scenes_but_never_leave_in_a_file() {
+    let content = content_with_album();
+    let album = content.instance("com.deskkit.album").expect("album");
+    assert_eq!(album.local_keys, BTreeSet::from(["folder".to_string()]));
+
+    // 情境檔往返之後仍認得是這台電腦的，套用時保留
+    let raw = serde_json::to_vec(&content).expect("scene");
+    let mut scene: SceneContent = serde_json::from_slice(&raw).expect("scene");
+    validate_scene_content(&mut scene).expect("valid");
+    let host_only = |_: &str| BTreeSet::from(["folder".to_string()]);
+    strip_foreign_local_config(&mut scene, &host_only);
+    assert_eq!(scene, content);
+
+    let bundle = build_bundle(
+        "工作",
+        "0.11.0",
+        content.clone(),
+        BundleAppearance::from_layout(&PersistedLayout::default()),
+    );
+    let text = String::from_utf8(serialize_bundle(&bundle).expect("serialize")).expect("utf8");
+    assert!(!text.contains("Private") && !text.contains("local_keys"));
+    assert!(text.contains("Taipei-com.deskkit.album"), "其他設定照常");
+    // 呼叫端繞過 `build_bundle` 時拒絕匯出
+    let raw = LayoutBundle { content, ..bundle };
+    assert!(serialize_bundle(&raw).is_err());
+}
+
+#[test]
+fn an_imported_file_cannot_claim_its_folder_belongs_here() {
+    let content = content_with_album();
+    let host_only = |_: &str| BTreeSet::from(["folder".to_string()]);
+    for claims_local in [true, false] {
+        let mut content = content.clone();
+        for inst in &mut content.instances {
+            inst.config.retain(|k, v| is_exportable_config_entry(k, v));
+            if !claims_local {
+                inst.local_keys.clear();
+            }
+        }
+        let bytes = edit_json(|v| v["content"] = serde_json::to_value(&content).expect("value"));
+        let (mut parsed, _) = parse_bundle(&bytes).expect("parse");
+        strip_foreign_local_config(&mut parsed.content, &host_only);
+        let album = parsed.content.instance("com.deskkit.album").expect("album");
+        assert!(!album.config.contains_key("folder"), "{claims_local}");
+        assert!(album.local_keys.is_empty() && album.config.contains_key("city"));
+    }
 }
