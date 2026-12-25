@@ -75,12 +75,11 @@ impl DragZone {
     /// 這個階段要送的負載；`None` 為不送。`ends` 為動作是否宣告 `drag_end`。
     pub fn payload(&self, step: DragStep, ends: bool) -> Option<String> {
         match step {
-            DragStep::Move(x, y) => self.position("pos", x, y),
             DragStep::End(x, y) if ends => self
                 .position("end", x, y)
                 // 拖到一半控制項消失（換了一首沒有長度的內容）
                 .or_else(|| Some("cancel".to_string())),
-            DragStep::End(x, y) => self.position("pos", x, y),
+            DragStep::Move(x, y) | DragStep::End(x, y) => self.position("pos", x, y),
             DragStep::Cancel => ends.then(|| "cancel".to_string()),
         }
     }

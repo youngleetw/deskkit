@@ -2155,7 +2155,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         )
         .expect("key");
         let fresh = Ok(shelf_thumbnail(&gpu, "更新", 1.2));
-        ui.store_thumbnail(key, super::super::gallery_runtime::thumb_state_from(fresh));
+        ui.store_thumbnail(&key, super::super::gallery_runtime::thumb_state_from(fresh));
         paint_shelf(&gpu, &mut ui);
         ui.recheck_card_hover(start + ms(60));
         assert_eq!(ui.shelf_tilt.deck.pose(&card_id("cpu")), before);

@@ -189,6 +189,7 @@ picture = "clock_world"
 [[config.options]]
 value = "minimal_giant"
 label = "大字"
+same_at = ["small_2x2"]
 picture = "clock_large"
 
 [[config.options]]
@@ -209,6 +210,7 @@ picture = "dial"
 [[config.options]]
 value = "digits"
 label = "只有數字"
+same_at = ["short_2x1"]
 picture = "digits"
 
 [[config]]

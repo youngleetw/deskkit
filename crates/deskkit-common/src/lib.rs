@@ -57,7 +57,8 @@ pub(crate) mod fs_lock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_config;
 
-/// 小工具的樣子（模式與款式）：小工具庫列出的每一張卡片
+/// 小工具的樣子（模式與款式）：小工具庫列出的每一張卡片（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
 pub mod widget_look;
 
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
@@ -3602,7 +3603,7 @@ impl WidgetManifest {
         Ok(())
     }
 
-    /// 選項的說明可以顯示；`same_at` 只列支援的尺寸，而且排在最前面的選項每個尺寸都列得出來。
+    /// 選項的說明可以顯示；`same_at` 只列支援的尺寸，排在最前面的選項每個尺寸都列得出來，其他的至少有一個尺寸。
     fn check_option_details(&self, field: &WidgetConfigField) -> Result<(), ManifestError> {
         let first = field.options.iter().position(|option| !option.legacy);
         for (i, option) in field.options.iter().enumerate() {
@@ -3617,7 +3618,9 @@ impl WidgetManifest {
                 .same_at
                 .iter()
                 .all(|size| self.widget.sizes.contains(size));
-            if !known || (Some(i) == first && !option.same_at.is_empty()) {
+            // 每個尺寸都標成相同的話，小工具庫就完全找不到這個選項
+            let hidden = (self.widget.sizes.iter()).all(|size| option.same_at.contains(size));
+            if !known || hidden || (Some(i) == first && !option.same_at.is_empty()) {
                 return Err(ManifestError::Validation(format!(
                     "config field '{}': option '{}' has an invalid same_at",
                     field.key, option.value
@@ -4035,6 +4038,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_valid_manifest_and_masks_telemetry() {
         let raw = r#"
 [widget]

@@ -150,6 +150,7 @@ impl ManagerUiState {
             && pressed_overlay_rect(self).is_none()
             && !(self.focus.visible && self.window_active)
             && super::instances::row_tip(self).is_none()
+            && super::gallery_paint::size_tip(self).is_none()
     }
 
     /// 正在淡入或傾斜的卡片。

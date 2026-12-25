@@ -89,11 +89,13 @@ picture = "ring_bars"
 [[config.options]]
 value = "bars_list"
 label = "橫條"
+same_at = ["small_2x2"]
 picture = "value_bars"
 
 [[config.options]]
 value = "minimal_cards"
 label = "各磁碟圓環"
+same_at = ["small_2x2"]
 picture = "rings_two"
 
 [[config]]
@@ -112,11 +114,13 @@ picture = "lines_two"
 [[config.options]]
 value = "speed_gauges"
 label = "分開走勢"
+same_at = ["narrow_1x2", "short_2x1", "small_2x2"]
 picture = "lines_split"
 
 [[config.options]]
 value = "compact_cards"
 label = "只有數字"
+same_at = ["small_2x2"]
 picture = "values_two"
 
 [[config]]

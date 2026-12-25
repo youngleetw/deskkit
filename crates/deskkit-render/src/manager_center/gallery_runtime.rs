@@ -697,6 +697,14 @@ impl WindowRuntime<'_, '_> {
                 gallery_paint::toggle_fold(&mut self.ui, &id);
                 false
             }
+            HitId::ShelfOthers(w, ref mode) => {
+                let id = gallery::ContentId {
+                    package: entry_package(&self.ui, w),
+                    mode: mode.clone(),
+                };
+                gallery_paint::toggle_others(&mut self.ui, &id);
+                false
+            }
             HitId::ShelfFoldAll => {
                 gallery_paint::fold_all(&mut self.ui);
                 self.ui.animating = true;
@@ -1073,7 +1081,7 @@ impl WindowRuntime<'_, '_> {
             return;
         }
         match self.render_thumbnail(&want, None, true) {
-            ThumbReply::New(state) => self.ui.store_thumbnail(want.key, state),
+            ThumbReply::New(state) => self.ui.store_thumbnail(&want.key, state),
             ThumbReply::Started => {}
             // 還在等讀數：先問其他的，全部問過一輪後再回來；幾次都沒有就等捲到附近時再問
             ThumbReply::Pending | ThumbReply::Unchanged => {
@@ -1180,7 +1188,7 @@ impl WindowRuntime<'_, '_> {
                     refresh.done(want.key.clone(), slot);
                     refresh.dirty_since.get_or_insert(began);
                     refresh.changed.push(want.key.clone());
-                    self.ui.store_thumbnail(want.key, state);
+                    self.ui.store_thumbnail(&want.key, state);
                     let left = total - asked - 1;
                     if left > 0 {
                         // 下一張等一下再做，中間讓出畫格
@@ -1263,7 +1271,7 @@ impl WindowRuntime<'_, '_> {
                         .refresh
                         .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
                     changed.push(want.key.clone());
-                    self.store_new_thumbnail(want.key, state);
+                    self.store_new_thumbnail(&want.key, state);
                     produced += 1;
                 }
                 ThumbReply::Started => {
@@ -1289,11 +1297,11 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 放入剛產生的縮圖：原本只顯示骨架（沒有舊縮圖暫代）時淡入。
-    fn store_new_thumbnail(&mut self, key: super::ThumbKey, state: ThumbState) {
+    fn store_new_thumbnail(&mut self, key: &super::ThumbKey, state: ThumbState) {
         let now = Instant::now();
         if matches!(state, ThumbState::Ready(_)) {
             self.thumb_clock.thumbnail_ready_at(now);
-            if matches!(self.ui.thumbs.lookup(&key), ThumbLookup::Missing) {
+            if matches!(self.ui.thumbs.lookup(key), ThumbLookup::Missing) {
                 self.ui.thumb_progress.start_fade(key.clone(), now);
                 self.ui.animating = true;
             }
@@ -1441,8 +1449,8 @@ pub(super) mod tests {
         super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY)
     }
 
-    fn mode(name: &str) -> gallery::WidgetLook {
-        gallery::WidgetLook::of_mode(Some(name))
+    fn mode(name: &str) -> deskkit_common::widget_look::WidgetLook {
+        deskkit_common::widget_look::WidgetLook::of_mode(Some(name))
     }
 
     /// [`shelf_ui`] 的輸入。
@@ -1508,14 +1516,14 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!(!enable_primary(
             &mut ui,
             0,
-            &gallery::WidgetLook::default(),
+            &deskkit_common::widget_look::WidgetLook::default(),
             Medium4x2
         ));
         assert_eq!(ui.widgets[0].selected_size, Small2x2);
         assert!(!enable_primary(
             &mut ui,
             9,
-            &gallery::WidgetLook::default(),
+            &deskkit_common::widget_look::WidgetLook::default(),
             Small2x2
         ));
     }
@@ -1526,7 +1534,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!(enable_primary(
             &mut ui,
             0,
-            &gallery::WidgetLook::default(),
+            &deskkit_common::widget_look::WidgetLook::default(),
             deskkit_common::WidgetSize::Small2x2
         ));
         assert!(!ui.widgets[0].config_values.contains_key("mode"));
@@ -1538,9 +1546,9 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let mut ui = shelf_ui();
         let shown = |ui: &super::super::ManagerUiState| -> Vec<Option<String>> {
             gallery_paint::shelf_groups(ui)
-                .into_iter()
-                .flat_map(|group| group.contents)
-                .map(|content| content.id.mode)
+                .iter()
+                .flat_map(|group| &group.contents)
+                .map(|content| content.id.mode.clone())
                 .collect()
         };
         let both = [Some("cpu".to_string()), Some("memory".to_string())];
@@ -1661,6 +1669,106 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
+    fn a_style_search_hides_the_other_styles_until_asked() {
+        let mut ui = shelf_ui();
+        let manifest = deskkit_common::WidgetManifest::from_toml_str(include_str!(
+            "../../../../widgets/widget-system-monitor/manifest.toml"
+        ));
+        let entry = &mut ui.widgets[0];
+        entry.manifest = manifest.expect("manifest");
+        entry.instance_key.clone_from(&entry.manifest.widget.id);
+        let id = gallery::ContentId {
+            package: ui.widgets[0].manifest.widget.id.clone(),
+            mode: Some("memory".to_string()),
+        };
+        let named = |ui: &super::super::ManagerUiState| -> Vec<String> {
+            let groups = gallery_paint::shelf_groups(ui);
+            let mut contents = groups.iter().flat_map(|g| &g.contents);
+            let content = contents.find(|c| c.id == id).expect("memory");
+            content.looks.iter().map(|(_, name)| name.clone()).collect()
+        };
+        ui.gallery_query = "橫條".to_string();
+        assert_eq!(named(&ui), ["橫條"]);
+        assert_eq!(gallery_paint::listed_looks(&ui, &id), Some(1));
+        let label = gallery_paint::others_label(&ui, &id);
+        assert_eq!(label.as_deref(), Some("另外 2 種"));
+        gallery_paint::toggle_others(&mut ui, &id);
+        assert_eq!(named(&ui), ["橫條", "圓環", "走勢"], "符合的留在原處");
+        // 換了搜尋字詞：重新開始
+        ui.forget_search_folds();
+        assert_eq!(named(&ui), ["橫條"]);
+        // 內容自己的名稱：全部列出，沒有「另外 N 種」
+        ui.gallery_query = "記憶體".to_string();
+        assert_eq!(named(&ui), ["圓環", "橫條", "走勢"]);
+        assert_eq!(gallery_paint::others_label(&ui, &id), None);
+    }
+
+    #[test]
+    fn a_size_icon_names_its_size_on_hover_and_to_assistive_technology() {
+        use super::super::{HitId, a11y, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        paint_offscreen(&gpu, &mut ui);
+        a11y::refresh(&mut ui);
+        assert_eq!(gallery_paint::size_tip(&ui), None);
+        for size in gallery::SHELF_SIZES {
+            let hit = HitId::ShelfSize(size);
+            let item = ui.a11y_items.iter().find(|i| i.hit.as_ref() == Some(&hit));
+            let (cols, rows) = size.grid_span();
+            let name = &item.expect("size").name;
+            assert!(name.contains(&format!("{cols}×{rows}")), "{name}");
+            ui.hovered = Some(hit);
+            assert_eq!(gallery_paint::size_tip(&ui), Some(size));
+            paint_offscreen(&gpu, &mut ui);
+        }
+    }
+
+    #[test]
+    fn the_list_is_built_once_until_a_filter_or_size_changes() {
+        let mut ui = shelf_ui();
+        let first = gallery_paint::shelf_groups(&ui);
+        let same = |ui: &super::super::ManagerUiState| {
+            std::rc::Rc::ptr_eq(&first, &gallery_paint::shelf_groups(ui))
+        };
+        let id = first[0].contents[0].id.clone();
+        gallery_paint::toggle_fold(&mut ui, &id);
+        ui.content_scroll = SpringVal::new(40.0);
+        assert!(gallery_paint::is_unfolded(&ui, &id) && same(&ui));
+        // 每一項條件改變都會重算
+        let changes: [fn(&mut super::super::ManagerUiState); 5] = [
+            |ui| ui.gallery_query = "記憶體".to_string(),
+            |ui| ui.shelf.category = "system".to_string(),
+            |ui| ui.shelf.size = deskkit_common::WidgetSize::Small2x2,
+            |ui| ui.widgets[0].load_failed = true,
+            |ui| ui.widgets[0].content_tag = "2".to_string(),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut ui = shelf_ui();
+            let before = gallery_paint::shelf_groups(&ui);
+            change(&mut ui);
+            let after = gallery_paint::shelf_groups(&ui);
+            assert!(!std::rc::Rc::ptr_eq(&before, &after), "{i}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn a_folded_row_is_repainted_when_its_preview_arrives_later() {
+        use super::super::{retained::Damage, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        paint_offscreen(&gpu, &mut ui);
+        assert_ne!(ui.thumb_wants, []);
+        for want in ui.thumb_wants.clone() {
+            assert!(!want.live, "收合的列不做即時更新");
+            let Damage::Areas(areas) = ui.thumb_damage([&want.key].into_iter()) else {
+                panic!("只重畫那一列");
+            };
+            assert!(!areas.is_empty(), "{:?}", want.key);
+        }
+    }
+
+    #[test]
     fn a_category_with_few_contents_starts_unfolded() {
         let mut ui = shelf_ui();
         let cpu = gallery::ContentId {
@@ -1706,7 +1814,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 assert!(!old.is_empty() && !rt.poll_backdrop());
                 for key in old.clone() {
                     rt.ui
-                        .store_thumbnail(key, ThumbState::Failed("測試".to_string()));
+                        .store_thumbnail(&key, ThumbState::Failed("測試".to_string()));
                 }
                 assert!(!rt.ui.thumbnails_outstanding());
                 signature.set(8);
@@ -1842,7 +1950,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             widget_id: "a".into(),
             instance: "a".into(),
             size: deskkit_common::WidgetSize::Small2x2,
-            shown: gallery::WidgetLook::default(),
+            shown: deskkit_common::widget_look::WidgetLook::default(),
             look: 0,
             config: 0,
             content: String::new(),
@@ -1871,7 +1979,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             widget_id: "a".into(),
             instance: "a".into(),
             size: deskkit_common::WidgetSize::Small2x2,
-            shown: gallery::WidgetLook::of_mode(Some(mode)),
+            shown: deskkit_common::widget_look::WidgetLook::of_mode(Some(mode)),
             look: 0,
             config: 0,
             content: String::new(),

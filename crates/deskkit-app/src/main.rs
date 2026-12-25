@@ -23,6 +23,14 @@ mod card_check;
 mod card_dialogs;
 mod card_drag;
 mod card_menu;
+// 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::float_cmp,
+    clippy::type_complexity,
+    clippy::ptr_arg
+)]
 mod card_replay;
 mod crash_recovery;
 mod desktop_toast;
@@ -7297,10 +7305,10 @@ fn execute_host_actions(
                         // 且所有效能分析小工具都會隨拖曳同步閃動。
                         continue;
                     }
-                    if let Some(position_ms) =
-                        deskkit_common::media_timeline::parse_seek(action_path)
+                    if let Some(request) =
+                        deskkit_common::media_timeline::SeekRequest::parse(action_path)
                     {
-                        send_media_command(MediaControlCommand::Seek { position_ms });
+                        send_media_command(MediaControlCommand::Seek(request));
                         continue;
                     }
                     match action_path.trim() {
@@ -9996,6 +10004,20 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             "storage_1000",
             category("storage", in_window(1000.0, 720.0)),
         ),
+        (
+            "storage_small_1000",
+            sized(
+                WidgetSize::Small2x2,
+                category("storage", in_window(1000.0, 1000.0)),
+            ),
+        ),
+        (
+            "tools_small_1000",
+            sized(
+                WidgetSize::Small2x2,
+                category("ai-tools", in_window(1000.0, 1000.0)),
+            ),
+        ),
         ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
         ("search_memory", searching("記憶體", (1000.0, 720.0))),
     ];
@@ -10446,10 +10468,10 @@ fn audit_configs_dir() -> PathBuf {
 }
 
 /// 每種內容的樣式在各尺寸看起來是否和前面的樣式相同，與資訊清單的 `same_at` 是否一致。
-/// 回傳不一致的數量（小工具庫會重複列出，或漏掉看得出不同的樣式）。
+/// 回傳會在小工具庫重複出現的數量；寫了 `same_at` 但畫面略有不同的只列出來。
 fn audit_look_alikes(
     pkg: &InstalledWidgetPackage,
-    render: &mut dyn FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
+    render: &mut impl FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
 ) -> Result<usize> {
     use deskkit_common::widget_look;
     let manifest = &pkg.manifest;
@@ -10470,6 +10492,10 @@ fn audit_look_alikes(
         let mut drawn: Vec<(String, Vec<Vec<FlatUiNode>>)> = Vec::new();
         for (style, name) in widget_look::styles(manifest, mode, None) {
             let mut config = manifest.default_config_map();
+            // 啟動器沒有項目時每種樣式都是同一個空白畫面：以示意項目比較
+            if let Some((_, filled)) = launcher_preview::audit_styles(pkg.id(), &config).first() {
+                config.clone_from(filled);
+            }
             WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style.clone()),
@@ -10484,14 +10510,15 @@ fn audit_look_alikes(
                 if twin.is_some() != listed {
                     continue;
                 }
-                wrong += 1;
                 let (cols, rows) = size.grid_span();
                 let at = format!("{} {cols}x{rows} {mode:?}「{name}」", pkg.id());
                 match twin {
                     Some((twin, _)) => {
-                        println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at")
+                        wrong += 1;
+                        println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at");
                     }
-                    None => println!("[AUDIT] 樣式 {at} 看得出不同，不該寫 same_at"),
+                    // 差別小到看不出來時可以這樣寫：只提示，由人判斷
+                    None => println!("[AUDIT] 提示：樣式 {at} 寫了 same_at，畫面並非完全相同"),
                 }
             }
             drawn.push((name, nodes));

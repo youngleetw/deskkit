@@ -1037,6 +1037,8 @@ enum HitId {
     ShelfFold(usize, Option<String>),
     /// 「全部展開／全部收合」
     ShelfFoldAll,
+    /// 搜尋時列出或收起一種內容不符合的樣式 `(小工具, 模式)`
+    ShelfOthers(usize, Option<String>),
     /// 展開後一張卡片上小工具的畫面 `(小工具, 樣子, 尺寸)`：可以拖到桌面
     ShelfCard(usize, WidgetLook, WidgetSize),
     /// 「+ 加入」：以該樣子與尺寸在桌面上放一個 `(小工具, 樣子, 尺寸)`
@@ -1777,6 +1779,8 @@ struct ManagerUiState {
     sidebar_page: Option<(String, bool)>,
     /// 上次繪製的展示架清單：沒有捲動時離可視上緣的距離與寬度（換尺寸時據此保留捲動位置）
     shelf_view: Option<(f32, f32)>,
+    /// 展示架算好的清單
+    shelf_cache: RefCell<gallery_paint::ShelfCache>,
     /// 展示架的類別、尺寸與打開中的內容
     shelf: gallery::ShelfState,
     /// 目前開啟套件資訊 Popover 的小工具索引（`None` = 未開啟）
@@ -2102,6 +2106,7 @@ impl ManagerUiState {
             sidebar_view: gallery::SidebarView::default(),
             sidebar_page: None,
             shelf_view: None,
+            shelf_cache: RefCell::default(),
             shelf: gallery::ShelfState {
                 size: input.shelf_size.unwrap_or(WidgetSize::Medium4x2),
                 ..gallery::ShelfState::default()
@@ -2186,9 +2191,9 @@ impl ManagerUiState {
     }
 
     /// 放入一張縮圖結果；被取代的舊縮圖連同 GPU 位圖一併釋放。
-    fn store_thumbnail(&mut self, key: ThumbKey, mut state: ThumbState) {
+    fn store_thumbnail(&mut self, key: &ThumbKey, mut state: ThumbState) {
         // 同鍵重新產生（例如裝置重建）時舊位圖也要換掉
-        self.thumb_bitmaps.remove(&key);
+        self.thumb_bitmaps.remove(key);
         if let ThumbState::Ready(img) = &mut state
             && let Some(image) = img.image.take()
         {
@@ -2199,7 +2204,7 @@ impl ManagerUiState {
         }
         let wants = &self.thumb_wants;
         if !wants.is_empty() {
-            let near = |k: &ThumbKey| *k == key || wants.iter().any(|w| w.key == *k);
+            let near = |k: &ThumbKey| k == key || wants.iter().any(|w| w.key == *k);
             for gone in self.thumbs.trim(gallery::THUMB_MEMORY_LIMIT, near) {
                 self.thumb_bitmaps.remove(&gone);
             }
@@ -2305,6 +2310,7 @@ impl ManagerUiState {
             && matches!(
                 id,
                 HitId::ShelfFold(..)
+                    | HitId::ShelfOthers(..)
                     | HitId::ShelfCard(..)
                     | HitId::ShelfAdd(..)
                     | HitId::RetryWidget(_)
@@ -2330,6 +2336,7 @@ impl ManagerUiState {
     fn forget_search_folds(&mut self) {
         let scope = gallery_paint::SEARCH_SCOPE;
         self.shelf.folds.retain(|(list, _), _| list != scope);
+        self.shelf.every_look.clear();
         self.springs
             .retain(|key, _| !key.starts_with(&format!("shelf:fold:{scope}:")));
     }
@@ -4694,6 +4701,7 @@ impl WindowRuntime<'_, '_> {
             | HitId::ShelfContent(_)
             | HitId::ShelfFold(..)
             | HitId::ShelfFoldAll
+            | HitId::ShelfOthers(..)
             | HitId::ShelfCard(..)
             | HitId::ShelfAdd(..)
             | HitId::ShelfSize(_)
@@ -7027,7 +7035,7 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
                 if overlay.thumb_fade.is_some() && result.is_ok() {
                     ui.thumb_progress.start_fade(key.clone(), Instant::now());
                 }
-                ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+                ui.store_thumbnail(&key, gallery_runtime::thumb_state_from(result.clone()));
             }
         }
     }
@@ -7067,11 +7075,12 @@ fn apply_preview_shelf(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay)
         ui.drag_hint = shelf_drag::DragHint::Sidebar { faded: false };
     }
     if let Some(n) = overlay.hover_shelf_card {
-        ui.hovered = gallery_paint::shelf_groups(ui)
-            .into_iter()
-            .flat_map(|group| group.contents)
+        let content = gallery_paint::shelf_groups(ui)
+            .iter()
+            .flat_map(|group| &group.contents)
             .nth(n)
-            .map(|content| HitId::ShelfFold(content.widget, content.id.mode));
+            .map(|content| (content.widget, content.id.mode.clone()));
+        ui.hovered = content.map(|(w, mode)| HitId::ShelfFold(w, mode));
     }
 }
 
@@ -9554,12 +9563,12 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
         HitId::SidebarView(_) | HitId::ShelfSize(_) | HitId::WidgetInfoToggle(_) => 6.0,
-        HitId::ShelfFold(..) => 8.0,
         HitId::ShelfCategory(_) | HitId::ShelfContent(_) | HitId::ShelfTree(_) => {
             SIDEBAR_PILL_RADIUS
         }
         // 列級開關與導覽頁签：列是寬矩形，按下態是圍繞控制項的小圓角矩形
-        HitId::ConfigBool(_, _)
+        HitId::ShelfFold(..)
+        | HitId::ConfigBool(_, _)
         | HitId::ToggleAutostart
         | HitId::ToggleAutoUpdate
         | HitId::ToggleLocked

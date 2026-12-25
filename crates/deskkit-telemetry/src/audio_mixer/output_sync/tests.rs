@@ -245,11 +245,7 @@ fn round(registers: &[bool], reads: &[bool]) -> (bool, Vec<usize>, Vec<Duration>
         &mut || registers.get(attempt.get() - 1).copied().unwrap_or(false),
         &mut || {
             let n = attempt.get();
-            reads
-                .get(n - 1)
-                .copied()
-                .unwrap_or(false)
-                .then_some((n, true))
+            reads.get(n - 1).copied().unwrap_or(false).then_some((n, 0))
         },
         &mut |n| delivered.borrow_mut().push(n),
         &mut |delay| {
@@ -296,37 +292,107 @@ fn an_incomplete_list_is_delivered_and_read_again() {
     let delivered = RefCell::new(Vec::new());
     let succeeded = recover(
         &mut || true,
-        &mut || Some((attempt.get(), attempt.get() >= 3)),
+        &mut || Some((attempt.get(), if attempt.get() < 3 { 2 } else { 0 })),
         &mut |n| delivered.borrow_mut().push(n),
         &mut |_| attempt.set(attempt.get() + 1),
     );
     assert!(succeeded);
-    assert_eq!(delivered.into_inner(), [1, 2, 3]);
+    assert_eq!(delivered.into_inner(), [1, 3], "沒有進展時不叫醒宿主");
 }
 
-/// 裝置還在、只是暫時讀不到音量：保留它最後的樣子，不從清單消失；真的拔除的不補回來。
-#[test]
-fn a_device_that_cannot_be_read_for_a_moment_stays_listed() {
-    let device = |id: &str, is_default| AudioOutputDevice {
+fn device(id: &str, is_default: bool) -> AudioOutputDevice {
+    AudioOutputDevice {
         id: id.to_string(),
         name: id.to_string(),
         volume_pct: 40,
         muted: false,
         is_default,
         kind: OutputKind::Other,
+    }
+}
+
+/// 使用中但永遠讀不到的裝置：同一個原因只重試一輪，之後不再顯示舊的音量；有新的通知才再試一輪。
+#[test]
+fn a_device_that_never_answers_is_retried_once_per_cause() {
+    let reading = || {
+        Some(OutputReading {
+            devices: vec![device("ok", true)],
+            unreadable: vec![("dead".to_string(), false)],
+        })
     };
+    let ids = |list: Option<(Vec<AudioOutputDevice>, Vec<String>)>| {
+        let (devices, missing) = list.unwrap_or_default();
+        let ids: Vec<String> = devices.into_iter().map(|d| d.id).collect();
+        (ids.join(","), missing.len())
+    };
+    let mut state = SyncState {
+        last: Some(vec![device("dead", false), device("ok", true)]),
+        ..SyncState::default()
+    };
+    for cause in 1..=3 {
+        // 第一次還有舊資料可補；放棄之後的下一個原因沒有
+        let shown = if cause == 1 { "dead,ok" } else { "ok" };
+        assert_eq!(ids(state.accept(cause, reading())), (shown.to_string(), 1));
+        assert!(state.should_retry(Some(1)));
+        assert!(state.recovery.begin());
+        // 重試期間宿主又讀了很多次（拖曳音量、加卡片）：不延長這一輪
+        for _ in 0..5 {
+            state.recovery.before_read();
+            let _ = state.accept(cause, reading());
+            assert!(!state.should_retry(Some(1)));
+        }
+        assert!(!state.recovery.end_round(false));
+        let hidden = state.give_up(Some(vec!["dead".to_string()]));
+        assert_eq!(hidden, cause == 1, "只有顯示過舊資料時才叫醒宿主");
+        // 放棄之後：不再重試，也不再顯示它
+        for _ in 0..5 {
+            assert_eq!(ids(state.accept(cause, reading())), ("ok".to_string(), 0));
+            assert!(!state.should_retry(Some(0)));
+        }
+    }
+    // 另一個裝置這時讀不到：照樣補上並重試
+    let other = OutputReading {
+        devices: Vec::new(),
+        unreadable: vec![("ok".to_string(), true), ("dead".to_string(), false)],
+    };
+    assert_eq!(ids(state.accept(3, Some(other))), ("ok".to_string(), 1));
+    assert!(state.should_retry(Some(1)));
+}
+
+/// 整份清單都讀不到：重試一輪後停止，保留最後的清單；有新的通知，或中間讀到過才再試。
+#[test]
+fn an_unavailable_list_is_retried_once_per_cause() {
+    let mut state = SyncState::default();
+    assert!(state.accept(1, None).is_none() && state.should_retry(None));
+    assert!(!state.give_up(None));
+    assert!(state.accept(1, None).is_none() && !state.should_retry(None));
+    assert!(state.accept(2, None).is_none() && state.should_retry(None));
+    assert!(!state.give_up(None));
+    assert_eq!(
+        state.accept(2, Some(OutputReading::default())),
+        Some((Vec::new(), Vec::new()))
+    );
+    assert!(state.accept(2, None).is_none() && state.should_retry(None));
+    // 重試途中來了新的通知：之後再試一輪
+    assert!(state.recovery.begin());
+    assert!(state.accept(2, None).is_none() && !state.should_retry(None));
+    assert!(state.accept(3, None).is_none() && state.should_retry(None));
+}
+
+/// 裝置還在、只是暫時讀不到音量：保留它最後的樣子，不從清單消失；真的拔除的不補回來。
+#[test]
+fn a_device_that_cannot_be_read_for_a_moment_stays_listed() {
     let last = [device("a", true), device("b", false), device("gone", false)];
     let reading = OutputReading {
         devices: vec![device("b", false)],
         unreadable: vec![("a".to_string(), true), ("new".to_string(), false)],
     };
-    let (devices, complete) = fill_unreadable(reading.clone(), Some(&last));
+    let devices = fill_unreadable(reading.clone(), Some(&last));
     assert_eq!(devices, [device("a", true), device("b", false)]);
-    assert!(!complete, "還要再讀");
-    assert_eq!(fill_unreadable(reading, None).0, [device("b", false)]);
+    assert_eq!(fill_unreadable(reading, None), [device("b", false)]);
     // Windows 明確回報沒有裝置：就是空清單
     let none = fill_unreadable(OutputReading::default(), Some(&last));
-    assert_eq!(none, (Vec::new(), true));
+    assert_eq!(none, Vec::new());
 }
 
 /// 同時只有一輪重試；期間沒有得到回答的要求才會再試一輪。

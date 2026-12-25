@@ -368,6 +368,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfAdd(w, look, size) => shelf_card_key(*w, "add", look, *size),
         HitId::ShelfFold(w, mode) => format!("g{w}:fold:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfFoldAll => "shelf:fold-all".to_string(),
+        HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
         HitId::ToneSwatch(ToneTarget::Global, i) => format!("tone:swatch:{i}"),
@@ -621,6 +622,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 mode: mode.clone(),
             };
             let (name, count) = gallery_paint::tree_content(ui, &id)?;
+            let count = gallery_paint::listed_looks(ui, &id).unwrap_or(count);
             Description {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
                 focus_group: Some("shelf:contents".to_string()),
@@ -629,6 +631,19 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                     gallery::content_caption(&entry.manifest, mode.as_deref()),
                     gallery_paint::is_unfolded(ui, &id),
                 )
+            }
+        }
+        HitId::ShelfOthers(w, mode) => {
+            let entry = ui.widgets.get(*w)?;
+            let id = gallery::ContentId {
+                package: entry.manifest.widget.id.clone(),
+                mode: mode.clone(),
+            };
+            let (name, _) = gallery_paint::tree_content(ui, &id)?;
+            let label = gallery_paint::others_label(ui, &id)?;
+            Description {
+                container: Some(gallery_block(*w, mode.as_deref(), &name)),
+                ..Description::button(format!("{name}，{label}"), "列出或收起不符合搜尋的樣式")
             }
         }
         HitId::ShelfFoldAll => {
@@ -3483,7 +3498,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             left += 48.0;
         }
         for (mode, left) in [("cpu", 248.0), ("memory", 530.0)] {
-            let look = gallery::WidgetLook::of_mode(Some(mode));
+            let look = deskkit_common::widget_look::WidgetLook::of_mode(Some(mode));
             let mode = Some(mode.to_string());
             let mut at = |id: HitId, l: f32, t: f32, r: f32, b: f32| {
                 let id = zone(id, left + l, t - scroll, left + r, b - scroll);
@@ -3553,10 +3568,14 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 sample,
             }))
         };
-        let key =
-            gallery_paint::thumb_key(&ui, 0, medium, &gallery::WidgetLook::of_mode(Some("cpu")))
-                .expect("key");
-        ui.store_thumbnail(key.clone(), picture(true));
+        let key = gallery_paint::thumb_key(
+            &ui,
+            0,
+            medium,
+            &deskkit_common::widget_look::WidgetLook::of_mode(Some("cpu")),
+        )
+        .expect("key");
+        ui.store_thumbnail(&key, picture(true));
         refresh(&mut ui);
         assert_eq!(
             item(&ui, "g0:card:cpu:4x2").name,
@@ -3567,7 +3586,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             item(&ui, "g0:card:memory:4x2").name,
             "預覽：記憶體，中型 4×2"
         );
-        ui.store_thumbnail(key, picture(false));
+        ui.store_thumbnail(&key, picture(false));
         refresh(&mut ui);
         assert_eq!(item(&ui, "g0:card:cpu:4x2").name, "預覽：處理器，中型 4×2");
     }
@@ -3672,7 +3691,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             scrolled.hit_at(270.0, 100.0),
             Some(HitId::ShelfCard(
                 0,
-                gallery::WidgetLook::of_mode(Some("cpu")),
+                deskkit_common::widget_look::WidgetLook::of_mode(Some("cpu")),
                 WidgetSize::Medium4x2
             ))
         );

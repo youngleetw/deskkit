@@ -191,12 +191,30 @@ pub fn matching_contents(terms: &[String], package: &ShelfPackage<'_>) -> Vec<Op
     }
 }
 
-/// 名稱含有任何一個搜尋詞的樣式排到最前面，其餘維持原本的順序。
-pub fn hits_first<T>(terms: &[String], looks: &mut [T], name: impl Fn(&T) -> &str) {
-    looks.sort_by_key(|look| {
+/// 把一種內容的樣式分成符合搜尋的與其他的，各自維持原本的順序。
+///
+/// `own` 是內容、套件與類別的名稱：搜尋詞都在這些名稱裡時，要找的是內容本身，全部列出。
+/// 其餘的詞要出現在樣式名稱裡；沒有任何樣式符合時（例如只有說明符合）也全部列出。
+pub fn split_hits<T>(
+    terms: &[String],
+    own: &[&str],
+    looks: Vec<T>,
+    name: impl Fn(&T) -> &str,
+) -> (Vec<T>, Vec<T>) {
+    let own: Vec<String> = own.iter().map(|n| n.to_lowercase()).collect();
+    let wanted: Vec<&String> = terms
+        .iter()
+        .filter(|t| !own.iter().any(|n| n.contains(*t)))
+        .collect();
+    let (hits, others): (Vec<T>, Vec<T>) = looks.into_iter().partition(|look| {
         let name = name(look).to_lowercase();
-        !terms.iter().any(|t| name.contains(t))
+        wanted.iter().all(|t| name.contains(*t))
     });
+    if hits.is_empty() {
+        (others, hits)
+    } else {
+        (hits, others)
+    }
 }
 
 /// 套件是否列在展示架上：整併後改名的舊官方套件不列（桌面上的舊實例仍在「桌面中」）。
@@ -400,6 +418,8 @@ pub struct ShelfState {
     pub folds: HashMap<(String, ContentId), bool>,
     /// 側邊欄展開中的類別
     pub tree_open: HashSet<String>,
+    /// 搜尋時不符合的樣式也要列出來的內容；換了搜尋字詞就重新開始
+    pub every_look: Vec<ContentId>,
 }
 
 impl Default for ShelfState {
@@ -411,6 +431,7 @@ impl Default for ShelfState {
             size: WidgetSize::Medium4x2,
             folds: HashMap::new(),
             tree_open: HashSet::new(),
+            every_look: Vec::new(),
         }
     }
 }
@@ -1203,17 +1224,53 @@ mod tests {
     }
 
     #[test]
-    fn a_style_name_finds_every_content_that_offers_it_and_comes_first() {
+    fn a_style_name_finds_every_content_that_offers_it() {
         let rings = found("圓環");
         assert!(rings.len() >= 6, "{rings:?}");
         for (id, mode) in [("time", "countdown"), ("power", "multi-device")] {
             assert!(rings.contains(&(id.to_string(), Some(mode.to_string()))));
         }
-        let mut names = vec!["走勢", "圓環", "橫條", "圓環與走勢"];
-        hits_first(&query_terms("圓環"), &mut names, |n| n);
-        assert_eq!(names, ["圓環", "圓環與走勢", "走勢", "橫條"]);
-        hits_first(&[], &mut names, |n| n);
-        assert_eq!(names[0], "圓環", "沒有搜尋時順序不變");
+    }
+
+    #[test]
+    fn a_search_keeps_only_the_styles_it_names() {
+        let split = |query: &str, looks: &[&'static str]| {
+            let own = ["時鐘", "日期與時間"];
+            split_hits(&query_terms(query), &own, looks.to_vec(), |n| n)
+        };
+        let clocks = ["經典", "世界時鐘", "圓形時鐘"];
+        assert_eq!(
+            split("圓形", &clocks),
+            (vec!["圓形時鐘"], vec!["經典", "世界時鐘"])
+        );
+        // 內容自己的名稱、或沒有搜尋：全部列出，順序不變
+        assert_eq!(split("時鐘", &clocks), (clocks.to_vec(), vec![]));
+        assert_eq!(split("", &clocks), (clocks.to_vec(), vec![]));
+        // 內容名稱加樣式名稱：只列那個樣式
+        assert_eq!(split("時鐘 經典", &clocks).0, ["經典"]);
+        // 只有說明符合：全部列出
+        assert_eq!(split("現在", &clocks), (clocks.to_vec(), vec![]));
+    }
+
+    #[test]
+    fn every_official_style_is_listed_at_some_size() {
+        for manifest in officials() {
+            let modes = shelf_modes(&manifest);
+            let modes: Vec<Option<&str>> = if modes.is_empty() {
+                vec![None]
+            } else {
+                modes.iter().map(|(mode, _)| Some(mode.as_str())).collect()
+            };
+            for mode in modes {
+                for (look, name) in shelf_looks(&manifest, mode, None) {
+                    let listed = manifest.widget.sizes.iter().any(|size| {
+                        let looks = shelf_looks(&manifest, mode, Some(*size));
+                        looks.iter().any(|(known, _)| *known == look)
+                    });
+                    assert!(listed, "{} {mode:?}「{name}」", manifest.widget.id);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1519,7 +1576,7 @@ mod tests {
                     .flatten()
                     .zip(layout.groups.iter().flat_map(|g| &g.blocks))
                 {
-                    assert!(block.tiles.is_empty());
+                    assert_eq!(block.tiles, []);
                     if content.size.is_none() {
                         continue;
                     }
@@ -1703,7 +1760,7 @@ mod tests {
         let gone = cache.trim(3000, |k| keys[..3].contains(k));
         assert_eq!((gone.len(), cache.image_bytes()), (7, 1200));
         assert!(keys[..3].iter().all(|k| cache.contains(k)));
-        assert!(cache.trim(100, |k| keys[..3].contains(k)).is_empty());
+        assert_eq!(cache.trim(100, |k| keys[..3].contains(k)), []);
     }
 
     #[test]
