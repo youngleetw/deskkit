@@ -131,6 +131,9 @@ pub mod size_wire;
 /// 「更新速度」設定。
 pub mod update_rate;
 
+/// 播放位置的時間軸（宿主與小工具共用）。
+pub mod media_timeline;
+
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
@@ -2405,6 +2408,10 @@ pub struct MaskedTelemetryBatch {
     /// 媒體正在播放快照（需 `media.now_playing` 權限）
     #[serde(default)]
     pub media: Option<MediaSnapshot>,
+    /// 播放位置的時間軸（需 `media.now_playing` 權限）。只在宿主端有值：不經由 WIT 傳遞，
+    /// 而是以設定鍵 [`media_timeline::STATE_KEY`] 交給有宣告它的小工具
+    #[serde(default)]
+    pub media_timeline: Option<media_timeline::MediaTimeline>,
 }
 
 impl MaskedTelemetryBatch {
@@ -2478,6 +2485,9 @@ impl MaskedTelemetryBatch {
             } else {
                 None
             },
+            media_timeline: self
+                .media_timeline
+                .filter(|_| manifest.has_telemetry_permission("media.now_playing")),
         }
     }
 }
@@ -2930,6 +2940,10 @@ pub struct WidgetActionDecl {
     /// 純點擊也帶相同負載（點擊即設定）。
     #[serde(default)]
     pub drag: bool,
+    /// 與 `drag` 一起使用，放開才生效的拖曳（例如播放位置）：放開時的負載改為 `end:<rx>:<ry>`，
+    /// 拖曳中斷時為 `cancel`；純點擊是一次 `pos:` 加一次 `end:`，不再另外送一次
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drag_end: bool,
     /// 條件式顯示：僅當指定設定的值相符時，管理中心才列出這個動作（例如只屬於某個 `mode` 的動作）；
     /// 規則與 `[[config]].visible_when` 相同，不影響卡片上的點擊
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4078,9 +4092,11 @@ preferred_interval_ms = 1000
                 position_secs: 40,
                 duration_secs: 240,
             }),
+            media_timeline: Some(media_timeline::MediaTimeline::default()),
         };
 
         let masked = full.mask_for_manifest(&m);
+        assert!(masked.media_timeline.is_none());
         assert!(masked.cpu.is_some());
         assert!(masked.memory.is_some());
         assert!(masked.network.is_none());

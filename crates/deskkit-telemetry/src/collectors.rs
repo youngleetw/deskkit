@@ -924,7 +924,7 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 
     fn sample_media(&mut self, batch: &mut MaskedTelemetryBatch) {
-        batch.media = self.media.sample();
+        (batch.media, batch.media_timeline) = self.media.sample();
     }
 
     fn cpu_from_cores(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {

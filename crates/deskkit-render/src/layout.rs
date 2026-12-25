@@ -1000,7 +1000,7 @@ impl LayoutEngine {
                 color,
             } => {
                 let bar_height = if label.is_empty() && value_text.is_empty() {
-                    16.0_f32
+                    SLIM_SLIDER_DIP
                 } else {
                     30.0_f32
                 };
@@ -1299,15 +1299,19 @@ impl LayoutEngine {
                 ratio,
                 color,
             } => {
-                // Apple 風格滑桿：固定高度葉節點（保留旋鈕的垂直活動空間），寬度填滿容器
+                // Apple 風格滑桿：固定高度葉節點（保留旋鈕的垂直活動空間），寬度填滿容器。
+                // `padding` 是上下各讓出的高度：讓到 `SLIM_SLIDER_DIP` 時與純進度條同高，旋鈕也較小
+                let height = 2.0_f32
+                    .mul_add(-node.style.padding.max(0.0), SLIDER_DIP)
+                    .clamp(SLIM_SLIDER_DIP, SLIDER_DIP);
                 let style = Style {
                     size: Size {
                         width: if in_row { auto() } else { percent(1.0_f32) },
-                        height: length(28.0_f32),
+                        height: length(height),
                     },
                     min_size: Size {
                         width: length(48.0_f32),
-                        height: length(28.0_f32),
+                        height: length(height),
                     },
                     flex_shrink: 0.0,
                     ..Style::DEFAULT
@@ -1330,6 +1334,11 @@ impl LayoutEngine {
         }
     }
 }
+
+/// 滑桿的高度 (DIP)。
+const SLIDER_DIP: f32 = 28.0;
+/// 純進度條與矮滑桿的高度 (DIP)：兩者可以互換而不移動其他內容。
+pub(crate) const SLIM_SLIDER_DIP: f32 = 16.0;
 
 /// 照片不佔版面空間：以絕對位置鋪在其他內容後面。
 fn photo_style(area: crate::photo::PhotoArea) -> Style {

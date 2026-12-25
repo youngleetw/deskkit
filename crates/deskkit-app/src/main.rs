@@ -21,6 +21,7 @@ mod callback_timing;
 mod card_bench;
 mod card_check;
 mod card_dialogs;
+mod card_drag;
 mod card_menu;
 mod card_replay;
 mod crash_recovery;
@@ -282,9 +283,9 @@ struct ActiveWidget {
     last_painted_font: Option<String>,
     /// Smart Stack 的桌面互動狀態（`FP-31`）
     stack: StackUi,
-    /// 卡片內拖曳區域（manifest `drag` 動作 × 對應 Button 原語）：（action id, x, y, 寬, 高，客戶區 DIP）；
+    /// 卡片內拖曳區域（manifest 的每個 `drag` 動作一塊）；
     /// 索引與注入視窗的拖曳區域清單一一對應，供拖曳取樣對應回 action id
-    drag_zones: Vec<(String, f32, f32, f32, f32)>,
+    drag_zones: Vec<card_drag::DragZone>,
 }
 
 /// 讀取一個實例的設定（`instance_key` 為實例鍵；第一個實例即套件 ID）。
@@ -443,32 +444,6 @@ fn mirrored_setting_for<'a>(manifest: &'a WidgetManifest, action_id: &str) -> Op
         .find(|a| a.id == action_id)
         .map(|a| a.mirrors_setting.trim())
         .filter(|key| !key.is_empty())
-}
-
-/// 點擊的動作是否為 manifest 宣告 `drag = true` 的卡片內拖曳動作。
-fn is_drag_action(manifest: &WidgetManifest, action_id: &str) -> bool {
-    manifest.actions.iter().any(|a| a.drag && a.id == action_id)
-}
-
-/// 收集卡片內拖曳區域：manifest 中宣告 `drag` 的動作對應的 Button／Slider 原語矩形（依宣告順序，
-/// 沒有對應原語的動作略過）。回傳（action id, x, y, 寬, 高，客戶區 DIP）。
-fn collect_drag_zones(
-    manifest: &WidgetManifest,
-    prims: &[DrawPrimitive],
-) -> Vec<(String, f32, f32, f32, f32)> {
-    let mut zones = Vec::new();
-    for decl in manifest.actions.iter().filter(|a| a.drag) {
-        if let Some(prim) = prims.iter().rev().find(|p| {
-            matches!(
-                &p.kind,
-                PrimitiveKind::Button { action_id, .. } | PrimitiveKind::Slider { action_id, .. }
-                    if action_id == &decl.id
-            )
-        }) {
-            zones.push((decl.id.clone(), prim.x, prim.y, prim.width, prim.height));
-        }
-    }
-    zones
 }
 
 /// 管理中心寫回新設定後：值真的改變的鍵已重新套用到小工具，不再標示「卡片上已切換過」。
@@ -6270,38 +6245,43 @@ fn step_desktop_widgets_frame(
         // 卡片內拖曳（manifest `drag = true` 動作）：把 Button 區域注入視窗，按壓落在區域內時
         // 視窗轉為卡片內拖曳模式（不移動視窗）；拖曳取樣與放開最終位置持續派發給小工具
         if w.pkg.manifest.actions.iter().any(|a| a.drag) {
-            let zones = collect_drag_zones(&w.pkg.manifest, &w.last_primitives);
-            let rects: Vec<(f32, f32, f32, f32)> = zones
-                .iter()
-                .map(|(_, x, y, zw, zh)| (*x, *y, *zw, *zh))
-                .collect();
+            let zones = card_drag::zones(&w.pkg.manifest, &w.last_primitives);
+            let rects: Vec<(f32, f32, f32, f32)> =
+                zones.iter().map(card_drag::DragZone::hit).collect();
             w.drag_zones = zones;
             w.window.update_drag_zones(&rects);
         }
         let mut drag_dispatched = false;
         let mut drag_dirty = false;
-        for sample in [w.window.take_drag_sample(), w.window.take_drag_release()] {
-            let Some((zone_idx, x, y)) = sample else {
+        let mut drag_ended = false;
+        let steps = [
+            w.window
+                .take_drag_sample()
+                .map(|(zone, x, y)| (zone, card_drag::DragStep::Move(x, y))),
+            w.window
+                .take_drag_release()
+                .map(|(zone, x, y)| (zone, card_drag::DragStep::End(x, y))),
+            w.window
+                .take_drag_cancel()
+                .map(|zone| (zone, card_drag::DragStep::Cancel)),
+        ];
+        for (zone, step) in steps.into_iter().flatten() {
+            let Some(zone) = w.drag_zones.get(zone) else {
                 continue;
             };
-            let Some((action_id, zx, zy, zw, zh)) = w.drag_zones.get(zone_idx) else {
+            let ends = card_drag::ends(&w.pkg.manifest, &zone.action_id);
+            let Some(payload) = zone.payload(step, ends) else {
                 continue;
             };
-            let rx = if *zw > 0.0 {
-                ((x - *zx) / *zw).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let ry = if *zh > 0.0 {
-                ((y - *zy) / *zh).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let payload = format!("pos:{rx:.4}:{ry:.4}");
-            if let Ok((dirty, _)) = w.sandbox.on_action(action_id, Some(&payload)) {
+            drag_ended |= ends && !matches!(step, card_drag::DragStep::Move(..));
+            if let Ok((dirty, _)) = w.sandbox.on_action(&zone.action_id, Some(&payload)) {
                 drag_dirty |= dirty;
                 drag_dispatched = true;
             }
+        }
+        if drag_ended {
+            // 放開後小工具可能要在自己的時間收尾（例如等播放器跳過去）
+            w.next_wakeup_due_ms = 0;
         }
         if drag_dispatched {
             if drag_dirty {
@@ -6328,7 +6308,10 @@ fn step_desktop_widgets_frame(
             // 點堆疊的頁碼圓點（卡片外側）：直接跳到那一個（沒有滾輪的裝置也能切換）
             if let Some(member) = stack_dot_click(w, cx, cy) {
                 w.stack.request = Some(StackRequest::ShowAvailable(member));
-            } else if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy) {
+            } else if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy)
+                // 放開才生效的拖曳：這次點擊已由上方的拖曳通道送完
+                .filter(|id| !card_drag::ends(&w.pkg.manifest, id))
+            {
                 // `retry_widget` 是宿主保留的 action ID（熔斷隔離卡片的「重新啟用」按鈕，
                 // 見 `deskkit-runtime` 的 `fallback_error_card`）：斷路器開啟時由宿主直接重設，
                 // 不送進小工具；小工具實作應避免使用相同 ID。
@@ -6339,22 +6322,11 @@ fn step_desktop_widgets_frame(
                 } else {
                     // 卡片內拖曳動作：純點擊也帶位置比例負載（點擊即設定）；拖曳取樣與放開
                     // 由上方的拖曳通道派發（同幀抵達時負載相同，小工具端應為冪等）
-                    let payload = if is_drag_action(&w.pkg.manifest, action_id) {
-                        w.drag_zones.iter().find(|(id, ..)| id == action_id).map(
-                            |(_, zx, zy, zw, zh)| {
-                                let rx = if *zw > 0.0 {
-                                    ((cx - *zx) / *zw).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                let ry = if *zh > 0.0 {
-                                    ((cy - *zy) / *zh).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                format!("pos:{rx:.4}:{ry:.4}")
-                            },
-                        )
+                    let payload = if card_drag::is_drag_action(&w.pkg.manifest, action_id) {
+                        w.drag_zones
+                            .iter()
+                            .find(|zone| zone.action_id == action_id)
+                            .and_then(|zone| zone.position("pos", cx, cy))
                     } else {
                         None
                     };
@@ -6408,6 +6380,10 @@ fn step_desktop_widgets_frame(
                 .is_ok_and(|(dirty, _)| dirty)
             {
                 w.dirty = true;
+            }
+            // 遙測裡開始播放的媒體不等到原本預約的時間才往前走
+            if let Some(at) = w.sandbox.take_next_wakeup_ms() {
+                w.next_wakeup_due_ms = w.next_wakeup_due_ms.min(next_wakeup_due(ts, Some(at)));
             }
         }
         // 定點喚醒：只在小工具預約的時間（預設為下一個整秒）才跨越 WASM 邊界
@@ -7307,6 +7283,12 @@ fn execute_host_actions(
                         // `audio.volume` 遙測通道本身就有 250ms 週期。若每個拖曳取樣（約 60Hz）
                         // 都使所有通道間隔失效，PDH 差分類別的 CPU 用量會呈現 ~16ms 視窗的雜訊，
                         // 且所有效能分析小工具都會隨拖曳同步閃動。
+                        continue;
+                    }
+                    if let Some(position_ms) =
+                        deskkit_common::media_timeline::parse_seek(action_path)
+                    {
+                        send_media_command(MediaControlCommand::Seek { position_ms });
                         continue;
                     }
                     match action_path.trim() {
@@ -10865,6 +10847,7 @@ fn feed_preview_samples(
             position_secs: 98,
             duration_secs: 243,
         });
+        sample_batch.media_timeline = Some(thumbnails::demo_timeline(98, 243, now_ms));
     }
     push_demo_states(sandbox, pkg, now_ms, live_devices);
     feed_telemetry_series(

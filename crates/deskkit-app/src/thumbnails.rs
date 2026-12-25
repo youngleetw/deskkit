@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
+use deskkit_common::media_timeline::{MediaTimeline, NORMAL_RATE};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
 use deskkit_common::{
@@ -156,6 +157,19 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
             position_secs: 98,
             duration_secs: 243,
         }),
+        media_timeline: Some(demo_timeline(98, 243, now_ms)),
+    }
+}
+
+/// 示意的播放位置：`now_ms` 當時在第 `position_secs` 秒，正在播放而且可以改變位置。
+#[must_use]
+pub fn demo_timeline(position_secs: u32, length_secs: u32, now_ms: u64) -> MediaTimeline {
+    MediaTimeline {
+        position_ms: u64::from(position_secs) * 1_000,
+        at_ms: now_ms,
+        rate_permille: NORMAL_RATE,
+        length_ms: u64::from(length_secs) * 1_000,
+        can_seek: true,
     }
 }
 
@@ -522,6 +536,7 @@ fn lacks_data(id: &str, config: &BTreeMap<String, String>, empty: bool) -> bool 
         telemetry.battery = None;
         telemetry.wireless_devices = None;
         telemetry.media = None;
+        telemetry.media_timeline = None;
     }
     let mode = config.get(MODE_CONFIG_KEY).map_or("", String::as_str);
     let readings = crate::sample_previews::Readings {

@@ -869,6 +869,11 @@ impl LiveInstance {
                 self.epoch += 1;
             }
         }
+        if let Some(at) = self.sandbox.take_next_wakeup_ms() {
+            self.wake_due_ms = self
+                .wake_due_ms
+                .min(crate::next_wakeup_due(now_ms, Some(at)));
+        }
         let due = crate::policy::wakeup_is_due(now_ms, self.wake_due_ms);
         if pkg.manifest.refresh.mode == RefreshMode::OnWakeup && due {
             let _ = self.sandbox.take_next_wakeup_ms();

@@ -96,8 +96,8 @@ impl TelemetryChannel {
     /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
     ///
     /// 500 ms 以下的頻道跟著使用者選的更新速度（[`crate::pace`]）；GPU 與記憶體細項最快每秒一次。
-    /// 處理序排行每 2 秒（列舉最貴）；播放中的媒體改變時 Windows 會通知並立即讀取，每 2 秒一次只用來更新
-    /// 播放進度，並補上沒有通知的播放器。節拍都落在整秒或半秒，2 秒在每一種更新速度都剛好對齊。
+    /// 處理序排行每 2 秒（列舉最貴）；播放中的媒體改變時 Windows 會通知並立即讀取，每 2 秒一次只用來
+    /// 補上沒有通知的播放器（兩次之間的播放位置由時間軸推算）。節拍都落在整秒或半秒，2 秒在每一種更新速度都剛好對齊。
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
@@ -163,6 +163,10 @@ impl ChannelSet {
         );
         keep(&mut batch.gpu, has(TelemetryChannel::GpuEngine));
         keep(&mut batch.media, has(TelemetryChannel::MediaNowPlaying));
+        keep(
+            &mut batch.media_timeline,
+            has(TelemetryChannel::MediaNowPlaying),
+        );
         let perf = performance;
         keep(&mut perf.cpu_cores, has(TelemetryChannel::CpuCores));
         keep(&mut perf.processes, has(TelemetryChannel::ProcessTop));
@@ -878,6 +882,7 @@ preferred_interval_ms = 1000
         ]);
         hub.tick(1_000);
         hub.latest.media = Some(deskkit_common::MediaSnapshot::default());
+        hub.latest.media_timeline = Some(deskkit_common::media_timeline::MediaTimeline::default());
         hub.latest_performance.disk_io = Some(deskkit_common::DiskIoSnapshot::default());
         assert!(hub.latest().network.is_some() && hub.latest().battery.is_some());
 
@@ -885,6 +890,7 @@ preferred_interval_ms = 1000
         assert!(hub.latest().memory.is_some());
         assert_eq!(hub.latest().network, None);
         assert_eq!(hub.latest().media, None);
+        assert_eq!(hub.latest().media_timeline, None);
         assert!(hub.latest_performance().is_empty());
         assert!(hub.latest().battery.is_some(), "背景仍要的電量");
         // 所有卡片都關掉這個設定

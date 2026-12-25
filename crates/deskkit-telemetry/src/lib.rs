@@ -5,6 +5,7 @@
 pub mod audio_mixer;
 pub mod collectors;
 pub mod hub;
+mod media_clock;
 pub mod media_smtc;
 mod media_watch;
 pub mod pace;

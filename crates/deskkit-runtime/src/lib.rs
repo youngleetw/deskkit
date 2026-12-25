@@ -727,6 +727,7 @@ preferred_interval_ms = 1000
             wireless_devices: None,
             gpu: None,
             media: None,
+            media_timeline: None,
         };
 
         let (dirty, tel_metrics) = widget.on_telemetry(&full_batch).expect("telemetry ok");

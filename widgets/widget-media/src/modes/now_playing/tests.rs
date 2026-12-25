@@ -469,3 +469,6 @@ fn slim_cards_keep_their_controls() {
         }
     }
 }
+
+#[path = "playhead_tests.rs"]
+mod playhead;
