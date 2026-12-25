@@ -58,6 +58,22 @@ impl PauseFlags {
     }
 }
 
+/// 跟著 Windows 省電模式（`SC-20`）：採集降為每 3 秒、不播裝飾動畫。與桌面上有哪些卡片無關。
+pub fn follow_battery_saver(worker: &TelemetryWorker, on: bool) {
+    if worker.power_saver_mode() != on {
+        tracing::info!(on, "Windows 省電模式");
+    }
+    worker.set_power_saver_mode(on);
+    update_plain_motion(worker);
+}
+
+/// 省電模式或遠端桌面中不播裝飾動畫。
+pub fn update_plain_motion(worker: &TelemetryWorker) {
+    deskkit_common::system_prefs::set_plain_motion(
+        worker.power_saver_mode() || deskkit_desktop::is_remote_session(),
+    );
+}
+
 /// 指令要對小工具與遙測做的事（純邏輯結果，便於測試）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleEffect {
@@ -187,6 +203,22 @@ mod tests {
             assert_eq!(cmd.and_then(quit_source), None);
         }
         assert_eq!(quit_source(TrayCommand::OpenManager), None);
+    }
+
+    #[test]
+    fn battery_saver_does_not_depend_on_which_cards_are_shown() {
+        use deskkit_telemetry::{TelemetryChannel, TelemetryWorkerConfig};
+        let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
+            channels: vec![TelemetryChannel::BatteryStatus],
+            ..TelemetryWorkerConfig::default()
+        });
+        follow_battery_saver(&worker, true);
+        assert!(worker.power_saver_mode());
+        // 省電中移除最後一張電量卡片，之後才關閉省電模式：不會一直停在每 3 秒
+        worker.set_channels(Vec::new());
+        assert!(worker.power_saver_mode());
+        follow_battery_saver(&worker, false);
+        assert!(!worker.power_saver_mode());
     }
 
     #[test]

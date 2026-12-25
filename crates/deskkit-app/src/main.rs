@@ -2653,13 +2653,16 @@ fn spawn_telemetry_worker_for_widgets(
     rate: UpdateRate,
     wireless: WirelessPolicy,
 ) -> TelemetryWorker {
-    TelemetryWorker::spawn(TelemetryWorkerConfig {
+    let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
         rate,
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
         wireless,
-    })
+    });
+    // 之後改變時由系統匣視窗收到的通知告知，不靠桌面上有沒有電量卡片
+    host_lifecycle::follow_battery_saver(&worker, deskkit_desktop::is_battery_saver_on());
+    worker
 }
 
 /// 小工具增刪後就地調整遙測頻道與通知視窗（`FP-14`：不重建執行緒、不 `join`、不推空快照）。
@@ -6018,13 +6021,7 @@ fn step_desktop_widgets_frame(
 
     let (batch, fresh) = if let Some((snap, fresh)) = worker.take_snapshot(*last_telemetry_ts) {
         *last_telemetry_ts = snap.timestamp_ms;
-        if let Some(ref bat) = snap.battery {
-            worker.set_power_saver_mode(bat.battery_saver);
-        }
-        deskkit_common::system_prefs::set_plain_motion(
-            snap.battery.as_ref().is_some_and(|b| b.battery_saver)
-                || deskkit_desktop::is_remote_session(),
-        );
+        host_lifecycle::update_plain_motion(worker);
         device_options::settle(widgets, &snap, configs_dir, false);
         (Some(snap), fresh)
     } else {
@@ -7497,10 +7494,6 @@ fn run_live_benchmark(
         }
         let batch = if got_telemetry {
             let snap = worker.latest_snapshot();
-            // SC-20：若偵測到 Windows 省電模式啟用，自動切換背景遙測至 3 倍降頻模式
-            if let Some(ref bat) = snap.battery {
-                worker.set_power_saver_mode(bat.battery_saver);
-            }
             Some(snap)
         } else {
             None

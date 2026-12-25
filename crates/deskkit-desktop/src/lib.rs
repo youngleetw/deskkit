@@ -22,6 +22,7 @@ pub mod layout_store;
 pub mod monitors;
 pub mod occlusion;
 pub(crate) mod popup_menu;
+pub mod power_notice;
 pub mod runtime_loop;
 pub mod scene_store;
 pub mod single_instance;
@@ -89,6 +90,7 @@ pub use occlusion::{
     ForegroundCover, MonitorId, PauseReason, foreground_cover, is_desktop_foreground,
     is_monitor_covered_by_fullscreen, monitor_id_for_window, query_fullscreen_pause_state,
 };
+pub use power_notice::is_battery_saver_on;
 pub use runtime_loop::{
     ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, foreground_event_count,
     pump_pending_messages, register_ui_thread, spawn_waking_relay, ui_vsync_count, ui_wait_counts,

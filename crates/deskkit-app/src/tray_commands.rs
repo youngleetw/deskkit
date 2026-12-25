@@ -155,6 +155,9 @@ pub(super) fn apply_desk_command(
                 },
             );
         }
+        TrayCommand::BatterySaverChanged(on) => {
+            host_lifecycle::follow_battery_saver(t.worker, on);
+        }
         TrayCommand::SwitchScene(index) => t.scenes.request_switch_index(usize::from(index)),
         TrayCommand::SaveSceneFromDesktop => t.dialogs.ask_scene_name(
             t.scenes.default_new_name(),
