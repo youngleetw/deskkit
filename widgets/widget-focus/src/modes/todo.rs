@@ -336,6 +336,28 @@ impl Default for TodoMode {
 }
 
 impl TodoMode {
+    /// 清除已完成項目。整理清單，不是取消完成：每天的紀錄保留，只忘記項目與日期的對應。
+    fn clear_done(&mut self) -> bool {
+        let cleared: Vec<(bool, String)> = self
+            .items
+            .iter()
+            .filter(|it| it.done)
+            .map(|it| (it.cloud.is_some(), it.key()))
+            .collect();
+        if cleared.is_empty() {
+            return false;
+        }
+        self.items.retain(|it| !it.done);
+        // 雲端項目下次同步會再出現，仍要認得
+        for (_, key) in cleared.iter().filter(|(cloud, _)| !cloud) {
+            let _ = self.take_counted(key);
+        }
+        self.save_counted();
+        self.refused = None;
+        self.persist();
+        true
+    }
+
     /// 序列化為簡潔純文字清單（`[x] ...` / `[ ] ...`，有到期日的接 ` {due:2026-12-25}`）供宿主 KV 與佈局檔原子持久化；
     /// 只含本機項目（雲端項目由 `todo_state` 同步維護，不寫入筆記）。
     #[must_use]
@@ -1135,25 +1157,7 @@ impl Widget for TodoMode {
             return true;
         }
         if action_id == "clear_done" {
-            // 整理清單，不是取消完成：每天的紀錄保留，只忘記項目與日期的對應
-            let cleared: Vec<(bool, String)> = self
-                .items
-                .iter()
-                .filter(|it| it.done)
-                .map(|it| (it.cloud.is_some(), it.key()))
-                .collect();
-            if !cleared.is_empty() {
-                self.items.retain(|it| !it.done);
-                // 雲端項目下次同步會再出現，仍要認得
-                for (_, key) in cleared.iter().filter(|(cloud, _)| !cloud) {
-                    let _ = self.take_counted(key);
-                }
-                self.save_counted();
-                self.refused = None;
-                self.persist();
-                return true;
-            }
-            return false;
+            return self.clear_done();
         }
         if let Some(idx_str) = action_id.strip_prefix("toggle:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
