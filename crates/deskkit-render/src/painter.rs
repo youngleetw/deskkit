@@ -65,7 +65,9 @@ use crate::theme::ThemePalette;
 use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
-use ink_looks::{BlockLooks, GAUGE_LABEL_BAND, InkMemory, block_looks, caption_rect};
+use ink_looks::{
+    BlockLooks, GAUGE_LABEL_BAND, InkMemory, block_looks, caption_rect, heavier_for, quiet_type,
+};
 
 mod bench_surface;
 mod control_paint;
@@ -2007,6 +2009,9 @@ unsafe fn draw_part(
                             palette = photo_paint::hover_palette(&palette, shown);
                         }
                     }
+                    if blocks.is_some() {
+                        resources.heavier.set(heavier_for(&palette, packet));
+                    }
                     draw_primitive(
                         target,
                         gpu,
@@ -2198,6 +2203,7 @@ unsafe fn draw_primitive(
                 // `col` 給今日圓形徽章、行程色條等圖形；文字一律用 `text_col`（淺色卡面壓暗的語意色）
                 let col = palette.resolve_semantic(*color);
                 let text_col = palette.resolve_text_semantic(*color);
+                let (weight, tabular_nums) = quiet_type(palette, content, *weight, *tabular_nums);
                 let glyph = palette.status_ink(*color).map(|ink| ink.glyph);
                 resources.glyph.set(glyph.filter(|g| *g != text_col));
                 if let Some(badge_text) = content.strip_prefix("[today]").map(str::trim) {
@@ -2224,7 +2230,7 @@ unsafe fn draw_primitive(
                         badge_text,
                         *size,
                         600,
-                        *tabular_nums,
+                        tabular_nums,
                         false,
                         D2D_RECT_F {
                             left: primitive.x,
@@ -2259,8 +2265,8 @@ unsafe fn draw_primitive(
                         resources,
                         dotted_text,
                         *size,
-                        *weight,
-                        *tabular_nums,
+                        weight,
+                        tabular_nums,
                         *ellipsis,
                         D2D_RECT_F {
                             left: primitive.x,
@@ -2291,8 +2297,8 @@ unsafe fn draw_primitive(
                         resources,
                         centered_text,
                         *size,
-                        *weight,
-                        *tabular_nums,
+                        weight,
+                        tabular_nums,
                         *ellipsis,
                         D2D_RECT_F {
                             left: primitive.x,
@@ -2332,8 +2338,8 @@ unsafe fn draw_primitive(
                             resources,
                             text_part,
                             *size,
-                            *weight,
-                            *tabular_nums,
+                            weight,
+                            tabular_nums,
                             *ellipsis,
                             D2D_RECT_F {
                                 left: left_x,
