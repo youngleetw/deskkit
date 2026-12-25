@@ -8,6 +8,9 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::time::Instant;
 
 use deskkit_common::widget_look::WidgetLook;
@@ -598,6 +601,16 @@ pub fn tree_rows(ui: &ManagerUiState) -> Vec<SidebarRow> {
 
 /// 側邊欄一種內容的名稱與目前尺寸的樣式數；已移除時為 `None`。
 pub fn tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usize)> {
+    let known = with_cache(ui, |cache| cache.tree.get(id).cloned());
+    if known.is_some() {
+        return known;
+    }
+    let found = find_tree_content(ui, id)?;
+    with_cache(ui, |cache| cache.tree.insert(id.clone(), found.clone()));
+    Some(found)
+}
+
+fn find_tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usize)> {
     let entry = ui
         .gallery_order
         .iter()
@@ -670,7 +683,66 @@ fn package_contents(ui: &ManagerUiState, w: usize) -> Vec<ShelfContent> {
 }
 
 /// 展示架要列出的內容：符合選中的類別或內容（搜尋時為全部），依類別分組，同一類依套件名稱與模式順序。
-pub fn shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
+///
+/// 每一格與每一列的朗讀都會用到：條件沒有改變時沿用同一份（見 [`ShelfCache`]）。
+pub fn shelf_groups(ui: &ManagerUiState) -> Rc<Vec<ShelfGroup>> {
+    if let Some(groups) = with_cache(ui, |cache| cache.groups.clone()) {
+        return groups;
+    }
+    let groups = Rc::new(find_shelf_groups(ui));
+    with_cache(ui, |cache| cache.groups = Some(Rc::clone(&groups)));
+    groups
+}
+
+/// 算好的清單：搜尋、類別、內容、尺寸或套件改變時才重算；捲動與展開都沿用。
+#[derive(Debug, Default)]
+pub struct ShelfCache {
+    /// 算這一份時的條件（見 [`shelf_signature`]）
+    key: u64,
+    groups: Option<Rc<Vec<ShelfGroup>>>,
+    /// 側邊欄每種內容的名稱與樣式數
+    tree: HashMap<ContentId, (String, usize)>,
+}
+
+/// 會改變清單的每一項條件。
+fn shelf_signature(ui: &ManagerUiState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (
+        &ui.gallery_query,
+        &ui.shelf.category,
+        &ui.shelf.content,
+        ui.shelf.size,
+    )
+        .hash(&mut hasher);
+    for category in &ui.custom_categories {
+        (&category.id, &category.name).hash(&mut hasher);
+    }
+    for &w in &ui.gallery_order {
+        if let Some(entry) = ui.widgets.get(w) {
+            let widget = &entry.manifest.widget;
+            (
+                (w, &widget.id, &widget.name, &widget.version),
+                (&entry.content_tag, &entry.category_id, entry.load_failed),
+            )
+                .hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn with_cache<T>(ui: &ManagerUiState, body: impl FnOnce(&mut ShelfCache) -> T) -> T {
+    let key = shelf_signature(ui);
+    let mut cache = ui.shelf_cache.borrow_mut();
+    if cache.key != key {
+        *cache = ShelfCache {
+            key,
+            ..ShelfCache::default()
+        };
+    }
+    body(&mut cache)
+}
+
+fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
     let active = active_shelf_category(ui).id;
     let chosen = chosen_content(ui);
     shelf_category_rows(ui)

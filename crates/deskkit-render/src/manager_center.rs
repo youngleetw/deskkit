@@ -1777,6 +1777,8 @@ struct ManagerUiState {
     sidebar_page: Option<(String, bool)>,
     /// 上次繪製的展示架清單：沒有捲動時離可視上緣的距離與寬度（換尺寸時據此保留捲動位置）
     shelf_view: Option<(f32, f32)>,
+    /// 展示架算好的清單
+    shelf_cache: RefCell<gallery_paint::ShelfCache>,
     /// 展示架的類別、尺寸與打開中的內容
     shelf: gallery::ShelfState,
     /// 目前開啟套件資訊 Popover 的小工具索引（`None` = 未開啟）
@@ -2102,6 +2104,7 @@ impl ManagerUiState {
             sidebar_view: gallery::SidebarView::default(),
             sidebar_page: None,
             shelf_view: None,
+            shelf_cache: RefCell::default(),
             shelf: gallery::ShelfState {
                 size: input.shelf_size.unwrap_or(WidgetSize::Medium4x2),
                 ..gallery::ShelfState::default()

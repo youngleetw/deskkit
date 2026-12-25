@@ -1538,9 +1538,9 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let mut ui = shelf_ui();
         let shown = |ui: &super::super::ManagerUiState| -> Vec<Option<String>> {
             gallery_paint::shelf_groups(ui)
-                .into_iter()
-                .flat_map(|group| group.contents)
-                .map(|content| content.id.mode)
+                .iter()
+                .flat_map(|group| &group.contents)
+                .map(|content| content.id.mode.clone())
                 .collect()
         };
         let both = [Some("cpu".to_string()), Some("memory".to_string())];
@@ -1658,6 +1658,34 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 assert_eq!(cards(rt), 0);
             },
         );
+    }
+
+    #[test]
+    fn the_list_is_built_once_until_a_filter_or_size_changes() {
+        let mut ui = shelf_ui();
+        let first = gallery_paint::shelf_groups(&ui);
+        let same = |ui: &super::super::ManagerUiState| {
+            std::rc::Rc::ptr_eq(&first, &gallery_paint::shelf_groups(ui))
+        };
+        let id = first[0].contents[0].id.clone();
+        gallery_paint::toggle_fold(&mut ui, &id);
+        ui.content_scroll = SpringVal::new(40.0);
+        assert!(gallery_paint::is_unfolded(&ui, &id) && same(&ui));
+        // 每一項條件改變都會重算
+        let changes: [fn(&mut super::super::ManagerUiState); 5] = [
+            |ui| ui.gallery_query = "記憶體".to_string(),
+            |ui| ui.shelf.category = "system".to_string(),
+            |ui| ui.shelf.size = deskkit_common::WidgetSize::Small2x2,
+            |ui| ui.widgets[0].load_failed = true,
+            |ui| ui.widgets[0].content_tag = "2".to_string(),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut ui = shelf_ui();
+            let before = gallery_paint::shelf_groups(&ui);
+            change(&mut ui);
+            let after = gallery_paint::shelf_groups(&ui);
+            assert!(!std::rc::Rc::ptr_eq(&before, &after), "{i}");
+        }
     }
 
     #[test]
