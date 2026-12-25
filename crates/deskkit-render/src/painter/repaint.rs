@@ -24,7 +24,7 @@ use super::{
 use crate::device::SharedGpuDevice;
 use crate::glass::TextShadow;
 use crate::layout::{DrawPrimitive, PrimitiveKind};
-use crate::photo::PhotoSet;
+use crate::photo::{PhotoImage, PhotoSet};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket, StackIndicator, TileImages};
 
@@ -92,6 +92,7 @@ impl Scene {
             font_family,
             tile_images: _,
             photos: _,
+            cover: _,
             card_hover,
         } = packet;
         Self {
@@ -133,6 +134,7 @@ pub(super) struct Frame {
     buttons: Vec<ButtonVisualState>,
     tiles: Shared<TileImages>,
     photos: Shared<PhotoSet>,
+    cover: Shared<PhotoImage>,
 }
 
 /// 宿主提供的一份圖片；同一份才算相同。只記得是哪一份，不讓換掉的圖片留在記憶體裡。
@@ -178,6 +180,7 @@ impl Frame {
             buttons,
             tiles: Shared::new(packet.tile_images.as_ref()),
             photos: Shared::new(packet.photos.as_ref()),
+            cover: Shared::new(packet.cover.as_ref()),
         }
     }
 
@@ -250,7 +253,8 @@ impl Painted {
 
     fn change(&self, frame: &Frame, primitives: &[DrawPrimitive], look: &FrameLook) -> Change {
         // 照片畫在內容底下，日期的字色也看照片：有任何不同就整張重畫
-        let photos = self.frame.photos != frame.photos;
+        // 換了封面也很少發生，一併處理
+        let photos = self.frame.photos != frame.photos || self.frame.cover != frame.cover;
         if photos
             || self.frame.scene != frame.scene
             || !self.look.same_surface(look, &self.frame, frame)

@@ -1276,10 +1276,11 @@ impl LayoutEngine {
                 } else {
                     48.0_f32
                 });
+                let (width, height) = crate::live_art::box_of(asset_id).unwrap_or((dim, dim));
                 let style = Style {
                     size: Size {
-                        width: length(dim),
-                        height: length(dim),
+                        width: length(width),
+                        height: length(height),
                     },
                     flex_shrink: 0.0,
                     ..Style::DEFAULT
