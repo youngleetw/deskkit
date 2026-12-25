@@ -662,8 +662,6 @@ mod tests {
             ratio: value as f32 / 100.0,
             value_text: format!("{value}%"),
             color: SemanticColor::Accent,
-            value_font_size: None,
-            stroke_width: None,
         };
         UiNode::HStack {
             gap: 8.0,
