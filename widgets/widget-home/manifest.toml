@@ -9,7 +9,7 @@ default_size = "medium_4x2"
 description = "看家裡的燈、插座與電器，點一下就能開關或換場景"
 author = "DeskKit Official"
 accent_color = "#F59E0B"
-category = "life"
+category = "power"
 family = "home"
 variant = "home"
 

@@ -79,6 +79,14 @@ pub const FAMILIES: &[WidgetFamily] = &[
         official: true,
     },
     WidgetFamily {
+        id: "home",
+        name: "家庭",
+        category_id: "power",
+        package_id: "com.deskkit.home",
+        aliases: &["智慧家庭", "家電"],
+        official: true,
+    },
+    WidgetFamily {
         id: "date-time",
         name: "日期與時間",
         category_id: "time",
@@ -132,14 +140,6 @@ pub const FAMILIES: &[WidgetFamily] = &[
         category_id: "life",
         package_id: "com.deskkit.album",
         aliases: &["照片", "相片"],
-        official: true,
-    },
-    WidgetFamily {
-        id: "home",
-        name: "家庭",
-        category_id: "life",
-        package_id: "com.deskkit.home",
-        aliases: &["智慧家庭", "家電"],
         official: true,
     },
     WidgetFamily {

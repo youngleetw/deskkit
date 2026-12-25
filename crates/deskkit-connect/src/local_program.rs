@@ -324,17 +324,20 @@ mod tests {
         let dir = temp("slow");
         std::fs::write(
             dir.join("child.cmd"),
-            "@echo x>started.txt\r\n@ping -n 4 127.0.0.1 >nul\r\n@echo x>late.txt\r\n",
+            "@for /l %%i in (1,1,40) do @(echo x>>ticks.txt& ping -n 2 127.0.0.1 >nul)\r\n",
         )
         .expect("child");
         let started = Instant::now();
         let text = "@start /b cmd /d /c .\\child.cmd\r\n@ping -n 30 127.0.0.1 >nul\r\n";
-        let result = script(&dir, text, Duration::from_millis(1500));
+        let result = script(&dir, text, Duration::from_secs(6));
         assert_eq!(result.err(), Some(RunFault::TimedOut));
-        assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(dir.join("started.txt").exists(), "子程式有啟動");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // 子程式每秒寫一次；結束之後檔案不再變長
+        let written = || std::fs::metadata(dir.join("ticks.txt")).map_or(0, |file| file.len());
+        let ended = written();
+        assert!(ended > 0, "子程式有啟動");
         std::thread::sleep(Duration::from_secs(4));
-        assert!(!dir.join("late.txt").exists(), "子程式也結束了");
+        assert_eq!(written(), ended, "子程式也結束了");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
