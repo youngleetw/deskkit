@@ -24,6 +24,8 @@ mod card_dialogs;
 mod card_drag;
 mod card_menu;
 // 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
+#[cfg(test)]
+mod busy_pc_tests;
 #[allow(
     clippy::too_many_lines,
     clippy::many_single_char_names,
@@ -32,6 +34,7 @@ mod card_menu;
     clippy::ptr_arg
 )]
 mod card_replay;
+mod content_fault;
 mod crash_recovery;
 mod desktop_toast;
 mod device_options;
@@ -257,6 +260,8 @@ struct ActiveWidget {
     surface: Option<WidgetSurface>,
     /// 畫不出來時的重試（見 [`draw_fault`]）
     draw_fault: draw_fault::DrawFault,
+    /// 小工具沒有交出畫面時的重試（見 [`content_fault`]）
+    content_fault: content_fault::ContentFault,
     sandbox: SandboxedComponentWidget,
     diff_cache: FrameDiffCache,
     animator: WidgetAnimator,
@@ -909,6 +914,7 @@ fn new_wasm_host(opts: &CliOptions, data_root: Option<PathBuf>) -> Result<WasmCo
     let trusted = load_host_trust(opts);
     tracing::debug!(entries = trusted.len(), "已載入 .cwasm 信任集合");
     host.set_trusted_artifacts(trusted);
+    host.set_thread_cpu_clock(deskkit_desktop::thread_cpu_time);
     Ok(host)
 }
 
@@ -10058,7 +10064,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         // 載入失敗：整列說明原因
         shots.push((
             preview_failed_input(&input),
-            category("ai-tools", in_window(820.0, 580.0)),
+            category("all", in_window(820.0, 1200.0)),
             MANAGER_TAB_GALLERY,
             format!("manager_shelf_failed_{tag}"),
         ));
@@ -10151,9 +10157,19 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
             ));
         }
         for (input, target, tab, name) in cases {
+            // 「加入」只在展開的列上：選一個預設展開的類別
+            let overlay = if matches!(target, ManagerPreviewFocus::ShelfAdd(_)) {
+                ManagerPreviewOverlay {
+                    sidebar_library: true,
+                    shelf_category: "ai-tools".to_string(),
+                    ..focus(target)
+                }
+            } else {
+                focus(target)
+            };
             shots.push((
                 themed(input),
-                focus(target),
+                overlay,
                 tab,
                 format!("manager_focus_{name}_{tag}"),
             ));
@@ -11591,6 +11607,7 @@ fn mount_widget(
         window,
         surface: Some(surface),
         draw_fault: draw_fault::DrawFault::default(),
+        content_fault: content_fault::ContentFault::default(),
         sandbox,
         diff_cache: FrameDiffCache::default(),
         animator,
@@ -12885,6 +12902,7 @@ fn render_dirty_widgets(
             w.dirty = true;
             w.diff_cache = FrameDiffCache::default();
         }
+        w.dirty |= w.content_fault.take_retry(now);
         let step_due = w.animator.step_due(now);
         let rect = w.window.screen_rect();
         // 卡片位置改變（拖移／彈簧滑移）時重新裁切自模糊桌布，玻璃底圖隨卡片即時流動
@@ -12919,11 +12937,20 @@ fn render_dirty_widgets(
             let (nodes, wasm_us) = match w.on_render(dpi_scale, theme, timestamp_ms) {
                 Ok(res) => {
                     w.isolated_shown = false;
+                    w.content_fault.recovered();
                     res
                 }
                 Err(err) => {
-                    tracing::warn!(id = w.id(), error = %err, "小工具 on_render 失敗，切換安全隔離卡片或略過本幀");
-                    if w.sandbox.circuit_breaker().is_open() {
+                    let open = w.sandbox.circuit_breaker().is_open();
+                    if w.content_fault.failed(open, now) {
+                        tracing::warn!(
+                            id = w.id(),
+                            error = format!("{err:#}"),
+                            paused = open,
+                            "小工具沒有交出畫面"
+                        );
+                    }
+                    if open {
                         w.isolated_shown = true;
                         (
                             w.sandbox
@@ -12933,6 +12960,7 @@ fn render_dirty_widgets(
                             0,
                         )
                     } else {
+                        // 保留上一次的畫面，稍後再試
                         continue;
                     }
                 }

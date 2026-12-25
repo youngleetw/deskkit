@@ -1,8 +1,8 @@
 # 交接：效能第一組「看不到時休息」
 
 - 目標：沒有人看得到卡片時少做事，看得到時的體驗完全不變。
-- 分支：`p11-perf-a`（從 `5423f6d` 開始），最後一個 commit：`b801e5a`
-- 程式已全部寫完，分成四個 commit，可以個別拿掉（由後往前拿最不會衝突）。標題都是 `wip:`，因為檢查還沒做完。
+- 分支：`p11-perf-a`（從 `5423f6d` 開始），最後一個 commit：`e4f9cf0`
+- 程式已全部寫完，前四個 commit 各對應一項，可以個別拿掉（由後往前拿最不會衝突），第五個是檢視後補的修正。標題都是 `wip:`，因為檢查還沒做完。
 
 ## 已寫完的程式
 1. **省電模式**（修正真正的錯誤）：`deskkit-desktop/src/power_notice.rs` 向 Windows 登記通知；`deskkit-app/src/host_lifecycle.rs` 套用。不再需要電量卡片，移除卡片後也不會卡在每 3 秒。
@@ -35,6 +35,6 @@
 git switch p11-perf-a
 cargo clippy -p deskkit-desktop -p deskkit-telemetry -p deskkit-render -p deskkit-app --all-targets -- -D warnings
 cargo test -p deskkit-desktop -p deskkit-telemetry -p deskkit-render -p deskkit-app
-deskkit-app --bench-thumbnails --bench-scenario manager-idle,manager-idle-behind,manager-idle-covered
+deskkit-app --bench-thumbnails --bench-scenario manager-still,manager-still-behind,manager-still-covered,manager-still-alone --seconds 60
 ```
 通過後把四個標題的 `wip:` 與「尚未檢查」段落拿掉，再請使用者照清單實測。

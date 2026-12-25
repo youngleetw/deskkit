@@ -51,6 +51,7 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                 detail: None,
                 local: false,
                 signed_in: false,
+                unsaved: 0,
             })
             .collect(),
         // 示範有內建用戶端的版本

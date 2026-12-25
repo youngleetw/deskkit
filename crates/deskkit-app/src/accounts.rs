@@ -135,6 +135,12 @@ pub fn apply_linked_state(
     {
         values.insert(key.to_string(), value);
     }
+    let unsaved = configs_dir
+        .parent()
+        .and_then(|dir| link::unsaved_edits_state(&manifest.widget.id, dir));
+    if let Some((key, value)) = unsaved {
+        values.insert(key.to_string(), value);
+    }
 }
 
 const fn view_state(state: AccountState) -> ManagerAccountState {
@@ -469,6 +475,7 @@ impl AccountDesk {
                         detail: link::detail(account, data_dir),
                         local: link::reads_locally(account, data_dir),
                         signed_in: link::sign_in_saved(account, data_dir),
+                        unsaved: link::unsaved_edits(account, group.package, data_dir),
                     });
                 }
                 let latest = link::notice(account, group.package);

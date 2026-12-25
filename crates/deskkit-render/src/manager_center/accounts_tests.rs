@@ -81,6 +81,7 @@ fn view(package: &str, states: &[(&str, S)]) -> ManagerAccountsView {
                 detail: None,
                 local: false,
                 signed_in: false,
+                unsaved: 0,
             })
             .collect(),
         offers: account_services::groups()
@@ -1218,4 +1219,18 @@ fn a_refused_usage_offers_the_official_program_in_the_row() {
         let action = host.borrow().commands[0].action;
         assert_eq!(action, ManagerAccountAction::UseLocal);
     });
+}
+
+/// 登出會捨棄還沒存回帳號的待辦修改：先說有幾項；沒有時不提。
+#[test]
+fn signing_out_warns_about_unsaved_edits() {
+    let e = entry("com.deskkit.focus", &[("mode", "todo")]);
+    let group = group_of(&e).expect("group");
+    let id = "todo_google";
+    let row = AccountRow::Service(id.to_string());
+    let mut v = view(group.package, &[(id, S::Linked)]);
+    let body = |v: &ManagerAccountsView| build_confirm(v, &e, group, &row).expect("confirm").body;
+    assert!(!body(&v).contains("還沒存"));
+    v.statuses[0].unsaved = 3;
+    assert!(body(&v).contains("有 3 項修改還沒存到這個帳號"));
 }
