@@ -462,6 +462,10 @@ fn nearly(a: &DrawPrimitive, b: &DrawPrimitive, scale: f32) -> bool {
         (
             PrimitiveKind::ProgressBar { ratio: from, .. },
             PrimitiveKind::ProgressBar { ratio: to, .. },
+        )
+        | (
+            PrimitiveKind::Slider { ratio: from, .. },
+            PrimitiveKind::Slider { ratio: to, .. },
         ) => (*from, to, a.width),
         _ => return false,
     };
