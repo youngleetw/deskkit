@@ -697,6 +697,14 @@ impl WindowRuntime<'_, '_> {
                 gallery_paint::toggle_fold(&mut self.ui, &id);
                 false
             }
+            HitId::ShelfOthers(w, ref mode) => {
+                let id = gallery::ContentId {
+                    package: entry_package(&self.ui, w),
+                    mode: mode.clone(),
+                };
+                gallery_paint::toggle_others(&mut self.ui, &id);
+                false
+            }
             HitId::ShelfFoldAll => {
                 gallery_paint::fold_all(&mut self.ui);
                 self.ui.animating = true;
@@ -1658,6 +1666,61 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 assert_eq!(cards(rt), 0);
             },
         );
+    }
+
+    #[test]
+    fn a_style_search_hides_the_other_styles_until_asked() {
+        let mut ui = shelf_ui();
+        let manifest = deskkit_common::WidgetManifest::from_toml_str(include_str!(
+            "../../../../widgets/widget-system-monitor/manifest.toml"
+        ));
+        let entry = &mut ui.widgets[0];
+        entry.manifest = manifest.expect("manifest");
+        entry.instance_key.clone_from(&entry.manifest.widget.id);
+        let id = gallery::ContentId {
+            package: ui.widgets[0].manifest.widget.id.clone(),
+            mode: Some("memory".to_string()),
+        };
+        let named = |ui: &super::super::ManagerUiState| -> Vec<String> {
+            let groups = gallery_paint::shelf_groups(ui);
+            let mut contents = groups.iter().flat_map(|g| &g.contents);
+            let content = contents.find(|c| c.id == id).expect("memory");
+            content.looks.iter().map(|(_, name)| name.clone()).collect()
+        };
+        ui.gallery_query = "橫條".to_string();
+        assert_eq!(named(&ui), ["橫條"]);
+        assert_eq!(gallery_paint::listed_looks(&ui, &id), Some(1));
+        let label = gallery_paint::others_label(&ui, &id);
+        assert_eq!(label.as_deref(), Some("另外 2 種"));
+        gallery_paint::toggle_others(&mut ui, &id);
+        assert_eq!(named(&ui), ["橫條", "圓環", "走勢"], "符合的留在原處");
+        // 換了搜尋字詞：重新開始
+        ui.forget_search_folds();
+        assert_eq!(named(&ui), ["橫條"]);
+        // 內容自己的名稱：全部列出，沒有「另外 N 種」
+        ui.gallery_query = "記憶體".to_string();
+        assert_eq!(named(&ui), ["圓環", "橫條", "走勢"]);
+        assert_eq!(gallery_paint::others_label(&ui, &id), None);
+    }
+
+    #[test]
+    fn a_size_icon_names_its_size_on_hover_and_to_assistive_technology() {
+        use super::super::{HitId, a11y, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        paint_offscreen(&gpu, &mut ui);
+        a11y::refresh(&mut ui);
+        assert_eq!(gallery_paint::size_tip(&ui), None);
+        for size in gallery::SHELF_SIZES {
+            let hit = HitId::ShelfSize(size);
+            let item = ui.a11y_items.iter().find(|i| i.hit.as_ref() == Some(&hit));
+            let (cols, rows) = size.grid_span();
+            let name = &item.expect("size").name;
+            assert!(name.contains(&format!("{cols}×{rows}")), "{name}");
+            ui.hovered = Some(hit);
+            assert_eq!(gallery_paint::size_tip(&ui), Some(size));
+            paint_offscreen(&gpu, &mut ui);
+        }
     }
 
     #[test]

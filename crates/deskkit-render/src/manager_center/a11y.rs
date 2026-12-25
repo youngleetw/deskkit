@@ -368,6 +368,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfAdd(w, look, size) => shelf_card_key(*w, "add", look, *size),
         HitId::ShelfFold(w, mode) => format!("g{w}:fold:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfFoldAll => "shelf:fold-all".to_string(),
+        HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
         HitId::ToneSwatch(ToneTarget::Global, i) => format!("tone:swatch:{i}"),
@@ -621,6 +622,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 mode: mode.clone(),
             };
             let (name, count) = gallery_paint::tree_content(ui, &id)?;
+            let count = gallery_paint::listed_looks(ui, &id).unwrap_or(count);
             Description {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
                 focus_group: Some("shelf:contents".to_string()),
@@ -628,6 +630,22 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                     format!("{name}，{count} 種樣式"),
                     gallery::content_caption(&entry.manifest, mode.as_deref()),
                     gallery_paint::is_unfolded(ui, &id),
+                )
+            }
+        }
+        HitId::ShelfOthers(w, mode) => {
+            let entry = ui.widgets.get(*w)?;
+            let id = gallery::ContentId {
+                package: entry.manifest.widget.id.clone(),
+                mode: mode.clone(),
+            };
+            let (name, _) = gallery_paint::tree_content(ui, &id)?;
+            let label = gallery_paint::others_label(ui, &id)?;
+            Description {
+                container: Some(gallery_block(*w, mode.as_deref(), &name)),
+                ..Description::button(
+                    format!("{name}，{label}"),
+                    "列出或收起不符合搜尋的樣式",
                 )
             }
         }

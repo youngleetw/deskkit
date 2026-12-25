@@ -1037,6 +1037,8 @@ enum HitId {
     ShelfFold(usize, Option<String>),
     /// 「全部展開／全部收合」
     ShelfFoldAll,
+    /// 搜尋時列出或收起一種內容不符合的樣式 `(小工具, 模式)`
+    ShelfOthers(usize, Option<String>),
     /// 展開後一張卡片上小工具的畫面 `(小工具, 樣子, 尺寸)`：可以拖到桌面
     ShelfCard(usize, WidgetLook, WidgetSize),
     /// 「+ 加入」：以該樣子與尺寸在桌面上放一個 `(小工具, 樣子, 尺寸)`
@@ -2308,6 +2310,7 @@ impl ManagerUiState {
             && matches!(
                 id,
                 HitId::ShelfFold(..)
+                    | HitId::ShelfOthers(..)
                     | HitId::ShelfCard(..)
                     | HitId::ShelfAdd(..)
                     | HitId::RetryWidget(_)
@@ -2333,6 +2336,7 @@ impl ManagerUiState {
     fn forget_search_folds(&mut self) {
         let scope = gallery_paint::SEARCH_SCOPE;
         self.shelf.folds.retain(|(list, _), _| list != scope);
+        self.shelf.every_look.clear();
         self.springs
             .retain(|key, _| !key.starts_with(&format!("shelf:fold:{scope}:")));
     }
@@ -4697,6 +4701,7 @@ impl WindowRuntime<'_, '_> {
             | HitId::ShelfContent(_)
             | HitId::ShelfFold(..)
             | HitId::ShelfFoldAll
+            | HitId::ShelfOthers(..)
             | HitId::ShelfCard(..)
             | HitId::ShelfAdd(..)
             | HitId::ShelfSize(_)
