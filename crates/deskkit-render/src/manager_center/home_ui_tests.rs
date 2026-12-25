@@ -327,3 +327,28 @@ fn escape_closes_the_step_before_the_window() {
         assert!(rt.ui.home.step.is_none() && rt.ui.inline_edit.is_none() && !rt.done);
     });
 }
+
+/// 沒有安裝家庭小工具：不論開著哪一頁，都不查詢，也沒有任何家庭項目。
+#[test]
+fn without_the_package_the_manager_has_nothing_about_home() {
+    let input = manager_input_stub();
+    assert!(input.widgets.iter().all(|e| !is_home(e)));
+    for tab in 0..MANAGER_FIRST_WIDGET_TAB + input.widgets.len() {
+        let ui = ManagerUiState::from_input(&input, false, tab);
+        let asked = RefCell::new(Vec::new());
+        with_runtime(
+            ui,
+            &mut |event| {
+                if let ManagerHostEvent::QueryHome(seen, _) = event {
+                    asked.borrow_mut().push(seen);
+                }
+                false
+            },
+            |rt| {
+                assert!(!rt.poll_home(w()));
+                assert!(rt.ui.home.step.is_none());
+            },
+        );
+        assert!(asked.borrow().iter().all(Option::is_none), "{tab}");
+    }
+}

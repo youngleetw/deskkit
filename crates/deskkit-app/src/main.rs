@@ -4554,7 +4554,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::QueryHome(seen, slot) => {
-                                    *slot = home_host::query(seen, &configs_dir);
+                                    let installed = registry.get(home_host::PACKAGE).is_some();
+                                    *slot = home_host::query(installed, seen, &configs_dir);
                                     false
                                 }
                                 ManagerHostEvent::HomeCommand(command, problem) => {

@@ -1,6 +1,8 @@
 //! 家庭小工具（`home.control` 權限）的宿主端：引擎的生命週期、卡片的狀態與動作，以及管理中心的家庭頁。
 //!
 //! - **沒有家庭卡片就沒有成本**：桌面上沒有家庭卡片、管理中心也沒有開著家庭頁時，沒有執行緒、通訊端與計時器。
+//! - **沒有安裝就什麼都沒有**：套件不在時不會有家庭卡片，管理中心的查詢也一律不理會（[`query`]）；
+//!   已經存下的裝置與加密的 Token 不讀取、不修改、不刪除，重新安裝後照常使用。
 //! - **沒有人看就不連線**：卡片全部被蓋住、隱藏、鎖定或睡眠時停止輪詢（[`set_paused`]、[`step`]）。
 //!   引擎在內容改變時叫醒主迴圈，主迴圈沒有自己的到期時間。
 //! - **只有使用者能操作**：動作只從 `execute_host_actions` 進來（已確認權限與使用者點擊），而且只接受內建套件。
@@ -31,7 +33,8 @@ use deskkit_render::{
 
 use crate::ActiveWidget;
 
-const PACKAGE: &str = "com.deskkit.home";
+/// 家庭小工具的套件。
+pub const PACKAGE: &str = "com.deskkit.home";
 /// 傳給小工具的狀態鍵。
 const STATE_KEY: &str = "home_state";
 /// 這張卡片不顯示的裝置與場景（只有宿主使用）。
@@ -256,8 +259,13 @@ pub fn options() -> Option<HostOptionList> {
     })
 }
 
-/// 管理中心查詢家庭頁；`seen` 為 `None` 表示這一頁沒有顯示。
-pub fn query(seen: Option<Option<u64>>, configs_dir: &Path) -> Option<(u64, ManagerHomeView)> {
+/// 管理中心查詢家庭頁；`seen` 為 `None` 表示這一頁沒有顯示。沒有安裝家庭小工具時一律當作沒有顯示。
+pub fn query(
+    installed: bool,
+    seen: Option<Option<u64>>,
+    configs_dir: &Path,
+) -> Option<(u64, ManagerHomeView)> {
+    let seen = seen.filter(|_| installed);
     HOST.with_borrow_mut(|host| {
         host.managing = seen.is_some();
         if host.managing {
@@ -524,5 +532,54 @@ mod tests {
         assert!(!host.watching());
         HOST.with_borrow(|host| assert!(host.engine.is_none()));
         assert_eq!(options(), None);
+    }
+
+    /// 沒有安裝家庭小工具：任何入口都不建立引擎（沒有引擎就沒有執行緒、通訊端、計時與連線），
+    /// 已經存下的檔案一個位元組都不動。
+    #[test]
+    fn without_the_package_nothing_starts_and_stored_devices_stay_untouched() {
+        let running = || HOST.with_borrow(|host| host.engine.is_some());
+        let root = std::env::temp_dir().join(format!("deskkit-home-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (configs, home) = (root.join("configs"), root.join("home"));
+        std::fs::create_dir_all(&configs).expect("configs");
+        std::fs::create_dir_all(&home).expect("home");
+        let stored = home.join("home.json");
+        std::fs::write(&stored, b"stored before the package was removed").expect("write");
+
+        for paused in [true, false] {
+            set_paused(paused, false);
+            step(&mut [], &configs);
+            for seen in [None, Some(None), Some(Some(0))] {
+                assert!(query(false, seen, &configs).is_none());
+            }
+            for refused in [
+                ManagerHomeCommand::Scan,
+                ManagerHomeCommand::FetchSpec("00000000000000aa".to_string()),
+            ] {
+                assert!(command(refused).is_some(), "沒有引擎時拒絕");
+            }
+            assert_eq!(options(), None);
+            assert!(!running());
+        }
+        manager_closed();
+        let files: Vec<_> = std::fs::read_dir(&home)
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        assert_eq!(files, [stored.clone()]);
+        assert_eq!(
+            std::fs::read(&stored).expect("read"),
+            b"stored before the package was removed"
+        );
+
+        // 對照：裝了才會開始，開著設定頁時移除就結束（空的清單，不會送出任何封包）
+        let empty = root.join("empty").join("configs");
+        std::fs::create_dir_all(&empty).expect("empty");
+        let _ = query(true, Some(None), &empty);
+        assert!(running());
+        let _ = query(false, Some(None), &empty);
+        assert!(!running());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
