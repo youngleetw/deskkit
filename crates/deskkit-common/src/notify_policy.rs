@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::widget_config::ConfigSecretCipher;
 
 /// 標題最多字數（Unicode 純量值）。
@@ -855,6 +856,7 @@ impl NotifyStore {
 
     /// 要寫入檔案的版本：排程的標題與內文（行程名稱、地點、鬧鐘標籤）改以 `cipher` 加密保存，
     /// 時間、id 與開關維持可讀。無法加密時不寫出文字。
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn sealed(&self, cipher: &dyn ConfigSecretCipher) -> Self {
         let mut store = self.clone();
@@ -871,6 +873,7 @@ impl NotifyStore {
 
     /// 還原 [`Self::sealed`] 的文字；解不開時以 `fallback` 為標題照樣提醒。回傳檔案裡是否有未加密的文字
     /// （舊版寫的，呼叫端應寫回）。
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn unseal(&mut self, cipher: &dyn ConfigSecretCipher, fallback: &str) -> bool {
         let mut plain = false;
         for entry in &mut self.scheduled {
