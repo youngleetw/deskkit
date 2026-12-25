@@ -10,6 +10,7 @@
 #![allow(unsafe_code)] // Direct2D 繪圖邊界
 
 use deskkit_common::account_services::{self, AccountGroup, AccountService, DeviceCode};
+use deskkit_common::widget_data::UninstallFacts;
 use deskkit_common::{ColorRgba, ThemeMode, WidgetConfigField, WidgetManifest, ics_sources};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -803,18 +804,36 @@ fn build_confirm(
 }
 
 /// 解除安裝前的確認：會失去什麼要說清楚，並說明只想收起卡片時該用哪個動作。
-/// `unsent`：還有沒寫回帳號的修改。
-fn uninstall_confirm(entry: &ManagerWidgetEntry, unsent: bool) -> AccountConfirm {
+/// `cards`：桌面上有幾張它的卡片；`facts`：現在會一併刪除的帳號內容。
+fn uninstall_confirm(
+    entry: &ManagerWidgetEntry,
+    cards: usize,
+    facts: &UninstallFacts,
+) -> AccountConfirm {
     let widget = &entry.manifest.widget;
     let bundled = entry.source == deskkit_common::package::PackageSource::Bundled;
     let mut lines = Vec::new();
+    // 一個小工具可能有好幾種內容，分頁只顯示其中一種的名稱：先說清楚會一起解除安裝的有哪些
+    let contents = super::gallery::shelf_modes(&entry.manifest);
+    if contents.len() > 1 {
+        let labels: Vec<&str> = contents.iter().map(|(_, label)| label.as_str()).collect();
+        lines.push(format!("包含：{}。", labels.join("、")));
+    }
+    let gone = match cards {
+        0 => String::new(),
+        n => format!("桌面上的 {n} 張卡片會收起。"),
+    };
     if bundled {
-        lines.push("它會離開小工具庫，桌面上的卡片也會收起。外觀與選項會留著，之後可以在「更多小工具」再安裝。".to_string());
+        lines.push(format!(
+            "{gone}外觀與選項會留著，之後可以在「更多小工具」再安裝。"
+        ));
         lines.extend(
-            deskkit_common::widget_data::data_of(&widget.id).map(|data| data.describe_loss(unsent)),
+            deskkit_common::widget_data::data_of(&widget.id)
+                .map(|data| data.describe_loss(facts))
+                .filter(|text| !text.is_empty()),
         );
     } else {
-        lines.push("桌面上的卡片會收起，它的設定與資料會一起刪除。".to_string());
+        lines.push(format!("{gone}它的設定與資料會一起刪除。"));
     }
     lines.push(format!(
         "解除安裝後 {} 秒內可以復原。只是不想看到卡片的話，用「{}」就好，不會刪除任何東西。",
@@ -833,9 +852,12 @@ fn uninstall_confirm(entry: &ManagerWidgetEntry, unsent: bool) -> AccountConfirm
 
 impl ManagerUiState {
     /// 打開解除安裝的確認工作表。
-    pub(super) fn ask_uninstall(&mut self, w_idx: usize, unsent: bool) {
+    pub(super) fn ask_uninstall(&mut self, w_idx: usize, facts: &UninstallFacts) {
         if let Some(entry) = self.widgets.get(w_idx) {
-            self.accounts.confirm = Some(uninstall_confirm(entry, unsent));
+            let id = &entry.manifest.widget.id;
+            let same = self.widgets.iter().filter(|w| &w.manifest.widget.id == id);
+            let cards = same.filter(|w| w.enabled).count();
+            self.accounts.confirm = Some(uninstall_confirm(entry, cards, facts));
         }
     }
 }
@@ -2195,8 +2217,8 @@ pub struct ManagerPreviewAccounts {
     pub about: Option<String>,
     /// 顯示解除安裝這個小工具的確認工作表
     pub uninstall: bool,
-    /// 確認工作表：還有沒寫回帳號的修改
-    pub unsent: bool,
+    /// 確認工作表：會一併刪除的帳號內容
+    pub uninstall_facts: UninstallFacts,
 }
 
 /// 預覽：套用帳號狀態與開啟中的步驟或工作表。
@@ -2206,7 +2228,7 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
         return;
     };
     if preview.uninstall {
-        ui.ask_uninstall(w_idx, preview.unsent);
+        ui.ask_uninstall(w_idx, &preview.uninstall_facts);
     }
     let Some(entry) = ui.widgets.get(w_idx).cloned() else {
         return;

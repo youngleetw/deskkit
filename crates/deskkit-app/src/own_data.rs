@@ -4,7 +4,8 @@
 //! 下次啟動再接著刪；要**同時**符合「有紀錄」與「版面仍記為已移除」才會刪，所以復原過的一定留著。
 //!
 //! 不在小工具自己資料裡、但屬於它的內容（待辦還沒寫回帳號的修改）由 [`Extra`] 處理：等待期間暫停
-//! 送出，復原後恢復，時限過了刪除。暫停只在記憶體，所以 [`resume`] 必須在小工具載入、帳號同步之前執行。
+//! 送出，復原後恢復，時限過了刪除。只有它在用的帳號登入由 [`deskkit_connect::sign_ins`] 刪除，刪除後
+//! 進行中的同步不能再寫回來。暫停只在記憶體，所以 [`resume`] 必須在小工具載入、帳號同步之前執行。
 //!
 //! 刪除的範圍只有 [`deskkit_common::widget_data`] 列出的內容：隔離資料夾、設定檔裡的內容鍵（外觀與
 //! 選項留著）與專屬資料夾，以及 DeskKit 自己的備份裡的副本。每個位置都先確認真的在資料資料夾裡。
@@ -21,8 +22,9 @@ use deskkit_common::widget_config::{
     StoredConfigFile, read_stored_config, stored_config_bytes, widget_config_path,
 };
 use deskkit_common::widget_data::{
-    MODE_KEY, WidgetData, backup_owner, current_config_key, data_of,
+    MODE_KEY, UninstallFacts, WidgetData, backup_owner, current_config_key, data_of,
 };
+use deskkit_connect::sign_ins;
 use serde::{Deserialize, Serialize};
 
 use crate::{package_migration, persist};
@@ -90,9 +92,25 @@ use deskkit_connect::accounts as todo_edits;
 #[cfg(test)]
 use tests::todo_edits;
 
-/// 這個小工具有沒有還沒寫回帳號的修改（解除安裝的確認文字要說明）。
-pub fn has_unsent(data_dir: &Path, id: &str) -> bool {
-    extra_of(id).is_some_and(|extra| (extra.unsent)(id, data_dir))
+/// 這個小工具解除安裝時會一併刪除的帳號內容（確認文字要說明）。
+pub fn uninstall_facts(
+    data_dir: &Path,
+    id: &str,
+    is_removed: &dyn Fn(&str) -> bool,
+) -> UninstallFacts {
+    let pending = load(data_dir);
+    UninstallFacts {
+        unsent: extra_of(id).is_some_and(|extra| (extra.unsent)(id, data_dir)),
+        sign_ins: sign_ins::names(id, data_dir, &|other| in_use(&pending, other, is_removed))
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+/// 套件是否還用得到它的登入：已安裝，或解除安裝了但還可能復原。
+fn in_use(pending: &[Pending], id: &str, is_removed: &dyn Fn(&str) -> bool) -> bool {
+    !is_removed(id) || pending.iter().any(|p| p.id == id && p.live)
 }
 
 /// 一次刪除的結果。
@@ -139,6 +157,7 @@ pub fn keep(data_dir: &Path, id: &str) -> io::Result<()> {
     if let Some(extra) = extra_of(id) {
         extra.pause(data_dir, false);
     }
+    sign_ins::reopen(id, data_dir);
     let mut list = load(data_dir);
     let before = list.len();
     // 只剩備份副本的那一筆照舊：使用中的資料早已刪除，復原與它無關
@@ -149,8 +168,8 @@ pub fn keep(data_dir: &Path, id: &str) -> io::Result<()> {
     save(data_dir, &list)
 }
 
-/// 時限已過：刪除 `id` 的資料並更新紀錄。`removed` 是版面目前是否仍記為已移除。
-pub fn delete(data_dir: &Path, id: &str, removed: bool) -> Outcome {
+/// 時限已過：刪除 `id` 的資料並更新紀錄。`is_removed` 回答版面目前是否把一個套件記為已移除。
+pub fn delete(data_dir: &Path, id: &str, is_removed: &dyn Fn(&str) -> bool) -> Outcome {
     let Some(data) = data_of(id) else {
         return Outcome::Done;
     };
@@ -158,9 +177,14 @@ pub fn delete(data_dir: &Path, id: &str, removed: bool) -> Outcome {
     // 沒有紀錄（寫入失敗過）時仍照使用者的決定刪除
     let live = list.iter().find(|p| p.id == id).is_none_or(|p| p.live);
     let extra = extra_of(id);
-    let (outcome, live_left) = if live && removed {
-        // 不等整併或更新收尾：說好要刪的修改不能留到之後又送出
-        let discarded = extra.is_none_or(|extra| extra.discard(data_dir));
+    let (outcome, live_left) = if live && is_removed(id) {
+        // 不等整併或更新收尾：說好要刪的修改與登入不能留到之後又使用
+        let mut discarded = extra.is_none_or(|extra| extra.discard(data_dir));
+        let used = |other: &str| in_use(&list, other, is_removed);
+        if let Err(err) = sign_ins::forget(id, data_dir, &used) {
+            tracing::warn!(id = %id, error = %err, "刪除帳號登入失敗");
+            discarded = false;
+        }
         let first = match delete_live(data_dir, data) {
             Outcome::Done if !discarded => Outcome::Failed,
             outcome => outcome,
@@ -197,7 +221,7 @@ pub fn delete(data_dir: &Path, id: &str, removed: bool) -> Outcome {
 pub fn resume(data_dir: &Path, is_removed: &dyn Fn(&str) -> bool) -> Vec<String> {
     load(data_dir)
         .into_iter()
-        .filter(|p| delete(data_dir, &p.id, is_removed(&p.id)) == Outcome::Failed)
+        .filter(|p| delete(data_dir, &p.id, is_removed) == Outcome::Failed)
         .map(|p| p.id)
         .collect()
 }
@@ -210,9 +234,9 @@ pub fn failure_text(name: &str) -> String {
 }
 
 /// 時限已過、還沒刪完的資料趁重新安裝前刪完。回傳現在能不能安裝；只剩備份副本時可以。
-pub fn ready_to_reinstall(data_dir: &Path, id: &str) -> bool {
+pub fn ready_to_reinstall(data_dir: &Path, id: &str, is_removed: &dyn Fn(&str) -> bool) -> bool {
     if is_pending(data_dir, id) {
-        let _ = delete(data_dir, id, true);
+        let _ = delete(data_dir, id, is_removed);
     }
     !is_pending(data_dir, id)
 }

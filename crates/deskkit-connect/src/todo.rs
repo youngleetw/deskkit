@@ -947,7 +947,7 @@ pub(crate) fn pause_edits(widget_id: &str, data_dir: &Path, paused: bool) {
     }
 }
 
-fn apple_secret_name(widget_id: &str) -> Option<String> {
+pub(crate) fn apple_secret_name(widget_id: &str) -> Option<String> {
     Some(format!(
         "{APPLE_SECRET_PREFIX}--{}",
         oauth::encode_widget_id_suffix(widget_id)?

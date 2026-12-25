@@ -4,7 +4,7 @@
 //! 使用者可解密；明文不寫入設定檔、不進入記錄、也不會傳給沙盒內的小工具。
 #![allow(unsafe_code)] // FFI 邊界模組：每個 unsafe 區塊皆附 SAFETY 說明
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,15 @@ struct Ledger {
     writes: BTreeMap<PathBuf, u64>,
     /// 寫不進磁碟的新權杖：先留在記憶體，下次讀取時再寫一次
     unsaved: BTreeMap<PathBuf, String>,
+    /// 已封存的憑證檔（小工具解除安裝了）：當成沒有，也不能再寫入
+    closed: BTreeSet<PathBuf>,
 }
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger {
     deletions: BTreeMap::new(),
     writes: BTreeMap::new(),
     unsaved: BTreeMap::new(),
+    closed: BTreeSet::new(),
 });
 
 fn ledger() -> MutexGuard<'static, Ledger> {
@@ -60,6 +63,9 @@ pub(crate) enum Missing {
 
 impl Ledger {
     fn read(&mut self, path: &Path) -> Result<String, Missing> {
+        if self.closed.contains(path) {
+            return Err(Missing::Absent);
+        }
         if let Some(text) = self.unsaved.get(path).cloned() {
             if write(path, &text).is_ok() {
                 self.unsaved.remove(path);
@@ -137,6 +143,9 @@ impl Claim {
     pub(crate) fn begin(data_dir: &Path, name: &str) -> Option<Self> {
         let path = secret_path(data_dir, name)?;
         let ledger = ledger();
+        if ledger.closed.contains(&path) {
+            return None;
+        }
         Some(Self {
             deletions: ledger.deletions(&path),
             writes: ledger.writes(&path),
@@ -157,7 +166,7 @@ impl Claim {
         then: impl FnOnce(),
     ) -> Result<(), CommitError> {
         let mut ledger = ledger();
-        if ledger.deletions(&self.path) != self.deletions {
+        if ledger.closed.contains(&self.path) || ledger.deletions(&self.path) != self.deletions {
             return Err(CommitError::Gone);
         }
         if let Some(seen) = &self.seen {
@@ -205,10 +214,39 @@ impl Claim {
 pub fn save(data_dir: &Path, name: &str, plaintext: &str) -> Result<(), String> {
     let path = secret_path(data_dir, name).ok_or_else(|| "憑證名稱無效".to_string())?;
     let mut ledger = ledger();
+    if ledger.closed.contains(&path) {
+        return Err("這個小工具已經解除安裝".to_string());
+    }
     write(&path, plaintext)?;
     ledger.count_write(&path);
     ledger.unsaved.remove(&path);
     Ok(())
+}
+
+/// 封存（`true`）或重新開放一筆憑證：封存後讀不到也寫不回去，檔案本身由 [`delete`] 刪除。
+pub(crate) fn set_closed(data_dir: &Path, name: &str, closed: bool) {
+    let Some(path) = secret_path(data_dir, name) else {
+        return;
+    };
+    let mut ledger = ledger();
+    if closed {
+        ledger.closed.insert(path);
+    } else {
+        ledger.closed.remove(&path);
+    }
+}
+
+/// 這筆憑證是否已封存。
+pub(crate) fn is_closed(data_dir: &Path, name: &str) -> bool {
+    secret_path(data_dir, name).is_some_and(|path| ledger().closed.contains(&path))
+}
+
+/// 有沒有這筆憑證；檔案現在打不開也算有。
+pub(crate) fn exists(data_dir: &Path, name: &str) -> bool {
+    secret_path(data_dir, name).is_some_and(|path| {
+        let ledger = ledger();
+        ledger.unsaved.contains_key(&path) || path.exists()
+    })
 }
 
 /// 讀取並解密一筆憑證；不存在或無法解密時回傳 `None`。

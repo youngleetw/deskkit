@@ -20,11 +20,13 @@ use deskkit_common::{
     MaskedTelemetryBatch, PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps,
     ThemeMode, WidgetConfigField, WidgetManifest, WidgetSize, WirelessDeviceKind,
 };
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::{Component, Linker, Resource};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
+use wasmtime_wasi::p2::DynPollable;
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::call_budget::{CallKind, MAX_RENDER_NODES, check_render_output, slow_call_fault};
+use crate::call_clock::{CallClock, Stalled, ThreadCpuClock};
 use crate::isolation::{WidgetStorageIsolation, is_blocked_ssrf_host};
 use crate::link_policy::{authorize_external_link, parse_https_url};
 use crate::notify_sink::{NotifyOrigin, NotifySink, check_notification, check_scheduled};
@@ -182,6 +184,8 @@ struct ComponentStoreState {
     instance_key: String,
     /// 宿主的通知處理（縮圖等離屏實例沒有，通知在權限與內容檢查後靜默丟棄）
     notify_sink: Option<Arc<dyn NotifySink>>,
+    /// 目前這次呼叫用掉的處理器時間
+    clock: CallClock,
 }
 
 impl ComponentStoreState {
@@ -590,6 +594,8 @@ pub struct WasmComponentHost {
     epoch_thread: Option<JoinHandle<()>>,
     /// 交給之後實例化的小工具的通知處理（[`Self::set_notify_sink`]）
     notify_sink: Mutex<Option<Arc<dyn NotifySink>>>,
+    /// 讀取執行緒處理器時間的方法（[`Self::set_thread_cpu_clock`]）
+    cpu_clock: Mutex<Option<ThreadCpuClock>>,
 }
 
 /// 與 [`WasmComponentHost`] 共用引擎組態的 AOT 預編譯器；`Send + Sync`，可移到背景執行緒使用。
@@ -616,6 +622,31 @@ impl ComponentPrecompiler {
 
 /// 確認 `(widget_id, .cwasm 雜湊, manifest 雜湊)` 存在於信任集合，否則記錄並回傳
 /// [`RuntimeError::UntrustedArtifact`]。
+/// WASI 的單調時鐘介面（版本須與 `wasmtime-wasi` 相同，由 `a_widget_cannot_sleep_on_the_ui_thread` 測試）。
+const WASI_MONOTONIC_CLOCK: &str = "wasi:clocks/monotonic-clock@0.2.12";
+
+/// 小工具不可在回呼裡睡眠：那會停住 UI 執行緒，而且不用處理器時間，也沒有 epoch 檢查點能中止它。
+/// 要在之後醒來應使用 `request-wakeup`。
+fn refuse_sleeping(linker: &mut Linker<ComponentStoreState>) -> wasmtime::Result<()> {
+    linker.allow_shadowing(true);
+    {
+        let mut root = linker.root();
+        let mut clock = root.instance(WASI_MONOTONIC_CLOCK)?;
+        for name in ["subscribe-instant", "subscribe-duration"] {
+            clock.func_wrap(
+                name,
+                |_, (_when,): (u64,)| -> wasmtime::Result<(Resource<DynPollable>,)> {
+                    Err(wasmtime::Error::msg(
+                        "widgets may not sleep on the UI thread; use request-wakeup",
+                    ))
+                },
+            )?;
+        }
+    }
+    linker.allow_shadowing(false);
+    Ok(())
+}
+
 fn check_trusted(
     trusted: &TrustedArtifacts,
     widget_id: &str,
@@ -681,6 +712,14 @@ impl WasmComponentHost {
     pub fn set_notify_sink(&self, sink: Arc<dyn NotifySink>) {
         if let Ok(mut guard) = self.notify_sink.lock() {
             *guard = Some(sink);
+        }
+    }
+
+    /// 設定讀取執行緒處理器時間的方法，之後建立的小工具以它判斷是自己太慢還是電腦太忙
+    /// （見 [`crate::call_clock`]）。未設定時只看牆鐘。
+    pub fn set_thread_cpu_clock(&self, clock: ThreadCpuClock) {
+        if let Ok(mut guard) = self.cpu_clock.lock() {
+            *guard = Some(clock);
         }
     }
 
@@ -778,6 +817,7 @@ impl WasmComponentHost {
             |state| state,
         )
         .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
+        refuse_sleeping(&mut linker).map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
 
         // 按需喚醒的 Epoch 執行緒（FP-11）：閒置時無限期休眠於 Condvar（0 次喚醒／秒），
         // 僅在有 WASM 呼叫進行期間每 100ms 遞增一次 Epoch 作為牆鐘保底。
@@ -837,6 +877,7 @@ impl WasmComponentHost {
             epoch_gate,
             epoch_thread,
             notify_sink: Mutex::new(None),
+            cpu_clock: Mutex::new(None),
         })
     }
 
@@ -1173,6 +1214,7 @@ impl WasmComponentHost {
                 }
                 InstanceMode::Ephemeral => None,
             },
+            cpu_clock: self.cpu_clock.lock().ok().and_then(|guard| *guard),
         };
         let mut store = factory.new_store()?;
         let bindings = {
@@ -1206,6 +1248,8 @@ impl WasmComponentHost {
             rebuild_not_before: None,
             rebuilds: 0,
             clock_skew: Duration::ZERO,
+            #[cfg(test)]
+            held: false,
         })
     }
 }
@@ -1229,6 +1273,7 @@ struct StoreFactory {
     storage_key: String,
     /// 宿主的通知處理
     notify_sink: Option<Arc<dyn NotifySink>>,
+    cpu_clock: Option<ThreadCpuClock>,
 }
 
 impl StoreFactory {
@@ -1273,14 +1318,20 @@ impl StoreFactory {
             log_limiter: WidgetLogLimiter::default(),
             instance_key: self.storage_key.clone(),
             notify_sink: self.notify_sink.clone(),
+            clock: CallClock::new(self.cpu_clock),
         };
 
         let mut store = Store::new(&self.engine, state);
+        store.epoch_deadline_callback(|mut ctx| ctx.data_mut().clock.at_deadline());
         store.limiter(|s| &mut s.limits);
         store
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         store.set_epoch_deadline(self.limits.max_epoch_ticks);
+        store
+            .data_mut()
+            .clock
+            .begin(self.limits.occasional_slow_fault_us);
         // 每次從小工具搬進宿主的資料（回傳值與匯入呼叫參數）上限；預設 128 MiB 對 UI 執行緒太大
         store.set_hostcall_fuel(self.limits.max_hostcall_bytes);
         Ok(store)
@@ -1332,6 +1383,9 @@ pub struct SandboxedComponentWidget {
     rebuilds: u32,
     /// 測試用的時間位移（正式執行恆為 0）
     clock_skew: Duration,
+    /// 測試用：下一次呼叫一開始就到期限
+    #[cfg(test)]
+    held: bool,
 }
 
 /// 去掉 Manifest 標為 `host_only` 的欄位：這些值（例如資料夾路徑）只留在宿主，不進沙盒。
@@ -1532,6 +1586,11 @@ impl SandboxedComponentWidget {
 
     /// 測試用：把這個實例看到的時間往後推（熔斷冷卻、重建退避、KV 寫入間隔）。
     #[cfg(test)]
+    pub(crate) const fn hold_next_call(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    #[cfg(test)]
     pub(crate) fn advance_clock(&mut self, by: Duration) {
         self.clock_skew += by;
     }
@@ -1560,7 +1619,8 @@ impl SandboxedComponentWidget {
                 return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
             }
             if let Err(err) = self.reinstantiate(replay_init) {
-                self.record_fault(err.to_string());
+                tracing::warn!(widget_id = %self.manifest.widget.id, error = %err, "重建沙盒失敗");
+                self.record_failure(&err);
                 return Err(err);
             }
         }
@@ -1587,10 +1647,32 @@ impl SandboxedComponentWidget {
         }
     }
 
+    /// 呼叫失敗：電腦太忙不是小工具的錯，不計為故障，下一次呼叫就重建。
+    fn record_failure(&mut self, err: &RuntimeError) {
+        if matches!(err, RuntimeError::Stalled(_)) {
+            self.breaker.release_probe();
+            self.rebuild_not_before = None;
+        } else {
+            self.record_fault(err.to_string());
+        }
+    }
+
     /// 記錄一次故障並安排下一次重建的最早時間。
     fn record_fault(&mut self, reason: String) {
         let now = self.now();
+        let was_open = self.breaker.state_at(now) == CircuitState::Open;
         self.breaker.record_fault_at(reason, now);
+        if !was_open && self.breaker.state_at(now) == CircuitState::Open {
+            tracing::warn!(
+                widget_id = %self.manifest.widget.id,
+                instance = %self.factory.storage_key,
+                faults_in_minute = self.breaker.faults_in_window_at(now),
+                faults_in_hour = self.breaker.faults_in_long_window_at(now),
+                cooldown_secs = self.breaker.cooldown_remaining_at(now).map(|d| d.as_secs()),
+                error = self.breaker.last_error(),
+                "小工具故障次數過多，暫停執行"
+            );
+        }
         self.rebuild_not_before = Some(now + self.breaker.rebuild_backoff_at(now));
     }
 
@@ -1599,6 +1681,12 @@ impl SandboxedComponentWidget {
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         self.store.set_epoch_deadline(self.epoch_ticks_for(kind));
+        let budget_us = self.slow_budget_us_for(kind);
+        self.store.data_mut().clock.begin(budget_us);
+        #[cfg(test)]
+        if std::mem::take(&mut self.held) {
+            self.store.set_epoch_deadline(0);
+        }
         Ok(())
     }
 
@@ -1654,9 +1742,19 @@ impl SandboxedComponentWidget {
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         store.set_epoch_deadline(self.limits.max_epoch_ticks);
+        store
+            .data_mut()
+            .clock
+            .begin(self.limits.occasional_slow_fault_us);
         bindings
             .call_on_telemetry(store, &to_wit_batch(&batch, &performance))
-            .map_err(|e| classify_component_error(&e))?;
+            .map_err(|e| classify_component_error(&e))
+            .inspect_err(|err| {
+                // 不是這一批的錯：留著下一次再送
+                if matches!(err, RuntimeError::Stalled(_)) {
+                    self.last_telemetry = Some((at, batch.clone(), performance.clone()));
+                }
+            })?;
         self.last_telemetry = Some((at, batch, performance));
         Ok(())
     }
@@ -1683,6 +1781,14 @@ impl SandboxedComponentWidget {
         accept: impl FnOnce(T) -> Result<U, String>,
     ) -> Result<(U, ExecutionMetrics), RuntimeError> {
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let budget_us = self.slow_budget_us_for(kind);
+        // 沒超過預算就不必再讀一次處理器時間
+        let cpu_us = if elapsed_us > budget_us || res.is_err() {
+            let used = self.store.data().clock.used();
+            used.map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        } else {
+            None
+        };
         let remaining = self.store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.max_fuel_per_call.saturating_sub(remaining);
         // 單次回呼內的 kv-set 只標記 dirty：回呼結束後最多寫一次磁碟（且不短於最小寫入間隔）
@@ -1694,7 +1800,16 @@ impl SandboxedComponentWidget {
                 // 陷阱後 wasmtime 不允許再進入此實例：標記，下一次呼叫前（退避到期後）重建
                 self.poisoned = true;
                 let mapped = classify_component_error(&err);
-                self.record_fault(mapped.to_string());
+                tracing::warn!(
+                    widget_id = %self.manifest.widget.id,
+                    instance = %self.factory.storage_key,
+                    elapsed_us,
+                    cpu_us,
+                    fuel_consumed,
+                    error = %mapped,
+                    "小工具的呼叫中止，下一次呼叫前重建沙盒"
+                );
+                self.record_failure(&mapped);
                 return Err(mapped);
             }
         };
@@ -1710,9 +1825,10 @@ impl SandboxedComponentWidget {
                 return Err(RuntimeError::ResourceLimitExceeded(reason));
             }
         };
-        if let Some(reason) = slow_call_fault(kind, elapsed_us, self.slow_budget_us_for(kind)) {
+        if let Some(reason) = slow_call_fault(kind, cpu_us.unwrap_or(elapsed_us), budget_us) {
             tracing::warn!(
                 widget_id = %self.manifest.widget.id,
+                instance = %self.factory.storage_key,
                 elapsed_us,
                 "{reason}"
             );
@@ -1722,7 +1838,9 @@ impl SandboxedComponentWidget {
             if elapsed_us > self.limits.render_warn_us {
                 tracing::warn!(
                     widget_id = %self.manifest.widget.id,
+                    instance = %self.factory.storage_key,
                     elapsed_us,
+                    cpu_us,
                     "WASM component call exceeded soft budget"
                 );
             }
@@ -1805,9 +1923,12 @@ impl SandboxedComponentWidget {
         let started = Instant::now();
         let res = self.bindings.call_on_telemetry(&mut self.store, &wit_batch);
         drop(epoch);
-        let done = self.finish_call(CallKind::Frequent, started, res)?;
-        self.last_telemetry = Some((self.now(), masked, masked_performance));
-        Ok(done)
+        let done = self.finish_call(CallKind::Frequent, started, res);
+        // 電腦太忙而沒送完的這一批也留著：重建後補送，才不會退回更舊的數字
+        if matches!(done, Ok(_) | Err(RuntimeError::Stalled(_))) {
+            self.last_telemetry = Some((self.now(), masked, masked_performance));
+        }
+        done
     }
 
     /// 播放位置的時間軸改變時，先於遙測以 [`media_timeline::STATE_KEY`] 單獨送出這一行設定；
@@ -1927,6 +2048,9 @@ impl SandboxedComponentWidget {
 }
 
 fn classify_component_error(err: &wasmtime::Error) -> RuntimeError {
+    if let Some(stalled) = err.downcast_ref::<Stalled>() {
+        return RuntimeError::Stalled(stalled.to_string());
+    }
     if let Some(trap) = err.downcast_ref::<Trap>() {
         if *trap == Trap::OutOfFuel {
             return RuntimeError::ResourceLimitExceeded("WASM CPU fuel budget exhausted".into());
@@ -1943,7 +2067,8 @@ fn classify_component_error(err: &wasmtime::Error) -> RuntimeError {
             );
         }
     }
-    RuntimeError::WasmEngine(err.to_string())
+    // 外層只有呼叫堆疊的說明，原因在內層
+    RuntimeError::WasmEngine(format!("{err:#}"))
 }
 
 fn to_wit_ctx(ctx: ComponentFrameContext) -> wit_types::FrameContext {
@@ -2468,6 +2593,7 @@ preferred_interval_ms = 1000
             log_limiter: WidgetLogLimiter::default(),
             instance_key: String::new(),
             notify_sink: None,
+            clock: CallClock::default(),
         }
     }
 

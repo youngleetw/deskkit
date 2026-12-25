@@ -1,7 +1,8 @@
 //! 官方小工具自己存了什麼資料：解除安裝時要刪除哪些，以及確認文字怎麼說。
 //!
-//! 只列**這個小工具自己的**內容。外觀與選項（設定檔的其他鍵）在解除安裝後保留；帳號登入由「帳號」頁
-//! 管理，照片、程式等對象本身不屬於 DeskKit，都不在這裡。
+//! 只列**這個小工具自己的**內容。解除安裝後只保留外觀與選項：開關、數值與固定選單的選擇。使用者輸入或
+//! 挑選的個人內容（城市、清單、路徑、裝置、帳號識別）都要列在這裡。登入憑證由 `deskkit_connect::sign_ins`
+//! 處理；照片、程式等對象本身不屬於 DeskKit，不在這裡。
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +19,9 @@ pub struct WidgetData {
     pub config_keys: &'static [&'static str],
     /// 資料資料夾最上層的專屬資料夾
     pub folders: &'static [&'static str],
-    /// 確認文字：會失去什麼
+    /// 內容也可能存在使用者自己的情境裡，解除安裝不會更動它們
+    pub in_scenes: bool,
+    /// 確認文字：會失去什麼；沒有值得一提的內容時為空字串
     pub lost: &'static str,
     /// 確認文字：還有沒送出的內容時才加上（宿主在打開確認時查詢）
     pub unsent: Option<&'static str>,
@@ -26,12 +29,28 @@ pub struct WidgetData {
     pub untouched: Option<&'static str>,
 }
 
+/// 打開解除安裝的確認時，由宿主查到的情形。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UninstallFacts {
+    /// 有還沒寫回帳號的修改
+    pub unsent: bool,
+    /// 會一併移除的登入（服務名稱）
+    pub sign_ins: Vec<String>,
+}
+
 /// 有自己資料的官方小工具。沒列出的沒有要刪除的資料，確認文字也不提。
 pub const WIDGET_DATA: &[WidgetData] = &[
     WidgetData {
         package: "com.deskkit.focus",
-        config_keys: &[],
+        config_keys: &[
+            "google_client_id",
+            "google_client_secret",
+            "ms_client_id",
+            "apple_id",
+            "apple_app_password",
+        ],
         folders: &[],
+        in_scenes: false,
         lost: "這台電腦上的待辦事項與完成統計會全部刪除。",
         unsent: Some("還沒寫回帳號的修改會一併刪除。"),
         untouched: Some("Google、Microsoft 或 iCloud 帳號裡的待辦不受影響。"),
@@ -40,6 +59,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.alarm",
         config_keys: &[],
         folders: &[],
+        in_scenes: false,
         lost: "設定好的鬧鐘會全部刪除。",
         unsent: None,
         untouched: None,
@@ -48,15 +68,26 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.timer",
         config_keys: &[],
         folders: &[],
+        in_scenes: false,
         lost: "進行中的計時與番茄鐘統計會全部刪除。",
         unsent: None,
         untouched: None,
     },
     WidgetData {
         package: "com.deskkit.time",
-        config_keys: &["title", "target_date", "more_dates", "ics_url"],
+        config_keys: &[
+            "title",
+            "target_date",
+            "more_dates",
+            "cities",
+            "ics_url",
+            "google_client_id",
+            "google_client_secret",
+            "ms_client_id",
+        ],
         folders: &[],
-        lost: "倒數的日子與行事曆訂閱網址會刪除。",
+        in_scenes: true,
+        lost: "倒數的日子、世界時鐘的城市與行事曆訂閱網址會刪除。",
         unsent: None,
         untouched: Some("帳號裡的行程不受影響。"),
     },
@@ -64,6 +95,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.launcher",
         config_keys: &["item_*"],
         folders: &[],
+        in_scenes: true,
         lost: "釘選的項目會全部移除。",
         unsent: None,
         untouched: Some("程式、檔案與資料夾本身不會刪除。"),
@@ -72,6 +104,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.album",
         config_keys: &["folder", "album_cursor", "album_scan"],
         folders: &[],
+        in_scenes: true,
         lost: "選好的相簿資料夾與播放進度會清除。",
         unsent: None,
         untouched: Some("照片本身不會刪除。"),
@@ -80,6 +113,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.stocks",
         config_keys: &["symbols"],
         folders: &[],
+        in_scenes: true,
         lost: "自選股票清單會刪除。",
         unsent: None,
         untouched: None,
@@ -88,15 +122,17 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.ai-usage",
         config_keys: &[],
         folders: &[],
+        in_scenes: false,
         lost: "累積的用量紀錄會刪除。",
         unsent: None,
-        untouched: Some("帳號的登入不受影響。"),
+        untouched: None,
     },
     WidgetData {
         package: "com.deskkit.power",
-        config_keys: &[],
+        config_keys: &["target_mode", "device_keyword"],
         folders: &[],
-        lost: "累積的電量紀錄會刪除。",
+        in_scenes: true,
+        lost: "累積的電量紀錄與指定顯示的裝置會刪除。",
         unsent: None,
         untouched: None,
     },
@@ -104,17 +140,38 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         package: "com.deskkit.io-network",
         config_keys: &[],
         folders: &[],
+        in_scenes: false,
         lost: "累積的磁碟空間紀錄會刪除。",
         unsent: None,
         untouched: None,
     },
     WidgetData {
         package: "com.deskkit.home",
-        config_keys: &[],
+        config_keys: &["device", "home_hidden"],
         folders: &["home"],
+        in_scenes: false,
         lost: "加入的裝置清單與它們的金鑰會刪除。",
         unsent: None,
         untouched: Some("裝置本身與手機上的 App 不受影響。"),
+    },
+    WidgetData {
+        package: "com.deskkit.weather",
+        config_keys: &["city"],
+        folders: &[],
+        in_scenes: true,
+        lost: "選好的城市會清除。",
+        unsent: None,
+        untouched: None,
+    },
+    WidgetData {
+        // 宿主寫入的狀態：裝置名稱與播放位置
+        package: "com.deskkit.media",
+        config_keys: &["audio_devices_state", "media_timeline_state"],
+        folders: &[],
+        in_scenes: false,
+        lost: "",
+        unsent: None,
+        untouched: None,
     },
 ];
 
@@ -125,13 +182,17 @@ pub fn data_of(package: &str) -> Option<&'static WidgetData> {
 }
 
 impl WidgetData {
-    /// 確認文字的完整說明：會失去什麼、什麼不受影響。`unsent` 是現在有沒有還沒送出的內容。
+    /// 確認文字的完整說明：會失去什麼、什麼不受影響。`facts` 是現在的情形。
     #[must_use]
-    pub fn describe_loss(&self, unsent: bool) -> String {
+    pub fn describe_loss(&self, facts: &UninstallFacts) -> String {
         let mut text = self.lost.to_string();
-        text.push_str(self.unsent.filter(|_| unsent).unwrap_or_default());
+        text.push_str(self.unsent.filter(|_| facts.unsent).unwrap_or_default());
+        if !facts.sign_ins.is_empty() {
+            let names = facts.sign_ins.join("、");
+            text.extend(["這個小工具的帳號登入也會移除：", &names, "。"]);
+        }
         text.push_str(self.untouched.unwrap_or_default());
-        if !self.config_keys.is_empty() {
+        if self.in_scenes {
             // 情境是使用者自己存的桌面，不是 DeskKit 的備份
             text.push_str("已儲存的情境會留著自己的一份。");
         }
@@ -213,8 +274,41 @@ mod tests {
                     data.package
                 );
             }
-            assert!(data.lost.ends_with('。'));
+            assert!(data.lost.is_empty() || data.lost.ends_with('。'));
         }
+    }
+
+    /// 使用者輸入的文字、宿主提供的清單（裝置）與宿主寫入的狀態都可能是個人內容：
+    /// 不是列為刪除，就是在這裡說明為什麼留著。
+    #[test]
+    fn nothing_personal_is_left_in_the_settings() {
+        // 計時的常用分鐘數
+        const KEPT: [(&str, &str); 1] = [("com.deskkit.timer", "presets")];
+        let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        let mut left = Vec::new();
+        let mut gone = 0;
+        for folder in std::fs::read_dir(widgets).expect("widgets").flatten() {
+            let Ok(text) = std::fs::read_to_string(folder.path().join("manifest.toml")) else {
+                continue;
+            };
+            let manifest = crate::WidgetManifest::from_toml_str(&text).expect("manifest");
+            let id = manifest.widget.id.as_str();
+            for field in &manifest.config {
+                let personal = field.field_type == crate::ConfigFieldType::Text
+                    || !field.options_from.is_empty()
+                    || field.host_only;
+                if !personal || KEPT.contains(&(id, field.key.as_str())) {
+                    continue;
+                }
+                if data_of(id).is_some_and(|d| d.owns_config_key(&field.key)) {
+                    gone += 1;
+                } else {
+                    left.push(format!("{id}: {}", field.key));
+                }
+            }
+        }
+        assert_eq!(left, Vec::<String>::new());
+        assert!(gone > 40, "{gone}");
     }
 
     #[test]
@@ -224,10 +318,7 @@ mod tests {
         for key in ["item_", "item_a", "display_style", "group_by_kind"] {
             assert!(!launcher.owns_config_key(key), "{key}");
         }
-        for account in ["google_client_secret", "apple_app_password", "ms_client_id"] {
-            assert!(WIDGET_DATA.iter().all(|d| !d.owns_config_key(account)));
-        }
-        assert!(data_of("com.deskkit.media").is_none());
+        assert!(data_of("com.deskkit.system-monitor").is_none());
         assert!(data_of("com.deskkit.focus#2").is_none());
         assert!(data_of("com.example.notes").is_none());
     }

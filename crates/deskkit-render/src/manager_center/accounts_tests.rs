@@ -1047,9 +1047,12 @@ fn uninstalling_asks_first_and_says_what_is_lost() {
                 ManagerHostEvent::LiveChange(result) => {
                     host.borrow_mut().push(result.uninstall_widget_ids.clone());
                 }
-                ManagerHostEvent::HasUnsentEdits { widget_id, unsent } => {
+                ManagerHostEvent::AskUninstallFacts { widget_id, facts } => {
                     assert_eq!(widget_id, FOCUS);
-                    *unsent = edits.get();
+                    facts.unsent = edits.get();
+                    if edits.get() {
+                        facts.sign_ins = vec!["Google 工作".into(), "Microsoft To Do".into()];
+                    }
                 }
                 _ => {}
             }
@@ -1067,6 +1070,7 @@ fn uninstalling_asks_first_and_says_what_is_lost() {
             );
             assert!(confirm.body.contains("從桌面移除"));
             assert!(!confirm.body.contains("還沒寫回"), "沒有未送出的修改就不提");
+            assert!(!confirm.body.contains("登入"), "沒有登入就不提");
             assert_eq!(confirm.dismiss_label(), "取消");
             // 取消：什麼都沒有發生
             rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
@@ -1078,7 +1082,7 @@ fn uninstalling_asks_first_and_says_what_is_lost() {
             assert!(
                 confirm
                     .body
-                    .contains("還沒寫回帳號的修改會一併刪除。Google、Microsoft"),
+                    .contains("還沒寫回帳號的修改會一併刪除。這個小工具的帳號登入也會移除：Google 工作、Microsoft To Do。Google、Microsoft"),
                 "{}",
                 confirm.body
             );
@@ -1094,12 +1098,25 @@ fn uninstalling_asks_first_and_says_what_is_lost() {
 
 #[test]
 fn a_widget_without_data_does_not_mention_any() {
-    let plain = uninstall_confirm(&official("com.deskkit.media", &[]), true);
+    let facts = UninstallFacts::default();
+    let plain = uninstall_confirm(&official("com.deskkit.media", &[]), 0, &facts);
     assert!(!plain.body.contains("刪除。"), "{}", plain.body);
+    // 從「正在播放」的分頁打開：先說這個小工具還包含什麼
+    assert_eq!(plain.title, "要解除安裝「媒體與音效」嗎？");
+    assert!(
+        plain.body.starts_with("包含：正在播放、音量。\n外觀"),
+        "{}",
+        plain.body
+    );
+    let two = uninstall_confirm(&official("com.deskkit.media", &[]), 2, &facts);
+    assert!(two.body.contains("\n桌面上的 2 張卡片會收起。"));
+    let single = uninstall_confirm(&official("com.deskkit.weather", &[]), 1, &facts);
+    assert!(!single.body.contains("包含："), "{}", single.body);
+    assert!(single.body.contains("選好的城市會清除。已儲存的情境"));
     let mut mine = official("com.deskkit.media", &[]);
     mine.source = PackageSource::UserInstalled;
     assert!(
-        uninstall_confirm(&mine, false)
+        uninstall_confirm(&mine, 1, &facts)
             .body
             .contains("設定與資料會一起刪除")
     );

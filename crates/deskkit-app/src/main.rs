@@ -24,6 +24,8 @@ mod card_dialogs;
 mod card_drag;
 mod card_menu;
 // 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
+#[cfg(test)]
+mod busy_pc_tests;
 #[allow(
     clippy::too_many_lines,
     clippy::many_single_char_names,
@@ -32,6 +34,7 @@ mod card_menu;
     clippy::ptr_arg
 )]
 mod card_replay;
+mod content_fault;
 mod crash_recovery;
 mod desktop_toast;
 mod device_options;
@@ -260,6 +263,8 @@ struct ActiveWidget {
     surface: Option<WidgetSurface>,
     /// 畫不出來時的重試（見 [`draw_fault`]）
     draw_fault: draw_fault::DrawFault,
+    /// 小工具沒有交出畫面時的重試（見 [`content_fault`]）
+    content_fault: content_fault::ContentFault,
     sandbox: SandboxedComponentWidget,
     diff_cache: FrameDiffCache,
     animator: WidgetAnimator,
@@ -912,6 +917,7 @@ fn new_wasm_host(opts: &CliOptions, data_root: Option<PathBuf>) -> Result<WasmCo
     let trusted = load_host_trust(opts);
     tracing::debug!(entries = trusted.len(), "已載入 .cwasm 信任集合");
     host.set_trusted_artifacts(trusted);
+    host.set_thread_cpu_clock(deskkit_desktop::thread_cpu_time);
     Ok(host)
 }
 
@@ -1815,6 +1821,14 @@ fn forget_finalized_ids<'a>(
     }
 }
 
+/// 版面是否把這個官方小工具記為已解除安裝。
+fn is_removed(persisted: &PersistedLayout, id: &str) -> bool {
+    persisted
+        .removed_bundled
+        .iter()
+        .any(|removed| removed == id)
+}
+
 /// 「復原」時限已過：真正刪除套件與其本機資料，並清掉它在隱藏清單中的殘留 ID。
 fn finalize_removal_and_forget(
     item: &PendingRemoval,
@@ -1826,8 +1840,8 @@ fn finalize_removal_and_forget(
     if !item.staged_package {
         let id = item.widget_id.as_str();
         if let Some(data_dir) = paths.configs_dir.parent() {
-            let removed = persisted.removed_bundled.iter().any(|r| r == id);
-            if own_data::delete(data_dir, id, removed) == own_data::Outcome::Failed {
+            let outcome = own_data::delete(data_dir, id, &|id| is_removed(persisted, id));
+            if outcome == own_data::Outcome::Failed {
                 save_status::record_message(own_data::failure_text(&bundled_name(search_dirs, id)));
             }
         }
@@ -3043,12 +3057,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         &mut persisted,
     );
     // 上次在「復原」時限內結束、當機或更新：接著刪除已解除安裝的官方小工具的資料
-    for id in own_data::resume(&data_dir, &|id| {
-        persisted
-            .removed_bundled
-            .iter()
-            .any(|removed| removed == id)
-    }) {
+    for id in own_data::resume(&data_dir, &|id| is_removed(&persisted, id)) {
         save_status::record_message(own_data::failure_text(&bundled_name(&search_dirs, &id)));
     }
     // 小工具沒有顯示的原因比上次意外結束更要緊：兩者都有時先說這個
@@ -4443,8 +4452,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     false
                                 }
-                                ManagerHostEvent::HasUnsentEdits { widget_id, unsent } => {
-                                    *unsent = own_data::has_unsent(&data_dir, widget_id);
+                                ManagerHostEvent::AskUninstallFacts { widget_id, facts } => {
+                                    *facts =
+                                        own_data::uninstall_facts(&data_dir, widget_id, &|id| {
+                                            is_removed(&persisted, id)
+                                        });
                                     false
                                 }
                                 ManagerHostEvent::IdleWait { wait_ms, paused } => {
@@ -5174,7 +5186,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         // 時限已過卻沒刪完的，趁現在刪完；仍刪不掉就先不安裝，
                                         // 說好要刪的資料不能再出現或送出
                                         if !removals.forget_unstaged(id)
-                                            && !own_data::ready_to_reinstall(&data_dir, id)
+                                            && !own_data::ready_to_reinstall(&data_dir, id, &|id| {
+                                                is_removed(&persisted, id)
+                                            })
                                         {
                                             save_status::record_message(own_data::reinstall_text(
                                                 &bundled_name(&search_dirs, id),
@@ -10290,6 +10304,11 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ..page(window(1000.0, 720.0))
     };
     let confirm = |id: &str| {
+        let sign_ins: &[&str] = match id {
+            "focus" => &["Google 工作", "Microsoft To Do"],
+            "time" => &["Google 日曆"],
+            _ => &[],
+        };
         let row = base
             .widgets
             .iter()
@@ -10297,7 +10316,10 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         let overlay = ManagerPreviewOverlay {
             accounts: Some(deskkit_render::ManagerPreviewAccounts {
                 uninstall: true,
-                unsent: true,
+                uninstall_facts: deskkit_common::widget_data::UninstallFacts {
+                    unsent: true,
+                    sign_ins: sign_ins.iter().map(ToString::to_string).collect(),
+                },
                 ..deskkit_render::ManagerPreviewAccounts::default()
             }),
             ..ManagerPreviewOverlay::default()
@@ -10332,7 +10354,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 format!("manager_store_{name}_{tag}"),
             ));
         }
-        for id in ["focus", "launcher", "media"] {
+        for id in ["focus", "launcher", "media", "time"] {
             if let Some((overlay, tab)) = confirm(id) {
                 let name = format!("manager_store_uninstall_{id}_{tag}");
                 shots.push((themed(base), overlay, tab, name));
@@ -11867,6 +11889,7 @@ fn mount_widget(
         window,
         surface: Some(surface),
         draw_fault: draw_fault::DrawFault::default(),
+        content_fault: content_fault::ContentFault::default(),
         sandbox,
         diff_cache: FrameDiffCache::default(),
         animator,
@@ -13160,6 +13183,7 @@ fn render_dirty_widgets(
             w.dirty = true;
             w.diff_cache = FrameDiffCache::default();
         }
+        w.dirty |= w.content_fault.take_retry(now);
         let step_due = w.animator.step_due(now);
         let rect = w.window.screen_rect();
         // 卡片位置改變（拖移／彈簧滑移）時重新裁切自模糊桌布，玻璃底圖隨卡片即時流動
@@ -13194,11 +13218,20 @@ fn render_dirty_widgets(
             let (nodes, wasm_us) = match w.on_render(dpi_scale, theme, timestamp_ms) {
                 Ok(res) => {
                     w.isolated_shown = false;
+                    w.content_fault.recovered();
                     res
                 }
                 Err(err) => {
-                    tracing::warn!(id = w.id(), error = %err, "小工具 on_render 失敗，切換安全隔離卡片或略過本幀");
-                    if w.sandbox.circuit_breaker().is_open() {
+                    let open = w.sandbox.circuit_breaker().is_open();
+                    if w.content_fault.failed(open, now) {
+                        tracing::warn!(
+                            id = w.id(),
+                            error = format!("{err:#}"),
+                            paused = open,
+                            "小工具沒有交出畫面"
+                        );
+                    }
+                    if open {
                         w.isolated_shown = true;
                         (
                             w.sandbox
@@ -13208,6 +13241,7 @@ fn render_dirty_widgets(
                             0,
                         )
                     } else {
+                        // 保留上一次的畫面，稍後再試
                         continue;
                     }
                 }

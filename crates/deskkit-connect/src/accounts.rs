@@ -584,6 +584,24 @@ pub fn cancel(account: Account, package: &str) -> bool {
     waiting
 }
 
+/// 小工具解除安裝：不再記得它的帳號狀態。憑證不見是因為解除安裝，不是授權失效。
+pub(crate) fn forget_package(package: &str) {
+    let mut reg = registry();
+    reg.health.retain(|(_, owner), _| owner != package);
+    if package == ai_login::WIDGET_ID {
+        reg.ai_seen.clear();
+    }
+    drop(reg);
+    forget_notices(package);
+}
+
+/// 清掉這個小工具留下的登入訊息。
+pub(crate) fn forget_notices(package: &str) {
+    let mut reg = registry();
+    reg.notices.retain(|(_, owner), _| owner != package);
+    reg.revision += 1;
+}
+
 /// 帳號清單顯示的內容可能改變了。
 pub(crate) fn touch() {
     registry().revision += 1;
