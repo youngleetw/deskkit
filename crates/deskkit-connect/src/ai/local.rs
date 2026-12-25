@@ -211,6 +211,31 @@ pub(crate) fn choose(service: &str, on: bool, data_dir: &Path) -> Result<(), Str
         .map_err(|e| format!("設定沒有保存: {e}"))
 }
 
+/// 清除這個來源在 `DeskKit` 資料夾裡的全部內容（解除安裝「AI 用量」時使用）：
+/// 使用者的選擇與工作資料夾；還在執行的程式先結束。官方程式自己的檔案與登入不碰。
+///
+/// # Errors
+/// 有東西刪不掉；可以再呼叫一次。
+#[cfg_attr(not(test), expect(dead_code, reason = "由解除安裝的清除流程呼叫"))]
+pub(crate) fn forget(data_dir: &Path) -> Result<(), String> {
+    let _turn = CHOICES.lock().unwrap_or_else(PoisonError::into_inner);
+    let choice = data_dir.join(CHOICE_FILE);
+    let tmp = deskkit_common::atomic_file::sibling_with_suffix(&choice, ".tmp");
+    let files = gone(std::fs::remove_file(tmp)).and(gone(std::fs::remove_file(choice)));
+    let folder = gone(local_program::stop_and_remove(&data_dir.join(WORK_DIR)));
+    files.and(folder)
+}
+
+/// 本來就不存在也算刪除成功。
+fn gone(result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("有檔案沒有刪除: {}", e.kind()))
+        }
+        _ => Ok(()),
+    }
+}
+
 // ── 讀取 ─────────────────────────────────────────────────────────────────────
 
 /// 上一次執行是什麼時候要求的。
@@ -242,11 +267,16 @@ pub(crate) fn fetch(program: &'static Program, data_dir: &Path, ask: &Ask) -> Fe
     }
     let started = Instant::now();
     let work_dir = data_dir.join(WORK_DIR);
+    let permit = local_program::Permit::now();
+    // 等待期間使用者可能已經改變選擇，或解除安裝了小工具
+    if !enabled(program.service, data_dir) {
+        return FetchOutcome::Later;
+    }
     let result = match program.locate() {
         Some(exe) => read(program, &exe, &|args, left| {
-            local_program::run(&exe, args, &work_dir, left)
+            local_program::run(&exe, args, &work_dir, left, permit)
         }),
-        None => Err(program.missing),
+        None => Err(Trouble::Text(program.missing)),
     };
     let seconds = started.elapsed().as_secs();
     tracing::info!(
@@ -258,20 +288,38 @@ pub(crate) fn fetch(program: &'static Program, data_dir: &Path, ask: &Ask) -> Fe
     match result {
         // 瀏覽器登入的資料保留：使用者之後可以改回去
         Ok(snapshot) => FetchOutcome::Ok(snapshot),
-        Err(text) => FetchOutcome::Err(text.to_string()),
+        Err(Trouble::Text(text)) => FetchOutcome::Err(text.to_string()),
+        // 已經不需要結果：不寫任何紀錄
+        Err(Trouble::Stopped) => FetchOutcome::Later,
+    }
+}
+
+/// 沒有讀到用量的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// 給使用者看的固定文字
+    Text(&'static str),
+    /// 執行途中被 [`forget`] 結束
+    Stopped,
+}
+
+impl From<&'static str> for Trouble {
+    fn from(text: &'static str) -> Self {
+        Self::Text(text)
     }
 }
 
 type Run<'a> = &'a dyn Fn(&[&str], Duration) -> Result<Finished, RunFault>;
 
 /// 檢查版本與登入，再讀取用量；全部加起來不超過 [`TIME_LIMIT`]。
-fn read(program: &Program, exe: &Path, run: Run<'_>) -> Result<UsageSnapshot, &'static str> {
+fn read(program: &Program, exe: &Path, run: Run<'_>) -> Result<UsageSnapshot, Trouble> {
     let deadline = Instant::now() + TIME_LIMIT;
     let step = |args: &[&str]| {
         run(args, deadline.saturating_duration_since(Instant::now())).map_err(|fault| match fault {
-            RunFault::TimedOut => program.slow,
-            RunFault::TooMuchOutput => program.unreadable,
-            RunFault::CannotStart => program.failed,
+            RunFault::TimedOut => Trouble::Text(program.slow),
+            RunFault::TooMuchOutput => Trouble::Text(program.unreadable),
+            RunFault::CannotStart => Trouble::Text(program.failed),
+            RunFault::Stopped => Trouble::Stopped,
         })
     };
     let (status, usage): (&[&str], &[&str]) = match program.kind {
@@ -296,7 +344,7 @@ fn read(program: &Program, exe: &Path, run: Run<'_>) -> Result<UsageSnapshot, &'
         ),
     };
     if !step(status)?.success {
-        return Err(program.signed_out);
+        return Err(program.signed_out.into());
     }
     let done = step(usage)?;
     let text = String::from_utf8_lossy(&done.stdout);
@@ -306,10 +354,10 @@ fn read(program: &Program, exe: &Path, run: Run<'_>) -> Result<UsageSnapshot, &'
     };
     match parsed {
         Report::Usage(snapshot) => Ok(snapshot),
-        Report::SignedOut => Err(program.signed_out),
-        Report::Nothing => Err(program.no_usage),
-        Report::Unreadable if done.success => Err(program.unreadable),
-        Report::Unreadable => Err(program.failed),
+        Report::SignedOut => Err(program.signed_out.into()),
+        Report::Nothing => Err(program.no_usage.into()),
+        Report::Unreadable if done.success => Err(program.unreadable.into()),
+        Report::Unreadable => Err(program.failed.into()),
     }
 }
 
@@ -323,8 +371,8 @@ static CHECKED: Mutex<Option<Stamp>> = Mutex::new(None);
 fn check_version(
     program: &Program,
     exe: &Path,
-    step: &dyn Fn(&[&str]) -> Result<Finished, &'static str>,
-) -> Result<(), &'static str> {
+    step: &dyn Fn(&[&str]) -> Result<Finished, Trouble>,
+) -> Result<(), Trouble> {
     let stamp = std::fs::metadata(exe)
         .ok()
         .map(|m| (exe.to_path_buf(), m.len(), m.modified().ok()));
@@ -339,8 +387,8 @@ fn check_version(
             *checked() = stamp;
             Ok(())
         }
-        Some(_) => Err(program.too_old),
-        None => Err(program.unreadable),
+        Some(_) => Err(program.too_old.into()),
+        None => Err(program.unreadable.into()),
     }
 }
 

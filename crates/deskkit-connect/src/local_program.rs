@@ -12,6 +12,7 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,44 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// 同一時間只執行一個外部程式。
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// [`stop_and_remove`] 呼叫過幾次。
+static STOPS: AtomicU64 = AtomicU64::new(0);
+
+/// 執行許可：取得之後呼叫過 [`stop_and_remove`] 就失效。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Permit(u64);
+
+impl Permit {
+    pub(crate) fn now() -> Self {
+        Self(STOPS.load(Ordering::SeqCst))
+    }
+
+    fn valid(self) -> bool {
+        self.0 == STOPS.load(Ordering::SeqCst)
+    }
+}
+
+/// 結束我們啟動、還在執行的程式，再刪除工作資料夾。之前取得的許可全部失效，
+/// 所以資料夾不會又被建立。
+///
+/// `remove_dir_all` 不會進入連結：資料夾或裡面的項目是連結時，只移除連結本身。
+pub(crate) fn stop_and_remove(work_dir: &Path) -> std::io::Result<()> {
+    STOPS.fetch_add(1, Ordering::SeqCst);
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_dir_all(work_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // 剛結束的程式可能還握著資料夾一下子
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(POLL);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// 執行失敗的種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunFault {
@@ -38,6 +77,8 @@ pub(crate) enum RunFault {
     TimedOut,
     /// 輸出太多
     TooMuchOutput,
+    /// 被 [`stop_and_remove`] 結束或不再允許執行
+    Stopped,
 }
 
 /// 程式結束後的結果。刻意不實作 `Debug`：輸出可能含帳號資料。
@@ -79,8 +120,12 @@ pub(crate) fn run(
     args: &[&str],
     work_dir: &Path,
     limit: Duration,
+    permit: Permit,
 ) -> Result<Finished, RunFault> {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    if !permit.valid() {
+        return Err(RunFault::Stopped);
+    }
     if !runnable(exe) || std::fs::create_dir_all(work_dir).is_err() {
         return Err(RunFault::CannotStart);
     }
@@ -121,6 +166,7 @@ pub(crate) fn run(
         let fault = match (child.try_wait(), drained) {
             (_, Some(false)) => RunFault::TooMuchOutput,
             (Ok(Some(status)), _) => break status,
+            _ if !permit.valid() => RunFault::Stopped,
             (Ok(None), _) if Instant::now() < deadline => {
                 std::thread::sleep(POLL);
                 continue;
@@ -163,6 +209,10 @@ fn collect(mut pipe: impl Read, output: &Mutex<Vec<u8>>) -> bool {
     }
 }
 
+/// 停止會影響所有執行中的程式：會執行或停止程式的測試輪流進行。
+#[cfg(test)]
+pub(crate) static TESTS: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,7 +232,7 @@ mod tests {
     /// 以固定內容的指令檔代替官方程式。
     fn script(dir: &Path, text: &str, limit: Duration) -> Result<Finished, RunFault> {
         std::fs::write(dir.join("fake.cmd"), text).expect("script");
-        run(&cmd(), &["/d", "/c", "fake.cmd"], dir, limit)
+        run(&cmd(), &["/d", "/c", "fake.cmd"], dir, limit, Permit::now())
     }
 
     #[test]
@@ -212,6 +262,7 @@ mod tests {
 
     #[test]
     fn output_and_exit_code_are_returned() {
+        let _turn = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = temp("run");
         let long = Duration::from_secs(20);
         let done = script(&dir, "@echo off\r\necho hello\r\necho no 1>&2\r\n", long);
@@ -224,15 +275,46 @@ mod tests {
         let asked = script(&dir, "@set /p x=\r\n@echo end\r\n", long);
         assert!(asked.ok().expect("done").stdout.ends_with(b"end\r\n"));
         assert_eq!(
-            run(&dir.join("none.exe"), &[], &dir, long).err(),
+            run(&dir.join("none.exe"), &[], &dir, long, Permit::now()).err(),
             Some(RunFault::CannotStart)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 要求停止：執行中的程式立刻結束，之前取得的許可不能再用，之後的照常。
+    #[test]
+    fn stopping_ends_the_running_program() {
+        let _turn = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = temp("stop");
+        std::fs::write(
+            dir.join("wait.cmd"),
+            "@echo x>started.txt\r\n@ping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .expect("script");
+        let permit = Permit::now();
+        let long = Duration::from_secs(25);
+        let worker = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                run(&cmd(), &["/d", "/c", "wait.cmd"], &dir, long, permit).err()
+            })
+        };
+        let started = Instant::now();
+        while !dir.join("started.txt").exists() && started.elapsed() < long {
+            std::thread::sleep(POLL);
+        }
+        stop_and_remove(&dir).expect("folder is free");
+        assert_eq!(worker.join().expect("worker"), Some(RunFault::Stopped));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let again = run(&cmd(), &["/d", "/c", "exit"], &dir, long, permit);
+        assert_eq!(again.err(), Some(RunFault::Stopped));
+        assert!(!dir.exists(), "停止後不會再建立資料夾");
+    }
+
     /// 超過時間：連同它啟動的程式一起結束。
     #[test]
     fn a_slow_program_is_ended_with_its_children() {
+        let _turn = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = temp("slow");
         std::fs::write(
             dir.join("child.cmd"),

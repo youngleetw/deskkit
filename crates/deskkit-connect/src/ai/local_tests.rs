@@ -146,6 +146,10 @@ fn play(service: &str, exe: &Path, steps: &[Step]) -> (Result<UsageSnapshot, &'s
         })
     });
     let unused = left.borrow().len();
+    let result = result.map_err(|trouble| match trouble {
+        Trouble::Text(text) => text,
+        Trouble::Stopped => "stopped",
+    });
     (result, unused)
 }
 
@@ -172,6 +176,7 @@ fn sign_in_is_checked_before_asking_for_usage() {
         (Err(RunFault::TimedOut), agy.slow),
         (Err(RunFault::TooMuchOutput), agy.unreadable),
         (Err(RunFault::CannotStart), agy.failed),
+        (Err(RunFault::Stopped), "stopped"),
         (Ok((true, "?")), agy.unreadable),
         (Ok((false, "?")), agy.failed),
     ] {
@@ -260,6 +265,43 @@ fn the_choice_is_kept_per_service_and_shown_texts_are_fixed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 清除全部內容：選擇與工作資料夾都刪除；連結只移除本身，別的資料不碰。
+#[test]
+fn forgetting_removes_only_our_own_files() {
+    let _turn = local_program::TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("deskkit-local-forget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outside = dir.join("outside");
+    let data = dir.join("data");
+    for sub in [&outside, &data.join(WORK_DIR)] {
+        std::fs::create_dir_all(sub).expect("dir");
+    }
+    std::fs::write(outside.join("keep.txt"), "keep").expect("write");
+    std::fs::write(data.join("other.json"), "keep").expect("write");
+    std::fs::write(data.join(WORK_DIR).join("left.txt"), "x").expect("write");
+    let link = |at: &Path| {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([at, &outside])
+            .output()
+            .expect("cmd");
+        assert!(made.status.success());
+    };
+    link(&data.join(WORK_DIR).join("inner"));
+    choose("gemini", true, &data).expect("save");
+    forget(&data).expect("forget");
+    assert!(!enabled("gemini", &data) && !data.join(WORK_DIR).exists());
+    // 工作資料夾本身是連結
+    link(&data.join(WORK_DIR));
+    forget(&data).expect("forget");
+    assert!(std::fs::symlink_metadata(data.join(WORK_DIR)).is_err());
+    forget(&data).expect("nothing left");
+    assert!(outside.join("keep.txt").exists() && data.join("other.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 對實際安裝的 `agy` 執行一次；只印出額度，不印出帳號。手動執行：
 /// `cargo test -p deskkit-connect -- --ignored real_agy --nocapture`
 #[test]
@@ -270,7 +312,7 @@ fn real_agy_answers_the_parser() {
     let dir = std::env::temp_dir().join(format!("deskkit-local-real-{}", std::process::id()));
     let started = Instant::now();
     let snapshot = read(agy, &exe, &|args, left| {
-        local_program::run(&exe, args, &dir, left)
+        local_program::run(&exe, args, &dir, left, local_program::Permit::now())
     });
     println!("{:?} {snapshot:?}", started.elapsed());
     assert!(snapshot.is_ok());
