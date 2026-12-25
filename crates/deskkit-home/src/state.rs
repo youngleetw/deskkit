@@ -58,6 +58,9 @@ pub struct DeviceView {
     /// 只有內建的基本功能，可以取得完整規格（只給管理中心）
     #[serde(skip)]
     pub basic: bool,
+    /// 不支援這個型號：沒有任何控制項（卡片以 [`Self::error`] 說明）
+    #[serde(skip)]
+    pub unsupported: bool,
 }
 
 /// 一個場景。
@@ -221,6 +224,7 @@ mod tests {
             seen: 5,
             controls: Vec::new(),
             basic: true,
+            unsupported: false,
         }
     }
 

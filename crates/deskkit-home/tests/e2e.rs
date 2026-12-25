@@ -449,6 +449,57 @@ fn old_devices_use_the_old_protocol() {
     });
 }
 
+/// 空氣清淨機這類裝置的 2.1 不是電源：讀不到開或關就不顯示開關，也不寫入。
+#[test]
+fn a_guessed_power_switch_is_never_written_blindly() {
+    let device = Sim::start(19, token(), "zhimi.airpurifier.ma4").unwrap();
+    device.state().values.insert(ON, json!(0));
+    let b = bench("guess");
+    let id = b.add(&device, "清淨機", "");
+    b.engine.watch(true);
+    wait("上線", || b.device(&id).link == Link::Online);
+    assert_eq!(b.device(&id).on, None);
+    let _ = b.engine.act(Act::Power {
+        id: id.clone(),
+        on: true,
+    });
+    wait("說明", || !b.device(&id).error.is_empty());
+    assert_eq!(device.count("set_properties"), 0);
+}
+
+/// 不支援的型號：看得到裝置與說明，但什麼都不能操作，也不會把型號送出去。
+#[test]
+fn unsupported_models_can_only_be_seen() {
+    for (did, model) in [(30, "yeelink.bhf_light.v13"), (31, "yeelink.ven_fan.vf3")] {
+        let device = Sim::start(did, token(), model).unwrap();
+        let b = bench(model);
+        let id = b.add(&device, "裝置", "");
+        b.engine.watch(true);
+        wait("上線", || b.device(&id).link == Link::Online);
+        let shown = b.device(&id);
+        assert!(shown.unsupported && !shown.basic, "{model}");
+        assert_eq!(shown.error, "不支援這款裝置");
+        assert!(shown.on.is_none() && shown.controls.is_empty());
+        let _ = b.engine.act(Act::Power {
+            id: id.clone(),
+            on: true,
+        });
+        let _ = b.engine.act(Act::Set {
+            id: id.clone(),
+            key: "2.1".to_string(),
+            value: "true".to_string(),
+        });
+        let _ = b.engine.edit(Edit::FetchSpec(id.clone()));
+        std::thread::sleep(Duration::from_millis(400));
+        let calls = device.state().calls.clone();
+        assert!(
+            calls.iter().all(|(method, _)| method == "miIO.info"),
+            "{model}: {calls:?}"
+        );
+        assert_eq!(b.fetches.load(Ordering::Relaxed), 0);
+    }
+}
+
 // ── 惡意或損壞的封包 ─────────────────────────────────────────────────────────
 
 #[test]

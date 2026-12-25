@@ -1,10 +1,13 @@
 //! 內建的裝置規格：不必連到任何網站就能使用的基本功能。
 //!
-//! 只列有把握的項目：認得的型號列出完整功能；其他型號依名稱判斷種類，只提供電源開關
-//! （多數裝置的電源都在 2.1），讀不到的項目不會顯示。
+//! - `yeelink.light.lamp4` 的編號與範圍已和 `miot-spec.org` 的公開規格核對過（2026-12-25）。
+//! - 其他型號依名稱判斷種類，只**猜測**主電源在 2.1：`cuco.plug.v3`、`yeelink.light.mono1` 的公開規格是這樣，
+//!   但 `zhimi.airpurifier.ma4` 的 2.1 是故障代碼、電源在 2.2。所以猜測的電源要先讀到開或關，才會顯示與寫入
+//!   （見 `runner`）；取得完整規格後就不再用猜的。
+//! - [`unsupported`] 的型號不提供任何控制。
 
 use crate::miot::Prop;
-use crate::spec::{ListItem, Property, Service, Spec};
+use crate::spec::{Property, Service, Spec};
 
 /// 一份內建規格。
 #[derive(Debug, Clone)]
@@ -19,7 +22,6 @@ struct P(u32, &'static str, &'static str, F);
 
 enum F {
     Range([f64; 3]),
-    List(&'static [(i64, &'static str)]),
     None,
 }
 
@@ -45,18 +47,7 @@ fn service(iid: u32, name: &str, props: &[P]) -> Service {
                     F::Range(r) => Some(r.to_vec()),
                     _ => None,
                 },
-                list: match limits {
-                    F::List(items) => Some(
-                        items
-                            .iter()
-                            .map(|(value, text)| ListItem {
-                                value: *value,
-                                description: (*text).to_string(),
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                },
+                list: None,
             })
             .collect(),
         actions: Vec::new(),
@@ -75,7 +66,6 @@ fn kind_of(model: &str) -> &'static str {
     let part = model.split('.').nth(1).unwrap_or("");
     [
         ("light", "light"),
-        ("bhf_light", "light"),
         ("plug", "outlet"),
         ("switch", "switch"),
         ("fan", "fan"),
@@ -90,6 +80,12 @@ fn kind_of(model: &str) -> &'static str {
     .iter()
     .find(|(name, _)| *name == part)
     .map_or("", |(_, kind)| kind)
+}
+
+/// 不支援的型號：主電源的意義和一般裝置不同，猜測會誤控，所以沒有任何控制項，也不能取得規格。
+#[must_use]
+pub fn unsupported(model: &str) -> bool {
+    matches!(model, "yeelink.bhf_light.v13" | "yeelink.ven_fan.vf3")
 }
 
 /// 某個型號的內建規格。`legacy` 表示這台裝置確定使用舊協定（以名稱而不是編號存取，可以多列功能）。
@@ -114,38 +110,7 @@ pub fn for_model(model: &str, legacy: bool) -> Builtin {
             );
             (spec("light", vec![light]), true)
         }
-        "yeelink.bhf_light.v13" => {
-            let light = service(2, "light", &[ON]);
-            let heater = service(
-                3,
-                "ptc-bath-heater",
-                &[
-                    P(1, "heating", "bool", F::None),
-                    P(2, "blow", "bool", F::None),
-                    P(3, "ventilation", "bool", F::None),
-                    P(
-                        4,
-                        "heat-level",
-                        "uint8",
-                        F::List(&[(1, "Low"), (2, "High")]),
-                    ),
-                ],
-            );
-            (spec("light", vec![light, heater]), true)
-        }
-        "yeelink.ven_fan.vf3" => {
-            let fan = service(
-                2,
-                "ceiling-fan",
-                &[
-                    ON,
-                    P(2, "fan-level", "uint8", F::List(&[(1, "Low"), (2, "High")])),
-                    P(3, "vertical-swing", "bool", F::None),
-                ],
-            );
-            let light = service(3, "light", &[ON, P(3, "brightness", "uint8", PERCENT)]);
-            (spec("ceiling-fan", vec![fan, light]), true)
-        }
+        model if unsupported(model) => (spec("", Vec::new()), true),
         _ => {
             let kind = kind_of(model);
             let mut props = vec![ON];
@@ -159,7 +124,7 @@ pub fn for_model(model: &str, legacy: bool) -> Builtin {
     Builtin { spec, complete }
 }
 
-/// 一般裝置的電源位址（測試與場景使用）。
+/// 猜測的主電源位址（測試也使用）。
 pub const COMMON_POWER: Prop = Prop::new(2, 1);
 
 #[cfg(test)]
@@ -184,14 +149,36 @@ mod tests {
         assert!(old.spec.property(Prop::new(2, 2)).is_some());
     }
 
+    /// 編號與範圍抄自 `miot-spec.org` 的 `urn:miot-spec-v2:device:light:0000A001:yeelink-lamp4:1`。
     #[test]
-    fn known_models_are_complete() {
-        for model in [
-            "yeelink.light.lamp4",
-            "yeelink.bhf_light.v13",
-            "yeelink.ven_fan.vf3",
-        ] {
-            assert!(for_model(model, false).complete, "{model}");
+    fn the_known_lamp_matches_its_public_spec() {
+        let built = for_model("yeelink.light.lamp4", false);
+        assert!(built.complete);
+        let of = |piid| built.spec.property(Prop::new(2, piid)).unwrap();
+        assert_eq!((of(1).name(), of(1).format.as_str()), ("on", "bool"));
+        assert_eq!(
+            (of(2).name(), of(2).format.as_str()),
+            ("brightness", "uint8")
+        );
+        assert_eq!(of(2).range, Some(vec![1.0, 100.0, 1.0]));
+        assert_eq!(
+            (of(3).name(), of(3).format.as_str()),
+            ("color-temperature", "uint32")
+        );
+        assert_eq!(of(3).range, Some(vec![2600.0, 5000.0, 1.0]));
+    }
+
+    #[test]
+    fn unsupported_models_have_no_control_not_even_power() {
+        for model in ["yeelink.bhf_light.v13", "yeelink.ven_fan.vf3"] {
+            assert!(unsupported(model));
+            for legacy in [false, true] {
+                let built = for_model(model, legacy);
+                assert!(built.complete && built.spec.power().is_none(), "{model}");
+                assert!(built.spec.services.is_empty());
+            }
+            assert!(crate::legacy::find(model).is_none());
         }
+        assert!(crate::legacy::find("yeelink.light.mono1").is_some());
     }
 }

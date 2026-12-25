@@ -50,6 +50,8 @@ pub enum ManagerHomeState {
     Offline,
     /// Token 不正確或已變更
     TokenInvalid,
+    /// 不支援這個型號
+    Unsupported,
 }
 
 /// 一台裝置。
@@ -366,6 +368,7 @@ const fn state_text(state: ManagerHomeState) -> &'static str {
         ManagerHomeState::Online => "已連線",
         ManagerHomeState::Offline => "離線",
         ManagerHomeState::TokenInvalid => "需要新的 Token",
+        ManagerHomeState::Unsupported => "不支援",
     }
 }
 
@@ -373,9 +376,10 @@ fn state_color(state: ManagerHomeState, colors: &ManagerColors) -> ColorRgba {
     match state {
         ManagerHomeState::On | ManagerHomeState::Online => colors.status_on,
         ManagerHomeState::TokenInvalid => colors.danger_text,
-        ManagerHomeState::Checking | ManagerHomeState::Off | ManagerHomeState::Offline => {
-            colors.text_muted
-        }
+        ManagerHomeState::Checking
+        | ManagerHomeState::Off
+        | ManagerHomeState::Offline
+        | ManagerHomeState::Unsupported => colors.text_muted,
     }
 }
 

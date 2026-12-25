@@ -95,7 +95,10 @@ impl Runner {
     /// 依型號重新選擇規格：下載過的優先，否則用內建的。
     pub fn load_spec(&mut self) {
         let model = &self.device.model;
-        if let Some(spec) = spec::cached(&self.specs_dir, model) {
+        let cached = (!builtin::unsupported(model))
+            .then(|| spec::cached(&self.specs_dir, model))
+            .flatten();
+        if let Some(spec) = cached {
             self.spec = spec;
             self.basic = false;
         } else {
@@ -217,6 +220,11 @@ impl Runner {
     fn write(&mut self, c: &mut Client, p: Prop, value: &Text) -> Result<(), Error> {
         let property = self.spec.property(p).filter(|_| self.writable(p));
         let property = property.ok_or(Error::Protocol("這台裝置沒有這個功能"))?;
+        // 內建規格的電源位址是猜的：沒有先讀到開或關時不寫入，以免改到別的項目
+        let guessed = self.basic && self.spec.power() == Some(p);
+        if guessed && self.power().is_none() {
+            return Err(Error::Protocol("取得完整功能後才能開關"));
+        }
         let value = match value {
             Text::Raw(text) => property.parse(text).map_err(Error::Protocol)?,
             Text::Value(value) => {

@@ -19,10 +19,6 @@ const KNOWN: &[(&str, &str, &str)] = &[
     ("fan-level", "風速", "fan_level"),
     ("mode", "模式", "mode"),
     ("color-temperature", "色溫", "color_temp"),
-    ("heating", "暖風", "other"),
-    ("heat-level", "暖風檔位", "fan_level"),
-    ("blow", "涼風", "other"),
-    ("ventilation", "換氣", "other"),
     ("target-humidity", "設定濕度", "other"),
     ("temperature", "溫度", "temperature"),
     ("relative-humidity", "濕度", "humidity"),
@@ -240,7 +236,6 @@ mod tests {
         let of = |model| controls(&crate::builtin::for_model(model, false).spec);
         let labels = |model| of(model).iter().map(|c| c.label).collect::<Vec<_>>();
         assert_eq!(labels("yeelink.light.lamp4"), ["亮度", "色溫"]);
-        assert_eq!(labels("yeelink.ven_fan.vf3"), ["亮度", "風速", "上下擺風"]);
         assert!(labels("cuco.plug.v3").is_empty(), "電源不列在控制項");
         let brightness = &of("yeelink.light.lamp4")[0];
         assert_eq!(brightness.kind, ControlType::Range);

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::addr::Reach;
+use crate::builtin;
 use crate::client::{Client, Error};
 use crate::controls::{Target, parse_key};
 use crate::discovery::{self, Found, Lan};
@@ -415,6 +416,7 @@ impl Slot {
                 seen: 0,
                 controls: Vec::new(),
                 basic: false,
+                unsupported: false,
             },
             device,
             runner: None,
@@ -1045,7 +1047,7 @@ impl Core {
         let Some(slot) = self.slots.iter().find(|s| s.device.id == id) else {
             return;
         };
-        if self.working() {
+        if self.working() || builtin::unsupported(&slot.device.model) {
             return;
         }
         let model = slot.device.model.clone();
@@ -1074,12 +1076,20 @@ impl Core {
         let mut devices: Vec<DeviceView> = self
             .slots
             .iter()
-            .map(|s| DeviceView {
-                name: s.device.name.clone(),
-                room: s.device.room.clone(),
-                busy: s.busy(),
-                error: s.error.clone(),
-                ..s.view.clone()
+            .map(|s| {
+                let unsupported = builtin::unsupported(&s.device.model);
+                DeviceView {
+                    name: s.device.name.clone(),
+                    room: s.device.room.clone(),
+                    busy: s.busy(),
+                    error: if unsupported {
+                        "不支援這款裝置".to_string()
+                    } else {
+                        s.error.clone()
+                    },
+                    unsupported,
+                    ..s.view.clone()
+                }
             })
             .collect();
         // 沒有房間的排在最後
@@ -1150,7 +1160,7 @@ impl Core {
 
 /// 沒有輸入名稱時的預設名稱。
 fn default_name(model: &str) -> &'static str {
-    match crate::controls::device_kind(&crate::builtin::for_model(model, false).spec) {
+    match crate::controls::device_kind(&builtin::for_model(model, false).spec) {
         "light" => "燈",
         "plug" => "插座",
         "switch" => "開關",

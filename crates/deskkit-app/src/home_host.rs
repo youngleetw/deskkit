@@ -332,6 +332,7 @@ fn state_of(device: &DeviceView) -> ManagerHomeState {
         (Link::Checking, _) => ManagerHomeState::Checking,
         (Link::Offline, _) => ManagerHomeState::Offline,
         (Link::TokenInvalid, _) => ManagerHomeState::TokenInvalid,
+        (Link::Online, _) if device.unsupported => ManagerHomeState::Unsupported,
         (Link::Online, Some(true)) => ManagerHomeState::On,
         (Link::Online, Some(false)) => ManagerHomeState::Off,
         (Link::Online, None) => ManagerHomeState::Online,

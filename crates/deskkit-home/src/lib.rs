@@ -11,18 +11,16 @@
 //! ## 來源
 //!
 //! 部分程式改寫自本專案作者自己的專案 mihone，並加上長度、深度與位址的限制：[`packet`]、[`client`]、[`miot`]、
-//! [`spec`]、[`legacy`]、[`yeelink`]、[`discovery`]、`zh` 與模擬裝置的內容較接近原本；[`store`] 與 `runner` 沿用它的設計。
+//! [`spec`]、[`legacy`]、[`discovery`]、`zh` 與模擬裝置的內容較接近原本；[`store`] 與 `runner` 沿用它的設計。
 //!
-//! 協定事實（欄位、方法名稱、數值、行為）來自 mihone 的研究紀錄，紀錄中列出的來源是：
+//! 協定事實（欄位、方法名稱、數值、行為）主要經由 mihone 與它的研究紀錄取得，紀錄中列出的來源是：
 //!
 //! - `OpenMiHome` 的協定文件（`mihome-binary-protocol`）與其 issue #4、#11 的更正；`miot-spec.org` 的公開規格。
 //! - python-miio（GPL-3.0）：核對封包格式，以及不合法 JSON 的修補、舊款插座的方法等裝置行為。
-//!   依紀錄，讀原始碼與寫程式的人分開，中間只傳遞事實，不傳遞程式碼。
-//! - mijia-desktop（MIT）：部分機型的行為，包含 [`yeelink`] 的指令與欄位；該專案自述並非淨室開發，
-//!   這些指令在它的原始碼中註明取自原廠外掛的行為。
+//! - mijia-desktop（MIT）：讀寫的行為，例如一個屬性會讓整批讀取失敗、動作參數的格式與錯誤碼的意義。
 //! - MiHome-Windows 與 mijia-api（皆為 GPL-3.0）也核對過，但沒有區域網路協定的內容可用。
 //!
-//! 以上是紀錄，不是法律意見。[`builtin`] 的屬性編號與範圍沒有留下個別來源，也還沒有以實機確認。
+//! 以上是紀錄，不是法律意見。[`builtin`] 的編號另外和 `miot-spec.org` 核對過，但還沒有以實機確認。
 
 #![forbid(unsafe_code)]
 
@@ -41,7 +39,6 @@ pub mod sim;
 pub mod spec;
 pub mod state;
 pub mod store;
-pub mod yeelink;
 mod zh;
 
 pub use addr::Reach;

@@ -5,16 +5,10 @@ use serde_json::{Value, json};
 use crate::client::{Client, Error, Retry};
 use crate::miot::{NO_VALUE, Prop, PropResult};
 use crate::spec::Spec;
-use crate::yeelink::Driver;
 
-/// 一款舊裝置的存取方式。
+/// 一款舊裝置的存取方式：屬性與方法一對一。
 #[derive(Debug, Clone, Copy)]
-pub enum Profile {
-    /// 屬性與方法一對一
-    Table(&'static [Mapping]),
-    /// 一對一不夠用的機型
-    Driver(Driver),
-}
+pub struct Profile(&'static [Mapping]);
 
 /// 一個屬性對應的舊方法。
 #[derive(Debug, Clone, Copy)]
@@ -54,15 +48,13 @@ const YEELIGHT: &[Mapping] = &[
 /// 型號適用的舊協定；沒有時為 `None`。
 #[must_use]
 pub fn find(model: &str) -> Option<Profile> {
-    Some(match model {
-        "yeelink.bhf_light.v13" => Profile::Driver(Driver::BathHeater),
-        "yeelink.ven_fan.vf3" => Profile::Driver(Driver::VentFan),
-        "chuangmi.plug.v1" => Profile::Table(PLUG_V1),
-        "chuangmi.plug.v3" => Profile::Table(PLUG_V3),
-        m if m.starts_with("chuangmi.plug.") => Profile::Table(PLUG),
-        m if m.starts_with("yeelink.light.") => Profile::Table(YEELIGHT),
+    Some(Profile(match model {
+        "chuangmi.plug.v1" => PLUG_V1,
+        "chuangmi.plug.v3" => PLUG_V3,
+        m if m.starts_with("chuangmi.plug.") => PLUG,
+        m if m.starts_with("yeelink.light.") => YEELIGHT,
         _ => return None,
-    })
+    }))
 }
 
 /// 裝置是否以「沒有這個方法」拒絕 `MIoT` 呼叫。
@@ -89,15 +81,12 @@ impl Mapping {
 
 impl Profile {
     fn mapping(self, spec: &Spec, p: Prop) -> Option<Mapping> {
-        let Self::Table(table) = self else {
-            return None;
-        };
         // 只對應主電源，以免把指示燈的開關當成電源
         let name = spec.property(p)?.name();
         if name == "on" && spec.power() != Some(p) {
             return None;
         }
-        table.iter().find(|m| m.name == name).copied()
+        self.0.iter().find(|m| m.name == name).copied()
     }
 
     /// 讀取；沒有對應方法的屬性不在結果裡。
@@ -110,15 +99,6 @@ impl Profile {
         spec: &Spec,
         props: &[Prop],
     ) -> Result<Vec<(Prop, PropResult)>, Error> {
-        if let Self::Driver(driver) = self {
-            let values = get_prop(c, driver.fields())?;
-            let one = |p: &Prop| {
-                let name = spec.property(*p)?.name();
-                let read = driver.read(&values, spec.service_name(p.siid), name)?;
-                Some((*p, read.ok_or(NO_VALUE)))
-            };
-            return Ok(props.iter().filter_map(one).collect());
-        }
         let maps: Vec<(Prop, Mapping)> = props
             .iter()
             .filter_map(|p| Some((*p, self.mapping(spec, *p)?)))
@@ -143,18 +123,6 @@ impl Profile {
     /// # Errors
     /// 沒有對應的方法、裝置沒有回覆或拒絕。
     pub fn set(self, c: &mut Client, spec: &Spec, p: Prop, value: &Value) -> Result<(), Error> {
-        if let Self::Driver(driver) = self {
-            let values = get_prop(c, driver.fields())?;
-            let name = spec.property(p).map_or("", |x| x.name());
-            let calls = driver
-                .write(&values, spec.service_name(p.siid), name, value)
-                .map_err(Error::Protocol)?;
-            // 前一步失敗就停止；沒有錯誤即視為接受，由之後的回讀確認
-            for (method, params) in calls {
-                c.call(method, &params, Retry::Idempotent)?;
-            }
-            return Ok(());
-        }
         let (method, params) = self
             .mapping(spec, p)
             .and_then(|m| m.request(value))
@@ -204,10 +172,7 @@ mod tests {
 
     #[test]
     fn models_map_to_their_own_methods() {
-        let on = |model| match find(model).unwrap() {
-            Profile::Table(t) => t[0],
-            Profile::Driver(_) => unreachable!(),
-        };
+        let on = |model| find(model).unwrap().0[0];
         assert_eq!(
             on("chuangmi.plug.m3").request(&json!(true)),
             Some(("set_power", json!(["on"])))

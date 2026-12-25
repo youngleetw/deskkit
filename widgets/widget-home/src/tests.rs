@@ -627,6 +627,7 @@ fn the_real_host_state_can_be_read_and_answered() {
                 control("a2.1", "action", ControlType::Action, json!(null)),
             ],
             basic: false,
+            unsupported: false,
         }],
         scenes: Vec::new(),
     };
