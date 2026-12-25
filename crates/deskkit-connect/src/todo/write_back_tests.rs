@@ -1,5 +1,6 @@
 //! 以本機迴路上的替身伺服器驗證存回帳號的流程；內容都是編造的，不連線真正的服務。
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -184,9 +185,9 @@ impl Service {
         let body = request.body.unwrap_or(&[]);
         let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.path);
         for (key, value) in request.headers {
-            head.push_str(&format!("{key}: {value}\r\n"));
+            let _ = write!(head, "{key}: {value}\r\n");
         }
-        head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+        let _ = write!(head, "Content-Length: {}\r\n\r\n", body.len());
         stream.write_all(head.as_bytes()).ok()?;
         stream.write_all(body).ok()?;
         let (head, body) = read_http(&mut stream);
@@ -229,6 +230,7 @@ fn edit(mine: Fields) -> Edit {
         stage: Stage::Waiting,
         attempts: 0,
         next_at: 0,
+        not_before: 0,
     }
 }
 
@@ -361,14 +363,9 @@ fn the_chosen_day_is_kept_in_every_time_zone() {
 #[test]
 fn a_day_without_midnight_starts_at_its_first_minute() {
     // 2027-09-05 04:00 UTC：UTC-4 變成 UTC-3，當地 00:00 直接跳到 01:00
-    let change = parse_day("20270905").unwrap() * 86_400 + 4 * 3_600;
-    let offset = move |ms: u64| {
-        Some(if ms >= change as u64 * 1_000 {
-            -180
-        } else {
-            -240
-        })
-    };
+    let change =
+        u64::try_from(parse_day("20270905").unwrap() * 86_400 + 4 * 3_600).unwrap() * 1_000;
+    let offset = move |ms: u64| Some(if ms >= change { -180 } else { -240 });
     let minute = |day: &str| first_minute(parse_day(day).unwrap(), &offset);
     assert_eq!(minute("20270904"), 0);
     assert_eq!(minute("20270905"), 60);
@@ -398,7 +395,7 @@ fn a_change_made_elsewhere_is_never_overwritten() {
             run(&service, provider, fields("買豆漿", Some("20261225"))),
             Outcome::Conflict(fields("買優格", Some("20261225")))
         );
-        assert!(service.patches().is_empty());
+        assert_eq!(service.patches(), Vec::<Value>::new());
         // 只改日期：不影響別人改的標題
         assert_eq!(
             run(&service, provider, fields("買牛奶", Some("20261230"))),
@@ -435,7 +432,7 @@ fn items_removed_on_the_service_are_reported() {
         let service = Service::microsoft();
         service.with(|s| s.failures = vec![(status, None)]);
         assert_eq!(run(&service, MICROSOFT, renamed()), Outcome::Gone);
-        assert!(service.patches().is_empty());
+        assert_eq!(service.patches(), Vec::<Value>::new());
     }
 }
 
@@ -452,7 +449,7 @@ fn repeating_tasks_keep_their_dates_and_rule() {
             Outcome::Repeats
         );
     }
-    assert!(service.patches().is_empty());
+    assert_eq!(service.patches(), Vec::<Value>::new());
     let renamed = fields("買豆漿", Some("20261225"));
     assert_eq!(
         run(&service, MICROSOFT, renamed.clone()),
@@ -629,7 +626,7 @@ fn retries_back_off_and_respect_the_service() {
         let ticket = desk.outbox.next(desk.outbox.epoch(), now).unwrap();
         let failed = Outcome::Failed { retry_after: None };
         desk.outbox.settle(&ticket, failed, WIDGET, now);
-        let wait = (1..).find(|s| desk.outbox.has_due(now + s)).unwrap();
+        let wait = (1..100_000).find(|s| desk.outbox.has_due(now + s)).unwrap();
         waits.push(wait);
         now += wait;
     }
@@ -643,6 +640,50 @@ fn retries_back_off_and_respect_the_service() {
 }
 
 /// 送出期間又改了一次：先存好的當作起點，再送最後的內容，不會誤判成別人改的。
+/// 「立即更新」提前送出沒存成功的修改，但不早於服務要求的時間，也不碰等使用者決定的修改。
+#[test]
+fn a_press_sends_failed_edits_early_but_not_before_the_service_allows() {
+    let desk = desk("press");
+    let failed = |retry_after| Outcome::Failed { retry_after };
+    let settle = |outcome, now| {
+        let ticket = desk.outbox.next(desk.outbox.epoch(), now).unwrap();
+        desk.outbox.settle(&ticket, outcome, WIDGET, now);
+    };
+    desk.put(fields("買豆漿", None));
+    settle(failed(None), 1_000);
+    assert!(!desk.outbox.has_due(1_001));
+    desk.outbox.retry_now(1_001);
+    assert!(desk.outbox.has_due(1_001));
+
+    settle(failed(Some(600)), 2_000);
+    desk.outbox.retry_now(2_001);
+    assert!(!desk.outbox.has_due(2_599) && desk.outbox.has_due(2_600));
+
+    let theirs = fields("買米", None);
+    settle(Outcome::Conflict(theirs), 2_600);
+    let open = desk.wire();
+    desk.outbox.retry_now(9_000);
+    assert!(!desk.outbox.has_due(9_000));
+    assert_eq!(desk.wire(), open);
+}
+
+/// 一次按下只有一輪，做完一定回報；馬上再按不會再連線。沒有連結帳號，不會連網。
+#[test]
+fn a_press_runs_one_round_and_reports_the_result() {
+    use deskkit_common::refresh::{Outcome, RESULT_KEY};
+    let mut desk = desk("round");
+    desk.job.widget_id = "com.example.unlinked".to_string();
+    desk.job.target.clone_from(&desk.job.widget_id);
+    let results = |desk: &Desk| -> Vec<Option<Outcome>> {
+        let told = desk.rx.try_iter().filter(|u| u.key == RESULT_KEY);
+        told.map(|u| Outcome::from_wire(&u.value)).collect()
+    };
+    desk.job.sync_by_user();
+    assert_eq!(results(&desk), [Some(Outcome::Done)]);
+    desk.job.sync_by_user();
+    assert_eq!(results(&desk), [Some(Outcome::TooSoon)]);
+}
+
 #[test]
 fn a_newer_edit_during_sending_is_sent_next() {
     let desk = desk("newer");

@@ -76,6 +76,9 @@ pub(super) struct Edit {
     pub(super) attempts: u32,
     /// 最早什麼時候再試（UNIX 秒）
     pub(super) next_at: i64,
+    /// 服務要求在這之前不要再送（UNIX 秒；沒有要求時為 0）
+    #[serde(default)]
+    pub(super) not_before: i64,
 }
 
 impl Edit {
@@ -281,6 +284,7 @@ impl Outbox {
                     stage: Stage::Waiting,
                     attempts: 0,
                     next_at: 0,
+                    not_before: 0,
                 });
             }
             slot.serial
@@ -316,6 +320,18 @@ impl Outbox {
     /// 這個序號之後沒有新的修改。
     pub(super) fn is_latest(&self, serial: u64) -> bool {
         self.with(|slot| slot.serial == serial)
+    }
+
+    /// 使用者按了「立即更新」：沒存成功的不必等自動重試的間隔，但服務要求的等待照做。
+    /// 等使用者決定的修改不受影響。
+    pub(super) fn retry_now(&self, now: i64) {
+        self.with(|slot| {
+            for edit in &mut slot.edits {
+                if edit.stage == Stage::Failed {
+                    edit.next_at = edit.next_at.min(edit.not_before.max(now));
+                }
+            }
+        });
     }
 
     /// 目前的登入狀態；要在取得權杖**之前**讀取，再交給 [`Self::next`] 核對。
@@ -383,9 +399,10 @@ impl Outbox {
                     edit.attempts = edit.attempts.saturating_add(1);
                     let wait = FIRST_RETRY_SECS
                         .saturating_mul(1_i64 << (edit.attempts - 1).min(10))
-                        .min(MAX_RETRY_SECS)
-                        .max(retry_after.unwrap_or(0).min(MAX_RETRY_AFTER_SECS));
-                    edit.next_at = now.saturating_add(wait);
+                        .min(MAX_RETRY_SECS);
+                    let asked = retry_after.map(|secs| secs.clamp(0, MAX_RETRY_AFTER_SECS));
+                    edit.not_before = asked.map_or(0, |secs| now.saturating_add(secs));
+                    edit.next_at = now.saturating_add(wait).max(edit.not_before);
                     edit.stage = Stage::Failed;
                 }
                 Outcome::Refused if !newer => edit.stage = Stage::Refused,

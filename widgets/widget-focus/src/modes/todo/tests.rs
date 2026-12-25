@@ -1,5 +1,5 @@
 use deskkit_sdk::notify_stub::take_open_uri_calls;
-use deskkit_sdk::{FlatNodeKind, ThemeMode, card_prompt_uri};
+use deskkit_sdk::{FlatNodeKind, ThemeMode, WidgetManifest, card_prompt_uri};
 
 use super::edit::due_label;
 
@@ -93,7 +93,7 @@ fn cloud_caption_shows_message_or_connected_accounts() {
     assert!(
         texts(&render_large(&w2))
             .iter()
-            .any(|(t, _)| t == "雲端同步：Google、iCloud")
+            .any(|(t, _)| t == "雲端同步：2 個帳號")
     );
     // 無任何雲端狀態：不顯示狀態列
     let mut w3 = TodoMode::default();
@@ -132,7 +132,7 @@ fn account_message_rendered_until_ttl_expires() {
     w.last_timestamp_ms = 1_200_000;
     let shown = texts(&render(&w));
     assert!(!shown.iter().any(|(t, _)| t == "iCloud 憑證保存失敗"));
-    assert!(shown.iter().any(|(t, _)| t == "雲端同步：Google、iCloud"));
+    assert!(shown.iter().any(|(t, _)| t == "雲端同步：2 個帳號"));
     // 下一次沒有附訊息的狀態推送：舊訊息失效
     let mut w2 = TodoMode::default();
     assert!(
@@ -1114,6 +1114,138 @@ fn with_edit(rest: &str) -> TodoMode {
     on_day(&format!("{STATE}\ntodo_edits_state=v1;e=g~l|a~{rest}"))
 }
 
+fn refresh_icon(w: &TodoMode, size: WidgetSize) -> Option<String> {
+    let icons: Vec<String> = w
+        .on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Button {
+                action_id, icon, ..
+            } if action_id == "sync_todo" => icon,
+            _ => None,
+        })
+        .collect();
+    assert!(icons.len() <= 1, "{size:?}");
+    icons.into_iter().next()
+}
+
+/// 連結了帳號（上次失敗的也算）才有更新按鈕；1×2 與 2×1 只在右鍵選單，編輯時讓位。
+#[test]
+fn only_linked_cards_can_refresh() {
+    let manifest = WidgetManifest::from_toml_str(include_str!("../../../manifest.toml")).unwrap();
+    for (links, linked) in [
+        ("g=connected;m=none;a=none", true),
+        ("g=none;m=none;a=connected", true),
+        ("g=error;m=none;a=none", true),
+        ("g=none;m=pending;a=none", false),
+        ("g=none;m=none;a=none", false),
+    ] {
+        let wire = format!("v1;{links}");
+        let w = on_day(&format!("[ ] 買牛奶\ntodo_account_state={wire}"));
+        for size in SIZES {
+            let expected = (linked && !size.is_slim()).then(|| "refresh:quiet".to_string());
+            assert_eq!(refresh_icon(&w, size), expected, "{links} {size:?}");
+        }
+        let values = [("todo_account_state".to_string(), wire)].into();
+        let menu = manifest.refresh_action(&values);
+        assert_eq!(menu, linked.then_some("sync_todo"), "{links}");
+    }
+    assert_eq!(
+        manifest.refresh_action(&std::collections::BTreeMap::new()),
+        None
+    );
+    let mut w = on_day(STATE);
+    assert!(w.on_action("open:0"));
+    assert_eq!(refresh_icon(&w, WidgetSize::Medium4x2), None);
+}
+
+#[test]
+fn a_press_asks_once_and_shows_the_result() {
+    use deskkit_sdk::refresh::{Outcome, RESULT_KEY};
+    let note = |w: &TodoMode, size, text: &str| lines(w, size).iter().any(|(t, _)| t == text);
+    let mut w = on_day(STATE);
+    let _ = take_open_uri_calls();
+    let keys = |w: &TodoMode, size| actions_on(w, size);
+    let before = EDIT_SIZES.map(|size| keys(&w, size));
+    assert!(w.on_action("sync_todo"));
+    assert!(w.on_action("sync_todo"));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://todo/sync?now"],
+        "進行中不重複要求"
+    );
+    assert!(!w.sync_due(NOW + 30_000), "一次按下只有一輪");
+    for (size, before) in EDIT_SIZES.into_iter().zip(before) {
+        assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:busy"));
+        assert_eq!(keys(&w, size), before, "{size:?}");
+        assert_eq!(note(&w, size, "更新中…"), size != WidgetSize::Small2x2);
+    }
+    let finish = |w: &mut TodoMode, outcome: Outcome| {
+        w.on_config_changed(&format!("{RESULT_KEY}={}", outcome.to_wire(1)))
+            .unwrap();
+    };
+    finish(&mut w, Outcome::Done);
+    for size in EDIT_SIZES {
+        assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:done"));
+        assert!(!note(&w, size, "更新中…"));
+    }
+    assert!(w.on_action("sync_todo"));
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+    for size in EDIT_SIZES {
+        assert!(note(&w, size, "剛更新過"), "{size:?}");
+    }
+    assert!(w.next_change().is_some(), "說明到時要收起");
+
+    let mut w = on_day(STATE);
+    assert!(w.on_action("sync_todo"));
+    finish(&mut w, Outcome::Failed);
+    for size in EDIT_SIZES {
+        assert!(note(&w, size, "更新失敗"), "{size:?}");
+        assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:quiet"));
+    }
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("sync_todo"));
+    assert_eq!(take_open_uri_calls().len(), 1, "失敗後可以馬上再試");
+}
+
+/// 連線失敗之後仍會在既有的喚醒再試；以前會停到重新啟動。
+#[test]
+fn a_failed_account_is_synced_again() {
+    let mut w = on_day("todo_account_state=v1;g=error;m=none;a=none");
+    w.last_sync_ms = None;
+    assert!(w.sync_due(NOW));
+}
+
+/// 更新取回新內容時，正在輸入的文字與還沒決定的衝突都留著。
+#[test]
+fn a_refresh_keeps_what_is_being_typed_and_open_conflicts() {
+    let fresh = STATE.replace("買蛋", "買鴨蛋").replace("at=1", "at=2");
+    let mut w = on_day(STATE);
+    assert!(w.on_action("open:0"));
+    let _ = w.on_action("edit_text");
+    w.on_config_changed(&fresh).unwrap();
+    let _ = take_open_uri_calls();
+    assert!(w.on_action_with_payload("edit_item", Some("買蛋糕")));
+    let sent = take_open_uri_calls();
+    assert!(
+        sent.len() == 1 && sent[0].contains("todo/edit?") && sent[0].contains("買蛋糕"),
+        "{sent:?}"
+    );
+    assert_eq!(w.items[0].text, "買蛋糕");
+
+    let conflict = "c~0~t~我的版本~20261207~帳號版本~20261207";
+    let mut w = with_edit(conflict);
+    assert!(w.on_action("open:0"));
+    w.on_config_changed(&format!("{fresh}\ntodo_edits_state=v1;e=g~l|a~{conflict}"))
+        .unwrap();
+    for size in EDIT_SIZES {
+        let shown = lines(&w, size);
+        for text in ["我的版本", "帳號版本"] {
+            assert!(shown.iter().any(|(t, _)| t == text), "{size:?} {text}");
+        }
+    }
+}
+
 /// Google 與 Microsoft 項目和本機項目用同樣的按鍵修改；只有刪除鍵不在。
 #[test]
 fn account_items_are_edited_with_the_same_controls() {
@@ -1251,7 +1383,9 @@ fn the_user_decides_when_an_edit_cannot_be_saved() {
                 assert!(keys.contains(&key.to_string()), "{size:?} {key} {keys:?}");
             }
             let shown = lines(&w, size);
-            assert!(shown.iter().any(|(t, _)| t.contains(why)), "{size:?}");
+            // 窄的卡片把原因排成兩行
+            let whole: String = shown.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(whole.contains(why), "{size:?} {whole}");
             // 兩份內容都看得到
             if why == "改過" && !size.is_slim() {
                 for text in ["買豆腐", "買雞蛋", "2026/12/12"] {
@@ -1266,8 +1400,8 @@ fn the_user_decides_when_an_edit_cannot_be_saved() {
         assert!(!w.on_action("due:today"));
     }
 
-    let _ = take_open_uri_calls();
     let mut w = with_edit("c~0~t~買豆腐~20261207~買雞蛋~20261212");
+    let _ = take_open_uri_calls();
     assert!(w.on_action("cloud_drop:0"));
     assert_eq!(
         take_open_uri_calls(),
@@ -1325,4 +1459,42 @@ fn small_cards_rename_and_survive_list_changes() {
     let long = "字".repeat(MAX_ITEM_CHARS + 1);
     assert!(w.on_action_with_payload("edit_item", Some(&long)));
     assert_eq!(w.items[1].text, "買豆漿");
+}
+
+/// 儲存狀態出現或消失、標題變長時，其他列的位置不變；三個帳號時標題完整。
+#[test]
+fn saving_an_item_does_not_move_the_other_rows() {
+    let tops = |w: &TodoMode, size| {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        let checks = w.on_render(&ctx).to_flat_nodes().into_iter();
+        checks
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Button {
+                    action_id,
+                    size_hint,
+                    ..
+                } => action_id
+                    .starts_with("toggle:")
+                    .then(|| size_hint.map(f32::to_bits)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let before = tops(&on_day(STATE), size);
+        assert_eq!(before.len(), 2);
+        let long = "回覆會議邀請並附上議程與上次的會議紀錄再寄給所有人";
+        for text in ["買豆腐", long] {
+            for stage in ["p", "f", "s"] {
+                let after = tops(&with_edit(&format!("{stage}~0~t~{text}~20261207")), size);
+                assert_eq!(after, before, "{size:?} {text} {stage}");
+            }
+        }
+    }
+    let w = on_day("[ ] 甲\ntodo_account_state=v1;g=connected;m=connected;a=connected");
+    assert!(
+        lines(&w, WidgetSize::Large4x4)
+            .iter()
+            .any(|(t, _)| t == "雲端同步：3 個帳號")
+    );
 }

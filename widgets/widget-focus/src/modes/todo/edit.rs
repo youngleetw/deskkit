@@ -532,7 +532,10 @@ impl TodoMode {
     }
 
     /// 4×2，也是 4×4 的上半部：左為文字，右為到期日；刪除鍵與其他尺寸一樣在右下角。
-    pub(super) fn edit_medium(&self, idx: usize, item: &TodoItem) -> UiNode {
+    ///
+    /// `gap` 為三列日期按鍵的間距；沒有指定時平均分配卡片的高度。
+    pub(super) fn edit_medium(&self, idx: usize, item: &TodoItem, gap: Option<f32>) -> UiNode {
+        let between = || gap.map_or(UiNode::Spacer, space);
         let left = column(
             0.0,
             vec![
@@ -541,14 +544,15 @@ impl TodoMode {
                 row(0.0, vec![Self::text_key(item, 84.0), UiNode::Spacer]),
             ],
         );
-        let chips = ["today", "tomorrow", "monday"].map(|day| self.due_chip(item, day, 46.0));
+        let chips = [("today", 42.0), ("tomorrow", 42.0), ("monday", 54.0)]
+            .map(|(day, width)| self.due_chip(item, day, width));
         let right = column(
             0.0,
             vec![
                 row(5.0, chips.into()),
-                UiNode::Spacer,
+                between(),
                 self.due_stepper(item, 148.0),
-                UiNode::Spacer,
+                between(),
                 row(
                     0.0,
                     vec![

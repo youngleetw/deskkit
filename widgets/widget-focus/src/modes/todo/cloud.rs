@@ -120,6 +120,11 @@ pub(super) fn find_task<'a, 'b>(
     Some((task, parts.next().unwrap_or("")))
 }
 
+/// 建議的選擇在左邊；重複的工作再試一次通常還是不行，不以強調色鼓勵。
+const fn suggests_left(stage: Stage) -> bool {
+    !matches!(stage, Stage::Repeats)
+}
+
 /// 使用者決定時的兩個選擇：短標籤（窄卡片）、完整標籤與動作。
 struct Choices {
     /// 標題列的說明：窄卡片與寬卡片
@@ -221,6 +226,38 @@ impl TodoItem {
         let tags = self.tags(today, short);
         tags.iter().map(|(text, _)| due_width(text)).sum()
     }
+}
+
+/// 一份內容：來源、文字與到期日
+fn version(name: &str, text: &str, due: Option<i64>, width: f32, rows: usize) -> UiNode {
+    let size = if rows > 1 {
+        ROOMY_TEXT_SIZE
+    } else {
+        COMPACT_TEXT_SIZE
+    };
+    let mut lines = if rows > 1 {
+        wrap_two(text, size, width)
+    } else {
+        vec![shown_text(text).into()]
+    };
+    lines.resize(rows, "\u{3000}".to_string());
+    let mut nodes = vec![label(
+        format!("{name} · {}", date_line(due)),
+        FONT_SECONDARY_MIN_DIP,
+        500,
+        SemanticColor::Secondary,
+    )];
+    nodes.extend(
+        lines
+            .into_iter()
+            .map(|line| label(line, size, 600, SemanticColor::Primary)),
+    );
+    column(0.0, nodes)
+}
+
+/// 並排的其中一個選擇：上為內容，下為按鍵。
+fn choice_column(body: UiNode, key: UiNode, width: f32) -> UiNode {
+    column(0.0, vec![body, UiNode::Spacer, key]).with_width(width)
 }
 
 impl TodoMode {
@@ -392,8 +429,8 @@ impl TodoMode {
                 SemanticColor::Secondary,
             ),
             Some(Stage::Waiting) => (
-                "儲存中…",
-                format!("正在存到 {name}…"),
+                "儲存中",
+                format!("正在存到 {name}"),
                 SemanticColor::Secondary,
             ),
             Some(Stage::Saved) => ("已存好", format!("已存到 {name}"), SemanticColor::Success),
@@ -466,32 +503,6 @@ impl TodoMode {
             let icon = if primary { ":primary" } else { "" };
             key(&format!("{}:{idx}", c.action), text, icon, width)
         };
-        // 一份內容：來源、文字與到期日
-        let version = |name: &str, text: &str, due: Option<i64>, width: f32, rows: usize| {
-            let size = if rows > 1 {
-                ROOMY_TEXT_SIZE
-            } else {
-                COMPACT_TEXT_SIZE
-            };
-            let mut lines = if rows > 1 {
-                wrap_two(text, size, width)
-            } else {
-                vec![shown_text(text).into()]
-            };
-            lines.resize(rows, "\u{3000}".to_string());
-            let mut nodes = vec![label(
-                format!("{name} · {}", date_line(due)),
-                FONT_SECONDARY_MIN_DIP,
-                500,
-                SemanticColor::Secondary,
-            )];
-            nodes.extend(
-                lines
-                    .into_iter()
-                    .map(|line| label(line, size, 600, SemanticColor::Primary)),
-            );
-            column(0.0, nodes)
-        };
         let mine = |width, rows| version("我的", &item.text, item.due, width, rows);
         let other = |width, rows| theirs.map(|(text, due)| version("帳號", text, due, width, rows));
         Some(match size {
@@ -505,8 +516,8 @@ impl TodoMode {
                 children.push(row(
                     6.0,
                     vec![
-                        button(&choices.left, true, half),
-                        button(&choices.right, false, half),
+                        button(&choices.left, suggests_left(stage), half),
+                        button(&choices.right, !suggests_left(stage), half),
                     ],
                 ));
                 column(0.0, children)
@@ -525,7 +536,7 @@ impl TodoMode {
                     space(8.0),
                     mine(width, 2),
                     space(6.0),
-                    button(&choices.left, true, width),
+                    button(&choices.left, suggests_left(stage), width),
                     space(8.0),
                     UiNode::divider(),
                     space(8.0),
@@ -533,22 +544,27 @@ impl TodoMode {
                 if let Some(other) = other(width, 2) {
                     children.extend([other, space(6.0)]);
                 }
-                children.extend([button(&choices.right, false, width), UiNode::Spacer]);
+                children.extend([
+                    button(&choices.right, !suggests_left(stage), width),
+                    UiNode::Spacer,
+                ]);
                 column(0.0, children)
             }
             _ => {
                 let half = (width - 20.0) / 2.0;
-                let side = |body: UiNode, key: UiNode| {
-                    column(0.0, vec![body, UiNode::Spacer, key]).with_width(half)
-                };
                 let empty = || column(0.0, Vec::new());
                 row(
                     20.0,
                     vec![
-                        side(mine(half, 2), button(&choices.left, true, half)),
-                        side(
+                        choice_column(
+                            mine(half, 2),
+                            button(&choices.left, suggests_left(stage), half),
+                            half,
+                        ),
+                        choice_column(
                             other(half, 2).unwrap_or_else(empty),
-                            button(&choices.right, false, half),
+                            button(&choices.right, !suggests_left(stage), half),
+                            half,
                         ),
                     ],
                 )
@@ -560,7 +576,8 @@ impl TodoMode {
     pub(super) fn slim_decision(&self, narrow: bool) -> Option<UiNode> {
         let asking = |it: &TodoItem| it.stage.is_some_and(Stage::needs_decision);
         let (idx, item) = self.items.iter().enumerate().find(|(_, it)| asking(it))?;
-        let choices = choices(item.stage?, item.cloud.as_ref()?.0)?;
+        let stage = item.stage?;
+        let choices = choices(stage, item.cloud.as_ref()?.0)?;
         let button = |c: &Choice, primary: bool, width: f32| {
             let icon = if primary { ":primary" } else { "" };
             key(&format!("{}:{idx}", c.action), c.short, icon, width)
@@ -580,9 +597,9 @@ impl TodoMode {
             );
             lines.extend([
                 UiNode::Spacer,
-                button(&choices.left, true, NARROW_WIDTH),
+                button(&choices.left, suggests_left(stage), NARROW_WIDTH),
                 space(4.0),
-                button(&choices.right, false, NARROW_WIDTH),
+                button(&choices.right, !suggests_left(stage), NARROW_WIDTH),
             ]);
             lines
         } else {
@@ -611,8 +628,8 @@ impl TodoMode {
                 row(
                     6.0,
                     vec![
-                        button(&choices.left, true, 61.0),
-                        button(&choices.right, false, 61.0),
+                        button(&choices.left, suggests_left(stage), 61.0),
+                        button(&choices.right, !suggests_left(stage), 61.0),
                     ],
                 ),
             ]

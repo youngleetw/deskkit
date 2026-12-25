@@ -2,7 +2,7 @@
 //!
 //! 項目多時每列 24 DIP 緊密排列；項目少時長標題排成兩行，空出來的高度留給最近 7 天的紀錄。
 
-use super::edit::due_node;
+use super::edit::{due_label, due_node, due_width};
 use super::{
     AccountLink, CHECK_GAP, COMPACT_TEXT_SIZE, Entry, HEADER_LIFT, NotesStyle, ROOMY_TEXT_SIZE,
     ROOT_PADDING, TEXT_INDENT, TodoMode, TodoSource,
@@ -28,8 +28,8 @@ const BREAK: f32 = 13.0;
 const BAR: f32 = 16.0;
 /// 2×4 雲端狀態列的高度 (DIP)；其他尺寸寫在標題列。
 const CLOUD: f32 = 18.0;
-/// 項目不多時的寬鬆列高 (DIP)。
-const ROOMY_ROW: f32 = 34.0;
+/// 項目不多時的寬鬆列高 (DIP)：與排成兩行的列相同，有標題變長或加上標示時其他列不會移動。
+const ROOMY_ROW: f32 = DENSE_ROW_WRAPPED;
 /// 最近 7 天直條圖的直條高度 (DIP)。
 const CHART: f32 = 36.0;
 /// 標題列進度條的寬度 (DIP)。
@@ -41,7 +41,9 @@ const BOARD_SPLIT: usize = 5;
 /// 比這個窄的清單只寫「逾期」，不寫幾天 (DIP)。
 const NARROW_LIST: f32 = 200.0;
 /// 編輯畫面在 4×4 上半部的高度 (DIP)。
-const EDIT_HEIGHT: f32 = 96.0;
+const EDIT_HEIGHT: f32 = 104.0;
+/// 4×4 編輯畫面三列日期按鍵的間距 (DIP)：三列各 28 DIP。
+const EDIT_GAP: f32 = 10.0;
 /// 6×4 左右兩欄的寬度 (DIP)。
 const WIDE_LEFT: f32 = 296.0;
 const WIDE_RIGHT: f32 = 151.0;
@@ -97,8 +99,8 @@ enum RowShape {
     Dense,
     /// 15 DIP 一行，列距較寬
     Roomy,
-    /// 13 DIP，超過這個寬度時排成兩行
-    Wrap(f32),
+    /// 13 DIP，超過這個寬度時排成兩行；列高至少為後面的值
+    Wrap(f32, f32),
 }
 
 /// 高度內可放的列數。
@@ -175,7 +177,7 @@ impl TodoMode {
             gap: 4.0,
             padding: ROOT_PADDING,
             children: vec![
-                Self::header(title_note, progress),
+                self.header(title_note, progress),
                 UiNode::VStack {
                     gap: 2.0,
                     padding: HEADER_LIFT,
@@ -200,7 +202,8 @@ impl TodoMode {
                 .unwrap_or_else(|| match size {
                     WidgetSize::Small2x2 => self.edit_small(idx, item),
                     WidgetSize::Tall2x4 | WidgetSize::XLarge6x4 => self.edit_tall(idx, item, width),
-                    _ => self.edit_medium(idx, item),
+                    WidgetSize::Large4x4 => self.edit_medium(idx, item, Some(EDIT_GAP)),
+                    _ => self.edit_medium(idx, item, None),
                 })
         };
         match size {
@@ -225,11 +228,11 @@ impl TodoMode {
     }
 
     fn tall_status(&self, size: WidgetSize) -> Option<String> {
-        if size == WidgetSize::Tall2x4 {
-            self.column_cloud_status()
-        } else {
-            self.cloud_status()
+        if let Some(note) = self.refresh_note() {
+            return Some(note.to_string());
         }
+        // 標題列還有更新按鈕：6×4 寫不下三個帳號的名稱，其他尺寸寫不下兩個
+        self.column_cloud_status(if size == WidgetSize::XLarge6x4 { 3 } else { 2 })
     }
 
     /// 沒有未完成的項目：置中的說明，其下為最近 7 天的完成數。
@@ -331,9 +334,9 @@ impl TodoMode {
                 ROOMY_ROW,
                 vec![shown_text(&item.text).into()],
             ),
-            RowShape::Wrap(width) => (
+            RowShape::Wrap(width, height) => (
                 COMPACT_TEXT_SIZE,
-                DENSE_ROW,
+                height,
                 wrap_two(&item.text, COMPACT_TEXT_SIZE, width),
             ),
         };
@@ -377,11 +380,10 @@ impl TodoMode {
         let today = self.clock.today();
         let layout = |entry: &Entry<'_>| {
             let tag = source && entry.1.cloud.is_some();
-            let due = entry.1.tags_width(today, short);
-            (
-                tag,
-                width - TEXT_INDENT - due - if tag { 62.0 } else { 0.0 },
-            )
+            let text = width - TEXT_INDENT - if tag { 62.0 } else { 0.0 };
+            // 列高只看到期日：儲存狀態出現或消失時，其他列不會移動
+            let due = due_label(entry.1, today, short).map_or(0.0, |(text, _)| due_width(&text));
+            (tag, text - due, text - entry.1.tags_width(today, short))
         };
         let fits = |entry: &Entry<'_>, size: f32| {
             wrap_point(&entry.1.text, size, layout(entry).1).is_none()
@@ -396,10 +398,9 @@ impl TodoMode {
         let count = entries().count();
         #[allow(clippy::cast_precision_loss)]
         let needs = |rows: usize, extra: f32| rows as f32 * extra <= spare;
-        // 項目不多而且都寫得下時放大；放不下的標題全部都能排成兩行時才換行，列高一致
-        let roomy = complete
-            && needs(count, ROOMY_ROW - DENSE_ROW)
-            && entries().all(|entry| fits(entry, ROOMY_TEXT_SIZE));
+        // 項目不多時每列一樣寬鬆，寫不下大字的標題改為兩行小字；
+        // 項目多時緊密排列，放不下的標題全部都能排成兩行時才換行
+        let roomy = complete && needs(count, ROOMY_ROW - DENSE_ROW);
         let wrap = complete && needs(long(), DENSE_ROW_WRAPPED - DENSE_ROW);
         let mut children = Vec::new();
         for (index, block) in blocks.into_iter().enumerate() {
@@ -410,11 +411,14 @@ impl TodoMode {
             let more = (hidden > 0).then(|| format!("還有 {hidden} 項"));
             children.push(heading(block.name.clone(), more.or(block.note.clone())));
             let rows = block.entries.iter().take(block.shown()).map(|entry| {
-                let (tag, text_width) = layout(entry);
-                let shape = if roomy {
+                let (tag, _, text_width) = layout(entry);
+                let large = wrap_point(&entry.1.text, ROOMY_TEXT_SIZE, text_width).is_none();
+                let shape = if roomy && large {
                     RowShape::Roomy
-                } else if wrap {
-                    RowShape::Wrap(text_width)
+                } else if roomy {
+                    RowShape::Wrap(text_width, ROOMY_ROW)
+                } else if wrap && !fits(entry, COMPACT_TEXT_SIZE) {
+                    RowShape::Wrap(text_width, DENSE_ROW)
                 } else {
                     RowShape::Dense
                 };

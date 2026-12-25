@@ -149,17 +149,9 @@ pub(super) fn save(
         if due && remote.repeats {
             return Outcome::Repeats;
         }
-        let mut changes = serde_json::Map::new();
-        if title {
-            changes.insert("title".to_string(), edit.mine.title.as_str().into());
-        }
-        if due {
-            let Some((key, value)) = due_field(provider, edit.mine.due.as_deref(), zone) else {
-                return Outcome::Refused;
-            };
-            changes.insert(key.to_string(), value);
-        }
-        let body = serde_json::Value::Object(changes).to_string();
+        let Some(body) = changes(provider, &edit.mine, (title, due), zone) else {
+            return Outcome::Refused;
+        };
         let mut headers = vec![
             ("Authorization", bearer.as_str()),
             ("Content-Type", "application/json"),
@@ -208,6 +200,24 @@ pub(super) fn save(
         }
     }
     offline
+}
+
+/// 只含要改的欄位（標題、到期日）的內容；日期不合法時回傳 `None`。
+fn changes(
+    provider: Provider,
+    mine: &Fields,
+    (title, due): (bool, bool),
+    zone: Zone<'_>,
+) -> Option<String> {
+    let mut changes = serde_json::Map::new();
+    if title {
+        changes.insert("title".to_string(), mine.title.as_str().into());
+    }
+    if due {
+        let (key, value) = due_field(provider, mine.due.as_deref(), zone)?;
+        changes.insert(key.to_string(), value);
+    }
+    Some(serde_json::Value::Object(changes).to_string())
 }
 
 /// 到期日的欄位名稱與內容；`None` 清除到期日。日期不合法時回傳 `None`。

@@ -1,7 +1,8 @@
 //! 待辦清單連結：Google 工作、Microsoft To Do 與 iCloud 提醒事項（CalDAV）的讀取與完成狀態回寫。
 //!
 //! 宿主動作（由待辦小工具以 `deskkit-action://` 發出）：
-//! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；
+//! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；`todo/sync?now` 為使用者按了
+//!   「立即更新」，沒存成功的修改不等重試間隔；
 //! - `todo/connect?google|microsoft`：以系統瀏覽器進行 `OAuth` 授權碼 + PKCE 連結；
 //! - iCloud 提醒事項沒有瀏覽器登入，不再接受新的連結；舊版以 DPAPI 保存的應用程式密碼繼續用於同步，
 //!   `todo/disconnect?apple` 刪除它；
@@ -32,6 +33,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use deskkit_common::refresh;
 use deskkit_common::todo_wire::{self, escape, unescape};
 
 use self::outbox::{Choice, Fields, Outbox, Outcome};
@@ -39,12 +41,13 @@ use crate::accounts::{self, Account, ConnectTrack, Health};
 use crate::calendar::oauth::{self, Provider};
 use crate::calendar::time::{civil_from_days, parse_rfc3339};
 use crate::http::{self, HttpRequest, percent_encode};
+use crate::sync_gate::SyncGate;
 use crate::{ActionContext, LiveUpdate, secret_store, spawn_job};
 
 /// 回寫項目資料的設定鍵。
 const STATE_KEY: &str = "todo_state";
 /// 回寫帳號連結狀態的設定鍵。
-const ACCOUNT_KEY: &str = "todo_account_state";
+const ACCOUNT_KEY: &str = todo_wire::ACCOUNTS_KEY;
 /// iCloud 應用程式密碼的憑證名稱前綴（之後接 `--<編碼後的套件 ID>`）。
 pub(crate) const APPLE_SECRET_PREFIX: &str = "todo-apple";
 /// 卡面清單最多回寫的項目筆數。
@@ -589,21 +592,50 @@ impl Job {
         }
     }
 
-    fn sync(&self) {
+    /// 使用者按了「立即更新」：每個帳號一輪，連同還沒存好的修改。
+    fn sync_by_user(&self) {
+        /// 比小工具的最短間隔（10 秒）略短；重新載入的小工具會忘記自己的間隔。
+        static PRESSED: SyncGate = SyncGate::new(Duration::from_secs(8));
+        if !PRESSED.admit(&self.target) {
+            return crate::report_refresh(&self.tx, &self.target, refresh::Outcome::TooSoon);
+        }
+        let linked = || {
+            [Provider::GoogleTasks, Provider::MicrosoftTodo]
+                .into_iter()
+                .filter_map(|p| Some((p, linked_outbox(&self.widget_id, p, &self.data_dir)?)))
+        };
+        for (_, outbox) in linked() {
+            outbox.retry_now(now_utc_secs());
+        }
+        if !self.sync() {
+            // 沒有成功：使用者可以馬上再試
+            PRESSED.release(&self.target);
+        }
+        // 按下時背景同步已經送過修改、正在抓取：剛排入的修改在這裡送出
+        for (provider, outbox) in linked() {
+            if outbox.has_due(now_utc_secs()) {
+                self.save_edits_online(provider);
+                self.publish_edits();
+            }
+        }
+    }
+
+    /// 同步一輪；全部帳號都失敗時為 `false`。已有一輪在進行時不重複，由那一輪回報結果。
+    fn sync(&self) -> bool {
         {
             let mut active = SYNCING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if active.contains(&self.target) {
-                return;
+                return true;
             }
             active.push(self.target.clone());
         }
         let _guard = SyncingGuard(self.target.clone());
-        self.sync_now();
+        self.sync_now()
     }
 
-    fn sync_now(&self) {
+    fn sync_now(&self) -> bool {
         let now = now_utc_secs();
         let mut tasks: Vec<TodoTask> = Vec::new();
         let mut attempted = 0_u32;
@@ -686,6 +718,16 @@ impl Job {
         self.send(STATE_KEY, build_state_wire(&tasks, status, now, message));
         self.publish_edits();
         self.send_account(account_failed, None);
+        crate::report_refresh(
+            &self.tx,
+            &self.target,
+            if status == "err" {
+                refresh::Outcome::Failed
+            } else {
+                refresh::Outcome::Done
+            },
+        );
+        status != "err"
     }
 
     fn set_done(&self, request: &SetDoneRequest) {
@@ -1104,7 +1146,10 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         tx: tx.clone(),
     };
     match verb {
-        "sync" => spawn_job("todo-sync", move || job.sync()),
+        "sync" if arg == "now" => spawn_job("todo-sync", move || job.sync_by_user()),
+        "sync" => spawn_job("todo-sync", move || {
+            let _ = job.sync();
+        }),
         "connect" => {
             // iCloud 沒有瀏覽器登入：不再接受新的連結（已連結的照常同步）
             if let Some(Target::Provider(provider)) = target_for(arg) {

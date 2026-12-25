@@ -13,13 +13,14 @@ use std::fmt::Write as _;
 
 use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext,
-    SemanticColor, UiNode, Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
+    Refresh, SemanticColor, UiNode, Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
+    host_request_wakeup, refresh,
     time::parse_host_tz,
     todo_wire::{EDITS_KEY, unescape},
 };
 
 use self::cloud::{CloudEdit, Stage, find_task, parse_edits};
-use self::edit::{Editing, due_centered, due_node, due_suffix, parse_day, split_due};
+use self::edit::{Editing, due_centered, due_node, due_suffix, due_width, parse_day, split_due};
 use crate::history::{Clock, DayLog};
 use crate::shared::{
     PACKAGE_ID, card_title, centered, centered_text, column, flatten, row, shown_text,
@@ -34,6 +35,8 @@ pub const LOG_KV_KEY: &str = "todo_history";
 pub const COUNTED_KV_KEY: &str = "todo_counted";
 /// 已連結雲端帳號時，兩次背景同步的最短間隔。
 const SYNC_INTERVAL_MS: u64 = 60_000;
+/// 使用者按「立即更新」的最短間隔（與行事曆相同）。
+const REFRESH_GAP_MS: u64 = 10_000;
 
 /// 本機待辦的項目上限；到達上限時拒絕新增，不動既有的項目。
 const MAX_LOCAL_ITEMS: usize = 100;
@@ -72,6 +75,12 @@ const HEADER_LIFT: f32 = 6.0;
 const ROOT_PADDING: f32 = CARD_PADDING - HEADER_LIFT;
 /// 標題列右上「+」圓鍵的邊長 (DIP)。
 const ADD_KEY_DIP: f32 = 30.0;
+/// 標題列的說明超過這個寬度時改用剩下的寬度 (DIP)。
+const HEADER_NOTE_WIDTH: f32 = 180.0;
+/// 更新按鈕與「+」的間距 (DIP)。
+const REFRESH_GAP: f32 = 6.0;
+/// 更新按鈕連同間距在標題列佔的寬度 (DIP)。
+const REFRESH_SPACE: f32 = refresh::REFRESH_BUTTON_DIP + REFRESH_GAP;
 /// 4×2 左側摘要欄寬 (DIP)。
 const MEDIUM_SUMMARY_WIDTH: f32 = 84.0;
 /// 1×2 的內容寬 (DIP)。
@@ -177,6 +186,12 @@ impl AccountLinks {
         matches!(self.google, AccountLink::Connected)
             || matches!(self.microsoft, AccountLink::Connected)
             || matches!(self.apple, AccountLink::Connected)
+    }
+
+    /// 是否有登入中的帳號；上一次連線失敗的也算，之後要能再試。
+    fn any_linked(&self) -> bool {
+        self.any_connected()
+            || [self.google, self.microsoft, self.apple].contains(&AccountLink::Error)
     }
 }
 
@@ -287,6 +302,8 @@ pub struct TodoMode {
     counted: Vec<(i64, u64)>,
     /// 最近一次要求雲端同步的時間（毫秒）；尚未要求過時為 `None`。
     last_sync_ms: Option<u64>,
+    /// 標題列的「立即更新」按鈕
+    refresh: Refresh,
     /// 卡片上正在編輯的項目
     editing: Option<Editing>,
     /// 輸入視窗正在修改哪一項
@@ -309,6 +326,7 @@ impl Default for TodoMode {
             log: DayLog::default(),
             counted: Vec::new(),
             last_sync_ms: None,
+            refresh: Refresh::new("sync_todo", REFRESH_GAP_MS),
             editing: None,
             renaming: None,
         }
@@ -385,6 +403,7 @@ impl TodoMode {
                     }
                 }
                 EDITS_KEY => self.edits = parse_edits(value.trim()),
+                refresh::RESULT_KEY => self.refresh.apply_result(Some(value.trim())),
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
                 LAYOUT_KEY => {
                     let layout = NotesStyle::from_setting(value.trim());
@@ -504,9 +523,9 @@ impl TodoMode {
         self.items = Self::parse_note_lines(&lines);
     }
 
-    /// 是否該要求雲端同步：已連結帳號，且距離上次要求至少 [`SYNC_INTERVAL_MS`]。
+    /// 是否該要求雲端同步：已連結帳號（上次失敗的也再試），且距離上次要求至少 [`SYNC_INTERVAL_MS`]。
     fn sync_due(&mut self, now_ms: u64) -> bool {
-        let due = self.accounts.any_connected()
+        let due = self.accounts.any_linked()
             && self
                 .last_sync_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= SYNC_INTERVAL_MS);
@@ -606,9 +625,9 @@ impl TodoMode {
         rows
     }
 
-    /// 高兩格的卡片可放的列數：雲端訊息佔去一列。
-    fn short_rows(&self) -> usize {
-        if self.cloud_message().is_some() {
+    /// 高兩格的卡片可放的列數：雲端訊息或更新結果佔去一列。
+    fn short_rows(&self, size: WidgetSize) -> usize {
+        if self.cloud_message().is_some() || self.small_refresh_note(size).is_some() {
             SHORT_ROWS - 1
         } else {
             SHORT_ROWS
@@ -709,6 +728,44 @@ impl TodoMode {
             })
     }
 
+    /// 「立即更新」進行中與沒有成功時的短句。
+    fn refresh_note(&self) -> Option<&'static str> {
+        self.refresh.note().filter(|_| self.accounts.any_linked())
+    }
+
+    /// 2×2 的標題列只放得下按鈕：進行中由轉動的圖示表示，沒有更新時才另外寫一行。
+    fn small_refresh_note(&self, size: WidgetSize) -> Option<&'static str> {
+        self.refresh_note()
+            .filter(|_| size == WidgetSize::Small2x2 && !self.refresh.is_updating())
+    }
+
+    /// 卡片下一次自己會改變的時間（刪除鍵恢復、更新結果收起）。
+    #[must_use]
+    pub fn next_change(&self) -> Option<u64> {
+        [self.next_edit_change(), self.refresh.next_wakeup()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// 使用者按了「立即更新」：更新中或太快再按時不送出，只說明。
+    fn press_refresh(&mut self) {
+        let send = self.refresh.request();
+        self.wake_for_refresh();
+        if send {
+            // 這一次就是這一分鐘的同步：下一次喚醒不再要求
+            self.last_sync_ms = Some(self.last_timestamp_ms);
+            let _ = host_open_uri("deskkit-action://todo/sync?now");
+        }
+    }
+
+    /// 更新的結果說明只停留幾秒：到時醒來收起。
+    fn wake_for_refresh(&self) {
+        if let Some(at) = self.refresh.next_wakeup() {
+            let _ = host_request_wakeup(at);
+        }
+    }
+
     /// 大尺寸的雲端狀態：有訊息時顯示訊息，否則列出已連結的帳號。
     fn cloud_status(&self) -> Option<String> {
         if let Some(message) = self.cloud_message() {
@@ -726,8 +783,8 @@ impl TodoMode {
         (!connected.is_empty()).then(|| format!("雲端同步：{}", connected.join("、")))
     }
 
-    /// 2×4 的雲端狀態：寫不下兩個以上的帳號名稱，改寫帳號數。
-    fn column_cloud_status(&self) -> Option<String> {
+    /// 較窄的雲端狀態：寫不下 `most` 個以上的帳號名稱，改寫帳號數。
+    fn column_cloud_status(&self, most: usize) -> Option<String> {
         let links = [
             self.accounts.google,
             self.accounts.microsoft,
@@ -735,7 +792,7 @@ impl TodoMode {
         ];
         let connected = links.iter().filter(|l| **l == AccountLink::Connected);
         match connected.count() {
-            count @ 2.. if self.cloud_message().is_none() => {
+            count if count >= most && self.cloud_message().is_none() => {
                 Some(format!("雲端同步：{count} 個帳號"))
             }
             _ => self.cloud_status(),
@@ -761,16 +818,32 @@ impl TodoMode {
         }
     }
 
-    /// 標題列：標題、`note`（雲端狀態）、`progress`（完成進度）與「+」圓鍵垂直置中，左右各縮排 [`HEADER_LIFT`]，兩端落在卡片內距線上。
-    fn header(note: Option<String>, progress: Option<UiNode>) -> UiNode {
-        let mut children = vec![inset(HEADER_LIFT), card_title(TITLE), UiNode::Spacer];
+    /// 標題列：標題、`note`（雲端狀態）、`progress`（完成進度）、更新按鈕與「+」圓鍵垂直置中，左右各縮排 [`HEADER_LIFT`]，兩端落在卡片內距線上。
+    fn header(&self, note: Option<String>, progress: Option<UiNode>) -> UiNode {
+        let refreshable = self.accounts.any_linked();
+        let mut children = vec![inset(HEADER_LIFT), card_title(TITLE)];
+        // 太長的說明只能用剩下的寬度，不擠壓標題
+        let long = note.as_deref().is_some_and(|note| {
+            due_width(note) > HEADER_NOTE_WIDTH - if refreshable { REFRESH_SPACE } else { 0.0 }
+        });
+        if !long {
+            children.push(UiNode::Spacer);
+        }
         if let Some(note) = note {
             children.push(inset(12.0));
-            children.push(UiNode::caption(note, FONT_SECONDARY_MIN_DIP, false));
+            let note = UiNode::caption(note, FONT_SECONDARY_MIN_DIP, false);
+            children.push(if long {
+                note.with_flex_share(1.0)
+            } else {
+                note
+            });
             children.push(inset(10.0));
         }
         if let Some(progress) = progress {
             children.extend([inset(6.0), progress, inset(12.0)]);
+        }
+        if refreshable {
+            children.extend([self.refresh.button(), inset(REFRESH_GAP)]);
         }
         children.push(
             UiNode::Button {
@@ -793,10 +866,11 @@ impl TodoMode {
 
     /// 4×2 左右等寬兩欄，數量盡量相等（奇數時左欄多一項）；右欄放不下時顯示「還有 N 項」。
     fn two_columns(&self, entries: &[Entry<'_>]) -> UiNode {
-        let split = entries.len().div_ceil(2).min(self.short_rows());
+        let size = WidgetSize::Medium4x2;
+        let split = entries.len().div_ceil(2).min(self.short_rows(size));
         let (left, right) = entries.split_at(split);
         let list = |side| {
-            self.short_list(side, COMPACT_TEXT_SIZE, true)
+            self.short_list(size, side, COMPACT_TEXT_SIZE, true)
                 .with_flex_share(1.0)
         };
         row(16.0, vec![list(left), list(right)]).with_flex_share(1.0)
@@ -932,6 +1006,7 @@ impl Widget for TodoMode {
         } else {
             self.apply_config(config);
         }
+        self.wake_for_refresh();
         Ok(())
     }
 
@@ -940,6 +1015,7 @@ impl Widget for TodoMode {
         self.last_timestamp_ms = timestamp_ms;
         let new_day = self.clock.tick(timestamp_ms);
         let settled = self.settle_edit(timestamp_ms);
+        let refreshed = self.refresh.observe(timestamp_ms);
         if self.sync_due(timestamp_ms) {
             let _ = host_open_uri("deskkit-action://todo/sync");
         }
@@ -949,6 +1025,7 @@ impl Widget for TodoMode {
         // 訊息到期時重繪一次，換回一般的同步狀態
         new_day
             || settled
+            || refreshed
             || had_message != (self.fresh_account_message().is_some() || self.refused.is_some())
     }
 
@@ -967,9 +1044,12 @@ impl Widget for TodoMode {
         if let Some(changed) = self.cloud_choice(action_id) {
             return changed;
         }
-        // 雲端同步與帳號管理動作：轉交宿主處理（見 `deskkit-connect` 的 todo 模組）
+        if action_id == "sync_todo" {
+            self.press_refresh();
+            return true;
+        }
+        // 帳號管理動作：轉交宿主處理（見 `deskkit-connect` 的 todo 模組）
         let host_action = match action_id {
-            "sync_todo" => Some("todo/sync"),
             "connect_google" => Some("todo/connect?google"),
             "disconnect_google" => Some("todo/disconnect?google"),
             "connect_microsoft" => Some("todo/connect?microsoft"),
@@ -1105,17 +1185,23 @@ impl Widget for TodoMode {
 
         // 根直欄內距比卡片內距少 `HEADER_LIFT`；清單主體再包一層同量內距補回。
         // 高兩格的卡片把空間留給待辦，只在有訊息時才佔用一行
-        let mut body = Vec::with_capacity(2);
-        body.extend(
-            self.cloud_message()
-                .map(|text| UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false)),
-        );
-        body.push(self.body(ctx.size, &ordered, pending.len()));
+        let small_note = self.small_refresh_note(ctx.size);
+        let line = |text: &str| UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false);
+        let list = self.body(ctx.size, &ordered, pending.len());
+        let body = match (self.cloud_message(), small_note) {
+            (Some(text), note) => vec![line(note.unwrap_or(text)), list],
+            // 寫在最下面：上面的項目與勾選圈不移動
+            (None, Some(note)) => vec![list.with_flex_share(1.0), line(note)],
+            (None, None) => vec![list],
+        };
+        let header_note = (ctx.size == WidgetSize::Medium4x2)
+            .then(|| self.refresh_note().map(str::to_string))
+            .flatten();
         UiNode::VStack {
             gap: 2.0,
             padding: ROOT_PADDING,
             children: vec![
-                Self::header(None, None),
+                self.header(header_note, None),
                 UiNode::VStack {
                     gap: SHORT_ROW_GAP,
                     padding: HEADER_LIFT,
@@ -1140,7 +1226,12 @@ impl TodoMode {
             (NotesStyle::FocusTop, _) => self.focus_body(size, ordered, pending_count),
             // 兩格寬的卡片放不下兩欄，與清單相同
             (NotesStyle::CompactGrid, WidgetSize::Medium4x2) => self.two_columns(ordered),
-            _ => self.short_list(ordered, COMPACT_TEXT_SIZE, size == WidgetSize::Small2x2),
+            _ => self.short_list(
+                size,
+                ordered,
+                COMPACT_TEXT_SIZE,
+                size == WidgetSize::Small2x2,
+            ),
         }
     }
 
@@ -1362,10 +1453,16 @@ impl TodoMode {
     }
 
     /// 高兩格的卡片的一欄清單。
-    fn short_list(&self, entries: &[Entry<'_>], text_size: f32, short: bool) -> UiNode {
+    fn short_list(
+        &self,
+        size: WidgetSize,
+        entries: &[Entry<'_>],
+        text_size: f32,
+        short: bool,
+    ) -> UiNode {
         column(
             SHORT_ROW_GAP,
-            self.column_rows(entries, self.short_rows(), text_size, short),
+            self.column_rows(entries, self.short_rows(size), text_size, short),
         )
     }
 
@@ -1378,13 +1475,13 @@ impl TodoMode {
                 vec![
                     column(0.0, Self::summary(pending_count, medium).into())
                         .with_width(MEDIUM_SUMMARY_WIDTH),
-                    self.short_list(ordered, ROOMY_TEXT_SIZE, true)
+                    self.short_list(size, ordered, ROOMY_TEXT_SIZE, true)
                         .with_flex_share(1.0),
                 ],
             );
         }
         // 數量已寫在上面，放不下的項目不必再占一列說明
-        let rows = ordered.len().min(self.short_rows() - 1);
+        let rows = ordered.len().min(self.short_rows(size) - 1);
         let mut children = vec![Self::summary_line(pending_count, small)];
         children.extend(self.column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE, true));
         column(SHORT_ROW_GAP, children)

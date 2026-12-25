@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use anyhow::Result;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::serialize_config_kv;
+use deskkit_common::refresh::{Outcome, RESULT_KEY};
 use deskkit_common::{
     BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice,
     DiskVolumeSnapshot, MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch,
@@ -74,6 +75,8 @@ pub struct AuditSample {
     pub now_ms: u64,
     /// 與一般示意資料的差別
     pub varies: Varies,
+    /// 最後一步之後不再喚醒：「立即更新」以真正的時間計時，示意時間會讓它立刻逾時
+    pub ends_on_step: bool,
 }
 
 impl AuditSample {
@@ -87,6 +90,7 @@ impl AuditSample {
             steps: Vec::new(),
             now_ms: DEMO_NOW_MS,
             varies: Varies::Data,
+            ends_on_step: false,
         }
     }
 
@@ -220,7 +224,9 @@ impl AuditSample {
                 }
             }
         }
-        sandbox.on_wakeup(self.now_ms)?;
+        if !self.ends_on_step {
+            sandbox.on_wakeup(self.now_ms)?;
+        }
         Ok(())
     }
 }
@@ -1358,6 +1364,12 @@ fn focus() -> Vec<AuditSample> {
         cloud_edit("cloud-refused", "x~0~t~回覆會議邀請並附上議程~20261209"),
         cloud_edit("cloud-held", "h~0~d~回覆會議邀請~20261211"),
         cloud_edit("cloud-date-refused", "r~0~d~回覆會議邀請~20261211"),
+        cloud_list("cloud-idle"),
+        cloud_refresh("cloud-refreshing", None),
+        cloud_refresh("cloud-refreshed", Some(Outcome::Done)),
+        cloud_refresh("cloud-refresh-failed", Some(Outcome::Failed)),
+        cloud_refresh("cloud-refresh-too-soon", Some(Outcome::Done))
+            .step(Step::Action("sync_todo")),
         cloud_list("cloud-repeating").step(Step::Action("open:2")),
         cloud_list("icloud-read-only").step(Step::Action("open:3")),
         cloud_list("cloud-edits-listed").push(format!(
@@ -1366,6 +1378,18 @@ fn focus() -> Vec<AuditSample> {
             cloud_lines()
         )),
     ]
+}
+
+/// 按了「立即更新」；`outcome` 為宿主送回的結果，沒有時還在更新。
+fn cloud_refresh(name: &'static str, outcome: Option<Outcome>) -> AuditSample {
+    let mut sample = cloud_list(name)
+        .step(Step::Wakeup(DEMO_NOW_MS))
+        .step(Step::Action("sync_todo"));
+    sample.ends_on_step = true;
+    match outcome {
+        Some(outcome) => sample.push(format!("{RESULT_KEY}={}", outcome.to_wire(1))),
+        None => sample,
+    }
 }
 
 /// 三個帳號的待辦各一項，Microsoft 的那項會重複。
