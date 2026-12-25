@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
 
-use super::{CardLook, card_tone};
+use super::{CardLook, card_heavier, card_tone};
 use crate::RenderPacket;
 use crate::glass::{self, TextShadow};
 use crate::ink_rows::{self, Box4, Segment};
@@ -20,6 +20,10 @@ use crate::wallpaper::WallpaperBlurCache;
 pub(super) const GAUGE_LABEL_BAND: f32 = 18.0;
 /// 同一欄的邊緣最多相差多少（DIP）。
 const ALIGNED: f32 = 2.0;
+/// 清單上下兩項最多隔這麼遠（DIP）；同一欄、同字級、同一層的文字一起換濃度。
+const LIST_GAP: f32 = 48.0;
+/// 同一行裡隔這麼遠（DIP）以內的同一層文字也算同一組。
+const ROW_GAP: f32 = 48.0;
 /// 圖形比文字容易辨認，選字色時算得比較輕；主要按鈕與開關有自己的底色，跟著同一行就好。
 const FIGURE_WEIGHT: f32 = 0.7;
 const FILLED_WEIGHT: f32 = 0.2;
@@ -177,6 +181,55 @@ fn is_text(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Text { content, .. } if !matches!(content.as_str(), "[bar]" | "[col]"))
 }
 
+/// 圓環本身的範圍（不含下方的標籤）。
+fn ring_rect(p: &DrawPrimitive) -> Option<Box4> {
+    matches!(
+        p.kind,
+        PrimitiveKind::RingGauge { .. } | PrimitiveKind::ArcGauge { .. }
+    )
+    .then(|| {
+        let height = p.height - GAUGE_LABEL_BAND;
+        let half = p.width.min(height) * 0.5;
+        let (x, y) = (p.x + p.width * 0.5, p.y + height * 0.5);
+        [x - half, y - half, x + half, y + half]
+    })
+}
+
+/// 次要（`1`）與第三層（`2`）文字，以及字級。
+fn quiet_text(p: &DrawPrimitive) -> Option<(u32, f32)> {
+    match &p.kind {
+        PrimitiveKind::Text { color, size, .. } if is_text(p) => match color {
+            SemanticColor::Secondary => Some((1, *size)),
+            SemanticColor::Tertiary => Some((2, *size)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 濃度已經換成上一層的文字用較細的字（不加重，最多 Regular）；數字仍等寬，與排版量到的一致。
+pub(super) fn quiet_type(
+    palette: &ThemePalette,
+    content: &str,
+    weight: u16,
+    tabular_nums: bool,
+) -> (u16, bool) {
+    if palette.place.is_none_or(|place| !place.thin) {
+        return (weight, tabular_nums);
+    }
+    let (_, figures) = glass::clear_type(glass::HEAVIER_FULL, content, weight, tabular_nums);
+    (weight.min(400), figures)
+}
+
+/// 這一項的字重要加重多少，見 [`quiet_type`]。
+pub(super) fn heavier_for(palette: &ThemePalette, packet: &RenderPacket) -> glass::Heavier {
+    if palette.place.is_some_and(|place| place.thin) {
+        0
+    } else {
+        card_heavier(packet)
+    }
+}
+
 /// 選字色時這一項有多重要；有文字的為 `1.0`。
 fn weight_of(p: &DrawPrimitive) -> f32 {
     match &p.kind {
@@ -201,6 +254,10 @@ fn fingerprint(primitives: &[DrawPrimitive]) -> u64 {
             put(v.to_bits());
         }
         put(status_of(p).map_or(9, |s| u32::try_from(s).unwrap_or(9)));
+        if let Some((level, size)) = quiet_text(p) {
+            put(level + 32);
+            put(size.to_bits());
+        }
         put(match &p.kind {
             PrimitiveKind::Text { .. } => 1 + u32::from(is_text(p)),
             PrimitiveKind::Divider { vertical } => 3 + u32::from(*vertical),
@@ -343,6 +400,16 @@ fn decide(
                 see(cell, size);
             });
         });
+        // 圓環除了中間的數字，也要看環本身經過的地方
+        let ring = p.and_then(ring_rect).and_then(|area| {
+            glass::seen(&look.toned, tone, |see| {
+                visit(area, &mut |cell, size| see(cell, size));
+            })
+        });
+        let seen = match (seen, ring) {
+            (Some(a), Some(b)) => Some(a.worse(b)),
+            (a, _) => a,
+        };
         // 一段裡以最難讀的一項為準
         own.seen = match (own.seen, seen) {
             (Some(a), Some(b)) => Some(a.worse(b)),
@@ -403,7 +470,7 @@ fn decide(
     }
 
     let mut shadows = [None, None];
-    let looks: Vec<(ThemePalette, bool)> = behind
+    let mut looks: Vec<(ThemePalette, bool)> = behind
         .iter()
         .zip(&choices)
         .map(|(own, choice)| {
@@ -419,6 +486,55 @@ fn decide(
             (palette.apply_sonoma_fade(packet.sonoma_fade), choice.dark)
         })
         .collect();
+    // 還是看不清楚的次要文字換成上一層的濃度
+    let mut quiet: Vec<Quiet> = primitives
+        .iter()
+        .enumerate()
+        .filter_map(|(at, p)| quiet_text(p).map(|(level, size)| (at, level, size)))
+        .chain(captions.iter().map(|(_, item)| (*item, 1, 0.0)))
+        .map(|(item, level, size)| {
+            let area = items[item].0;
+            let palette = &looks[of[item]].0;
+            let chain = [
+                palette.text_tertiary,
+                palette.text_secondary,
+                palette.text_primary,
+            ];
+            let under = glass::under(&look.toned, tone, |see| {
+                visit(area, &mut |cell, size| see(cell, size));
+            });
+            let tones = &chain[usize::from(level == 1)..];
+            Quiet {
+                item,
+                segment: of[item],
+                area,
+                level,
+                size,
+                steps: glass::steps_up(&under, tones),
+            }
+        })
+        .collect();
+    step_together(&mut quiet);
+    let mut of = of;
+    for run in quiet.iter().filter(|run| run.steps > 0) {
+        let (mut palette, dark) = looks[run.segment];
+        if run.level == 1 {
+            palette.text_secondary = palette.text_primary;
+        } else {
+            palette.text_tertiary = if run.steps == 1 {
+                palette.text_secondary
+            } else {
+                palette.text_primary
+            };
+        }
+        // 濃度用完了，改用較細的字分出主次
+        if let Some(place) = &mut palette.place {
+            place.raised = u8::try_from(run.steps).unwrap_or(u8::MAX);
+            place.thin = run.level == 2;
+        }
+        of[run.item] = looks.len();
+        looks.push((palette, dark));
+    }
     let captions = captions
         .into_iter()
         .filter_map(|(at, item)| Some((at, *looks.get(*of.get(item)?)?)))
@@ -436,6 +552,45 @@ fn decide(
         shadows,
     };
     (looks, inks)
+}
+
+/// 一段次要或第三層文字，以及要往上換幾層濃度。
+struct Quiet {
+    item: usize,
+    segment: usize,
+    area: Box4,
+    level: u32,
+    size: f32,
+    steps: usize,
+}
+
+/// 同一行、同一欄裡同一層的文字一起換：清單裡不會有的濃、有的淡，看起來像不同的狀態。
+fn step_together(runs: &mut [Quiet]) {
+    let kin = |a: &Quiet, b: &Quiet| {
+        if a.level != b.level || (a.size - b.size).abs() > 0.5 {
+            return false;
+        }
+        let ([l, t, r, b_], [l2, t2, r2, b2]) = (a.area, b.area);
+        let across = l.max(l2) - r.min(r2);
+        let down = t.max(t2) - b_.min(b2);
+        let aligned = (l - l2).abs() <= ALIGNED
+            || (r - r2).abs() <= ALIGNED
+            || (l + r - l2 - r2).abs() <= ALIGNED * 2.0;
+        a.segment == b.segment || (down < 0.0 && across <= ROW_GAP) || (aligned && down <= LIST_GAP)
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for a in 0..runs.len() {
+            for b in 0..a {
+                if runs[a].steps != runs[b].steps && kin(&runs[a], &runs[b]) {
+                    let most = runs[a].steps.max(runs[b].steps);
+                    (runs[a].steps, runs[b].steps) = (most, most);
+                    changed = true;
+                }
+            }
+        }
+    }
 }
 
 /// 漲跌、警告的畫法：左緣或右緣對齊的一欄一起決定。
@@ -491,6 +646,46 @@ mod tests {
                 UiNode::text(value, 13.0, false),
             ],
         }
+    }
+
+    #[test]
+    fn a_list_steps_up_together_but_other_levels_stay() {
+        let run = |item: usize, x: f32, y: f32, level: u32, steps: usize| Quiet {
+            item,
+            segment: item,
+            area: [x, y, x + 40.0, y + 14.0],
+            level,
+            size: 12.0,
+            steps,
+        };
+        let mut runs = vec![
+            run(0, 10.0, 0.0, 1, 0),
+            run(1, 10.0, 30.0, 1, 1),
+            run(2, 10.0, 60.0, 1, 0),
+            // 同一行右邊的一項
+            run(3, 70.0, 60.0, 1, 0),
+            // 第三層的文字、離得很遠的另一塊
+            run(4, 10.0, 80.0, 2, 0),
+            run(5, 10.0, 200.0, 1, 0),
+        ];
+        step_together(&mut runs);
+        let steps: Vec<usize> = runs.iter().map(|r| r.steps).collect();
+        assert_eq!(steps, [1, 1, 1, 1, 0, 0]);
+    }
+
+    /// 換到上一層濃度的第三層文字用較細的字，其他文字不變。
+    #[test]
+    fn a_raised_quiet_text_is_lighter_in_weight() {
+        let mut palette = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(quiet_type(&palette, "六", 500, false), (500, false));
+        palette.place = Some(crate::theme::AccentPlace {
+            under: palette.accent,
+            accent: palette.accent,
+            raised: 2,
+            thin: true,
+        });
+        assert_eq!(quiet_type(&palette, "六", 500, false), (400, false));
+        assert_eq!(quiet_type(&palette, "09:00", 500, false), (400, true));
     }
 
     /// 桌布、位置與排版都沒變時沿用同一份結果；任何一項改變才重算。
