@@ -257,7 +257,14 @@ pub(super) unsafe fn draw(
         art.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         art.SetTransform(&Matrix3x2::identity());
 
-        resources.inks = Some(layer.inks.clone());
+        // 沒有陰影的那種字直接畫在圖形裡：沒有開始繪製的文字層會讓文字無聲消失
+        resources.inks = Some(std::array::from_fn(|dark| {
+            if bitmaps[dark].is_some() {
+                layer.inks[dark].clone()
+            } else {
+                art.clone()
+            }
+        }));
         let drawn = content(&art, resources);
         resources.ink = None;
         resources.inks = None;
