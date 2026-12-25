@@ -1787,7 +1787,17 @@ unsafe fn paint_row(
         };
         // 服務的第二行是一句說明，要用整列的寬度：狀態與名稱同一行
         let wide = model.detail.is_some() && matches!(model.row, AccountRow::Service(_));
-        let status_mid = if wide { name_mid } else { mid };
+        let name_left = left + ICON + 10.0;
+        // 視窗很窄、名稱會被截斷時：狀態改寫在第二行，說明省略（列上的按鈕說的是同一件事）
+        let stacked = wide
+            && model.offer.is_some()
+            && name_left + measure_ui_text(page.dwrite(), &model.name, 13.0, 500).ceil()
+                > text_left - 24.0;
+        let (text_left, status_mid) = match (stacked, wide) {
+            (true, _) => (name_left + 13.0, mid + 9.0),
+            (false, true) => (text_left, name_mid),
+            (false, false) => (text_left, mid),
+        };
         draw_ui_text(
             page.ctx,
             page.dwrite(),
@@ -1816,12 +1826,12 @@ unsafe fn paint_row(
             &solid(page.ctx, state_color(model.state, colors))?,
         );
         let name = D2D_RECT_F {
-            left: left + ICON + 10.0,
+            left: name_left,
             top: name_mid - 9.0,
-            right: text_left - 24.0,
+            right: if stacked { right } else { text_left - 24.0 },
             bottom: name_mid + 9.0,
         };
-        if let Some(detail) = &model.detail {
+        if let Some(detail) = model.detail.as_ref().filter(|_| !stacked) {
             draw_ui_text(
                 page.ctx,
                 page.dwrite(),
