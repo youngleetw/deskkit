@@ -272,6 +272,20 @@ impl Painted {
                 .all(|(a, b)| identical(a, b) || nearly(a, b, frame.scale()))
     }
 
+    /// 畫面上只有這個範圍（卡片座標，DIP）與這一格不同；要整張重畫時為 `None`。
+    pub(super) fn area(
+        &self,
+        frame: &Frame,
+        primitives: &[DrawPrimitive],
+        look: &FrameLook,
+        ruler: &Ruler<'_>,
+    ) -> Option<D2D_RECT_F> {
+        match self.change(frame, primitives, look, ruler) {
+            Change::Area(area) => Some(area),
+            _ => None,
+        }
+    }
+
     fn change(
         &self,
         frame: &Frame,
@@ -822,6 +836,7 @@ impl CardFrames {
             wallpaper,
             &frame,
             moving,
+            before.as_ref(),
             surface,
         )?;
         if let Some(mut still) = still {
@@ -854,10 +869,7 @@ impl CardFrames {
         }
 
         let look = Rc::new(frame_look(resources, packet, primitives, wallpaper));
-        let sharp = wallpaper.is_some_and(|w| {
-            let (x, y) = packet.screen_origin_px;
-            resources.under_glass.get(w.at(x, y)).is_some()
-        });
+        let sharp = shows_picture(resources, packet, wallpaper);
         let kept = self.under.take();
         if let Some(before) = before.as_ref().filter(|b| !sharp && b.rough.is_none()) {
             let to = (gpu, &mut *resources, packet);
@@ -977,8 +989,20 @@ impl CardFrames {
     }
 }
 
+/// 卡片底下要畫沒有模糊的桌布。
+pub(super) fn shows_picture(
+    resources: &PaintResourceCache,
+    packet: &RenderPacket,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> bool {
+    wallpaper.is_some_and(|w| {
+        let (x, y) = packet.screen_origin_px;
+        resources.under_glass.get(w.at(x, y)).is_some()
+    })
+}
+
 #[allow(clippy::cast_precision_loss)]
-fn most_of_card(rect: &RECT, packet: &RenderPacket) -> bool {
+pub(super) fn most_of_card(rect: &RECT, packet: &RenderPacket) -> bool {
     let scale = packet.dpi_scale.max(0.5);
     let card = packet.width_dip * packet.height_dip * scale * scale;
     let area = (rect.right - rect.left) as f32 * (rect.bottom - rect.top) as f32;

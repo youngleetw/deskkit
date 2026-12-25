@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Matrix3x2;
 
 use super::reach::{self, Ruler};
-use super::repaint::{self, Cast, Frame};
+use super::repaint::{self, Cast, Frame, Painted};
 use super::{FrameLook, PaintResourceCache, Part, draw_part, frame_look};
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::layout::{DrawPrimitive, PrimitiveKind};
@@ -29,10 +29,15 @@ use crate::{RenderError, RenderPacket};
 /// 行高比字本身高：文字與走勢圖上下重疊在這個比例以內時，筆畫其實沒有碰到。
 const LINE_PADDING: f32 = 0.2;
 
+/// 底圖比第一格要更新的範圍多畫這一圈（DIP）：數字變寬時不必重做。
+const GROWTH: f32 = 16.0;
+
 /// 一段動畫期間不變的卡片。
 pub(super) struct Still {
-    /// 整張卡片，沒有會動的內容
+    /// 卡片，沒有會動的內容
     bitmap: ID2D1Bitmap1,
+    /// 只畫了這一塊（表面座標，DIP）；`None` 為整張
+    within: Option<D2D_RECT_F>,
     look: Rc<FrameLook>,
     primitives: Vec<DrawPrimitive>,
     /// 會動的原語
@@ -89,6 +94,14 @@ pub(super) fn union(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
     }
 }
 
+/// `inner` 整個在 `outer` 裡。
+fn encloses(outer: &D2D_RECT_F, inner: &D2D_RECT_F) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
 /// 兩個原語畫出來的東西會碰到。
 fn meets(a: &DrawPrimitive, b: &DrawPrimitive) -> bool {
     let side = |p: &DrawPrimitive| {
@@ -129,7 +142,8 @@ impl Still {
         frame: &Frame,
         nodes: &[usize],
         before: Option<Self>,
-    ) -> Result<Option<Self>, RenderError> {
+        (painted, surface): (Option<&Painted>, (u32, u32)),
+    ) -> Result<Option<(Self, Region)>, RenderError> {
         if !frame.splits() {
             return Ok(None);
         }
@@ -156,10 +170,40 @@ impl Still {
             Some(bitmap) => bitmap,
             None => target(gpu, packet)?,
         };
+        // 畫面上已經是同一張卡片：只有會動的內容附近要換，底圖也只需要那一塊
+        let ruler = Ruler {
+            gpu,
+            resources: &*resources,
+            packet,
+        };
+        let sharp = repaint::shows_picture(resources, packet, wallpaper);
+        let region = painted
+            .filter(|_| !sharp)
+            .and_then(|painted| painted.area(frame, primitives, &look, &ruler))
+            .and_then(|area| repaint::to_pixels(area, packet, surface))
+            .filter(|(rect, _)| !repaint::most_of_card(rect, packet));
+        let within = region.map(|(_, area)| {
+            let outset = packet.outset_dip.max(0.0);
+            let all = primitives.iter().zip(&moving).enumerate();
+            let around = all.filter(|(_, (_, moves))| **moves).map(|(at, (p, _))| {
+                let r = look.extent(&ruler, p, at);
+                D2D_RECT_F {
+                    left: r.left + outset,
+                    top: r.top + outset,
+                    right: r.right + outset,
+                    bottom: r.bottom + outset,
+                }
+            });
+            // 數字變寬時還在這一塊裡
+            repaint::grow(around.fold(area, union), GROWTH)
+        });
         draw_on(gpu, packet, &bitmap, &mut |ctx| {
             // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
             unsafe {
-                draw_part(
+                if let Some(area) = &within {
+                    ctx.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                let drawn = draw_part(
                     ctx,
                     gpu,
                     resources,
@@ -168,17 +212,23 @@ impl Still {
                     wallpaper,
                     &look,
                     Part::Still(&moving),
-                )
+                );
+                if within.is_some() {
+                    ctx.PopAxisAlignedClip();
+                }
+                drawn
             }
         })?;
-        Ok(Some(Self {
+        let still = Self {
             bitmap,
+            within,
             look,
             primitives: primitives.to_vec(),
             moving,
             last: Vec::new(),
             frame: frame.clone(),
-        }))
+        };
+        Ok(Some((still, region)))
     }
 
     /// 這次要動的都已經算在會動的裡面。
@@ -262,7 +312,9 @@ impl Still {
                     .reduce(union),
             })
             .reduce(union)?;
+        // 超出底圖畫過的那一塊時要重做底圖
         repaint::to_pixels(area, ruler.packet, surface)
+            .filter(|(_, area)| self.within.is_none_or(|b| encloses(&b, area)))
     }
 
     /// 貼上不動的部分，再畫會動的內容。`area` 為要重畫的範圍（DIP，由表面左上角算起），
@@ -311,7 +363,9 @@ impl Still {
 }
 
 /// 底圖，以及要更新的範圍。
-type Plan = (Option<Box<Still>>, Option<(RECT, D2D_RECT_F)>);
+type Plan = (Option<Box<Still>>, Region);
+/// 要更新的範圍：`(像素, DIP)`；`None` 為整張表面。
+type Region = Option<(RECT, D2D_RECT_F)>;
 
 /// 決定這一格怎麼畫：沿用或重畫不動的部分，以及要更新的範圍（`None` 為整張表面）。
 ///
@@ -326,6 +380,7 @@ pub(super) fn plan(
     wallpaper: Option<&WallpaperBlurCache>,
     frame: &Frame,
     moving: &[usize],
+    painted: Option<&Painted>,
     surface: (u32, u32),
 ) -> Result<Plan, RenderError> {
     if let Some(ready) = &before {
@@ -353,8 +408,11 @@ pub(super) fn plan(
         frame,
         moving,
         before.map(|b| *b),
+        (painted, surface),
     )?;
-    Ok((still.map(Box::new), None))
+    Ok(still.map_or((None, None), |(still, region)| {
+        (Some(Box::new(still)), region)
+    }))
 }
 
 /// 每個會動的原語用到哪一種字：白字、深墨字。
@@ -713,6 +771,52 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 卡片已經在畫面上時，動畫的第一格也只更新數字附近，而且與整張重畫相同。
+    #[test]
+    fn the_first_frame_of_an_animation_updates_only_what_moves() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for (scale, glass_pct) in [(1.0, 80), (1.5, 80), (1.5, 100), (1.5, 0)] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let (mut surface, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+            let mut draw = |value, moving: &[usize]| {
+                let mut packet = RenderPacket::from_tree(
+                    340.0,
+                    320.0,
+                    scale,
+                    ThemeMode::Dark,
+                    (0, 0),
+                    &card(0, value),
+                );
+                packet.outset_dip = 12.0;
+                packet.tone.glass_pct = glass_pct;
+                let drawn = surface
+                    .draw_frame(&gpu, &mut resources, &packet, None, moving)
+                    .expect("split");
+                whole.forget();
+                whole
+                    .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                    .expect("full");
+                let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
+                (drawn, differs(&pixels(&surface), &pixels(&whole)))
+            };
+            let near = if glass_pct == 0 { 12 } else { 0 };
+            assert_eq!(draw(8, &[]).0, Drawn::Whole);
+            for value in [9, 10, 11, 100] {
+                let (drawn, worst) = draw(value, &[2]);
+                assert!(
+                    matches!(drawn, Drawn::Part(_)),
+                    "玻璃 {glass_pct}：{drawn:?}"
+                );
+                assert!(worst <= near, "玻璃 {glass_pct}：{value} 差 {worst}");
+            }
+            let (_, worst) = draw(100, &[]);
+            assert!(
+                worst <= u8::from(glass_pct == 0),
+                "玻璃 {glass_pct}：{worst}"
+            );
         }
     }
 
