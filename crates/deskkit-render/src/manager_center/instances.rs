@@ -382,25 +382,35 @@ pub unsafe fn paint_row_tip(
         bottom: top + height,
     };
     // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe { paint_tip_bubble(page.ctx, page.gpu, page.colors, &text, bounds) }
+}
+
+/// 浮出說明的外框與文字。
+pub unsafe fn paint_tip_bubble(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    colors: &ManagerColors,
+    text: &str,
+    bounds: D2D_RECT_F,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let bubble = D2D1_ROUNDED_RECT {
             rect: bounds,
             radiusX: 7.0,
             radiusY: 7.0,
         };
-        let colors = page.colors;
-        page.ctx
-            .FillRoundedRectangle(&raw const bubble, &solid(page.ctx, colors.window_bg)?);
+        ctx.FillRoundedRectangle(&raw const bubble, &solid(ctx, colors.window_bg)?);
         let edge = if colors.high_contrast {
             colors.text_primary
         } else {
             colors.hairline
         };
-        stroke_inset_rounded(page.ctx, bounds, 7.0, edge, 1.0)?;
+        stroke_inset_rounded(ctx, bounds, 7.0, edge, 1.0)?;
         draw_ui_paragraph_top(
-            page.ctx,
-            dwrite,
-            &text,
+            ctx,
+            &gpu.dwrite_factory,
+            text,
             12.0,
             D2D_RECT_F {
                 left: bounds.left + 10.0,

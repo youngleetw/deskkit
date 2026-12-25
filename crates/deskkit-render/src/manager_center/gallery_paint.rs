@@ -1189,6 +1189,7 @@ pub unsafe fn paint_tab_gallery(
             rect: rect(field),
         });
         paint_size_choice(page, ui, track)?;
+        paint_size_tip(page, ui, track)?;
 
         // 清單捲動後，頁首下緣出現一條分隔線（與 macOS 工具列相同）
         if ui.content_scroll.current > 0.5 {
@@ -1945,6 +1946,40 @@ unsafe fn paint_size_choice(
         }
     }
     Ok(())
+}
+
+/// 尺寸圖示沒有文字：指著（或鍵盤焦點在）哪一個，就在下面寫出它的名稱。
+pub fn size_tip(ui: &ManagerUiState) -> Option<WidgetSize> {
+    if ui.active_tab != MANAGER_TAB_GALLERY {
+        return None;
+    }
+    gallery::SHELF_SIZES.into_iter().find(|size| {
+        let hit = HitId::ShelfSize(*size);
+        ui.hovered.as_ref() == Some(&hit)
+            || (ui.focus.visible
+                && ui.focus.current.as_deref() == Some(super::a11y::hit_key(&hit).as_str()))
+    })
+}
+
+unsafe fn paint_size_tip(
+    page: &PageCtx<'_>,
+    ui: &ManagerUiState,
+    track: FocusRect,
+) -> Result<(), RenderError> {
+    let Some(size) = size_tip(ui) else {
+        return Ok(());
+    };
+    let at = gallery::SHELF_SIZES.iter().position(|s| *s == size);
+    #[allow(clippy::cast_precision_loss)]
+    let center = track.left + SIZE_SEG_W * (at.unwrap_or(0) as f32 + 0.5);
+    let text = gallery::size_name(size);
+    let width = measure_ui_text(page.dwrite(), text, 12.0, 400).ceil() + 22.0;
+    // 靠右的尺寸：說明不超出頁面
+    let left = (center - width * 0.5).min(page.x1 - width);
+    let top = track.bottom + 6.0;
+    let bounds = FocusRect::new(left, top, left + width, top + 26.0);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe { instances::paint_tip_bubble(page.ctx, page.gpu, page.colors, text, rect(bounds)) }
 }
 
 /// 展開的樣式：先畫小工具的畫面（傾斜中的最後畫），名稱與「加入」疊在最上面，永遠平放且不被投影蓋住。

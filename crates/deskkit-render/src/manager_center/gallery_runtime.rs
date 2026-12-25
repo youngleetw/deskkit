@@ -1704,6 +1704,26 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
+    fn a_size_icon_names_its_size_on_hover_and_to_assistive_technology() {
+        use super::super::{HitId, a11y, tests::paint_offscreen};
+        let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf_ui();
+        paint_offscreen(&gpu, &mut ui);
+        a11y::refresh(&mut ui);
+        assert_eq!(gallery_paint::size_tip(&ui), None);
+        for size in gallery::SHELF_SIZES {
+            let hit = HitId::ShelfSize(size);
+            let item = ui.a11y_items.iter().find(|i| i.hit.as_ref() == Some(&hit));
+            let (cols, rows) = size.grid_span();
+            let name = &item.expect("size").name;
+            assert!(name.contains(&format!("{cols}×{rows}")), "{name}");
+            ui.hovered = Some(hit);
+            assert_eq!(gallery_paint::size_tip(&ui), Some(size));
+            paint_offscreen(&gpu, &mut ui);
+        }
+    }
+
+    #[test]
     fn the_list_is_built_once_until_a_filter_or_size_changes() {
         let mut ui = shelf_ui();
         let first = gallery_paint::shelf_groups(&ui);
