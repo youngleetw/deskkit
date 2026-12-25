@@ -12,6 +12,7 @@
 mod compact;
 mod hourly;
 mod large;
+mod sky;
 
 use deskkit_sdk::time::{
     civil_from_days, days_from_civil, days_in_month, parse_date, parse_host_tz, weekday_from_days,
@@ -58,6 +59,10 @@ enum WeatherStyle {
     Standard,
     Minimal,
     Metrics,
+    /// 日出日落曲線
+    SunArc,
+    /// 月相
+    Moon,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +263,8 @@ impl WeatherWidget {
                         self.style = match val {
                             "minimal" => WeatherStyle::Minimal,
                             "metrics" => WeatherStyle::Metrics,
+                            "sun_arc" => WeatherStyle::SunArc,
+                            "moon_real" => WeatherStyle::Moon,
                             _ => WeatherStyle::Standard,
                         };
                     }
@@ -821,7 +828,7 @@ impl WeatherWidget {
                 children.push(UiNode::Spacer);
                 children.extend(self.small_metric_rows(data));
             }
-            WeatherStyle::Standard => {
+            WeatherStyle::Standard | WeatherStyle::SunArc | WeatherStyle::Moon => {
                 children.push(self.hero_row(data, 40.0, SMALL_HERO_ICON, true));
                 children.extend(self.summary_lines(data));
             }
@@ -1280,7 +1287,10 @@ impl Widget for WeatherWidget {
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
         let today = |at| (self.data.as_ref()).and_then(|data| self.city_today(data, at));
-        let new_day = self.clock_ms > 0 && today(self.clock_ms) != today(timestamp_ms);
+        // 換日，或太陽、月亮已經移動到看得出來
+        let new_day = self.clock_ms > 0
+            && (today(self.clock_ms) != today(timestamp_ms)
+                || self.sky_step(self.clock_ms) != self.sky_step(timestamp_ms));
         self.clock_ms = timestamp_ms;
         // 城市當地換日：「今天」與各天的星期都要重畫
         let note_changed = self.refresh.observe(timestamp_ms) || new_day;
@@ -1327,7 +1337,9 @@ impl Widget for WeatherWidget {
                 self.style = match self.style {
                     WeatherStyle::Standard => WeatherStyle::Minimal,
                     WeatherStyle::Minimal => WeatherStyle::Metrics,
-                    WeatherStyle::Metrics => WeatherStyle::Standard,
+                    WeatherStyle::Metrics => WeatherStyle::SunArc,
+                    WeatherStyle::SunArc => WeatherStyle::Moon,
+                    WeatherStyle::Moon => WeatherStyle::Standard,
                 };
                 true
             }
@@ -1370,15 +1382,30 @@ impl Widget for WeatherWidget {
                 }
             }
         }
+        for node in &mut nodes {
+            if let FlatNodeKind::Image { asset_id, .. } = &node.kind {
+                if let Some(label) = sky::picture_label(asset_id) {
+                    node.accessible_label = Some(label);
+                }
+            }
+        }
         nodes
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
-        let Some(data) = &self.data else {
+        if self.style == WeatherStyle::Moon {
+            return self.render_moon(ctx.size, ctx.timestamp_ms);
+        }
+        let fresh = (self.data.as_ref()).and_then(|d| d.without_past_days(ctx.timestamp_ms));
+        let data = fresh.as_ref().or(self.data.as_ref());
+        if self.style == WeatherStyle::SunArc {
+            return self
+                .render_sun(ctx.size, data, ctx.timestamp_ms)
+                .unwrap_or_else(|| self.render_empty(ctx.size));
+        }
+        let Some(data) = data else {
             return self.render_empty(ctx.size);
         };
-        let fresh = data.without_past_days(ctx.timestamp_ms);
-        let data = fresh.as_ref().unwrap_or(data);
         match ctx.size {
             WidgetSize::Narrow1x2 => self.render_narrow(data),
             WidgetSize::Short2x1 => self.render_short(data),
@@ -2582,7 +2609,7 @@ mod tests {
                 "display_style",
                 "choice",
                 "standard",
-                &["standard", "minimal", "metrics"],
+                &["standard", "minimal", "metrics", "sun_arc", "moon_real"],
             ),
             ("show_details", "bool", "true", &[]),
         ];

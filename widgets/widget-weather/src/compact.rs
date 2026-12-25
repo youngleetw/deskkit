@@ -87,7 +87,7 @@ impl WeatherWidget {
         let icon = |side| centered(vec![Self::icon_or_blank(data, side)]);
         let mut children = vec![UiNode::Spacer];
         match self.style {
-            WeatherStyle::Standard => {
+            WeatherStyle::Standard | WeatherStyle::SunArc | WeatherStyle::Moon => {
                 children.push(icon(36));
                 children.push(UiNode::Spacer);
                 children.push(centered(vec![self.slim_temp(data, 22.0)]));
@@ -156,7 +156,10 @@ impl WeatherWidget {
                     column(0.0, self.slim_metric_rows(data, true)).with_flex_share(1.0),
                 ]
             }
-            WeatherStyle::Standard | WeatherStyle::Minimal => {
+            WeatherStyle::Standard
+            | WeatherStyle::Minimal
+            | WeatherStyle::SunArc
+            | WeatherStyle::Moon => {
                 let minimal = self.style == WeatherStyle::Minimal;
                 let mut top = vec![self.slim_temp(data, 24.0)];
                 let mut bottom = if minimal {
