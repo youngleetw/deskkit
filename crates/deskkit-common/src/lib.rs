@@ -3603,7 +3603,7 @@ impl WidgetManifest {
         Ok(())
     }
 
-    /// 選項的說明可以顯示；`same_at` 只列支援的尺寸，而且排在最前面的選項每個尺寸都列得出來。
+    /// 選項的說明可以顯示；`same_at` 只列支援的尺寸，排在最前面的選項每個尺寸都列得出來，其他的至少有一個尺寸。
     fn check_option_details(&self, field: &WidgetConfigField) -> Result<(), ManifestError> {
         let first = field.options.iter().position(|option| !option.legacy);
         for (i, option) in field.options.iter().enumerate() {
@@ -3618,7 +3618,9 @@ impl WidgetManifest {
                 .same_at
                 .iter()
                 .all(|size| self.widget.sizes.contains(size));
-            if !known || (Some(i) == first && !option.same_at.is_empty()) {
+            // 每個尺寸都標成相同的話，小工具庫就完全找不到這個選項
+            let hidden = (self.widget.sizes.iter()).all(|size| option.same_at.contains(size));
+            if !known || hidden || (Some(i) == first && !option.same_at.is_empty()) {
                 return Err(ManifestError::Validation(format!(
                     "config field '{}': option '{}' has an invalid same_at",
                     field.key, option.value

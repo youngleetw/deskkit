@@ -216,6 +216,9 @@ options = [
         let mut first = m.clone();
         first.config[style].options[0].same_at = vec![WidgetSize::Small2x2];
         assert!(first.validate().is_err());
+        let mut everywhere = m.clone();
+        everywhere.config[style].options[1].same_at = m.widget.sizes.clone();
+        assert!(everywhere.validate().is_err(), "每個尺寸都不列出");
         assert!(m.validate().is_ok());
     }
 
