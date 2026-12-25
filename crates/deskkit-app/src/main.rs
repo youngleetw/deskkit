@@ -3761,7 +3761,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::DesktopTick => {
-                                    if !(hidden_all || away.any() || last_suspended) {
+                                    if !(hidden_all || away.any()) {
                                         window_rest.tick(
                                             Instant::now(),
                                             &widgets,

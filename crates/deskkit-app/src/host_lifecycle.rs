@@ -218,10 +218,16 @@ pub fn lifecycle_effect(cmd: TrayCommand, flags: &mut PauseFlags) -> Option<Life
         }
         // 自動喚醒時已經重建過，使用者出現時的第二次通知只刷新數值
         TrayCommand::PowerResumed { user: true } if !away.asleep => {
-            LifecycleEffect::RefreshTelemetry
+            // 使用者就在電腦前：螢幕開啟的通知就算晚到或漏掉，也不讓卡片停著
+            away.display_off = false;
+            match away_changed(was_away, away.any()) {
+                LifecycleEffect::Nothing => LifecycleEffect::RefreshTelemetry,
+                changed => changed,
+            }
         }
-        TrayCommand::PowerResumed { .. } => {
+        TrayCommand::PowerResumed { user } => {
             away.asleep = false;
+            away.display_off &= !user;
             LifecycleEffect::RebuildTelemetryAndResume
         }
         TrayCommand::DisplayOn(on) => {
@@ -550,6 +556,62 @@ mod tests {
                 .count();
             assert_eq!(count, rebuilds, "{notices:?}");
             assert!(!flags.telemetry_suspended(), "{notices:?}");
+        }
+    }
+
+    /// 各種回來的順序，包括漏掉螢幕開啟的通知：最後一定看得到，而且一定有一次恢復。
+    #[test]
+    fn whoever_comes_back_never_finds_a_sleeping_desktop() {
+        use TrayCommand::{
+            DisplayOn, PowerResumed, PowerSuspended, SessionConnected, SessionLocked,
+        };
+        let automatic = PowerResumed { user: false };
+        let user = PowerResumed { user: true };
+        for (leaving, returning) in [
+            (vec![DisplayOn(false)], vec![DisplayOn(true)]),
+            (
+                vec![DisplayOn(false), PowerSuspended],
+                vec![automatic, user],
+            ),
+            (
+                vec![DisplayOn(false), PowerSuspended],
+                vec![automatic, DisplayOn(true)],
+            ),
+            (vec![DisplayOn(false), PowerSuspended], vec![user]),
+            (
+                vec![DisplayOn(false), SessionLocked(true)],
+                vec![SessionLocked(false)],
+            ),
+            (
+                vec![
+                    SessionConnected(false),
+                    DisplayOn(false),
+                    SessionLocked(true),
+                ],
+                vec![SessionConnected(true), SessionLocked(false)],
+            ),
+            (
+                vec![SessionConnected(false), DisplayOn(false)],
+                vec![DisplayOn(true), SessionConnected(true)],
+            ),
+        ] {
+            let mut flags = PauseFlags::default();
+            for cmd in &leaving {
+                let _ = lifecycle_effect(*cmd, &mut flags);
+            }
+            assert!(flags.telemetry_suspended(), "{leaving:?}");
+            let resumed = returning
+                .iter()
+                .filter_map(|cmd| lifecycle_effect(*cmd, &mut flags))
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        LifecycleEffect::ResumeWidgets | LifecycleEffect::RebuildTelemetryAndResume
+                    )
+                })
+                .count();
+            assert!(!flags.telemetry_suspended(), "{leaving:?} {returning:?}");
+            assert!(resumed >= 1, "{leaving:?} {returning:?}");
         }
     }
 
