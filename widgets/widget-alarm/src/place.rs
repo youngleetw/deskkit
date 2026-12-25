@@ -33,7 +33,8 @@ fn column(gap: f32, children: Vec<UiNode>) -> UiNode {
 }
 
 /// 固定高度的留白。
-fn space(height: f32) -> UiNode {
+#[must_use]
+pub fn space(height: f32) -> UiNode {
     column(
         height,
         vec![column(0.0, Vec::new()), column(0.0, Vec::new())],
@@ -51,6 +52,8 @@ fn height_of(node: &UiNode) -> f32 {
         UiNode::ButtonStyled { size_hint, .. } => size_hint.unwrap_or(30.0),
         UiNode::Sized { node, .. } => height_of(node),
         UiNode::HStack { children, .. } => children.iter().map(height_of).fold(0.0, f32::max),
+        // 可以點的文字：外面包了一層
+        UiNode::VStack { children, .. } => children.iter().map(height_of).sum(),
         UiNode::Divider { .. } => 1.0,
         _ => 0.0,
     }

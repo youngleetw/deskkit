@@ -5,7 +5,7 @@
 use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 
 use crate::list::{
-    LARGE_ROW, View, big_row, coming, large_top, tall_row, tall_top, time_node, wide,
+    LARGE_ROW, View, big_row, coming, large_top, narrow_time, tall_row, tall_top, time_node, wide,
 };
 use crate::model::{Alarm, Ring};
 use crate::place::{Cell, band, cell, cells, centered, key, key_at, middle, note, stack, text};
@@ -51,18 +51,15 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
     let bands = match size {
         WidgetSize::Narrow1x2 => vec![
             band(
-                38.0,
+                36.0,
                 vec![cell(15.0, 0.0, 26.0, text("[bell]", 20.0, 500, Primary))],
             ),
             band(
-                72.0,
-                vec![cells(
-                    0.0,
-                    52.0,
-                    vec![
-                        (0.0, centered(&clock().digits, 18.0, 600, Primary)),
-                        (26.0, centered("響鈴中", 12.0, 500, Primary)),
-                    ],
+                74.0,
+                vec![narrow_time(
+                    &clock(),
+                    Primary,
+                    centered("響鈴中", 12.0, 500, Primary),
                 )],
             ),
             band(

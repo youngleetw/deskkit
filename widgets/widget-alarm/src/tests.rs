@@ -199,6 +199,38 @@ fn alarms_held_back_by_a_game_are_marked_and_saved() {
     assert_eq!(again, w.book, "重新啟動後標示還在");
 }
 
+/// 睡眠中錯過的寫出原因，剛啟動時不猜；點一下標示就清掉。
+#[test]
+fn a_missed_alarm_says_why_when_known_and_a_tap_clears_it() {
+    let at = THU + 7 * HOUR + 30 * MIN;
+    let mut w = widget("1;7;30;127;1;起床");
+    w.on_wakeup(THU);
+    let (id, ..) = scheduled()[0].clone();
+    // 通知被關閉：準時回報，沒有隔很久
+    let mut blocked = widget("1;7;30;127;1;起床");
+    blocked.on_wakeup(THU);
+    blocked.on_wakeup(at - MIN);
+    events(&mut blocked, &format!("1;{id};dropped;{at}"), at + 1_000);
+    assert_eq!(blocked.book.note(1), Some((Note::Missed, at)));
+    // 睡到九點才醒
+    events(&mut w, &format!("1;{id};dropped;{at}"), THU + 9 * HOUR);
+    assert_eq!(w.book.note(1), Some((Note::Asleep, at)));
+    let again = Book::load(&w.book.alarms_text(), &w.book.state_text());
+    assert_eq!(again, w.book);
+    for size in WidgetSize::ALL {
+        let text = text_of(&w, size).replace("\n[center]", "");
+        assert!(text.contains("睡眠中沒響"), "{size:?}: {text}");
+        assert!(buttons(&w, size).contains_key("seen:1"), "{size:?}");
+    }
+    assert!(w.on_action("seen:1"));
+    assert_eq!(w.book.missed_count(), 0);
+    // 沒有執行時錯過的：不知道原因
+    let mut fresh = widget("");
+    fresh.book = Book::load("1;7;30;127;1;", &format!("plan={id};{at};{at};0;1"));
+    fresh.on_wakeup(THU + 9 * HOUR);
+    assert_eq!(fresh.book.note(1), Some((Note::Missed, at)));
+}
+
 #[test]
 fn alarms_in_the_same_minute_ring_together() {
     let mut w = widget("1;7;30;127;1;起床|2;7;30;0;1;吃藥|3;8;0;0;1;");
@@ -487,6 +519,11 @@ fn fixed_controls_do_not_move() {
                     .expect("config");
                 let got = buttons(&w, size);
                 for (action, rect) in controls {
+                    // 還沒有鬧鐘的 2×2：沒有作用的鍵不出現
+                    if size == WidgetSize::Small2x2 && scene.is_empty() && *action != "add" {
+                        assert!(!got.contains_key(*action), "{action}");
+                        continue;
+                    }
                     if action.contains(':') && scene != one {
                         continue;
                     }
@@ -533,11 +570,25 @@ fn editing_and_ringing_keys_stay_put_and_the_bin_is_apart() {
                 assert!(close(*rect, other[action], 0.5), "{size:?} {action}");
             }
         }
+        // 完成在右上角、刪除在右下角，每一種尺寸都一樣
+        let (width, height) = size.dip_dimensions();
+        let right = if size == WidgetSize::XLarge6x4 {
+            304.0
+        } else {
+            width - 32.0
+        };
         let (bin, done) = (first["delete"], first["done"]);
         assert!(
-            done[0] - (bin[0] + bin[2]) >= 12.0,
-            "{size:?}: {bin:?} {done:?}"
+            close(done, [right - 28.0, 0.0, 28.0, 28.0], 1.0),
+            "{size:?}: {done:?}"
         );
+        let bottom = height - 32.0 - 28.0;
+        assert!(
+            close(bin, [right - 28.0, bottom, 28.0, 28.0], 1.0),
+            "{size:?}: {bin:?}"
+        );
+        let armed = text_of(&staged(&format!("{EIGHT}@armed=3")), size);
+        assert!(armed.contains("再按一次刪除") && !armed.contains("編輯鬧鐘"));
         for (action, r) in &first {
             assert!(r[2] >= 28.0 && r[3] >= 28.0, "{size:?} {action}: {r:?}");
         }
@@ -577,7 +628,7 @@ fn words_for_when_and_repeats() {
     assert!(small.contains("今天 07:30 沒有響"), "{small}");
     let w = staged("2;7;30;31;1;起床@game=2");
     let small = text_of(&w, WidgetSize::Small2x2);
-    assert!(small.contains("07:30 遊戲中沒有響"), "{small}");
+    assert!(small.contains("07:30 遊戲中沒響"), "{small}");
     let medium = text_of(&staged(EIGHT), WidgetSize::Medium4x2);
     // 23:18 之後最近的是 23:45
     assert!(medium.contains("27 分後"), "{medium}");
@@ -596,8 +647,8 @@ fn words_for_when_and_repeats() {
     let mut view_of = widget("");
     view_of.use_24h = false;
     let view: View<'_> = view_of.view(THU);
-    assert_eq!(view.clock_text(noon.hour, noon.minute), "下午12:05");
-    assert_eq!(view.clock_text(0, 5), "上午12:05");
+    assert_eq!(view.clock_text(noon.hour, noon.minute), "下午 12:05");
+    assert_eq!(view.clock_text(0, 5), "上午 12:05");
 }
 
 #[test]
