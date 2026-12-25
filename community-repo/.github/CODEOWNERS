@@ -1,0 +1,3 @@
+# 建立倉庫時，把 MAINTAINERS 換成真正的團隊（@組織/團隊）或帳號，並拿掉行首的 #。
+# 搭配分支保護的「Require review from Code Owners」才有作用。
+# *  MAINTAINERS
