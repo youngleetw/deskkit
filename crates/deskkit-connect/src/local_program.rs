@@ -226,7 +226,7 @@ mod tests {
     }
 
     fn cmd() -> PathBuf {
-        PathBuf::from(std::env::var_os("SystemRoot").expect("windows")).join("System32/cmd.exe")
+        PathBuf::from(std::env::var_os("SystemRoot").expect("windows")).join("System32\\cmd.exe")
     }
 
     /// 以固定內容的指令檔代替官方程式。
