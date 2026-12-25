@@ -8,7 +8,8 @@ use deskkit_render::photo::PhotoTransition;
 use deskkit_render::photo_decode::PhotoDecoder;
 
 use super::player::{Cursor, MotionPrefs, Now, Player, Settings};
-use super::worker::{Job, Reply, perform};
+use super::worker::{Done, Job, Reply, perform};
+use super::{Card, Host};
 
 /// 測試用的暫存資料夾；結束時刪除。
 struct Folder(PathBuf);
@@ -390,25 +391,178 @@ fn photos_only_in_the_cloud_are_explained_and_can_come_back() {
 fn a_folder_that_never_answers_times_out() {
     let folder = Folder::photos("hang", 4);
     let mut stage = Stage::new(&folder.0, &[], None);
-    let Some(Job::Scan { ticket, .. }) = stage.player.next_job("card", stage.now) else {
-        unreachable!("先掃描");
-    };
+    assert!(stage.player.next_job("card", stage.now).is_some());
     stage.pass(45_000);
-    stage.player.time_out(ticket, stage.prefs, stage.now);
+    stage.player.time_out(stage.now);
     assert_eq!(stage.state()[0], "missing");
+
+    // 重試的間隔加倍，醒來六次之後不再特別醒來
+    for wait in [30, 60, 120, 240, 480, 900] {
+        let due = stage.now.at + Duration::from_secs(wait);
+        assert_eq!(stage.player.next_due(stage.now), Some(due));
+        stage.pass(wait * 1_000 - 1);
+        assert!(stage.player.next_job("card", stage.now).is_none());
+        stage.pass(1);
+        assert!(stage.player.next_job("card", stage.now).is_some());
+        assert_eq!(stage.state()[0], "missing", "重試時畫面不閃動");
+        stage.player.time_out(stage.now);
+    }
     assert_eq!(stage.player.next_due(stage.now), None);
+    stage.pass(900_000);
+    stage.run();
+    assert_eq!(stage.state()[0], "ok", "桌面醒著時照樣再試");
 
     // 換片時卡住：照片留在畫面上
     stage.player.rescan();
     stage.run();
     let shown = stage.state()[1..3].to_vec();
     stage.pass(10_000);
-    let Some(Job::Decode { ticket, .. }) = stage.player.next_job("card", stage.now) else {
-        unreachable!("換片");
-    };
-    stage.player.time_out(ticket, stage.prefs, stage.now);
+    let job = stage.player.next_job("card", stage.now);
+    assert!(matches!(job, Some(Job::Decode { .. })), "換片");
+    stage.player.time_out(stage.now);
     assert_eq!(stage.state()[0], "missing");
     assert_eq!(stage.state()[1..3], shown);
+    // 不會每次換片都再卡一次
+    stage.pass(10_000);
+    assert!(stage.player.next_job("card", stage.now).is_none());
+    // 晚到的照片照樣換上去
+    let Reply::Work { ticket, done, .. } = perform(0, job.expect("job"), Some(&stage.decoder))
+    else {
+        unreachable!("只有掃描與解碼");
+    };
+    stage
+        .player
+        .finish_late(ticket, done, stage.prefs, stage.now);
+    assert_eq!(stage.state()[0], "ok");
+}
+
+/// 只有一張卡片的宿主；讀取由測試決定何時結束。
+fn host_with(stage: Stage) -> Host {
+    let mut host = Host::default();
+    let card = Card {
+        player: stage.player,
+        cells: Vec::new(),
+        moving: false,
+        hidden_since: None,
+        fresh: false,
+    };
+    host.cards.insert("card".to_string(), card);
+    host
+}
+
+/// 能開始的話開始一項讀取，但還不做。
+fn begin(host: &mut Host, now: Now) -> Option<(u64, Job)> {
+    let player = &mut host.cards.get_mut("card")?.player;
+    let folder = player.folder().to_path_buf();
+    if !host.crew.has_room("card", &folder, now.at) {
+        return None;
+    }
+    let job = player.next_job("card", now)?;
+    Some((host.crew.note("card", &folder, now.at), job))
+}
+
+fn end(host: &mut Host, (id, job): (u64, Job), now: Now) {
+    host.reply_to.send(perform(id, job, None)).expect("reply");
+    host.collect(&mut [], Path::new(""), now);
+}
+
+fn phase(host: &Host, now: Now) -> String {
+    let line = host.cards["card"].player.state_line(now.at);
+    line.split(';').nth(1).unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_disk_that_needs_50_seconds_to_start_is_shown_when_it_is_ready() {
+    let folder = Folder::photos("spin-up", 4);
+    let mut stage = Stage::new(&folder.0, &[], None);
+    let start = stage.now;
+    stage.pass(45_000);
+    let late = stage.now;
+    stage.pass(5_000);
+    let ready = stage.now;
+    let mut host = host_with(stage);
+    let scan = begin(&mut host, start).expect("scan");
+    host.collect(&mut [], Path::new(""), late);
+    assert_eq!(phase(&host, late), "missing");
+    assert!(begin(&mut host, late).is_none(), "還卡著就不再開一條");
+    end(&mut host, scan, ready);
+    assert_eq!(phase(&host, ready), "scanning");
+    assert!(matches!(
+        begin(&mut host, ready),
+        Some((_, Job::Decode { .. }))
+    ));
+}
+
+#[test]
+fn a_refresh_during_the_wait_happens_when_the_wait_ends() {
+    // 在逾時之前或之後按下
+    for clicked in [20_000, 47_000] {
+        let folder = Folder::new("click");
+        let mut stage = Stage::new(&folder.0, &[], None);
+        let start = stage.now;
+        let after = |ms: u64| Now {
+            at: start.at + Duration::from_millis(ms),
+            unix_ms: start.unix_ms + ms,
+            ..start
+        };
+        stage.pass(0);
+        let mut host = host_with(stage);
+        let first = begin(&mut host, start).expect("scan");
+        for ms in [20_000, 45_000, 47_000] {
+            host.collect(&mut [], Path::new(""), after(ms));
+            if ms == clicked {
+                host.rescan("card", after(ms));
+            }
+            assert!(begin(&mut host, after(ms)).is_none(), "{clicked} {ms}");
+        }
+        assert_eq!(phase(&host, after(47_000)), "missing", "{clicked}");
+        // 卡住的讀取結束：不管結果，立刻重新讀取
+        let (id, _) = first;
+        host.crew.finished(id);
+        let again = begin(&mut host, after(50_000)).expect("again");
+        folder.photo("new.bmp", 90);
+        end(&mut host, again, after(50_100));
+        assert_eq!(phase(&host, after(50_100)), "scanning", "{clicked}");
+    }
+}
+
+#[test]
+fn a_subfolder_swapped_for_a_link_is_not_followed() {
+    let folder = Folder::photos("swap", 1);
+    let sub = folder.0.join("sub");
+    fs::create_dir(&sub).expect("sub");
+    folder.photo("sub/p1.bmp", 80);
+    let mut stage = Stage::new(&folder.0, &[("subfolders", "true")], None);
+    let scan = stage.player.next_job("card", stage.now).expect("scan");
+    let Reply::Work { ticket, done, .. } = perform(0, scan, None) else {
+        unreachable!("只有掃描與解碼");
+    };
+    stage.player.finish(ticket, done, stage.prefs, stage.now);
+    assert_eq!(stage.state()[2], "2");
+    // 清單讀好之後，子資料夾被換成捷徑
+    let moved = Folder::new("swap-target");
+    fs::rename(sub.join("p1.bmp"), moved.0.join("p1.bmp")).expect("move");
+    fs::remove_dir(&sub).expect("remove");
+    let made = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&sub, &moved.0])
+        .output()
+        .expect("mklink");
+    assert!(made.status.success());
+    let job = stage.player.next_job("card", stage.now).expect("decode");
+    let result = perform(0, job, Some(&stage.decoder));
+    let _ = fs::remove_dir(&sub);
+    let Reply::Work {
+        done: Done::Decoded { shots, .. },
+        ..
+    } = result
+    else {
+        unreachable!("解碼");
+    };
+    // 三格都只能用沒有被換掉的那一張
+    let used: Vec<usize> = shots.iter().map(|shot| shot.index).collect();
+    assert!(used.windows(2).all(|pair| pair[0] == pair[1]), "{used:?}");
+    assert_ne!(used, [] as [usize; 0]);
 }
 
 #[test]
