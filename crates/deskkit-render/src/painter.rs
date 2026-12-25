@@ -74,10 +74,12 @@ mod control_paint;
 mod ink_looks;
 mod motion;
 mod photo_paint;
+mod repaint;
 mod text_layer;
 mod tile_paint;
 
 pub use bench_surface::BenchSurface;
+pub use repaint::Drawn;
 
 /// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -165,6 +167,8 @@ fn cached_text_format(
 pub struct PaintResourceCache {
     formats: FormatCache,
     fonts: FontSystem,
+    /// 目前這組字型的編號：重新載入後不同，畫面上的文字都要重畫
+    fonts_epoch: u64,
     round_stroke: Option<ID2D1StrokeStyle>,
     /// 走勢圖參考格線用的虛線筆畫樣式（`FP-164`）
     dashed_stroke: Option<ID2D1StrokeStyle>,
@@ -203,6 +207,12 @@ pub struct PaintResourceCache {
     tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
     /// 相簿照片的 GPU 點陣圖快取（見 `photo_paint`）
     photo_bitmaps: std::cell::RefCell<photo_paint::PhotoBitmapCache>,
+}
+
+/// 每次呼叫都不同，不同的繪圖資源之間也不會重複。
+fn next_epoch() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`fit_custom_font_size`] 的快取鍵。
@@ -283,6 +293,7 @@ impl PaintResourceCache {
         Self {
             formats: std::cell::RefCell::new(HashMap::with_capacity(24)),
             fonts,
+            fonts_epoch: next_epoch(),
             round_stroke,
             dashed_stroke,
             layout_engine: LayoutEngine::new(),
@@ -315,6 +326,7 @@ impl PaintResourceCache {
         self.formats.borrow_mut().clear();
         self.fitted_sizes.borrow_mut().clear();
         self.fonts.reload_custom_fonts(font_files);
+        self.fonts_epoch = next_epoch();
     }
 
     /// 以系統字型量測單行文字寬度 (DIP)：與繪製同一套 DirectWrite 量測（桌面輕量提示的版面用）。
@@ -587,10 +599,8 @@ pub struct WidgetSurface {
     height_px: u32,
     /// 視覺物件的不透明度介面（[`Self::set_composition_motion`] 第一次使用時取得並快取）
     motion: CompositionMotion,
-    /// 這張卡片上一次選的字色，避免拖移時在門檻附近來回切換
-    inks: InkMemory,
-    /// 數值或走勢圖動畫中才有：卡片不動的部分
-    still: Option<Box<motion::Still>>,
+    /// 每一格要畫多少（見 `repaint`）
+    frames: repaint::CardFrames,
 }
 
 /// [`WidgetSurface`] 的 DirectComposition 動態支援（第一次使用時判斷，之後沿用）。
@@ -669,8 +679,7 @@ impl WidgetSurface {
                 width_px: w,
                 height_px: h,
                 motion: CompositionMotion::Unknown,
-                inks: InkMemory::default(),
-                still: None,
+                frames: repaint::CardFrames::default(),
             })
         }
     }
@@ -706,7 +715,7 @@ impl WidgetSurface {
                 .map_err(|e| classify_dx_error("SetContent(resize)", &e))?;
             let _ = &self.dcomp_target;
             self.dcomp_surface = new_surface;
-            self.still = None;
+            self.frames.forget();
             self.width_px = w;
             self.height_px = h;
             Ok(())
@@ -792,7 +801,8 @@ impl WidgetSurface {
     ///
     /// 回傳本幀排版後的 [`DrawPrimitive`] 清單（可供宿主快取按鈕座標進行點擊 Hit-Test）。
     /// `moving` 為數值或走勢圖動畫中的節點索引（[`crate::WidgetAnimator::moving_nodes`]）：
-    /// 有的話不動的內容只畫一次，之後每一格只重畫會動的範圍；空的就整張重畫。
+    /// 有的話不動的內容只畫一次，之後每一格只重畫會動的範圍，看不出變化的那幾格不畫。
+    /// 其他時候只重畫與畫面上不同的範圍；[`Self::last_draw`] 是這一次實際畫了什麼。
     ///
     /// # Errors
     /// 排版、Direct2D 繪製或裝置遺失時回傳 [`RenderError`]。
@@ -804,97 +814,61 @@ impl WidgetSurface {
         wallpaper: Option<&WallpaperBlurCache>,
         moving: &[usize],
     ) -> Result<Vec<DrawPrimitive>, RenderError> {
-        let measurer = DirectWriteMeasurer {
-            dwrite: &gpu.dwrite_factory,
-            formats: &resources.formats,
-            fonts: &resources.fonts,
-            audit_family: None,
-            heavier: card_heavier(packet),
-        };
-        let primitives = resources.layout_engine.compute_flat(
-            &packet.nodes,
-            packet.width_dip,
-            packet.height_dip,
-            &measurer,
-        )?;
-
-        // 字色的記憶屬於這個視窗：換入、畫完換回
-        std::mem::swap(&mut resources.held, &mut self.inks);
-        let drawn = self.draw_primitives(gpu, resources, packet, &primitives, wallpaper, moving);
-        std::mem::swap(&mut resources.held, &mut self.inks);
-        if drawn.is_err() {
-            self.still = None;
-        }
-        drawn.map(|()| primitives)
-    }
-
-    fn draw_primitives(
-        &mut self,
-        gpu: &SharedGpuDevice,
-        resources: &mut PaintResourceCache,
-        packet: &RenderPacket,
-        primitives: &[DrawPrimitive],
-        wallpaper: Option<&WallpaperBlurCache>,
-        moving: &[usize],
-    ) -> Result<(), RenderError> {
+        let dpi_scale = packet.dpi_scale.max(0.5);
+        let surface = &self.dcomp_surface;
         let size = (self.width_px, self.height_px);
-        let (mut still, region) = motion::plan(
-            self.still.take(),
+        self.frames.draw(
             gpu,
             resources,
             packet,
-            primitives,
             wallpaper,
             moving,
             size,
-        )?;
-
-        let dpi_scale = packet.dpi_scale.max(0.5);
-        let dpi = dpi_scale * 96.0;
-        let mut offset = POINT::default();
-        let rect = region.map(|(rect, _)| rect);
-
-        // SAFETY: `IDCompositionSurface::BeginDraw` 與 `EndDraw` 成對執行；回傳的 `ID2D1DeviceContext` 必須在 `EndDraw` 前釋放。
-        // 只更新一部分時，`rect` 在呼叫期間存活且位於表面之內（建立或換尺寸後的第一幀一定整張重畫）。
-        unsafe {
-            let ctx: ID2D1DeviceContext = self
-                .dcomp_surface
-                .BeginDraw(rect.as_ref().map(std::ptr::from_ref), &raw mut offset)
-                .map_err(|e| classify_dx_error("IDCompositionSurface::BeginDraw", &e))?;
-
-            ctx.SetDpi(dpi, dpi);
-            // 傳回的位移對應更新範圍的左上角
-            let (left, top) = rect.map_or((0, 0), |r| (r.left, r.top));
-            #[allow(clippy::cast_precision_loss)]
-            let tx = ((offset.x - left) as f32) / dpi_scale;
-            #[allow(clippy::cast_precision_loss)]
-            let ty = ((offset.y - top) as f32) / dpi_scale;
-            ctx.SetTransform(&Matrix3x2::translation(tx, ty));
-
-            let area = region.map(|(_, area)| area);
-            let draw_res = match &mut still {
-                Some(still) => {
-                    still.paint(&ctx, gpu, resources, packet, primitives, wallpaper, area)
+            &mut |rect, paint| {
+                let mut offset = POINT::default();
+                // SAFETY: `IDCompositionSurface::BeginDraw` 與 `EndDraw` 成對執行；回傳的 `ID2D1DeviceContext` 必須在 `EndDraw` 前釋放。
+                // 只更新一部分時，`rect` 在呼叫期間存活且位於表面之內（建立或換尺寸後的第一幀一定整張重畫）。
+                unsafe {
+                    let ctx: ID2D1DeviceContext = surface
+                        .BeginDraw(rect.as_ref().map(std::ptr::from_ref), &raw mut offset)
+                        .map_err(|e| classify_dx_error("IDCompositionSurface::BeginDraw", &e))?;
+                    ctx.SetDpi(dpi_scale * 96.0, dpi_scale * 96.0);
+                    // 傳回的位移對應更新範圍的左上角
+                    let (left, top) = rect.map_or((0, 0), |r| (r.left, r.top));
+                    #[allow(clippy::cast_precision_loss)]
+                    let shift = |px: i32| px as f32 / dpi_scale;
+                    ctx.SetTransform(&Matrix3x2::translation(
+                        shift(offset.x - left),
+                        shift(offset.y - top),
+                    ));
+                    let drawn = paint(&ctx);
+                    // 必須先 drop `ID2D1DeviceContext` 再呼叫 `IDCompositionSurface::EndDraw`
+                    drop(ctx);
+                    let ended = surface
+                        .EndDraw()
+                        .map_err(|e| classify_dx_error("IDCompositionSurface::EndDraw", &e));
+                    drawn?;
+                    ended
                 }
-                None => {
-                    draw_packet_into_context(&ctx, gpu, resources, packet, primitives, wallpaper)
-                }
-            };
+            },
+        )
+    }
 
-            // 必須先 drop `ID2D1DeviceContext` 再呼叫 `IDCompositionSurface::EndDraw`
-            drop(ctx);
+    /// 上一次 [`Self::draw_frame`] 實際畫了什麼；[`Drawn::Nothing`] 時不必送出。
+    #[must_use]
+    pub const fn last_draw(&self) -> Drawn {
+        self.frames.last()
+    }
 
-            let end_res = self
-                .dcomp_surface
-                .EndDraw()
-                .map_err(|e| classify_dx_error("IDCompositionSurface::EndDraw", &e));
+    /// 拖移或滑移中：透明卡片只有顏色隨桌布微調時，不必每一格都重畫。
+    pub fn set_roaming(&mut self, roaming: bool) {
+        self.frames.roam(roaming);
+    }
 
-            draw_res?;
-            end_res?;
-        }
-        // 動畫結束：不保留位圖
-        self.still = still.filter(|_| !moving.is_empty());
-        Ok(())
+    /// 顏色還沒跟上目前的位置，下一次仍要呼叫 [`Self::draw_frame`]。
+    #[must_use]
+    pub const fn is_behind(&self) -> bool {
+        self.frames.is_behind()
     }
 
     /// 繪製一幀桌面輕量提示（`FP-69`；**不呼叫 `Commit()`**）。表面尺寸應為提示本體加上
@@ -1488,7 +1462,25 @@ pub(crate) unsafe fn capture_offscreen(
     // SAFETY: 繪製由呼叫端保證；成對呼叫 `Map`/`Unmap`，讀回的範圍在位圖之內。
     unsafe {
         let (ctx, target_bmp) = draw_offscreen(gpu, (width_px, height_px), (dpi, dpi), draw)?;
+        read_back(&ctx, &target_bmp, dpi)
+    }
+}
 
+/// 把畫好的位圖讀回成 BGRA 像素。
+///
+/// # Safety
+/// `ctx` 與 `bitmap` 屬於同一個裝置，且不在 `BeginDraw`/`EndDraw` 區間內。
+unsafe fn read_back(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    dpi: f32,
+) -> Result<OffscreenFrame, RenderError> {
+    // SAFETY: 建立同尺寸的 CPU 可讀位圖並複製；`Map`/`Unmap` 成對，只在其間讀取 `pitch × 高` 個位元組。
+    unsafe {
+        let D2D_SIZE_U {
+            width: width_px,
+            height: height_px,
+        } = bitmap.GetPixelSize();
         let staging_props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1512,7 +1504,7 @@ pub(crate) unsafe fn capture_offscreen(
             .map_err(|e| classify_dx_error("CreateBitmap(staging)", &e))?;
 
         staging
-            .CopyFromBitmap(None, &target_bmp, None)
+            .CopyFromBitmap(None, bitmap, None)
             .map_err(|e| classify_dx_error("CopyFromBitmap", &e))?;
 
         let mapped = staging
@@ -1714,7 +1706,7 @@ fn frame_look(
     FrameLook { card, blocks }
 }
 
-/// 要畫卡片的哪一部分；後兩種的旗標標出會動的原語。
+/// 要畫卡片的哪一部分。
 #[derive(Clone, Copy)]
 enum Part<'a> {
     All,
@@ -1722,6 +1714,8 @@ enum Part<'a> {
     Still(&'a [bool]),
     /// 只有會動的原語（畫在已經貼好的底圖上）
     Moving(&'a [bool]),
+    /// 底色與標出的原語，畫在裁切好的範圍裡（其他的不會碰到那個範圍）
+    Only(&'a [bool]),
 }
 
 impl Part<'_> {
@@ -1729,7 +1723,9 @@ impl Part<'_> {
         match self {
             Part::All => true,
             Part::Still(moving) => !moving.get(primitive).copied().unwrap_or(false),
-            Part::Moving(moving) => moving.get(primitive).copied().unwrap_or(false),
+            Part::Moving(wanted) | Part::Only(wanted) => {
+                wanted.get(primitive).copied().unwrap_or(false)
+            }
         }
     }
 }
@@ -1957,7 +1953,7 @@ unsafe fn draw_part(
                 for (at, primitive) in primitives.iter().enumerate() {
                     // 散開的陰影一次投完整張卡片的文字，會動的也算在內
                     let wanted = if only_air.get() {
-                        !motion::is_art(primitive)
+                        motion::has_text(primitive)
                     } else {
                         part.draws(at)
                     };
@@ -2025,8 +2021,11 @@ unsafe fn draw_part(
                 Ok(())
             };
             let mut shadows = blocks.as_ref().map(|b| b.shadows);
-            if let (Some([light, dark]), Part::Moving(moving)) = (&mut shadows, part) {
-                // 只有圖形在動時不必動用文字層；仍經由同一種圖層畫，邊緣的像素才與整張重畫完全相同
+            let layered = shadows.is_some_and(|s| !backdrop || s.iter().any(Option::is_some));
+            if let (Some([light, dark]), Part::Moving(moving) | Part::Only(moving)) =
+                (&mut shadows, part)
+            {
+                // 只有圖形時不必動用文字層；仍經由同一種圖層畫，邊緣的像素才與整張重畫完全相同
                 let used = motion::inks_used(primitives, moving, |at| {
                     let own = blocks.as_ref().and_then(|b| b.palette(at));
                     own.map(|(_, dark)| *dark)
@@ -2056,10 +2055,7 @@ unsafe fn draw_part(
                 }
                 _ => {}
             }
-            let draw_result: Result<(), RenderError> = match shadows
-                .as_ref()
-                .filter(|s| !backdrop || s.iter().any(Option::is_some))
-            {
+            let draw_result: Result<(), RenderError> = match shadows.as_ref().filter(|_| layered) {
                 Some(shadows) => text_layer::draw(
                     ctx,
                     gpu,

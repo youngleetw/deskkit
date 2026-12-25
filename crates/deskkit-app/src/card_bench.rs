@@ -1,0 +1,350 @@
+//! `--bench-thumbnails --bench-scenario card-cost`：量測桌面卡片每次重畫的成本，無視窗、可重複。
+//!
+//! 節點來自真實的套件，經過真正的動畫控制器與繪製流程（[`BenchSurface`]），時間以虛擬時鐘推進。
+//! 數字為整個行程的 CPU 時間：沒有顯示卡的電腦上也包含軟體繪圖。
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use deskkit_common::package::{PackageRegistry, serialize_config_kv};
+use deskkit_common::{FlatUiNode, SemanticColor, ThemeMode, UiNode, WidgetSize, WidgetToneConfig};
+use deskkit_desktop::PerfProcessSample;
+use deskkit_render::{
+    BenchSurface, Drawn, GAUGE_STEP, PaintResourceCache, RenderPacket, SharedGpuDevice,
+    WallpaperBlurCache, WidgetAnimator,
+};
+use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget};
+
+use crate::thumbnails::{DEMO_NOW_MS, demo_performance_batch, demo_telemetry_batch};
+use crate::{CliOptions, feed_preview_samples, load_preview_sandbox, new_wasm_host};
+
+const SIZES: [WidgetSize; 4] = [
+    WidgetSize::Small2x2,
+    WidgetSize::Medium4x2,
+    WidgetSize::Large4x4,
+    WidgetSize::XLarge6x4,
+];
+/// 毛玻璃與完全透明。
+const GLASS: [(&str, u8); 2] = [("毛玻璃", 80), ("透明", 0)];
+
+/// 指定的情境是否由這裡執行。
+pub fn wanted(opts: &CliOptions) -> bool {
+    opts.bench_scenario
+        .as_deref()
+        .is_some_and(|names| names.starts_with("card-"))
+}
+
+/// 一張卡片的封包；桌面上的卡片都有外擴邊。
+fn packet(
+    nodes: &[FlatUiNode],
+    size: WidgetSize,
+    glass_pct: u8,
+    origin_px: (i32, i32),
+) -> RenderPacket<'_> {
+    let (width_dip, height_dip) = size.dip_dimensions();
+    RenderPacket {
+        width_dip,
+        height_dip,
+        dpi_scale: 1.0,
+        theme: ThemeMode::Dark,
+        screen_origin_px: origin_px,
+        nodes: nodes.into(),
+        opacity: 1.0,
+        sonoma_fade: 0.0,
+        stack: deskkit_render::StackVisual::default(),
+        scale: 1.0,
+        outset_dip: deskkit_common::CARD_SHADOW_OUTSET_DIP,
+        lift: 0.0,
+        button_states: Vec::new(),
+        high_contrast: None,
+        tone: WidgetToneConfig {
+            glass_pct,
+            ..WidgetToneConfig::default()
+        },
+        font_family: None,
+        tile_images: None,
+        photos: None,
+        card_hover: 0.0,
+    }
+}
+
+struct Bench<'a> {
+    gpu: &'a SharedGpuDevice,
+    wallpaper: Option<&'a WallpaperBlurCache>,
+    rounds: usize,
+}
+
+struct Card {
+    size: WidgetSize,
+    glass_pct: u8,
+    surface: BenchSurface,
+    resources: PaintResourceCache,
+    animator: WidgetAnimator,
+    now: Instant,
+}
+
+impl Bench<'_> {
+    fn card(&self, size: WidgetSize, glass_pct: u8) -> Card {
+        Card {
+            size,
+            glass_pct,
+            surface: BenchSurface::default(),
+            resources: PaintResourceCache::new(self.gpu),
+            animator: WidgetAnimator::new_with_entrance(false),
+            now: Instant::now() + Duration::from_secs(1),
+        }
+    }
+
+    /// 換上新的節點並播完動畫；回傳畫了幾格。
+    fn play(&self, card: &mut Card, nodes: &[FlatUiNode], origin_px: (i32, i32)) -> Result<usize> {
+        let mut drawn = 0;
+        loop {
+            card.now += GAUGE_STEP;
+            let moved = card.animator.advance(nodes, card.now);
+            let shown = if moved {
+                card.animator.animated_nodes()
+            } else {
+                nodes
+            };
+            let mut packet = packet(shown, card.size, card.glass_pct, origin_px);
+            packet.button_states = card.animator.button_states();
+            let moving = if card.animator.wants_vsync() {
+                &[]
+            } else {
+                card.animator.moving_nodes()
+            };
+            let shown = card.surface.draw_frame(
+                self.gpu,
+                &mut card.resources,
+                &packet,
+                self.wallpaper,
+                moving,
+            )?;
+            drawn += usize::from(shown != Drawn::Nothing);
+            if !card.animator.is_animating() {
+                return Ok(drawn);
+            }
+        }
+    }
+
+    /// 輪流換上 `trees`，印出每次更新的 CPU 時間與格數。
+    fn measure(&self, label: &str, size: WidgetSize, trees: &[Vec<FlatUiNode>]) -> Result<()> {
+        for (glass, glass_pct) in GLASS {
+            let mut card = self.card(size, glass_pct);
+            let origin = (240, 160);
+            for tree in trees {
+                self.play(&mut card, tree, origin)?;
+            }
+            let _ = card.surface.pixels()?;
+            let before = PerfProcessSample::capture();
+            let mut drawn = 0;
+            for round in 0..self.rounds {
+                drawn += self.play(&mut card, &trees[round % trees.len()], origin)?;
+            }
+            let _ = card.surface.pixels()?;
+            report(label, glass, size, &before, self.rounds, drawn);
+        }
+        Ok(())
+    }
+
+    /// 在桌布上來回拖移，每秒 60 格。
+    fn drag(&self, size: WidgetSize, tree: &[FlatUiNode]) -> Result<()> {
+        for (glass, glass_pct) in GLASS {
+            let mut card = self.card(size, glass_pct);
+            self.play(&mut card, tree, (100, 100))?;
+            let _ = card.surface.pixels()?;
+            card.surface.set_roaming(true);
+            let before = PerfProcessSample::capture();
+            let (frames, mut drawn) = (120, 0);
+            for at in 0..frames {
+                std::thread::sleep(Duration::from_millis(16));
+                let x = 100 + at * 9;
+                let packet = packet(tree, size, glass_pct, (x, 100 + at * 3));
+                let shown = card.surface.draw_frame(
+                    self.gpu,
+                    &mut card.resources,
+                    &packet,
+                    self.wallpaper,
+                    &[],
+                )?;
+                drawn += usize::from(shown != Drawn::Nothing);
+            }
+            let _ = card.surface.pixels()?;
+            report(
+                "拖移",
+                glass,
+                size,
+                &before,
+                usize::try_from(frames)?,
+                drawn,
+            );
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn report(
+    label: &str,
+    glass: &str,
+    size: WidgetSize,
+    before: &PerfProcessSample,
+    updates: usize,
+    drawn: usize,
+) {
+    let after = PerfProcessSample::capture();
+    let cycles = after.cycles.saturating_sub(before.cycles) as f64;
+    let us = (after.kernel_us + after.user_us).saturating_sub(before.kernel_us + before.user_us);
+    let (cols, rows) = size.grid_span();
+    println!(
+        "[CARD] {label} {glass} {cols}x{rows}：每次更新 {:.3} ms（{:.2} 百萬週期），{:.1} 格",
+        us as f64 / 1e3 / updates as f64,
+        cycles / 1e6 / updates as f64,
+        drawn as f64 / updates as f64
+    );
+}
+
+/// 標題、一個大數字與一條進度條。
+fn number(value: u32) -> Vec<FlatUiNode> {
+    #[allow(clippy::cast_precision_loss)]
+    let ratio = value as f32 / 100.0;
+    UiNode::VStack {
+        gap: 6.0,
+        padding: 14.0,
+        children: vec![
+            UiNode::text("記憶體", 12.0, false),
+            UiNode::text(format!("{value}%"), 30.0, true),
+            UiNode::ProgressBar {
+                label: "已使用".to_string(),
+                ratio,
+                value_text: "12.4 GB".to_string(),
+                color: SemanticColor::Accent,
+            },
+            UiNode::text("共 32 GB", 11.0, false),
+        ],
+    }
+    .to_flat_nodes()
+}
+
+fn render(
+    sandbox: &mut SandboxedComponentWidget,
+    size: WidgetSize,
+    now_ms: u64,
+) -> Result<Vec<FlatUiNode>> {
+    let (width_dip, height_dip) = size.dip_dimensions();
+    let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+        size,
+        width_dip,
+        height_dip,
+        dpi_scale: 1.0,
+        theme: ThemeMode::Dark,
+        accent_rgba: 0x0A84_FFFF,
+        timestamp_ms: now_ms,
+    })?;
+    Ok(nodes)
+}
+
+/// 執行 `--bench-scenario card-…`。
+///
+/// # Errors
+/// GPU、WASM 宿主或套件無法使用時回傳錯誤。
+pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
+    let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
+    let wallpaper = opts
+        .bench_wallpaper
+        .as_deref()
+        .map(|path| build_wallpaper(&gpu, path))
+        .transpose()?;
+    if opts.bench_scenario.as_deref() == Some("card-check") {
+        return crate::card_check::run(opts, registry, &gpu, wallpaper.as_ref());
+    }
+    cost(opts, registry, &gpu, wallpaper.as_ref())
+}
+
+fn build_wallpaper(gpu: &SharedGpuDevice, path: &Path) -> Result<WallpaperBlurCache> {
+    Ok(WallpaperBlurCache::build_from_file(
+        gpu,
+        path.to_path_buf(),
+        1920,
+        1080,
+        28.0,
+    )?)
+}
+
+fn cost(
+    opts: &CliOptions,
+    registry: &PackageRegistry,
+    gpu: &SharedGpuDevice,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<()> {
+    let bench = Bench {
+        gpu,
+        wallpaper,
+        rounds: usize::try_from(opts.duration_secs.unwrap_or(120))?,
+    };
+    println!(
+        "[CARD] 軟體繪圖 {}、桌布 {}、每項 {} 次",
+        gpu.is_warp,
+        wallpaper.is_some(),
+        bench.rounds
+    );
+    let host = new_wasm_host(opts, None)?;
+    let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
+    let load = |id: &str, extra: &[(&str, &str)]| -> Result<SandboxedComponentWidget> {
+        let pkg = registry.get(id).with_context(|| format!("沒有 {id}"))?;
+        let (mut sandbox, mut config): (_, BTreeMap<String, String>) =
+            load_preview_sandbox(&host, pkg, &defaults)?;
+        for (key, value) in extra {
+            config.insert((*key).to_string(), (*value).to_string());
+        }
+        sandbox.on_config_changed(&serialize_config_kv(&config))?;
+        feed_preview_samples(
+            &mut sandbox,
+            pkg,
+            &demo_telemetry_batch(DEMO_NOW_MS),
+            &demo_performance_batch(),
+            DEMO_NOW_MS,
+            &config,
+            false,
+        );
+        Ok(sandbox)
+    };
+    let mut clock = load(
+        "com.deskkit.time",
+        &[("mode", "clock"), ("show_seconds", "true")],
+    )?;
+    let mut monitor = load("com.deskkit.system-monitor", &[("mode", "overview")])?;
+    for size in SIZES {
+        let mut seconds = Vec::new();
+        for second in 0..8 {
+            let now = DEMO_NOW_MS + second * 1000;
+            clock.on_wakeup(now)?;
+            seconds.push(render(&mut clock, size, now)?);
+        }
+        bench.measure("時鐘每秒", size, &seconds)?;
+
+        let mut ticks = Vec::new();
+        for step in 0..6_u8 {
+            let mut batch = demo_telemetry_batch(DEMO_NOW_MS + u64::from(step) * 1000);
+            if let Some(cpu) = &mut batch.cpu {
+                cpu.total_utility_pct = 31.0 + f32::from(step % 3);
+            }
+            monitor.on_telemetry_with_performance(&batch, &demo_performance_batch())?;
+            ticks.push(render(
+                &mut monitor,
+                size,
+                DEMO_NOW_MS + u64::from(step) * 1000,
+            )?);
+        }
+        bench.measure("系統總覽", size, &ticks)?;
+        bench.drag(size, &ticks[0])?;
+        for (label, by) in [("數字 +1", 1), ("數字 +2", 2), ("數字 +10", 10)] {
+            bench.measure(label, size, &[number(31), number(31 + by)])?;
+        }
+    }
+    Ok(())
+}

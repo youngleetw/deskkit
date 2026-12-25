@@ -90,7 +90,7 @@ pub(crate) struct AccentPlace {
 }
 
 /// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ThemePalette {
     /// 卡片材質著色層（疊於自模糊桌布之上，決定玻璃的明度與通透度）
     pub surface_bg: ColorRgba,
