@@ -2222,6 +2222,7 @@ unsafe fn draw_primitive(
                         radiusY: diameter * 0.5,
                     };
                     let badge_brush = make_brush(ctx, col)?;
+                    let ink = palette.solid_ink(*color);
                     ctx.FillEllipse(&raw const badge_el, &badge_brush);
                     draw_text(
                         ctx,
@@ -2238,7 +2239,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        ColorRgba::new(1.0, 1.0, 1.0, 0.98),
+                        ink.unwrap_or(ColorRgba::new(1.0, 1.0, 1.0, 0.98)),
                         1,
                     )?;
                 } else if content == "[bar]" {
@@ -2704,6 +2705,14 @@ unsafe fn draw_primitive(
                 // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
                 let danger = style == ButtonStyle::Danger;
                 let primary = style == ButtonStyle::Primary || danger;
+                let solid = if danger {
+                    SemanticColor::Danger
+                } else {
+                    SemanticColor::Accent
+                };
+                let on_solid = palette
+                    .solid_ink(solid)
+                    .unwrap_or(ColorRgba::new(1.0, 1.0, 1.0, 1.0));
                 let quiet = matches!(
                     style,
                     ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
@@ -2855,7 +2864,7 @@ unsafe fn draw_primitive(
                     control_paint::draw_switch(ctx, primitive, palette, on, disabled, press)?;
                 } else if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
-                        _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        _ if primary => on_solid,
                         "check" => palette.success,
                         "circle" => palette.text_secondary,
                         _ if disabled => ColorRgba::new(
@@ -2925,7 +2934,7 @@ unsafe fn draw_primitive(
                                 bottom: primitive.y + primitive.height,
                             },
                             if primary {
-                                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                                on_solid
                             } else {
                                 palette.text_primary
                             },
@@ -2944,7 +2953,7 @@ unsafe fn draw_primitive(
                         false,
                         pill.rect,
                         if primary {
-                            ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                            on_solid
                         } else if disabled {
                             palette.text_tertiary
                         } else {
@@ -3095,7 +3104,13 @@ unsafe fn draw_primitive(
                     radiusX: knob_r,
                     radiusY: knob_r,
                 };
-                let knob_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+                // 高對比白的底色也是白色：旋鈕改用前景色
+                let knob_color = if palette.high_contrast {
+                    palette.text_primary
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                };
+                let knob_brush = make_brush(ctx, knob_color)?;
                 ctx.FillEllipse(&raw const knob, &knob_brush);
             }
         }
@@ -6196,6 +6211,55 @@ mod tests {
         assert_eq!(alpha(0, false), 0, "桌面上由系統透出桌布");
         assert_eq!(alpha(0, true), 255, "預覽自己畫出桌布");
         assert_eq!(alpha(80, true), 255);
+    }
+
+    /// 高對比黑的選取色與警戒色都很亮：今日圓點與實心按鈕上的字要用深色，不能是白色。
+    #[test]
+    fn high_contrast_text_on_a_solid_fill_is_not_white() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let palette = crate::HighContrastPalette::high_contrast_black();
+        let button = |label: &str, icon: &str| UiNode::Button {
+            action_id: "a".to_string(),
+            label: label.to_string(),
+            icon: Some(icon.to_string()),
+        };
+        let today = UiNode::Text {
+            content: "[today] 10".to_string(),
+            size: 16.0,
+            weight: 600,
+            color: SemanticColor::Danger,
+            tabular_nums: true,
+            ellipsis: false,
+        };
+        for (what, node, fill) in [
+            ("今日", today, palette.hot_light),
+            ("文字按鈕", button("加入", ":primary"), palette.highlight),
+            ("圖示按鈕", button("", "pause:primary"), palette.highlight),
+        ] {
+            let card = UiNode::VStack {
+                gap: 0.0,
+                padding: 30.0,
+                children: vec![node],
+            };
+            let mut packet =
+                RenderPacket::from_tree(120.0, 120.0, 2.0, ThemeMode::HighContrast, (0, 0), &card);
+            packet.high_contrast = Some(palette);
+            let frame = renderer
+                .render_to_frame(&gpu, &packet, None)
+                .expect("render");
+            // 卡片外框也是白色：只看內距以內
+            let inside: Vec<[f32; 3]> = (40..200)
+                .flat_map(|y| (40..200).map(move |x| (x, y)))
+                .filter_map(|(x, y)| frame.pixel_bgra(x, y))
+                .map(|(b, g, r, _)| [r, g, b].map(|v| f32::from(v) / 255.0))
+                .collect();
+            let near =
+                |c: &[f32; 3], to: [f32; 3]| c.iter().zip(to).all(|(a, b)| (a - b).abs() < 0.12);
+            let count = |to: [f32; 3]| inside.iter().filter(|c| near(c, to)).count();
+            assert!(count([fill.r, fill.g, fill.b]) > 100, "{what} 沒有色塊");
+            assert_eq!(count([1.0; 3]), 0, "{what} 有白色的字");
+        }
     }
 
     #[test]
