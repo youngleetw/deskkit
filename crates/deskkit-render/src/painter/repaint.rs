@@ -669,7 +669,7 @@ impl CardFrames {
         )?;
         // 字色的記憶屬於這張卡片：換入、畫完換回
         std::mem::swap(&mut resources.held, &mut self.inks);
-        let drawn = self.step(
+        let mut drawn = self.step(
             gpu,
             resources,
             packet,
@@ -679,6 +679,20 @@ impl CardFrames {
             surface,
             present,
         );
+        if matches!(&drawn, Err(err) if !matches!(err, RenderError::DeviceLost(_))) {
+            // 可能只畫了一半：送出之前立即整張重畫一次，不讓半張的內容出現
+            self.forget();
+            drawn = self.step(
+                gpu,
+                resources,
+                packet,
+                &primitives,
+                wallpaper,
+                &[],
+                surface,
+                present,
+            );
+        }
         std::mem::swap(&mut resources.held, &mut self.inks);
         match drawn {
             Ok(drawn) => self.last = drawn,
@@ -851,6 +865,50 @@ mod tests {
             ..WidgetToneConfig::default()
         };
         packet
+    }
+
+    /// 畫到一半失敗：同一幀就整張重畫一次；兩次都失敗才交給宿主，而且下一次仍是整張。
+    #[test]
+    fn a_frame_that_fails_midway_is_redrawn_whole_before_it_is_shown() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut resources = PaintResourceCache::new(&gpu);
+        let mut frames = CardFrames::default();
+        let mut draw = |value: &str, failures: usize, lost: bool| {
+            let tree = card(value, "可用 4 GB", 0.5);
+            let mut rects = Vec::new();
+            let result = frames.draw(
+                &gpu,
+                &mut resources,
+                &packet(1.0, 100, &tree),
+                None,
+                &[],
+                (388, 208),
+                &mut |rect, _| {
+                    rects.push(rect);
+                    if rects.len() > failures {
+                        return Ok(());
+                    }
+                    Err(if lost {
+                        RenderError::DeviceLost("removed".into())
+                    } else {
+                        RenderError::DeviceInit("brush".into())
+                    })
+                },
+            );
+            let whole: Vec<bool> = rects.iter().map(Option::is_none).collect();
+            (result.is_ok(), whole)
+        };
+        assert_eq!(draw("8 GB", 0, false), (true, vec![true]));
+        assert_eq!(
+            draw("9 GB", 0, false),
+            (true, vec![false]),
+            "只畫改變的部分"
+        );
+        assert_eq!(draw("7 GB", 1, false), (true, vec![false, true]));
+        assert_eq!(draw("6 GB", 9, false), (false, vec![false, true]));
+        assert_eq!(draw("6 GB", 0, false), (true, vec![true]));
+        // 裝置遺失：再畫也沒有用
+        assert_eq!(draw("5 GB", 9, true), (false, vec![false]));
     }
 
     fn differs(a: &OffscreenFrame, b: &OffscreenFrame) -> u8 {
