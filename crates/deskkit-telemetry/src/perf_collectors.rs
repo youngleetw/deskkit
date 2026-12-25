@@ -840,20 +840,17 @@ impl GpuDetailQuery {
             };
             heard = true;
             // 讀不到的實例略過：全部讀不到時沒有引擎資料，不是 0%
-            let at = self.buckets.iter().position(|b| b.kind == kind);
-            let bucket = match at {
-                Some(at) => &mut self.buckets[at],
-                None => {
-                    self.buckets.push(EngineBucket {
-                        kind: kind.to_string(),
-                        nodes: Vec::new(),
-                        value: None,
-                        unreadable: false,
-                    });
-                    let last = self.buckets.len() - 1;
-                    &mut self.buckets[last]
-                }
-            };
+            let known = self.buckets.iter().position(|b| b.kind == kind);
+            let at = known.unwrap_or_else(|| {
+                self.buckets.push(EngineBucket {
+                    kind: kind.to_string(),
+                    nodes: Vec::new(),
+                    value: None,
+                    unreadable: false,
+                });
+                self.buckets.len() - 1
+            });
+            let bucket = &mut self.buckets[at];
             match value {
                 Some(value) => bucket.add(engine_node(&self.name_buf), value),
                 None => bucket.unreadable = true,
