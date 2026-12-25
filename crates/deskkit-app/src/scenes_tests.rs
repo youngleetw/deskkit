@@ -142,9 +142,12 @@ fn applying_content_rewrites_the_scene_parts_of_the_layout() {
     clock.tone = Some(WidgetToneConfig::default());
     let target = content(vec![clock]);
     let remap = layout_bundle::remap_content(&target, &[], &[]);
-    let restored = apply_content_to_layout(&mut persisted, "fp", &target, &remap);
-    assert!(restored, "情境中的內建小工具被還原");
-    assert_eq!(persisted.removed_bundled, vec!["com.deskkit.stocks"]);
+    apply_content_to_layout(&mut persisted, "fp", &target, &remap);
+    assert_eq!(
+        persisted.removed_bundled,
+        vec!["com.deskkit.clock", "com.deskkit.stocks"],
+        "切換情境不會把移除過的小工具裝回來"
+    );
     assert_eq!(persisted.enabled_widgets, vec!["com.deskkit.clock"]);
     assert_eq!(
         persisted
@@ -714,9 +717,14 @@ fn a_config_write_stuck_for_30_seconds_cancels_the_apply_cleanly() {
         rx,
         Instant::now(),
     );
-    let rediscover = host.abort_apply(pending, &mut persisted);
-    assert!(rediscover, "被移除的內建小工具清單改變時重新探索");
-    assert_eq!(persisted, before);
+    host.abort_apply(pending, &mut persisted);
+    // 等待期間移除的小工具不會因為取消套用而裝回來，其他都還原
+    assert_eq!(persisted.removed_bundled, ["com.deskkit.stocks"]);
+    let expected = PersistedLayout {
+        removed_bundled: persisted.removed_bundled.clone(),
+        ..before.clone()
+    };
+    assert_eq!(persisted, expected);
     assert_eq!(host.file.active.as_deref(), Some(a.as_str()));
     assert!(host.import_undo.is_none() && host.pending.is_none());
     let view = host.view(0).expect("view");

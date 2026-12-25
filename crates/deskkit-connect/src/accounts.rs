@@ -364,6 +364,31 @@ pub fn feed_names() -> Vec<(u64, String)> {
         .collect()
 }
 
+/// 暫停（`true`）或恢復（`false`）送出待辦小工具還沒存回帳號的修改：移除小工具後、還可以復原的期間使用。
+///
+/// 修改都保留，恢復後由下一次同步送出；已經送到一半的不會中斷。只在記憶體：程式重新啟動後不再暫停，
+/// 要在小工具載入前決定復原或刪除。[`discard_unsaved_todo_edits`] 成功後自動恢復。
+pub fn pause_todo_edits(package: &str, data_dir: &Path, paused: bool) {
+    todo::pause_edits(package, data_dir, paused);
+}
+
+/// 刪除待辦小工具還沒存回帳號的修改（所有帳號），保留登入；之後不會再送出。
+///
+/// 它們依套件加密保存在 `secrets`，不在小工具自己的資料裡：刪除小工具的資料時要另外呼叫。
+///
+/// # Errors
+/// 有檔案刪不掉（例如被其他程式鎖住）：這個套件維持暫停送出，可以再呼叫一次。暫停只在記憶體，
+/// 重新啟動後要在小工具載入前再試。
+pub fn discard_unsaved_todo_edits(package: &str, data_dir: &Path) -> Result<(), String> {
+    todo::forget_edits(package, data_dir)
+}
+
+/// 套件是否有還沒存回帳號的待辦修改（所有帳號）；檔案讀不到時也算有。只讀取，不送出也不更動。
+#[must_use]
+pub fn has_unsaved_todo_edits(package: &str, data_dir: &Path) -> bool {
+    todo::has_unsaved_edits(package, data_dir)
+}
+
 /// 指定套件完成過幾次同步（判斷「立即更新」做完了沒）。
 #[must_use]
 pub fn sync_count(package: &str) -> u64 {
@@ -557,6 +582,27 @@ pub fn cancel(account: Account, package: &str) -> bool {
         oauth::cancel_flow();
     }
     waiting
+}
+
+/// 帳號清單顯示的內容可能改變了。
+pub(crate) fn touch() {
+    registry().revision += 1;
+}
+
+/// 這個帳號有幾項待辦修改還沒存回去：登出會捨棄它們，要先告訴使用者。
+#[must_use]
+pub fn unsaved_edits(account: Account, package: &str, data_dir: &Path) -> usize {
+    match account {
+        Account::TodoGoogle => todo::unsaved_edits(package, Provider::GoogleTasks, data_dir),
+        Account::TodoMicrosoft => todo::unsaved_edits(package, Provider::MicrosoftTodo, data_dir),
+        _ => 0,
+    }
+}
+
+/// 小工具載入時要知道的、還沒存回帳號的待辦修改（設定鍵、值）；沒有時為 `None`。
+#[must_use]
+pub fn unsaved_edits_state(package: &str, data_dir: &Path) -> Option<(&'static str, String)> {
+    todo::pending_wire(package, data_dir).map(|wire| (deskkit_common::todo_wire::EDITS_KEY, wire))
 }
 
 /// 小工具載入時就要知道的帳號狀態（設定鍵、值）：本機已有連結的行事曆或待辦帳號。

@@ -1,4 +1,7 @@
-use deskkit_sdk::{FlatNodeKind, ThemeMode, card_prompt_uri};
+use deskkit_sdk::notify_stub::take_open_uri_calls;
+use deskkit_sdk::{FlatNodeKind, ThemeMode, WidgetManifest, card_prompt_uri};
+
+use super::edit::due_label;
 
 use super::*;
 
@@ -90,7 +93,7 @@ fn cloud_caption_shows_message_or_connected_accounts() {
     assert!(
         texts(&render_large(&w2))
             .iter()
-            .any(|(t, _)| t == "雲端同步：Google、iCloud")
+            .any(|(t, _)| t == "雲端同步：2 個帳號")
     );
     // 無任何雲端狀態：不顯示狀態列
     let mut w3 = TodoMode::default();
@@ -129,7 +132,7 @@ fn account_message_rendered_until_ttl_expires() {
     w.last_timestamp_ms = 1_200_000;
     let shown = texts(&render(&w));
     assert!(!shown.iter().any(|(t, _)| t == "iCloud 憑證保存失敗"));
-    assert!(shown.iter().any(|(t, _)| t == "雲端同步：Google、iCloud"));
+    assert!(shown.iter().any(|(t, _)| t == "雲端同步：2 個帳號"));
     // 下一次沒有附訊息的狀態推送：舊訊息失效
     let mut w2 = TodoMode::default();
     assert!(
@@ -983,7 +986,6 @@ fn overdue_items_come_first_and_are_marked() {
 
 #[test]
 fn one_item_can_be_edited_dated_and_deleted_with_two_presses() {
-    use deskkit_sdk::notify_stub::take_open_uri_calls;
     let mut w = on_day("[ ] 買牛奶\n[ ] 寄信");
     assert!(w.on_action("open:1"));
     for size in [
@@ -1053,32 +1055,479 @@ fn one_item_can_be_edited_dated_and_deleted_with_two_presses() {
     );
 }
 
-/// 雲端項目顯示到期日，但沒有任何編輯或刪除的入口，也不會寫回帳號。
+/// 刪除第 `idx` 項（按兩次）。
+fn delete(w: &mut TodoMode, idx: usize) {
+    assert!(w.on_action(&format!("open:{idx}")));
+    assert!(w.on_action("edit_delete") && w.on_action("edit_delete"));
+}
+
+/// 重新啟動：項目、每日紀錄與「哪一天完成的」都從保存的內容讀回。
+fn restarted(w: &TodoMode, now_ms: u64) -> TodoMode {
+    let mut again = TodoMode::default();
+    again.clock.offset_min = w.clock.offset_min;
+    again.restore_items(&w.serialize_items());
+    again.log = DayLog::from_wire(&w.log.to_wire());
+    again.restore_counted(&w.counted_wire());
+    again.clock.tick(now_ms);
+    again
+}
+
+/// 刪除已完成的項目：從它完成的那一天扣掉，跨日與重新啟動之後也一樣，卡片上的數字跟著變。
 #[test]
-fn account_items_show_the_due_date_and_offer_no_editing() {
-    use deskkit_sdk::notify_stub::take_open_uri_calls;
+fn deleting_a_completed_item_takes_it_out_of_its_day() {
+    const DAY: u64 = 86_400_000;
+    let mut w = on_day("[ ] 甲\n[ ] 乙\n[ ] 丙\n[ ] 丁");
+    assert!(w.on_action("toggle:0") && w.on_action("toggle:1"));
+    let mut w = restarted(&w, NOW + DAY);
+    assert!(w.on_action("toggle:2"));
+    let counts = |w: &TodoMode| (w.log.on(20_796).count, w.log.on(20_797).count);
+    assert_eq!(counts(&w), (2, 1));
+    let shows = |w: &TodoMode, text: &str| {
+        lines(w, WidgetSize::Large4x4)
+            .iter()
+            .any(|(t, _)| t.contains(text))
+    };
+    assert!(shows(&w, "今天完成 1 項") && shows(&w, "近 7 天 3 項，連續 2 天"));
+
+    // 改過名字仍認得；昨天完成的從昨天扣
+    let _ = w.on_action("rename:0");
+    assert!(w.on_action_with_payload("edit_item", Some("甲二")));
+    delete(&mut w, 0);
+    assert_eq!(counts(&w), (1, 1));
+    let mut w = restarted(&w, NOW + DAY);
+    // 剩下乙（昨天）、丙（今天）、丁（未完成）
+    delete(&mut w, 1);
+    assert_eq!(counts(&w), (1, 0));
+    assert!(shows(&w, "今天完成 0 項") && shows(&w, "近 7 天 1 項，連續 1 天"));
+    // 刪除沒有完成的項目不影響紀錄
+    delete(&mut w, 1);
+    assert_eq!(counts(&w), (1, 0));
+    delete(&mut w, 0);
+    assert_eq!((counts(&w), w.log.streak(20_797)), ((0, 0), 0));
+}
+
+/// 不知道是哪一天完成的項目（舊版留下的、加入時就已完成的）：刪除時不猜，紀錄不變也不會變成負數。
+#[test]
+fn deleting_an_item_without_a_known_day_leaves_the_history() {
+    let mut w = on_day("[x] 舊的\n[ ] 新的");
+    w.log.add(20_795, 0);
+    assert!(w.on_action("toggle:1"));
+    delete(&mut w, 0);
+    assert_eq!((w.log.on(20_795).count, w.log.on(20_796).count), (1, 1));
+    delete(&mut w, 0);
+    assert_eq!((w.log.on(20_795).count, w.log.on(20_796).count), (1, 0));
+}
+
+/// 「清除已完成項目」只是整理清單：做過的事仍留在紀錄裡，之後同名的項目各算各的。
+#[test]
+fn clearing_completed_items_keeps_the_history() {
+    let mut w = on_day("[ ] 運動\n[ ] 看書");
+    assert!(w.on_action("toggle:0") && w.on_action("clear_done"));
+    assert_eq!((w.len(), w.log.on(20_796).count), (1, 1));
+    assert_eq!(w.counted, []);
+    assert!(w.on_action_with_payload("add_note", Some("運動")));
+    assert!(w.on_action("toggle:0"));
+    assert_eq!(w.log.on(20_796).count, 2);
+    delete(&mut w, 0);
+    assert_eq!(w.log.on(20_796).count, 1);
+}
+
+/// 前幾天完成的項目今天改回未完成：和以前一樣，當天的紀錄不變。
+#[test]
+fn unticking_an_older_item_keeps_its_day() {
+    let mut w = on_day("[ ] 甲");
+    assert!(w.on_action("toggle:0"));
+    let mut w = restarted(&w, NOW + 86_400_000);
+    assert!(w.on_action("toggle:0"));
+    assert_eq!((w.log.on(20_796).count, w.log.on(20_797).count), (1, 0));
+    delete(&mut w, 0);
+    assert_eq!(w.log.on(20_796).count, 1);
+}
+
+/// iCloud 項目點開只能查看：說明清楚、按鍵都停用，也不會送出任何東西。
+#[test]
+fn icloud_items_open_but_cannot_be_changed() {
     let mut w = on_day(
-        "todo_account_state=v1;g=connected;m=none;a=none\ntodo_state=v1;st=ok;at=1;t=g~abc~0~買蛋~20261207",
+        "todo_account_state=v1;g=none;m=none;a=connected\ntodo_state=v1;st=ok;at=1;t=a~l|x~0~買蛋~20261207",
     );
     assert_eq!(w.items[0].due, Some(20_794));
-    for size in SIZES {
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        assert!(!actions_on(&w, size).iter().any(|k| k.starts_with("rename")));
+    }
+    assert!(w.on_action("open:0"));
+    for size in EDIT_SIZES {
+        let shown = lines(&w, size);
         assert!(
-            !actions_on(&w, size)
-                .iter()
-                .any(|k| k.starts_with("open:") || k.starts_with("rename:")),
-            "{size:?}"
+            shown.iter().any(|(t, _)| t.contains("只能查看")),
+            "{size:?} {shown:?}"
         );
-        assert!(
-            lines(&w, size).iter().any(|(t, _)| t.contains("逾期")),
-            "{size:?}"
-        );
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        for node in w.on_render(&ctx).to_flat_nodes() {
+            if let FlatNodeKind::Button {
+                action_id, icon, ..
+            } = node.kind
+            {
+                assert_ne!(action_id, "edit_delete", "{size:?}");
+                if action_id == "edit_text" || action_id.starts_with("due:") {
+                    let icon = icon.unwrap_or_default();
+                    assert!(icon.ends_with(":disabled"), "{size:?} {action_id} {icon}");
+                }
+            }
+        }
     }
     let _ = take_open_uri_calls();
-    for action in ["open:0", "rename:0", "edit_delete", "due:none"] {
+    for action in [
+        "rename:0",
+        "edit_text",
+        "edit_delete",
+        "edit_delete",
+        "due:none",
+    ] {
         let _ = w.on_action(action);
     }
     assert_eq!((w.len(), w.items[0].due), (1, Some(20_794)));
     assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+}
+
+const EDIT_SIZES: [WidgetSize; 5] = [
+    WidgetSize::Small2x2,
+    WidgetSize::Medium4x2,
+    WidgetSize::Tall2x4,
+    WidgetSize::Large4x4,
+    WidgetSize::XLarge6x4,
+];
+
+const STATE: &str = "todo_account_state=v1;g=connected;m=connected;a=none\ntodo_state=v1;st=ok;at=1;t=g~l|a~0~買蛋~20261207;t=m~l|b~0~澆花~20261210;r=m~l|b";
+
+fn with_edit(rest: &str) -> TodoMode {
+    on_day(&format!("{STATE}\ntodo_edits_state=v1;e=g~l|a~{rest}"))
+}
+
+fn refresh_icon(w: &TodoMode, size: WidgetSize) -> Option<String> {
+    let icons: Vec<String> = w
+        .on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Button {
+                action_id, icon, ..
+            } if action_id == "sync_todo" => icon,
+            _ => None,
+        })
+        .collect();
+    assert!(icons.len() <= 1, "{size:?}");
+    icons.into_iter().next()
+}
+
+/// 連結了帳號（上次失敗的也算）才有更新按鈕；1×2 與 2×1 只在右鍵選單，編輯時讓位。
+#[test]
+fn only_linked_cards_can_refresh() {
+    let manifest = WidgetManifest::from_toml_str(include_str!("../../../manifest.toml")).unwrap();
+    for (links, linked) in [
+        ("g=connected;m=none;a=none", true),
+        ("g=none;m=none;a=connected", true),
+        ("g=error;m=none;a=none", true),
+        ("g=none;m=pending;a=none", false),
+        ("g=none;m=none;a=none", false),
+    ] {
+        let wire = format!("v1;{links}");
+        let w = on_day(&format!("[ ] 買牛奶\ntodo_account_state={wire}"));
+        for size in SIZES {
+            let expected = (linked && !size.is_slim()).then(|| "refresh:quiet".to_string());
+            assert_eq!(refresh_icon(&w, size), expected, "{links} {size:?}");
+        }
+        let values = [("todo_account_state".to_string(), wire)].into();
+        let menu = manifest.refresh_action(&values);
+        assert_eq!(menu, linked.then_some("sync_todo"), "{links}");
+    }
+    assert_eq!(
+        manifest.refresh_action(&std::collections::BTreeMap::new()),
+        None
+    );
+    let mut w = on_day(STATE);
+    assert!(w.on_action("open:0"));
+    assert_eq!(refresh_icon(&w, WidgetSize::Medium4x2), None);
+}
+
+#[test]
+fn a_press_asks_once_and_shows_the_result() {
+    use deskkit_sdk::refresh::{Outcome, RESULT_KEY};
+    let note = |w: &TodoMode, size, text: &str| lines(w, size).iter().any(|(t, _)| t == text);
+    let mut w = on_day(STATE);
+    let _ = take_open_uri_calls();
+    let keys = |w: &TodoMode, size| actions_on(w, size);
+    let before = EDIT_SIZES.map(|size| keys(&w, size));
+    assert!(w.on_action("sync_todo"));
+    assert!(w.on_action("sync_todo"));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://todo/sync?now"],
+        "進行中不重複要求"
+    );
+    assert!(!w.sync_due(NOW + 30_000), "一次按下只有一輪");
+    for (size, before) in EDIT_SIZES.into_iter().zip(before) {
+        assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:busy"));
+        assert_eq!(keys(&w, size), before, "{size:?}");
+        assert_eq!(note(&w, size, "更新中…"), size != WidgetSize::Small2x2);
+    }
+    let finish = |w: &mut TodoMode, outcome: Outcome| {
+        w.on_config_changed(&format!("{RESULT_KEY}={}", outcome.to_wire(1)))
+            .unwrap();
+    };
+    finish(&mut w, Outcome::Done);
+    for size in EDIT_SIZES {
+        assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:done"));
+        assert!(!note(&w, size, "更新中…"));
+    }
+    assert!(w.on_action("sync_todo"));
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+    for size in EDIT_SIZES {
+        assert!(note(&w, size, "剛更新過"), "{size:?}");
+    }
+    assert!(w.next_change().is_some(), "說明到時要收起");
+
+    let mut w = on_day(STATE);
+    assert!(w.on_action("sync_todo"));
+    finish(&mut w, Outcome::Failed);
+    for size in EDIT_SIZES {
+        assert!(note(&w, size, "更新失敗"), "{size:?}");
+        assert_eq!(refresh_icon(&w, size).as_deref(), Some("refresh:quiet"));
+    }
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("sync_todo"));
+    assert_eq!(take_open_uri_calls().len(), 1, "失敗後可以馬上再試");
+}
+
+/// 連線失敗之後仍會在既有的喚醒再試；以前會停到重新啟動。
+#[test]
+fn a_failed_account_is_synced_again() {
+    let mut w = on_day("todo_account_state=v1;g=error;m=none;a=none");
+    w.last_sync_ms = None;
+    assert!(w.sync_due(NOW));
+}
+
+/// 更新取回新內容時，正在輸入的文字與還沒決定的衝突都留著。
+#[test]
+fn a_refresh_keeps_what_is_being_typed_and_open_conflicts() {
+    let fresh = STATE.replace("買蛋", "買鴨蛋").replace("at=1", "at=2");
+    let mut w = on_day(STATE);
+    assert!(w.on_action("open:0"));
+    let _ = w.on_action("edit_text");
+    w.on_config_changed(&fresh).unwrap();
+    let _ = take_open_uri_calls();
+    assert!(w.on_action_with_payload("edit_item", Some("買蛋糕")));
+    let sent = take_open_uri_calls();
+    assert!(
+        sent.len() == 1 && sent[0].contains("todo/edit?") && sent[0].contains("買蛋糕"),
+        "{sent:?}"
+    );
+    assert_eq!(w.items[0].text, "買蛋糕");
+
+    let conflict = "c~0~t~我的版本~20261207~帳號版本~20261207";
+    let mut w = with_edit(conflict);
+    assert!(w.on_action("open:0"));
+    w.on_config_changed(&format!("{fresh}\ntodo_edits_state=v1;e=g~l|a~{conflict}"))
+        .unwrap();
+    for size in EDIT_SIZES {
+        let shown = lines(&w, size);
+        for text in ["我的版本", "帳號版本"] {
+            assert!(shown.iter().any(|(t, _)| t == text), "{size:?} {text}");
+        }
+    }
+}
+
+/// Google 與 Microsoft 項目和本機項目用同樣的按鍵修改；只有刪除鍵不在。
+#[test]
+fn account_items_are_edited_with_the_same_controls() {
+    let mut w = on_day(&format!("[ ] 買牛奶 {{due:2026-12-07}}\n{STATE}"));
+    let keys = |w: &TodoMode, size| {
+        let mut keys = actions_on(w, size);
+        keys.retain(|k| k.starts_with("edit_") || k.starts_with("due:"));
+        keys
+    };
+    for size in EDIT_SIZES {
+        assert!(w.on_action("open:0"));
+        let mut local = keys(&w, size);
+        local.retain(|k| k != "edit_delete");
+        assert!(w.on_action("open:1"));
+        assert_eq!(keys(&w, size), local, "{size:?}");
+    }
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("due:inc"));
+    assert_eq!(w.items[1].due, Some(20_795));
+    let _ = w.on_action("edit_text");
+    assert!(w.on_action_with_payload("edit_item", Some("買蛋；一盒~;%")));
+    assert!(w.on_action("due:none"));
+    assert_eq!(
+        take_open_uri_calls(),
+        [
+            "deskkit-action://todo/edit?g~l|a~0~買蛋~20261207~買蛋~20261208".to_string(),
+            card_prompt_uri("edit_item", "買蛋"),
+            "deskkit-action://todo/edit?g~l|a~0~買蛋~20261207~買蛋；一盒%7E%3B%25~20261208"
+                .to_string(),
+            "deskkit-action://todo/edit?g~l|a~0~買蛋~20261207~買蛋；一盒%7E%3B%25~".to_string(),
+        ]
+    );
+    // 帳號的內容不進入這台電腦的清單
+    assert_eq!(w.serialize_items(), "[ ] 買牛奶 {due:2026-12-07}");
+    // 重複的工作：日期不能改，文字可以
+    assert!(w.on_action("open:2"));
+    assert!(!w.on_action("due:inc"));
+    assert!(w.items[2].text_editable());
+}
+
+/// 還沒存好的修改馬上顯示並標示；同步回來的舊內容不會蓋掉它。
+#[test]
+fn unsaved_edits_stay_on_top_of_refreshed_content() {
+    let mut w = on_day(STATE);
+    let _ = w.on_action("open:0");
+    let _ = w.on_action("edit_text");
+    assert!(w.on_action_with_payload("edit_item", Some("買豆腐")));
+    for size in EDIT_SIZES {
+        assert!(
+            lines(&w, size)
+                .iter()
+                .any(|(t, _)| t.contains("儲存中") || t.contains("正在存到 Google")),
+            "{size:?}"
+        );
+    }
+    let refreshed = STATE
+        .replace("at=1", "at=2")
+        .replace("20261207", "20261209");
+    let edits = |stage: &str| {
+        format!("{refreshed}\ntodo_edits_state=v1;e=g~l|a~{stage}~0~t~買豆腐~20261207")
+    };
+    assert!(w.on_config_changed(&edits("f")).is_ok());
+    // 使用者改的是文字：文字是他的，日期是帳號裡最新的
+    assert_eq!(
+        (w.items[0].text.as_str(), w.items[0].due),
+        ("買豆腐", Some(20_796))
+    );
+    for size in EDIT_SIZES {
+        assert!(
+            lines(&w, size)
+                .iter()
+                .any(|(t, c)| t.starts_with("還沒存") && *c == SemanticColor::Warning),
+            "{size:?}"
+        );
+        assert!(actions_on(&w, size).contains(&"cloud_retry:0".to_string()));
+    }
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("cloud_retry:0"));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://todo/resolve?g~l|a~retry"]
+    );
+    let _ = w.on_action("edit_done");
+    for size in SIZES {
+        assert!(
+            lines(&w, size).iter().any(|(t, _)| t.contains("儲存中")),
+            "{size:?} {:?}",
+            lines(&w, size)
+        );
+    }
+    // 存好了：沒有標示
+    assert!(w.on_config_changed(&edits("s")).is_ok());
+    assert_eq!(w.items[0].tags(w.clock.today(), false).len(), 1);
+    // 沒有這個帳號的項目資料時（例如重新啟動後）仍看得到
+    let only = on_day("todo_edits_state=v1;e=g~l|z~f~0~t~買鹽~");
+    assert_eq!(only.items[0].text, "買鹽");
+}
+
+/// 勾選後立刻來的修改狀態不會把勾選變回去。
+#[test]
+fn a_status_update_does_not_undo_a_fresh_tick() {
+    let mut w = on_day(STATE);
+    assert!(w.on_action("toggle:0"));
+    let next = format!("{STATE}\ntodo_edits_state=v1;e=m~l|b~p~0~t~澆花草~20261210");
+    assert!(w.on_config_changed(&next).is_ok());
+    assert!(w.items[0].done && w.items[1].text == "澆花草");
+}
+
+/// 兩邊都改過、項目不見了、帳號不接受：說明原因並由使用者決定，每個尺寸都做得到。
+#[test]
+fn the_user_decides_when_an_edit_cannot_be_saved() {
+    for (rest, why, left, right) in [
+        (
+            "c~0~t~買豆腐~20261207~買雞蛋~20261212",
+            "改過",
+            "cloud_mine:0",
+            "cloud_drop:0",
+        ),
+        ("g~0~t~買豆腐~", "", "cloud_keep:0", "cloud_drop:0"),
+        ("x~0~t~買豆腐~", "不接受", "cloud_retry:0", "cloud_drop:0"),
+        ("r~0~d~買蛋~20261209", "", "cloud_retry:0", "cloud_drop:0"),
+        ("h~0~t~買豆腐~", "", "cloud_retry:0", "cloud_drop:0"),
+    ] {
+        let mut w = with_edit(rest);
+        for size in EDIT_SIZES {
+            assert!(
+                lines(&w, size).iter().any(|(t, _)| t.contains("待確認")),
+                "{size:?} {rest}"
+            );
+        }
+        let _ = w.on_action("open:0");
+        for size in SIZES {
+            let keys = actions_on(&w, size);
+            for key in [left, right] {
+                assert!(keys.contains(&key.to_string()), "{size:?} {key} {keys:?}");
+            }
+            let shown = lines(&w, size);
+            // 窄的卡片把原因排成兩行
+            let whole: String = shown.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(whole.contains(why), "{size:?} {whole}");
+            // 兩份內容都看得到
+            if why == "改過" && !size.is_slim() {
+                for text in ["買豆腐", "買雞蛋", "2026/12/12"] {
+                    assert!(
+                        shown.iter().any(|(t, _)| t.contains(text)),
+                        "{size:?} {text}"
+                    );
+                }
+            }
+        }
+        // 決定之前不能再改
+        assert!(!w.on_action("due:today"));
+    }
+
+    let mut w = with_edit("c~0~t~買豆腐~20261207~買雞蛋~20261212");
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("cloud_drop:0"));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://todo/resolve?g~l|a~drop"]
+    );
+    assert_eq!(
+        (w.items[0].text.as_str(), w.items[0].due),
+        ("買雞蛋", Some(20_799))
+    );
+    // 帳號裡沒有了：留在這台電腦
+    let mut w = with_edit("g~0~t~買豆腐~20261207");
+    assert!(w.on_action("cloud_keep:0"));
+    assert_eq!(w.serialize_items(), "[ ] 買豆腐 {due:2026-12-07}");
+    assert!(w.edits.is_empty() && w.len() == 2);
+}
+
+/// 清單上被截短的標題可以完整修改；太長的不能，免得確定時被截短。
+#[test]
+fn long_account_titles_are_complete_or_locked() {
+    let long = "字".repeat(300);
+    let state = |title: &str| {
+        format!(
+            "todo_state=v1;st=ok;at=1;t=g~l|a~0~{}…~;l=g~l|a~{title}",
+            "字".repeat(79)
+        )
+    };
+    let mut w = on_day(&state(&format!("{long}%3B")));
+    assert_eq!(w.items[0].text, format!("{long};"));
+    let _ = take_open_uri_calls();
+    let _ = w.on_action("open:0");
+    let _ = w.on_action("edit_text");
+    assert_eq!(take_open_uri_calls().len(), 1);
+    let mut w = on_day(&state(&"字".repeat(501)));
+    let _ = w.on_action("open:0");
+    let _ = w.on_action("edit_text");
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+    assert!(w.on_action("due:today"));
 }
 
 /// 1×2 與 2×1 沒有編輯畫面：點文字直接修改；清單在輸入期間改變時仍改到同一項。
@@ -1099,4 +1548,42 @@ fn small_cards_rename_and_survive_list_changes() {
     let long = "字".repeat(MAX_ITEM_CHARS + 1);
     assert!(w.on_action_with_payload("edit_item", Some(&long)));
     assert_eq!(w.items[1].text, "買豆漿");
+}
+
+/// 儲存狀態出現或消失、標題變長時，其他列的位置不變；三個帳號時標題完整。
+#[test]
+fn saving_an_item_does_not_move_the_other_rows() {
+    let tops = |w: &TodoMode, size| {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        let checks = w.on_render(&ctx).to_flat_nodes().into_iter();
+        checks
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Button {
+                    action_id,
+                    size_hint,
+                    ..
+                } => action_id
+                    .starts_with("toggle:")
+                    .then(|| size_hint.map(f32::to_bits)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let before = tops(&on_day(STATE), size);
+        assert_eq!(before.len(), 2);
+        let long = "回覆會議邀請並附上議程與上次的會議紀錄再寄給所有人";
+        for text in ["買豆腐", long] {
+            for stage in ["p", "f", "s"] {
+                let after = tops(&with_edit(&format!("{stage}~0~t~{text}~20261207")), size);
+                assert_eq!(after, before, "{size:?} {text} {stage}");
+            }
+        }
+    }
+    let w = on_day("[ ] 甲\ntodo_account_state=v1;g=connected;m=connected;a=connected");
+    assert!(
+        lines(&w, WidgetSize::Large4x4)
+            .iter()
+            .any(|(t, _)| t == "雲端同步：3 個帳號")
+    );
 }

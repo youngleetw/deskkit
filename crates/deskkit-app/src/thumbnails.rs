@@ -8,9 +8,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use deskkit_common::WidgetSize;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
+use deskkit_common::media_timeline::{MediaTimeline, NORMAL_RATE, track_token};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
     AudioSnapshot, BatteryPart, BatteryPartKind, BatterySnapshot, CpuCoreSample, CpuCoresSnapshot,
     CpuSnapshot, DiskIoDevice, DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatUiNode,
@@ -156,6 +159,21 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
             position_secs: 98,
             duration_secs: 243,
         }),
+        media_timeline: Some(demo_timeline(98, 243, now_ms)),
+    }
+}
+
+/// 示意的播放位置：`now_ms` 當時在第 `position_secs` 秒，正在播放而且可以改變位置。
+#[must_use]
+pub fn demo_timeline(position_secs: u32, length_secs: u32, now_ms: u64) -> MediaTimeline {
+    MediaTimeline {
+        position_ms: u64::from(position_secs) * 1_000,
+        at_ms: now_ms,
+        rate_permille: NORMAL_RATE,
+        length_ms: u64::from(length_secs) * 1_000,
+        can_seek: true,
+        track: track_token("demo", "demo"),
+        jumps: 0,
     }
 }
 
@@ -372,17 +390,36 @@ impl PreviewThumbnails {
         self.cache.clear();
     }
 
-    /// `input` 在小工具庫與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
+    /// `input` 在小工具庫（共用尺寸為 `shelf_size`）與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
     /// 與實機上無法載入的套件相同。`empty` 為真時畫沒有任何真實資料時的樣子（示意內容）。
     pub fn for_input(
         &mut self,
         gpu: &SharedGpuDevice,
         registry: &PackageRegistry,
         input: &ManagerCenterInput,
+        shelf_size: Option<WidgetSize>,
         empty: bool,
     ) -> Vec<ManagerPreviewThumbnail> {
+        let shelf_size = shelf_size.unwrap_or(WidgetSize::Medium4x2);
+        let sizes = |id: &str| -> (Vec<WidgetSize>, Option<WidgetSize>) {
+            let of_package = input.widgets.iter().filter(|w| w.manifest.widget.id == id);
+            let nearest = of_package
+                .clone()
+                .next()
+                .and_then(|w| shelf_size.nearest_in(&w.manifest.widget.sizes));
+            (of_package.map(|w| w.selected_size).collect(), nearest)
+        };
         manager_thumbnail_requests(input, PREVIEW_DPI_SCALE)
             .into_iter()
+            .filter(|req| {
+                // 目前設定的樣子只出現在設定頁；其他樣子只出現在小工具庫
+                let (selected, on_shelf) = sizes(&req.widget_id);
+                if req.shown == WidgetLook::default() {
+                    selected.contains(&req.size) || Some(req.size) == on_shelf
+                } else {
+                    Some(req.size) == on_shelf
+                }
+            })
             .map(|req| {
                 let failed = input
                     .widgets
@@ -414,7 +451,7 @@ impl PreviewThumbnails {
                 ManagerPreviewThumbnail {
                     widget_id: req.widget_id,
                     size: req.size,
-                    mode: req.mode,
+                    shown: req.shown,
                     result,
                 }
             })
@@ -522,6 +559,7 @@ fn lacks_data(id: &str, config: &BTreeMap<String, String>, empty: bool) -> bool 
         telemetry.battery = None;
         telemetry.wireless_devices = None;
         telemetry.media = None;
+        telemetry.media_timeline = None;
     }
     let mode = config.get(MODE_CONFIG_KEY).map_or("", String::as_str);
     let readings = crate::sample_previews::Readings {
@@ -537,7 +575,9 @@ fn feed_demo(
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
-    if instance.empty && lacks_data(pkg.id(), &instance.config, true) {
+    // 一般示意資料沒有啟動器的項目：與實機的小工具庫一樣改用示意項目，才看得出圖示與清單的差別
+    let bare_launcher = pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID;
+    if (instance.empty || bare_launcher) && lacks_data(pkg.id(), &instance.config, instance.empty) {
         let mode = instance
             .config
             .get(MODE_CONFIG_KEY)

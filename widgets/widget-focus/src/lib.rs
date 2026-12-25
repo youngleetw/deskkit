@@ -44,7 +44,7 @@ impl Widget for FocusWidget {
         let changed = self.todo.on_wakeup(timestamp_ms);
         // 待辦不需要每秒喚醒；刪除鍵按過一次時要早一點醒來恢復原狀
         let idle = timestamp_ms.saturating_add(IDLE_WAKEUP_MS);
-        let next = self.todo.next_edit_change().map_or(idle, |at| at.min(idle));
+        let next = self.todo.next_change().map_or(idle, |at| at.min(idle));
         let _ = host_request_wakeup(next);
         changed
     }

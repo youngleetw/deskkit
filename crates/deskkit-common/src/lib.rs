@@ -57,6 +57,10 @@ pub(crate) mod fs_lock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_config;
 
+/// 小工具的樣子（模式與款式）：小工具庫列出的每一張卡片（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_look;
+
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic_file;
@@ -131,10 +135,20 @@ pub mod size_wire;
 /// 「更新速度」設定。
 pub mod update_rate;
 
+/// 播放位置的時間軸（宿主與小工具共用）。
+pub mod media_timeline;
+
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
+
+/// 帳號待辦的線路文字編碼
+pub mod todo_wire;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
 pub mod wireless_details;
+
+/// 官方小工具自己的資料：解除安裝時刪除什麼、確認文字怎麼說。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_data;
 
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
@@ -2405,6 +2419,10 @@ pub struct MaskedTelemetryBatch {
     /// 媒體正在播放快照（需 `media.now_playing` 權限）
     #[serde(default)]
     pub media: Option<MediaSnapshot>,
+    /// 播放位置的時間軸（需 `media.now_playing` 權限）。只在宿主端有值：不經由 WIT 傳遞，
+    /// 而是以設定鍵 [`media_timeline::STATE_KEY`] 交給有宣告它的小工具
+    #[serde(default)]
+    pub media_timeline: Option<media_timeline::MediaTimeline>,
 }
 
 impl MaskedTelemetryBatch {
@@ -2478,6 +2496,9 @@ impl MaskedTelemetryBatch {
             } else {
                 None
             },
+            media_timeline: self
+                .media_timeline
+                .filter(|_| manifest.has_telemetry_permission("media.now_playing")),
         }
     }
 }
@@ -2764,6 +2785,12 @@ pub struct ConfigChoiceOption {
     /// 省略或管理中心不認得時改以文字顯示
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub picture: String,
+    /// 選填：一句話說明這個選項顯示什麼。`mode` 的選項寫了，小工具庫就列在名稱下面；省略時用套件的說明
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// 選填：款式選項在這些尺寸看起來與排在前面的款式相同，小工具庫在那些尺寸不重複列出
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_at: Vec<WidgetSize>,
     /// 宿主在執行期補上的內容（見 [`host_options`]）；資訊清單不能宣告
     #[serde(skip)]
     pub extra: host_options::OptionExtra,
@@ -2930,6 +2957,10 @@ pub struct WidgetActionDecl {
     /// 純點擊也帶相同負載（點擊即設定）。
     #[serde(default)]
     pub drag: bool,
+    /// 與 `drag` 一起使用，放開才生效的拖曳（例如播放位置）：放開時的負載改為 `end:<rx>:<ry>`，
+    /// 拖曳中斷時為 `cancel`；純點擊是一次 `pos:` 加一次 `end:`，不再另外送一次
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drag_end: bool,
     /// 條件式顯示：僅當指定設定的值相符時，管理中心才列出這個動作（例如只屬於某個 `mode` 的動作）；
     /// 規則與 `[[config]].visible_when` 相同，不影響卡片上的點擊
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3351,6 +3382,7 @@ impl WidgetManifest {
                 )));
             }
             self.check_options_from(field)?;
+            self.check_option_details(field)?;
             config_list::check_declaration(field, &self.config)?;
             if !field.group.is_empty() {
                 check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
@@ -3455,10 +3487,21 @@ impl WidgetManifest {
     }
 
     /// 目前設定下「立即更新」的動作 ID（`[[actions]]` 中 `refresh = true` 且 `visible_when` 成立的
-    /// 第一個）；沒有時為 `None`。
+    /// 第一個）；沒有時為 `None`。雲端待辦還沒有連結帳號時也是 `None`：沒有東西可以更新。
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn refresh_action(&self, values: &BTreeMap<String, String>) -> Option<&str> {
+        let syncs_todo = self
+            .permissions
+            .host_actions
+            .iter()
+            .any(|name| name == host_actions::PERM_TODO_SYNC);
+        let linked = values
+            .get(todo_wire::ACCOUNTS_KEY)
+            .is_some_and(|wire| todo_wire::any_linked(wire));
+        if syncs_todo && !linked {
+            return None;
+        }
         self.actions
             .iter()
             .find(|action| {
@@ -3574,6 +3617,33 @@ impl WidgetManifest {
                 "config field '{}': options_from requires the '{permission}' telemetry permission",
                 field.key
             )));
+        }
+        Ok(())
+    }
+
+    /// 選項的說明可以顯示；`same_at` 只列支援的尺寸，排在最前面的選項每個尺寸都列得出來，其他的至少有一個尺寸。
+    fn check_option_details(&self, field: &WidgetConfigField) -> Result<(), ManifestError> {
+        let first = field.options.iter().position(|option| !option.legacy);
+        for (i, option) in field.options.iter().enumerate() {
+            if !option.description.is_empty() {
+                check_display_text(
+                    "config.options.description",
+                    &option.description,
+                    MAX_WIDGET_DESCRIPTION_CHARS,
+                )?;
+            }
+            let known = option
+                .same_at
+                .iter()
+                .all(|size| self.widget.sizes.contains(size));
+            // 每個尺寸都標成相同的話，小工具庫就完全找不到這個選項
+            let hidden = (self.widget.sizes.iter()).all(|size| option.same_at.contains(size));
+            if !known || hidden || (Some(i) == first && !option.same_at.is_empty()) {
+                return Err(ManifestError::Validation(format!(
+                    "config field '{}': option '{}' has an invalid same_at",
+                    field.key, option.value
+                )));
+            }
         }
         Ok(())
     }
@@ -3986,6 +4056,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_valid_manifest_and_masks_telemetry() {
         let raw = r#"
 [widget]
@@ -4078,9 +4149,11 @@ preferred_interval_ms = 1000
                 position_secs: 40,
                 duration_secs: 240,
             }),
+            media_timeline: Some(media_timeline::MediaTimeline::default()),
         };
 
         let masked = full.mask_for_manifest(&m);
+        assert!(masked.media_timeline.is_none());
         assert!(masked.cpu.is_some());
         assert!(masked.memory.is_some());
         assert!(masked.network.is_none());

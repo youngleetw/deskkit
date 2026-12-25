@@ -238,6 +238,12 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
         self.runtime.redraw(HWND::default());
     }
 
+    /// 小工具庫的「全部展開／全部收合」。
+    pub fn toggle_all(&mut self) {
+        super::gallery_paint::fold_all(&mut self.runtime.ui);
+        self.runtime.redraw(HWND::default());
+    }
+
     /// 看得見與附近的縮圖都做好了。
     #[must_use]
     pub fn settled(&self) -> bool {

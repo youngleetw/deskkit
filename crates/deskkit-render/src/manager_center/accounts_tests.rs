@@ -77,6 +77,7 @@ fn view(package: &str, states: &[(&str, S)]) -> ManagerAccountsView {
                 service: (*service).to_string(),
                 state: *state,
                 code: None,
+                unsaved: 0,
             })
             .collect(),
         offers: account_services::groups()
@@ -1033,4 +1034,87 @@ fn keyboard_goes_down_the_list_and_stays_inside_the_sheet() {
         rt.handle_nav_key(w(), NavKey::Escape, false);
         assert!(!rt.ui.accounts.sheet_open() && !rt.done);
     });
+}
+
+#[test]
+fn uninstalling_asks_first_and_says_what_is_lost() {
+    let host = RefCell::new(Vec::<Vec<String>>::new());
+    let edits = std::cell::Cell::new(false);
+    with_runtime(
+        ui_with(official(FOCUS, &[]), nothing_linked()),
+        &mut |event| {
+            match event {
+                ManagerHostEvent::LiveChange(result) => {
+                    host.borrow_mut().push(result.uninstall_widget_ids.clone());
+                }
+                ManagerHostEvent::HasUnsentEdits { widget_id, unsent } => {
+                    assert_eq!(widget_id, FOCUS);
+                    *unsent = edits.get();
+                }
+                _ => {}
+            }
+            false
+        },
+        |rt| {
+            rt.ask_uninstall(0);
+            let confirm = rt.ui.accounts.confirm.clone().expect("sheet");
+            assert_eq!(confirm.title, "要解除安裝「待辦」嗎？");
+            assert!(confirm.body.contains("待辦事項與完成統計會全部刪除"));
+            assert!(
+                confirm
+                    .body
+                    .contains("Google、Microsoft 或 iCloud 帳號裡的待辦不受影響")
+            );
+            assert!(confirm.body.contains("從桌面移除"));
+            assert!(!confirm.body.contains("還沒寫回"), "沒有未送出的修改就不提");
+            assert_eq!(confirm.dismiss_label(), "取消");
+            // 取消：什麼都沒有發生
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            assert!(rt.ui.undo.is_none() && host.borrow().is_empty());
+            // 每次打開都問目前的狀態
+            edits.set(true);
+            rt.ask_uninstall(0);
+            let confirm = rt.ui.accounts.confirm.clone().expect("sheet");
+            assert!(
+                confirm
+                    .body
+                    .contains("還沒寫回帳號的修改會一併刪除。Google、Microsoft"),
+                "{}",
+                confirm.body
+            );
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+            assert_eq!(*host.borrow(), [vec![FOCUS.to_string()]]);
+            let undo = rt.ui.undo.as_ref().expect("undo");
+            // 停在原分頁也準時收起：之後資料真的會刪除
+            assert!(!undo.is_over(std::time::Instant::now()));
+            assert!(undo.is_over(undo.until));
+        },
+    );
+}
+
+#[test]
+fn a_widget_without_data_does_not_mention_any() {
+    let plain = uninstall_confirm(&official("com.deskkit.media", &[]), true);
+    assert!(!plain.body.contains("刪除。"), "{}", plain.body);
+    let mut mine = official("com.deskkit.media", &[]);
+    mine.source = PackageSource::UserInstalled;
+    assert!(
+        uninstall_confirm(&mine, false)
+            .body
+            .contains("設定與資料會一起刪除")
+    );
+}
+
+/// 登出會捨棄還沒存回帳號的待辦修改：先說有幾項；沒有時不提。
+#[test]
+fn signing_out_warns_about_unsaved_edits() {
+    let e = entry("com.deskkit.focus", &[("mode", "todo")]);
+    let group = group_of(&e).expect("group");
+    let id = "todo_google";
+    let row = AccountRow::Service(id.to_string());
+    let mut v = view(group.package, &[(id, S::Linked)]);
+    let body = |v: &ManagerAccountsView| build_confirm(v, &e, group, &row).expect("confirm").body;
+    assert!(!body(&v).contains("還沒存"));
+    v.statuses[0].unsaved = 3;
+    assert!(body(&v).contains("有 3 項修改還沒存到這個帳號"));
 }

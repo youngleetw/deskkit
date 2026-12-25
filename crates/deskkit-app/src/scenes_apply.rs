@@ -157,26 +157,6 @@ pub(super) struct ApplyRequest {
     pub rollback: Box<PersistedLayout>,
 }
 
-/// 情境中被移除的內建小工具：還原，才知道哪些套件已安裝（檔案隨主程式發行，一直都在）。
-fn restore_removed_bundled(sc: &mut SceneCtx<'_, '_>, target: &SceneContent) {
-    let before = sc.state.persisted.removed_bundled.len();
-    sc.state.persisted.removed_bundled.retain(|id| {
-        !target
-            .instances
-            .iter()
-            .any(|i| package_of(&i.key) == id.as_str())
-    });
-    if sc.state.persisted.removed_bundled.len() != before {
-        rediscover_packages(sc);
-    }
-}
-
-fn rediscover_packages(sc: &mut SceneCtx<'_, '_>) {
-    let dirs = resolve_package_search_dirs(sc.ctx.opts.packages_dir.as_deref());
-    *sc.state.registry =
-        PackageRegistry::discover_excluding_bundled(&dirs, &sc.state.persisted.removed_bundled);
-}
-
 impl SceneHost {
     /// 開始套用（第 1 段，見模組說明）。
     pub(super) fn begin_apply(&mut self, sc: &mut SceneCtx<'_, '_>, request: ApplyRequest) {
@@ -191,7 +171,6 @@ impl SceneHost {
         } = request;
         let layout_changed = target.is_none();
         let (target, report, receiver) = if let Some(mut target) = target {
-            restore_removed_bundled(sc, &target);
             let registry: &PackageRegistry = sc.state.registry;
             // 情境與版面檔都走這裡：只屬於這台電腦的值，不是在這裡擷取的就不用
             layout_bundle::strip_foreign_local_config(&mut target, &|id| {
@@ -208,9 +187,15 @@ impl SceneHost {
                 sc.env.desktop_icons,
                 &installed,
             );
+            let unplaced = remap.unplaced.iter().filter(|k| installed(k)).count();
             let report = ApplyReport {
                 missing: missing_names(&target, &installed),
-                unplaced: remap.unplaced.iter().filter(|k| installed(k)).count(),
+                unplaced,
+                worth_a_notice: unplaced > 0
+                    || target
+                        .instances
+                        .iter()
+                        .any(|i| registry.get_or_available(package_of(&i.key)).is_none()),
             };
             let jobs = config_jobs(registry, plan.config_writes);
             tracing::debug!(
@@ -260,9 +245,7 @@ impl SceneHost {
                     ConfigPoll::TimedOut => {
                         tracing::warn!("情境設定寫入超過時限，取消套用，桌面維持原狀");
                         let appearance = !matches!(pending.kind, ApplyKind::Switch { .. });
-                        if self.abort_apply(pending, sc.state.persisted) {
-                            rediscover_packages(sc);
-                        }
+                        self.abort_apply(pending, sc.state.persisted);
                         return appearance;
                     }
                     ConfigPoll::Ready(outcome) => Some(outcome),
@@ -292,14 +275,13 @@ impl SceneHost {
         false
     }
 
-    /// 取消還在等設定寫入的套用：版面還原成開始前的，作用中的情境恢復，不提供復原。回傳是否
-    /// 需要重新探索套件（還原了被移除的內建小工具清單）。
+    /// 取消還在等設定寫入的套用：版面還原成開始前的，作用中的情境恢復，不提供復原。
     pub(super) fn abort_apply(
         &mut self,
-        pending: PendingApply,
+        mut pending: PendingApply,
         persisted: &mut PersistedLayout,
-    ) -> bool {
-        let rediscover = persisted.removed_bundled != pending.rollback.removed_bundled;
+    ) {
+        pending.rollback.keep_package_choices(persisted);
         *persisted = *pending.rollback;
         self.abandon_applying(false);
         self.import_undo = None;
@@ -311,7 +293,6 @@ impl SceneHost {
             self.tray_notice = Some(text.clone());
         }
         self.banner(text);
-        rediscover
     }
 
     /// 第 2 段：改版面、移除的卡片淡出、保留的卡片套用新設定並滑到新位置。
@@ -322,7 +303,7 @@ impl SceneHost {
         mut outcome: ConfigOutcome,
     ) {
         if let Some((target, remap)) = &pending.target {
-            let _ = apply_content_to_layout(sc.state.persisted, sc.env.monitor_fp, target, remap);
+            apply_content_to_layout(sc.state.persisted, sc.env.monitor_fp, target, remap);
         }
         pending.snapshots = std::mem::take(&mut outcome.snapshots);
         pending.layout_changed = true;
@@ -382,7 +363,7 @@ impl SceneHost {
                 let mut text = ui_copy::with_name(ui_copy::SCENE_SWITCHED_NAMED, &name);
                 if !detail.is_empty() {
                     text = format!("{text}。{detail}");
-                    if from_tray {
+                    if from_tray && pending.report.worth_a_notice {
                         self.tray_notice = Some(text.clone());
                     }
                 }
@@ -532,7 +513,7 @@ fn spawn_next_batch(sc: &mut SceneCtx<'_, '_>, pending: &mut PendingApply) -> bo
         state.widgets,
         first_new,
         sc.env.showing(),
-        &state.worker.latest_snapshot(),
+        &state.worker.latest_readings(),
         sc.ctx.configs_dir,
         sc.env.weather_tx,
     );

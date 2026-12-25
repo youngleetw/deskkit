@@ -47,6 +47,7 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                 service: (*service).to_string(),
                 state: *state,
                 code: None,
+                unsaved: 0,
             })
             .collect(),
         // 示範有內建用戶端的版本
@@ -314,7 +315,7 @@ pub fn render_previews(
                 ));
             }
             let overlay = ManagerPreviewOverlay {
-                thumbnails: thumbs.for_input(gpu, registry, &input, true),
+                thumbnails: thumbs.for_input(gpu, registry, &input, None, true),
                 window_size_dip,
                 accounts: Some(shot.accounts.clone()),
                 ..ManagerPreviewOverlay::default()

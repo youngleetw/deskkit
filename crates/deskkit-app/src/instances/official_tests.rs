@@ -121,7 +121,7 @@ impl World {
             &ManagerInstanceAdd {
                 package: package.to_string(),
                 size,
-                mode: has_modes.then(|| mode.to_string()),
+                look: deskkit_common::widget_look::WidgetLook::of_mode(has_modes.then_some(mode)),
                 copy_of: None,
             },
         )

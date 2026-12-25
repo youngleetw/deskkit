@@ -2,7 +2,8 @@
 //!
 //! - **沒有家庭卡片就沒有成本**：桌面上沒有家庭卡片、管理中心也沒有開著家庭頁時，沒有執行緒、通訊端與計時器。
 //! - **沒有安裝就什麼都沒有**：套件不在時不會有家庭卡片，管理中心的查詢也一律不理會（[`query`]）；
-//!   已經存下的裝置與加密的 Token 不讀取、不修改、不刪除，重新安裝後照常使用。
+//!   已經存下的裝置與加密的 Token 在這裡不讀取也不修改。解除安裝時先結束引擎（[`uninstalled`]），
+//!   復原時限過了才由 `own_data` 刪除。
 //! - **沒有人看就不連線**：卡片全部被蓋住、隱藏、鎖定或睡眠時停止輪詢（[`set_paused`]、[`step`]）。
 //!   引擎在內容改變時叫醒主迴圈，主迴圈沒有自己的到期時間。
 //! - **只有使用者能操作**：動作只從 `execute_host_actions` 進來（已確認權限與使用者點擊），而且只接受內建套件。
@@ -242,6 +243,17 @@ pub fn take_page() -> Option<String> {
 pub fn manager_closed() {
     HOST.with_borrow_mut(|host| {
         host.managing = false;
+        host.settle();
+    });
+}
+
+/// 小工具已解除安裝：立即結束引擎，不等下一輪；桌面暫停時也一樣。復原後由 [`step`] 重新開始。
+pub fn uninstalled() {
+    HOST.with_borrow_mut(|host| {
+        host.has_cards = false;
+        host.visible = false;
+        host.managing = false;
+        host.page = None;
         host.settle();
     });
 }
@@ -617,6 +629,21 @@ mod tests {
         assert!(running());
         let _ = query(false, Some(None), &empty);
         assert!(!running());
+
+        // 解除安裝：引擎馬上結束，時限過了連同加密的 Token 一起刪除；桌面暫停時也一樣
+        let _ = query(true, Some(None), &empty);
+        set_paused(true, false);
+        assert!(running());
+        uninstalled();
+        assert!(!running());
+        crate::own_data::note_removed(&root, PACKAGE);
+        assert!(stored.exists(), "時限內不刪");
+        assert_eq!(
+            crate::own_data::delete(&root, PACKAGE, true),
+            crate::own_data::Outcome::Done
+        );
+        assert!(!home.exists());
+        set_paused(false, false);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

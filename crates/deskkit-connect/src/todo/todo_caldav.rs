@@ -277,6 +277,7 @@ pub(super) fn fetch_all(host: &str, auth: &str) -> Result<Vec<TodoTask>, String>
                 done: task.done,
                 title: task.summary,
                 due: task.due,
+                repeats: false,
             });
             if tasks.len() >= MAX_CALTASKS {
                 break;

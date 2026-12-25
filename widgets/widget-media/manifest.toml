@@ -2,7 +2,7 @@
 id = "com.deskkit.media"
 name = "媒體與音效"
 version = "0.1.0"
-min_host_version = "0.10.0"
+min_host_version = "0.11.0"
 wit_version = "0.6.0"
 sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
@@ -24,7 +24,8 @@ now-playing = ["media.now_playing", "audio.volume"]
 volume-mixer = ["audio.volume"]
 
 [refresh]
-mode = "telemetry_push"
+# 曲目與音量隨遙測更新；播放中、看得到進度時另外每秒醒來一次，其餘時間每分鐘一次
+mode = "on_wakeup"
 preferred_interval_ms = 1500
 
 [[config]]
@@ -37,11 +38,13 @@ presentation = "tiles"
 [[config.options]]
 value = "now-playing"
 label = "正在播放"
+description = "歌曲、進度與播放控制"
 picture = "icon:music"
 
 [[config.options]]
 value = "volume-mixer"
 label = "音量"
+description = "音量與輸出裝置"
 picture = "icon:speaker"
 
 [[config]]
@@ -100,6 +103,14 @@ type = "text"
 default = ""
 tier = "internal"
 
+[[config]]
+key = "media_timeline_state"
+label = "播放位置"
+description = "由 DeskKit 自動更新，不需要填寫"
+type = "text"
+default = ""
+tier = "internal"
+
 [[actions]]
 id = "play_pause"
 label = "播放／暫停"
@@ -121,6 +132,15 @@ id = "next"
 label = "下一首"
 button_label = "下一首"
 description = "跳到下一首"
+card_only = true
+visible_when = { key = "mode", equals = "now-playing" }
+
+[[actions]]
+id = "media_seek"
+label = "調整播放位置"
+description = "在卡片的進度條上拖曳或點擊，放開後從那裡繼續播放（播放器允許時才能拖曳）"
+drag = true
+drag_end = true
 card_only = true
 visible_when = { key = "mode", equals = "now-playing" }
 

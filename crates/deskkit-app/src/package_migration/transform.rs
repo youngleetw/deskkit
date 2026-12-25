@@ -371,6 +371,11 @@ pub fn migrate_layout(
     let kept = |id: &&String| held.keeps_removed_record(id);
     out.removed_bundled
         .extend(layout.removed_bundled.iter().filter(kept).cloned());
+    for id in &mut out.added_bundled {
+        if let Some(legacy) = renamed_legacy(id).filter(|_| !held.packages.contains(id.as_str())) {
+            *id = legacy.package_id.to_string();
+        }
+    }
     let categories: BTreeMap<String, String> = layout
         .widget_categories
         .iter()

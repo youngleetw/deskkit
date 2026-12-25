@@ -259,6 +259,9 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
         .as_deref()
         .map(|path| build_wallpaper(&gpu, path))
         .transpose()?;
+    if opts.bench_scenario.as_deref() == Some("card-replay") {
+        return crate::card_replay::run(opts, registry, &gpu, wallpaper.as_ref());
+    }
     if opts.bench_scenario.as_deref() == Some("card-check") {
         return crate::card_check::run(opts, registry, &gpu, wallpaper.as_ref());
     }

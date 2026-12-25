@@ -242,7 +242,7 @@ UiNode::HStack {
 | `ProgressBar` | `label`, `ratio`, `value_text`, `color` | 進度條；`label` 與 `value_text` 都留空時是較粗的純進度條 |
 | `Sparkline` | `points`, `secondary`, `auto_scale`, `color` | 走勢線；`secondary` 是第二條線（例如上傳與下載） |
 | `Button` | `action_id`, `label`, `icon` | 按鈕；按下後呼叫 `on_action(action_id)` |
-| `Slider` | `action_id`, `label`, `ratio`, `color` | 拖曳滑桿（填充槽＋圓形滑鈕）；搭配 `[[actions]].drag = true` 時成為卡片內拖曳區域，水平軸 `ratio` 為 0.0–1.0 |
+| `Slider` | `action_id`, `label`, `ratio`, `color` | 拖曳滑桿（填充槽＋圓形滑鈕）；搭配 `[[actions]].drag = true` 時成為卡片內拖曳區域，水平軸 `ratio` 為 0.0–1.0。高 28 DIP；扁平節點的 `style.padding` 為上下各讓出的高度，6 時與純進度條同高（16 DIP）、旋鈕較小，按得到的範圍仍至少 24 DIP |
 | `Image` | `asset_id`, `corner_radius` | 宿主提供的圖像資源 |
 
 捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字。
@@ -356,7 +356,7 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | `audio` | `audio.volume` | 音量 |
 | `system` | `system.uptime` | 開機時間 |
 | `gpu` | `gpu.engine` | 顯示卡使用率與顯示記憶體 |
-| `media` | `media.now_playing` | 正在播放的媒體 |
+| `media` | `media.now_playing` | 正在播放的媒體；`position_secs` 是取樣當時的位置（約每 2 秒一次）。要每秒前進時見下方「播放位置」 |
 
 `on_performance` 收到的 `PerformanceBatch`（資料量較大，只在有宣告時才收集）：
 
@@ -381,6 +381,13 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | `age_secs(batch.timestamp_ms)` | `age-secs` | 裝置睡眠或沒有回應時沿用的舊讀數是幾秒前讀到的；目前的讀數為 `None`。請標明時間，不要當成現在的電量 |
 | `charging_unknown()` | `charging-unknown` | `true` 表示來源沒有說明是否充電中，此時 `charging` 為 `false` 但不代表沒有在充電 |
 | `level_text()`、`precision()` | `protocol` 的結尾 | 實測百分比、固定刻度（「約 N%」）或只有低／中／高 |
+
+**播放位置**：播放器大多只在播放、暫停或跳轉時回報位置。想每秒前進的小工具宣告
+`[[config]] key = "media_timeline_state"`（`type = "text"`、`tier = "internal"`）與 `media.now_playing`，宿主會在時間軸改變時
+單獨送出這一行設定（`on_config_changed`，緊接著才是遙測）；沒有宣告的小工具不受影響。內容是
+`位置毫秒|當時的 UNIX 毫秒|速度（千分之一，暫停為 0）|總長毫秒|可否跳轉（0／1）|播放器與曲名的代號|往回跳的次數`，沒有播放器或不知道總長時為 `none`，空字串請忽略。
+`deskkit_sdk::media_timeline::MediaTimeline` 提供 `parse`、`position_at(now)` 與 `next_second_at(now)`（交給 `host_request_wakeup`，
+需要 `[refresh].mode = "on_wakeup"`；在 `on_telemetry` 裡的預約比原本的早時也有效）。WIT 介面沒有改變。
 
 未知的頻道名稱會讓 `wgt verify` 失敗。
 
@@ -422,7 +429,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 
 | `host_actions` 權限 | 允許的動作 | 觸發 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `media.control` | `media/play-pause`、`media/next`、`media/prev` | 點擊 | 控制正在播放的媒體 |
+| `media.control` | `media/play-pause`、`media/next`、`media/prev`、`media/seek` | 點擊 | 控制正在播放的媒體。`media/seek?<毫秒>&<代號>&<總長毫秒>` 以 `MediaTimeline::seek_to(毫秒).to_action()` 產生；已經換了一首或換了播放器時不執行，播放器也可能拒絕 |
 | `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 點擊（`refresh-devices` 為背景） | 調整音量與切換音訊裝置；`set-default?<裝置代碼>` 只接受 `audio_devices_state` 目前列出的裝置，沒有成功時下一次推送的清單以 `;!switch-failed` 結尾。清單每筆為 `代碼\|名稱\|音量\|靜音\|預設`，Windows 有回報時再加 `\|headphones` 或 `\|display` |
 | `power.lock` | `power/lock` | 點擊 | 鎖定電腦 |
 | `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
@@ -571,6 +578,8 @@ host_only = false                     # 選填：true 表示只有宿主使用�
 value = "bars"
 label = "進度條"
 picture = "bars_three"                # 選填：tiles 的示意圖名稱，見下方說明
+description = ""                      # 選填：一句話說明這個選項顯示什麼；`mode` 的選項會列在小工具庫
+# same_at = ["small_2x2"]             # 選填：在這些尺寸看起來與前面的樣式相同，見下方「小工具庫的樣式」
 [[config.options]]
 value = "rings"
 label = "圓環"
@@ -606,6 +615,7 @@ menu = false                          # true 時列在卡片的右鍵選單（�
 refresh = false                       # true 表示這個動作是「立即更新」，右鍵選單也會列出，見第 6 節「立即更新」
 card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
+drag_end = false                      # 與 drag 一起使用，true 時放開才生效（見下方說明）
 visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只在設定符合時才有意義，見下方說明
 ```
 
@@ -622,6 +632,9 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 適合音量條、刷具粗細等拖曳式控制。若 manifest 沒有任何 `drag` 動作，這組機制完全不啟用；
 動作沒有對應的 `Button` 或 `Slider` 原語時，卡片上點不到它（點擊判定只認 `Button` 與 `Slider` 原語），
 只能從管理中心的動作區觸發，且不會帶位置負載。
+
+要等放開才生效的拖曳（例如播放位置）再加上 `drag_end = true`：按住時照樣送 `pos:<rx>:<ry>`，放開時改送
+`end:<rx>:<ry>`，中途失去滑鼠或控制項消失時送 `cancel`，每次拖曳只會有其中一種結尾；純點擊是一次 `pos:` 加一次 `end:`。
 
 **圖磚選項（`presentation = "tiles"`）**：選項「選了看起來會不同」時，用圖片讓使用者一眼看出差別；
 單位、間隔、排序這類純數值請用 `segmented` 或 `dropdown`。每個選項以 `picture` 指定示意圖，標籤請控制在 5 個字以內。
@@ -751,6 +764,10 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   （例如小卡片放不下程式排行）。只列出任何設定下都看不到的組合；同樣只影響採集，不改變權限。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫不列出標成 `legacy` 的 `mode` 選項；
   設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
+- **小工具庫的樣式**：小工具庫把每種顯示內容（`mode`）的每個樣式都列成一張可以直接加入的預覽，不必另外登記。
+  樣式取自該內容看得見的第一個基本設定：`type = "choice"`、`presentation = "tiles"`、鍵以 `style` 或 `layout` 結尾，
+  而且有兩個以上不是 `legacy` 的選項；名稱就是選項的 `label`，搜尋也找得到。某個樣式在某些尺寸和前面的樣式看起來一樣時，
+  用 `same_at` 列出那些尺寸，就不會重複出現；排在最前面的選項不能寫 `same_at`。
 - **`visible_when`**（`[[config]]` 與 `[[actions]]`）：`key` 是同一份 Manifest 已宣告的設定；`equals`（單一值）與
   `any_of`（多個值，任一相符）必須恰好填一個，而且值必須是該設定可能出現的值，否則 `wgt verify` 失敗。
   設定欄位不符條件時從設定頁隱藏，已存的值保留；它依賴的欄位被隱藏時也一起隱藏，條件不可互相循環。

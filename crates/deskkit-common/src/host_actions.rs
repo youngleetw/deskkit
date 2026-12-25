@@ -174,8 +174,13 @@ pub struct HostActionPermission {
 pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     HostActionPermission {
         name: PERM_MEDIA_CONTROL,
-        description_zh: "控制正在播放的媒體（播放／暫停、上一首、下一首）",
-        verbs: &["media/play-pause", "media/next", "media/prev"],
+        description_zh: "控制正在播放的媒體（播放／暫停、上一首、下一首、改變播放位置）",
+        verbs: &[
+            "media/play-pause",
+            "media/next",
+            "media/prev",
+            crate::media_timeline::SEEK_VERB,
+        ],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -262,8 +267,8 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     },
     HostActionPermission {
         name: PERM_TODO_WRITE,
-        description_zh: "把待辦事項的完成狀態回寫到你已連結的帳號",
-        verbs: &["todo/set_done"],
+        description_zh: "把待辦事項的完成狀態、文字與到期日回寫到你已連結的帳號",
+        verbs: &["todo/set_done", "todo/edit", "todo/resolve"],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -736,6 +741,7 @@ preferred_interval_ms = 1000
         for path in [
             "power/lock",
             "media/play-pause",
+            "media/seek?98000&7&243000",
             "audio/set-default?dev",
             "devices/copy-report",
             "calendar/sync",
@@ -760,6 +766,12 @@ preferred_interval_ms = 1000
         let manifest = manifest_with(r#""media.control""#, false);
         assert_eq!(
             manifest.authorize_host_action("media/next").map(|p| p.name),
+            Ok(PERM_MEDIA_CONTROL)
+        );
+        assert_eq!(
+            manifest
+                .authorize_host_action("media/seek?98000&7&243000")
+                .map(|p| p.name),
             Ok(PERM_MEDIA_CONTROL)
         );
         assert!(manifest.authorize_host_action("power/lock").is_err());
@@ -813,6 +825,7 @@ preferred_interval_ms = 1000
             "devices/copy-report",
             "devices/refresh",
             "media/play-pause",
+            "media/seek?98000&7&243000",
             "audio/set-default?{dev}",
             "notes/add",
             "launcher/open?slot=1",
