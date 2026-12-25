@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 
-use deskkit_sdk::{NO_SAMPLE, WidgetSize};
+use deskkit_sdk::{NO_SAMPLE, SlotClock, WidgetSize};
 
 /// 保存的格數，也是最寬的走勢圖的點數。
 const MAX_SLOTS: usize = 45;
@@ -39,10 +39,8 @@ struct Slot {
 #[derive(Debug)]
 pub struct History {
     slots: VecDeque<Slot>,
-    /// 最新一格的時間編號（時間戳除以格長）
-    newest: u64,
+    clock: SlotClock,
     step_ms: u64,
-    last_ms: u64,
     /// 第一筆讀數的時間
     first_ms: u64,
     /// 目前的版面畫出最近幾格；峰值與涵蓋時間也只計這幾格
@@ -70,9 +68,8 @@ impl History {
     const fn with_step(step_ms: u64) -> Self {
         Self {
             slots: VecDeque::new(),
-            newest: 0,
+            clock: SlotClock::new(),
             step_ms,
-            last_ms: 0,
             first_ms: 0,
             visible: Cell::new(MAX_SLOTS),
             drawn: Cell::new(true),
@@ -81,15 +78,14 @@ impl History {
 
     /// 記下一筆讀數；回傳畫面上的走勢是否因此改變（沒有畫出走勢時一律為 `false`）。
     pub fn record(&mut self, now_ms: u64, pct: f32) -> bool {
-        let slot = now_ms / self.step_ms;
-        let gap = now_ms.saturating_sub(self.last_ms);
-        let restart =
-            self.slots.is_empty() || slot < self.newest || gap > MAX_GAP_MS.max(self.step_ms * 2);
+        let last_ms = self.clock.last_ms();
+        let restart = self.slots.is_empty()
+            || now_ms + 1_000 < last_ms
+            || now_ms.saturating_sub(last_ms) > MAX_GAP_MS.max(self.step_ms * 2);
         let covered = self.covered();
-        self.last_ms = now_ms;
         let changed = if restart {
             self.slots.clear();
-            self.newest = slot;
+            self.clock.restart(now_ms);
             self.first_ms = now_ms;
             self.slots.push_back(Slot {
                 last: pct,
@@ -97,18 +93,19 @@ impl History {
             });
             true
         } else {
-            self.extend_to(slot, pct)
+            let steps = self.clock.advance(now_ms, self.step_ms);
+            self.extend_by(steps, pct)
         };
         (changed || covered != self.covered()) && self.drawn.get()
     }
 
-    /// 補齊到 `slot` 並寫入讀數。短暫沒有資料的格子沿用前一個讀數。
-    fn extend_to(&mut self, slot: u64, pct: f32) -> bool {
+    /// 往前推 `steps` 格並寫入讀數。短暫沒有資料的格子沿用前一個讀數。
+    fn extend_by(&mut self, steps: u64, pct: f32) -> bool {
         let fresh = Slot {
             last: pct,
             max: pct,
         };
-        if slot == self.newest {
+        if steps == 0 {
             let Some(newest) = self.slots.back_mut() else {
                 return false;
             };
@@ -124,12 +121,11 @@ impl History {
         let same = self.shown().all(|s| *s == fresh);
         let changed = !(same && self.slots.len() >= self.visible.get());
         let last = self.slots.back().map_or(pct, |s| s.last);
-        while self.newest < slot {
+        for step in 1..=steps {
             if self.slots.len() == MAX_SLOTS {
                 self.slots.pop_front();
             }
-            self.newest += 1;
-            self.slots.push_back(if self.newest == slot {
+            self.slots.push_back(if step == steps {
                 fresh
             } else {
                 Slot { last, max: last }
@@ -206,7 +202,7 @@ impl History {
     /// 標籤上的涵蓋秒數；兩分鐘以上只算到整分鐘。
     fn covered(&self) -> u64 {
         let window = self.visible.get() as u64 * self.step_ms / 1_000;
-        let elapsed = self.last_ms.saturating_sub(self.first_ms) / 1_000 + 1;
+        let elapsed = self.clock.last_ms().saturating_sub(self.first_ms) / 1_000 + 1;
         let seconds = elapsed.min(window);
         if seconds < 120 {
             seconds
@@ -311,8 +307,8 @@ mod tests {
         for (offset, pct) in [(0, 10.0), (900, 20.0), (1_100, 30.0), (4_050, 40.0)] {
             history.record(START + offset, pct);
         }
-        // 第 2、3 秒沒有資料，沿用第 1 秒的讀數
-        assert_eq!(history.points(), padded(&[0.2, 0.3, 0.3, 0.3, 0.4]));
+        // 0.9 秒那一拍只是早到，算第 1 秒；第 2、3 秒沒有資料，沿用第 1 秒的讀數
+        assert_eq!(history.points(), padded(&[0.1, 0.3, 0.3, 0.3, 0.4]));
         assert_eq!(history.span(), "過去 5 秒");
     }
 
@@ -380,6 +376,25 @@ mod tests {
             history.record(START + second * 1_000, pct);
             let now = history.points();
             assert_eq!(now[..MAX_SLOTS - 1], last[1..], "第 {second} 秒");
+            last = now;
+        }
+    }
+
+    /// 每拍落在整秒附近、早晚幾十毫秒：仍然每拍剛好一格，不會一次兩格、下一次不動。
+    #[test]
+    fn beats_near_a_whole_second_shift_the_curve_by_one_point() {
+        let mut history = History::seconds();
+        history.record(START - 20, 10.0);
+        let mut last = history.points();
+        for beat in 1..200_u32 {
+            let late = [0, 40, 0, 15][beat as usize % 4];
+            #[allow(clippy::cast_precision_loss)]
+            history.record(
+                START - 20 + u64::from(beat) * 1_000 + late,
+                (beat % 97) as f32,
+            );
+            let now = history.points();
+            assert_eq!(now[..MAX_SLOTS - 1], last[1..], "第 {beat} 拍");
             last = now;
         }
     }

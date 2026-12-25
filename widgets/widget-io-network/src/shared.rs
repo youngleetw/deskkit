@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP,
-    NO_SAMPLE, SemanticColor, UiNode, WidgetSize,
+    NO_SAMPLE, SemanticColor, SlotClock, UiNode, WidgetSize,
 };
 
 /// 保存的秒數（每秒一格），也是最寬的走勢圖的點數。
@@ -125,8 +125,8 @@ impl Rate {
     }
 }
 
-/// 時鐘小幅回撥（校時）時仍併入目前這一秒的容許秒數；超過視為時間重設。
-const CLOCK_STEP_TOLERANCE_SECS: u64 = 5;
+/// 時鐘小幅回撥（校時）時仍併入目前這一格的容許時間；超過視為時間重設。
+const CLOCK_STEP_TOLERANCE_MS: u64 = 5_000;
 
 /// 這個尺寸的走勢圖有幾秒：每一格約 6–8 DIP，線條不擠在一起，窄的圖也較快畫滿。
 fn visible_secs(size: WidgetSize) -> usize {
@@ -333,8 +333,7 @@ struct Slot {
 #[derive(Debug)]
 pub struct FlowHistory {
     slots: VecDeque<Slot>,
-    /// 最後一格的時間（Unix 秒）
-    last_sec: u64,
+    clock: SlotClock,
     /// 目前的版面顯示最近幾秒；峰值也只計這幾秒
     visible: Cell<usize>,
     /// 目前的版面有累計與記錄時間：這些文字改變時也要重繪
@@ -347,7 +346,7 @@ impl Default for FlowHistory {
     fn default() -> Self {
         Self {
             slots: VecDeque::new(),
-            last_sec: 0,
+            clock: SlotClock::new(),
             visible: Cell::new(HISTORY_LEN),
             detailed: Cell::new(false),
             session: Session::default(),
@@ -369,15 +368,16 @@ impl FlowHistory {
         level: Option<f32>,
     ) -> bool {
         let told = self.session.record(timestamp_ms, inbound, outbound) && self.detailed.get();
-        let sec = timestamp_ms / 1000;
         let value = Slot {
             inbound: inbound as f32,
             outbound: outbound as f32,
             level,
         };
-        let elapsed = sec.saturating_sub(self.last_sec);
-        if elapsed >= HISTORY_LEN as u64 || self.last_sec > sec + CLOCK_STEP_TOLERANCE_SECS {
+        let turned_back = self.clock.last_ms() > timestamp_ms + CLOCK_STEP_TOLERANCE_MS;
+        let elapsed = self.clock.advance(timestamp_ms, 1_000);
+        if elapsed >= HISTORY_LEN as u64 || turned_back || self.slots.is_empty() {
             self.slots.clear();
+            self.clock.restart(timestamp_ms);
         } else if elapsed == 0 {
             if let Some(slot) = self.slots.back_mut() {
                 let raised = Slot {
@@ -399,7 +399,6 @@ impl FlowHistory {
             }
             self.slots.push_back(value);
         }
-        self.last_sec = sec;
         !(was_flat && self.looks_flat()) || told
     }
 
