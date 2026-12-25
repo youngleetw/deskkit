@@ -317,7 +317,7 @@ impl Calendar {
             .map(|moment| moment_line(moment, day))
             .collect();
         card(
-            7.0,
+            if weeks > 5 { 3.0 } else { 7.0 },
             vec![
                 hstack(
                     14.0,

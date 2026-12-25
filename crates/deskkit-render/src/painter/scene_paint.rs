@@ -561,7 +561,9 @@ impl Scene<'_> {
 
     unsafe fn dots(&self, dots: Dots, p: &DrawPrimitive) -> Result<(), RenderError> {
         let palette = self.palette;
-        let gutter = if dots.labels { MONTH_LABEL.0 } else { 0.0 };
+        // 放不下月份的寬度時只畫點
+        let labels = dots.labels && p.width > MONTH_LABEL.0 * 2.0;
+        let gutter = if labels { MONTH_LABEL.0 } else { 0.0 };
         let (columns, rows) = (f32::from(dots.columns), f32::from(dots.rows));
         let width = p.width - gutter;
         let size = (width / columns).min(p.height / rows) * DOT_FILL;
@@ -620,8 +622,7 @@ impl Scene<'_> {
                         .FillRoundedRectangle(&raw const shape, &brushes[kind]);
                 }
             }
-            // 放不下月份的寬度時只畫點
-            if dots.labels && p.width > gutter {
+            if labels {
                 for month in 1..=dots.rows {
                     let center = Vector2 {
                         X: p.x + MONTH_LABEL.0 * 0.36,

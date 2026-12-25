@@ -11,8 +11,8 @@ use deskkit_sdk::{
 use super::{City, Face, SLIM_DIAL_DIP, Style, city_name, city_offset_at};
 use crate::almanac::section;
 use crate::shared::{
-    caption, card, card_row, centered, centered_caption, centered_row, hstack, middle_column,
-    scene, slim_card, text, title, vstack,
+    caption, card, card_row, centered, centered_caption, centered_row, flexible_text, hstack,
+    middle_column, scene, slim_card, text, title, vstack,
 };
 
 /// 當地幾點到幾點算白天（淺色錶面）。
@@ -160,7 +160,7 @@ impl Face<'_> {
                         .into_iter()
                         .map(|city| self.city_row(city, size)),
                 );
-                card(9.0, children)
+                card(8.0, children)
             }
             WidgetSize::Large4x4 => self.dial_large(),
             WidgetSize::XLarge6x4 => self.dial_wide(),
@@ -181,7 +181,7 @@ impl Face<'_> {
         right.push(Self::fact_column(facts));
         let mut children = vec![
             hstack(
-                18.0,
+                16.0,
                 vec![
                     vstack(0.0, vec![self.local_face(168.0)]).with_width(168.0),
                     middle_column(8.0, right).with_flex_share(1.0),
@@ -197,7 +197,7 @@ impl Face<'_> {
             children.push(self.next_week(self.clock.show_lunar));
             children.push(vstack(CARD_GAP_COMPACT_DIP, self.occasions(2)));
         }
-        card(9.0, children)
+        card(if cities.len() >= 3 { 9.0 } else { 6.0 }, children)
     }
 
     /// 一列小錶面：錶面、城市、時差。
@@ -420,7 +420,7 @@ impl Face<'_> {
                 card_row(
                     CARD_GAP_COMPACT_DIP,
                     vec![
-                        vstack(0.0, vec![self.figure(0, 52.0), self.figure(1, 52.0)])
+                        vstack(0.0, vec![self.figure(0, 47.0), self.figure(1, 47.0)])
                             .with_flex_share(1.0),
                         vstack(0.0, side).with_width(36.0),
                     ],
@@ -486,6 +486,7 @@ impl Face<'_> {
             ],
         )];
         let extras = self.figure_extras();
+        let gap = if extras.is_empty() { 9.0 } else { 7.0 };
         if !extras.is_empty() {
             heading.push(hstack(6.0, extras));
         }
@@ -509,7 +510,7 @@ impl Face<'_> {
             16.0,
             vec![
                 vstack(0.0, vec![self.figure(0, 112.0), self.figure(1, 112.0)]).with_width(138.0),
-                middle_column(9.0, right).with_flex_share(1.0),
+                middle_column(gap, right).with_flex_share(1.0),
             ],
         )
     }
@@ -571,6 +572,12 @@ impl Face<'_> {
             self.grid_cities(slots)
         };
         cities.truncate(slots);
+        // 12 小時制的「上午」比數字高：橫條三行的字略縮才放得下
+        let line = if self.clock.use_24h {
+            FONT_BODY_MIN_DIP
+        } else {
+            FONT_SECONDARY_MIN_DIP
+        };
         // 一座城市也沒選：至少還有本地的錶面
         let Some(first) = cities.first() else {
             return self.dial_card();
@@ -594,13 +601,8 @@ impl Face<'_> {
                     middle_column(
                         0.0,
                         vec![
-                            city_name(first),
-                            text(
-                                self.city_time(first),
-                                FONT_BODY_MIN_DIP,
-                                600,
-                                SemanticColor::Primary,
-                            ),
+                            flexible_text(first.label, line, 500, SemanticColor::Primary),
+                            text(self.city_time(first), line, 600, SemanticColor::Primary),
                             caption(self.short_diff(first)),
                         ],
                     )
@@ -621,7 +623,7 @@ impl Face<'_> {
                                         city_name(city),
                                         text(
                                             self.city_time(city),
-                                            if self.clock.use_24h { 17.0 } else { 13.0 },
+                                            if self.clock.use_24h { 17.0 } else { 12.0 },
                                             600,
                                             SemanticColor::Primary,
                                         ),

@@ -640,6 +640,7 @@ mod tests {
                 "系統監測",
                 &["overview", "cpu", "memory", "gpu", "processes"],
             ),
+            ("com.deskkit.controls", "快速控制", &["controls"]),
             (
                 "com.deskkit.io-network",
                 "磁碟與網路",
@@ -663,7 +664,6 @@ mod tests {
                 &["timer", "stopwatch", "pomodoro"],
             ),
             ("com.deskkit.sticky", "便條紙", &["sticky"]),
-            ("com.deskkit.controls", "快速控制", &["controls"]),
             (
                 "com.deskkit.media",
                 "媒體與音效",

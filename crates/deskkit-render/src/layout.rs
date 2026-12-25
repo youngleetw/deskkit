@@ -1792,6 +1792,18 @@ pub struct LayoutIssue {
     pub detail: String,
 }
 
+/// 整張卡片都是同一個點擊範圍（收合的資料夾）：刻意鋪滿，不算吃進內距。
+fn covers_card(prim: &DrawPrimitive, width: f32, height: f32) -> bool {
+    let PrimitiveKind::Button { icon, .. } = &prim.kind else {
+        return false;
+    };
+    crate::icons::button_style(icon.as_deref()).1 == ButtonStyle::Cover
+        && prim.x <= 1.0
+        && prim.y <= 1.0
+        && prim.x + prim.width >= width - 1.0
+        && prim.y + prim.height >= height - 1.0
+}
+
 /// 稽核排版結果：檢查每個原語是否完整落在卡片內、文字是否放得下且互不重疊。
 ///
 /// `measurer` 必須與排版時使用的量測器相同，才能判斷文字的自然寬度是否超過配置寬度。
@@ -1846,7 +1858,8 @@ pub(crate) fn audit_primitives_with_padding(
                     prim.x, prim.y, prim.width, prim.height
                 ),
             });
-        } else if padding_dip > 0.0 && !is_photo(prim) {
+        } else if padding_dip > 0.0 && !is_photo(prim) && !covers_card(prim, width_dip, height_dip)
+        {
             // 更新按鈕的點擊範圍刻意超出內距，圖形本身仍對齊
             let (bleed_x, bleed_y) = match &prim.kind {
                 PrimitiveKind::Button { icon, label, .. }

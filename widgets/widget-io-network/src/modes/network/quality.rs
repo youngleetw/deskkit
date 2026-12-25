@@ -316,7 +316,7 @@ impl Network {
     fn quality_short(&self) -> UiNode {
         // 一秒以上有四位數
         let long = self.link.delay().is_some_and(|ms| ms >= 1_000);
-        let hero = self.delay_hero(if long { 20.0 } else { 26.0 });
+        let hero = self.delay_hero(if long { 18.0 } else { 26.0 });
         slim_card(vec![
             UiNode::Spacer,
             row(
