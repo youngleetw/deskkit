@@ -17,6 +17,7 @@ const WAKE_SPIN: u64 = 1;
 const WAKE_GROW_PAST_LIMIT: u64 = 2;
 const WAKE_GROW_TO_LIMIT: u64 = 3;
 const WAKE_TRAP: u64 = 4;
+const WAKE_HAS_TELEMETRY: u64 = 5;
 const WAKE_OK: u64 = 0;
 
 fn manifest() -> WidgetManifest {
@@ -54,6 +55,23 @@ fn fixture_component_satisfies_the_widget_world() {
     assert_eq!(nodes.len(), 0);
     widget.on_suspend();
     widget.on_resume();
+}
+
+/// 陷阱後重建的實例馬上有重建前的讀數，不會空一拍；隔太久的舊讀數不送。
+#[test]
+fn a_rebuilt_widget_gets_the_recent_telemetry_back() {
+    for (wait_secs, kept) in [(1, true), (10, false)] {
+        let (_host, mut widget) = spawn(SandboxLimits::default());
+        assert!(!widget.on_wakeup(WAKE_HAS_TELEMETRY).expect("wakeup").0);
+        widget
+            .on_telemetry(&deskkit_common::MaskedTelemetryBatch::default())
+            .expect("telemetry");
+        widget.on_wakeup(WAKE_TRAP).expect_err("trap");
+        widget.advance_clock(Duration::from_secs(wait_secs));
+        let fed = widget.on_wakeup(WAKE_HAS_TELEMETRY).expect("rebuilt").0;
+        assert_eq!(fed, kept, "{wait_secs} 秒後");
+        assert_eq!(widget.rebuild_count(), 1);
+    }
 }
 
 #[test]

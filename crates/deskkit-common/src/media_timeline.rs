@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 設定鍵：`位置|當時時間|速度|總長|可否跳轉`，沒有時間軸時為 [`NONE`]。
+/// 設定鍵：`位置|當時時間|速度|總長|可否跳轉|代號|往回跳的次數`，沒有時間軸時為 [`NONE`]。
 pub const STATE_KEY: &str = "media_timeline_state";
 
 /// 目前沒有時間軸（沒有播放器，或不知道總長）。空字串是設定的預設值，不代表任何狀態。
@@ -19,17 +19,71 @@ pub const MAX_LENGTH_MS: u64 = 30 * 24 * 3_600 * 1_000;
 /// 正常速度。
 pub const NORMAL_RATE: u32 = 1_000;
 
-/// 改變播放位置的宿主動作；`?` 之後是從內容開頭算起的毫秒數。
+/// 改變播放位置的宿主動作；`?` 之後是 [`SeekRequest`]。
 pub const SEEK_VERB: &str = "media/seek";
 
-/// 解析 `media/seek?<毫秒>`：只接受十進位數字，而且不超過 [`MAX_LENGTH_MS`]。
+/// 同一段內容的總長最多差這麼多：直播回放的總長會慢慢變長。
+const LENGTH_SLACK_MS: u64 = 2_000;
+
+/// 播放器與曲名的代號。只用來比對是不是同一段內容，不能換回名稱。
 #[must_use]
-pub fn parse_seek(action_path: &str) -> Option<u64> {
-    let digits = action_path.strip_prefix(SEEK_VERB)?.strip_prefix('?')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+pub fn track_token(app: &str, title: &str) -> u64 {
+    // FNV-1a；中間的 0xFF 不會出現在 UTF-8 裡，兩段文字不會混在一起
+    app.bytes()
+        .chain([0xFF])
+        .chain(title.bytes())
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
+
+/// 改變播放位置的要求。附上使用者當時看到的是哪一段內容，換了一首或換了播放器就不執行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeekRequest {
+    /// 從內容開頭算起的毫秒數
+    pub position_ms: u64,
+    /// [`MediaTimeline::track`]
+    pub track: u64,
+    /// [`MediaTimeline::length_ms`]
+    pub length_ms: u64,
+}
+
+impl SeekRequest {
+    /// 宿主動作：`media/seek?<毫秒>&<代號>&<總長毫秒>`。
+    #[must_use]
+    pub fn to_action(&self) -> String {
+        format!(
+            "{SEEK_VERB}?{}&{}&{}",
+            self.position_ms, self.track, self.length_ms
+        )
     }
-    digits.parse().ok().filter(|ms| *ms <= MAX_LENGTH_MS)
+
+    /// 讀回 [`Self::to_action`]：只接受三個十進位數字，總長在 [`MAX_LENGTH_MS`] 以內，位置不超過總長。
+    #[must_use]
+    pub fn parse(action_path: &str) -> Option<Self> {
+        let query = action_path.strip_prefix(SEEK_VERB)?.strip_prefix('?')?;
+        let mut parts = query.split('&');
+        let mut number = || {
+            let digits = parts.next()?;
+            let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+            digits.parse::<u64>().ok().filter(|_| plain)
+        };
+        let (position_ms, track, length_ms) = (number()?, number()?, number()?);
+        let valid = parts.next().is_none()
+            && (1..=MAX_LENGTH_MS).contains(&length_ms)
+            && position_ms <= length_ms;
+        valid.then_some(Self {
+            position_ms,
+            track,
+            length_ms,
+        })
+    }
+
+    /// 現在播放的（代號與總長）是不是要求的那一段。
+    #[must_use]
+    pub const fn is_for(&self, track: u64, length_ms: u64) -> bool {
+        self.track == track && self.length_ms.abs_diff(length_ms) <= LENGTH_SLACK_MS
+    }
 }
 
 /// 一段內容的播放位置。
@@ -45,9 +99,29 @@ pub struct MediaTimeline {
     pub length_ms: u64,
     /// 播放器接受改變播放位置
     pub can_seek: bool,
+    /// 播放器與曲名的代號（[`track_token`]）
+    pub track: u64,
+    /// 播放器回報過幾次往回跳。沒有增加時，位置稍微變小只是推算的誤差
+    pub jumps: u32,
 }
 
 impl MediaTimeline {
+    /// 跳到 `position_ms` 的要求。
+    #[must_use]
+    pub const fn seek_to(&self, position_ms: u64) -> SeekRequest {
+        SeekRequest {
+            position_ms,
+            track: self.track,
+            length_ms: self.length_ms,
+        }
+    }
+
+    /// 是不是同一段內容。
+    #[must_use]
+    pub const fn same_content(&self, other: &Self) -> bool {
+        self.seek_to(0).is_for(other.track, other.length_ms)
+    }
+
     /// `now_ms`（UNIX 毫秒）當時的位置，不超過總長；時間早於 `at_ms` 時不倒退。
     #[must_use]
     pub const fn position_at(&self, now_ms: u64) -> u64 {
@@ -85,12 +159,14 @@ impl MediaTimeline {
     #[must_use]
     pub fn to_wire(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             self.position_ms,
             self.at_ms,
             self.rate_permille,
             self.length_ms,
-            u8::from(self.can_seek)
+            u8::from(self.can_seek),
+            self.track,
+            self.jumps
         )
     }
 
@@ -108,6 +184,8 @@ impl MediaTimeline {
             1 => true,
             _ => return None,
         };
+        let track = number()?;
+        let jumps = u32::try_from(number()?).ok()?;
         let valid = parts.next().is_none()
             && (1..=MAX_LENGTH_MS).contains(&length_ms)
             && position_ms <= length_ms;
@@ -117,6 +195,8 @@ impl MediaTimeline {
             rate_permille,
             length_ms,
             can_seek,
+            track,
+            jumps,
         })
     }
 }
@@ -134,6 +214,8 @@ mod tests {
             rate_permille: NORMAL_RATE,
             length_ms: 243_000,
             can_seek: true,
+            track: 7,
+            jumps: 2,
         }
     }
 
@@ -189,29 +271,58 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_needs_a_plain_number_within_bounds() {
-        assert_eq!(parse_seek("media/seek?0"), Some(0));
-        assert_eq!(parse_seek("media/seek?98000"), Some(98_000));
-        assert_eq!(parse_seek("media/seek?2592000000"), Some(MAX_LENGTH_MS));
+    fn a_seek_needs_plain_numbers_within_bounds() {
+        let seek = SeekRequest {
+            position_ms: 98_000,
+            track: u64::MAX,
+            length_ms: 243_000,
+        };
+        assert_eq!(SeekRequest::parse(&seek.to_action()), Some(seek));
+        assert!(SeekRequest::parse("media/seek?2592000000&7&2592000000").is_some());
         for bad in [
             "media/seek",
             "media/seek?",
-            "media/seek?-1",
-            "media/seek?+1",
-            "media/seek? 1",
-            "media/seek?1 ",
-            "media/seek?1.5",
-            "media/seek?1e3",
-            "media/seek?0x10",
-            "media/seek?１２",
-            "media/seek?1&2",
-            "media/seek?1\n2",
-            "media/seek?2592000001",
-            "media/seek?99999999999999999999999",
-            "media/seeking?1",
-            "media/next?1",
+            "media/seek?98000",
+            "media/seek?98000&7",
+            "media/seek?98000&7&",
+            "media/seek?98000&7&243000&1",
+            "media/seek?-1&7&243000",
+            "media/seek?+1&7&243000",
+            "media/seek? 1&7&243000",
+            "media/seek?1&7&243000 ",
+            "media/seek?1.5&7&243000",
+            "media/seek?1e3&7&243000",
+            "media/seek?0x10&7&243000",
+            "media/seek?１２&7&243000",
+            "media/seek?1\n2&7&243000",
+            "media/seek?1&x&243000",
+            "media/seek?1&99999999999999999999999&243000",
+            "media/seek?0&7&0",
+            "media/seek?243001&7&243000",
+            "media/seek?1&7&2592000001",
+            "media/seeking?1&7&243000",
+            "media/next?1&7&243000",
         ] {
-            assert_eq!(parse_seek(bad), None, "{bad:?}");
+            assert_eq!(SeekRequest::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_seek_is_only_for_the_content_it_was_made_for() {
+        let track = track_token("Player.App", "Midnight City");
+        let seek = SeekRequest {
+            position_ms: 98_000,
+            track,
+            length_ms: 243_000,
+        };
+        assert!(seek.is_for(track, 243_000) && seek.is_for(track, 244_500));
+        assert!(!seek.is_for(track, 180_000), "同名的另一段內容");
+        for (app, title) in [
+            ("Player.App", "Wait"),
+            ("Other.App", "Midnight City"),
+            ("Player.AppMidnight", " City"),
+        ] {
+            assert!(!seek.is_for(track_token(app, title), 243_000), "{app}");
         }
     }
 
@@ -223,14 +334,16 @@ mod tests {
             "",
             NONE,
             "1|2|3|4",
-            "1|2|1000|9000|2",
-            "1|2|1000|9000|1|0",
-            "-1|2|1000|9000|1",
-            "x|2|1000|9000|1",
-            "1|2|1000|0|1",
-            "9001|2|1000|9000|1",
-            "1|2|99999999999|9000|1",
-            "1|2|1000|99999999999999|1",
+            "1|2|1000|9000|1|7",
+            "1|2|1000|9000|2|7|0",
+            "1|2|1000|9000|1|7|0|0",
+            "1|2|1000|9000|1|7|99999999999",
+            "-1|2|1000|9000|1|7|0",
+            "x|2|1000|9000|1|7|0",
+            "1|2|1000|0|1|7|0",
+            "9001|2|1000|9000|1|7|0",
+            "1|2|99999999999|9000|1|7|0",
+            "1|2|1000|99999999999999|1|7|0",
         ] {
             assert_eq!(MediaTimeline::parse(bad), None, "{bad}");
         }

@@ -1239,7 +1239,10 @@ mod tests {
             split_hits(&query_terms(query), &own, looks.to_vec(), |n| n)
         };
         let clocks = ["經典", "世界時鐘", "圓形時鐘"];
-        assert_eq!(split("圓形", &clocks), (vec!["圓形時鐘"], vec!["經典", "世界時鐘"]));
+        assert_eq!(
+            split("圓形", &clocks),
+            (vec!["圓形時鐘"], vec!["經典", "世界時鐘"])
+        );
         // 內容自己的名稱、或沒有搜尋：全部列出，順序不變
         assert_eq!(split("時鐘", &clocks), (clocks.to_vec(), vec![]));
         assert_eq!(split("", &clocks), (clocks.to_vec(), vec![]));

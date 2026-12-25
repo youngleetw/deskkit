@@ -36,6 +36,7 @@ enum PlayerStyle {
 
 /// 媒體正在播放小工具（支援全部七種尺寸；1×2、2×1、2×2 與 2×4 在 `compact`）。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的設定與狀態
 pub struct NowPlayingMode {
     media: Option<MediaSnapshot>,
     /// 播放位置的時間軸；播放器沒有回報總長時為 `None`
@@ -44,6 +45,10 @@ pub struct NowPlayingMode {
     timeline_drawn: Cell<bool>,
     /// 正在拖曳播放位置
     scrub: playhead::Scrub,
+    /// 位置可以往回走：換了一段內容，或播放器回報往回跳
+    may_go_back: bool,
+    /// 卡片正在顯示另一個模式
+    hidden: bool,
     /// 主音量；尚未收到音訊遙測或裝置清單時為 `None`
     volume_pct: Option<u8>,
     muted: bool,
@@ -63,6 +68,8 @@ impl Default for NowPlayingMode {
             timeline: None,
             timeline_drawn: Cell::new(true),
             scrub: playhead::Scrub::default(),
+            may_go_back: false,
+            hidden: false,
             volume_pct: None,
             muted: false,
             style: PlayerStyle::Classic,

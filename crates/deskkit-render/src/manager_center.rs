@@ -2191,9 +2191,9 @@ impl ManagerUiState {
     }
 
     /// 放入一張縮圖結果；被取代的舊縮圖連同 GPU 位圖一併釋放。
-    fn store_thumbnail(&mut self, key: ThumbKey, mut state: ThumbState) {
+    fn store_thumbnail(&mut self, key: &ThumbKey, mut state: ThumbState) {
         // 同鍵重新產生（例如裝置重建）時舊位圖也要換掉
-        self.thumb_bitmaps.remove(&key);
+        self.thumb_bitmaps.remove(key);
         if let ThumbState::Ready(img) = &mut state
             && let Some(image) = img.image.take()
         {
@@ -2204,7 +2204,7 @@ impl ManagerUiState {
         }
         let wants = &self.thumb_wants;
         if !wants.is_empty() {
-            let near = |k: &ThumbKey| *k == key || wants.iter().any(|w| w.key == *k);
+            let near = |k: &ThumbKey| k == key || wants.iter().any(|w| w.key == *k);
             for gone in self.thumbs.trim(gallery::THUMB_MEMORY_LIMIT, near) {
                 self.thumb_bitmaps.remove(&gone);
             }
@@ -7035,7 +7035,7 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
                 if overlay.thumb_fade.is_some() && result.is_ok() {
                     ui.thumb_progress.start_fade(key.clone(), Instant::now());
                 }
-                ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+                ui.store_thumbnail(&key, gallery_runtime::thumb_state_from(result.clone()));
             }
         }
     }
@@ -9563,12 +9563,12 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
         HitId::SidebarView(_) | HitId::ShelfSize(_) | HitId::WidgetInfoToggle(_) => 6.0,
-        HitId::ShelfFold(..) => 8.0,
         HitId::ShelfCategory(_) | HitId::ShelfContent(_) | HitId::ShelfTree(_) => {
             SIDEBAR_PILL_RADIUS
         }
         // 列級開關與導覽頁签：列是寬矩形，按下態是圍繞控制項的小圓角矩形
-        HitId::ConfigBool(_, _)
+        HitId::ShelfFold(..)
+        | HitId::ConfigBool(_, _)
         | HitId::ToggleAutostart
         | HitId::ToggleAutoUpdate
         | HitId::ToggleLocked

@@ -23,6 +23,14 @@ mod card_check;
 mod card_dialogs;
 mod card_drag;
 mod card_menu;
+// 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::float_cmp,
+    clippy::type_complexity,
+    clippy::ptr_arg
+)]
 mod card_replay;
 mod crash_recovery;
 mod desktop_toast;
@@ -7294,10 +7302,10 @@ fn execute_host_actions(
                         // 且所有效能分析小工具都會隨拖曳同步閃動。
                         continue;
                     }
-                    if let Some(position_ms) =
-                        deskkit_common::media_timeline::parse_seek(action_path)
+                    if let Some(request) =
+                        deskkit_common::media_timeline::SeekRequest::parse(action_path)
                     {
-                        send_media_command(MediaControlCommand::Seek { position_ms });
+                        send_media_command(MediaControlCommand::Seek(request));
                         continue;
                     }
                     match action_path.trim() {
@@ -10446,7 +10454,7 @@ fn audit_configs_dir() -> PathBuf {
 /// 回傳會在小工具庫重複出現的數量；寫了 `same_at` 但畫面略有不同的只列出來。
 fn audit_look_alikes(
     pkg: &InstalledWidgetPackage,
-    render: &mut dyn FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
+    render: &mut impl FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
 ) -> Result<usize> {
     use deskkit_common::widget_look;
     let manifest = &pkg.manifest;

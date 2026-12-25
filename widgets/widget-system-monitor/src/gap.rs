@@ -38,6 +38,8 @@ impl<T: Copy> Held<T> {
 pub struct GpuGap {
     adapter: String,
     engines: Vec<(u64, GpuEngineUsage)>,
+    /// 這張顯示卡最多列過幾行
+    rows: usize,
     dedicated: Held<(u64, u64)>,
     shared: Held<(u64, u64)>,
     temperature: Held<f32>,
@@ -60,9 +62,13 @@ impl GpuGap {
                 None => self.engines.push((now_ms, engine.clone())),
             }
         }
-        if self.engines.len() > detail.engines.len() {
+        // 只補回少掉的行數：清單滿了時換一項進來、另一項出去，不是漏讀
+        self.rows = self.rows.max(detail.engines.len());
+        if self.engines.len() > detail.engines.len() && detail.engines.len() < self.rows {
             for (_, held) in &self.engines {
-                if !detail.engines.iter().any(|e| e.kind == held.kind) {
+                if detail.engines.len() < self.rows
+                    && !detail.engines.iter().any(|e| e.kind == held.kind)
+                {
                     detail.engines.push(held.clone());
                 }
             }
@@ -79,5 +85,35 @@ impl GpuGap {
             self.shared.bridge(now_ms, shared).unwrap_or_default();
         let celsius = detail.temperature_c.filter(|c| c.is_finite());
         detail.temperature_c = self.temperature.bridge(now_ms, celsius);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 滿的清單裡換了一種引擎：行數不變；真的少一行才補回。
+    #[test]
+    fn a_full_list_that_changes_members_keeps_its_length() {
+        let detail = |kinds: &[&str]| GpuDetailSnapshot {
+            adapter_name: "GPU".to_string(),
+            engines: kinds
+                .iter()
+                .map(|kind| GpuEngineUsage {
+                    kind: (*kind).to_string(),
+                    utilization_pct: 1.0,
+                })
+                .collect(),
+            ..GpuDetailSnapshot::default()
+        };
+        let mut gap = GpuGap::default();
+        for (beat, kinds) in [["a", "b"], ["a", "c"], ["b", "a"]].iter().enumerate() {
+            let mut now = detail(kinds);
+            gap.bridge(10_000 + beat as u64 * 1_000, &mut now);
+            assert_eq!(now.engines, detail(kinds).engines, "第 {beat} 拍");
+        }
+        let mut short = detail(&["a"]);
+        gap.bridge(13_000, &mut short);
+        assert_eq!(short.engines.len(), 2);
     }
 }

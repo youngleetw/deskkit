@@ -1081,7 +1081,7 @@ impl WindowRuntime<'_, '_> {
             return;
         }
         match self.render_thumbnail(&want, None, true) {
-            ThumbReply::New(state) => self.ui.store_thumbnail(want.key, state),
+            ThumbReply::New(state) => self.ui.store_thumbnail(&want.key, state),
             ThumbReply::Started => {}
             // 還在等讀數：先問其他的，全部問過一輪後再回來；幾次都沒有就等捲到附近時再問
             ThumbReply::Pending | ThumbReply::Unchanged => {
@@ -1188,7 +1188,7 @@ impl WindowRuntime<'_, '_> {
                     refresh.done(want.key.clone(), slot);
                     refresh.dirty_since.get_or_insert(began);
                     refresh.changed.push(want.key.clone());
-                    self.ui.store_thumbnail(want.key, state);
+                    self.ui.store_thumbnail(&want.key, state);
                     let left = total - asked - 1;
                     if left > 0 {
                         // 下一張等一下再做，中間讓出畫格
@@ -1271,7 +1271,7 @@ impl WindowRuntime<'_, '_> {
                         .refresh
                         .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
                     changed.push(want.key.clone());
-                    self.store_new_thumbnail(want.key, state);
+                    self.store_new_thumbnail(&want.key, state);
                     produced += 1;
                 }
                 ThumbReply::Started => {
@@ -1297,11 +1297,11 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 放入剛產生的縮圖：原本只顯示骨架（沒有舊縮圖暫代）時淡入。
-    fn store_new_thumbnail(&mut self, key: super::ThumbKey, state: ThumbState) {
+    fn store_new_thumbnail(&mut self, key: &super::ThumbKey, state: ThumbState) {
         let now = Instant::now();
         if matches!(state, ThumbState::Ready(_)) {
             self.thumb_clock.thumbnail_ready_at(now);
-            if matches!(self.ui.thumbs.lookup(&key), ThumbLookup::Missing) {
+            if matches!(self.ui.thumbs.lookup(key), ThumbLookup::Missing) {
                 self.ui.thumb_progress.start_fade(key.clone(), now);
                 self.ui.animating = true;
             }
@@ -1813,7 +1813,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 assert!(!old.is_empty() && !rt.poll_backdrop());
                 for key in old.clone() {
                     rt.ui
-                        .store_thumbnail(key, ThumbState::Failed("測試".to_string()));
+                        .store_thumbnail(&key, ThumbState::Failed("測試".to_string()));
                 }
                 assert!(!rt.ui.thumbnails_outstanding());
                 signature.set(8);
