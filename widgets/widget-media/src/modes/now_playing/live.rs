@@ -76,7 +76,7 @@ impl NowPlayingMode {
             vec![
                 picture,
                 UiNode::Spacer,
-                self.title_block(52.0, &[FONT_SECONDARY_MIN_DIP, 11.0], 2, true),
+                self.title_block(52.0, &[FONT_SECONDARY_MIN_DIP], 2, true),
                 UiNode::Spacer,
                 self.play_key(52.0, 32.0),
             ],
@@ -287,7 +287,7 @@ impl NowPlayingMode {
                 vec![
                     Self::bars(8, 52, 56),
                     UiNode::Spacer,
-                    self.title_block(52.0, &[FONT_SECONDARY_MIN_DIP, 11.0], 2, true),
+                    self.title_block(52.0, &[FONT_SECONDARY_MIN_DIP], 2, true),
                     UiNode::Spacer,
                     self.play_key(52.0, 32.0),
                 ],

@@ -378,7 +378,7 @@ impl LauncherWidget {
             WidgetSize::Small2x2 => vec![
                 open_head(self.folder_name()),
                 space(4.0),
-                self.paged_grid(9, 3, 28, 3.0, false),
+                self.paged_grid(9, 3, 26, 3.0, false),
             ],
             WidgetSize::Medium4x2 => vec![
                 open_head(self.folder_name()),

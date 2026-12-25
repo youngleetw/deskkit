@@ -231,6 +231,10 @@ impl Board {
 }
 
 fn unescape(text: &str) -> String {
+    // 大多沒有換行也沒有反斜線
+    if !text.contains('\\') {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

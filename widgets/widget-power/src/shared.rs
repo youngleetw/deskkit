@@ -529,11 +529,8 @@ impl PowerData {
     pub fn parts_row(&self, dev: &Device) -> Option<UiNode> {
         let parts = dev.parts?;
         let cell = |part: &Part| {
-            let mut value = vec![number(
-                part.text(),
-                FONT_BODY_MIN_DIP,
-                self.part_color(dev, part),
-            )];
+            let color = self.part_color(dev, part);
+            let mut value = vec![part_number(part, FONT_BODY_MIN_DIP, color)];
             if part.charging {
                 value.push(bolt(FONT_SECONDARY_MIN_DIP));
             }

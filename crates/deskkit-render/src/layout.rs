@@ -669,6 +669,17 @@ impl LayoutEngine {
 
         let mut primitives = Vec::with_capacity(nodes.len());
         collect_primitives(&self.tree, root_id, 0.0, 0.0, &mut primitives)?;
+        // 蓋住整張卡片的點擊範圍（啟動器的資料夾）比內容多出的邊距不超出卡片
+        for prim in primitives.iter_mut().filter(|p| {
+            matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+                if crate::icons::button_style(icon.as_deref()).1 == ButtonStyle::Cover)
+        }) {
+            let right = (prim.x + prim.width).min(width_dip);
+            let bottom = (prim.y + prim.height).min(height_dip);
+            (prim.x, prim.y) = (prim.x.max(0.0), prim.y.max(0.0));
+            prim.width = (right - prim.x).max(0.0);
+            prim.height = (bottom - prim.y).max(0.0);
+        }
         Ok(primitives)
     }
 
