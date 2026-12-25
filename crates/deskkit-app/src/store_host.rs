@@ -8,10 +8,7 @@
 //! - 網路與檔案工作都在背景執行緒；UI 執行緒只在 [`StoreHost::poll`] 收結果。
 
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "管理中心的社群區塊接上之前還沒有呼叫端")
-)]
+#![allow(dead_code, reason = "管理中心的社群區塊接上之前還沒有呼叫端")]
 
 mod files;
 

@@ -131,7 +131,8 @@ default_size = "small_2x2"
 category = "life"
 
 [refresh]
-mode = "telemetry_push"
+mode = "on_wakeup"
+preferred_interval_ms = 60000
 
 [permissions]
 {extra}

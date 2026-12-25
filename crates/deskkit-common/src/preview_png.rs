@@ -195,7 +195,7 @@ pub(crate) mod testing {
         out.extend(kind);
         out.extend(data);
         let mut hasher = crc32fast::Hasher::new();
-        hasher.update(kind);
+        hasher.update(&kind);
         hasher.update(data);
         out.extend(hasher.finalize().to_be_bytes());
     }
