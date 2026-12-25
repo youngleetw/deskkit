@@ -167,6 +167,7 @@ pub const MODE_SPLITS: &[ModeSplit] = &[ModeSplit {
         "notes_raw",
         "todo_state",
         "todo_account_state",
+        crate::todo_wire::EDITS_KEY,
     ],
 }];
 

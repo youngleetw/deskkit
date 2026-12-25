@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use anyhow::Result;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::serialize_config_kv;
+use deskkit_common::refresh::{Outcome, RESULT_KEY};
 use deskkit_common::{
     BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice,
     DiskVolumeSnapshot, MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch,
@@ -74,6 +75,8 @@ pub struct AuditSample {
     pub now_ms: u64,
     /// 與一般示意資料的差別
     pub varies: Varies,
+    /// 最後一步之後不再喚醒：「立即更新」以真正的時間計時，示意時間會讓它立刻逾時
+    pub ends_on_step: bool,
 }
 
 impl AuditSample {
@@ -87,6 +90,7 @@ impl AuditSample {
             steps: Vec::new(),
             now_ms: DEMO_NOW_MS,
             varies: Varies::Data,
+            ends_on_step: false,
         }
     }
 
@@ -220,7 +224,9 @@ impl AuditSample {
                 }
             }
         }
-        sandbox.on_wakeup(self.now_ms)?;
+        if !self.ends_on_step {
+            sandbox.on_wakeup(self.now_ms)?;
+        }
         Ok(())
     }
 }
@@ -1346,7 +1352,71 @@ fn focus() -> Vec<AuditSample> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        cloud_edit("cloud-editing", ""),
+        cloud_edit("cloud-saving", "p~0~td~回覆會議邀請並附上議程~20261211"),
+        cloud_edit("cloud-saved", "s~0~d~回覆會議邀請~20261211"),
+        cloud_edit("cloud-failed", "f~0~td~回覆會議邀請並附上議程~20261211"),
+        cloud_edit(
+            "cloud-conflict",
+            "c~0~td~回覆會議邀請並附上議程與上次的會議紀錄~20261211~婉拒會議邀請並請同事代為出席說明~20261214",
+        ),
+        cloud_edit("cloud-gone", "g~0~t~回覆會議邀請並附上議程~20261209"),
+        cloud_edit("cloud-refused", "x~0~t~回覆會議邀請並附上議程~20261209"),
+        cloud_edit("cloud-held", "h~0~d~回覆會議邀請~20261211"),
+        cloud_edit("cloud-date-refused", "r~0~d~回覆會議邀請~20261211"),
+        cloud_list("cloud-idle"),
+        cloud_refresh("cloud-refreshing", None),
+        cloud_refresh("cloud-refreshed", Some(Outcome::Done)),
+        cloud_refresh("cloud-refresh-failed", Some(Outcome::Failed)),
+        cloud_refresh("cloud-refresh-too-soon", Some(Outcome::Done))
+            .step(Step::Action("sync_todo")),
+        cloud_list("cloud-repeating").step(Step::Action("open:2")),
+        cloud_list("icloud-read-only").step(Step::Action("open:3")),
+        cloud_list("cloud-edits-listed").push(format!(
+            "{}\ntodo_edits_state=v1;e=g~l|a~f~0~t~回覆會議邀請並附上議程~20261209;\
+             e=m~l|b~p~0~t~每週澆花與施肥~20261212",
+            cloud_lines()
+        )),
     ]
+}
+
+/// 按了「立即更新」；`outcome` 為宿主送回的結果，沒有時還在更新。
+fn cloud_refresh(name: &'static str, outcome: Option<Outcome>) -> AuditSample {
+    let mut sample = cloud_list(name)
+        .step(Step::Wakeup(DEMO_NOW_MS))
+        .step(Step::Action("sync_todo"));
+    sample.ends_on_step = true;
+    match outcome {
+        Some(outcome) => sample.push(format!("{RESULT_KEY}={}", outcome.to_wire(1))),
+        None => sample,
+    }
+}
+
+/// 三個帳號的待辦各一項，Microsoft 的那項會重複。
+fn cloud_lines() -> String {
+    format!(
+        "[ ] 整理照片\n\
+         todo_account_state=v1;g=connected;m=connected;a=connected\n\
+         todo_state=v1;st=ok;at={};t=g~l|a~0~回覆會議邀請~20261209;t=m~l|b~0~每週澆花~20261212;\
+         t=a~l|c~0~繳停車費~20261215;r=m~l|b",
+        DEMO_NOW_MS / 1_000
+    )
+}
+
+fn cloud_list(name: &'static str) -> AuditSample {
+    AuditSample::new(name, &[]).push(cloud_lines())
+}
+
+/// 正在編輯一項 Google 待辦；`edit` 為還沒存回帳號的修改。
+fn cloud_edit(name: &'static str, edit: &str) -> AuditSample {
+    let wire = if edit.is_empty() {
+        cloud_lines()
+    } else {
+        format!("{}\ntodo_edits_state=v1;e=g~l|a~{edit}", cloud_lines())
+    };
+    AuditSample::new(name, &[])
+        .push(wire)
+        .step(Step::Action("open:1"))
 }
 
 /// 逾期、今天、之後與沒有到期日的項目，以及一項雲端待辦。

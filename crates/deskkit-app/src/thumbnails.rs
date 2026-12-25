@@ -575,7 +575,9 @@ fn feed_demo(
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
-    if instance.empty && lacks_data(pkg.id(), &instance.config, true) {
+    // 一般示意資料沒有啟動器的項目：與實機的小工具庫一樣改用示意項目，才看得出圖示與清單的差別
+    let bare_launcher = pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID;
+    if (instance.empty || bare_launcher) && lacks_data(pkg.id(), &instance.config, instance.empty) {
         let mode = instance
             .config
             .get(MODE_CONFIG_KEY)

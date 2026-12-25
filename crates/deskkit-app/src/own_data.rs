@@ -84,26 +84,9 @@ fn extra_of(id: &str) -> Option<&'static Extra> {
     EXTRAS.iter().find(|extra| extra.package == id)
 }
 
-/// 待辦還沒寫回帳號的修改。這個版本的待辦不會把修改寫回帳號，所以沒有內容；
-/// 寫回功能併入後改用 `deskkit_connect::accounts` 的同名函式（形式相同）。
 #[cfg(not(test))]
-mod todo_edits {
-    use std::path::Path;
-
-    pub const fn pause_todo_edits(_package: &str, _data_dir: &Path, _paused: bool) {}
-
-    #[allow(clippy::unnecessary_wraps)] // 與寫回功能的形式相同
-    pub const fn discard_unsaved_todo_edits(
-        _package: &str,
-        _data_dir: &Path,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub const fn has_unsaved_todo_edits(_package: &str, _data_dir: &Path) -> bool {
-        false
-    }
-}
+use deskkit_connect::accounts as todo_edits;
+// 測試同樣呼叫真正的函式，只多記下目前是否暫停
 #[cfg(test)]
 use tests::todo_edits;
 

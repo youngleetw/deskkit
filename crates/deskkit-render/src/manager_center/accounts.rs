@@ -62,6 +62,8 @@ pub struct ManagerAccountStatus {
     pub state: ManagerAccountState,
     /// 等待瀏覽器時要使用者到網頁輸入或核對的代碼（只顯示與複製）
     pub code: Option<DeviceCode>,
+    /// 還沒存回帳號的修改有幾項：登出會捨棄它們
+    pub unsaved: usize,
 }
 
 /// 一個實例可以登入的服務。
@@ -720,10 +722,18 @@ fn build_confirm(
             } else {
                 format!("要中斷「{}」的連結嗎？", service.name)
             };
-            let body = format!(
+            let mut body = format!(
                 "這會刪除這台電腦上保存的登入資料，桌面上所有「{}」卡片都會受影響。",
                 entry.manifest.widget.name
             );
+            let unsaved = view
+                .statuses
+                .iter()
+                .find(|s| s.package == group.package && s.service == *id)
+                .map_or(0, |s| s.unsaved);
+            if unsaved > 0 {
+                body = format!("有 {unsaved} 項修改還沒存到這個帳號，會一起捨棄。{body}");
+            }
             (ask, body, service.sign_out)
         }
         AccountRow::Feed(i) => {

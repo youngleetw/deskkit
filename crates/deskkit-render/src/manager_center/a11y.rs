@@ -586,12 +586,17 @@ fn gallery_block(w: usize, mode: Option<&str>, name: &str) -> Container {
     }
 }
 
-/// 樣子的朗讀名稱：「時鐘，指針」；沒有樣式可選時只有內容名稱。
-fn look_name(ui: &ManagerUiState, w: usize, look: &WidgetLook) -> Option<(String, String)> {
+/// 樣子的朗讀名稱：「時鐘，指針」；這個尺寸只有一種樣子時只有內容名稱。
+fn look_name(
+    ui: &ManagerUiState,
+    w: usize,
+    look: &WidgetLook,
+    size: WidgetSize,
+) -> Option<(String, String)> {
     let entry = ui.widgets.get(w)?;
     let mode = look.mode.as_deref();
     let content = super::instances::content_name(&entry.manifest, mode);
-    let style = gallery::shelf_looks(&entry.manifest, mode, None)
+    let style = gallery::shelf_looks(&entry.manifest, mode, Some(size))
         .into_iter()
         .find(|(known, _)| known == look)
         .map(|(_, name)| name)
@@ -606,7 +611,7 @@ fn look_name(ui: &ManagerUiState, w: usize, look: &WidgetLook) -> Option<(String
 /// 展示架的列、卡片、「加入」與尺寸選擇。
 fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let card = |w: usize, look: &WidgetLook, size: WidgetSize| {
-        let (content, full) = look_name(ui, w, look)?;
+        let (content, full) = look_name(ui, w, look, size)?;
         let placed = gallery_paint::placed_sizes(ui, w, size, look);
         let help = match placed.iter().filter(|s| **s == size).count() {
             0 => String::new(),

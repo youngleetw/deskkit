@@ -14,7 +14,7 @@ pub const PACKAGE_ID: &str = "com.deskkit.focus";
 ///
 /// `mode`、`display_style`、`phase`、`work_minutes` 是番茄鐘搬走前的設定：升級後的設定檔裡可能還有，
 /// 不列在這裡就會變成一則待辦。
-const CONFIG_KEYS: [&str; 13] = [
+const CONFIG_KEYS: [&str; 15] = [
     "mode",
     "display_style",
     "todo_layout",
@@ -27,7 +27,9 @@ const CONFIG_KEYS: [&str; 13] = [
     "apple_app_password",
     "todo_state",
     "todo_account_state",
+    deskkit_sdk::todo_wire::EDITS_KEY,
     HOST_TZ_CONFIG_KEY,
+    deskkit_sdk::refresh::RESULT_KEY,
 ];
 /// 待辦內容在宿主設定中的鍵。
 const NOTES_KEY: &str = "notes_raw";

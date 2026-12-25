@@ -164,6 +164,8 @@ pub(crate) struct ThemePalette {
     pub place: Option<AccentPlace>,
     /// 小圓鈕等浮起元件底下的影子顏色（不透明度由各元件決定）
     pub shade: ColorRgba,
+    /// 高對比時畫在強調色色塊上的文字與圖示（系統的選取文字色）；其他主題為 `None`，見 [`Self::solid_ink`]
+    pub on_accent: Option<ColorRgba>,
 }
 
 impl ThemePalette {
@@ -214,6 +216,7 @@ impl ThemePalette {
                 status: None,
                 place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                on_accent: None,
             },
             ThemeMode::Dark => Self {
                 // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
@@ -251,6 +254,7 @@ impl ThemePalette {
                 status: None,
                 place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                on_accent: None,
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -288,6 +292,7 @@ impl ThemePalette {
                     status: None,
                     place: None,
                     shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                    on_accent: None,
                 }
             }
             // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
@@ -340,6 +345,7 @@ impl ThemePalette {
             status: None,
             place: None,
             shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            on_accent: Some(sys.highlight_text),
         }
     }
 
@@ -360,6 +366,20 @@ impl ThemePalette {
             SemanticColor::Hue(hue) => self.hues[hue as usize],
             SemanticColor::Water => self.water,
         }
+    }
+
+    /// 高對比時，畫在 `fill` 色塊上的文字與圖示顏色；其他主題為 `None`（用白色）。
+    ///
+    /// Windows 只替選取色定義了成對的文字色；警戒色與前景色保證在視窗底色上看得清楚，因此反過來用底色。
+    pub(crate) fn solid_ink(self, fill: SemanticColor) -> Option<ColorRgba> {
+        self.on_accent.map(|ink| match fill {
+            SemanticColor::Primary
+            | SemanticColor::Secondary
+            | SemanticColor::Tertiary
+            | SemanticColor::Warning
+            | SemanticColor::Danger => self.surface_bg_fallback,
+            _ => ink,
+        })
     }
 
     /// 通透卡片上這個顏色的文字怎麼畫；其他卡片與顏色為 `None`。
@@ -862,6 +882,20 @@ pub fn verify_high_contrast_palettes() -> Vec<String> {
                 "{name} 邊框／進度條軌道對比度不足：{border_cr:.2}:1 (< 3.0:1)"
             ));
         }
+        for (what, fill) in [
+            ("強調色", SemanticColor::Accent),
+            ("警戒色", SemanticColor::Warning),
+            ("今日圓點／危險色", SemanticColor::Danger),
+            ("前景色", SemanticColor::Primary),
+        ] {
+            let ink = pal.solid_ink(fill).unwrap_or(pal.text_primary);
+            let ink_cr = wcag_contrast_ratio(ink, pal.resolve_semantic(fill));
+            if ink_cr < 4.5 {
+                issues.push(format!(
+                    "{name} {what}色塊上的文字對比度不足：{ink_cr:.2}:1 (< 4.5:1)"
+                ));
+            }
+        }
     }
     issues
 }
@@ -882,6 +916,11 @@ mod tests {
         assert_eq!(card.button_border, white.button_text);
         assert_eq!(card.accent, white.highlight);
         assert_eq!(card.danger, white.hot_light);
+        assert_eq!(
+            card.solid_ink(SemanticColor::Accent),
+            Some(white.highlight_text)
+        );
+        assert_eq!(card.solid_ink(SemanticColor::Danger), Some(white.window));
         // 使用者自訂的配色（例如深藍底、米色字）也直接套用
         let custom = HighContrastPalette {
             window: ColorRgba::new(0.0, 0.0, 0.3, 1.0),

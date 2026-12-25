@@ -8,16 +8,19 @@ const FOCUS: &str = "com.deskkit.focus";
 const LAUNCHER: &str = "com.deskkit.launcher";
 const HOME: &str = "com.deskkit.home";
 
-const EDITS: &str = "secrets/todo-edits-google--focus.bin";
+const EDITS: &str = "secrets/todo-edits-google--com_ddeskkit_dfocus.bin";
+const MORE_EDITS: &str = "secrets/todo-edits-microsoft--com_ddeskkit_dfocus.bin";
 
-/// 代替帳號端的待送修改：一個檔案，加上暫停中的資料夾。
+/// 真正的帳號函式，另外記下哪個資料夾暫停中。
 pub(super) mod todo_edits {
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
+    use deskkit_connect::accounts;
+
     thread_local!(static PAUSED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) });
 
-    pub fn pause_todo_edits(_package: &str, data_dir: &Path, paused: bool) {
+    fn record(data_dir: &Path, paused: bool) {
         PAUSED.with_borrow_mut(|list| {
             list.retain(|dir| dir != data_dir);
             if paused {
@@ -26,30 +29,30 @@ pub(super) mod todo_edits {
         });
     }
 
+    pub fn pause_todo_edits(package: &str, data_dir: &Path, paused: bool) {
+        accounts::pause_todo_edits(package, data_dir, paused);
+        record(data_dir, paused);
+    }
+
     pub fn discard_unsaved_todo_edits(package: &str, data_dir: &Path) -> Result<(), String> {
-        // 與帳號端一致：刪不掉時不改變暫停
-        let file = data_dir.join(super::EDITS);
-        let _ = std::fs::remove_file(&file);
-        if file.exists() {
-            return Err("in use".to_string());
-        }
-        pause_todo_edits(package, data_dir, false);
+        accounts::discard_unsaved_todo_edits(package, data_dir)?;
+        record(data_dir, false);
         Ok(())
     }
 
-    pub fn has_unsaved_todo_edits(_package: &str, data_dir: &Path) -> bool {
-        data_dir.join(super::EDITS).exists()
+    pub fn has_unsaved_todo_edits(package: &str, data_dir: &Path) -> bool {
+        accounts::has_unsaved_todo_edits(package, data_dir)
     }
 
     /// 同步現在會不會送出東西。
     pub fn would_send(data_dir: &Path) -> bool {
-        has_unsaved_todo_edits("", data_dir)
+        has_unsaved_todo_edits(super::FOCUS, data_dir)
             && PAUSED.with_borrow(|list| !list.iter().any(|dir| dir == data_dir))
     }
 
     /// 如同重新啟動：暫停只在記憶體。
-    pub fn restart() {
-        PAUSED.with_borrow_mut(Vec::clear);
+    pub fn restart(data_dir: &Path) {
+        pause_todo_edits(super::FOCUS, data_dir, false);
     }
 }
 
@@ -282,10 +285,13 @@ fn unsent_edits_wait_for_the_undo_window() {
     // 復原：留著，恢復送出
     keep(&disk.data, FOCUS).expect("keep");
     assert!(todo_edits::would_send(&disk.data));
-    // 時限過了：刪除修改，登入留著
+    // 時限過了：兩個帳號的修改與備份裡的副本都刪除，登入留著
+    disk.write(MORE_EDITS, "edit");
+    disk.write(&format!("backups/b/{EDITS}"), "edit");
     note_removed(&disk.data, FOCUS);
     assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Done);
-    assert!(!disk.has(EDITS) && disk.has("secrets/calendar-google-tasks.bin"));
+    assert_eq!(disk.mentions("edit"), Vec::<PathBuf>::new());
+    assert!(disk.has("secrets/calendar-google-tasks.bin"));
 }
 
 #[test]
@@ -295,31 +301,41 @@ fn after_a_crash_unsent_edits_of_a_removed_widget_are_never_sent() {
     // 更新還沒收尾時自己的資料要之後再刪，但修改馬上刪除
     disk.write("updates/data-snapshot/layout.json", "{}");
     note_removed(&disk.data, FOCUS);
-    todo_edits::restart();
+    todo_edits::restart(&disk.data);
     assert_eq!(resume(&disk.data, &|id| id == FOCUS), Vec::<String>::new());
     assert!(!disk.has(EDITS) && !todo_edits::would_send(&disk.data));
     // 已經復原、但紀錄沒改掉就當機：版面記為已安裝，修改照常送出
     disk.write(EDITS, "edit");
     note_removed(&disk.data, FOCUS);
-    todo_edits::restart();
+    todo_edits::restart(&disk.data);
     assert_eq!(resume(&disk.data, &|_| false), Vec::<String>::new());
     assert!(todo_edits::would_send(&disk.data));
 }
 
 #[test]
 fn edits_that_cannot_be_deleted_are_reported_and_tried_again() {
+    use std::os::windows::fs::OpenOptionsExt;
     let disk = Disk::new("unsent-busy");
-    // 資料夾佔住檔名：刪不掉
-    disk.write(&format!("{EDITS}/x"), "edit");
+    disk.write(EDITS, "edit");
+    // 別的程式獨佔這個檔案
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(disk.data.join(EDITS))
+        .expect("hold");
+    assert!(has_unsent(&disk.data, FOCUS), "讀不到也要說");
     note_removed(&disk.data, FOCUS);
     assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Failed);
     assert!(!ready_to_reinstall(&disk.data, FOCUS), "刪不掉就先不安裝");
     // 重新啟動後暫停不見了；還是刪不掉時要重新暫停，不能送出
-    todo_edits::restart();
+    todo_edits::restart(&disk.data);
     assert!(todo_edits::would_send(&disk.data));
     assert_eq!(resume(&disk.data, &|_| true), [FOCUS]);
     assert!(!todo_edits::would_send(&disk.data));
-    fs::remove_dir_all(disk.data.join(EDITS)).expect("free");
+    drop(held);
+    assert!(ready_to_reinstall(&disk.data, FOCUS));
+    assert!(!disk.has(EDITS));
+    note_removed(&disk.data, FOCUS);
     assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
     assert!(!disk.has(PENDING_FILE));
 }

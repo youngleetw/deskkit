@@ -34,6 +34,8 @@ pub const SENSITIVE_LOG_MARKERS: &[&str] = &[
     "client_id",
     "notes_raw",
     "notes/save",
+    "todo/edit",
+    "todo_edits_state",
 ];
 
 /// 取代被遮蔽日誌行的文字。

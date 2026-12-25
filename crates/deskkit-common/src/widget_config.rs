@@ -34,6 +34,14 @@ pub const CONFIG_END_MARKER: &str = "# deskkit-config-end";
 /// 機密設定值經 Windows DPAPI 加密落地後的版本前綴（`FP-26`）。
 pub const DPAPI_VALUE_PREFIX: &str = "dpapi:v1:";
 
+/// 只在執行期間交給小工具的宿主狀態：不寫入設定檔，也不匯出到版面檔。
+///
+/// 還沒存回帳號的待辦修改由連結層自己加密保存。
+#[must_use]
+pub fn is_session_only_key(key: &str) -> bool {
+    key == crate::todo_wire::EDITS_KEY
+}
+
 /// 判斷設定鍵是否屬於敏感機密（密鑰、權杖、密碼、私人訂閱網址與 Cookie），全庫唯一真相來源。
 ///
 /// 管理中心設定頁會對這些鍵遮罩顯示，宿主寫入 `configs/<widget-id>.toml` 時以 DPAPI 加密落地。
@@ -555,11 +563,12 @@ fn encrypt_values_for_disk(
     existing_raw: &BTreeMap<String, String>,
     cipher: Option<&dyn ConfigSecretCipher>,
 ) -> Result<BTreeMap<String, String>, PackageError> {
+    let stored = incoming.iter().filter(|(key, _)| !is_session_only_key(key));
     let Some(cipher) = cipher else {
-        return Ok(incoming.clone());
+        return Ok(stored.map(|(k, v)| (k.clone(), v.clone())).collect());
     };
     let mut out = BTreeMap::new();
-    for (key, plain) in incoming {
+    for (key, plain) in stored {
         // 解密失敗（例如設定檔被複製到其他使用者或電腦）時載入值為空：保留原密文，不以空值覆蓋
         if is_sensitive_config_key(key) && plain.trim().is_empty() {
             if let Some(prev_raw) = existing_raw.get(key) {
@@ -1739,5 +1748,16 @@ card_only = true
             checked += 1;
         }
         assert!(checked > 0, "no manifests under {}", widgets.display());
+    }
+
+    #[test]
+    fn unsaved_todo_edits_never_reach_the_config_file() {
+        let values = BTreeMap::from([
+            (crate::todo_wire::EDITS_KEY.to_string(), "祕密".to_string()),
+            ("todo_layout".to_string(), "grid".to_string()),
+        ]);
+        let bytes = render_widget_config_with_cipher(None, &values, None).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("grid") && !text.contains("祕密"), "{text}");
     }
 }
