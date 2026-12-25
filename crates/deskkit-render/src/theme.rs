@@ -184,6 +184,26 @@ impl ThemePalette {
         }
     }
 
+    /// 透明卡片上強調色的底與上面的字：整張卡片同一種藍，不隨每一塊後方的桌布變；
+    /// 白字不夠清楚的顏色稍微加深。
+    pub(crate) fn accent_fill(self) -> Self {
+        /// 次要文字是半透明的白，留一點餘裕
+        const LEAST: f32 = 5.0;
+        let mut out = self.on_accent();
+        if out.high_contrast || out.text_primary.r < 0.5 {
+            return out;
+        }
+        for _ in 0..40 {
+            if contrast_of(1.0, relative_luminance(out.accent)) >= LEAST {
+                break;
+            }
+            for part in [&mut out.accent.r, &mut out.accent.g, &mut out.accent.b] {
+                *part *= 0.97;
+            }
+        }
+        out
+    }
+
     /// 便條紙上的配色：不管主題，一律是深色字；次要文字比一般淺色卡片濃，在有顏色的紙上才看得清楚。
     pub(crate) fn on_paper(dark_theme: bool) -> Self {
         let light = Self::for_mode(ThemeMode::Light);

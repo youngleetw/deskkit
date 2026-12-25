@@ -205,6 +205,16 @@ fn is_scene(p: &DrawPrimitive) -> bool {
         if crate::scene_art::parse(asset_id).is_some())
 }
 
+/// 強調色的底，以及上面的文字與圖示：看那塊底，不看卡片後方的桌布。
+fn on_fill(fills: &[Box4], p: &DrawPrimitive) -> bool {
+    !fills.is_empty()
+        && matches!(
+            p.kind,
+            PrimitiveKind::Text { .. } | PrimitiveKind::Image { .. }
+        )
+        && crate::panel::is_on(fills, p)
+}
+
 fn is_text(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Text { content, .. } if !matches!(content.as_str(), "[bar]" | "[col]"))
 }
@@ -283,7 +293,9 @@ fn fingerprint(primitives: &[DrawPrimitive]) -> u64 {
     let mut put = |v: u32| {
         hash = (hash ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3);
     };
+    let fills = crate::panel::accent_areas(primitives);
     for p in primitives {
+        put(u32::from(on_fill(&fills, p)));
         for v in inked(p).into_iter().chain(edges(p)) {
             put(v.to_bits());
         }
@@ -386,8 +398,9 @@ fn decide(
     };
 
     // 每個原語一項，圓環下方的標籤接在後面；點擊範圍平時不畫東西，不參與選色
+    let fills = crate::panel::accent_areas(primitives);
     let drawn: Vec<usize> = (0..primitives.len())
-        .filter(|&at| !is_cover(&primitives[at]))
+        .filter(|&at| !is_cover(&primitives[at]) && !on_fill(&fills, &primitives[at]))
         .collect();
     let mut items: Vec<(Box4, bool)> = drawn
         .iter()
@@ -622,6 +635,15 @@ fn decide(
     for (item, &at) in drawn.iter().enumerate() {
         let end = drawn.get(item + 1).copied().unwrap_or(primitives.len());
         by_primitive[at..end].fill(of[item]);
+    }
+    if !fills.is_empty() {
+        let fill = look.toned.accent_fill();
+        for (slot, p) in by_primitive.iter_mut().zip(primitives) {
+            if on_fill(&fills, p) {
+                *slot = looks.len();
+            }
+        }
+        looks.push((fill.apply_sonoma_fade(packet.sonoma_fade), false));
     }
     let looks = BlockLooks {
         of: by_primitive,
@@ -891,6 +913,60 @@ mod tests {
         });
         assert_eq!(quiet_type(&palette, "六", 500, false), (400, false));
         assert_eq!(quiet_type(&palette, "09:00", 500, false), (400, true));
+    }
+
+    /// 開啟的磚：底色整張卡片一樣，上面的圖示與文字也是同一種白，不管後方的桌布。
+    #[test]
+    fn everything_on_an_accent_tile_shares_one_ink() {
+        let tile = |x: f32| {
+            let image = |asset_id: &str, area: Box4| DrawPrimitive {
+                x: area[0],
+                y: area[1],
+                width: area[2],
+                height: area[3],
+                kind: PrimitiveKind::Image {
+                    asset_id: asset_id.to_owned(),
+                    corner_radius: 8.0,
+                },
+            };
+            let text = |y: f32, color: SemanticColor| DrawPrimitive {
+                x: x + 8.0,
+                y,
+                width: 50.0,
+                height: 16.0,
+                kind: PrimitiveKind::Text {
+                    content: "開啟".to_owned(),
+                    size: 12.0,
+                    weight: 500,
+                    color,
+                    tabular_nums: false,
+                    ellipsis: false,
+                },
+            };
+            [
+                image("panel:accent:solid", [x, 10.0, 80.0, 70.0]),
+                image("icon:wifi:primary:plain@18", [x + 8.0, 18.0, 18.0, 18.0]),
+                text(42.0, SemanticColor::Primary),
+                text(58.0, SemanticColor::Secondary),
+            ]
+        };
+        let primitives: Vec<_> = tile(10.0).into_iter().chain(tile(100.0)).collect();
+        let empty = UiNode::text("", 12.0, false);
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            let mut packet = RenderPacket::from_tree(200.0, 100.0, 1.0, theme, (0, 0), &empty);
+            packet.tone.glass_pct = 0;
+            let look = super::super::card_palette(&packet, None, None);
+            let mut held = InkMemory::default();
+            let looks = block_looks(&packet, None, &look, &primitives, &mut held).expect("clear");
+            let first = looks.palette(0).expect("tile").0;
+            assert!(first.text_primary.r > 0.99);
+            for at in 0..primitives.len() {
+                let (own, dark) = looks.palette(at).expect("palette");
+                assert_eq!((own.accent, *dark), (first.accent, false));
+            }
+            let behind = crate::theme::relative_luminance(first.accent);
+            assert!(crate::theme::contrast_of(1.0, behind) >= 4.5);
+        }
     }
 
     /// 桌布、位置與排版都沒變時沿用同一份結果；任何一項改變才重算。
