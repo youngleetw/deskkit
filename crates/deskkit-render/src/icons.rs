@@ -89,6 +89,18 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     ((!base.is_empty()).then_some(base), style)
 }
 
+/// 卡片裡的一格底板（`panel:cover`／`panel_off:cover`）：與 `:cover` 一樣蓋住所在的容器，但平時就畫出
+/// 圓角底色，要放在容器的**第一個**子節點，內容與裡面的按鈕畫在它上面、也先收到點擊。
+/// `Some(true)` 可以點，`Some(false)` 只有底色。
+#[must_use]
+pub(crate) fn panel(icon: Option<&str>) -> Option<bool> {
+    match icon? {
+        "panel:cover" => Some(true),
+        "panel_off:cover" => Some(false),
+        _ => None,
+    }
+}
+
 /// 按鈕是否只在滑鼠停在卡片上時出現（`:hover` 或 `:hover:disabled`）。
 #[must_use]
 pub fn is_hover_only(icon: Option<&str>) -> bool {

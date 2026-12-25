@@ -62,6 +62,7 @@ if (-not $LayoutAuditOnly) {
             -p widget-focus `
             -p widget-timer `
             -p widget-album `
+            -p widget-home `
             -p widget-media `
             --target wasm32-unknown-unknown
     }
@@ -76,7 +77,8 @@ if ($SkipLayoutAudit) {
 $auditIds = @(
     "com.deskkit.system-monitor", "com.deskkit.io-network", "com.deskkit.power", "com.deskkit.time",
     "com.deskkit.focus", "com.deskkit.media", "com.deskkit.weather", "com.deskkit.stocks",
-    "com.deskkit.ai-usage", "com.deskkit.launcher", "com.deskkit.alarm", "com.deskkit.timer", "com.deskkit.album"
+    "com.deskkit.ai-usage", "com.deskkit.launcher", "com.deskkit.alarm", "com.deskkit.timer", "com.deskkit.album",
+    "com.deskkit.home"
 )
 $packagesDir = Join-Path $targetDir "packages"
 $missing = @($auditIds | Where-Object { -not (Test-Path (Join-Path $packagesDir "$_\widget.cwasm")) })

@@ -25,7 +25,8 @@ try {
         @{ Pkg = "widget-album";          Stem = "widget_album";           Id = "com.deskkit.album" },
         @{ Pkg = "widget-stocks";         Stem = "widget_stocks";          Id = "com.deskkit.stocks" },
         @{ Pkg = "widget-ai-usage";       Stem = "widget_ai_usage";        Id = "com.deskkit.ai-usage" },
-        @{ Pkg = "widget-launcher";       Stem = "widget_launcher";        Id = "com.deskkit.launcher" }
+        @{ Pkg = "widget-launcher";       Stem = "widget_launcher";        Id = "com.deskkit.launcher" },
+        @{ Pkg = "widget-home";           Stem = "widget_home";            Id = "com.deskkit.home" }
     )
 
     Write-Host "[1/3] 編譯 wgt 套件 CLI (release)..." -ForegroundColor Cyan

@@ -1176,14 +1176,19 @@ impl LayoutEngine {
                     .filter(|h| h.is_finite())
                     .map(|h| h.clamp(24.0, 52.0));
                 let style = if is_cover(&node.kind) {
-                    // 不占位置：蓋住所在的容器
+                    // 不占位置：蓋住所在的容器；底板剛好是容器的大小
+                    let bleed = if crate::icons::panel(icon.as_deref()).is_some() {
+                        (0.0, 0.0)
+                    } else {
+                        COVER_BLEED
+                    };
                     Style {
                         position: Position::Absolute,
                         inset: Rect {
-                            left: length(-COVER_BLEED.0),
-                            right: length(-COVER_BLEED.0),
-                            top: length(-COVER_BLEED.1),
-                            bottom: length(-COVER_BLEED.1),
+                            left: length(-bleed.0),
+                            right: length(-bleed.0),
+                            top: length(-bleed.1),
+                            bottom: length(-bleed.1),
                         },
                         ..Style::DEFAULT
                     }
@@ -1649,6 +1654,7 @@ impl DrawPrimitive {
             PrimitiveKind::Button { icon, .. }
                 if crate::icons::button_style(icon.as_deref()).1
                     == ButtonStyle::Disabled
+                    || crate::icons::panel(icon.as_deref()) == Some(false)
         )
     }
 }

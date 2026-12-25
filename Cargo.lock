@@ -2046,6 +2046,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-home"
+version = "0.11.0"
+dependencies = [
+ "deskkit-render",
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-io-network"
 version = "0.11.0"
 dependencies = [

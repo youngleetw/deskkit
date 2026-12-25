@@ -32,6 +32,7 @@ mod gallery_drop;
 mod glass_preview;
 mod gpu_recovery;
 mod home_host;
+mod home_samples;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;

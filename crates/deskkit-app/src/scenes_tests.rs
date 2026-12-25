@@ -841,3 +841,24 @@ fn a_folder_from_someone_elses_layout_never_reaches_the_album() {
     assert_eq!(merged["folder"], r"D:\Photos");
     assert_eq!(merged["transition"], "zoom");
 }
+
+/// 家庭裝置：版面檔裡沒有裝置清單，寫了也不採用；隱藏清單只屬於這台電腦。
+#[test]
+fn someone_elses_layout_cannot_add_or_hide_home_devices() {
+    const HOME: &str = "com.deskkit.home";
+    let manifest =
+        WidgetManifest::from_toml_str(include_str!("../../../widgets/widget-home/manifest.toml"))
+            .expect("manifest");
+    let host_only = |id: &str| {
+        assert_eq!(id, HOME);
+        host_only_keys(&manifest)
+    };
+    let config = [("home_hidden", "00000000000000aa"), ("style", "device")];
+    let mut foreign = content(vec![inst(HOME, WidgetSize::Large4x4, 0, &config)]);
+    layout_bundle::strip_foreign_local_config(&mut foreign, &host_only);
+    let kept: Vec<&String> = foreign.instances[0].config.keys().collect();
+    assert_eq!(kept, ["style"]);
+    // 設定欄位只有樣式、選哪一台與隱藏清單：沒有任何欄位能帶位址、Token 或動作進來
+    let keys: Vec<&str> = manifest.config.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["style", "device", "home_hidden"]);
+}

@@ -2682,6 +2682,15 @@ unsafe fn draw_primitive(
                 } else {
                     button_visual_state(button_states, action_id)
                 };
+                if let Some(clickable) = crate::icons::panel(icon.as_deref()) {
+                    let (hover, press) = if clickable {
+                        (hover, press)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    control_paint::draw_panel(ctx, primitive, palette, hover, press)?;
+                    return Ok(());
+                }
                 if style == ButtonStyle::Cover {
                     control_paint::draw_cover(ctx, primitive, palette, hover, press)?;
                     return Ok(());

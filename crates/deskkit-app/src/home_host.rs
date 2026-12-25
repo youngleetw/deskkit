@@ -200,7 +200,12 @@ pub fn step(widgets: &mut [ActiveWidget], configs_dir: &Path) {
         let snapshot = engine.snapshot();
         for widget in widgets.iter_mut().filter(|w| is_home(w)) {
             let value = |key: &str| widget.config_values.get(key).map_or("", String::as_str);
-            let (hidden, device) = (value(HIDDEN_KEY), value(DEVICE_KEY));
+            let hidden = value(HIDDEN_KEY);
+            // 其他樣式不受「顯示哪一台」影響
+            let device = match value("style") {
+                "device" => value(DEVICE_KEY),
+                _ => "",
+            };
             let current = host.lines.get(widget.id()).filter(|line| {
                 line.revision == revision && line.hidden == hidden && line.device == device
             });
