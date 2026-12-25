@@ -3020,7 +3020,9 @@ unsafe fn draw_primitive(
             } => {
                 // Apple 風格滑桿：膠囊軌道＋語意色填充＋圓形旋鈕；按壓時旋鈕放大、填充提亮
                 let (_, press) = button_visual_state(button_states, action_id);
-                let track_h = 10.0_f32;
+                // 矮滑桿（播放位置）與純進度條一樣粗
+                let slim = primitive.height < 20.0;
+                let (track_h, knob) = if slim { (8.0_f32, 7.0) } else { (10.0, 10.0) };
                 let track_y = primitive.y + (primitive.height - track_h) * 0.5;
                 if palette.high_contrast {
                     // 高對比：軌道僅畫外框（與 ProgressBar 一致，避免飽和色黏在一起）
@@ -3043,7 +3045,7 @@ unsafe fn draw_primitive(
                 }
 
                 let clamped = ratio.clamp(0.0, 1.0);
-                let knob_r = f32::midpoint(track_h, 10.0) * (1.0 + press * 0.25);
+                let knob_r = knob * (1.0 + press * 0.25);
                 let knob_x = if primitive.width >= 2.0 * knob_r {
                     (primitive.x + primitive.width * clamped)
                         .clamp(primitive.x + knob_r, primitive.x + primitive.width - knob_r)

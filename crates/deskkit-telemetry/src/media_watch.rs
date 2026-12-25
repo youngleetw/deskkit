@@ -28,6 +28,8 @@ pub(crate) struct MediaSignal {
     player_changed: AtomicBool,
     /// 上次處理播放位置回報的時間
     timeline_at: Mutex<Option<Instant>>,
+    /// 播放器拒絕了跳轉
+    seek_refused: AtomicBool,
 }
 
 impl MediaSignal {
@@ -38,6 +40,7 @@ impl MediaSignal {
             reported: Condvar::new(),
             player_changed: AtomicBool::new(false),
             timeline_at: Mutex::new(None),
+            seek_refused: AtomicBool::new(false),
         })
     }
 
@@ -77,6 +80,11 @@ impl MediaSignal {
         self.player_changed.swap(false, Ordering::AcqRel)
     }
 
+    /// 自上次詢問以來是否被拒絕過跳轉。
+    pub(crate) fn take_seek_refused(&self) -> bool {
+        self.seek_refused.swap(false, Ordering::AcqRel)
+    }
+
     /// 自上次詢問以來是否要重新讀取。
     pub(crate) fn take(&self) -> bool {
         self.wake.take()
@@ -99,6 +107,28 @@ impl MediaSignal {
     }
 }
 
+impl MediaSignal {
+    /// 執行跳轉（回傳播放器是否接受）。被拒絕時立即讀取，卡片才會收起旋鈕；接受時除了照 [`Self::run`]
+    /// 等回報，過一會兒再讀一次：第一則回報可能還是跳轉之前的位置。
+    fn run_seek(&self, seek: impl FnOnce() -> bool, fallback: Duration) {
+        let mut accepted = false;
+        self.run(
+            || {
+                accepted = seek();
+                if !accepted {
+                    self.seek_refused.store(true, Ordering::Release);
+                    self.report();
+                }
+            },
+            fallback,
+        );
+        if accepted {
+            std::thread::sleep(fallback);
+            self.wake.notify(false);
+        }
+    }
+}
+
 /// 目前的遙測執行緒的記號。
 static CURRENT: Mutex<Weak<MediaSignal>> = Mutex::new(Weak::new());
 
@@ -115,12 +145,18 @@ pub fn send_media_command(command: MediaControlCommand) {
     let _ = std::thread::Builder::new()
         .name("deskkit-smtc-ctrl".to_string())
         .spawn(move || {
-            let act = || {
-                let _ = control_media_playback(command);
-            };
-            match signal {
-                Some(signal) => signal.run(act, FALLBACK),
-                None => act(),
+            let act = || control_media_playback(command);
+            match (signal, command) {
+                (Some(signal), MediaControlCommand::Seek { .. }) => signal.run_seek(act, FALLBACK),
+                (Some(signal), _) => signal.run(
+                    || {
+                        act();
+                    },
+                    FALLBACK,
+                ),
+                (None, _) => {
+                    act();
+                }
             }
         });
 }
@@ -147,6 +183,26 @@ mod tests {
         );
         // 已經回報過：不等待，也不多讀一次
         assert!(!signal.take());
+    }
+
+    #[test]
+    fn a_seek_is_read_back_and_a_refusal_is_remembered_once() {
+        let signal = signal();
+        signal.run_seek(
+            || {
+                signal.report();
+                assert!(signal.take());
+                true
+            },
+            Duration::from_millis(5),
+        );
+        assert!(signal.take(), "稍後再讀一次");
+        assert!(!signal.take_seek_refused());
+
+        signal.run_seek(|| false, Duration::from_secs(20));
+        assert!(signal.take(), "被拒絕時不等待");
+        assert!(signal.take_seek_refused());
+        assert!(!signal.take_seek_refused());
     }
 
     #[test]

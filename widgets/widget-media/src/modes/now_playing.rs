@@ -42,6 +42,8 @@ pub struct NowPlayingMode {
     timeline: Option<MediaTimeline>,
     /// 最近一次的畫面有沒有播放進度：沒有時不必每秒更新
     timeline_drawn: Cell<bool>,
+    /// 正在拖曳播放位置
+    scrub: playhead::Scrub,
     /// 主音量；尚未收到音訊遙測或裝置清單時為 `None`
     volume_pct: Option<u8>,
     muted: bool,
@@ -60,6 +62,7 @@ impl Default for NowPlayingMode {
             media: None,
             timeline: None,
             timeline_drawn: Cell::new(true),
+            scrub: playhead::Scrub::default(),
             volume_pct: None,
             muted: false,
             style: PlayerStyle::Classic,
@@ -285,9 +288,17 @@ impl NowPlayingMode {
         }
     }
 
-    /// 播放進度條。
+    /// 播放進度條；播放器允許改變位置時有旋鈕，可以拖曳。
     fn progress_bar(&self) -> UiNode {
         self.timeline_drawn.set(true);
+        if self.seekable() {
+            return UiNode::Slider {
+                action_id: playhead::SEEK.to_string(),
+                label: "播放位置".to_string(),
+                ratio: self.progress_ratio(),
+                color: SemanticColor::Accent,
+            };
+        }
         UiNode::ProgressBar {
             label: String::new(),
             ratio: self.progress_ratio(),
@@ -702,11 +713,15 @@ impl Widget for NowPlayingMode {
         if action_id == "volume_set" {
             return self.set_volume_from_payload(payload);
         }
+        if action_id == playhead::SEEK {
+            return self.on_seek(payload);
+        }
         self.on_action(action_id)
     }
 
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = flatten(&self.on_render(ctx));
+        playhead::slim_seek_bar(&mut flat);
         // 按鈕上的名稱可能縮短過：螢幕閱讀器仍唸完整名稱
         outputs::name_buttons(&mut flat, &self.devices);
         flat

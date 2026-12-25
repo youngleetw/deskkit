@@ -134,6 +134,15 @@ card_only = true
 visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
+id = "media_seek"
+label = "調整播放位置"
+description = "在卡片的進度條上拖曳或點擊，放開後從那裡繼續播放（播放器允許時才能拖曳）"
+drag = true
+drag_end = true
+card_only = true
+visible_when = { key = "mode", equals = "now-playing" }
+
+[[actions]]
 id = "volume_set"
 label = "設定主音量"
 description = "在卡片的音量滑桿上拖曳或點擊，直接設定主音量（0–100%）"

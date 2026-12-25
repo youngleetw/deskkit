@@ -127,3 +127,205 @@ fn a_new_track_and_a_jump_are_shown_at_once() {
     assert!(w.on_config_changed(&format!("{STATE_KEY} = ")).is_ok());
     assert!(w.on_wakeup(AT + 2_000));
 }
+
+fn seeks() -> Vec<String> {
+    deskkit_sdk::notify_stub::take_open_uri_calls()
+        .into_iter()
+        .filter(|uri| uri.contains("media/seek"))
+        .collect()
+}
+
+fn drag(w: &mut NowPlayingMode, payload: &str) -> bool {
+    w.on_action_with_payload("media_seek", Some(payload))
+}
+
+fn seek_bars(w: &NowPlayingMode, size: WidgetSize) -> usize {
+    sliders(w, size)
+        .iter()
+        .filter(|(id, ..)| id == "media_seek")
+        .count()
+}
+
+/// 按住時顯示手指下的位置，播放器的回報與時間都拉不走它；放開才送出一次。
+#[test]
+fn dragging_follows_the_pointer_and_seeks_once_on_release() {
+    let size = WidgetSize::Large4x4;
+    let mut w = playing(size);
+    let _ = seeks();
+    assert!(drag(&mut w, "pos:0.5000:0.5000"));
+    assert!(has(&w, size, "02:02"));
+    // 同一條、換過的時間軸與計時都不影響
+    assert!(!feed(&mut w, "Midnight City", line(98_400, AT), AT + 2_000));
+    assert!(!feed(
+        &mut w,
+        "Midnight City",
+        line(101_000, AT + 3_000),
+        AT + 3_000
+    ));
+    assert!(!w.on_wakeup(AT + 4_000));
+    assert!(has(&w, size, "02:02") && says(&w, size, "剩餘 02:01"));
+    assert_eq!(w.next_tick(AT + 4_000), AT + 4_000 + IDLE_WAKE_MS);
+    assert!(drag(&mut w, "pos:0.7500:0.5000"));
+    assert!(!drag(&mut w, "pos:0.7500:0.6000"), "同一秒不重繪");
+    assert!(seeks().is_empty(), "按住時不送");
+    assert!(!drag(&mut w, "end:0.7500:0.5000"));
+    assert_eq!(seeks(), ["deskkit-action://media/seek?182000"]);
+    assert!(has(&w, size, "03:02"));
+    // 沒有按住就放開：不送
+    assert!(!drag(&mut w, "end:0.1000:0.5000"));
+    assert!(seeks().is_empty());
+}
+
+#[test]
+fn the_chosen_position_holds_until_the_player_confirms() {
+    let size = WidgetSize::Medium4x2;
+    let released = || {
+        let mut w = playing(size);
+        assert!(drag(&mut w, "pos:0.7500:0.5000"));
+        let _ = drag(&mut w, "end:0.7500:0.5000");
+        // 宿主在放開後立刻喚醒
+        assert!(!w.on_wakeup(AT + 1_000));
+        assert_eq!(w.next_tick(AT + 1_000), AT + 3_000);
+        w
+    };
+    // 播放器還沒跟上：舊位置的回報不會把它拉回去
+    let mut w = released();
+    assert!(!feed(
+        &mut w,
+        "Midnight City",
+        line(100_000, AT + 1_500),
+        AT + 1_500
+    ));
+    assert!(has(&w, size, "03:02"));
+    // 確認後從新的位置接著走
+    assert!(!feed(
+        &mut w,
+        "Midnight City",
+        line(182_300, AT + 1_800),
+        AT + 1_800
+    ));
+    assert_eq!(w.next_tick(AT + 1_800), AT + 2_500);
+    assert!(w.on_wakeup(AT + 2_500));
+    assert!(has(&w, size, "03:03"));
+    // 播放器一直沒有跳：約兩秒後顯示實際的位置
+    let mut w = released();
+    assert!(!w.on_wakeup(AT + 2_900));
+    assert!(w.on_wakeup(AT + 3_000));
+    assert!(has(&w, size, "01:41"));
+    // 系統時間往回調也不會一直停著
+    let mut w = released();
+    assert!(w.on_wakeup(AT - 3_600_000));
+}
+
+/// 播放器拒絕、不允許或不知道總長：只有一般的進度條，拖曳不起作用。
+#[test]
+fn players_that_cannot_seek_show_the_plain_bar() {
+    let mut w = playing(WidgetSize::Medium4x2);
+    let _ = seeks();
+    for size in SIZES {
+        // 進度條與滑桿一樣高，換來換去不移動其他內容
+        let slim = flat(&w, size).iter().all(|n| {
+            !matches!(&n.kind, FlatNodeKind::Slider { action_id, .. } if action_id == "media_seek")
+                || (n.style.padding - 6.0).abs() < f32::EPSILON
+        });
+        assert!(slim, "{size:?}");
+    }
+    assert!(drag(&mut w, "pos:0.7500:0.5000"));
+    let _ = drag(&mut w, "end:0.7500:0.5000");
+    let refused = MediaTimeline {
+        can_seek: false,
+        ..line(98_400, AT)
+    };
+    assert!(
+        feed(&mut w, "Midnight City", refused, AT + 1_000),
+        "立刻回到實際的位置"
+    );
+    assert!(has(&w, WidgetSize::Medium4x2, "01:39"));
+    let _ = seeks();
+    for size in SIZES {
+        assert_eq!(seek_bars(&w, size), 0, "{size:?}");
+    }
+    assert!(!drag(&mut w, "pos:0.2000:0.5000") && !drag(&mut w, "end:0.2000:0.5000"));
+    assert!(seeks().is_empty());
+}
+
+#[test]
+fn every_visible_bar_can_be_dragged() {
+    use WidgetSize::{Large4x4, Medium4x2, Short2x1, Tall2x4, XLarge6x4};
+    for (style, sizes) in [
+        (
+            "classic",
+            &[Short2x1, Medium4x2, Tall2x4, Large4x4, XLarge6x4][..],
+        ),
+        ("minimal", &[Large4x4, XLarge6x4]),
+        // 4×2「含音量」把進度條的位置給了音量，只寫時間
+        ("studio", &[Tall2x4, Large4x4, XLarge6x4]),
+    ] {
+        let mut w = player(&format!("display_style = {style}\n{DEVICES}"));
+        assert!(feed(&mut w, "Midnight City", line(98_400, AT), AT));
+        for size in SIZES {
+            let nodes = flat(&w, size);
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+            );
+            assert_eq!(
+                seek_bars(&w, size),
+                usize::from(sizes.contains(&size)),
+                "{style} {size:?}"
+            );
+        }
+    }
+}
+
+/// 拖到一半換歌或中斷：放開時不會把新的一首跳走。
+#[test]
+fn a_track_change_or_an_interruption_drops_the_drag() {
+    let size = WidgetSize::Medium4x2;
+    let mut w = playing(size);
+    let _ = seeks();
+    assert!(drag(&mut w, "pos:0.7500:0.5000"));
+    assert!(feed(&mut w, "Wait", line(0, AT + 1_000), AT + 1_000));
+    assert!(has(&w, size, "00:00"));
+    assert!(!drag(&mut w, "pos:0.8000:0.5000") && !drag(&mut w, "end:0.8000:0.5000"));
+    assert!(seeks().is_empty());
+    // 下一次拖曳照常
+    assert!(drag(&mut w, "pos:0.5000:0.5000"));
+    assert!(!drag(&mut w, "cancel"));
+    assert!(w.on_wakeup(AT + 3_000));
+    assert!(has(&w, size, "00:02"));
+    assert!(!drag(&mut w, "end:0.5000:0.5000") && seeks().is_empty());
+}
+
+#[test]
+fn seek_payloads_are_strict_and_bounded() {
+    let mut w = playing(WidgetSize::Medium4x2);
+    let _ = seeks();
+    for bad in [
+        "",
+        "pos",
+        "pos:",
+        "pos:0.5",
+        "pos:x:0.5",
+        "pos:0.5:x",
+        "pos:NaN:0.5",
+        "pos:inf:0.5",
+        "pos:-0.1:0.5",
+        "pos:1.1:0.5",
+        "pos:0.5:0.5:0.5",
+        "end:0.5:0.5",
+        "seek:0.5:0.5",
+        "cancelled",
+    ] {
+        assert!(!drag(&mut w, bad), "{bad}");
+    }
+    assert!(!w.on_action("media_seek"));
+    assert!(seeks().is_empty());
+    // 拖到底停在最後一秒，不會直接跳到下一首
+    for (rx, wanted) in [("1.0000", 242_000), ("0.0000", 0)] {
+        assert!(drag(&mut w, &format!("pos:{rx}:0.5000")));
+        let _ = drag(&mut w, &format!("end:{rx}:0.5000"));
+        assert_eq!(seeks(), [format!("deskkit-action://media/seek?{wanted}")]);
+    }
+}

@@ -19,6 +19,19 @@ pub const MAX_LENGTH_MS: u64 = 30 * 24 * 3_600 * 1_000;
 /// 正常速度。
 pub const NORMAL_RATE: u32 = 1_000;
 
+/// 改變播放位置的宿主動作；`?` 之後是從內容開頭算起的毫秒數。
+pub const SEEK_VERB: &str = "media/seek";
+
+/// 解析 `media/seek?<毫秒>`：只接受十進位數字，而且不超過 [`MAX_LENGTH_MS`]。
+#[must_use]
+pub fn parse_seek(action_path: &str) -> Option<u64> {
+    let digits = action_path.strip_prefix(SEEK_VERB)?.strip_prefix('?')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|ms| *ms <= MAX_LENGTH_MS)
+}
+
 /// 一段內容的播放位置。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaTimeline {
@@ -173,6 +186,33 @@ mod tests {
         assert_eq!(paused.next_second_at(AT), None);
         assert_eq!(playing(243_000).next_second_at(AT), None);
         assert_eq!(playing(242_500).next_second_at(AT), Some(AT + 500));
+    }
+
+    #[test]
+    fn a_seek_needs_a_plain_number_within_bounds() {
+        assert_eq!(parse_seek("media/seek?0"), Some(0));
+        assert_eq!(parse_seek("media/seek?98000"), Some(98_000));
+        assert_eq!(parse_seek("media/seek?2592000000"), Some(MAX_LENGTH_MS));
+        for bad in [
+            "media/seek",
+            "media/seek?",
+            "media/seek?-1",
+            "media/seek?+1",
+            "media/seek? 1",
+            "media/seek?1 ",
+            "media/seek?1.5",
+            "media/seek?1e3",
+            "media/seek?0x10",
+            "media/seek?１２",
+            "media/seek?1&2",
+            "media/seek?1\n2",
+            "media/seek?2592000001",
+            "media/seek?99999999999999999999999",
+            "media/seeking?1",
+            "media/next?1",
+        ] {
+            assert_eq!(parse_seek(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

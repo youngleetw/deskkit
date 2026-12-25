@@ -15,10 +15,11 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 
-use crate::media_clock::{MediaClock, RawTimeline, Reading, stamp_to_unix_ms};
+use crate::media_clock::{MediaClock, RawTimeline, Reading, seek_target, stamp_to_unix_ms};
 use crate::media_watch::MediaSignal;
 use crate::worker::current_unix_ms;
 
@@ -34,6 +35,11 @@ pub enum MediaControlCommand {
     Next,
     /// 上一首
     Previous,
+    /// 改變播放位置
+    Seek {
+        /// 從內容開頭算起的毫秒數
+        position_ms: u64,
+    },
 }
 
 /// 換成另一個播放器時的通知；丟棄時解除。
@@ -176,6 +182,9 @@ impl MediaWatch {
         }
         let hook = self.manager.as_ref()?;
         let old = hook.since.elapsed() > RECONNECT;
+        if self.signal.as_ref().is_some_and(|s| s.take_seek_refused()) {
+            self.clock.refuse_seek();
+        }
         let media = hook.manager.GetCurrentSession().ok().and_then(|session| {
             self.listen(&session);
             read_session(&session, &mut self.clock)
@@ -221,6 +230,33 @@ fn read_timeline(session: &Session) -> RawTimeline {
     }
 }
 
+/// 播放器說可以改變播放位置。
+fn allows_seeking(info: &PlaybackInfo) -> bool {
+    info.Controls()
+        .and_then(|controls| controls.IsPlaybackPositionEnabled())
+        .unwrap_or(false)
+}
+
+/// 請播放器跳到指定的位置；不支援、不知道總長或播放器拒絕時為 `false`。
+fn seek(session: &Session, position_ms: u64) -> bool {
+    if !session
+        .GetPlaybackInfo()
+        .is_ok_and(|info| allows_seeking(&info))
+    {
+        return false;
+    }
+    let range = session.GetTimelineProperties().map_or((0, 0), |line| {
+        (
+            line.MinSeekTime().map_or(0, |t| t.Duration),
+            line.MaxSeekTime().map_or(0, |t| t.Duration),
+        )
+    });
+    seek_target(&read_timeline(session), range, position_ms)
+        .and_then(|ticks| session.TryChangePlaybackPositionAsync(ticks).ok())
+        .and_then(|done| done.get().ok())
+        .unwrap_or(false)
+}
+
 fn read_session(
     session: &Session,
     clock: &mut MediaClock,
@@ -251,10 +287,7 @@ fn read_session(
     let rate = info
         .as_ref()
         .and_then(|info| info.PlaybackRate().ok()?.Value().ok());
-    let seekable = info
-        .as_ref()
-        .and_then(|info| info.Controls().ok()?.IsPlaybackPositionEnabled().ok())
-        .unwrap_or(false);
+    let seekable = info.as_ref().is_some_and(allows_seeking);
     let now_ms = current_unix_ms();
     let timeline = clock.observe(
         Reading {
@@ -317,6 +350,7 @@ pub fn control_media_playback(cmd: MediaControlCommand) -> bool {
             .ok()
             .and_then(|res| res.get().ok())
             .unwrap_or(false),
+        MediaControlCommand::Seek { position_ms } => seek(&session, position_ms),
     }
 }
 

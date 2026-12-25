@@ -47,6 +47,22 @@ fn ticks_to_ms(ticks: i64) -> u64 {
     u64::try_from(ticks / 10_000).unwrap_or(0)
 }
 
+/// 跳到 `position_ms`（從內容開頭算起）時要交給播放器的刻度；不知道總長時為 `None`。
+/// `range` 是播放器允許跳轉的範圍，沒有填（兩者相同）時只以頭尾為界。
+pub(crate) fn seek_target(raw: &RawTimeline, range: (i64, i64), position_ms: u64) -> Option<i64> {
+    if raw.length_ms() == 0 {
+        return None;
+    }
+    let offset = i64::try_from(position_ms).ok()?.checked_mul(10_000)?;
+    let target = raw.start.checked_add(offset)?.min(raw.end);
+    let (min, max) = range;
+    Some(if min < max {
+        target.clamp(min, max)
+    } else {
+        target
+    })
+}
+
 /// `WinRT` `DateTime.UniversalTime`（1601 年起的 100 奈秒）換成 UNIX 毫秒；沒有填或早於 2000 年時為 `None`。
 pub(crate) fn stamp_to_unix_ms(universal_time: i64) -> Option<u64> {
     /// 1601-01-01 到 1970-01-01
@@ -119,12 +135,22 @@ impl Anchor {
 #[derive(Debug, Default)]
 pub(crate) struct MediaClock {
     anchor: Option<Anchor>,
+    /// 拒絕過跳轉的播放器與曲名：換一首之前不再提供
+    refused: Option<(String, String)>,
 }
 
 impl MediaClock {
     /// 沒有播放器或停止讀取：下一次從頭開始。
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// 播放器拒絕了跳轉：這一首不再顯示可以拖曳。
+    pub(crate) fn refuse_seek(&mut self) {
+        self.refused = self
+            .anchor
+            .as_ref()
+            .map(|a| (a.app.clone(), a.title.clone()));
     }
 
     /// 記下一次讀取，回傳時間軸；總長未知時 `length_ms` 為 0。
@@ -172,12 +198,17 @@ impl MediaClock {
                 stale,
             },
         };
+        self.refused
+            .take_if(|(app, title)| *app != anchor.app || *title != anchor.title);
         let timeline = MediaTimeline {
             position_ms: anchor.position_ms,
             at_ms: anchor.at_ms,
             rate_permille: anchor.rate,
             length_ms: anchor.length_ms,
-            can_seek: reading.seekable && anchor.length_ms > 0 && !anchor.stale,
+            can_seek: reading.seekable
+                && anchor.length_ms > 0
+                && !anchor.stale
+                && self.refused.is_none(),
         };
         self.anchor = Some(anchor);
         timeline
@@ -450,6 +481,37 @@ mod tests {
         }
         p.raw = raw(200, 243, Some(p.wall()));
         assert_eq!(p.after(0), 200);
+    }
+
+    #[test]
+    fn a_refused_seek_hides_the_knob_until_the_next_track() {
+        let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        assert!(p.read().can_seek);
+        p.clock.refuse_seek();
+        assert_eq!(p.after(5_000), 35);
+        assert!(!p.read().can_seek);
+        p.title = "B";
+        p.raw = raw(0, 180, Some(p.wall()));
+        assert!(p.read().can_seek);
+        p.title = "A";
+        p.raw = raw(0, 243, Some(p.wall()));
+        assert!(p.read().can_seek);
+    }
+
+    #[test]
+    fn a_seek_stays_inside_what_the_player_allows() {
+        let line = RawTimeline {
+            start: 100_000_000,
+            ..raw(0, 70, None)
+        };
+        assert_eq!(seek_target(&line, (0, 0), 0), Some(100_000_000));
+        assert_eq!(seek_target(&line, (0, 0), 5_000), Some(150_000_000));
+        assert_eq!(seek_target(&line, (0, 0), 900_000), Some(700_000_000));
+        let range = (200_000_000, 300_000_000);
+        assert_eq!(seek_target(&line, range, 5_000), Some(200_000_000));
+        assert_eq!(seek_target(&line, range, 50_000), Some(300_000_000));
+        assert_eq!(seek_target(&line, (0, 0), u64::MAX), None);
+        assert_eq!(seek_target(&raw(0, 0, None), (0, 0), 5_000), None);
     }
 
     #[test]

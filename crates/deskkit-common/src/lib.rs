@@ -2940,6 +2940,10 @@ pub struct WidgetActionDecl {
     /// 純點擊也帶相同負載（點擊即設定）。
     #[serde(default)]
     pub drag: bool,
+    /// 與 `drag` 一起使用，放開才生效的拖曳（例如播放位置）：放開時的負載改為 `end:<rx>:<ry>`，
+    /// 拖曳中斷時為 `cancel`；純點擊是一次 `pos:` 加一次 `end:`，不再另外送一次
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drag_end: bool,
     /// 條件式顯示：僅當指定設定的值相符時，管理中心才列出這個動作（例如只屬於某個 `mode` 的動作）；
     /// 規則與 `[[config]].visible_when` 相同，不影響卡片上的點擊
     #[serde(default, skip_serializing_if = "Option::is_none")]
