@@ -224,6 +224,17 @@ fn right(node: UiNode) -> UiNode {
 
 /// 欄位標題與資料列；第一欄靠左，其餘靠右，比例條的欄位標題靠左。
 pub fn table(widths: Widths, titles: &[&str], rows: Vec<Vec<Cell>>, gap: f32) -> UiNode {
+    table_with_actions(widths, titles, rows, &[], gap)
+}
+
+/// 同 [`table`]，第 n 列可以點，送出 `actions[n]`。
+pub fn table_with_actions(
+    widths: Widths,
+    titles: &[&str],
+    rows: Vec<Vec<Cell>>,
+    actions: &[String],
+    gap: f32,
+) -> UiNode {
     let bar_column = |i: usize| {
         rows.first()
             .and_then(|cells| cells.get(i))
@@ -241,7 +252,7 @@ pub fn table(widths: Widths, titles: &[&str], rows: Vec<Vec<Cell>>, gap: f32) ->
         })
         .collect();
     let mut children = vec![table_row(widths, head)];
-    children.extend(rows.into_iter().map(|cells| {
+    children.extend(rows.into_iter().enumerate().map(|(i, cells)| {
         let nodes = cells
             .into_iter()
             .map(|cell| match cell {
@@ -262,7 +273,11 @@ pub fn table(widths: Widths, titles: &[&str], rows: Vec<Vec<Cell>>, gap: f32) ->
                 },
             })
             .collect();
-        table_row(widths, nodes)
+        let row = table_row(widths, nodes);
+        match actions.get(i) {
+            Some(action) => row.clickable(action),
+            None => row,
+        }
     }));
     column(gap, children)
 }

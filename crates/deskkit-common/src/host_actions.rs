@@ -58,6 +58,14 @@ pub const PERM_AI_USAGE: &str = "ai.usage";
 /// 小工具只送出項目序號（`launcher/open?slot=N`），實際目標一律由宿主從該實例的設定檔讀取，
 /// 沙盒無法指定任意路徑或網址（見 `crate::launcher`）。v1 只開放給內建套件（宿主另行檢查）。
 pub const PERM_LAUNCHER_OPEN: &str = "launcher.open";
+/// 權限名稱：在檔案總管開啟卡片上列出的磁碟。
+///
+/// 只收磁碟機代號（`disk/open?C`），而且必須是 DeskKit 量到容量的本機磁碟；不接受任何路徑。
+pub const PERM_DISK_OPEN: &str = "disk.open";
+/// 權限名稱：以瀏覽器開啟行程的網頁。
+///
+/// 只能開啟宿主自己同步回來、寫在這張卡片行程資料裡的 `https://` 連結（`calendar/open?<連結>`）。
+pub const PERM_CALENDAR_OPEN: &str = "calendar.open";
 /// 權限名稱：請宿主替自己的動作開啟文字輸入框。
 pub const PERM_CARD_PROMPT: &str = "card.prompt";
 /// 權限名稱：切換自己卡片上的照片，並開啟資料夾選擇視窗（小工具拿不到路徑與照片內容）。
@@ -118,6 +126,16 @@ pub fn parse_card_prompt(action_path: &str) -> Option<CardPrompt> {
         }
     }
     (!prompt.action.is_empty()).then_some(prompt)
+}
+
+/// `disk/open?C` 的磁碟機代號；不是單一英文字母時為 `None`。
+#[must_use]
+pub fn parse_disk_open(action_path: &str) -> Option<char> {
+    let mut letters = action_path.trim().strip_prefix("disk/open?")?.chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) if letter.is_ascii_alphabetic() => Some(letter.to_ascii_uppercase()),
+        _ => None,
+    }
 }
 
 /// `%XX` 還原成原本的位元組；不完整的 `%` 照原樣保留。
@@ -256,6 +274,18 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
         name: PERM_LAUNCHER_OPEN,
         description_zh: "開啟你在此小工具設定中釘選的 App、資料夾與網址（只能開啟你自己填入的項目）",
         verbs: &["launcher/open", "launcher/add", "launcher/more"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_DISK_OPEN,
+        description_zh: "在你點磁碟時，用檔案總管開啟卡片上列出的本機磁碟",
+        verbs: &["disk/open"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_CALENDAR_OPEN,
+        description_zh: "在你點行程時，用瀏覽器開啟該行程自己附的網頁（只限 https）",
+        verbs: &["calendar/open"],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -627,6 +657,24 @@ preferred_interval_ms = 1000
     }
 
     #[test]
+    fn only_a_drive_letter_can_be_opened() {
+        assert_eq!(parse_disk_open("disk/open?C"), Some('C'));
+        assert_eq!(parse_disk_open("disk/open?d"), Some('D'));
+        for bad in [
+            "disk/open",
+            "disk/open?",
+            "disk/open?C:",
+            "disk/open?C:\\Windows",
+            "disk/open?\\\\server\\share",
+            "disk/open?1",
+            "disk/open?磁",
+            "disk/openX?C",
+        ] {
+            assert_eq!(parse_disk_open(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn link_domain_patterns_are_validated_and_matched_exactly_or_by_subdomain() {
         for ok in [
             "example.com",
@@ -756,6 +804,8 @@ preferred_interval_ms = 1000
             "launcher/add",
             "launcher/more",
             "card/prompt?action=label",
+            "disk/open?C",
+            "calendar/open?https://example.com/",
             "unknown/verb",
         ] {
             let mut throttle = HostActionThrottle::new();

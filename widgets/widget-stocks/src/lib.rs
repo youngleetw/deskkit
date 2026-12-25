@@ -224,6 +224,30 @@ fn is_tw_symbol(symbol: &str) -> bool {
             && code.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// 點股票時的動作識別碼前綴，之後接代號。
+const OPEN_PREFIX: &str = "open_quote:";
+
+/// 報價網頁：台股與台股指數為 Yahoo 股市，其他為 Yahoo Finance。
+fn quote_page(symbol: &str) -> String {
+    let base = if is_tw_symbol(symbol) {
+        "https://tw.stock.yahoo.com/quote/"
+    } else {
+        "https://finance.yahoo.com/quote/"
+    };
+    // 代號只含英數字與 `^ . - =`（見 [`entries_from`]）
+    let code = symbol.replace('^', "%5E").replace('=', "%3D");
+    format!("{base}{code}")
+}
+
+/// 點 `node` 就開啟這一檔的報價網頁；沒有報價的代號不一定存在，不能點。
+fn opens(entry: &Entry, node: UiNode) -> UiNode {
+    if entry.quote.is_some() {
+        node.clickable(format!("{OPEN_PREFIX}{}", entry.symbol))
+    } else {
+        node
+    }
+}
+
 /// 是否為美股：一般代號（可帶股別，如 `BRK-B`）或美國的指數，而且以美元計價。
 ///
 /// 其他以美元計價的商品（加密貨幣 `BTC-USD`、匯率 `EURUSD=X`、期貨 `GC=F`、
@@ -1025,7 +1049,7 @@ impl StocksWidget {
 
     /// 兩行式清單列：上行代號與價格、下行名稱與漲跌幅。
     fn compact_row(&self, entry: &Entry, max_units: usize, now_ms: u64) -> UiNode {
-        column(
+        let lines = column(
             0.0,
             vec![
                 UiNode::HStack {
@@ -1047,7 +1071,8 @@ impl StocksWidget {
                     ],
                 },
             ],
-        )
+        );
+        opens(entry, lines)
     }
 
     /// 代號（13 DIP 600）與名稱（12 DIP 次要色）同一行，名稱接在代號右側；各尺寸焦點檔一致。
@@ -1111,11 +1136,12 @@ impl StocksWidget {
         if self.is_empty() {
             return vec![head, self.empty_message(now_ms)];
         }
-        vec![
+        let price = vec![
             head,
             self.big_price_node(entry, price_size, fit_chars),
             self.change_node(entry, FONT_BODY_MIN_DIP),
-        ]
+        ];
+        vec![opens(entry, column(1.0, price))]
     }
 
     fn empty_card(&self, now_ms: u64) -> UiNode {
@@ -1211,12 +1237,13 @@ impl StocksWidget {
         if self.is_empty() {
             children.push(self.empty_message(now_ms));
         } else {
-            children.push(self.big_price_node(first, 24.0, 9));
+            let mut price = vec![self.big_price_node(first, 24.0, 9)];
             if first.quote.is_some() {
-                children.extend(self.small_change_rows(first, now_ms));
+                price.extend(self.small_change_rows(first, now_ms));
             } else {
-                children.push(self.status_node(now_ms));
+                price.push(self.status_node(now_ms));
             }
+            children.push(opens(first, column(3.0, price)));
         }
         UiNode::VStack {
             // 提示自成一行時多一列：間距收 1 DIP，走勢線不必更矮
@@ -1237,10 +1264,13 @@ impl StocksWidget {
             children.push(self.medium_footer(true, now_ms));
             return children;
         }
-        vec![
+        let price = vec![
             self.symbol_name_row(first, 12, now_ms),
             self.big_price_node(first, 28.0, 8),
             self.change_node(first, FONT_SECONDARY_MIN_DIP),
+        ];
+        vec![
+            opens(first, column(1.0, price)),
             self.spark_or_spacer(first),
             self.medium_footer(false, now_ms),
         ]
@@ -1353,6 +1383,13 @@ impl Widget for StocksWidget {
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
+        if let Some(symbol) = action_id.strip_prefix(OPEN_PREFIX) {
+            let known = |e: &&Entry| e.symbol == symbol && e.quote.is_some();
+            if let Some(entry) = self.entries.iter().find(known) {
+                let _ = host_open_uri(&quote_page(&entry.symbol));
+            }
+            return false;
+        }
         match action_id {
             "refresh" => {
                 // 沒有代號就沒有東西可更新；卡片上已經寫了要先輸入代號
@@ -1468,7 +1505,9 @@ mod tests {
             .filter_map(|n| match &n.kind {
                 FlatNodeKind::Button {
                     action_id, icon, ..
-                } => Some((action_id.as_str(), icon.as_deref().unwrap_or(""))),
+                } if !action_id.starts_with(OPEN_PREFIX) => {
+                    Some((action_id.as_str(), icon.as_deref().unwrap_or("")))
+                }
                 _ => None,
             })
             .collect()
@@ -2255,11 +2294,18 @@ stocks_live_state = {LIVE}"
             matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "\u{25BC} 5.00 (0.24%)")
         });
         assert!(change.is_some());
-        let next = change.and_then(|i| nodes.get(i + 1));
-        assert!(
-            next.is_some_and(|n| matches!(n.kind, FlatNodeKind::Sparkline { .. })
-                && n.parent == change.and_then(|i| nodes[i].parent))
-        );
+        let next = change.and_then(|i| {
+            nodes[i + 1..]
+                .iter()
+                .find(|n| !matches!(n.kind, FlatNodeKind::Button { .. }))
+        });
+        // 價格與漲跌包成一塊可以點的區域，走勢線接在這一塊後面
+        let block = change.and_then(|i| nodes[i].parent);
+        let outside = block.and_then(|i| nodes[usize::try_from(i).ok()?].parent);
+        assert!(outside.is_some());
+        assert!(next.is_some_and(
+            |n| matches!(n.kind, FlatNodeKind::Sparkline { .. }) && n.parent == outside
+        ));
         assert!(!texts(&nodes).iter().any(|t| t == PERIOD_LABEL));
     }
 

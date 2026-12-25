@@ -7,7 +7,8 @@ use super::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, Entry, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP,
     NOT_FOUND, PLACEHOLDER, Quote, SemanticColor, StockStyle, StocksWidget, UPDATE_FAILED, UiNode,
     WidgetSize, clip_name, column, detail_row, flush_right, format_pct, format_price,
-    group_thousands, index_alias, index_code, more_caption, row, signed, small_text, text_node,
+    group_thousands, index_alias, index_code, more_caption, opens, row, signed, small_text,
+    text_node,
 };
 
 /// 1×2 的內容寬度 (DIP)。
@@ -261,15 +262,16 @@ impl StocksWidget {
             UiNode::Spacer
         });
         let (price, size) = Self::price_in(first, 17.0, 14.0, NARROW_WIDTH);
-        children.push(centered(&price, size, 600, self.price_color(first)));
+        let mut today = vec![centered(&price, size, 600, self.price_color(first))];
         if let Some((_, pct)) = first.quote.as_ref().and_then(Quote::change) {
-            children.push(centered(
+            today.push(centered(
                 &narrow_pct(pct),
                 FONT_SECONDARY_MIN_DIP,
                 600,
                 self.entry_color(first),
             ));
         }
+        children.push(opens(first, column(0.0, today)));
         card(CARD_PADDING_SLIM_DIP, 0.0, children)
     }
 
@@ -320,7 +322,11 @@ impl StocksWidget {
         card(
             CARD_PADDING_SLIM_DIP,
             2.0,
-            vec![UiNode::Spacer, head, body, UiNode::Spacer],
+            vec![
+                UiNode::Spacer,
+                opens(first, column(2.0, vec![head, body])),
+                UiNode::Spacer,
+            ],
         )
     }
 
@@ -380,7 +386,7 @@ impl StocksWidget {
     /// 2×4 四檔清單的一檔：上列代號與名稱，下列左為走勢線、右為價格與漲跌幅。
     fn tall_row(&self, entry: &Entry, now_ms: u64) -> UiNode {
         let (price, size) = Self::price_in(entry, 13.0, 13.0, TALL_PRICE_WIDTH);
-        column(
+        let lines = column(
             0.0,
             vec![
                 self.symbol_name_row(entry, 14, now_ms),
@@ -408,7 +414,8 @@ impl StocksWidget {
                     ],
                 ),
             ],
-        )
+        );
+        opens(entry, lines)
     }
 
     /// 2×4 單一焦點：名稱、價格、漲跌與昨收，中間是一個月走勢與期間高低價，底部是更新時間。
@@ -427,7 +434,7 @@ impl StocksWidget {
         if let Some(prev) = first.quote.as_ref().and_then(|q| q.prev_close) {
             today.push(detail_row("昨收", format_price(prev)));
         }
-        children.push(column(2.0, today));
+        children.push(opens(first, column(2.0, today)));
         // 期間說明、走勢線與高低價是同一組，與上面當日的數字分開
         if Self::has_spark(first) {
             let mut month = vec![self.period_row(first), self.period_spark(first)];

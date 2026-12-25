@@ -33,7 +33,32 @@ pub(crate) struct EventRow {
     pub title: String,
     /// 地點（可為空）
     pub location: String,
+    /// 行程自己附的網頁（宿主檢查過的 https 連結；可為空）
+    pub link: String,
+    /// 點過這一列之後的狀態
+    pub press: Press,
 }
+
+/// 點行程開啟網頁的進度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Press {
+    /// 沒有點過
+    #[default]
+    None,
+    /// 顯示網域，等第二次點擊
+    Ask,
+    /// 已請宿主開啟
+    Opening,
+}
+
+/// Google 與 Microsoft 帳號行程自己的網頁：由服務產生，不是邀請人填的。
+const ACCOUNT_HOSTS: [&str; 5] = [
+    "calendar.google.com",
+    "www.google.com",
+    "outlook.live.com",
+    "outlook.office.com",
+    "outlook.office365.com",
+];
 
 impl EventRow {
     /// 來源對應的直條顏色。
@@ -43,6 +68,27 @@ impl EventRow {
             'm' => SemanticColor::Success,
             _ => SemanticColor::Warning,
         }
+    }
+
+    /// 連結的網域；沒有連結時為 `None`。
+    pub(crate) fn host(&self) -> Option<&str> {
+        let rest = self.link.strip_prefix("https://")?;
+        rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())
+    }
+
+    /// 連結是帳號服務自己的行程頁面，點一次就開啟。
+    pub(crate) fn link_is_from_account(&self) -> bool {
+        matches!(self.source, 'g' | 'm') && self.host().is_some_and(|h| ACCOUNT_HOSTS.contains(&h))
+    }
+
+    /// 點過之後要顯示的 `(說明, 網域)`；網域的寬度不超過 `units`。
+    pub(crate) fn press_text(&self, units: u32) -> Option<(&'static str, String)> {
+        let label = match self.press {
+            Press::None => return None,
+            Press::Ask => "再按一次開啟",
+            Press::Opening => "正在開啟",
+        };
+        Some((label, fit_host(self.host()?, units)?))
     }
 
     /// 在 `today` 的 `minute_now` 時是否仍值得顯示（尚未結束）。
@@ -115,6 +161,23 @@ impl EventRow {
             (Some(prefix), Some(time)) => format!("{prefix} {time}"),
         }
     }
+}
+
+/// 放得進 `units` 的網域；放不下時從前面整段省略，保留能說明是哪個網站的部分。
+///
+/// 絕不從一段的中間切開：`evilgoogle.com` 不能看起來像 `google.com`。連網站名稱都放不下時為 `None`。
+pub(crate) fn fit_host(host: &str, units: u32) -> Option<String> {
+    if text_units(host) <= units {
+        return Some(host.to_string());
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    // `example.co.uk` 要留三段，其他網站留兩段
+    let suffix = labels.iter().rev().nth(1).is_some_and(|l| l.len() <= 3);
+    let least = if suffix { 3 } else { 2 };
+    (1..labels.len())
+        .take_while(|dropped| labels.len() - dropped >= least)
+        .map(|dropped| format!("…{}", labels[dropped..].join(".")))
+        .find(|text| text_units(text) <= units)
 }
 
 /// 估算單一字元的顯示寬度（百分之一 em）。沙盒內無法量測字型，僅用於預先截斷過長文字。
@@ -238,7 +301,7 @@ fn parse_clock(text: &str) -> Option<u16> {
 }
 
 fn parse_row(text: &str) -> Option<EventRow> {
-    let mut cols = text.splitn(6, '|');
+    let mut cols = text.splitn(7, '|');
     let day = parse_compact_date(cols.next()?)?;
     let start_raw = cols.next()?;
     let start = if start_raw == "A" {
@@ -255,6 +318,10 @@ fn parse_row(text: &str) -> Option<EventRow> {
         .chars()
         .take(MAX_TITLE_CHARS)
         .collect();
+    let link = cols
+        .next()
+        .filter(|link| link.starts_with("https://"))
+        .unwrap_or("");
     Some(EventRow {
         day,
         start,
@@ -262,6 +329,8 @@ fn parse_row(text: &str) -> Option<EventRow> {
         source,
         title,
         location,
+        link: link.to_string(),
+        press: Press::None,
     })
 }
 
@@ -315,6 +384,11 @@ impl EventsState {
     /// 全部行程（依宿主排序）。
     pub(crate) fn rows(&self) -> &[EventRow] {
         &self.rows
+    }
+
+    /// 可修改的全部行程。
+    pub(crate) fn rows_mut(&mut self) -> &mut [EventRow] {
+        &mut self.rows
     }
 
     /// 某日是否有行程（用於月曆小圓點）。
@@ -454,6 +528,8 @@ ev=20261210|1000||m|牙醫 a=b|診所;ev=20261222|A||i|冬至|";
                 source: 'g',
                 title: "設計評審".to_string(),
                 location: "3F / A 會議室".to_string(),
+                link: String::new(),
+                press: Press::None,
             }
         );
         assert_eq!(rows[2].title, "牙醫 a=b");

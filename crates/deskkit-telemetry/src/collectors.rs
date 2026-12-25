@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::{
@@ -522,6 +523,20 @@ fn query_hardware_battery_health() -> BatteryHealthData {
     }
 }
 
+/// 最近一次量到容量的本機磁碟（位元 0 為 A:）。
+static LISTED_DRIVES: AtomicU32 = AtomicU32::new(0);
+
+/// 這個代號是不是最近一次量到容量的本機磁碟。
+#[must_use]
+pub fn is_listed_drive(letter: char) -> bool {
+    drive_bit(letter).is_some_and(|bit| LISTED_DRIVES.load(Ordering::Relaxed) & bit != 0)
+}
+
+fn drive_bit(letter: char) -> Option<u32> {
+    let index = u32::from(letter.to_ascii_uppercase()).checked_sub(u32::from('A'))?;
+    (index < 26).then(|| 1 << index)
+}
+
 /// Windows 實體系統遙測提供者（100% 標準使用者免提權）。
 pub struct WindowsTelemetryProvider {
     /// 合計使用率；有卡片顯示每個核心時改用 `performance` 的同一次查詢，不開啟這一個
@@ -828,6 +843,11 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             });
         }
 
+        let listed = volumes
+            .iter()
+            .filter_map(|v| v.mount.chars().next().and_then(drive_bit))
+            .fold(0, |mask, bit| mask | bit);
+        LISTED_DRIVES.store(listed, Ordering::Relaxed);
         batch.disk = Some(DiskSnapshot { volumes });
     }
 

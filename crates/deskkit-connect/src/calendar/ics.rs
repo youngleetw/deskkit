@@ -353,6 +353,8 @@ struct RawEvent {
     duration: Option<i64>,
     summary: String,
     location: String,
+    /// 行程的網頁
+    link: String,
     rule: Option<Rule>,
     exdates: Vec<DtValue>,
     recurrence_id: Option<DtValue>,
@@ -369,6 +371,8 @@ impl RawEvent {
             "DURATION" => self.duration = parse_duration(prop.value),
             "SUMMARY" => self.summary = unescape_text(prop.value),
             "LOCATION" => self.location = unescape_text(prop.value),
+            // URI 值不跳脫
+            "URL" => self.link = prop.value.trim().to_string(),
             "RRULE" => self.rule = parse_rule(prop.value),
             "EXDATE" => {
                 if self.exdates.len() < 2_000 {
@@ -621,6 +625,7 @@ impl Expansion<'_> {
                 end: start + length,
                 title: raw.summary.clone(),
                 location: raw.location.clone(),
+                link: raw.link.clone(),
                 source: Source::Ics,
             });
         }

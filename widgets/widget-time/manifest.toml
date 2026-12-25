@@ -17,7 +17,7 @@ variant = "calendar"
 telemetry = []
 network_http = []
 filesystem = "none"
-host_actions = ["calendar.sync", "calendar.accounts"]
+host_actions = ["calendar.sync", "calendar.accounts", "calendar.open"]
 notifications = true
 notifications_usage = "倒數日當天早上 9 點，或行程開始前提醒你"
 

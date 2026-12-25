@@ -37,6 +37,7 @@ mod logging;
 mod manager_bench;
 mod manager_cover;
 mod notifications;
+mod open_targets;
 mod package_file;
 mod package_migration;
 mod perf_report;
@@ -7264,6 +7265,7 @@ fn execute_host_actions(
                     }
                     if launcher_host::handle(widget, action_path, configs_dir)
                         || card_dialogs::handle_prompt(widget, action_path)
+                        || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
                     {
                         continue;
@@ -7341,7 +7343,7 @@ fn execute_host_actions(
                         _ => {}
                     }
                 } else {
-                    let _ = open_safe_external_uri(uri);
+                    open_targets::open_link(uri);
                 }
             }
         }

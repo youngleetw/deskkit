@@ -48,6 +48,8 @@ const LIST_DAYS: i64 = 14;
 /// 標題與地點的字元上限。
 const MAX_TITLE_CHARS: usize = 80;
 const MAX_LOCATION_CHARS: usize = 40;
+/// 行程網頁連結的長度上限；更長的不附連結。
+const MAX_LINK_CHARS: usize = 900;
 /// 單一 ICS 訂閱的回應大小上限。
 const MAX_ICS_BYTES: usize = 8 * 1024 * 1024;
 /// 最多同時訂閱的 ICS 網址數。
@@ -89,6 +91,8 @@ pub(crate) struct CalEvent {
     pub title: String,
     /// 地點（未清洗）
     pub location: String,
+    /// 行程自己附的網頁（未檢查）；沒有時為空字串
+    pub link: String,
     /// 來源
     pub source: Source,
 }
@@ -122,6 +126,46 @@ fn sanitize(text: &str, max_chars: usize) -> String {
         count += needed;
     }
     out
+}
+
+/// 可以交給瀏覽器的行程連結：公開網站的 `https://`，不帶帳號密碼或自訂連接埠。
+///
+/// 連結常由別人寫在邀請裡，所以用正式的解析器取出主機；卡片開啟前會顯示它。
+fn safe_link(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    // 訂閱用的 `webcal://` 會被視為 https，行程的網頁不接受
+    let https = raw.get(..8)?.eq_ignore_ascii_case("https://");
+    let target = deskkit_common::net_guard::parse_outbound_url(raw)
+        .ok()
+        .filter(|_| https)?;
+    // 線路的分隔字元
+    let path = target
+        .path_and_query
+        .replace(';', "%3B")
+        .replace('|', "%7C");
+    let host = if target.host.contains(':') {
+        format!("[{}]", target.host)
+    } else {
+        target.host
+    };
+    let link = format!("https://{host}{path}");
+    (link.is_ascii() && link.len() <= MAX_LINK_CHARS).then_some(link)
+}
+
+/// `calendar/open?<連結>` 要開啟的連結：必須就是這個小工具行程資料裡的其中一筆。
+#[must_use]
+pub fn event_link<'a>(config: &BTreeMap<String, String>, action_path: &'a str) -> Option<&'a str> {
+    let link = action_path.trim().strip_prefix("calendar/open?")?;
+    config
+        .get(EVENTS_KEY)?
+        .split(';')
+        .filter_map(|field| field.strip_prefix("ev="))
+        .any(|row| row.split('|').nth(6) == Some(link))
+        .then_some(link)
+        .filter(|link| safe_link(link).as_deref() == Some(*link))
 }
 
 /// 行程在本機時區的顯示區間。
@@ -204,7 +248,7 @@ impl Horizon {
 ///
 /// 格式（單行，`;` 分隔的 `鍵=值`）：
 /// `v1;tz=<本機 UTC 偏移分鐘>;at=<同步 UNIX 秒>;st=<ok|partial|err|none>;`
-/// `marks=<YYYYMMDD>:<每日 0/1>;ev=<YYYYMMDD>|<HHMM 或 A>|<HHMM 或空>|<i/g/m>|<標題>|<地點>;…`
+/// `marks=<YYYYMMDD>:<每日 0/1>;ev=<YYYYMMDD>|<HHMM 或 A>|<HHMM 或空>|<i/g/m>|<標題>|<地點>[|<連結>];…`
 pub(crate) fn build_events_wire(
     events: &[CalEvent],
     status: &str,
@@ -244,12 +288,16 @@ pub(crate) fn build_events_wire(
             empty if empty.is_empty() => "（無標題）".to_string(),
             title => title,
         };
-        let row = format!(
+        let mut row = format!(
             "{}|{start_label}|{end_label}|{}|{title}|{}",
             compact_date(shown_day),
             event.source.code(),
             sanitize(&event.location, MAX_LOCATION_CHARS),
         );
+        if let Some(link) = safe_link(&event.link) {
+            row.push('|');
+            row.push_str(&link);
+        }
         let dedup_key = format!("{shown_day}|{start_label}|{title}");
         rows.push((
             shown_day,
@@ -318,6 +366,7 @@ pub fn preview_events_state(now_unix_secs: i64) -> String {
         end,
         title: title.to_string(),
         location: location.to_string(),
+        link: String::new(),
         source,
     };
     let events = [

@@ -252,6 +252,12 @@ impl Widget for TimeWidget {
                     calendar.cycle_style();
                     return true;
                 }
+                if action_id.starts_with(modes::calendar::OPEN_PREFIX) {
+                    if let Some(link) = calendar.press_event(action_id) {
+                        let _ = host_open_uri(&format!("deskkit-action://calendar/open?{link}"));
+                    }
+                    return true;
+                }
                 let Some(verb) = modes::calendar::host_action(action_id) else {
                     return false;
                 };

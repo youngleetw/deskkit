@@ -7,7 +7,7 @@ use deskkit_sdk::{
     SemanticColor, UiNode,
 };
 
-use super::{Calendar, GridSpec, PanelSpec, Style, Today, day_node, event_row, month_name};
+use super::{Calendar, GridSpec, PanelSpec, Style, Today, day_node, event_row, month_name, opens};
 use crate::almanac::{
     DayStyle, Moment, current_term, date_with_weekday, days_word, fact, holidays_from, iso_week,
     moment_line, moment_row, month, moon_phase, section, terms_from, week, weeks_in_month,
@@ -86,20 +86,20 @@ impl Calendar {
 
     /// 行程一行：色條、標題、時間。`units` 為標題的寬度預算。
     fn event_line(row: &EventRow, today: i64, units: u32) -> UiNode {
-        hstack(
+        let (name, when) = match row.press_text(units) {
+            Some((label, host)) => (host, label.to_string()),
+            None => (fit(&row.title, units), row.time_label(today)),
+        };
+        let line = hstack(
             6.0,
             vec![
                 text("[bar]", FONT_SECONDARY_MIN_DIP, 400, row.color()),
-                flexible_text(
-                    fit(&row.title, units),
-                    FONT_BODY_MIN_DIP,
-                    600,
-                    SemanticColor::Primary,
-                ),
+                flexible_text(name, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary),
                 UiNode::Spacer,
-                caption(row.time_label(today)),
+                caption(when),
             ],
-        )
+        );
+        opens(row, units, line)
     }
 
     /// 先列行程、再以節日補滿 `count` 行。

@@ -1260,7 +1260,23 @@ fn time() -> Vec<AuditSample> {
                 deskkit_connect::local_utc_offset_minutes(),
                 DEMO_NOW_MS / 1_000
             )),
+        // 有網頁的行程：平時，以及點過一次、顯示網域等第二次點擊
+        linked_events("event-links"),
+        linked_events("event-link-asked").step(Step::Action("open_event:4ce1922f1e8e2c98")),
     ]
+}
+
+fn linked_events(name: &'static str) -> AuditSample {
+    AuditSample::new(name, &["calendar"])
+        .with_config("ics_url", "https://example.com/calendar.ics")
+        .push(format!(
+            "calendar_events_state = v1;tz={};at={};st=ok;marks=20261201:0;\
+             ev=20261210|1400|1530|i|設計評審|3F 會議室|https://meet.example.com/deskkit/review?room=3;\
+             ev=20261211|1000|1030|m|牙醫回診||https://outlook.office.com/calendar/item/1;\
+             ev=20261212|A||i|繳信用卡費|",
+            deskkit_connect::local_utc_offset_minutes(),
+            DEMO_NOW_MS / 1_000
+        ))
 }
 
 fn focus() -> Vec<AuditSample> {

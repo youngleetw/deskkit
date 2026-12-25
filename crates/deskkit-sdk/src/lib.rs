@@ -63,7 +63,7 @@ pub fn host_open_uri(uri: &str) -> Result<(), String> {
     }
     #[cfg(not(feature = "wasm-component"))]
     {
-        let _ = uri;
+        notify_stub::record_open_uri(uri);
         Ok(())
     }
 }

@@ -131,6 +131,7 @@ fn parses_all_day_and_utc_events() {
             end: days_from_civil(2026, 12, 27),
             title: "聖誕假期".to_string(),
             location: "家, 客廳".to_string(),
+            link: String::new(),
             source: Source::Ics,
         }
     );

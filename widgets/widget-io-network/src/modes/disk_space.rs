@@ -6,12 +6,12 @@ use deskkit_sdk::time::HOST_TZ_CONFIG_KEY;
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, DiskVolumeSnapshot, FONT_BODY_MIN_DIP,
     FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, MaskedTelemetryBatch, SemanticColor, UiNode,
-    WidgetSize, host_kv_get, host_kv_set,
+    WidgetSize, host_kv_get, host_kv_set, host_open_uri,
 };
 
 use crate::parts::{
     Cell, HERO_DIP, SLIM_RING_DIP, cells, centered, chart_block, halves, lead, pad, panes, rule,
-    slim_card, slim_notice, table, text,
+    slim_card, slim_notice, table_with_actions, text,
 };
 use crate::shared::{
     SIDE_WIDTH, WIDE_SIDE_WIDTH, big_number, colored, column, detail_row, header, note, row,
@@ -36,6 +36,8 @@ const TOTAL: &str = "總容量";
 const DEGRADED_AFTER_MS: u64 = 3_000;
 /// 小卡片選定的磁碟（掛載點）在 KV 中的鍵；重新啟動後每個實例仍顯示各自的磁碟。
 const SELECTED_DRIVE_KEY: &str = "disk_space_drive";
+/// 點磁碟的動作識別碼前綴，之後接磁碟機代號。
+const OPEN_PREFIX: &str = "open_drive:";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Style {
@@ -152,14 +154,29 @@ fn capacity(bytes: u64, size: f32) -> UiNode {
     big_number(number, unit, size)
 }
 
+/// 點磁碟時的動作（`open_drive:C`）；不是單一磁碟（例如合計）時為 `None`。
+fn open_action(vol: &DiskVolumeSnapshot) -> Option<String> {
+    let letter = drive_name(vol).strip_suffix(':')?;
+    (letter.len() == 1).then(|| format!("{OPEN_PREFIX}{letter}"))
+}
+
+/// 點 `node` 就在檔案總管開啟這顆磁碟。
+fn opens(vol: &DiskVolumeSnapshot, node: UiNode) -> UiNode {
+    match open_action(vol) {
+        Some(action) => node.clickable(action),
+        None => node,
+    }
+}
+
 /// 單行磁碟列。
 fn bar(vol: &DiskVolumeSnapshot, value_text: String) -> UiNode {
-    UiNode::ProgressBar {
+    let line = UiNode::ProgressBar {
         label: drive_name(vol).to_string(),
         ratio: used_pct(vol) / 100.0,
         value_text,
         color: usage_color(used_pct(vol)),
-    }
+    };
+    opens(vol, line)
 }
 
 /// 完整磁碟列：名稱與百分比、比例條、已使用與可用容量。
@@ -176,7 +193,7 @@ fn rich_row(vol: &DiskVolumeSnapshot) -> UiNode {
             Some(note(format!("{FREE} {}", format_bytes(vol.free_bytes)))),
         ),
     ];
-    column(4.0, children)
+    opens(vol, column(4.0, children))
 }
 
 fn card(gap: f32, children: Vec<UiNode>) -> UiNode {
@@ -297,6 +314,16 @@ impl DiskSpace {
 
     /// 處理卡片動作。
     pub fn on_action(&mut self, action_id: &str) -> bool {
+        if let Some(letter) = action_id.strip_prefix(OPEN_PREFIX) {
+            if self
+                .volumes
+                .iter()
+                .any(|vol| open_action(vol).as_deref() == Some(action_id))
+            {
+                let _ = host_open_uri(&format!("deskkit-action://disk/open?{letter}"));
+            }
+            return false;
+        }
         match action_id {
             "next_drive" => {
                 if self.volumes.len() < 2 {
@@ -487,7 +514,7 @@ impl DiskSpace {
                     });
                     header(title(heading), full)
                 },
-                ring(vol, self.capacity_text(vol)),
+                opens(vol, ring(vol, self.capacity_text(vol))),
             ],
         )
     }
@@ -508,8 +535,13 @@ impl DiskSpace {
                 .iter()
                 .fold(0_u64, |acc, v| acc.saturating_add(f(v)))
         };
+        // 只有一顆磁碟時合計就是它，一樣可以點
+        let mount = match self.volumes.as_slice() {
+            [only] => only.mount.clone(),
+            _ => String::new(),
+        };
         DiskVolumeSnapshot {
-            mount: String::new(),
+            mount,
             used_bytes: sum(|v| v.used_bytes),
             total_bytes: sum(|v| v.total_bytes),
             free_bytes: sum(|v| v.free_bytes),
@@ -545,7 +577,7 @@ impl DiskSpace {
             CARD_GAP_COMPACT_DIP,
             vec![
                 self.heading(&drive_heading(vol), 0),
-                body.with_flex_share(1.0),
+                opens(vol, body.with_flex_share(1.0)),
             ],
         )
     }
@@ -601,7 +633,7 @@ impl DiskSpace {
         let rings = self
             .shown(MAX)
             .into_iter()
-            .map(|(_, vol)| column(0.0, vec![ring(vol, cell_label(vol, count))]));
+            .map(|(_, vol)| opens(vol, column(0.0, vec![ring(vol, cell_label(vol, count))])));
         card(
             CARD_GAP_COMPACT_DIP,
             vec![
@@ -630,15 +662,23 @@ impl DiskSpace {
                 if i > 0 {
                     nodes.push(UiNode::Spacer);
                 }
-                nodes.push(centered(plain_ring(vol).with_width(46.0)));
-                nodes.push(center(drive_name(vol), SemanticColor::Primary));
+                nodes.push(opens(
+                    vol,
+                    column(
+                        0.0,
+                        vec![
+                            centered(plain_ring(vol).with_width(46.0)),
+                            center(drive_name(vol), SemanticColor::Primary),
+                        ],
+                    ),
+                ));
             }
             nodes.push(UiNode::Spacer);
             nodes
         } else {
             // 圓環內放不下百分比：寫在下方
             let tiles = shown.map(|vol| {
-                column(
+                let tile = column(
                     0.0,
                     vec![
                         centered(empty_ring(vol).with_width(34.0)),
@@ -648,7 +688,8 @@ impl DiskSpace {
                             SemanticColor::Primary,
                         ),
                     ],
-                )
+                );
+                opens(vol, tile)
             });
             vec![UiNode::Spacer, halves(2.0, tiles), UiNode::Spacer]
         }
@@ -669,8 +710,10 @@ impl DiskSpace {
         if self.degraded {
             return slim_notice(size, name, "無法取得資料", SemanticColor::Warning);
         }
+        if self.style == Style::Grid && self.volumes.len() > 1 {
+            return slim_card(self.slim_rings(narrow));
+        }
         let children = match self.style {
-            Style::Grid if self.volumes.len() > 1 => self.slim_rings(narrow),
             Style::Bars if narrow => vec![
                 UiNode::Spacer,
                 center(name, SemanticColor::Secondary),
@@ -737,7 +780,15 @@ impl DiskSpace {
                 UiNode::Spacer,
             ],
         };
-        slim_card(children)
+        // 上下的彈性間隔留在外面：點擊範圍只包住內容
+        let mut children = children;
+        children.pop();
+        children.remove(0);
+        slim_card(vec![
+            UiNode::Spacer,
+            opens(vol, column(0.0, children)),
+            UiNode::Spacer,
+        ])
     }
 
     /// 今天與最近幾天的變化；沒有紀錄的項目不列出。
@@ -815,7 +866,7 @@ impl DiskSpace {
         let all = self.all_disks();
         let mut children = vec![
             self.counted_heading(MAX),
-            lead(ring(&all, String::new()), TALL_RING_DIP),
+            opens(&all, lead(ring(&all, String::new()), TALL_RING_DIP)),
         ];
         if self.volumes.len() == 1 {
             children.extend(tall_rows(self.drive_facts(0)));
@@ -864,7 +915,9 @@ impl DiskSpace {
         ];
         let count = self.volumes.len();
         if count == 1 {
-            children.push(plain_bar(&all));
+            let mut lead = children.split_off(1);
+            lead.push(plain_bar(&all));
+            children.push(opens(&all, column(CARD_GAP_COMPACT_DIP, lead)));
             children.extend(tall_rows(self.drive_facts(0).split_off(1)));
             children.push(rule());
             children.push(self.chart_or_short_hint());
@@ -942,7 +995,10 @@ impl DiskSpace {
                 .map(|(label, value)| detail_row(label, value)),
         );
         rows.push(UiNode::Spacer);
-        beside(ring(all, String::new()), width, column(3.0, rows))
+        opens(
+            all,
+            beside(ring(all, String::new()), width, column(3.0, rows)),
+        )
     }
 
     /// 一顆磁碟：名稱與比例條，下方為明細；`full` 時數字較大，並有自己的走勢。
@@ -988,7 +1044,7 @@ impl DiskSpace {
         let mut nodes = vec![row(CARD_GAP_COMPACT_DIP, head), plain_bar(vol), figures];
         let grows = chart.is_some();
         nodes.extend(chart);
-        let block = column(if grows { 2.0 } else { 4.0 }, nodes);
+        let block = opens(vol, column(if grows { 2.0 } else { 4.0 }, nodes));
         if grows {
             block.with_flex_share(1.0)
         } else {
@@ -1038,8 +1094,9 @@ impl DiskSpace {
             .usage_chart(&self.volumes, "已使用空間 · ", true)
             .filter(|_| self.volumes.len() == 4);
         let charted = chart.is_some();
-        let rows = self
-            .shown(max)
+        let shown = self.shown(max);
+        let actions: Vec<String> = shown.iter().filter_map(|(_, v)| open_action(v)).collect();
+        let rows = shown
             .into_iter()
             .map(|(_, vol)| {
                 vec![
@@ -1052,10 +1109,11 @@ impl DiskSpace {
             .collect();
         (
             vec![
-                table(
+                table_with_actions(
                     &[-30.0, 1.0, -38.0, -62.0],
                     &["磁碟", "", "比例", self.metric_label()],
                     rows,
+                    &actions,
                     if charted { 3.0 } else { 5.0 },
                 ),
                 pad(4.0),
@@ -1096,8 +1154,9 @@ impl DiskSpace {
             .any(|(label, _)| label == "今天");
         // 下方還有走勢圖時排緊一些
         let gap = if self.volumes.len() <= 4 { 3.0 } else { 5.0 };
-        let rows = self
-            .shown(max)
+        let shown = self.shown(max);
+        let actions: Vec<String> = shown.iter().filter_map(|(_, v)| open_action(v)).collect();
+        let rows = shown
             .into_iter()
             .map(|(i, vol)| {
                 let mut cells = vec![
@@ -1127,24 +1186,27 @@ impl DiskSpace {
             })
             .collect();
         if wide && !changed {
-            table(
+            table_with_actions(
                 &[-30.0, 1.0, -40.0, -62.0, -62.0, -62.0],
                 &["磁碟", "", "比例", USED, FREE, TOTAL],
                 rows,
+                &actions,
                 gap,
             )
         } else if wide {
-            table(
+            table_with_actions(
                 &[-30.0, 1.0, -40.0, -62.0, -62.0, -62.0, -62.0],
                 &["磁碟", "", "比例", USED, FREE, TOTAL, "今天"],
                 rows,
+                &actions,
                 gap,
             )
         } else {
-            table(
+            table_with_actions(
                 &[-30.0, 1.0, -36.0, -60.0, -60.0],
                 &["磁碟", "", "比例", USED, FREE],
                 rows,
+                &actions,
                 gap,
             )
         }
@@ -1190,7 +1252,8 @@ impl DiskSpace {
         const MAX: usize = 7;
         let all = self.all_disks();
         let mut children = vec![self.counted_heading(MAX)];
-        children.extend(self.number_summary(&all));
+        let summary = column(CARD_GAP_COMPACT_DIP, self.number_summary(&all));
+        children.push(opens(&all, summary));
         children.push(rule());
         match self.volumes.as_slice() {
             [_] => children.push(self.chart_or_hint()),
@@ -1355,7 +1418,10 @@ impl DiskSpace {
                 detail_row(label, value)
             }));
             nodes.push(chart.unwrap_or(UiNode::Spacer));
-            (0.0, vec![column(5.0, nodes).with_flex_share(1.0)])
+            (
+                0.0,
+                vec![opens(vol, column(5.0, nodes).with_flex_share(1.0))],
+            )
         };
         let mut columns: Vec<(f32, Vec<UiNode>)> = self
             .volumes
@@ -1395,14 +1461,14 @@ impl DiskSpace {
                     .into_iter()
                     .map(|(label, value)| detail_row(label, value)),
             );
-            column(4.0, nodes)
+            opens(vol, column(4.0, nodes))
         });
         halves(24.0, columns)
     }
 
     fn wide_ring(&self) -> UiNode {
         let all = self.all_disks();
-        let mut side = vec![lead(ring(&all, String::new()), LEAD_RING_DIP)];
+        let mut side = vec![opens(&all, lead(ring(&all, String::new()), LEAD_RING_DIP))];
         let mut facts: Vec<(&str, String)> = self.capacity_facts(&all);
         facts.extend(self.change_facts());
         let single = self.volumes.len() == 1;
@@ -1500,7 +1566,7 @@ impl DiskSpace {
                     .into_iter()
                     .map(|(label, value)| detail_row(label, value)),
             );
-            column(4.0, nodes)
+            opens(vol, column(4.0, nodes))
         });
         halves(gap, columns)
     }
@@ -1512,8 +1578,7 @@ impl DiskSpace {
         // 「沒有變化」放大後比旁邊的容量還搶眼：這裡只寫有變化的
         let changes = self.change_facts().into_iter();
         figures.extend(changes.filter(|(_, text)| text != NO_CHANGE));
-        let mut children = vec![
-            self.counted_heading(MAX),
+        let summary = vec![
             halves(
                 12.0,
                 figures
@@ -1521,6 +1586,10 @@ impl DiskSpace {
                     .map(|(label, value)| figure(label, &value)),
             ),
             plain_bar(&all),
+        ];
+        let mut children = vec![
+            self.counted_heading(MAX),
+            opens(&all, column(CARD_GAP_COMPACT_DIP, summary)),
             rule(),
         ];
         match self.volumes.as_slice() {
@@ -1682,13 +1751,14 @@ fn bar_cell(vol: &DiskVolumeSnapshot) -> Cell {
 
 /// 小圓環在左，文字在右。
 fn tile(vol: &DiskVolumeSnapshot, lines: Vec<UiNode>) -> UiNode {
-    row(
+    let line = row(
         10.0,
         vec![
             plain_ring(vol).with_width(TILE_RING_DIP),
             column(0.0, lines).with_flex_share(1.0),
         ],
-    )
+    );
+    opens(vol, line)
 }
 
 /// 固定直徑的圓環在左，內容在右。
@@ -1713,6 +1783,68 @@ fn tall_rows(facts: Vec<(&str, String)>) -> Vec<UiNode> {
             .map(|(label, value)| detail_row(label, value))
             .collect(),
     )]
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use deskkit_sdk::{DiskSnapshot, FlatNodeKind};
+
+    fn vol(mount: &str) -> DiskVolumeSnapshot {
+        DiskVolumeSnapshot {
+            mount: mount.to_string(),
+            used_bytes: 600 << 30,
+            total_bytes: 900 << 30,
+            free_bytes: 300 << 30,
+            used_pct: 66.0,
+        }
+    }
+
+    /// 每一種尺寸與風格都能點開列出的磁碟；合計、不是代號的磁碟與空卡片點不了。
+    #[test]
+    fn every_listed_drive_can_be_opened() {
+        for mounts in [
+            &["C:\\"][..],
+            &["C:\\", "D:\\"],
+            &["C:\\", "D:\\", "E:\\", "F:\\", "G:\\"],
+        ] {
+            for style in ["ring_overview", "bars_list", "minimal_cards"] {
+                let mut disk = DiskSpace::default();
+                disk.configure("disk_space_display_style", style);
+                let covers = |disk: &DiskSpace, size| -> Vec<String> {
+                    let nodes = disk.render(size).to_flat_nodes().into_iter();
+                    nodes
+                        .filter_map(|n| match n.kind {
+                            FlatNodeKind::Button { action_id, .. } => Some(action_id),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                for size in WidgetSize::ALL {
+                    assert_eq!(covers(&disk, size), Vec::<String>::new(), "空卡片");
+                }
+                let _ = disk.on_telemetry(&MaskedTelemetryBatch {
+                    disk: Some(DiskSnapshot {
+                        volumes: mounts.iter().map(|m| vol(m)).collect(),
+                    }),
+                    ..MaskedTelemetryBatch::default()
+                });
+                for size in WidgetSize::ALL {
+                    let mut found = covers(&disk, size);
+                    let drawn = found.len();
+                    found.sort();
+                    found.dedup();
+                    assert_eq!(found.len(), drawn, "{size:?} {style} 重複");
+                    let one = matches!(size, WidgetSize::Small2x2) || size.is_slim();
+                    let least = if one { 1 } else { mounts.len().min(3) };
+                    assert!(found.len() >= least, "{size:?} {style} {found:?}");
+                    assert!(found.iter().all(|id| id.starts_with(OPEN_PREFIX)));
+                }
+            }
+        }
+        assert_eq!(open_action(&vol("")), None);
+        assert_eq!(open_action(&vol("\\\\server\\share")), None);
+    }
 }
 
 #[cfg(test)]
