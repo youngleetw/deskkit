@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{WidgetSize, WidgetToneConfig};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -83,11 +84,11 @@ pub enum ManagerDragInput {
 pub struct ManagerDragStart {
     /// 套件 ID
     pub package: String,
-    /// 顯示模式（`None` 使用套件預設）
-    pub mode: Option<String>,
+    /// 模式與樣式（沒有指定的使用套件預設）
+    pub look: WidgetLook,
     /// 卡片尺寸
     pub size: WidgetSize,
-    /// 放下後會使用的設定值（已套用 `mode`）
+    /// 放下後會使用的設定值（已套用 `look`）
     pub config_values: BTreeMap<String, String>,
     /// 放下後會使用的色調
     pub tone: WidgetToneConfig,
@@ -159,7 +160,7 @@ struct CardPress {
 #[derive(Debug, Clone)]
 struct ActiveDrag {
     package: String,
-    mode: Option<String>,
+    look: WidgetLook,
     size: WidgetSize,
     /// 只有側邊欄是取消區
     sidebar_only: bool,
@@ -380,7 +381,7 @@ impl WindowRuntime<'_, '_> {
         } else {
             self.ensure_anim_timer(hwnd);
         }
-        let HitId::ShelfCard(w, ref mode, size) = press.hit else {
+        let HitId::ShelfCard(w, ref look, size) = press.hit else {
             return;
         };
         if let Some(reason) = refusal(&self.ui, w) {
@@ -406,9 +407,9 @@ impl WindowRuntime<'_, '_> {
         };
         let start = ManagerDragStart {
             package: entry.manifest.widget.id.clone(),
-            mode: mode.clone(),
+            look: look.clone(),
             size,
-            config_values: gallery::config_for_mode(&config, mode.as_deref()),
+            config_values: gallery::config_for_look(&config, look),
             tone: tone.unwrap_or(self.ui.widget_tone),
             font_family: font
                 .or_else(|| (!self.ui.widget_font.is_empty()).then(|| self.ui.widget_font.clone())),
@@ -418,7 +419,7 @@ impl WindowRuntime<'_, '_> {
         };
         self.shelf_drag.active = Some(ActiveDrag {
             package: start.package.clone(),
-            mode: start.mode.clone(),
+            look: start.look.clone(),
             size,
             sidebar_only: area.is_some_and(|(_, sidebar)| sidebar),
             window: window_rect(hwnd),
@@ -456,7 +457,7 @@ impl WindowRuntime<'_, '_> {
                 .iter()
                 .position(|e| e.manifest.widget.id == drag.package);
             if let Some(w) = w {
-                self.place_from_shelf(w, drag.mode.as_deref(), drag.size);
+                self.place_from_shelf(w, &drag.look, drag.size);
             }
         }
         self.redraw(hwnd);
@@ -693,7 +694,7 @@ mod tests {
     }
 
     fn card_hit() -> HitId {
-        HitId::ShelfCard(0, Some("memory".to_string()), WidgetSize::Medium4x2)
+        HitId::ShelfCard(0, WidgetLook::of_mode(Some("memory")), WidgetSize::Medium4x2)
     }
 
     fn client(x: i16, y: i16) -> isize {
@@ -819,7 +820,7 @@ mod tests {
             vec![ManagerInstanceAdd {
                 package: "com.example.monitor".to_string(),
                 size: WidgetSize::Medium4x2,
-                mode: Some("memory".to_string()),
+                look: WidgetLook::of_mode(Some("memory")),
                 copy_of: None,
             }]
         );
@@ -885,7 +886,7 @@ mod tests {
         });
         // 停用中的第一個實例可能留有別種內容：由宿主依磁碟上的資料決定沿用哪一個
         assert_eq!(host.borrow().added.len(), 1);
-        assert_eq!(host.borrow().added[0].mode.as_deref(), Some("memory"));
+        assert_eq!(host.borrow().added[0].look.mode.as_deref(), Some("memory"));
         assert_eq!(host.borrow().enabled, Vec::<String>::new());
     }
 

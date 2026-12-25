@@ -57,6 +57,9 @@ pub(crate) mod fs_lock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_config;
 
+/// 小工具的樣子（模式與款式）：小工具庫列出的每一張卡片
+pub mod widget_look;
+
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic_file;
@@ -2774,6 +2777,12 @@ pub struct ConfigChoiceOption {
     /// 省略或管理中心不認得時改以文字顯示
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub picture: String,
+    /// 選填：一句話說明這個選項顯示什麼。`mode` 的選項寫了，小工具庫就列在名稱下面；省略時用套件的說明
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// 選填：款式選項在這些尺寸看起來與排在前面的款式相同，小工具庫在那些尺寸不重複列出
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_at: Vec<WidgetSize>,
     /// 宿主在執行期補上的內容（見 [`host_options`]）；資訊清單不能宣告
     #[serde(skip)]
     pub extra: host_options::OptionExtra,
@@ -3365,6 +3374,7 @@ impl WidgetManifest {
                 )));
             }
             self.check_options_from(field)?;
+            self.check_option_details(field)?;
             config_list::check_declaration(field, &self.config)?;
             if !field.group.is_empty() {
                 check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
@@ -3588,6 +3598,31 @@ impl WidgetManifest {
                 "config field '{}': options_from requires the '{permission}' telemetry permission",
                 field.key
             )));
+        }
+        Ok(())
+    }
+
+    /// 選項的說明可以顯示；`same_at` 只列支援的尺寸，而且排在最前面的選項每個尺寸都列得出來。
+    fn check_option_details(&self, field: &WidgetConfigField) -> Result<(), ManifestError> {
+        let first = field.options.iter().position(|option| !option.legacy);
+        for (i, option) in field.options.iter().enumerate() {
+            if !option.description.is_empty() {
+                check_display_text(
+                    "config.options.description",
+                    &option.description,
+                    MAX_WIDGET_DESCRIPTION_CHARS,
+                )?;
+            }
+            let known = option
+                .same_at
+                .iter()
+                .all(|size| self.widget.sizes.contains(size));
+            if !known || (Some(i) == first && !option.same_at.is_empty()) {
+                return Err(ManifestError::Validation(format!(
+                    "config field '{}': option '{}' has an invalid same_at",
+                    field.key, option.value
+                )));
+            }
         }
         Ok(())
     }

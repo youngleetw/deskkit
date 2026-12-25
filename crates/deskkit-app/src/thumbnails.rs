@@ -12,6 +12,7 @@ use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::media_timeline::{MediaTimeline, NORMAL_RATE};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
     AudioSnapshot, BatteryPart, BatteryPartKind, BatterySnapshot, CpuCoreSample, CpuCoresSnapshot,
     CpuSnapshot, DiskIoDevice, DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatUiNode,
@@ -386,17 +387,36 @@ impl PreviewThumbnails {
         self.cache.clear();
     }
 
-    /// `input` 在小工具庫與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
+    /// `input` 在小工具庫（共用尺寸為 `shelf_size`）與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
     /// 與實機上無法載入的套件相同。`empty` 為真時畫沒有任何真實資料時的樣子（示意內容）。
     pub fn for_input(
         &mut self,
         gpu: &SharedGpuDevice,
         registry: &PackageRegistry,
         input: &ManagerCenterInput,
+        shelf_size: Option<WidgetSize>,
         empty: bool,
     ) -> Vec<ManagerPreviewThumbnail> {
+        let shelf_size = shelf_size.unwrap_or(WidgetSize::Medium4x2);
+        let sizes = |id: &str| -> (Vec<WidgetSize>, Option<WidgetSize>) {
+            let of_package = input.widgets.iter().filter(|w| w.manifest.widget.id == id);
+            let nearest = of_package
+                .clone()
+                .next()
+                .and_then(|w| shelf_size.nearest_in(&w.manifest.widget.sizes));
+            (of_package.map(|w| w.selected_size).collect(), nearest)
+        };
         manager_thumbnail_requests(input, PREVIEW_DPI_SCALE)
             .into_iter()
+            .filter(|req| {
+                // 目前設定的樣子只出現在設定頁；其他樣子只出現在小工具庫
+                let (selected, shelf) = sizes(&req.widget_id);
+                if req.shown == WidgetLook::default() {
+                    selected.contains(&req.size) || Some(req.size) == shelf
+                } else {
+                    Some(req.size) == shelf
+                }
+            })
             .map(|req| {
                 let failed = input
                     .widgets
@@ -428,7 +448,7 @@ impl PreviewThumbnails {
                 ManagerPreviewThumbnail {
                     widget_id: req.widget_id,
                     size: req.size,
-                    mode: req.mode,
+                    shown: req.shown,
                     result,
                 }
             })

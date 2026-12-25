@@ -36,16 +36,19 @@ menu = true
 [[config.options]]
 value = "timer"
 label = "倒數計時"
+description = "倒數一段時間"
 picture = "icon:timer"
 
 [[config.options]]
 value = "stopwatch"
 label = "碼錶"
+description = "從零開始計時與分圈"
 picture = "icon:stopwatch"
 
 [[config.options]]
 value = "pomodoro"
 label = "番茄鐘"
+description = "專注與休息輪流"
 picture = "icon:tomato"
 
 [[config]]

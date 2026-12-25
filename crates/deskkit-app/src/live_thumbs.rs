@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
+use deskkit_common::widget_look::StylePick;
 use deskkit_common::{
     FlatUiNode, MaskedTelemetryBatch, PerformanceBatch, RefreshMode, ThemeMode, WidgetManifest,
     WidgetSize, ui_copy,
@@ -785,10 +786,12 @@ enum Content {
     Sample(Option<Sample>),
 }
 
-/// 一個「套件＋模式」的預覽沙盒。
+/// 一個「套件＋模式＋樣式」的預覽沙盒。
 struct LiveInstance {
     package: String,
     mode: String,
+    /// 展示架上的樣式：每種樣式各有自己的沙盒，每秒更新時不必來回換設定
+    style: Option<StylePick>,
     sandbox: SandboxedComponentWidget,
     /// 已送進沙盒的設定
     config: BTreeMap<String, String>,
@@ -807,7 +810,7 @@ impl LiveInstance {
     fn load(
         wasm_host: &WasmComponentHost,
         pkg: &InstalledWidgetPackage,
-        mode: String,
+        (mode, style): (String, Option<StylePick>),
         sample: bool,
         defaults_dir: &Path,
     ) -> Result<Self, String> {
@@ -820,6 +823,7 @@ impl LiveInstance {
         Ok(Self {
             package: pkg.id().to_string(),
             mode,
+            style,
             sandbox,
             config: BTreeMap::new(),
             fed_ts: 0,
@@ -1283,8 +1287,14 @@ impl ThumbnailHost {
             wallpaper,
             origin_px: desktop.map_or(DEFAULT_ORIGIN_PX, |state| state.origin_px),
             // 圖示依項目位置對應：項目設定完全相同時才能借用
+            // 樣式不影響圖示
             tiles: desktop
-                .filter(|state| settings.iter().all(|(k, v)| state.config.get(k) == Some(v)))
+                .filter(|state| {
+                    let style = req.shown.style.as_ref().map(|s| s.key.as_str());
+                    settings
+                        .iter()
+                        .all(|(k, v)| Some(k.as_str()) == style || state.config.get(k) == Some(v))
+                })
                 .and_then(|state| state.tiles.clone()),
         };
         let config = preview_config(&pkg.manifest, settings.clone(), desktop, &self.local);
@@ -1377,7 +1387,7 @@ impl ThumbnailHost {
             || self.probe.want(LocalQuery::Audio, now_ms)
     }
 
-    /// 取得（必要時載入）這個「套件＋模式」的沙盒（`sample` 為示意內容用的那一個）；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
+    /// 取得（必要時載入）這個「套件＋模式＋樣式」的沙盒（`sample` 為示意內容用的那一個）；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
     fn instance_index(
         &mut self,
         wasm_host: &WasmComponentHost,
@@ -1394,6 +1404,7 @@ impl ThumbnailHost {
         if let Some(index) = self.live.iter().position(|i| {
             i.package == pkg.id()
                 && i.mode == mode
+                && i.style == req.shown.style
                 && matches!(i.content, Content::Sample(_)) == sample
         }) {
             return Ok(Some(index));
@@ -1413,7 +1424,13 @@ impl ThumbnailHost {
             }
         }
         let began = Instant::now();
-        let loaded = LiveInstance::load(wasm_host, pkg, mode, sample, &self.defaults_dir);
+        let loaded = LiveInstance::load(
+            wasm_host,
+            pkg,
+            (mode, req.shown.style.clone()),
+            sample,
+            &self.defaults_dir,
+        );
         self.stats.longest_load = self.stats.longest_load.max(began.elapsed());
         match loaded {
             Ok(instance) => {

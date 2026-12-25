@@ -181,6 +181,8 @@ fn option(value: String, label: String, extra: OptionExtra) -> ConfigChoiceOptio
         label,
         legacy: false,
         picture: String::new(),
+        description: String::new(),
+        same_at: Vec::new(),
         extra,
     }
 }

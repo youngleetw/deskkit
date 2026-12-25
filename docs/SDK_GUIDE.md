@@ -577,6 +577,8 @@ host_only = false                     # 選填：true 表示只有宿主使用�
 value = "bars"
 label = "進度條"
 picture = "bars_three"                # 選填：tiles 的示意圖名稱，見下方說明
+description = ""                      # 選填：一句話說明這個選項顯示什麼；`mode` 的選項會列在小工具庫
+# same_at = ["small_2x2"]             # 選填：在這些尺寸看起來與前面的樣式相同，見下方「小工具庫的樣式」
 [[config.options]]
 value = "rings"
 label = "圓環"
@@ -760,6 +762,10 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   （例如小卡片放不下程式排行）。只列出任何設定下都看不到的組合；同樣只影響採集，不改變權限。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫不列出標成 `legacy` 的 `mode` 選項；
   設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
+- **小工具庫的樣式**：小工具庫把每種顯示內容（`mode`）的每個樣式都列成一張可以直接加入的預覽，不必另外登記。
+  樣式取自該內容看得見的第一個基本設定：`type = "choice"`、`presentation = "tiles"`、鍵以 `style` 或 `layout` 結尾，
+  而且有兩個以上不是 `legacy` 的選項；名稱就是選項的 `label`，搜尋也找得到。某個樣式在某些尺寸和前面的樣式看起來一樣時，
+  用 `same_at` 列出那些尺寸，就不會重複出現；排在最前面的選項不能寫 `same_at`。
 - **`visible_when`**（`[[config]]` 與 `[[actions]]`）：`key` 是同一份 Manifest 已宣告的設定；`equals`（單一值）與
   `any_of`（多個值，任一相符）必須恰好填一個，而且值必須是該設定可能出現的值，否則 `wgt verify` 失敗。
   設定欄位不符條件時從設定頁隱藏，已存的值保留；它依賴的欄位被隱藏時也一起隱藏，條件不可互相循環。

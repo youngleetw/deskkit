@@ -39,16 +39,19 @@ presentation = "tiles"
 [[config.options]]
 value = "disk-io"
 label = "磁碟活動"
+description = "讀寫速度與忙碌程度"
 picture = "icon:disk_io"
 
 [[config.options]]
 value = "disk-space"
 label = "儲存空間"
+description = "每個磁碟還剩多少空間"
 picture = "icon:drive"
 
 [[config.options]]
 value = "network"
 label = "網路狀態"
+description = "下載、上傳與目前的連線"
 picture = "icon:wifi"
 
 [[config]]
