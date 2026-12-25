@@ -85,12 +85,12 @@ const STATUS: [[ColorRgba; 3]; 3] = [
 const PALE_STATUS: [ColorRgba; 3] = [
     rgb(0x8C, 0xF0, 0xA6),
     rgb(0xFF, 0xCF, 0x7A),
-    rgb(0xFF, 0x9B, 0x93),
+    rgb(0xFF, 0x8F, 0x86),
 ];
 /// 狀態文字的對比低於這個值時數字改用一般字色。
 const STATUS_ENOUGH: f32 = 2.9;
 /// ▲▼ 後方的整體對比低於這個值時換成同色相裡最清楚的一版；它一定有顏色，不會變成白或黑。
-const GLYPH_ENOUGH: f32 = 2.2;
+const GLYPH_ENOUGH: f32 = 1.7;
 
 #[allow(clippy::cast_lossless)]
 const fn rgb(r: u8, g: u8, b: u8) -> ColorRgba {
