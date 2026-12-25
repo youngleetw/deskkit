@@ -472,8 +472,18 @@ pub struct ShelfContent {
     pub caption: String,
     /// 整頁共用的尺寸，不支援時為最接近的一個；載入失敗的套件為 `None`（整個套件一列，說明原因）
     pub size: Option<WidgetSize>,
-    /// 這個尺寸看得出不同的每種樣子與名稱（沒有樣式可選時只有一個，名稱是空的）
+    /// 要列出的每種樣子與名稱：這個尺寸看得出不同的，搜尋樣式名稱時只有符合的
+    /// （沒有樣式可選時只有一個，名稱是空的）
     pub looks: Vec<(WidgetLook, String)>,
+    /// 還有幾種樣式不符合搜尋
+    pub others: usize,
+}
+
+impl ShelfContent {
+    /// 只有一種樣子：沒有可以展開的，直接在列上加入。
+    fn single(&self) -> bool {
+        self.looks.len() + self.others == 1
+    }
 }
 
 /// 展示架的一類內容。
@@ -665,18 +675,29 @@ fn package_contents(ui: &ManagerUiState, w: usize) -> Vec<ShelfContent> {
     found
         .into_iter()
         .map(|mode| {
-            let mut looks = gallery::shelf_looks(&entry.manifest, mode.as_deref(), size);
-            gallery::hits_first(&terms, &mut looks, |(_, name)| name);
+            let name = instances::content_name(&entry.manifest, mode.as_deref());
+            let looks = gallery::shelf_looks(&entry.manifest, mode.as_deref(), size);
+            let own = [name.as_str(), widget.name.as_str(), category.as_str()];
+            let (mut looks, rest) =
+                gallery::split_hits(&terms, &own, looks, |(_, name)| name.as_str());
+            let caption = gallery::content_caption(&entry.manifest, mode.as_deref());
+            let id = ContentId {
+                package: widget.id.clone(),
+                mode,
+            };
+            let others = rest.len();
+            if ui.shelf.every_look.contains(&id) {
+                // 接在符合的後面，已經列出的不移動
+                looks.extend(rest);
+            }
             ShelfContent {
                 widget: w,
-                name: instances::content_name(&entry.manifest, mode.as_deref()),
-                caption: gallery::content_caption(&entry.manifest, mode.as_deref()),
-                id: ContentId {
-                    package: widget.id.clone(),
-                    mode,
-                },
+                name,
+                caption,
+                id,
                 size,
                 looks,
+                others,
             }
         })
         .collect()
@@ -712,6 +733,7 @@ fn shelf_signature(ui: &ManagerUiState) -> u64 {
         &ui.shelf.category,
         &ui.shelf.content,
         ui.shelf.size,
+        &ui.shelf.every_look,
     )
         .hash(&mut hasher);
     for category in &ui.custom_categories {
@@ -815,6 +837,35 @@ impl ShelfFolds {
         ui.spring_value(&self.spring_key(id), target)
             .clamp(0.0, 1.0)
     }
+}
+
+/// 一種內容在目前清單上列出的樣式數；不在清單上時為 `None`。
+pub fn listed_looks(ui: &ManagerUiState, id: &ContentId) -> Option<usize> {
+    let groups = shelf_groups(ui);
+    let content = groups.iter().flat_map(|g| &g.contents).find(|c| c.id == *id)?;
+    Some(content.looks.len())
+}
+
+/// 搜尋時「另外 N 種」的按鈕文字；沒有藏起來的樣式時為 `None`。
+pub fn others_label(ui: &ManagerUiState, id: &ContentId) -> Option<String> {
+    let groups = shelf_groups(ui);
+    let content = groups.iter().flat_map(|g| &g.contents).find(|c| c.id == *id)?;
+    match content.others {
+        0 => None,
+        _ if ui.shelf.every_look.contains(id) => Some("只看符合的".to_string()),
+        n => Some(format!("另外 {n} 種")),
+    }
+}
+
+/// 列出或收起不符合搜尋的樣式。
+pub fn toggle_others(ui: &mut ManagerUiState, id: &ContentId) {
+    let list = &mut ui.shelf.every_look;
+    if let Some(at) = list.iter().position(|known| known == id) {
+        list.remove(at);
+    } else {
+        list.push(id.clone());
+    }
+    ui.animating = true;
 }
 
 /// 這種內容在目前的清單上展開中嗎？
@@ -1548,7 +1599,7 @@ unsafe fn paint_row(
     let bounds = row.row;
     let colors = page.colors;
     let hit = HitId::ShelfFold(w, content.id.mode.clone());
-    let single = content.looks.len() == 1;
+    let single = content.single();
     let closed = 1.0 - row.open;
     let previews: Vec<FocusRect> = block
         .previews
@@ -1579,6 +1630,15 @@ unsafe fn paint_row(
         let place = FocusRect::new(tail.right - width, top, tail.right, top + 24.0);
         (label, hit, place)
     });
+    // 搜尋樣式名稱時：展開後可以把其他樣式也列出來
+    let others = others_label(ui, &content.id)
+        .filter(|_| row.open > 0.5)
+        .map(|label| {
+            let width = add_button_width(page, &label);
+            let top = f32::midpoint(bounds.top, bounds.bottom) - 12.0;
+            let place = FocusRect::new(tail.left - width, top, tail.left, top + 24.0);
+            (label, HitId::ShelfOthers(w, content.id.mode.clone()), place)
+        });
     let visible = in_view(ui, bounds, list_clip);
     if visible && closed > 0.001 {
         // 每次都登記，不論這次重畫有沒有碰到這一列：縮圖晚點才到時要知道重畫哪裡。
@@ -1621,7 +1681,9 @@ unsafe fn paint_row(
                 false,
             )?;
             // 展開後小預覽淡出，說明可以用到整列的寬度
-            let text_right = if row.open > 0.5 {
+            let text_right = if let Some((_, _, place)) = &others {
+                place.left
+            } else if row.open > 0.5 {
                 tail.left
             } else {
                 previews.first().map_or(tail.left, |r| r.left)
@@ -1677,6 +1739,10 @@ unsafe fn paint_row(
                 colors.text_secondary,
                 0,
             )?;
+            if let Some((label, hit, place)) = &others {
+                let lit = ui.hovered.as_ref() == Some(hit);
+                draw_add_button(page, label, *place, lit)?;
+            }
             if let Some((label, hit, place)) = &button {
                 let lit = ui.hovered.as_ref() == Some(hit);
                 draw_add_button(page, label, *place, lit)?;
@@ -1732,6 +1798,12 @@ unsafe fn paint_row(
         });
     }
     if let Some((_, id, place)) = button {
+        ui.hits.push(HitZone {
+            id,
+            rect: rect(place),
+        });
+    }
+    if let Some((_, id, place)) = others {
         ui.hits.push(HitZone {
             id,
             rect: rect(place),
