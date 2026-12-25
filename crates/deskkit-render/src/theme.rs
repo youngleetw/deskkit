@@ -212,7 +212,7 @@ impl ThemePalette {
         let light = Self::for_mode(ThemeMode::Light);
         Self {
             text_secondary: ColorRgba::new(0.16, 0.15, 0.18, 0.84),
-            text_tertiary: ColorRgba::new(0.18, 0.17, 0.20, 0.72),
+            text_tertiary: ColorRgba::new(0.18, 0.17, 0.20, 0.74),
             button_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.07),
             button_hover_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.13),
             button_pressed_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.20),

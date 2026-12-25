@@ -1111,7 +1111,10 @@ mod tests {
     #[test]
     fn manifest_keeps_every_item_key() {
         let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
-        let blocks: Vec<&str> = manifest.split("[[config]]\n").skip(3).collect();
+        let blocks: Vec<&str> = manifest
+            .split("[[config]]\n")
+            .filter(|block| block.starts_with("key = \"item_"))
+            .collect();
         assert_eq!(blocks.len(), MAX_LAUNCHER_ITEMS);
         for (i, block) in blocks.iter().enumerate() {
             let n = i + 1;

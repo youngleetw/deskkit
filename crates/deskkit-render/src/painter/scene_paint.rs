@@ -492,6 +492,10 @@ impl Scene<'_> {
         /// 太陽的半徑 (DIP)。
         const SUN: f32 = 5.5;
         const STEPS: u16 = 96;
+        // 放不下太陽的範圍不畫，才不會畫到框外
+        if p.width < 4.0 * SUN || p.height < 4.0 * SUN {
+            return Ok(());
+        }
         let palette = self.palette;
         let surface = icon_surface_for(palette);
         // 暖黃的太陽；淺色卡片上深一些才看得清楚

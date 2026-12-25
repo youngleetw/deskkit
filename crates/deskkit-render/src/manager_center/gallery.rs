@@ -1204,7 +1204,11 @@ mod tests {
             ("記憶體", vec![("system-monitor", Some("memory"))]),
             ("處理器", vec![("system-monitor", Some("cpu"))]),
             ("GPU", vec![("system-monitor", Some("gpu"))]),
-            ("農曆", vec![("time", Some("clock"))]),
+            // 行事曆與時鐘都有農曆的樣式
+            (
+                "農曆",
+                vec![("time", Some("calendar")), ("time", Some("clock"))],
+            ),
             ("行事曆", vec![("time", Some("calendar"))]),
             // 改名前的名稱也找得到
             ("處理序排行", vec![("system-monitor", Some("processes"))]),

@@ -18,8 +18,11 @@ pub(super) const DISK: &str = "磁碟";
 
 /// 固定高度的一行：中文比英文高一點，不固定時「磁碟」那一環會比其他環高。
 fn even_line(size: f32, line: UiNode) -> UiNode {
-    let empty = || flex_column(0.0, Vec::new());
-    let rod = fixed_column(0.0, (size * 1.4).ceil(), vec![empty(), empty()]);
+    let rod = fixed_column(
+        0.0,
+        (size * 1.4).ceil(),
+        vec![UiNode::Spacer, UiNode::Spacer],
+    );
     row(0.0, vec![rod, flex_column(0.0, vec![line])])
 }
 

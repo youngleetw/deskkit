@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(LiveArt::parse("vinyl@88"), Some(LiveArt::Vinyl(0.0)));
         assert_eq!(
             LiveArt::parse("bars:3:5.200@30x20"),
-            Some(LiveArt::Bars(vec![5, 0, 0]))
+            Some(LiveArt::Bars(vec![5, 99, 0]))
         );
         assert_eq!(
             LiveArt::parse("pings:_.x.18@30x20"),

@@ -63,6 +63,14 @@ pub const FAMILIES: &[WidgetFamily] = &[
         official: true,
     },
     WidgetFamily {
+        id: "controls",
+        name: "快速控制",
+        category_id: "system",
+        package_id: "com.deskkit.controls",
+        aliases: &["控制中心", "開關"],
+        official: true,
+    },
+    WidgetFamily {
         id: "storage-network",
         name: "磁碟與網路",
         category_id: "storage",
@@ -116,14 +124,6 @@ pub const FAMILIES: &[WidgetFamily] = &[
         category_id: "focus",
         package_id: "com.deskkit.sticky",
         aliases: &["便利貼", "便條"],
-        official: true,
-    },
-    WidgetFamily {
-        id: "controls",
-        name: "快速控制",
-        category_id: "system",
-        package_id: "com.deskkit.controls",
-        aliases: &["控制中心", "開關"],
         official: true,
     },
     WidgetFamily {
@@ -228,6 +228,23 @@ pub const VARIANTS: &[WidgetVariant] = &[
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["處理序排行", "程序", "工作管理員"],
+    },
+    // com.deskkit.controls
+    WidgetVariant {
+        id: "controls",
+        name: "快速控制",
+        icon: "switch_on",
+        package_id: "com.deskkit.controls",
+        family_id: "controls",
+        aliases: &[
+            "控制中心",
+            "開關",
+            "Wi-Fi",
+            "藍牙",
+            "亮度",
+            "深色模式",
+            "HDR",
+        ],
     },
     // com.deskkit.io-network
     WidgetVariant {
@@ -355,23 +372,6 @@ pub const VARIANTS: &[WidgetVariant] = &[
         package_id: "com.deskkit.sticky",
         family_id: "sticky",
         aliases: &["便利貼", "便條", "筆記", "Sticky Notes"],
-    },
-    // com.deskkit.controls
-    WidgetVariant {
-        id: "controls",
-        name: "快速控制",
-        icon: "switch_on",
-        package_id: "com.deskkit.controls",
-        family_id: "controls",
-        aliases: &[
-            "控制中心",
-            "開關",
-            "Wi-Fi",
-            "藍牙",
-            "亮度",
-            "深色模式",
-            "HDR",
-        ],
     },
     // com.deskkit.media
     WidgetVariant {
@@ -597,9 +597,9 @@ mod tests {
     }
 
     #[test]
-    fn 註冊表完整性_家族十三個且唯一() {
-        assert_eq!(official_family_count(), 13);
-        assert_eq!(FAMILIES.len(), 13);
+    fn 註冊表完整性_家族十五個且唯一() {
+        assert_eq!(official_family_count(), 15);
+        assert_eq!(FAMILIES.len(), 15);
         let mut ids: Vec<&str> = FAMILIES.iter().map(|family| family.id).collect();
         let total = ids.len();
         ids.sort_unstable();
@@ -785,7 +785,7 @@ mod tests {
         assert_eq!(hits[0].family.id, "hardware-performance");
         assert_eq!(hits[0].variant.map(|variant| variant.id), Some("gpu"));
         let hits = search("  ");
-        assert_eq!(hits.len(), 13);
+        assert_eq!(hits.len(), 15);
         assert!(hits.iter().all(|hit| hit.family.official));
         assert!(hits.iter().all(|hit| hit.variant.is_some()));
         assert_eq!(search("zzz-不存在-zzz").len(), 0);

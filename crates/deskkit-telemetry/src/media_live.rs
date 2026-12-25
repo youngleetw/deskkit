@@ -134,6 +134,7 @@ mod tests {
         let mut live = LiveMedia {
             playing: true,
             position: Some((Duration::from_secs(10), at)),
+            rate_permille: 1_000,
             ..LiveMedia::default()
         };
         assert_eq!(live.position_at(later), Some(Duration::from_secs(13)));
