@@ -407,6 +407,14 @@ pub fn run(
         if faces {
             sandbox.on_wakeup(now_ms)?;
         }
+        // 啟動器的真實圖示由宿主畫，與桌面上相同
+        let tile_images = (id == deskkit_common::launcher::LAUNCHER_WIDGET_ID).then(|| {
+            std::sync::Arc::new(crate::launcher_host::load_images(
+                &crate::launcher_host::configured_items(&values),
+                crate::launcher_posters::PosterSource::of(&values).as_ref(),
+                &deskkit_desktop::LaunchPolicy::default(),
+            ))
+        });
         let (width_dip, height_dip) = size.dip_dimensions();
         for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
             if only_pictures && theme == ThemeMode::Tinted {
@@ -445,7 +453,7 @@ pub fn run(
                         ..WidgetToneConfig::default()
                     },
                     font_family: None,
-                    tile_images: None,
+                    tile_images: tile_images.clone(),
                     photos: None,
                     cover: crate::media_host::sample_cover(&nodes),
                     card_hover: 0.0,

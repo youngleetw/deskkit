@@ -20,6 +20,8 @@ try {
         @{ Pkg = "widget-alarm";          Stem = "widget_alarm";           Id = "com.deskkit.alarm" },
         @{ Pkg = "widget-focus";          Stem = "widget_focus";           Id = "com.deskkit.focus" },
         @{ Pkg = "widget-timer";          Stem = "widget_timer";           Id = "com.deskkit.timer" },
+        @{ Pkg = "widget-sticky";         Stem = "widget_sticky";          Id = "com.deskkit.sticky" },
+        @{ Pkg = "widget-controls";       Stem = "widget_controls";        Id = "com.deskkit.controls" },
         @{ Pkg = "widget-media";          Stem = "widget_media";           Id = "com.deskkit.media" },
         @{ Pkg = "widget-weather";        Stem = "widget_weather";         Id = "com.deskkit.weather" },
         @{ Pkg = "widget-album";          Stem = "widget_album";           Id = "com.deskkit.album" },

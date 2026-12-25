@@ -23,6 +23,7 @@ pub mod manager_center;
 mod moon_bake;
 mod option_art;
 pub mod painter;
+pub mod panel;
 pub mod photo;
 pub mod photo_decode;
 pub mod photo_exif;

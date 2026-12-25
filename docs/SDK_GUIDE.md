@@ -449,6 +449,9 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `album.control` | `album/next`、`prev`、`toggle`、`pick-folder`、`rescan` | 點擊 | 換照片、暫停與選擇照片資料夾（目前只開放官方小工具） |
 | `media.lyrics` | `lyrics/pick-folder` | 點擊 | 選擇放 `.lrc` 歌詞檔的資料夾（目前只開放官方小工具） |
 
+| `launcher.open` | `launcher/open?slot=N`、`add`、`more`、`poster?slot=N`、`reload-posters` | 點擊 | 開啟第 N 個項目、開啟設定；`poster` 只開啟選圖片的視窗，小工具拿不到路徑與圖片 |
+| `system.controls` | `controls/switch?wifi=on`、`controls/brightness?62`、`controls/settings?colors` | 點擊 | 切換 `wifi`、`bluetooth`、`hdr`（要寫明 `on` 或 `off`），設定內建螢幕亮度，開啟 `wifi`、`bluetooth`、`display`、`colors`、`sound` 設定頁（目前只開放官方小工具）。宿主以設定鍵 `controls_state` 送回 `wifi:on;bluetooth:off~;hdr:none;dark:on;light:62;screen:2560x1440@144`：`~` 是切換中，`!` 是上一次沒有成功，`locked` 是要到設定切換，`none` 是這台電腦沒有 |
+
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
 ### 立即更新
@@ -645,6 +648,8 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`dots_year`、`timer_ring`、`timer_value` |
 | 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`link_quality`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
+| 啟動器 | `launcher_folder`、`launcher_posters` |
+| 便條紙 | `sticky_yellow`、`sticky_pink`、`sticky_green`、`sticky_blue` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover`、`vinyl`、`lyrics`、`spectrum` |
@@ -658,6 +663,14 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 **照片**：`photo:<格>:fill` 或 `photo:<格>:<左>,<上>,<寬>,<高>`（DIP，格為 0–2）的 `Image` 由宿主畫上目前的照片，後面加 `:shade`
 會依亮度壓暗上緣讓文字清楚，加 `:probe` 只告訴宿主格子大小。宿主以設定鍵 `album_state` 送回
 `v1;狀態;第幾張;總數;暫停;日期;略過數`。按鈕圖示加 `:hover`（例如 `next:hover`）時只在滑鼠移入卡片時出現。目前只有官方相簿會有照片。
+
+**色底**：`panel:<色調>[:solid]` 的 `Image` 鋪滿所在的容器、不占位置，畫在同一個容器的其他內容後面。色調為 `tray`（中性收納格）、
+`handle`（小把手）、`key`（與按鈕相同的底）、`accent`、`yellow`、`pink`、`green`、`blue`；濃淡由宿主依主題與玻璃透明度決定，
+`:solid` 是實色。四種顏色放在卡片最外層就是一張便條紙：淡色紙配深色字，深色主題稍深；全透明玻璃沒有紙，只在左緣留一小條顏色。
+`accent:solid` 上面的文字與圖示自動換成白色。
+
+**海報按鈕**：`Button` 的 `icon` 寫 `poster:<寬>x<高>:<圓角>:<0|1>:<sym|txt>:<內容>`（用 `deskkit_sdk::poster_tile::PosterTile` 組出）。
+宿主有直式圖片時裁切填滿，沒有時以程式圖示的顏色為底、畫上圖示或字符，第四欄為 `1` 就在格子裡寫名稱。目前只有官方啟動器會有海報圖片。
 
 **清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
 只能用在 `type = "text"`，細節寫在 `list`：

@@ -340,6 +340,10 @@ pub const LAUNCHER_FOLDER_LABEL: &str = "選擇資料夾…";
 pub const LAUNCHER_CHECKING: &str = "正在檢查…";
 /// 啟動器：檔案選擇器的標題。
 pub const LAUNCHER_PICK_TITLE: &str = "選擇要加入啟動器的 App、捷徑或檔案";
+/// 啟動器：選擇海報圖片的視窗標題。
+pub const LAUNCHER_PICK_POSTER_TITLE: &str = "選擇海報圖片";
+/// 選擇海報圖片時的檔案類型。
+pub const LAUNCHER_PICK_POSTER_FILTER: &str = "圖片";
 /// 啟動器：資料夾選擇器的標題。
 pub const LAUNCHER_PICK_FOLDER_TITLE: &str = "選擇資料夾";
 /// 啟動器：檔案選擇器的「App 與捷徑」篩選。

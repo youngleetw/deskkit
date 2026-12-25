@@ -17,6 +17,7 @@ use windows_numerics::Vector2;
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::icons::{IconSurface, draw_vector_icon_on};
+use crate::panel::PanelTone;
 use deskkit_common::ColorRgba;
 
 /// 示意圖畫布寬度（DIP）。
@@ -46,6 +47,14 @@ fn photo_frame(s: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32) {
     ];
     let points = ridge.map(|(u, v)| (x + w * u, y + h * v)).to_vec();
     s.push(Shape::Line(points, 2.4, Ink::Strong));
+}
+
+/// 一張便條紙：淡色底加幾行字。
+fn sticky_note(s: &mut Vec<Shape>, paper: Ink) {
+    s.push(Shape::Block(22.0, 6.0, 52.0, 52.0, paper));
+    for (y, w) in [(16.0, 34.0), (24.0, 28.0), (32.0, 32.0)] {
+        s.push(Shape::Block(31.0, y, w, 3.0, Ink::Strong));
+    }
 }
 
 /// `icon:` 可用的圖示。
@@ -91,6 +100,8 @@ pub(crate) enum Ink {
     Green,
     /// 紅色（今天、漲跌、低電量）
     Red,
+    /// 便條紙的底色
+    Paper(PanelTone),
 }
 
 /// 示意圖使用的顏色。
@@ -106,7 +117,7 @@ pub(crate) struct ArtColors {
 }
 
 impl ArtColors {
-    const fn ink(&self, ink: Ink) -> ColorRgba {
+    fn ink(&self, ink: Ink) -> ColorRgba {
         match ink {
             Ink::Strong => self.strong,
             Ink::Soft => self.soft,
@@ -114,6 +125,10 @@ impl ArtColors {
             Ink::Accent => self.accent,
             Ink::Green => self.green,
             Ink::Red => self.red,
+            Ink::Paper(tone) => ColorRgba {
+                a: 0.5,
+                ..tone.hue(self.track)
+            },
         }
     }
 }
@@ -824,6 +839,27 @@ fn art(name: &str) -> Option<Vec<Shape>> {
                 s.push(block(52.0, y - 2.5, w, 5.0, Strong));
             }
         }
+        // ---- 資料夾 ----
+        "launcher_folder" => {
+            s.push(block(16.0, 6.0, 26.0, 4.0, Strong));
+            s.push(block(14.0, 14.0, 68.0, 44.0, Track));
+            for (x, ink) in [(21.0, Accent), (40.0, Green), (59.0, Soft)] {
+                s.push(block(x, 20.0, 14.0, 12.0, ink));
+                s.push(block(x, 36.0, 14.0, 12.0, Soft));
+            }
+            s.push(block(40.0, 52.0, 16.0, 2.5, Strong));
+        }
+        "launcher_posters" => {
+            for (x, ink) in [(10.0, Accent), (37.0, Track), (64.0, Green)] {
+                s.push(block(x, 14.0, 22.0, 33.0, ink));
+                s.push(block(x + 3.0, 52.0, 16.0, 3.0, Soft));
+            }
+        }
+        // ---- 便條紙 ----
+        "sticky_yellow" => sticky_note(&mut s, Ink::Paper(PanelTone::Yellow)),
+        "sticky_pink" => sticky_note(&mut s, Ink::Paper(PanelTone::Pink)),
+        "sticky_green" => sticky_note(&mut s, Ink::Paper(PanelTone::Green)),
+        "sticky_blue" => sticky_note(&mut s, Ink::Paper(PanelTone::Blue)),
         // ---- 相簿 ----
         "album_collage" => {
             photo_frame(&mut s, 8.0, 8.0, 48.0, 48.0);
@@ -1179,6 +1215,12 @@ mod tests {
         "todo_list",
         "todo_grid",
         "todo_focus",
+        "launcher_folder",
+        "launcher_posters",
+        "sticky_yellow",
+        "sticky_pink",
+        "sticky_green",
+        "sticky_blue",
         "timer_ring",
         "timer_value",
     ];

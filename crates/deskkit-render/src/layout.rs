@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use deskkit_common::poster_tile::PosterTile;
 use deskkit_common::tile_icon::TileIcon;
 use deskkit_common::{
     AlignMode, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor,
@@ -1185,6 +1186,7 @@ impl LayoutEngine {
                         ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
                     );
                 let tile = icon.as_deref().and_then(TileIcon::parse);
+                let poster = icon.as_deref().and_then(PosterTile::parse);
                 let hint_h = size_hint
                     .filter(|h| h.is_finite())
                     .map(|h| h.clamp(24.0, 52.0));
@@ -1201,7 +1203,19 @@ impl LayoutEngine {
                         ..Style::DEFAULT
                     }
                 } else if let Some(tile) = &tile {
-                    tile_button_style(tile, in_row)
+                    tile_button_style(tile, label, in_row)
+                } else if let Some(poster) = &poster {
+                    let size = Size {
+                        width: length(f32::from(poster.width)),
+                        height: length(f32::from(poster.height)),
+                    };
+                    Style {
+                        size,
+                        min_size: size,
+                        max_size: size,
+                        flex_shrink: 0.0,
+                        ..Style::DEFAULT
+                    }
                 } else {
                     let min_h = hint_h.unwrap_or(28.0_f32);
                     let max_h = hint_h.unwrap_or(if icon_only { 36.0_f32 } else { 32.0_f32 });
@@ -1270,11 +1284,17 @@ impl LayoutEngine {
                 asset_id,
                 corner_radius,
             } => {
-                if let Some(photo) = crate::photo::PhotoAsset::parse(asset_id) {
+                let behind = crate::photo::PhotoAsset::parse(asset_id)
+                    .map(|photo| photo.area)
+                    .or_else(|| {
+                        crate::panel::PanelAsset::parse(asset_id)
+                            .map(|_| crate::photo::PhotoArea::Fill)
+                    });
+                if let Some(area) = behind {
                     return self
                         .tree
                         .new_leaf_with_context(
-                            photo_style(photo.area),
+                            photo_style(area),
                             Some(PrimitiveKind::Image {
                                 asset_id: asset_id.clone(),
                                 corner_radius: *corner_radius,
@@ -1349,7 +1369,7 @@ impl LayoutEngine {
     }
 }
 
-/// 照片不佔版面空間：以絕對位置鋪在其他內容後面。
+/// 照片與色底不佔版面空間：以絕對位置鋪在其他內容後面。
 fn photo_style(area: crate::photo::PhotoArea) -> Style {
     use crate::photo::PhotoArea;
     let (left, top, size) = match area {
@@ -1436,7 +1456,13 @@ fn measure_leaf_context(
                     // 內容寬度只算圖示本身：格線欄位不會因文字空間被撐寬（橫列中另有固定寬度）
                     return Size {
                         width: known_dimensions.width.unwrap_or(f32::from(tile.side_dip)),
-                        height: known_dimensions.height.unwrap_or(tile.height_dip()),
+                        height: known_dimensions.height.unwrap_or(tile.height_with(label)),
+                    };
+                }
+                if let Some(poster) = icon.as_deref().and_then(PosterTile::parse) {
+                    return Size {
+                        width: f32::from(poster.width),
+                        height: f32::from(poster.height),
                     };
                 }
                 // 樣式後綴（`:primary`／`:plain`）不算圖示：純文字主要按鈕不預留圖示寬度
@@ -1474,8 +1500,8 @@ const TILE_ROW_SIDE_ROOM_DIP: f32 = 24.0;
 
 /// 圖示磚按鈕（`icon` 為 `tile:` 編碼）的版面：高度固定為圖示 + 一行文字；
 /// 在格線或直欄中伸展填滿格子寬度（同一網格每格位置一致），在橫列中為圖示加兩側文字空間的固定寬度。
-fn tile_button_style(tile: &TileIcon, in_row: bool) -> Style {
-    let height = length(tile.height_dip());
+fn tile_button_style(tile: &TileIcon, label: &str, in_row: bool) -> Style {
+    let height = length(tile.height_with(label));
     // 格線與直欄：寬度自動並伸展填滿所在的格子或欄（百分比會以整個容器計算，不能用）
     let width = if in_row {
         length(f32::from(tile.side_dip) + TILE_ROW_SIDE_ROOM_DIP)
@@ -1671,10 +1697,11 @@ impl DrawPrimitive {
     }
 }
 
-/// 鋪在內容後面的照片。
+/// 鋪在內容後面的照片與色底。
 fn is_photo(prim: &DrawPrimitive) -> bool {
     matches!(&prim.kind, PrimitiveKind::Image { asset_id, .. }
-        if crate::photo::PhotoAsset::parse(asset_id).is_some())
+        if crate::photo::PhotoAsset::parse(asset_id).is_some()
+            || crate::panel::PanelAsset::parse(asset_id).is_some())
 }
 
 /// 依點擊座標 `(x_dip, y_dip)` 在排版原語中查找命中的互動按鈕 `action_id`。

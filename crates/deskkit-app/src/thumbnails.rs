@@ -586,7 +586,8 @@ mod tests {
         let none = BTreeMap::new();
         for empty in [false, true] {
             for id in [
-                "focus", "timer", "alarm", "album", "weather", "stocks", "ai-usage", "launcher",
+                "focus", "timer", "alarm", "album", "sticky", "weather", "stocks", "ai-usage",
+                "launcher",
             ] {
                 let id = format!("com.deskkit.{id}");
                 assert!(lacks_data(&id, &none, empty), "{id} {empty}");

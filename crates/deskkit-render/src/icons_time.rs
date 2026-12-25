@@ -27,6 +27,11 @@ pub(crate) fn is_time_icon(name: &str) -> bool {
             | "tomato"
             | "switch_on"
             | "switch_off"
+            | "note"
+            | "bluetooth"
+            | "hdr"
+            | "brightness"
+            | "open_out"
     )
 }
 
@@ -153,6 +158,56 @@ pub(crate) unsafe fn draw_time_icon(pen: &IconPen<'_>, name: &str) -> Result<boo
                 curve(pen, (-0.54, -0.46), &can, false, false)?;
                 pen.line(-0.15, -0.14, -0.13, 0.46);
                 pen.line(0.15, -0.14, 0.13, 0.46);
+            }
+            // 右下角折起來的便條，加兩行字
+            "note" => {
+                let sheet = [
+                    line_to(0.50, -0.74),
+                    [(0.64, -0.74), (0.74, -0.64), (0.74, -0.50)],
+                    line_to(0.74, 0.26),
+                    line_to(0.26, 0.74),
+                    line_to(-0.50, 0.74),
+                    [(-0.64, 0.74), (-0.74, 0.64), (-0.74, 0.50)],
+                    line_to(-0.74, -0.50),
+                    [(-0.74, -0.64), (-0.64, -0.74), (-0.50, -0.74)],
+                ];
+                curve(pen, (-0.50, -0.74), &sheet, true, false)?;
+                let fold = [line_to(0.26, 0.26), line_to(0.74, 0.26)];
+                curve(pen, (0.26, 0.74), &fold, false, false)?;
+                pen.line(-0.36, -0.32, 0.36, -0.32);
+                pen.line(-0.36, 0.06, 0.02, 0.06);
+            }
+            "bluetooth" => {
+                let rune = [
+                    line_to(0.42, 0.42),
+                    line_to(0.0, 0.84),
+                    line_to(0.0, -0.84),
+                    line_to(0.42, -0.42),
+                    line_to(-0.42, 0.42),
+                ];
+                curve(pen, (-0.42, -0.42), &rune, false, false)?;
+            }
+            // 螢幕裡由暗到亮的三條
+            "hdr" => {
+                // 螢幕裡一個亮點
+                pen.round_rect(-0.90, -0.76, 0.90, 0.48, 0.22, false);
+                pen.line(-0.36, 0.80, 0.36, 0.80);
+                pen.dot(0.0, -0.14, 0.17);
+                pen.line(-0.46, -0.14, -0.40, -0.14);
+                pen.line(0.40, -0.14, 0.46, -0.14);
+            }
+            "brightness" => {
+                pen.arc(0.36, 0.0, 180.0)?;
+                pen.arc(0.36, 180.0, 360.0)?;
+                for step in 0..8_u8 {
+                    let (sin, cos) = (f32::from(step) * std::f32::consts::FRAC_PI_4).sin_cos();
+                    pen.line(cos * 0.68, sin * 0.68, cos * 0.86, sin * 0.86);
+                }
+            }
+            "open_out" => {
+                pen.line(-0.56, 0.56, 0.52, -0.52);
+                let head = [line_to(0.56, -0.56), line_to(0.56, 0.24)];
+                curve(pen, (-0.24, -0.56), &head, false, false)?;
             }
             "timer" => {
                 pen.arc(0.78, 0.0, 180.0)?;
