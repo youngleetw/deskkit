@@ -10441,6 +10441,55 @@ fn audit_configs_dir() -> PathBuf {
     env::temp_dir().join("deskkit-audit-no-configs")
 }
 
+/// 每種內容的樣式在各尺寸看起來是否和前面的樣式相同，與資訊清單的 `same_at` 是否一致。
+/// 回傳不一致的數量（小工具庫會重複列出，或漏掉看得出不同的樣式）。
+fn audit_look_alikes(
+    pkg: &InstalledWidgetPackage,
+    render: &mut dyn FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
+) -> Result<usize> {
+    use deskkit_common::widget_look;
+    let manifest = &pkg.manifest;
+    let modes = manifest.config.iter().find(|f| f.key == "mode").map_or_else(
+        || vec![None],
+        |field| {
+            let offered = field.options.iter().filter(|o| !o.legacy);
+            offered.map(|o| Some(o.value.clone())).collect()
+        },
+    );
+    let mut wrong = 0;
+    for mode in modes {
+        let mode = mode.as_deref();
+        let mut drawn: Vec<(String, Vec<Vec<FlatUiNode>>)> = Vec::new();
+        for (style, name) in widget_look::styles(manifest, mode, None) {
+            let mut config = manifest.default_config_map();
+            WidgetLook {
+                mode: mode.map(str::to_string),
+                style: Some(style.clone()),
+            }
+            .apply_to(&mut config);
+            let nodes = render(&config)?;
+            for (i, size) in manifest.widget.sizes.iter().enumerate() {
+                let twin = drawn.iter().find(|(_, other)| other.get(i) == nodes.get(i));
+                let listed = widget_look::styles(manifest, mode, Some(*size))
+                    .iter()
+                    .any(|(known, _)| *known == style);
+                if twin.is_some() != listed {
+                    continue;
+                }
+                wrong += 1;
+                let (cols, rows) = size.grid_span();
+                let at = format!("{} {cols}x{rows} {mode:?}「{name}」", pkg.id());
+                match twin {
+                    Some((twin, _)) => println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at"),
+                    None => println!("[AUDIT] 樣式 {at} 看得出不同，不該寫 same_at"),
+                }
+            }
+            drawn.push((name, nodes));
+        }
+    }
+    Ok(wrong)
+}
+
 /// 版面稽核的累計結果。
 #[derive(Debug, Default)]
 struct AuditTally {
@@ -10454,6 +10503,8 @@ struct AuditTally {
     /// 示意狀態的數量，以及其中沒有作用的（狀態, 模式）數量
     samples: usize,
     unchanged_samples: usize,
+    /// `same_at` 與實際畫面不符的（樣式, 尺寸）數量
+    look_alikes: usize,
 }
 
 /// 版面稽核的繪製資源、輸出位置與累計結果。
@@ -10757,6 +10808,20 @@ fn run_layout_audit(
         auditor.tally.charts += pkg_charts;
         auditor.tally.drifting += pkg_drifting;
         auditor.check_samples(&wasm_host, pkg, &styles)?;
+        auditor.tally.look_alikes += audit_look_alikes(pkg, &mut |config| {
+            let (mut sandbox, _) = load_preview_sandbox(&wasm_host, pkg, &configs_dir)?;
+            sandbox.on_config_changed(&serialize_config_kv(config))?;
+            feed_preview_samples(
+                &mut sandbox,
+                pkg,
+                &live_batch,
+                &preview_performance,
+                now_ms,
+                config,
+                false,
+            );
+            render_all_sizes(&mut sandbox, pkg, now_ms)
+        })?;
     }
     let AuditTally {
         cases,
@@ -10768,6 +10833,7 @@ fn run_layout_audit(
         drifting,
         samples,
         unchanged_samples,
+        look_alikes,
     } = auditor.tally;
     println!(
         "[AUDIT] 已稽核 {cases} 個版面（{} 個套件 × 支援尺寸 × 樣式與 {samples} 種示意狀態）：跑版 {broken} 處，內容偏緊 {squeezed} 處，省略號截斷 {truncated} 處；耗時 {:.1} 秒",
@@ -10794,6 +10860,9 @@ fn run_layout_audit(
     }
     if broken > 0 {
         bail!("版面稽核發現 {broken} 處跑版");
+    }
+    if opts.audit_strict && look_alikes > 0 {
+        bail!("資訊清單的 same_at 有 {look_alikes} 處與實際畫面不符");
     }
     if opts.audit_strict && small_text + drifting + unchanged_samples > 0 {
         bail!(

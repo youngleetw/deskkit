@@ -39,7 +39,7 @@ use super::search_field::{
     WM_CTLCOLOREDIT,
 };
 use super::{
-    HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
+    HitId, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
     ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
     Presenter, SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll,
 };
