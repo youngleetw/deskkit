@@ -295,8 +295,7 @@ fn edit_of(command: ManagerHomeCommand) -> Result<Edit, String> {
             name,
             room,
         } => Edit::Add {
-            addr: addr::parse_lan(&address)
-                .ok_or("請輸入家裡網路的位址，例如 192.168.1.20".to_string())?,
+            addr: addr::parse_lan(&address).map_err(str::to_string)?,
             token: Token::from_hex(token.0.trim())
                 .ok_or("Token 應該是 32 個 0–9、a–f 的字元".to_string())?,
             name,
