@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use deskkit_common::ColorRgba;
+use deskkit_common::{ColorRgba, SemanticColor};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
@@ -195,7 +195,11 @@ pub(super) unsafe fn draw_switch(
                 ctx.FillRoundedRectangle(&raw const pill, &fill);
             }
             ctx.DrawRoundedRectangle(&raw const pill, &base, 1.0, None);
-            palette.text_primary
+            // 開著時圓鈕疊在強調色上
+            palette
+                .solid_ink(SemanticColor::Accent)
+                .filter(|_| on)
+                .unwrap_or(palette.text_primary)
         } else {
             let fill = if on {
                 accent_fill(palette)

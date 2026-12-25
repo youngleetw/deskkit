@@ -1055,6 +1055,95 @@ fn one_item_can_be_edited_dated_and_deleted_with_two_presses() {
     );
 }
 
+/// 刪除第 `idx` 項（按兩次）。
+fn delete(w: &mut TodoMode, idx: usize) {
+    assert!(w.on_action(&format!("open:{idx}")));
+    assert!(w.on_action("edit_delete") && w.on_action("edit_delete"));
+}
+
+/// 重新啟動：項目、每日紀錄與「哪一天完成的」都從保存的內容讀回。
+fn restarted(w: &TodoMode, now_ms: u64) -> TodoMode {
+    let mut again = TodoMode::default();
+    again.clock.offset_min = w.clock.offset_min;
+    again.restore_items(&w.serialize_items());
+    again.log = DayLog::from_wire(&w.log.to_wire());
+    again.restore_counted(&w.counted_wire());
+    again.clock.tick(now_ms);
+    again
+}
+
+/// 刪除已完成的項目：從它完成的那一天扣掉，跨日與重新啟動之後也一樣，卡片上的數字跟著變。
+#[test]
+fn deleting_a_completed_item_takes_it_out_of_its_day() {
+    const DAY: u64 = 86_400_000;
+    let mut w = on_day("[ ] 甲\n[ ] 乙\n[ ] 丙\n[ ] 丁");
+    assert!(w.on_action("toggle:0") && w.on_action("toggle:1"));
+    let mut w = restarted(&w, NOW + DAY);
+    assert!(w.on_action("toggle:2"));
+    let counts = |w: &TodoMode| (w.log.on(20_796).count, w.log.on(20_797).count);
+    assert_eq!(counts(&w), (2, 1));
+    let shows = |w: &TodoMode, text: &str| {
+        lines(w, WidgetSize::Large4x4)
+            .iter()
+            .any(|(t, _)| t.contains(text))
+    };
+    assert!(shows(&w, "今天完成 1 項") && shows(&w, "近 7 天 3 項，連續 2 天"));
+
+    // 改過名字仍認得；昨天完成的從昨天扣
+    let _ = w.on_action("rename:0");
+    assert!(w.on_action_with_payload("edit_item", Some("甲二")));
+    delete(&mut w, 0);
+    assert_eq!(counts(&w), (1, 1));
+    let mut w = restarted(&w, NOW + DAY);
+    // 剩下乙（昨天）、丙（今天）、丁（未完成）
+    delete(&mut w, 1);
+    assert_eq!(counts(&w), (1, 0));
+    assert!(shows(&w, "今天完成 0 項") && shows(&w, "近 7 天 1 項，連續 1 天"));
+    // 刪除沒有完成的項目不影響紀錄
+    delete(&mut w, 1);
+    assert_eq!(counts(&w), (1, 0));
+    delete(&mut w, 0);
+    assert_eq!((counts(&w), w.log.streak(20_797)), ((0, 0), 0));
+}
+
+/// 不知道是哪一天完成的項目（舊版留下的、加入時就已完成的）：刪除時不猜，紀錄不變也不會變成負數。
+#[test]
+fn deleting_an_item_without_a_known_day_leaves_the_history() {
+    let mut w = on_day("[x] 舊的\n[ ] 新的");
+    w.log.add(20_795, 0);
+    assert!(w.on_action("toggle:1"));
+    delete(&mut w, 0);
+    assert_eq!((w.log.on(20_795).count, w.log.on(20_796).count), (1, 1));
+    delete(&mut w, 0);
+    assert_eq!((w.log.on(20_795).count, w.log.on(20_796).count), (1, 0));
+}
+
+/// 「清除已完成項目」只是整理清單：做過的事仍留在紀錄裡，之後同名的項目各算各的。
+#[test]
+fn clearing_completed_items_keeps_the_history() {
+    let mut w = on_day("[ ] 運動\n[ ] 看書");
+    assert!(w.on_action("toggle:0") && w.on_action("clear_done"));
+    assert_eq!((w.len(), w.log.on(20_796).count), (1, 1));
+    assert_eq!(w.counted, []);
+    assert!(w.on_action_with_payload("add_note", Some("運動")));
+    assert!(w.on_action("toggle:0"));
+    assert_eq!(w.log.on(20_796).count, 2);
+    delete(&mut w, 0);
+    assert_eq!(w.log.on(20_796).count, 1);
+}
+
+/// 前幾天完成的項目今天改回未完成：和以前一樣，當天的紀錄不變。
+#[test]
+fn unticking_an_older_item_keeps_its_day() {
+    let mut w = on_day("[ ] 甲");
+    assert!(w.on_action("toggle:0"));
+    let mut w = restarted(&w, NOW + 86_400_000);
+    assert!(w.on_action("toggle:0"));
+    assert_eq!((w.log.on(20_796).count, w.log.on(20_797).count), (1, 0));
+    delete(&mut w, 0);
+    assert_eq!(w.log.on(20_796).count, 1);
+}
+
 /// iCloud 項目點開只能查看：說明清楚、按鍵都停用，也不會送出任何東西。
 #[test]
 fn icloud_items_open_but_cannot_be_changed() {

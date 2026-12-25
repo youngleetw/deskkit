@@ -684,6 +684,23 @@ fn a_press_runs_one_round_and_reports_the_result() {
     assert_eq!(results(&desk), [Some(Outcome::TooSoon)]);
 }
 
+/// 刪除待辦小工具的資料：還沒存回的修改一起刪除、不再送出，登入保留。
+#[test]
+fn discarded_edits_are_never_sent() {
+    let desk = desk("discard");
+    let service = Service::google();
+    desk.put(fields("買豆漿", None));
+    crate::accounts::discard_unsaved_todo_edits(WIDGET, &desk.dir);
+    assert!(!desk.file().exists());
+    desk.send(&service);
+    assert!(service.with(|s| s.seen.is_empty()));
+    assert!(secret_store::load(&desk.dir, &GOOGLE.secret_name(WIDGET).unwrap()).is_some());
+    // 之後重新加入小工具，新的修改照常送出
+    desk.put(fields("買米", None));
+    desk.send(&service);
+    assert_eq!(service.patches(), [json!({ "title": "買米" })]);
+}
+
 #[test]
 fn a_newer_edit_during_sending_is_sent_next() {
     let desk = desk("newer");

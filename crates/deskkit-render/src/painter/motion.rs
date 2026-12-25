@@ -386,6 +386,15 @@ pub(super) fn target(
     gpu: &SharedGpuDevice,
     packet: &RenderPacket,
 ) -> Result<ID2D1Bitmap1, RenderError> {
+    target_with(gpu, packet, (0, 0))
+}
+
+/// 與 [`target`] 相同，右邊與下方另外多出 `more` 像素。
+pub(super) fn target_with(
+    gpu: &SharedGpuDevice,
+    packet: &RenderPacket,
+    more: (u32, u32),
+) -> Result<ID2D1Bitmap1, RenderError> {
     let scale = packet.dpi_scale.max(0.5);
     let outset = packet.outset_dip.max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -407,8 +416,8 @@ pub(super) fn target(
             .and_then(|ctx| {
                 ctx.CreateBitmap(
                     D2D_SIZE_U {
-                        width: px(packet.width_dip),
-                        height: px(packet.height_dip),
+                        width: px(packet.width_dip) + more.0,
+                        height: px(packet.height_dip) + more.1,
                     },
                     None,
                     0,
@@ -457,8 +466,13 @@ mod tests {
         scale: f32,
         glass_pct: u8,
         values: [u32; 2],
+        picture: Option<&std::path::Path>,
     ) -> Vec<(OffscreenFrame, OffscreenFrame, Drawn)> {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper = picture.map(|file| {
+            WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper")
+        });
         let mut resources = PaintResourceCache::new(&gpu);
         let mut animator = WidgetAnimator::new_with_entrance(false);
         let start = Instant::now();
@@ -496,11 +510,11 @@ mod tests {
         let (mut surface, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
         let draw = |(packet, moving): &(RenderPacket<'_>, Vec<usize>)| {
             let drawn = surface
-                .draw_frame(&gpu, &mut resources, packet, None, moving)
+                .draw_frame(&gpu, &mut resources, packet, wallpaper.as_ref(), moving)
                 .expect("split");
             whole.forget();
             whole
-                .draw_frame(&gpu, &mut resources, packet, None, &[])
+                .draw_frame(&gpu, &mut resources, packet, wallpaper.as_ref(), &[])
                 .expect("full");
             let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
             (pixels(&surface), pixels(&whole), drawn)
@@ -516,7 +530,7 @@ mod tests {
     #[test]
     fn a_sliding_chart_redraws_only_itself_and_matches_a_full_redraw() {
         for (scale, glass) in [(1.0, 80), (1.25, 0), (1.5, 80), (1.5, 0), (1.75, 40)] {
-            let frames = play(scale, glass, [45, 45]);
+            let frames = play(scale, glass, [45, 45], None);
             for (at, (split, full, drawn)) in frames.iter().enumerate() {
                 assert_eq!(
                     differs(split, full),
@@ -538,10 +552,320 @@ mod tests {
         }
     }
 
+    /// 圓環、大數字、一般文字與走勢圖，同一拍一起改變。
+    fn monitor(second: usize, cpu: u32, memory: u32) -> UiNode {
+        #[allow(clippy::cast_precision_loss)]
+        let ring = |label: &str, value: u32| UiNode::RingGauge {
+            label: label.to_string(),
+            ratio: value as f32 / 100.0,
+            value_text: format!("{value}%"),
+            color: SemanticColor::Accent,
+        };
+        UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                ring("處理器", cpu),
+                ring("記憶體", memory),
+                card(second, memory),
+            ],
+        }
+    }
+
+    /// 動畫在任何一格中斷，最後幾格沒有畫（電腦太忙、卡片被擋住、改為減少動態效果），
+    /// 畫面上的數字都在，與整張重畫相同；之後不論怎麼接續也一樣。
+    #[test]
+    fn an_animation_cut_at_any_frame_never_leaves_a_number_out() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        // 最後一項：每隔幾格停一次
+        for (scale, glass_pct, near, every) in [
+            (1.0, 80, 1, 5),
+            (1.25, 80, 1, 1),
+            (1.5, 100, 1, 5),
+            (1.25, 0, 14, 2),
+        ] {
+            let packet = |nodes: &[deskkit_common::FlatUiNode]| {
+                let mut packet = RenderPacket::from_tree(
+                    540.0,
+                    170.0,
+                    scale,
+                    ThemeMode::Dark,
+                    (0, 0),
+                    &UiNode::text("", 11.0, false),
+                );
+                packet.nodes = nodes.to_vec().into();
+                packet.outset_dip = 12.0;
+                packet.tone.glass_pct = glass_pct;
+                packet
+            };
+            let beats = [
+                monitor(0, 8, 41).to_flat_nodes(),
+                monitor(1, 100, 57).to_flat_nodes(),
+                monitor(2, 9, 58).to_flat_nodes(),
+            ];
+            let mut length = 40;
+            // 停在第 `cut` 格，再以四種方式接續
+            for cut in (1..40).step_by(every) {
+                if cut > length {
+                    break;
+                }
+                for after in 0..4 {
+                    let mut resources = PaintResourceCache::new(&gpu);
+                    let (mut card, mut whole) =
+                        (BenchSurface::scribbling(), BenchSurface::default());
+                    let mut check = |nodes: &[deskkit_common::FlatUiNode],
+                                     moving: &[usize],
+                                     step| {
+                        let packet = packet(nodes);
+                        card.draw_frame(&gpu, &mut resources, &packet, None, moving)
+                            .expect("card");
+                        whole.forget();
+                        whole
+                            .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                            .expect("whole");
+                        let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
+                        let worst = differs(&pixels(&card), &pixels(&whole));
+                        assert!(
+                            worst <= near,
+                            "縮放 {scale} 玻璃 {glass_pct}：停在第 {cut} 格、接續 {after}、{step}，差 {worst}"
+                        );
+                    };
+                    let mut animator = WidgetAnimator::new_with_entrance(false);
+                    let mut now = Instant::now();
+                    let _ = animator.apply_to_nodes(&beats[0], now);
+                    check(&beats[0], &[], "開始");
+                    for _ in 0..cut {
+                        now += Duration::from_millis(33);
+                        let nodes = animator.apply_to_nodes(&beats[1], now);
+                        check(&nodes, animator.moving_nodes(), "動畫中");
+                        if !animator.is_animating() {
+                            break;
+                        }
+                    }
+                    if !animator.is_animating() {
+                        length = length.min(cut);
+                    }
+                    match after {
+                        // 直接跳到最後的數值
+                        0 => check(&beats[1], &[], "直接停下"),
+                        // 下一拍在動畫中到，中間沒有停下來的那一格
+                        1 => {
+                            for _ in 0..3 {
+                                now += Duration::from_millis(33);
+                                let nodes = animator.apply_to_nodes(&beats[2], now);
+                                check(&nodes, animator.moving_nodes(), "下一拍");
+                            }
+                        }
+                        // 動畫被收掉，過一會兒才畫下一拍
+                        2 => {
+                            animator.settle_values();
+                            now += Duration::from_secs(5);
+                            let nodes = animator.apply_to_nodes(&beats[2], now);
+                            check(&nodes, animator.moving_nodes(), "收掉動畫");
+                        }
+                        // 最後的數值還標成會動，之後才停下
+                        _ => {
+                            let order: Vec<usize> = animator.moving_nodes().to_vec();
+                            check(&beats[1], &order, "最後一格仍標成會動");
+                            check(&beats[1], &[], "停下");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 毛玻璃沒有文字陰影，但有桌布時仍會挑字色：跳動中的數字每一格都要看得到。
+    #[test]
+    fn a_counting_number_stays_visible_on_frosted_glass() {
+        let picture = std::path::Path::new(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !picture.is_file() {
+            return;
+        }
+        for glass in [9, 20, 40, 79] {
+            let frames = play(1.5, glass, [31, 78], Some(picture));
+            let worst = frames.iter().map(|(a, b, _)| differs(a, b)).max();
+            assert!(worst <= Some(12), "玻璃 {glass}：動畫中最多差 {worst:?}");
+        }
+    }
+
+    /// 純色與左右各半的桌布。
+    fn wallpapers(gpu: &SharedGpuDevice) -> Vec<(&'static str, WallpaperBlurCache)> {
+        let (width, height) = (320_u32, 180_u32);
+        let mut made = Vec::new();
+        for (name, left, right) in [
+            ("淺色", 236_u8, 236_u8),
+            ("深色", 18, 18),
+            ("深淺各半", 14, 242),
+        ] {
+            let mut frame = OffscreenFrame {
+                width_px: width,
+                height_px: height,
+                bgra_pixels: Vec::new(),
+            };
+            for _ in 0..height {
+                for x in 0..width {
+                    let shade = if x < width / 2 { left } else { right };
+                    frame.bgra_pixels.extend([shade, shade, shade, 255]);
+                }
+            }
+            let file = std::env::temp_dir().join(format!(
+                "deskkit-ink-{}-{left}-{right}.png",
+                std::process::id()
+            ));
+            frame.save_png(&file).expect("png");
+            let built = WallpaperBlurCache::build_from_file(gpu, file.clone(), 1280, 720, 28.0);
+            let _ = std::fs::remove_file(&file);
+            made.push((name, built.expect("wallpaper")));
+        }
+        made
+    }
+
+    /// 每一種玻璃刻度、桌布與內容，不論整張、分開或局部畫，任何一格的文字都與整張重畫相同。
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn no_text_goes_missing_at_any_glass_strength() {
+        type Scene = fn(u32) -> UiNode;
+        fn ring(label: &str, value: u32) -> UiNode {
+            UiNode::RingGauge {
+                label: label.to_string(),
+                ratio: value as f32 / 100.0,
+                value_text: format!("{value}%"),
+                color: SemanticColor::Accent,
+            }
+        }
+        let scenes: [(&str, Scene); 4] = [
+            ("圓環", |v| ring("", v)),
+            ("大數字", |v| UiNode::VStack {
+                gap: 4.0,
+                padding: 14.0,
+                children: vec![
+                    UiNode::text("處理器", 12.0, false),
+                    UiNode::text(format!("{v}%"), 30.0, true),
+                ],
+            }),
+            ("數值列", |v| UiNode::VStack {
+                gap: 6.0,
+                padding: 14.0,
+                children: vec![
+                    UiNode::HStack {
+                        gap: 8.0,
+                        padding: 0.0,
+                        children: vec![
+                            UiNode::text("使用中", 13.0, false),
+                            UiNode::text(format!("{v}.4 GB"), 18.0, true),
+                        ],
+                    },
+                    UiNode::ProgressBar {
+                        label: "記憶體".to_string(),
+                        ratio: v as f32 / 100.0,
+                        value_text: format!("{v}%"),
+                        color: SemanticColor::Accent,
+                    },
+                ],
+            }),
+            ("圓環與標籤", |v| UiNode::HStack {
+                gap: 8.0,
+                padding: 10.0,
+                children: vec![ring("處理器", v), ring("記憶體", 100 - v)],
+            }),
+        ];
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpapers = wallpapers(&gpu);
+        let mut failures = Vec::new();
+        for glass_pct in [0, 9, 13, 19, 20, 47, 79, 80] {
+            // 透明卡片動畫中，旁邊文字的陰影留在底圖上，途中只是近似
+            let near = |how: &str| {
+                if glass_pct < 20 && how.starts_with("動畫") {
+                    14
+                } else {
+                    2
+                }
+            };
+            for (behind, wallpaper) in &wallpapers {
+                for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                    // 純色桌布只看對比最低的那一種
+                    if (*behind, theme) == ("淺色", ThemeMode::Dark)
+                        || (*behind, theme) == ("深色", ThemeMode::Light)
+                    {
+                        continue;
+                    }
+                    for (name, scene) in scenes {
+                        let mut resources = PaintResourceCache::new(&gpu);
+                        let (mut card, mut whole) =
+                            (BenchSurface::scribbling(), BenchSurface::default());
+                        let mut last: Vec<deskkit_common::FlatUiNode> = Vec::new();
+                        // (數值, 怎麼畫)：減少動態效果時每次都直接落在新值，與「局部」相同
+                        for (at, (value, how)) in [
+                            (41, "整張"),
+                            (47, "動畫第一格"),
+                            (58, "動畫中"),
+                            (58, "停下"),
+                            (9, "局部（減少動態效果）"),
+                            (77, "動畫第一格"),
+                            (12, "動畫中斷後局部"),
+                            (12, "整張"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let nodes = scene(value).to_flat_nodes();
+                            let pairs = nodes.iter().zip(&last).enumerate();
+                            let changed: Vec<usize> = pairs
+                                .filter(|(_, (a, b))| a.kind != b.kind)
+                                .map(|(at, _)| at)
+                                .collect();
+                            let moving: &[usize] =
+                                if how.starts_with("動畫") && !how.ends_with("局部") {
+                                    &changed
+                                } else {
+                                    &[]
+                                };
+                            let mut packet = RenderPacket::from_tree(
+                                300.0,
+                                150.0,
+                                1.25,
+                                theme,
+                                (490, 200),
+                                &UiNode::text("", 11.0, false),
+                            );
+                            packet.nodes = nodes.clone().into();
+                            packet.outset_dip = 12.0;
+                            packet.tone.glass_pct = glass_pct;
+                            if at == 7 {
+                                card.forget();
+                            }
+                            card.draw_frame(&gpu, &mut resources, &packet, Some(wallpaper), moving)
+                                .expect("card");
+                            whole.forget();
+                            whole
+                                .draw_frame(&gpu, &mut resources, &packet, Some(wallpaper), &[])
+                                .expect("whole");
+                            let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
+                            let worst = differs(&pixels(&card), &pixels(&whole));
+                            if worst > near(how) {
+                                failures.push(format!(
+                                    "玻璃 {glass_pct} {behind} {theme:?} {name} {how}：差 {worst}"
+                                ));
+                            }
+                            last = nodes;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} 格不同：\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn a_counting_number_moves_with_the_chart_and_settles_exactly() {
         for (glass, near) in [(80, 0), (0, 12)] {
-            let frames = play(1.5, glass, [31, 78]);
+            let frames = play(1.5, glass, [31, 78], None);
             let redrawn = frames
                 .iter()
                 .filter(|(.., drawn)| *drawn == Drawn::Whole)

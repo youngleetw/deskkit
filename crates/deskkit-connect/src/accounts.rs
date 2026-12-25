@@ -364,6 +364,13 @@ pub fn feed_names() -> Vec<(u64, String)> {
         .collect()
 }
 
+/// 刪除待辦小工具還沒存回帳號的修改（所有帳號），保留登入；之後不會再送出。
+///
+/// 它們依套件加密保存在 `secrets`，不在小工具自己的資料裡：刪除小工具的資料時要另外呼叫。
+pub fn discard_unsaved_todo_edits(package: &str, data_dir: &Path) {
+    todo::forget_edits(package, data_dir);
+}
+
 /// 指定套件完成過幾次同步（判斷「立即更新」做完了沒）。
 #[must_use]
 pub fn sync_count(package: &str) -> u64 {

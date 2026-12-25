@@ -22,7 +22,9 @@ use deskkit_render::{
 
 use crate::removal::{self, RemovalPaths};
 use crate::smart_stack::{self, StackOp, StackSnapshot};
-use crate::{crash_recovery, persist, save_user_edited_widget_config_dpapi};
+use crate::{
+    crash_recovery, load_widget_config_dpapi, persist, save_user_edited_widget_config_dpapi,
+};
 
 /// 複製實例時一起帶走的 KV：屬於內容或選擇，不是執行狀態。
 ///
@@ -162,7 +164,8 @@ pub struct InstanceAdder<'a> {
 impl InstanceAdder<'_> {
     /// 管理中心的「加入」與「複製此實例」。回傳放到桌面上的實例鍵（已達上限、套件或尺寸不存在時 `None`）。
     ///
-    /// 加入時先沿用保留中的同模式實例（連同它的設定、外觀與位置），沒有才新增。
+    /// 加入時先沿用保留中的同模式實例（連同它的內容、其他設定、外觀與位置），沒有才新增。樣式一律是
+    /// 卡片上看到的那一種。
     pub fn add(&self, persisted: &mut PersistedLayout, add: &ManagerInstanceAdd) -> Option<String> {
         if let Some(source) = &add.copy_of {
             return self.duplicate(persisted, source);
@@ -172,12 +175,14 @@ impl InstanceAdder<'_> {
             persisted.enabled_widgets.push(found.key.clone());
             persisted.widget_sizes.insert(found.key.clone(), add.size);
             if found.is_blank {
-                write_mode(self.registry, &self.paths.configs_dir, &found.key, add);
+                write_look(self.registry, &self.paths.configs_dir, &found.key, add);
+            } else {
+                self.restyle(&found.key, add);
             }
             return Some(found.key);
         }
         let key = self.add_new(persisted, &add.package, add.size)?;
-        write_mode(self.registry, &self.paths.configs_dir, &key, add);
+        write_look(self.registry, &self.paths.configs_dir, &key, add);
         Some(key)
     }
 
@@ -300,12 +305,11 @@ impl InstanceAdder<'_> {
             .into_iter()
             .map(|key| key.to_string())
             .find(|key| {
-                // 模式不是機密：不需要解密其他欄位
                 persist::flush_path(&self.paths.configs_dir.join(format!("{key}.toml")));
                 let values =
                     load_instance_config_state(&self.paths.configs_dir, &pkg.manifest, key, None)
                         .values;
-                manager_instance_mode(&pkg.manifest, &values) == add.mode
+                manager_instance_mode(&pkg.manifest, &values) == add.look.mode
             });
         if let Some(key) = same_mode {
             return Some(Retained {
@@ -320,6 +324,24 @@ impl InstanceAdder<'_> {
         })
     }
 
+    /// 沿用保留著的小工具時，樣式換成卡片上看到的那一種；其他設定不變，已經相同時不寫檔。
+    fn restyle(&self, key: &str, add: &ManagerInstanceAdd) {
+        let (Some(pkg), Some(style)) = (self.registry.get(&add.package), &add.look.style) else {
+            return;
+        };
+        let configs_dir = &self.paths.configs_dir;
+        let mut values = load_widget_config_dpapi(configs_dir, &pkg.manifest, key);
+        if values.get(&style.key) == Some(&style.value) {
+            return;
+        }
+        values.insert(style.key.clone(), style.value.clone());
+        let defaults = pkg.manifest.default_config_map();
+        if let Err(err) = save_user_edited_widget_config_dpapi(configs_dir, key, &defaults, &values)
+        {
+            tracing::warn!(id = %key, error = %err, "儲存小工具的樣式失敗，沿用先前的樣式");
+        }
+    }
+
     /// 這個實例在磁碟上有設定或資料。
     fn has_saved_data(&self, key: &str) -> bool {
         let config = self.paths.configs_dir.join(format!("{key}.toml"));
@@ -331,33 +353,39 @@ impl InstanceAdder<'_> {
 /// 可以直接放回桌面的實例。
 struct Retained {
     key: String,
-    /// 從未用過：需要寫入要加入的模式。`false` 時它已是同一種模式，設定與內容原樣沿用
+    /// 從未用過：需要寫入要加入的模式與樣式。`false` 時它已是同一種模式，內容與其他設定原樣沿用
     is_blank: bool,
 }
 
-/// 把新實例的顯示模式寫進它的設定檔（沒有指定模式時使用套件預設，不寫檔）。
-pub fn write_mode(
+/// 把新實例的模式與樣式寫進它的設定檔（都沒有指定時使用套件預設，不寫檔）。
+pub fn write_look(
     registry: &PackageRegistry,
     configs_dir: &Path,
     key: &str,
     add: &ManagerInstanceAdd,
 ) {
-    let (Some(pkg), Some(mode)) = (registry.get(&add.package), &add.mode) else {
+    let Some(pkg) = registry.get(&add.package) else {
         return;
     };
-    let mode_key = deskkit_common::family::registry::MODE_CONFIG_KEY;
-    let known = pkg.manifest.config.iter().any(|field| {
-        field.key == mode_key && field.options.iter().any(|option| option.value == *mode)
+    let defaults = pkg.manifest.default_config_map();
+    let mut chosen = BTreeMap::new();
+    add.look.apply_to(&mut chosen);
+    chosen.retain(|key_name, value| {
+        let known = pkg.manifest.config.iter().any(|field| {
+            field.key == *key_name && field.options.iter().any(|option| option.value == *value)
+        });
+        if !known {
+            tracing::warn!(id = %key, setting = %key_name, %value, "套件沒有這個選項，改用預設值");
+        }
+        known
     });
-    if !known {
-        tracing::warn!(id = %key, %mode, "套件沒有這個模式，改用預設模式");
+    if chosen.is_empty() {
         return;
     }
-    let defaults = pkg.manifest.default_config_map();
     let mut values = defaults.clone();
-    values.insert(mode_key.to_string(), mode.clone());
+    values.extend(chosen);
     if let Err(err) = save_user_edited_widget_config_dpapi(configs_dir, key, &defaults, &values) {
-        tracing::warn!(id = %key, error = %err, "儲存新小工具的模式失敗");
+        tracing::warn!(id = %key, error = %err, "儲存新小工具的模式與樣式失敗");
     }
 }
 
@@ -747,7 +775,7 @@ default = ""
         ManagerInstanceAdd {
             package: PACKAGE.to_string(),
             size: WidgetSize::Small2x2,
-            mode: Some(mode.to_string()),
+            look: deskkit_common::widget_look::WidgetLook::of_mode(Some(mode)),
             copy_of: None,
         }
     }

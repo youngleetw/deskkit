@@ -50,6 +50,7 @@ picture = "album_collage"
 [[config.options]]
 value = "single"
 label = "單張"
+same_at = ["narrow_1x2", "short_2x1", "small_2x2"]
 picture = "album_single"
 
 [[config]]

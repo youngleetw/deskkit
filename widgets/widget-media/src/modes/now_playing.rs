@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
+
+use deskkit_sdk::media_timeline::{MediaTimeline, STATE_KEY};
 use deskkit_sdk::{
     CARD_PADDING_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext, MaskedTelemetryBatch,
     MediaSnapshot, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
@@ -20,6 +23,9 @@ use crate::shared::{
 
 mod compact;
 mod large;
+mod playhead;
+
+pub use playhead::IDLE_WAKE_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlayerStyle {
@@ -30,8 +36,19 @@ enum PlayerStyle {
 
 /// 媒體正在播放小工具（支援全部七種尺寸；1×2、2×1、2×2 與 2×4 在 `compact`）。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的設定與狀態
 pub struct NowPlayingMode {
     media: Option<MediaSnapshot>,
+    /// 播放位置的時間軸；播放器沒有回報總長時為 `None`
+    timeline: Option<MediaTimeline>,
+    /// 最近一次的畫面有沒有播放進度：沒有時不必每秒更新
+    timeline_drawn: Cell<bool>,
+    /// 正在拖曳播放位置
+    scrub: playhead::Scrub,
+    /// 位置可以往回走：換了一段內容，或播放器回報往回跳
+    may_go_back: bool,
+    /// 卡片正在顯示另一個模式
+    hidden: bool,
     /// 主音量；尚未收到音訊遙測或裝置清單時為 `None`
     volume_pct: Option<u8>,
     muted: bool,
@@ -48,6 +65,11 @@ impl Default for NowPlayingMode {
     fn default() -> Self {
         Self {
             media: None,
+            timeline: None,
+            timeline_drawn: Cell::new(true),
+            scrub: playhead::Scrub::default(),
+            may_go_back: false,
+            hidden: false,
             volume_pct: None,
             muted: false,
             style: PlayerStyle::Classic,
@@ -100,6 +122,7 @@ impl NowPlayingMode {
                             self.volume_step = step.clamp(2, 20);
                         }
                     }
+                    STATE_KEY => self.apply_timeline(val),
                     "audio_devices_state" => {
                         self.parse_devices_state(val);
                     }
@@ -159,6 +182,7 @@ impl NowPlayingMode {
 
     /// 進度條下方左右兩端的「已播 / 總長」文字。
     fn timeline_ends(&self) -> (String, String) {
+        self.timeline_drawn.set(true);
         match &self.media {
             Some(m) if m.duration_secs > 0 => (
                 Self::format_mm_ss(m.position_secs),
@@ -271,8 +295,17 @@ impl NowPlayingMode {
         }
     }
 
-    /// 播放進度條。
+    /// 播放進度條；播放器允許改變位置時有旋鈕，可以拖曳。
     fn progress_bar(&self) -> UiNode {
+        self.timeline_drawn.set(true);
+        if self.seekable() {
+            return UiNode::Slider {
+                action_id: playhead::SEEK.to_string(),
+                label: "播放位置".to_string(),
+                ratio: self.progress_ratio(),
+                color: SemanticColor::Accent,
+            };
+        }
         UiNode::ProgressBar {
             label: String::new(),
             ratio: self.progress_ratio(),
@@ -589,10 +622,7 @@ impl Widget for NowPlayingMode {
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         let mut changed = self.outputs.tick(batch.timestamp_ms);
-        if self.media != batch.media {
-            self.media.clone_from(&batch.media);
-            changed = true;
-        }
+        changed |= self.update_media(batch.media.as_ref(), batch.timestamp_ms);
         if let Some(ref audio) = batch.audio {
             if self.volume_pct != Some(audio.volume_pct) || self.muted != audio.muted {
                 self.set_master(Some(audio.volume_pct), audio.muted);
@@ -600,6 +630,10 @@ impl Widget for NowPlayingMode {
             }
         }
         changed
+    }
+
+    fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
+        self.tick(timestamp_ms)
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -686,17 +720,22 @@ impl Widget for NowPlayingMode {
         if action_id == "volume_set" {
             return self.set_volume_from_payload(payload);
         }
+        if action_id == playhead::SEEK {
+            return self.on_seek(payload);
+        }
         self.on_action(action_id)
     }
 
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = flatten(&self.on_render(ctx));
+        playhead::slim_seek_bar(&mut flat);
         // 按鈕上的名稱可能縮短過：螢幕閱讀器仍唸完整名稱
         outputs::name_buttons(&mut flat, &self.devices);
         flat
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        self.timeline_drawn.set(false);
         // 1×2 與 2×1 放不下清單
         if self.outputs.is_open(&self.devices) && !ctx.size.is_slim() {
             return self.outputs.render(ctx, &self.devices);

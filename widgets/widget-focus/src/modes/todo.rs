@@ -29,9 +29,11 @@ use crate::shared::{
 
 /// 本機待辦在隔離 KV 中的鍵名（沿用舊待辦便條）。
 pub const NOTES_KV_KEY: &str = "notes_v1";
+/// 最多記住幾個完成的項目是哪一天的；超過時先忘記最早記下的。
+const MAX_COUNTED: usize = 400;
 /// 每天完成數在隔離 KV 中的鍵名。
 pub const LOG_KV_KEY: &str = "todo_history";
-/// 今天記過完成的項目在隔離 KV 中的鍵名。
+/// 記過完成的項目與日期在隔離 KV 中的鍵名。
 pub const COUNTED_KV_KEY: &str = "todo_counted";
 /// 已連結雲端帳號時，兩次背景同步的最短間隔。
 const SYNC_INTERVAL_MS: u64 = 60_000;
@@ -298,7 +300,7 @@ pub struct TodoMode {
     clock: Clock,
     /// 每天完成的待辦數
     log: DayLog,
-    /// 今天記過完成的項目（日期、項目的雜湊）：改回未完成時才知道要不要從今天扣掉
+    /// 記過完成的項目（日期、項目的雜湊）：改回未完成或刪除時才知道要從哪一天扣掉
     counted: Vec<(i64, u64)>,
     /// 最近一次要求雲端同步的時間（毫秒）；尚未要求過時為 `None`。
     last_sync_ms: Option<u64>,
@@ -883,24 +885,57 @@ impl TodoMode {
         };
         let entry = (today, fingerprint(key));
         if done {
-            self.counted.retain(|(day, _)| *day == today);
             self.counted.push(entry);
             self.log.add(today, 0);
+            // 紀錄已經不留的日子不必再記
+            let log = &self.log;
+            self.counted.retain(|(day, _)| log.on(*day).count > 0);
+            let extra = self.counted.len().saturating_sub(MAX_COUNTED);
+            self.counted.drain(..extra);
         } else if let Some(at) = self.counted.iter().position(|seen| *seen == entry) {
-            self.counted.swap_remove(at);
+            self.counted.remove(at);
             self.log.undo(today);
         } else {
+            // 前幾天完成的：那天的紀錄照舊，之後與這一項無關
+            let _ = self.take_counted(key);
+            self.save_counted();
             return;
         }
         let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
         self.save_counted();
     }
 
+    /// 取出 `key` 最近一次完成的日期；不知道時為 `None`。
+    fn take_counted(&mut self, key: &str) -> Option<i64> {
+        let hash = fingerprint(key);
+        let (at, _) = self
+            .counted
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, seen))| *seen == hash)
+            .max_by_key(|(_, (day, _))| *day)?;
+        Some(self.counted.remove(at).0)
+    }
+
+    /// 刪除了一個項目：已完成的從它完成的那一天扣掉。
+    ///
+    /// 不知道是哪一天的（舊版沒有記下，或加入時就已完成）不猜，紀錄不變。
+    fn forget_completion(&mut self, removed: &TodoItem) {
+        if !removed.done {
+            return;
+        }
+        if let Some(day) = self.take_counted(&removed.key()) {
+            self.log.undo(day);
+            let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
+            self.save_counted();
+        }
+    }
+
     fn save_counted(&self) {
         let _ = host_kv_set(COUNTED_KV_KEY, &self.counted_wire());
     }
 
-    /// 今天記過完成的項目：`v1;<天>:<雜湊>;…`。
+    /// 記過完成的項目：`v1;<天>:<雜湊>;…`。
     fn counted_wire(&self) -> String {
         self.counted
             .iter()
@@ -1100,9 +1135,20 @@ impl Widget for TodoMode {
             return true;
         }
         if action_id == "clear_done" {
-            let before = self.items.len();
-            self.items.retain(|it| !it.done);
-            if self.items.len() != before {
+            // 整理清單，不是取消完成：每天的紀錄保留，只忘記項目與日期的對應
+            let cleared: Vec<(bool, String)> = self
+                .items
+                .iter()
+                .filter(|it| it.done)
+                .map(|it| (it.cloud.is_some(), it.key()))
+                .collect();
+            if !cleared.is_empty() {
+                self.items.retain(|it| !it.done);
+                // 雲端項目下次同步會再出現，仍要認得
+                for (_, key) in cleared.iter().filter(|(cloud, _)| !cloud) {
+                    let _ = self.take_counted(key);
+                }
+                self.save_counted();
                 self.refused = None;
                 self.persist();
                 return true;

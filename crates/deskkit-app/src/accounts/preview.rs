@@ -315,7 +315,7 @@ pub fn render_previews(
                 ));
             }
             let overlay = ManagerPreviewOverlay {
-                thumbnails: thumbs.for_input(gpu, registry, &input, true),
+                thumbnails: thumbs.for_input(gpu, registry, &input, None, true),
                 window_size_dip,
                 accounts: Some(shot.accounts.clone()),
                 ..ManagerPreviewOverlay::default()

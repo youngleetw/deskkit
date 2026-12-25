@@ -2020,8 +2020,12 @@ unsafe fn draw_part(
                 }
                 Ok(())
             };
-            let mut shadows = blocks.as_ref().map(|b| b.shadows);
-            let layered = shadows.is_some_and(|s| !backdrop || s.iter().any(Option::is_some));
+            // 沒有文字陰影的卡片（毛玻璃）不經過文字層：文字層只替有陰影的字準備位圖，
+            // 會動的數字若仍送過去就沒有地方畫，動畫期間會消失
+            let mut shadows = blocks
+                .as_ref()
+                .map(|b| b.shadows)
+                .filter(|s| s.iter().any(Option::is_some));
             if let (Some([light, dark]), Part::Moving(moving) | Part::Only(moving)) =
                 (&mut shadows, part)
             {
@@ -2055,7 +2059,7 @@ unsafe fn draw_part(
                 }
                 _ => {}
             }
-            let draw_result: Result<(), RenderError> = match shadows.as_ref().filter(|_| layered) {
+            let draw_result: Result<(), RenderError> = match shadows.as_ref() {
                 Some(shadows) => text_layer::draw(
                     ctx,
                     gpu,
@@ -2218,6 +2222,7 @@ unsafe fn draw_primitive(
                         radiusY: diameter * 0.5,
                     };
                     let badge_brush = make_brush(ctx, col)?;
+                    let ink = palette.solid_ink(*color);
                     ctx.FillEllipse(&raw const badge_el, &badge_brush);
                     draw_text(
                         ctx,
@@ -2234,7 +2239,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        ColorRgba::new(1.0, 1.0, 1.0, 0.98),
+                        ink.unwrap_or(ColorRgba::new(1.0, 1.0, 1.0, 0.98)),
                         1,
                     )?;
                 } else if content == "[bar]" {
@@ -2700,6 +2705,14 @@ unsafe fn draw_primitive(
                 // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
                 let danger = style == ButtonStyle::Danger;
                 let primary = style == ButtonStyle::Primary || danger;
+                let solid = if danger {
+                    SemanticColor::Danger
+                } else {
+                    SemanticColor::Accent
+                };
+                let on_solid = palette
+                    .solid_ink(solid)
+                    .unwrap_or(ColorRgba::new(1.0, 1.0, 1.0, 1.0));
                 let quiet = matches!(
                     style,
                     ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
@@ -2851,7 +2864,7 @@ unsafe fn draw_primitive(
                     control_paint::draw_switch(ctx, primitive, palette, on, disabled, press)?;
                 } else if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
-                        _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        _ if primary => on_solid,
                         "check" => palette.success,
                         "circle" => palette.text_secondary,
                         _ if disabled => ColorRgba::new(
@@ -2921,7 +2934,7 @@ unsafe fn draw_primitive(
                                 bottom: primitive.y + primitive.height,
                             },
                             if primary {
-                                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                                on_solid
                             } else {
                                 palette.text_primary
                             },
@@ -2940,7 +2953,7 @@ unsafe fn draw_primitive(
                         false,
                         pill.rect,
                         if primary {
-                            ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                            on_solid
                         } else if disabled {
                             palette.text_tertiary
                         } else {
@@ -3020,7 +3033,9 @@ unsafe fn draw_primitive(
             } => {
                 // Apple 風格滑桿：膠囊軌道＋語意色填充＋圓形旋鈕；按壓時旋鈕放大、填充提亮
                 let (_, press) = button_visual_state(button_states, action_id);
-                let track_h = 10.0_f32;
+                // 矮滑桿（播放位置）與純進度條一樣粗
+                let slim = primitive.height < 20.0;
+                let (track_h, knob) = if slim { (8.0_f32, 7.0) } else { (10.0, 10.0) };
                 let track_y = primitive.y + (primitive.height - track_h) * 0.5;
                 if palette.high_contrast {
                     // 高對比：軌道僅畫外框（與 ProgressBar 一致，避免飽和色黏在一起）
@@ -3043,7 +3058,7 @@ unsafe fn draw_primitive(
                 }
 
                 let clamped = ratio.clamp(0.0, 1.0);
-                let knob_r = f32::midpoint(track_h, 10.0) * (1.0 + press * 0.25);
+                let knob_r = knob * (1.0 + press * 0.25);
                 let knob_x = if primitive.width >= 2.0 * knob_r {
                     (primitive.x + primitive.width * clamped)
                         .clamp(primitive.x + knob_r, primitive.x + primitive.width - knob_r)
@@ -3089,7 +3104,13 @@ unsafe fn draw_primitive(
                     radiusX: knob_r,
                     radiusY: knob_r,
                 };
-                let knob_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+                // 高對比白的底色也是白色：旋鈕改用前景色
+                let knob_color = if palette.high_contrast {
+                    palette.text_primary
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                };
+                let knob_brush = make_brush(ctx, knob_color)?;
                 ctx.FillEllipse(&raw const knob, &knob_brush);
             }
         }
@@ -3709,6 +3730,43 @@ impl Curve<'_> {
     }
 }
 
+/// 以像素為單位畫文字：96 DPI、縮放放在變換裡、位移為整數像素，畫完還原。
+///
+/// 高 DPI 的裝置內容會把文字基線連同 DIP 位移一起對齊，同一段文字因此隨表面在共用材質裡的位置
+/// （系統每次更新都給不同的位置）上下跳一個像素；換成像素之後，在哪裡畫都對齊到同一列。
+///
+/// # Safety
+/// `ctx` 必須位於有效的 `BeginDraw`/`EndDraw` 區間內。
+unsafe fn in_pixels(ctx: &ID2D1DeviceContext, draw: impl FnOnce()) {
+    // SAFETY: 由呼叫端保證；DPI 與變換成對還原。
+    unsafe {
+        let (mut dpi, mut dpi_y) = (96.0_f32, 96.0_f32);
+        ctx.GetDpi(&raw mut dpi, &raw mut dpi_y);
+        let mut own = Matrix3x2::identity();
+        ctx.GetTransform(&raw mut own);
+        let scale = dpi / 96.0;
+        let pixels = |dip: f32| whole_pixel(dip * scale);
+        ctx.SetDpi(96.0, 96.0);
+        ctx.SetTransform(&Matrix3x2 {
+            M11: own.M11 * scale,
+            M12: own.M12 * scale,
+            M21: own.M21 * scale,
+            M22: own.M22 * scale,
+            M31: pixels(own.M31),
+            M32: pixels(own.M32),
+        });
+        draw();
+        ctx.SetDpi(dpi, dpi_y);
+        ctx.SetTransform(&raw const own);
+    }
+}
+
+/// 由 DIP 換算回來的位移與整數像素只差浮點誤差時，就是那個整數。
+fn whole_pixel(px: f32) -> f32 {
+    let near = px.round();
+    if (px - near).abs() < 0.01 { near } else { px }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text(
     ctx: &ID2D1DeviceContext,
@@ -3814,15 +3872,17 @@ unsafe fn draw_text(
             // 設定失敗時整段用同一種顏色
             let _ = layout.SetDrawingEffect(&glyph, first);
         }
-        ctx.DrawTextLayout(
-            Vector2 {
-                X: rect.left,
-                Y: rect.top,
-            },
-            &layout,
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
+        in_pixels(ctx, || {
+            ctx.DrawTextLayout(
+                Vector2 {
+                    X: rect.left,
+                    Y: rect.top,
+                },
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        });
         Ok(())
     }
 }
@@ -5572,12 +5632,10 @@ unsafe fn draw_toast_texts(
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         // 主文字：版面寬度即量測寬度（最寬 280 DIP，超過以省略號結尾）、垂直置中
-        ctx.DrawTextLayout(
-            at(l.message),
-            &cached.message,
-            set_brush(&brushes.text, text),
-            none,
-        );
+        let paint = set_brush(&brushes.text, text);
+        in_pixels(ctx, || {
+            ctx.DrawTextLayout(at(l.message), &cached.message, paint, none);
+        });
         let mid = f32::midpoint(l.message.top, l.message.bottom);
         if let Some(x) = l.divider_x {
             // 對齊實體像素：150% 時不跨兩個像素而變糊（`Z4`）
@@ -5608,7 +5666,8 @@ unsafe fn draw_toast_texts(
                 };
                 ctx.FillRoundedRectangle(&raw const pill, set_brush(&brushes.pill, pill_color));
             }
-            ctx.DrawTextLayout(at(action), label, set_brush(&brushes.accent, accent), none);
+            let paint = set_brush(&brushes.accent, accent);
+            in_pixels(ctx, || ctx.DrawTextLayout(at(action), label, paint, none));
         }
         if let (Some(detail), Some(layout)) = (l.detail, cached.detail.as_ref()) {
             let color = packet
@@ -5619,7 +5678,8 @@ unsafe fn draw_toast_texts(
                 X: detail.left,
                 Y: detail.top,
             };
-            ctx.DrawTextLayout(origin, layout, set_brush(&brushes.detail, color), none);
+            let paint = set_brush(&brushes.detail, color);
+            in_pixels(ctx, || ctx.DrawTextLayout(origin, layout, paint, none));
         }
     }
 }
@@ -6151,6 +6211,55 @@ mod tests {
         assert_eq!(alpha(0, false), 0, "桌面上由系統透出桌布");
         assert_eq!(alpha(0, true), 255, "預覽自己畫出桌布");
         assert_eq!(alpha(80, true), 255);
+    }
+
+    /// 高對比黑的選取色與警戒色都很亮：今日圓點與實心按鈕上的字要用深色，不能是白色。
+    #[test]
+    fn high_contrast_text_on_a_solid_fill_is_not_white() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let palette = crate::HighContrastPalette::high_contrast_black();
+        let button = |label: &str, icon: &str| UiNode::Button {
+            action_id: "a".to_string(),
+            label: label.to_string(),
+            icon: Some(icon.to_string()),
+        };
+        let today = UiNode::Text {
+            content: "[today] 10".to_string(),
+            size: 16.0,
+            weight: 600,
+            color: SemanticColor::Danger,
+            tabular_nums: true,
+            ellipsis: false,
+        };
+        for (what, node, fill) in [
+            ("今日", today, palette.hot_light),
+            ("文字按鈕", button("加入", ":primary"), palette.highlight),
+            ("圖示按鈕", button("", "pause:primary"), palette.highlight),
+        ] {
+            let card = UiNode::VStack {
+                gap: 0.0,
+                padding: 30.0,
+                children: vec![node],
+            };
+            let mut packet =
+                RenderPacket::from_tree(120.0, 120.0, 2.0, ThemeMode::HighContrast, (0, 0), &card);
+            packet.high_contrast = Some(palette);
+            let frame = renderer
+                .render_to_frame(&gpu, &packet, None)
+                .expect("render");
+            // 卡片外框也是白色：只看內距以內
+            let inside: Vec<[f32; 3]> = (40..200)
+                .flat_map(|y| (40..200).map(move |x| (x, y)))
+                .filter_map(|(x, y)| frame.pixel_bgra(x, y))
+                .map(|(b, g, r, _)| [r, g, b].map(|v| f32::from(v) / 255.0))
+                .collect();
+            let near =
+                |c: &[f32; 3], to: [f32; 3]| c.iter().zip(to).all(|(a, b)| (a - b).abs() < 0.12);
+            let count = |to: [f32; 3]| inside.iter().filter(|c| near(c, to)).count();
+            assert!(count([fill.r, fill.g, fill.b]) > 100, "{what} 沒有色塊");
+            assert_eq!(count([1.0; 3]), 0, "{what} 有白色的字");
+        }
     }
 
     #[test]
