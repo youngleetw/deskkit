@@ -449,7 +449,7 @@ impl Under {
         let mut left = self.area * WORST_PART;
         let worst = (0..=STEPS).zip(areas).find(|(_, area)| {
             left -= area;
-            left <= 0.0
+            *area > 0.0 && left <= 0.0
         });
         Contrast {
             overall: (self.area / sum).sqrt().sqrt(),
