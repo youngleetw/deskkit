@@ -1726,13 +1726,17 @@ enum Part<'a> {
     Under(&'a [bool]),
     /// 標出的格子的照片與標出的原語（畫在已經貼好的底圖上）
     Over(&'a [bool], &'a [bool]),
+    /// 底色、桌布、投影與邊框，沒有內容
+    Glass,
+    /// 只有內容，畫在透明的底上
+    Content,
 }
 
 impl Part<'_> {
     fn draws(self, primitive: usize) -> bool {
         match self {
-            Part::All => true,
-            Part::Under(_) => false,
+            Part::All | Part::Content => true,
+            Part::Under(_) | Part::Glass => false,
             Part::Still(moving) => !moving.get(primitive).copied().unwrap_or(false),
             Part::Moving(wanted) | Part::Only(wanted, _) | Part::Over(_, wanted) => {
                 wanted.get(primitive).copied().unwrap_or(false)
@@ -1757,7 +1761,8 @@ unsafe fn draw_part(
     part: Part<'_>,
 ) -> Result<(), RenderError> {
     let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
-    let backdrop = !matches!(part, Part::Moving(_) | Part::Over(..));
+    let clears = !matches!(part, Part::Moving(_) | Part::Over(..));
+    let backdrop = clears && !matches!(part, Part::Content);
     let (palette, src_rect) = (look.palette, look.src_rect);
     let blur_opacity = look.blur;
     {
@@ -1772,7 +1777,7 @@ unsafe fn draw_part(
     unsafe {
         ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        if backdrop {
+        if clears {
             ctx.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
@@ -1947,7 +1952,7 @@ unsafe fn draw_part(
             let photo_scene = photo_paint::PhotoScene::new(primitives);
             let photos = packet.photos.as_deref();
             let cells = match part {
-                Part::Moving(_) => None,
+                Part::Moving(_) | Part::Glass => None,
                 Part::Under(changing) => Some(photo_paint::Cells::Except(changing)),
                 Part::Over(changing, _) => Some(photo_paint::Cells::Only(changing)),
                 _ => Some(photo_paint::Cells::All),
@@ -1966,7 +1971,7 @@ unsafe fn draw_part(
                     return Err(e);
                 }
             }
-            if matches!(part, Part::Under(_)) {
+            if matches!(part, Part::Under(_) | Part::Glass) {
                 return Ok(());
             }
             let only_air = std::cell::Cell::new(false);

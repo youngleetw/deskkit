@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, ID2D1Bitmap1, ID2D1DeviceContext,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1,
+    ID2D1DeviceContext,
 };
 
 use super::album;
@@ -213,6 +214,33 @@ impl Frame {
             && self.tiles == before.tiles
     }
 
+    /// 除了桌布上的位置之外都相同，而且內容完整顯示（沒有在淡入或換堆疊成員）。
+    fn only_moved(&self, before: &Self) -> bool {
+        let still_there = Self {
+            origin: before.origin,
+            wallpaper: before.wallpaper.clone(),
+            photos: before.photos.clone(),
+            ..self.clone()
+        };
+        let stack = &self.scene.stack;
+        still_there == *before
+            && self.scene.pose[0] >= 0.999
+            && stack.content_alpha >= 0.999
+            && stack.content_offset_dip.abs() <= 0.01
+    }
+
+    /// 卡片本體連同拿起的放大（DIP）：移動時只有這裡的桌布不同，外面的投影不變。
+    fn card_area(&self) -> D2D_RECT_F {
+        let [width, height, ..] = self.scene.size.map(f32::from_bits);
+        let more = (self.scene.pose[1] - 1.0).max(0.0) * 0.5;
+        D2D_RECT_F {
+            left: -width * more - PAD,
+            top: -height * more - PAD,
+            right: width * (1.0 + more) + PAD,
+            bottom: height * (1.0 + more) + PAD,
+        }
+    }
+
     fn button(&self, action_id: &str) -> Option<&ButtonVisualState> {
         self.buttons.iter().find(|b| b.action_id == action_id)
     }
@@ -249,6 +277,8 @@ pub(super) struct Painted {
     pub(super) look: Rc<FrameLook>,
     /// 這個範圍（DIP）是動畫中分開畫的，陰影還不精確：下一次一定要重畫
     rough: Option<D2D_RECT_F>,
+    /// 拖移中由 [`CardFrames::carried`] 貼上內容：可能差一階，停下來要準確重畫
+    pasted: bool,
     at: Instant,
 }
 
@@ -358,6 +388,22 @@ impl Painted {
             Some(_) if !frame.scene.calm() || frame.photos.0.is_some() => Change::Whole,
             Some(area) => Change::Area(area),
         }
+    }
+
+    /// 毛玻璃卡片只是移到桌布的另一處：內容畫出來完全相同。
+    fn carries(&self, frame: &Frame, primitives: &[DrawPrimitive], look: &FrameLook) -> bool {
+        frame.wallpaper.is_some()
+            && !look.follows_nothing()
+            && frame.only_moved(&self.frame)
+            && self.look.blocks.is_none()
+            && look.blocks.is_none()
+            && self.look.card.palette == look.card.palette
+            && self.primitives.len() == primitives.len()
+            && self
+                .primitives
+                .iter()
+                .zip(primitives)
+                .all(|(a, b)| identical(a, b))
     }
 
     /// 卡片只是移到桌布的另一處，字色都沒有換。
@@ -710,6 +756,8 @@ pub(super) struct CardFrames {
     still: Option<Box<Still>>,
     /// 相簿換片中才有：毛玻璃與沒有在換的格子
     under: Option<album::Under>,
+    /// 拖移毛玻璃卡片時才有：畫在透明底上的內容，每一格貼到新的桌布上
+    carried: Option<ID2D1Bitmap1>,
     painted: Option<Painted>,
     /// 拖移或滑移中
     roaming: bool,
@@ -724,6 +772,7 @@ impl CardFrames {
         self.behind = false;
         self.still = None;
         self.under = None;
+        self.carried = None;
         self.painted = None;
     }
 
@@ -860,6 +909,7 @@ impl CardFrames {
                 primitives: primitives.to_vec(),
                 look: still.look(),
                 rough,
+                pasted: false,
                 at: Instant::now(),
             });
             self.behind = false;
@@ -896,10 +946,77 @@ impl CardFrames {
                     primitives: primitives.to_vec(),
                     look,
                     rough: None,
+                    pasted: false,
                     at: Instant::now(),
                 });
                 self.behind = false;
                 return Ok(Drawn::Part(region.rect));
+            }
+        }
+        let carried = self.carried.take();
+        if let Some(before) = before
+            .as_ref()
+            .filter(|b| self.roaming && !sharp && b.carries(&frame, primitives, &look))
+        {
+            let here =
+                frame.origin == before.frame.origin && frame.wallpaper == before.frame.wallpaper;
+            // 拿著不動一下子就換成準確的畫面
+            if here && before.pasted && before.at.elapsed() < TINT_HOLD {
+                self.carried = carried;
+                self.painted = Some(Painted {
+                    frame: before.frame.clone(),
+                    primitives: before.primitives.clone(),
+                    look: Rc::clone(&before.look),
+                    ..*before
+                });
+                self.behind = true;
+                return Ok(Drawn::Nothing);
+            }
+            let area = frame.card_area();
+            let region = to_pixels(area, packet, surface).filter(|_| !here);
+            if let Some((rect, within)) = region {
+                let content = match carried {
+                    Some(ready) => ready,
+                    None => content_of(gpu, resources, packet, primitives, wallpaper, &look)?,
+                };
+                present(Some(rect), &mut |ctx| {
+                    // SAFETY: `present` 在有效的繪製區間內呼叫；裁切成對，`draw_part` 會還原變換。
+                    unsafe {
+                        ctx.PushAxisAlignedClip(&raw const within, D2D1_ANTIALIAS_MODE_ALIASED);
+                        let glass = draw_part(
+                            ctx,
+                            gpu,
+                            resources,
+                            packet,
+                            primitives,
+                            wallpaper,
+                            &look,
+                            Part::Glass,
+                        );
+                        let part = std::ptr::from_ref(&within);
+                        ctx.DrawBitmap(
+                            &content,
+                            Some(part),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            Some(part),
+                            None,
+                        );
+                        ctx.PopAxisAlignedClip();
+                        glass
+                    }
+                })?;
+                self.carried = Some(content);
+                self.painted = Some(Painted {
+                    frame,
+                    primitives: primitives.to_vec(),
+                    look,
+                    rough: Some(area),
+                    pasted: true,
+                    at: Instant::now(),
+                });
+                self.behind = true;
+                return Ok(Drawn::Part(rect));
             }
         }
         let change = before
@@ -982,6 +1099,7 @@ impl CardFrames {
             primitives: primitives.to_vec(),
             look,
             rough: None,
+            pasted: false,
             at: Instant::now(),
         });
         self.behind = false;
@@ -999,6 +1117,34 @@ pub(super) fn shows_picture(
         let (x, y) = packet.screen_origin_px;
         resources.under_glass.get(w.at(x, y)).is_some()
     })
+}
+
+/// 卡片的內容，畫在透明的位圖上。
+fn content_of(
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    packet: &RenderPacket,
+    primitives: &[DrawPrimitive],
+    wallpaper: Option<&WallpaperBlurCache>,
+    look: &FrameLook,
+) -> Result<ID2D1Bitmap1, RenderError> {
+    let bitmap = motion::target(gpu, packet)?;
+    motion::draw_on(gpu, packet, &bitmap, &mut |ctx| {
+        // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
+        unsafe {
+            draw_part(
+                ctx,
+                gpu,
+                resources,
+                packet,
+                primitives,
+                wallpaper,
+                look,
+                Part::Content,
+            )
+        }
+    })?;
+    Ok(bitmap)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1164,6 +1310,54 @@ mod tests {
                 width < if glass == 0 { 190 } else { 90 },
                 "玻璃 {glass}：{width}"
             );
+        }
+    }
+
+    /// 拖移毛玻璃卡片：內容貼到新的桌布上，途中最多差兩階；停下來與整張重畫完全相同。
+    #[test]
+    fn a_dragged_card_reuses_its_content_and_settles_exactly() {
+        let file = std::path::Path::new(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !file.is_file() {
+            return;
+        }
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper =
+            WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper");
+        let wallpaper = Some(&wallpaper);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let (mut moved, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+            let tree = card("7%", "共 32 GB", 0.4);
+            for held in [false, true] {
+                let mut drawn = Vec::new();
+                for step in 0..5_i32 {
+                    let mut packet = packet(scale, 80, &tree);
+                    let still = if step == 4 { 3 } else { step };
+                    packet.screen_origin_px = (200 + still * 7, 100 + still * 5);
+                    if held {
+                        (packet.scale, packet.lift) = (1.04, 1.0);
+                    }
+                    moved.set_roaming(step < 4);
+                    let shown = moved
+                        .draw_frame(&gpu, &mut resources, &packet, wallpaper, &[])
+                        .expect("moved");
+                    drawn.push(shown);
+                    whole.forget();
+                    whole
+                        .draw_frame(&gpu, &mut resources, &packet, wallpaper, &[])
+                        .expect("whole");
+                    let (a, b) = (moved.pixels().expect("a"), whole.pixels().expect("b"));
+                    let near = if step < 4 { 2 } else { 0 };
+                    let worst = differs(&a, &b);
+                    assert!(worst <= near, "縮放 {scale} 第 {step} 格差 {worst}");
+                }
+                assert!(
+                    drawn[1..4].iter().all(|d| matches!(d, Drawn::Part(_))),
+                    "縮放 {scale}：{drawn:?}"
+                );
+                assert_ne!(drawn[4], Drawn::Nothing, "停下來要準確重畫");
+            }
         }
     }
 
