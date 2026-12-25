@@ -182,7 +182,8 @@ fn options(view: &View, device: &Device, at: usize, control: &Control, width: f3
     let (before, after) = current.map_or((count - 1, 0), |n| {
         ((n + count - 1) % count, (n + 1) % count)
     });
-    let shown = change_text(view, device, control);
+    // 等待中的變化寫在標題或說明，這裡一律是目前的選項
+    let shown = control.text().unwrap_or_else(|| "--".to_string());
     row(
         4.0,
         vec![

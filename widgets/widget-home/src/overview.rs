@@ -342,7 +342,7 @@ fn wide(view: &View) -> UiNode {
     }
     // 場景用掉幾列，剩下的高度就少放幾台
     let room = 6 - scenes.len().min(6).div_ceil(2);
-    right.extend(open_now(view, room, RIGHT));
+    right.push(column(2.0, open_now(view, room, RIGHT)));
     right.push(UiNode::Spacer);
     let mut footer = Vec::new();
     if pages.len() > 1 {
