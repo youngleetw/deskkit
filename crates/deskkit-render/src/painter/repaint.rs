@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 
+use super::album;
 use super::motion::{self, Still};
 use super::reach::{self, Reach, Ruler};
 use super::{
@@ -134,6 +135,8 @@ pub(super) struct Frame {
     buttons: Vec<ButtonVisualState>,
     tiles: Shared<TileImages>,
     photos: Shared<PhotoSet>,
+    /// 每一格照片的樣子
+    pub(super) cells: album::Cells,
 }
 
 /// 宿主提供的一份圖片；同一份才算相同。只記得是哪一份，不讓換掉的圖片留在記憶體裡。
@@ -179,6 +182,7 @@ impl Frame {
             buttons,
             tiles: Shared::new(packet.tile_images.as_ref()),
             photos: Shared::new(packet.photos.as_ref()),
+            cells: album::Cells::new(packet.photos.as_ref()),
         }
     }
 
@@ -190,12 +194,31 @@ impl Frame {
             && f32::from_bits(self.scene.card_hover) <= 0.0
     }
 
+    /// 滑鼠移入時才出現的按鈕目前的不透明度。
+    pub(super) const fn card_hover(&self) -> u32 {
+        self.scene.card_hover
+    }
+
+    /// 卡片靜止在原處，除了照片、按鈕與滑鼠停留之外都相同。
+    pub(super) fn only_photos_differ(&self, before: &Self) -> bool {
+        let scene = Scene {
+            card_hover: self.scene.card_hover,
+            ..before.scene.clone()
+        };
+        self.scene.calm()
+            && self.scene == scene
+            && self.origin == before.origin
+            && self.wallpaper == before.wallpaper
+            && self.indicator == before.indicator
+            && self.tiles == before.tiles
+    }
+
     fn button(&self, action_id: &str) -> Option<&ButtonVisualState> {
         self.buttons.iter().find(|b| b.action_id == action_id)
     }
 
     /// 這個原語以外的條件（按鈕狀態、圖示）與另一格相同。
-    fn same_extras(&self, other: &Self, p: &DrawPrimitive) -> bool {
+    pub(super) fn same_extras(&self, other: &Self, p: &DrawPrimitive) -> bool {
         let (PrimitiveKind::Button { action_id, .. } | PrimitiveKind::Slider { action_id, .. }) =
             &p.kind
         else {
@@ -220,10 +243,10 @@ impl Frame {
 }
 
 /// 上一次畫出來的內容。
-struct Painted {
-    frame: Frame,
-    primitives: Vec<DrawPrimitive>,
-    look: Rc<FrameLook>,
+pub(super) struct Painted {
+    pub(super) frame: Frame,
+    pub(super) primitives: Vec<DrawPrimitive>,
+    pub(super) look: Rc<FrameLook>,
     /// 這個範圍（DIP）是動畫中分開畫的，陰影還不精確：下一次一定要重畫
     rough: Option<D2D_RECT_F>,
     at: Instant,
@@ -393,20 +416,25 @@ impl FrameLook {
         self.card.blur <= 0.001
     }
 
-    /// 內容以外的部分（底色、桌布、陰影、邊框）畫出來相同，文字陰影也相同。
-    fn same_surface(&self, other: &Self, frame: &Frame, next: &Frame) -> bool {
+    /// 內容以外的部分（底色、桌布、投影、邊框）畫出來相同。
+    pub(super) fn same_backdrop(&self, other: &Self, frame: &Frame, next: &Frame) -> bool {
         let backdrop = |look: &Self, frame: &Frame| {
             let place = |r: D2D_RECT_F| [r.left, r.top, r.right, r.bottom].map(f32::to_bits);
             (!look.follows_nothing())
                 .then(|| (frame.wallpaper.clone(), look.card.src_rect.map(place)))
         };
+        self.card.palette == other.card.palette
+            && self.card.blur.to_bits() == other.card.blur.to_bits()
+            && backdrop(self, frame) == backdrop(other, next)
+    }
+
+    /// 內容以外的部分畫出來相同，文字陰影也相同。
+    fn same_surface(&self, other: &Self, frame: &Frame, next: &Frame) -> bool {
         let shadows = |look: &Self| look.blocks.as_ref().map(|b| b.shadows);
         let layered =
             |s: &Option<[Option<TextShadow>; 2]>| s.map(|s| s.iter().any(Option::is_some));
         let (a, b) = (shadows(self), shadows(other));
-        self.card.palette == other.card.palette
-            && self.card.blur.to_bits() == other.card.blur.to_bits()
-            && backdrop(self, frame) == backdrop(other, next)
+        self.same_backdrop(other, frame, next)
             && layered(&a) == layered(&b)
             // 某一種字剛出現或全部不見時，用到它的原語都算改變；兩邊都有就要相同
             && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a == b || a.is_none() || b.is_none())
@@ -475,7 +503,7 @@ pub(super) fn grow(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
     }
 }
 
-fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
+pub(super) fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
@@ -666,6 +694,8 @@ pub(super) struct CardFrames {
     inks: InkMemory,
     /// 數值或走勢圖動畫中才有：卡片不動的部分
     still: Option<Box<Still>>,
+    /// 相簿換片中才有：毛玻璃與沒有在換的格子
+    under: Option<album::Under>,
     painted: Option<Painted>,
     /// 拖移或滑移中
     roaming: bool,
@@ -679,6 +709,7 @@ impl CardFrames {
     pub(super) fn forget(&mut self) {
         self.behind = false;
         self.still = None;
+        self.under = None;
         self.painted = None;
     }
 
@@ -827,6 +858,38 @@ impl CardFrames {
             let (x, y) = packet.screen_origin_px;
             resources.under_glass.get(w.at(x, y)).is_some()
         });
+        let kept = self.under.take();
+        if let Some(before) = before.as_ref().filter(|b| !sharp && b.rough.is_none()) {
+            let to = (gpu, &mut *resources, packet);
+            let plan = album::plan(
+                kept, before, to, &frame, primitives, wallpaper, &look, surface,
+            )?;
+            if let Some((under, region)) = plan {
+                present(Some(region.rect), &mut |ctx| {
+                    // SAFETY: `present` 在有效的繪製區間內呼叫，裝置內容與 `gpu` 屬於同一個裝置。
+                    unsafe {
+                        under.paint(
+                            ctx, gpu, resources, packet, primitives, wallpaper, &look, &region,
+                        )
+                    }
+                })?;
+                let changing = packet
+                    .photos
+                    .as_ref()
+                    .is_some_and(|set| set.cells.iter().any(|cell| cell.motion.is_some()));
+                // 換完了：不保留位圖
+                self.under = changing.then_some(under);
+                self.painted = Some(Painted {
+                    frame,
+                    primitives: primitives.to_vec(),
+                    look,
+                    rough: None,
+                    at: Instant::now(),
+                });
+                self.behind = false;
+                return Ok(Drawn::Part(region.rect));
+            }
+        }
         let change = before
             .as_ref()
             .filter(|_| !sharp)

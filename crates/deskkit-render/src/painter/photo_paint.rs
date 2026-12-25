@@ -22,7 +22,7 @@ use super::{PaintResourceCache, draw_icon, linear_gradient_brush, make_brush, mi
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::icons::{ButtonStyle, IconSurface, button_style, is_hover_only};
 use crate::layout::{DrawPrimitive, PrimitiveKind};
-use crate::photo::{PhotoAsset, PhotoImage, PhotoPose, PhotoSet, cover};
+use crate::photo::{MAX_PHOTO_CELLS, PhotoAsset, PhotoImage, PhotoPose, PhotoSet, cover};
 use crate::theme::ThemePalette;
 use crate::{RenderError, RenderPacket};
 
@@ -110,7 +110,27 @@ pub(super) struct PhotoScene {
     cells: Vec<(PhotoAsset, D2D_RECT_F)>,
 }
 
+/// 要畫哪幾格。
+#[derive(Clone, Copy)]
+pub(super) enum Cells<'a> {
+    All,
+    /// 標出的以外；不畫壓暗與邊線
+    Except(&'a [bool]),
+    /// 只有標出的，加上壓暗與邊線
+    Only(&'a [bool]),
+}
+
 impl PhotoScene {
+    /// 標出的格子的位置（對齊像素之後）。
+    pub(super) fn places(
+        &self,
+        packet: &RenderPacket,
+        wanted: [bool; MAX_PHOTO_CELLS],
+    ) -> Vec<D2D_RECT_F> {
+        let cells = self.cells.iter().filter(|(asset, _)| wanted[asset.slot]);
+        cells.map(|(_, cell)| snap(cell, packet)).collect()
+    }
+
     /// 卡片上有照片時回傳格子；只占位置的（`:probe`）不算。
     pub(super) fn new(primitives: &[DrawPrimitive]) -> Option<Self> {
         let cells: Vec<_> = primitives
@@ -164,12 +184,12 @@ impl PhotoScene {
     /// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
     pub(super) unsafe fn draw(
         &self,
-        ctx: &ID2D1DeviceContext,
+        (ctx, shape): (&ID2D1DeviceContext, &ID2D1PathGeometry1),
         resources: &PaintResourceCache,
         packet: &RenderPacket,
         palette: &ThemePalette,
-        shape: &ID2D1PathGeometry1,
         caption: Option<&DrawPrimitive>,
+        wanted: Cells<'_>,
     ) -> Result<(), RenderError> {
         let photos = packet.photos.as_deref();
         let mut cache = resources.photo_bitmaps.borrow_mut();
@@ -177,6 +197,15 @@ impl PhotoScene {
         // SAFETY: 由呼叫端保證；裁切成對推入與取出，中途出錯也先取出。
         unsafe {
             for (asset, cell) in &self.cells {
+                let marked = |cells: &[bool]| cells.get(asset.slot).copied().unwrap_or(false);
+                let draws = match wanted {
+                    Cells::All => true,
+                    Cells::Except(cells) => !marked(cells),
+                    Cells::Only(cells) => marked(cells),
+                };
+                if !draws {
+                    continue;
+                }
                 let snapped = snap(cell, packet);
                 let layers = photos
                     .and_then(|p| p.cells.get(asset.slot))
@@ -194,6 +223,9 @@ impl PhotoScene {
                     let brush = cache.brush(ctx, photo)?;
                     draw_photo(ctx, photo, &brush, pose, &snapped, shape)?;
                 }
+            }
+            if matches!(wanted, Cells::Except(_)) {
+                return Ok(());
             }
             if let (Some(photos), Some(caption), false) = (photos, caption, palette.high_contrast) {
                 self.draw_shade(ctx, photos, caption, packet, shape)?;

@@ -69,6 +69,7 @@ use ink_looks::{
     BlockLooks, GAUGE_LABEL_BAND, InkMemory, block_looks, caption_rect, heavier_for, quiet_type,
 };
 
+mod album;
 mod bench_surface;
 mod control_paint;
 mod ink_looks;
@@ -1721,14 +1722,19 @@ enum Part<'a> {
     Moving(&'a [bool]),
     /// 底色與標出的原語，畫在裁切好的範圍裡（卡片座標，DIP；其他的不會碰到那個範圍）
     Only(&'a [bool], D2D_RECT_F),
+    /// 底色與照片，標出的格子除外；沒有其他內容
+    Under(&'a [bool]),
+    /// 標出的格子的照片與標出的原語（畫在已經貼好的底圖上）
+    Over(&'a [bool], &'a [bool]),
 }
 
 impl Part<'_> {
     fn draws(self, primitive: usize) -> bool {
         match self {
             Part::All => true,
+            Part::Under(_) => false,
             Part::Still(moving) => !moving.get(primitive).copied().unwrap_or(false),
-            Part::Moving(wanted) | Part::Only(wanted, _) => {
+            Part::Moving(wanted) | Part::Only(wanted, _) | Part::Over(_, wanted) => {
                 wanted.get(primitive).copied().unwrap_or(false)
             }
         }
@@ -1751,7 +1757,7 @@ unsafe fn draw_part(
     part: Part<'_>,
 ) -> Result<(), RenderError> {
     let wallpaper = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
-    let backdrop = !matches!(part, Part::Moving(_));
+    let backdrop = !matches!(part, Part::Moving(_) | Part::Over(..));
     let (palette, src_rect) = (look.palette, look.src_rect);
     let blur_opacity = look.blur;
     {
@@ -1940,11 +1946,18 @@ unsafe fn draw_part(
             }
             let photo_scene = photo_paint::PhotoScene::new(primitives);
             let photos = packet.photos.as_deref();
-            if let Some(scene) = photo_scene.as_ref().filter(|_| backdrop) {
+            let cells = match part {
+                Part::Moving(_) => None,
+                Part::Under(changing) => Some(photo_paint::Cells::Except(changing)),
+                Part::Over(changing, _) => Some(photo_paint::Cells::Only(changing)),
+                _ => Some(photo_paint::Cells::All),
+            };
+            if let Some((scene, cells)) = photo_scene.as_ref().zip(cells) {
                 let caption = primitives
                     .iter()
                     .find(|p| matches!(p.kind, PrimitiveKind::Text { .. }));
-                let drawn = scene.draw(ctx, resources, packet, &palette, &card_shape, caption);
+                let to = (ctx, &card_shape);
+                let drawn = scene.draw(to, resources, packet, &palette, caption, cells);
                 if let Err(e) = drawn {
                     if content_layer {
                         ctx.SetTransform(&raw const content_base);
@@ -1952,6 +1965,9 @@ unsafe fn draw_part(
                     }
                     return Err(e);
                 }
+            }
+            if matches!(part, Part::Under(_)) {
+                return Ok(());
             }
             let only_air = std::cell::Cell::new(false);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
@@ -2083,7 +2099,7 @@ unsafe fn draw_part(
             }
             draw_result?;
 
-            if !backdrop {
+            if matches!(part, Part::Moving(_)) {
                 return Ok(());
             }
             // 5. Smart Stack：右側留白正中的頁碼圓點，以及拖移時「放開以疊成堆疊」提示膠囊

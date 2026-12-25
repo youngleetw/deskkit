@@ -156,33 +156,21 @@ impl Still {
             Some(bitmap) => bitmap,
             None => target(gpu, packet)?,
         };
-        // SAFETY: `BeginDraw`/`EndDraw` 成對；目標位圖與裝置內容屬於同一個裝置，畫完即解除。
-        unsafe {
-            let ctx = gpu
-                .d2d_device
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .map_err(|e| classify_dx_error("CreateDeviceContext(still)", &e))?;
-            let dpi = packet.dpi_scale.max(0.5) * 96.0;
-            ctx.SetDpi(dpi, dpi);
-            ctx.SetTarget(&bitmap);
-            ctx.BeginDraw();
-            let drawn = draw_part(
-                &ctx,
-                gpu,
-                resources,
-                packet,
-                primitives,
-                wallpaper,
-                &look,
-                Part::Still(&moving),
-            );
-            let ended = ctx
-                .EndDraw(None, None)
-                .map_err(|e| classify_dx_error("EndDraw(still)", &e));
-            ctx.SetTarget(None);
-            drawn?;
-            ended?;
-        }
+        draw_on(gpu, packet, &bitmap, &mut |ctx| {
+            // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
+            unsafe {
+                draw_part(
+                    ctx,
+                    gpu,
+                    resources,
+                    packet,
+                    primitives,
+                    wallpaper,
+                    &look,
+                    Part::Still(&moving),
+                )
+            }
+        })?;
         Ok(Some(Self {
             bitmap,
             look,
@@ -302,17 +290,7 @@ impl Still {
             if let Some(area) = &area {
                 ctx.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
             }
-            let part = area.as_ref().map(std::ptr::from_ref);
-            ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-            ctx.DrawBitmap(
-                &self.bitmap,
-                part,
-                1.0,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                part,
-                None,
-            );
-            ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            paste(ctx, &self.bitmap, area.as_ref());
             let drawn = draw_part(
                 ctx,
                 gpu,
@@ -399,6 +377,58 @@ pub(super) fn inks_used(
         }
     }
     used
+}
+
+/// 把底圖的這一塊（`None` 為整張）原樣蓋上去，一個像素對一個像素。
+///
+/// # Safety
+/// `ctx` 必須位於有效的繪製區間，與 `bitmap` 屬於同一個裝置，變換把表面左上角對到整數像素。
+pub(super) unsafe fn paste(
+    ctx: &ID2D1DeviceContext,
+    bitmap: &ID2D1Bitmap1,
+    area: Option<&D2D_RECT_F>,
+) {
+    let area = area.map(std::ptr::from_ref);
+    // SAFETY: 由呼叫端保證；混合方式畫完即還原。
+    unsafe {
+        ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+        ctx.DrawBitmap(
+            bitmap,
+            area,
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            area,
+            None,
+        );
+        ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    }
+}
+
+/// 在底圖上畫一次。
+pub(super) fn draw_on(
+    gpu: &SharedGpuDevice,
+    packet: &RenderPacket,
+    bitmap: &ID2D1Bitmap1,
+    draw: &mut dyn FnMut(&ID2D1DeviceContext) -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    // SAFETY: `BeginDraw`/`EndDraw` 成對；目標位圖與裝置內容屬於同一個裝置，畫完即解除。
+    unsafe {
+        let ctx = gpu
+            .d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| classify_dx_error("CreateDeviceContext(still)", &e))?;
+        let dpi = packet.dpi_scale.max(0.5) * 96.0;
+        ctx.SetDpi(dpi, dpi);
+        ctx.SetTarget(bitmap);
+        ctx.BeginDraw();
+        let drawn = draw(&ctx);
+        let ended = ctx
+            .EndDraw(None, None)
+            .map_err(|e| classify_dx_error("EndDraw(still)", &e));
+        ctx.SetTarget(None);
+        drawn?;
+        ended
+    }
 }
 
 pub(super) fn target(
