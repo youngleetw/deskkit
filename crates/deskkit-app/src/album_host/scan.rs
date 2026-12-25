@@ -8,10 +8,11 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deskkit_common::photo_folder::MAX_PHOTOS;
+use deskkit_common::photo_folder::{MAX_PHOTOS, needs_download, needs_listing};
 use deskkit_render::photo_exif::{EXIF_HEAD_BYTES, read_exif};
 
 use super::order::{Order, natural_cmp};
+use super::root::local_folder;
 
 /// 子資料夾最多往下幾層。
 const MAX_DEPTH: usize = 4;
@@ -21,10 +22,10 @@ const MAX_FILE_BYTES: u64 = 80 * 1024 * 1024;
 const EXIF_BUDGET: Duration = Duration::from_millis(1_200);
 /// 一次最多看幾個目錄項目（誤選整個磁碟時不會看不完）。
 const MAX_ENTRIES: usize = 200_000;
+/// 一次最多看多久；很慢的磁碟只用已經看到的照片。
+const MAX_TIME: Duration = Duration::from_secs(20);
 
 const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
-/// 只在雲端的檔案：讀內容會觸發下載。
-const CLOUD_ONLY: u32 = 0x0040_0000 | 0x0004_0000 | 0x1000;
 
 /// 一張照片。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,9 @@ pub struct Listing {
     pub folder_modified: Option<SystemTime>,
     /// 太大而略過的檔案數
     pub skipped: usize,
-    /// 超過 [`MAX_PHOTOS`]，只用了前面的
+    /// 只在雲端、不在這台電腦上而略過的照片數（讀取會觸發下載）
+    pub cloud: usize,
+    /// 超過 [`MAX_PHOTOS`] 或看得太久，只用了前面的
     pub limited: bool,
 }
 
@@ -71,8 +74,12 @@ pub struct Source {
     pub subfolders: bool,
 }
 
-/// 資料夾目前的修改時間；打不開時回傳原因。
+/// 資料夾目前的修改時間；打不開或不能用時回傳原因。
 pub fn folder_time(folder: &Path) -> Result<Option<SystemTime>, ScanError> {
+    modified_time(&local_folder(folder)?)
+}
+
+fn modified_time(folder: &Path) -> Result<Option<SystemTime>, ScanError> {
     let meta = fs::metadata(folder)?;
     if !meta.is_dir() {
         return Err(ScanError::Missing);
@@ -80,16 +87,34 @@ pub fn folder_time(folder: &Path) -> Result<Option<SystemTime>, ScanError> {
     Ok(meta.modified().ok())
 }
 
-/// 列出並排序。
+/// 列出並排序；每次都先確認資料夾可以用（見 [`local_folder`]）。
 pub fn scan(source: &Source) -> Result<Listing, ScanError> {
+    let folder = local_folder(&source.folder)?;
+    let (mut out, _) = walk(
+        folder,
+        source.subfolders,
+        MAX_ENTRIES,
+        Instant::now() + MAX_TIME,
+    )?;
+    sort(&mut out.files, source.order);
+    Ok(out)
+}
+
+/// 逐層列出；到了 `max_entries` 或 `deadline` 就整個停下。另外回傳看了幾個項目。
+fn walk(
+    folder: PathBuf,
+    subfolders: bool,
+    max_entries: usize,
+    deadline: Instant,
+) -> Result<(Listing, usize), ScanError> {
     let mut out = Listing {
-        folder_modified: folder_time(&source.folder)?,
+        folder_modified: modified_time(&folder)?,
         ..Listing::default()
     };
     // 先看完上層再往下：有上限時優先使用上層的照片
-    let mut level = vec![source.folder.clone()];
+    let mut level = vec![folder];
     let mut seen = 0_usize;
-    for depth in 0..=MAX_DEPTH {
+    'all: for depth in 0..=MAX_DEPTH {
         let mut below = Vec::new();
         for (i, folder) in level.iter().enumerate() {
             let entries = match fs::read_dir(folder) {
@@ -99,22 +124,21 @@ pub fn scan(source: &Source) -> Result<Listing, ScanError> {
                 Err(_) => continue,
             };
             for entry in entries.flatten() {
-                seen += 1;
-                if out.limited || seen > MAX_ENTRIES {
+                if out.limited || seen >= max_entries || Instant::now() >= deadline {
                     out.limited = true;
-                    break;
+                    break 'all;
                 }
+                seen += 1;
                 take(&entry, &mut out, &mut below);
             }
         }
-        if !source.subfolders || out.limited || below.is_empty() {
+        if !subfolders || below.is_empty() {
             break;
         }
         below.sort();
         level = below;
     }
-    sort(&mut out.files, source.order);
-    Ok(out)
+    Ok((out, seen))
 }
 
 fn take(entry: &DirEntry, out: &mut Listing, below: &mut Vec<PathBuf>) {
@@ -127,11 +151,18 @@ fn take(entry: &DirEntry, out: &mut Listing, below: &mut Vec<PathBuf>) {
         return;
     }
     if kind.is_dir() {
-        below.push(entry.path());
+        // 內容還沒列到這台電腦的雲端資料夾：打開就會連線，裡面也不會有本機的檔案
+        if !needs_listing(meta.file_attributes()) {
+            below.push(entry.path());
+        }
         return;
     }
     let path = entry.path();
     if !is_photo(&path) {
+        return;
+    }
+    if needs_download(meta.file_attributes()) {
+        out.cloud += 1;
         return;
     }
     if meta.len() > MAX_FILE_BYTES {
@@ -196,7 +227,7 @@ fn taken_secs(path: &Path) -> Option<i64> {
         return None;
     }
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_attributes() & CLOUD_ONLY != 0 {
+    if needs_download(meta.file_attributes()) {
         return None;
     }
     // 日期幾乎都在最前面；找不到才讀完整個檔頭
@@ -299,6 +330,67 @@ mod tests {
         assert_eq!(scan(&source), Err(ScanError::Missing));
         source.folder = temp.0.join("note.txt");
         assert_eq!(scan(&source), Err(ScanError::Missing));
+        // 網路位置連試都不試（試了會是「找不到」）
+        source.folder = PathBuf::from(r"\\127.0.0.1\no-such-share-deskkit");
+        assert_eq!(scan(&source), Err(ScanError::Denied));
+        assert_eq!(folder_time(&source.folder), Err(ScanError::Denied));
+    }
+
+    #[test]
+    fn a_linked_folder_on_this_computer_still_works() {
+        let temp = Temp::new("link");
+        temp.file("real/one.jpg");
+        let link = temp.0.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &temp.0.join("real")])
+            .output()
+            .expect("mklink");
+        assert!(made.status.success(), "{made:?}");
+        let listing = scan(&Source {
+            folder: link,
+            ..Source::default()
+        });
+        assert_eq!(names(&listing.expect("scan")), ["one.jpg"]);
+    }
+
+    #[test]
+    fn photos_that_are_only_in_the_cloud_are_counted_not_read() {
+        let temp = Temp::new("cloud");
+        temp.file("here.jpg");
+        temp.file("away.jpg");
+        let done = std::process::Command::new("attrib")
+            .arg("+O")
+            .arg(temp.0.join("away.jpg"))
+            .status()
+            .expect("attrib");
+        assert!(done.success());
+        let listing = scan(&Source {
+            folder: temp.0.clone(),
+            ..Source::default()
+        })
+        .expect("scan");
+        assert_eq!(names(&listing), ["here.jpg"]);
+        assert_eq!((listing.cloud, listing.skipped), (1, 0));
+    }
+
+    #[test]
+    fn the_entry_limit_and_the_deadline_stop_everything() {
+        let temp = Temp::new("entries");
+        for i in 0..20 {
+            temp.file(&format!("f{i}/p.jpg"));
+        }
+        let later = Instant::now() + Duration::from_secs(60);
+        // 上層 20 個資料夾，再看 5 個檔案就停：不會每個資料夾都再打開一次
+        let (listing, seen) = walk(temp.0.clone(), true, 25, later).expect("walk");
+        assert_eq!((seen, listing.files.len(), listing.limited), (25, 5, true));
+        let (listing, seen) = walk(temp.0.clone(), true, 1_000, Instant::now()).expect("walk");
+        assert_eq!((seen, listing.limited), (0, true));
+        let (listing, seen) = walk(temp.0.clone(), true, 1_000, later).expect("walk");
+        assert_eq!(
+            (seen, listing.files.len(), listing.limited),
+            (40, 20, false)
+        );
     }
 
     #[test]

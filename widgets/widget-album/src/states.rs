@@ -22,6 +22,8 @@ pub enum Phase {
     Denied,
     /// 照片都無法解碼
     Unreadable,
+    /// 照片都只在雲端，不在這台電腦上
+    Cloud,
 }
 
 /// 宿主送來的狀態。
@@ -51,6 +53,7 @@ impl AlbumState {
             "missing" => Phase::Missing,
             "denied" => Phase::Denied,
             "unreadable" => Phase::Unreadable,
+            "cloud" => Phase::Cloud,
             _ => return None,
         };
         let _index = parts.next()?;

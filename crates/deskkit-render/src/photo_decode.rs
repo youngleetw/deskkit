@@ -11,21 +11,29 @@ use thiserror::Error;
 use windows::Win32::Foundation::{FILETIME, GENERIC_READ};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
-    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
+    IWICBitmapSourceTransform, IWICImagingFactory, IWICProgressiveLevelControl,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToFileTime};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Variant::PSTF_LOCAL;
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, Interface, w};
+
+use deskkit_common::photo_folder::needs_download;
 
 use crate::photo::{MAX_PHOTO_SIDE, PhotoImage, cover};
 use crate::photo_exif::{EXIF_HEAD_BYTES, PhotoDate, read_exif};
 
 /// 原圖邊長上限（像素）。
 pub const MAX_SOURCE_SIDE: u32 = 16_384;
+/// 原圖像素上限：放得下目前最大的手機照片（約 2 億像素）。
+pub const MAX_SOURCE_PIXELS: u64 = 210_000_000;
+/// 解碼器實際要展開的像素上限。JPEG 可以直接以 1/2、1/4、1/8 解碼，大照片展開後仍然很小；
+/// 不能縮小解碼的格式（PNG、HEIF 等）與漸進式 JPEG 整張展開，超過就不顯示。
+pub const MAX_DECODED_PIXELS: u64 = 64_000_000;
 
 /// 無法顯示一張照片的原因（不含路徑）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -39,6 +47,9 @@ pub enum PhotoError {
     /// 尺寸超過上限
     #[error("photo is too large")]
     TooLarge,
+    /// 內容只在雲端，讀取會觸發下載
+    #[error("photo is not on this computer")]
+    NotLocal,
 }
 
 /// 解碼後的照片與拍攝日期。
@@ -85,8 +96,10 @@ impl PhotoDecoder {
     /// 解碼成剛好填滿 `target`（像素）的大小；比 `target` 小的照片不放大。
     ///
     /// # Errors
-    /// 打不開、格式不支援或尺寸過大時回傳 [`PhotoError`]。
+    /// 打不開、不在這台電腦上、格式不支援或尺寸過大時回傳 [`PhotoError`]。
     pub fn decode(&self, path: &Path, target: (u32, u32)) -> Result<DecodedPhoto, PhotoError> {
+        // 清單可能是很久以前讀的：之後被 OneDrive 改成「僅限線上」的檔案也不打開
+        ensure_local(path)?;
         let head = read_head(path)?;
         let exif = read_exif(&head);
         let bad = |_| PhotoError::Format;
@@ -109,7 +122,7 @@ impl PhotoDecoder {
             if sw == 0 || sh == 0 {
                 return Err(PhotoError::Format);
             }
-            if sw.max(sh) > MAX_SOURCE_SIDE {
+            if sw.max(sh) > MAX_SOURCE_SIDE || area((sw, sh)) > MAX_SOURCE_PIXELS {
                 return Err(PhotoError::TooLarge);
             }
             let (stored, stored_date) = if exif.orientation.is_some() || exif.date.is_some() {
@@ -125,6 +138,9 @@ impl PhotoDecoder {
                 .filter(|_| !upright)
                 .unwrap_or(1);
             let plan = Plan::new((sw, sh), orientation, target);
+            if area(decoded_size(&frame, (sw, sh), plan.scaled)) > MAX_DECODED_PIXELS {
+                return Err(PhotoError::TooLarge);
+            }
             let scaler = self.wic.CreateBitmapScaler().map_err(bad)?;
             scaler
                 .Initialize(
@@ -166,6 +182,47 @@ impl PhotoDecoder {
             })
         }
     }
+}
+
+fn area((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
+/// 解碼器為了縮到 `target` 實際要展開的大小（縮放器會自動使用同一個能力）。
+///
+/// # Safety
+/// `frame` 必須是目前執行緒可用的影格。
+unsafe fn decoded_size(
+    frame: &IWICBitmapFrameDecode,
+    source: (u32, u32),
+    target: (u32, u32),
+) -> (u32, u32) {
+    // 漸進式 JPEG 要先把整張的係數放進記憶體（1.9 億像素約 550 MB），縮小解碼省不到
+    if let Ok(levels) = frame.cast::<IWICProgressiveLevelControl>() {
+        // SAFETY: 由呼叫端保證。
+        if unsafe { levels.GetLevelCount() }.is_ok_and(|count| count > 1) {
+            return source;
+        }
+    }
+    let Ok(transform) = frame.cast::<IWICBitmapSourceTransform>() else {
+        return source;
+    };
+    let (mut width, mut height) = target;
+    // SAFETY: 由呼叫端保證；兩個指標都指向存活中的區域變數。
+    match unsafe { transform.GetClosestSize(&raw mut width, &raw mut height) } {
+        Ok(()) if width > 0 && height > 0 => (width, height),
+        _ => source,
+    }
+}
+
+/// 確認內容在這台電腦上；只看屬性，不打開檔案。
+fn ensure_local(path: &Path) -> Result<(), PhotoError> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| PhotoError::Open)?;
+    if needs_download(meta.file_attributes()) {
+        return Err(PhotoError::NotLocal);
+    }
+    Ok(())
 }
 
 /// 讀檔頭；順便確認檔案打得開。
@@ -344,6 +401,8 @@ mod tests {
     /// 48×32：左上紅、右上綠、左下藍、右下白。
     const QUADRANTS: &[u8] = include_bytes!("../tests/fixtures/quadrants.jpg");
 
+    const PROGRESSIVE: &[u8] = include_bytes!("../tests/fixtures/quadrants_progressive.jpg");
+
     /// 測試用的暫存檔，離開範圍時刪除。
     struct Temp(std::path::PathBuf);
 
@@ -438,6 +497,95 @@ mod tests {
         assert_eq!(
             decoder.decode(missing, (16, 16)).err(),
             Some(PhotoError::Open)
+        );
+    }
+
+    /// 全黑的 1 位元 BMP（不能縮小解碼的格式）。
+    fn plain_bmp(side: u32) -> Vec<u8> {
+        let length = side.div_ceil(32) * 4 * side;
+        let mut bytes = b"BM".to_vec();
+        for v in [
+            62 + length,
+            0,
+            62,
+            40,
+            side,
+            side,
+            0x0001_0001,
+            0,
+            length,
+            0,
+            0,
+            2,
+            0,
+        ] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend([0, 0, 0, 0, 255, 255, 255, 0]);
+        bytes.resize(62 + length as usize, 0);
+        bytes
+    }
+
+    /// 改寫 JPEG 檔頭（SOF）宣告的尺寸。
+    fn jpeg_claiming(jpeg: &[u8], width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = jpeg.to_vec();
+        let sof = bytes
+            .windows(2)
+            .position(|w| w[0] == 0xFF && (0xC0..=0xC2).contains(&w[1]))
+            .expect("sof");
+        bytes[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+        bytes[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn huge_pictures_are_refused_unless_the_codec_can_shrink_them() {
+        let decoder = PhotoDecoder::new().expect("wic");
+        let cell = (672, 672);
+        // 1 億像素：BMP 只能整張展開；JPEG 直接以 1/8 解碼
+        let bmp = Temp::new("huge.bmp", &plain_bmp(10_000));
+        assert_eq!(
+            decoder.decode(&bmp.0, cell).err(),
+            Some(PhotoError::TooLarge)
+        );
+        let fine = Temp::new("fine.bmp", &plain_bmp(7_000));
+        assert!(decoder.decode(&fine.0, cell).is_ok());
+        let jpeg = Temp::new("huge.jpg", &jpeg_claiming(QUADRANTS, 10_000, 10_000));
+        assert_ne!(
+            decoder.decode(&jpeg.0, cell).err(),
+            Some(PhotoError::TooLarge)
+        );
+        // 漸進式 JPEG 縮小解碼省不到記憶體
+        let small = Temp::new("small.jpg", PROGRESSIVE);
+        assert!(decoder.decode(&small.0, cell).is_ok());
+        let claimed = jpeg_claiming(PROGRESSIVE, 10_000, 10_000);
+        let progressive = Temp::new("progressive.jpg", &claimed);
+        assert_eq!(
+            decoder.decode(&progressive.0, cell).err(),
+            Some(PhotoError::TooLarge)
+        );
+        // 2.6 億像素：任何格式都不讀
+        let larger = Temp::new("larger.jpg", &jpeg_claiming(QUADRANTS, 16_000, 16_000));
+        assert_eq!(
+            decoder.decode(&larger.0, cell).err(),
+            Some(PhotoError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn a_photo_that_moved_to_the_cloud_is_not_opened() {
+        let decoder = PhotoDecoder::new().expect("wic");
+        let file = Temp::new("cloud.jpg", QUADRANTS);
+        assert!(decoder.decode(&file.0, (16, 16)).is_ok());
+        let done = std::process::Command::new("attrib")
+            .arg("+O")
+            .arg(&file.0)
+            .status()
+            .expect("attrib");
+        assert!(done.success());
+        assert_eq!(
+            decoder.decode(&file.0, (16, 16)).err(),
+            Some(PhotoError::NotLocal)
         );
     }
 

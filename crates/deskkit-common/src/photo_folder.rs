@@ -2,14 +2,43 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// 選到系統或 DeskKit 自己的資料夾時的說明。
 pub const FOLDER_REJECTED: &str = "不能用這個資料夾";
+/// 選到網路位置時的說明。
+pub const FOLDER_ON_NETWORK: &str = "請先把網路資料夾連線成磁碟機，再選一次";
 /// 一個資料夾最多使用幾張照片。
 pub const MAX_PHOTOS: usize = 5_000;
-/// 宿主保存統計的設定鍵：`<略過的檔案數>;<是否超過上限>`。
+/// 宿主保存統計的設定鍵：`<略過的檔案數>;<是否超過上限>;<只在雲端的張數>`。
 pub const SCAN_NOTE_KEY: &str = "album_scan";
+
+/// 這個資料夾不能用的原因（給使用者看）；可以用時為 `None`。只看路徑文字，不碰磁碟。
+#[must_use]
+pub fn folder_problem(folder: &Path) -> Option<&'static str> {
+    if matches!(folder.components().next(), Some(Component::Prefix(p))
+        if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    {
+        return Some(FOLDER_ON_NETWORK);
+    }
+    is_rejected_folder(folder).then_some(FOLDER_REJECTED)
+}
+
+const OFFLINE: u32 = 0x1000;
+const RECALL_ON_OPEN: u32 = 0x0004_0000;
+const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// 檔案內容不在這台電腦上（OneDrive 等的「僅限線上」）：讀內容會觸發下載。
+#[must_use]
+pub const fn needs_download(attributes: u32) -> bool {
+    attributes & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// 連檔案清單都不在這台電腦上的雲端資料夾。
+#[must_use]
+pub const fn needs_listing(attributes: u32) -> bool {
+    attributes & RECALL_ON_OPEN != 0
+}
 
 /// 不能當相簿的資料夾：DeskKit 的資料、Windows 與程式安裝資料夾（含所有子資料夾）。
 #[must_use]
@@ -56,14 +85,20 @@ fn is_within(folder: &Path, roots: impl Iterator<Item = PathBuf>) -> bool {
 /// 設定頁資料夾列的補充說明；沒有要說的就是 `None`。
 #[must_use]
 pub fn scan_note(value: &str) -> Option<String> {
-    let (skipped, limited) = value.split_once(';')?;
-    let skipped: usize = skipped.trim().parse().ok()?;
+    let mut parts = value.split(';').map(str::trim);
+    let skipped: usize = parts.next()?.parse().ok()?;
+    let limited = parts.next()?;
+    // 較早的版本沒有第三欄
+    let cloud: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut notes = Vec::new();
-    if limited.trim() == "1" {
+    if limited == "1" {
         notes.push("只使用前 5,000 張".to_string());
     }
     if skipped > 0 {
         notes.push(format!("略過 {skipped} 個無法讀取的檔案"));
+    }
+    if cloud > 0 {
+        notes.push(format!("略過 {cloud} 張只在雲端的照片"));
     }
     (!notes.is_empty()).then(|| notes.join("，"))
 }
@@ -117,6 +152,18 @@ mod tests {
     }
 
     #[test]
+    fn network_folders_are_explained() {
+        for (folder, problem) in [
+            (r"\\nas\photos", Some(FOLDER_ON_NETWORK)),
+            (r"\\?\UNC\nas\photos", Some(FOLDER_ON_NETWORK)),
+            (r"Z:\photos", None),
+            (r"D:\", None),
+        ] {
+            assert_eq!(folder_problem(Path::new(folder)), problem, "{folder}");
+        }
+    }
+
+    #[test]
     fn notes_are_plain_sentences() {
         assert_eq!(scan_note("0;0"), None);
         assert_eq!(scan_note(""), None);
@@ -124,6 +171,11 @@ mod tests {
         assert_eq!(
             scan_note("2;1").as_deref(),
             Some("只使用前 5,000 張，略過 2 個無法讀取的檔案")
+        );
+        assert_eq!(scan_note("0;0;0"), None);
+        assert_eq!(
+            scan_note("0;0;7").as_deref(),
+            Some("略過 7 張只在雲端的照片")
         );
     }
 

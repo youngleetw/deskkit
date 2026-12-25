@@ -1429,6 +1429,7 @@ fn album() -> Vec<AuditSample> {
         ("missing", "missing;0;0;0;;0"),
         ("denied", "denied;0;0;0;;0"),
         ("unreadable", "unreadable;0;0;0;;12"),
+        ("cloud", "cloud;0;0;0;;0"),
         ("paused", "ok;5000;5000;1;2024-12-31;0"),
         ("missing-with-photos", "missing;5;24;0;2024-10-03;0"),
         ("one-photo", "ok;1;1;0;2024-10-03;0"),
