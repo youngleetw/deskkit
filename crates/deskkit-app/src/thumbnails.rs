@@ -172,6 +172,7 @@ pub fn demo_timeline(position_secs: u32, length_secs: u32, now_ms: u64) -> Media
         length_ms: u64::from(length_secs) * 1_000,
         can_seek: true,
         track: track_token("demo", "demo"),
+        jumps: 0,
     }
 }
 

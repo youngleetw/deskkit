@@ -116,6 +116,8 @@ struct Anchor {
     at_ms: u64,
     /// 換曲之後播放器還沒回報新的位置：總長可能是上一首的，不能跳轉
     stale: bool,
+    /// 播放器回報過幾次往回跳
+    jumps: u32,
 }
 
 impl Anchor {
@@ -178,6 +180,14 @@ impl MediaClock {
         });
         let (position_ms, stale) = self.place(&reading, same_track, rate, now, now_ms);
 
+        // 播放器給的位置比上一次給的小，算到現在也落後，才是真的往回跳
+        let jumps = self.anchor.as_ref().map_or(0, |a| {
+            let back = same_track
+                && reading.raw.position_ms() + SAME_LINE_MS < a.raw.position_ms()
+                && position_ms + SAME_LINE_MS < a.position(now);
+            a.jumps.wrapping_add(u32::from(back))
+        });
+
         let keeps = |a: &Anchor| {
             same_track
                 && a.rate == rate
@@ -202,6 +212,7 @@ impl MediaClock {
                 since: now,
                 at_ms: now_ms,
                 stale,
+                jumps,
             },
         };
         let track = track_token(&anchor.app, &anchor.title);
@@ -216,6 +227,7 @@ impl MediaClock {
                 && !anchor.stale
                 && self.refused.is_none(),
             track,
+            jumps: anchor.jumps,
         };
         self.anchor = Some(anchor);
         timeline
@@ -550,6 +562,31 @@ mod tests {
         let other_player = track_token("other", "A");
         let same = raw(30, 243, Some(NOW_MS));
         assert_eq!(seek_target(&same, (0, 0), other_player, &request), None);
+    }
+
+    /// 回報慢了一點與真的往回跳要分得出來：卡片只在後者往回走。
+    #[test]
+    fn only_a_reported_step_back_counts_as_a_jump() {
+        let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        assert_eq!(p.after(10_000), 40);
+        // 暫停時回報的位置比推算的少一秒
+        p.playing = false;
+        p.raw = raw(39, 243, Some(p.wall()));
+        assert_eq!(p.after(0), 39);
+        assert_eq!(p.read().jumps, 0);
+        // 同一條線改用較早的起點回報
+        p.playing = true;
+        p.raw = raw(41, 243, Some(p.wall()));
+        assert_eq!(p.after(5_000), 46);
+        p.raw = raw(36, 243, Some(p.wall() - 10_000));
+        assert_eq!(p.after(0), 46);
+        assert_eq!(p.read().jumps, 0);
+        // 使用者在播放器裡往回一秒
+        p.raw = raw(34, 243, Some(p.wall() - 11_000));
+        assert_eq!(p.after(0), 45);
+        assert_eq!(p.read().jumps, 1);
+        assert_eq!(p.after(5_000), 50);
+        assert_eq!(p.read().jumps, 1);
     }
 
     #[test]

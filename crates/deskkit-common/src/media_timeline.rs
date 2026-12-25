@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 設定鍵：`位置|當時時間|速度|總長|可否跳轉|代號`，沒有時間軸時為 [`NONE`]。
+/// 設定鍵：`位置|當時時間|速度|總長|可否跳轉|代號|往回跳的次數`，沒有時間軸時為 [`NONE`]。
 pub const STATE_KEY: &str = "media_timeline_state";
 
 /// 目前沒有時間軸（沒有播放器，或不知道總長）。空字串是設定的預設值，不代表任何狀態。
@@ -101,6 +101,8 @@ pub struct MediaTimeline {
     pub can_seek: bool,
     /// 播放器與曲名的代號（[`track_token`]）
     pub track: u64,
+    /// 播放器回報過幾次往回跳。沒有增加時，位置稍微變小只是推算的誤差
+    pub jumps: u32,
 }
 
 impl MediaTimeline {
@@ -157,13 +159,14 @@ impl MediaTimeline {
     #[must_use]
     pub fn to_wire(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             self.position_ms,
             self.at_ms,
             self.rate_permille,
             self.length_ms,
             u8::from(self.can_seek),
-            self.track
+            self.track,
+            self.jumps
         )
     }
 
@@ -182,6 +185,7 @@ impl MediaTimeline {
             _ => return None,
         };
         let track = number()?;
+        let jumps = u32::try_from(number()?).ok()?;
         let valid = parts.next().is_none()
             && (1..=MAX_LENGTH_MS).contains(&length_ms)
             && position_ms <= length_ms;
@@ -192,6 +196,7 @@ impl MediaTimeline {
             length_ms,
             can_seek,
             track,
+            jumps,
         })
     }
 }
@@ -210,6 +215,7 @@ mod tests {
             length_ms: 243_000,
             can_seek: true,
             track: 7,
+            jumps: 2,
         }
     }
 
@@ -328,15 +334,16 @@ mod tests {
             "",
             NONE,
             "1|2|3|4",
-            "1|2|1000|9000|1",
-            "1|2|1000|9000|2|7",
-            "1|2|1000|9000|1|7|0",
-            "-1|2|1000|9000|1|7",
-            "x|2|1000|9000|1|7",
-            "1|2|1000|0|1|7",
-            "9001|2|1000|9000|1|7",
-            "1|2|99999999999|9000|1|7",
-            "1|2|1000|99999999999999|1|7",
+            "1|2|1000|9000|1|7",
+            "1|2|1000|9000|2|7|0",
+            "1|2|1000|9000|1|7|0|0",
+            "1|2|1000|9000|1|7|99999999999",
+            "-1|2|1000|9000|1|7|0",
+            "x|2|1000|9000|1|7|0",
+            "1|2|1000|0|1|7|0",
+            "9001|2|1000|9000|1|7|0",
+            "1|2|99999999999|9000|1|7|0",
+            "1|2|1000|99999999999999|1|7|0",
         ] {
             assert_eq!(MediaTimeline::parse(bad), None, "{bad}");
         }
