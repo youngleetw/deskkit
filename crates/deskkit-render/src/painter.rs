@@ -2322,7 +2322,7 @@ unsafe fn draw_primitive(
                                 right: left_x + icon_sz,
                                 bottom: iy + icon_sz,
                             },
-                            text_col,
+                            glyph.unwrap_or(text_col),
                             icon_surface,
                         )?;
                         left_x += icon_sz + INLINE_ICON_GAP;

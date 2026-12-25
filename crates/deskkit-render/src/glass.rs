@@ -8,7 +8,7 @@
 //! - **文字陰影**：白字與深墨字各合併成一層再投影（[`TextShadow`]，由 `painter::text_layer` 繪製），
 //!   顏色取自桌布平均色並壓暗，不用純黑，也不逐字疊加；白字有一小塊看不清楚的卡片，貼近字緣的一層再深一點；
 //! - **漲跌與狀態**：依文字後方的桌布選鮮明的亮色版或深色版，不往白色調淡；兩種都不清楚時數字改用一般字色，
-//!   只有 ▲▼ 留著顏色（[`status_picks`]）；
+//!   ▲▼ 一律留著顏色，看不清楚時換成同色相較深或較淡的一版（[`status_picks`]）；
 //! - **圖形**：軌道、外框、格線、色塊都是半透明的單色（[`Tokens`]），沒有陰影與深色底。
 //!
 //! 玻璃濃度 0–20（透明到整片毛玻璃）之間，陰影、外框、控制項與字重依 `clear_factor` 連續變化；
@@ -81,8 +81,16 @@ const STATUS: [[ColorRgba; 3]; 3] = [
         rgb(0xA5, 0x00, 0x12),
     ],
 ];
-/// 狀態文字的對比低於第一個值時數字改用一般字色；低於第二個值時連 ▲▼ 也認不出顏色。
-const STATUS_ENOUGH: (f32, f32) = (2.9, 1.45);
+/// ▲▼ 專用的淡色版：前三個版本在這裡都看不清楚時才用，色相不變。
+const PALE_STATUS: [ColorRgba; 3] = [
+    rgb(0x8C, 0xF0, 0xA6),
+    rgb(0xFF, 0xCF, 0x7A),
+    rgb(0xFF, 0x9B, 0x93),
+];
+/// 狀態文字的對比低於這個值時數字改用一般字色。
+const STATUS_ENOUGH: f32 = 2.9;
+/// ▲▼ 後方的整體對比低於這個值時換成同色相裡最清楚的一版；它一定有顏色，不會變成白或黑。
+const GLYPH_ENOUGH: f32 = 2.2;
 
 #[allow(clippy::cast_lossless)]
 const fn rgb(r: u8, g: u8, b: u8) -> ColorRgba {
@@ -143,6 +151,9 @@ const ON_LIGHT: Tokens = Tokens {
     button: [0.08, 0.14, 0.22],
     button_border: 0.14,
 };
+
+/// 主要文字最淡時的不透明度。
+pub(crate) const PRIMARY_LEAST: f32 = ON_LIGHT.text_primary.0;
 
 /// 語意色塊的底色與細邊不透明度（全透明時）。
 const PLATE: (f32, f32) = (0.10, 0.40);
@@ -481,7 +492,7 @@ impl Under {
         })
     }
 
-    /// 次要（`tones` 兩種）或第三層（三種）文字要往上換幾層，最難讀的那一小塊才夠清楚：
+    /// 文字要在 `tones` 裡往上換幾層，最難讀的那一小塊才夠清楚：
     /// 由淡到濃逐一試，都不夠時用最濃的。
     pub(crate) fn steps_up(&self, tones: &[ColorRgba]) -> usize {
         tones
@@ -490,14 +501,36 @@ impl Under {
             .unwrap_or(tones.len().saturating_sub(1))
     }
 
-    /// 量一段狀態文字；`status` 為 0 成功、1 警告、2 危險。
-    pub(crate) fn status_seen(&self, status: usize) -> Option<StatusSeen> {
-        (self.area > 0.0).then(|| STATUS[status].map(|color| self.contrast(color, 1.0).worst))
+    /// 量一段狀態文字；`status` 為 0 成功、1 警告、2 危險，`glyph` 為開頭 ▲▼ 的後方。
+    pub(crate) fn status_seen(&self, status: usize, glyph: &Self) -> Option<StatusSeen> {
+        (self.area > 0.0 && glyph.area > 0.0).then(|| {
+            let [a, b, c] = STATUS[status];
+            StatusSeen {
+                text: STATUS[status].map(|color| self.contrast(color, 1.0).worst),
+                glyph: [a, b, c, PALE_STATUS[status]].map(|c| glyph.contrast(c, 1.0).overall),
+            }
+        })
     }
 }
 
-/// 一段狀態文字用 [`STATUS`] 三個版本時，最難讀的那一小塊的對比。
-pub(crate) type StatusSeen = [f32; 3];
+/// 一段狀態文字用各種版本時的對比。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StatusSeen {
+    /// [`STATUS`] 三個版本：最難讀的那一小塊
+    text: [f32; 3],
+    /// 同上再加 [`PALE_STATUS`]：開頭的 ▲▼
+    glyph: [f32; 4],
+}
+
+impl StatusSeen {
+    /// 兩段合在一起：以較差的為準。
+    pub(crate) fn worse(self, other: Self) -> Self {
+        Self {
+            text: std::array::from_fn(|v| self.text[v].min(other.text[v])),
+            glyph: std::array::from_fn(|v| self.glyph[v].min(other.glyph[v])),
+        }
+    }
+}
 
 /// 一組內容裡某種狀態色的畫法。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -506,18 +539,18 @@ pub(crate) struct StatusPick {
     version: usize,
     /// 整段文字都有顏色
     figure: bool,
-    /// 至少 ▲▼ 有顏色
-    glyph: bool,
+    /// ▲▼ 用哪一版（`3` 為 [`PALE_STATUS`]）
+    glyph: usize,
 }
 
 /// 同一欄的狀態文字各用哪種顏色：與字色同樣深淺的優先，其次是另一種。
 ///
-/// 一欄裡只要有一段看不清楚，整欄的數字都用一般字色，不會有的有顏色、有的沒有；▲▼ 各自決定。
+/// 一欄裡只要有一段看不清楚，整欄的數字都用一般字色，不會有的有顏色、有的沒有；▲▼ 一律有顏色，看不清楚時換成同色相裡最清楚的一版。
 pub(crate) fn status_picks(column: &[(bool, StatusSeen)]) -> Vec<StatusPick> {
     let best = |(dark_ink, seen): &(bool, StatusSeen)| {
         let order: [usize; 3] = if *dark_ink { [1, 2, 0] } else { [0, 1, 2] };
-        let enough = order.into_iter().find(|v| seen[*v] >= STATUS_ENOUGH.0);
-        let looks = |v: usize| seen[v] * if v == order[0] { OWN_LOOKS } else { 1.0 };
+        let enough = order.into_iter().find(|v| seen.text[*v] >= STATUS_ENOUGH);
+        let looks = |v: usize| seen.text[v] * if v == order[0] { OWN_LOOKS } else { 1.0 };
         enough.unwrap_or_else(|| {
             order
                 .into_iter()
@@ -527,15 +560,20 @@ pub(crate) fn status_picks(column: &[(bool, StatusSeen)]) -> Vec<StatusPick> {
     };
     let figure = column
         .iter()
-        .all(|entry| entry.1[best(entry)] >= STATUS_ENOUGH.0);
+        .all(|entry| entry.1.text[best(entry)] >= STATUS_ENOUGH);
     column
         .iter()
         .map(|entry| {
-            let at = best(entry);
+            let (at, glyph) = (best(entry), entry.1.glyph);
+            let clearest = |a: usize, b: usize| if glyph[b] > glyph[a] { b } else { a };
             StatusPick {
                 version: at,
                 figure,
-                glyph: entry.1[at] >= STATUS_ENOUGH.1,
+                glyph: if glyph[at] >= GLYPH_ENOUGH {
+                    at
+                } else {
+                    [0, 1, 2, 3].into_iter().fold(at, clearest)
+                },
             }
         })
         .collect()
@@ -553,7 +591,8 @@ pub(crate) fn apply(
     card_ink(toned, tone, average, None).map_or((*toned, None), |dark_ink| {
         let status = std::array::from_fn(|at| {
             let under = average.unwrap_or(UNKNOWN);
-            let seen = self::under(toned, tone, |visit| visit(under, 1.0)).status_seen(at)?;
+            let under = self::under(toned, tone, |visit| visit(under, 1.0));
+            let seen = under.status_seen(at, &under)?;
             status_picks(&[(dark_ink, seen)]).first().copied()
         });
         let choice = Choice {
@@ -668,19 +707,21 @@ pub(crate) fn apply_ink(
         let pick = choice.status[at].unwrap_or(StatusPick {
             version: usize::from(dark_ink),
             figure: true,
-            glyph: true,
+            glyph: usize::from(dark_ink),
         });
         let color = STATUS[at][pick.version.min(2)];
-        let shown = |colored: bool| {
-            toward(
-                before[at],
-                if colored { color } else { out.text_primary },
-                blend,
-            )
-        };
-        let ink = StatusInk {
-            figure: shown(pick.figure),
-            glyph: shown(pick.glyph || pick.figure),
+        let shown = |color: ColorRgba| toward(before[at], color, blend);
+        let ink = if pick.figure {
+            StatusInk {
+                figure: shown(color),
+                glyph: shown(color),
+            }
+        } else {
+            let glyph = STATUS[at].get(pick.glyph).copied();
+            StatusInk {
+                figure: shown(out.text_primary),
+                glyph: shown(glyph.unwrap_or(PALE_STATUS[at])),
+            }
         };
         (color, ink)
     });
@@ -992,21 +1033,89 @@ mod tests {
     /// 漲跌在一欄裡一致：看不清楚時數字一起改用一般字色，▲▼ 還看得出來的留著顏色。
     #[test]
     fn change_figures_never_wash_out() {
-        let picks = status_picks(&[(false, [4.0, 2.0, 1.4]), (false, [5.0, 1.4, 1.1])]);
-        assert!(picks.iter().all(|p| p.figure && p.glyph && p.version == 0));
+        let seen = |text: [f32; 3], pale: f32| StatusSeen {
+            text,
+            glyph: [text[0], text[1], text[2], pale],
+        };
+        let picks = status_picks(&[
+            (false, seen([4.0, 2.0, 1.4], 6.0)),
+            (false, seen([5.0, 1.4, 1.1], 6.0)),
+        ]);
+        assert!(picks.iter().all(|p| p.figure && p.version == 0));
         // 亮色版不清楚、深色版清楚：改用深色版
-        let picks = status_picks(&[(true, [1.4, 2.2, 3.6])]);
+        let picks = status_picks(&[(true, seen([1.4, 2.2, 3.6], 1.1))]);
         assert!(picks[0].version == 2 && picks[0].figure);
         let picks = status_picks(&[
-            (false, [4.0, 2.0, 1.4]),
-            (false, [2.2, 1.6, 1.2]),
-            (false, [1.2, 1.3, 1.4]),
+            (false, seen([4.0, 2.0, 1.4], 6.0)),
+            (false, seen([1.9, 1.6, 1.2], 2.4)),
+            (false, seen([1.2, 1.3, 1.6], 1.1)),
         ]);
         assert!(picks.iter().all(|p| !p.figure));
-        assert_eq!(
-            [picks[0], picks[1], picks[2]].map(|p| p.glyph),
-            [true, true, false]
-        );
+        // 清楚的不變，其他的換成同色相裡最清楚的一版
+        assert_eq!([picks[0], picks[1], picks[2]].map(|p| p.glyph), [0, 3, 2]);
+    }
+
+    /// ▲▼ 在任何底色上都看得出是紅是綠：不會變成白、黑或灰。
+    #[test]
+    fn a_direction_mark_never_loses_its_hue() {
+        let hue = |c: ColorRgba| {
+            let (most, least) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+            let span = most - least;
+            assert!(span / most > 0.3, "{c:?}");
+            let turn = if c.r >= most {
+                (c.g - c.b) / span
+            } else if c.g >= most {
+                2.0 + (c.b - c.r) / span
+            } else {
+                4.0 + (c.r - c.g) / span
+            };
+            turn * 60.0
+        };
+        let toned = ThemePalette::for_mode(ThemeMode::Dark);
+        let clear = WidgetToneConfig {
+            glass_pct: 0,
+            ..WidgetToneConfig::default()
+        };
+        let levels = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let colors: Vec<ColorRgba> = levels
+            .iter()
+            .flat_map(|r| levels.map(|g| levels.map(|b| ColorRgba::new(*r, g, b, 1.0))))
+            .flatten()
+            .collect();
+        for (at, first) in colors.iter().enumerate() {
+            // 單純的底，以及一半一半的兩種顏色
+            for second in [*first, colors[(at * 7 + 31) % colors.len()]] {
+                let under = under(&toned, clear, |see| {
+                    see(*first, 1.0);
+                    see(second, 1.0);
+                });
+                for dark in [false, true] {
+                    let status = [0, 1, 2].map(|status| {
+                        let seen = under.status_seen(status, &under)?;
+                        status_picks(&[(dark, seen)]).first().copied()
+                    });
+                    let choice = Choice {
+                        dark,
+                        firm: 1.0,
+                        status,
+                    };
+                    let mode = ThemeMode::Dark;
+                    let average = Some(mix_rgb(*first, second, 0.5));
+                    let (p, _) = apply_ink(&toned, mode, clear, average, average, &choice);
+                    let marks = p.status.expect("status").map(|ink| hue(ink.glyph));
+                    assert!((95.0..=150.0).contains(&marks[0]), "{marks:?}");
+                    assert!((25.0..=45.0).contains(&marks[1]), "{marks:?}");
+                    assert!((-15.0..=15.0).contains(&marks[2]), "{marks:?}");
+                    // 單純的底上一定看得清楚
+                    let glyph = p.status.expect("status").map(|ink| ink.glyph);
+                    if second == *first {
+                        for glyph in glyph {
+                            assert!(wcag_contrast_ratio(glyph, *first) >= 1.7, "{first:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 三層文字在兩種墨色、任何底色上都分得出來：強的更強，弱的仍看得清楚。

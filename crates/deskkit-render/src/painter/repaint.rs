@@ -317,9 +317,11 @@ impl Painted {
             && self.look.card.ink == look.card.ink
             && self.primitives.len() == primitives.len()
             && (0..primitives.len()).all(|at| {
-                // 字色，以及次要文字為了看得清楚換了幾層濃度
+                // 字色、次要文字為了看得清楚換了幾層濃度，以及漲跌記號與數字用哪一版顏色
                 let ink = |(palette, dark): &(crate::theme::ThemePalette, bool)| {
-                    (*dark, palette.place.map(|place| place.raised))
+                    let marks = palette.status;
+                    let marks = marks.map(|all| all.map(|s| (s.glyph, s.figure == s.glyph)));
+                    (*dark, palette.place.map(|place| place.raised), marks)
                 };
                 let inks = |look: &FrameLook| (look.of(at).map(ink), look.caption(at).map(ink));
                 identical(&self.primitives[at], &primitives[at]) && inks(&self.look) == inks(look)
