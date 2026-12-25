@@ -1471,7 +1471,7 @@ mod tests {
         let layouts = SHELF_SIZES.map(|size| layout_shelf(&groups, size, 928.0));
         for old in &layouts {
             for new in &layouts {
-                for (g, i) in [(0, 3), (3, 0), (13, 5)] {
+                for (g, i) in [(0, 3), (3, 0), (groups.len() - 1, 5)] {
                     let top = old.groups[g][i].frame.top;
                     let next = keep_in_view(old, new, top);
                     // 同一列的第一張
