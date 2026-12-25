@@ -1,10 +1,10 @@
 //! 跨模式的行為測試：模式切換、缺少感測器、重繪條件與走勢圖欄寬。
 
 use deskkit_sdk::{
-    CpuCoreSample, CpuCoresSnapshot, CpuSnapshot, FlatNodeKind, FlatUiNode, FrameContext,
-    GpuDetailSnapshot, GpuEngineUsage, GpuSnapshot, MaskedTelemetryBatch, MemoryDetailSnapshot,
-    MemorySnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot, ThemeMode, ThermalZone,
-    Widget, WidgetSize,
+    CpuCoreSample, CpuCoresSnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind,
+    FlatUiNode, FrameContext, GpuDetailSnapshot, GpuEngineUsage, GpuSnapshot, MaskedTelemetryBatch,
+    MemoryDetailSnapshot, MemorySnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
+    ThemeMode, ThermalZone, Widget, WidgetSize,
 };
 
 use super::SystemMonitorWidget;
@@ -18,7 +18,7 @@ const NODE_LIMIT: usize = 512;
 fn looks() -> Vec<String> {
     let mut out = Vec::new();
     for shown in ["all", "cpu", "gpu", "ram"] {
-        for style in ["rings", "bars", "sparkline_combo"] {
+        for style in ["rings", "bars", "sparkline_combo", "rings4"] {
             out.push(format!(
                 "mode = overview\ndisplay_mode = {shown}\nchart_style = {style}"
             ));
@@ -60,6 +60,15 @@ fn telemetry(pct: f32, seq: u64) -> MaskedTelemetryBatch {
             vram_used_bytes: used,
             vram_total_bytes: total,
             adapter_name: "NVIDIA GeForce RTX 4070 Laptop GPU".to_string(),
+        }),
+        disk: Some(DiskSnapshot {
+            volumes: vec![DiskVolumeSnapshot {
+                mount: "C:\\".to_string(),
+                used_bytes: used,
+                total_bytes: total,
+                free_bytes: total - used,
+                used_pct: pct,
+            }],
         }),
         ..MaskedTelemetryBatch::default()
     }
@@ -724,6 +733,44 @@ fn no_text_is_smaller_than_the_caption_minimum() {
             }
         }
     }
+}
+
+/// 四環：四項同色，只有超過門檻的那一環變色；少一項就少一環。
+#[test]
+fn four_rings_share_one_colour_and_never_invent_a_ring() {
+    use deskkit_sdk::SemanticColor;
+    let config = "mode = overview\nchart_style = rings4";
+    let mut widget = SystemMonitorWidget::default();
+    assert!(widget.on_init(config).is_ok());
+    let mut batch = telemetry(40.0, 0);
+    if let Some(memory) = &mut batch.memory {
+        memory.used_pct = 95.0;
+    }
+    widget.on_telemetry(&batch);
+    for size in SIZES {
+        let colors: Vec<SemanticColor> = flat(&widget, size)
+            .iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::RingGauge { color, .. } => Some(color),
+                _ => None,
+            })
+            .collect();
+        let shown = if size == WidgetSize::Narrow1x2 { 2 } else { 4 };
+        assert_eq!(colors.len(), shown, "{size:?}");
+        assert_eq!(colors[1], SemanticColor::Warning);
+        assert_eq!(
+            colors
+                .iter()
+                .filter(|c| **c == SemanticColor::Accent)
+                .count(),
+            shown - 1
+        );
+    }
+    let mut widget = SystemMonitorWidget::default();
+    assert!(widget.on_init(config).is_ok());
+    batch.disk = None;
+    widget.on_telemetry(&batch);
+    assert_eq!(count(&flat(&widget, WidgetSize::Medium4x2), is_ring), 3);
 }
 
 #[path = "../../shown_telemetry.rs"]
