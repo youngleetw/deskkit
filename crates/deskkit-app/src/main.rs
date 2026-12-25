@@ -6381,6 +6381,10 @@ fn step_desktop_widgets_frame(
             {
                 w.dirty = true;
             }
+            // 遙測裡開始播放的媒體不等到原本預約的時間才往前走
+            if let Some(at) = w.sandbox.take_next_wakeup_ms() {
+                w.next_wakeup_due_ms = w.next_wakeup_due_ms.min(next_wakeup_due(ts, Some(at)));
+            }
         }
         // 定點喚醒：只在小工具預約的時間（預設為下一個整秒）才跨越 WASM 邊界
         if w.uses_wakeup_timer() && wakeup_is_due(ts, w.next_wakeup_due_ms) {
@@ -10837,6 +10841,7 @@ fn feed_preview_samples(
             position_secs: 98,
             duration_secs: 243,
         });
+        sample_batch.media_timeline = Some(thumbnails::demo_timeline(98, 243, now_ms));
     }
     push_demo_states(sandbox, pkg, now_ms, live_devices);
     feed_telemetry_series(

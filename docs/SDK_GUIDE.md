@@ -356,7 +356,7 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | `audio` | `audio.volume` | 音量 |
 | `system` | `system.uptime` | 開機時間 |
 | `gpu` | `gpu.engine` | 顯示卡使用率與顯示記憶體 |
-| `media` | `media.now_playing` | 正在播放的媒體 |
+| `media` | `media.now_playing` | 正在播放的媒體；`position_secs` 是取樣當時的位置（約每 2 秒一次）。要每秒前進時見下方「播放位置」 |
 
 `on_performance` 收到的 `PerformanceBatch`（資料量較大，只在有宣告時才收集）：
 
@@ -381,6 +381,13 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | `age_secs(batch.timestamp_ms)` | `age-secs` | 裝置睡眠或沒有回應時沿用的舊讀數是幾秒前讀到的；目前的讀數為 `None`。請標明時間，不要當成現在的電量 |
 | `charging_unknown()` | `charging-unknown` | `true` 表示來源沒有說明是否充電中，此時 `charging` 為 `false` 但不代表沒有在充電 |
 | `level_text()`、`precision()` | `protocol` 的結尾 | 實測百分比、固定刻度（「約 N%」）或只有低／中／高 |
+
+**播放位置**：播放器大多只在播放、暫停或跳轉時回報位置。想每秒前進的小工具宣告
+`[[config]] key = "media_timeline_state"`（`type = "text"`、`tier = "internal"`）與 `media.now_playing`，宿主會在時間軸改變時
+單獨送出這一行設定（`on_config_changed`，緊接著才是遙測）；沒有宣告的小工具不受影響。內容是
+`位置毫秒|當時的 UNIX 毫秒|速度（千分之一，暫停為 0）|總長毫秒|可否跳轉（0／1）`，沒有播放器或不知道總長時為 `none`，空字串請忽略。
+`deskkit_sdk::media_timeline::MediaTimeline` 提供 `parse`、`position_at(now)` 與 `next_second_at(now)`（交給 `host_request_wakeup`，
+需要 `[refresh].mode = "on_wakeup"`；在 `on_telemetry` 裡的預約比原本的早時也有效）。WIT 介面沒有改變。
 
 未知的頻道名稱會讓 `wgt verify` 失敗。
 

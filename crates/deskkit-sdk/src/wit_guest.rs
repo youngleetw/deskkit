@@ -243,6 +243,8 @@ pub fn from_wit_batch(
             position_secs: m.position_secs,
             duration_secs: m.duration_secs,
         }),
+        // 時間軸以設定鍵 `media_timeline_state` 送達
+        media_timeline: None,
     };
     (base, performance)
 }

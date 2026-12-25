@@ -7,13 +7,16 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::media_smtc::{MediaControlCommand, control_media_playback};
 use crate::volume_watch::VolumeSignal;
 
 /// 命令送達後這麼久還沒有回報就補讀一次。
 const FALLBACK: Duration = Duration::from_millis(600);
+
+/// 播放位置的回報最多這麼久處理一次：有些播放器一秒回報好幾次。其間略過的由固定的節拍補上。
+const TIMELINE_GAP: Duration = Duration::from_secs(1);
 
 /// 媒體改變的記號；Windows 在自己的執行緒上呼叫 [`Self::report`]。
 pub(crate) struct MediaSignal {
@@ -23,6 +26,8 @@ pub(crate) struct MediaSignal {
     reported: Condvar,
     /// 換成另一個播放器
     player_changed: AtomicBool,
+    /// 上次處理播放位置回報的時間
+    timeline_at: Mutex<Option<Instant>>,
 }
 
 impl MediaSignal {
@@ -32,6 +37,7 @@ impl MediaSignal {
             reports: Mutex::new(0),
             reported: Condvar::new(),
             player_changed: AtomicBool::new(false),
+            timeline_at: Mutex::new(None),
         })
     }
 
@@ -44,6 +50,20 @@ impl MediaSignal {
         *self.reports.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         self.reported.notify_all();
         self.wake.notify(false);
+    }
+
+    /// Windows 回報播放位置改變：第一則立即讀取，接連而來的合併。
+    pub(crate) fn report_timeline(&self, now: Instant) {
+        let mut last = self
+            .timeline_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < TIMELINE_GAP) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        self.report();
     }
 
     /// Windows 回報換成另一個播放器。
@@ -127,6 +147,19 @@ mod tests {
         );
         // 已經回報過：不等待，也不多讀一次
         assert!(!signal.take());
+    }
+
+    #[test]
+    fn a_flood_of_position_reports_is_read_once_a_second() {
+        let signal = signal();
+        let start = Instant::now();
+        let reads = (0..100)
+            .filter(|step| {
+                signal.report_timeline(start + Duration::from_millis(step * 50));
+                signal.take()
+            })
+            .count();
+        assert_eq!(reads, 5, "五秒內每秒 20 則");
     }
 
     #[test]
