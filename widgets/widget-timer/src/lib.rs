@@ -15,7 +15,7 @@ pub mod shared;
 
 use std::cell::Cell;
 
-use deskkit_sdk::time::parse_host_tz;
+use deskkit_sdk::time::{parse_clock_step, parse_host_tz};
 use deskkit_sdk::{FlatUiNode, FrameContext, UiNode, Widget, WidgetSize, host_request_wakeup};
 
 use history::{Clock, DayLog};
@@ -33,6 +33,8 @@ const PREVIEW_KEY: &str = "preview_state";
 /// 計時小工具。
 #[derive(Debug)]
 pub struct TimerWidget {
+    /// 已經套用的系統時間調整量（見 [`parse_clock_step`]）
+    clock_step_ms: i64,
     mode: TimerKind,
     style: Style,
     /// 結束時是否通知
@@ -48,6 +50,7 @@ pub struct TimerWidget {
 impl Default for TimerWidget {
     fn default() -> Self {
         Self {
+            clock_step_ms: 0,
             mode: TimerKind::default(),
             style: Style::default(),
             notify: true,
@@ -162,6 +165,7 @@ impl Widget for TimerWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
+        self.clock_step_ms = parse_clock_step(config).unwrap_or(0);
         self.apply_shared(config);
         self.countdown.init(config);
         self.stopwatch.init();
@@ -170,6 +174,15 @@ impl Widget for TimerWidget {
     }
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
+        if let Some(total) = parse_clock_step(config) {
+            let step = total.saturating_sub(self.clock_step_ms);
+            self.clock_step_ms = total;
+            if step != 0 {
+                self.countdown.shift_clock(step);
+                self.stopwatch.shift_clock(step);
+                self.pomodoro.shift_clock(step);
+            }
+        }
         self.apply_shared(config);
         self.countdown.apply_config(config);
         self.pomodoro.apply_config(config);

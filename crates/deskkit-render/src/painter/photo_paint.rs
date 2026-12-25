@@ -30,9 +30,7 @@ use crate::{RenderError, RenderPacket};
 const DARK_PHOTO: f32 = 0.35;
 /// 比這個亮的照片用深色字；兩者之間用白字，並把日期後方壓暗。
 const BRIGHT_PHOTO: f32 = 0.75;
-/// 按鈕由淺色換成深色的亮度。
-const BUTTON_FLIP: f32 = 0.58;
-/// 深色字與深色按鈕的顏色。
+/// 深色字與按鈕底的顏色。
 const INK: [f32; 3] = [12.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0];
 /// 日期後方壓暗的高度：格高的比例與下限 (DIP)。
 const SHADE_SHARE: f32 = 0.40;
@@ -419,6 +417,17 @@ pub(super) unsafe fn draw_text_plate(
     Ok(())
 }
 
+/// 照片上的按鈕：底色、圖示與外緣細線。
+///
+/// 固定用深色半透明底加白色圖示，不隨照片換色：亮的天空上底色夠深，暗的照片上由細線看出外形。
+fn key_colors(hover: f32, press: f32) -> (ColorRgba, ColorRgba, ColorRgba) {
+    (
+        ink(0.56 + 0.12 * hover + 0.08 * press),
+        white(0.96),
+        white(0.22),
+    )
+}
+
 /// 照片上的圓形播放鍵。
 ///
 /// # Safety
@@ -430,7 +439,6 @@ pub(super) unsafe fn draw_key(
     resources: &PaintResourceCache,
     palette: &ThemePalette,
     p: &DrawPrimitive,
-    y: f32,
     (hover, press): (f32, f32),
     card_hover: f32,
 ) -> Result<(), RenderError> {
@@ -448,19 +456,17 @@ pub(super) unsafe fn draw_key(
     };
     let disabled = style == ButtonStyle::Disabled;
     let (hover, press) = if disabled { (0.0, 0.0) } else { (hover, press) };
-    let (circle, glyph) = if palette.high_contrast {
+    let (circle, glyph, edge) = if palette.high_contrast {
         (
             ColorRgba {
                 a: 1.0,
                 ..palette.surface_bg
             },
             palette.text_primary,
+            palette.text_primary,
         )
-    } else if y > BUTTON_FLIP {
-        // 深色鍵：指著時加深，按下再深一點
-        (ink(0.16 + 0.10 * hover + 0.08 * press), ink(0.90))
     } else {
-        (white(0.22 + 0.10 * hover + 0.08 * press), white(0.96))
+        key_colors(hover, press)
     };
     let faded = |c: ColorRgba, by: f32| ColorRgba { a: c.a * by, ..c };
     let dim = if disabled { 0.38 } else { 1.0 };
@@ -474,12 +480,14 @@ pub(super) unsafe fn draw_key(
     };
     // SAFETY: 由呼叫端保證。
     unsafe {
-        let back = if disabled { faded(circle, 0.6) } else { circle };
-        ctx.FillEllipse(&raw const disc, &make_brush(ctx, faded(back, shown))?);
-        if palette.high_contrast {
-            let line = make_brush(ctx, faded(palette.text_primary, shown))?;
-            ctx.DrawEllipse(&raw const disc, &line, 1.0, None);
-        }
+        let by = if disabled { shown * 0.6 } else { shown };
+        ctx.FillEllipse(&raw const disc, &make_brush(ctx, faded(circle, by))?);
+        ctx.DrawEllipse(
+            &raw const disc,
+            &make_brush(ctx, faded(edge, by))?,
+            1.0,
+            None,
+        );
         draw_icon(
             ctx,
             gpu,
@@ -522,6 +530,41 @@ pub(super) fn hover_palette(palette: &ThemePalette, shown: f32) -> ThemePalette 
 mod tests {
     use super::*;
     use crate::photo::luma;
+
+    #[test]
+    fn keys_are_readable_on_any_photo() {
+        let over = |top: ColorRgba, under: [f32; 3]| {
+            let mix = |c: f32, u: f32| c.mul_add(top.a, u * (1.0 - top.a));
+            [
+                mix(top.r, under[0]),
+                mix(top.g, under[1]),
+                mix(top.b, under[2]),
+            ]
+        };
+        let light = |c: [f32; 3]| {
+            let [r, g, b] = c.map(|v| {
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (disc, glyph, _) = key_colors(0.0, 0.0);
+        // 白雲、天空、陽光、草地、夜景
+        for photo in [
+            [1.0; 3],
+            [0.62, 0.82, 0.98],
+            [1.0, 0.92, 0.6],
+            [0.4, 0.6, 0.3],
+            [0.02; 3],
+        ] {
+            let back = over(disc, photo);
+            let contrast = (light(over(glyph, back)) + 0.05) / (light(back) + 0.05);
+            assert!(contrast >= 4.0, "{photo:?}: {contrast}");
+        }
+    }
 
     #[test]
     fn shade_keeps_the_hue_and_darkens() {

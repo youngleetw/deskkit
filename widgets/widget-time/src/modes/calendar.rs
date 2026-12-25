@@ -7,7 +7,8 @@ mod large;
 pub(crate) mod reminders;
 
 use deskkit_sdk::time::{
-    LocalDateTime, civil_from_days, config_pairs, days_from_civil, days_in_month,
+    HOST_TZ_NEXT_CONFIG_KEY, LocalDateTime, civil_from_days, config_pairs, days_from_civil,
+    days_in_month, parse_tz_next,
 };
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, ConfigMemory, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP,
@@ -249,6 +250,7 @@ impl Calendar {
                 "start_monday" => self.start_monday = is_on(value),
                 "calendar_show_lunar" => self.show_lunar = is_on(value),
                 "event_reminder" => self.reminders.set_lead(value),
+                HOST_TZ_NEXT_CONFIG_KEY => self.reminders.set_next_change(parse_tz_next(value)),
                 "show_events" => self.show_events = is_on(value),
                 "calendar_display_style" => {
                     self.style = match value {
@@ -378,7 +380,11 @@ impl Calendar {
             self.last_sync_ms = now_ms;
             return false;
         }
-        now_ms.saturating_sub(self.last_sync_ms) >= RESYNC_INTERVAL_MS
+        if now_ms < self.last_sync_ms {
+            // 系統時間往回調：從現在重新起算，不會停到時間追上為止
+            self.last_sync_ms = now_ms;
+        }
+        now_ms - self.last_sync_ms >= RESYNC_INTERVAL_MS
     }
 
     /// 只有跨日、行程結束或狀態訊息出現／過期時才需要重繪。

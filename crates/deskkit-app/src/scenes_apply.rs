@@ -190,9 +190,16 @@ impl SceneHost {
             rollback,
         } = request;
         let layout_changed = target.is_none();
-        let (target, report, receiver) = if let Some(target) = target {
+        let (target, report, receiver) = if let Some(mut target) = target {
             restore_removed_bundled(sc, &target);
             let registry: &PackageRegistry = sc.state.registry;
+            // 情境與版面檔都走這裡：只屬於這台電腦的值，不是在這裡擷取的就不用
+            layout_bundle::strip_foreign_local_config(&mut target, &|id| {
+                registry
+                    .get(id)
+                    .map(|pkg| host_only_keys(&pkg.manifest))
+                    .unwrap_or_default()
+            });
             let installed = |k: &str| registry.get(package_of(k)).is_some();
             let plan = plan_switch(&current, &target, &installed);
             let remap = layout_bundle::remap_content_with(

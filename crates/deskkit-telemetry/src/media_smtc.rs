@@ -5,11 +5,22 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use deskkit_common::MediaSnapshot;
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as Session,
+    GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+
+use crate::media_watch::MediaSignal;
+
+/// 沒有播放器時多久重新連線一次：媒體服務重新啟動後，舊的連線不會再有工作階段。
+const RECONNECT: Duration = Duration::from_secs(60);
 
 /// 媒體播放控制指令（經 Windows 11 SMTC 傳送至目前作用中的媒體會話）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,17 +33,151 @@ pub enum MediaControlCommand {
     Previous,
 }
 
-/// 採集目前 Windows 11 SMTC 作用中媒體會話快照。
-///
-/// 嚴禁於 UI 執行緒直接呼叫（應由背景 `TelemetryWorker` 執行）；若目前無任何播放會話則回傳 `None`。
-#[must_use]
-pub(crate) fn sample_current_media() -> Option<MediaSnapshot> {
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .ok()?
-        .get()
-        .ok()?;
-    let session = manager.GetCurrentSession().ok()?;
+/// 換成另一個播放器時的通知；丟棄時解除。
+struct ManagerHook {
+    manager: Manager,
+    token: Option<i64>,
+    since: Instant,
+}
 
+impl ManagerHook {
+    fn connect(signal: Option<&Arc<MediaSignal>>) -> Option<Self> {
+        let manager = Manager::RequestAsync().ok()?.get().ok()?;
+        let token = signal.and_then(|signal| {
+            let signal = Arc::clone(signal);
+            let handler = TypedEventHandler::new(move |_, _| {
+                signal.report_player();
+                Ok(())
+            });
+            manager.CurrentSessionChanged(&handler).ok()
+        });
+        Some(Self {
+            manager,
+            token,
+            since: Instant::now(),
+        })
+    }
+}
+
+impl Drop for ManagerHook {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            let _ = self.manager.RemoveCurrentSessionChanged(token);
+        }
+    }
+}
+
+/// 目前播放器的曲目與播放狀態改變時的通知；丟棄時解除。
+struct SessionHook {
+    session: Session,
+    app: String,
+    properties: Option<i64>,
+    playback: Option<i64>,
+}
+
+fn app_of(session: &Session) -> String {
+    session
+        .SourceAppUserModelId()
+        .map(|id| id.to_string())
+        .unwrap_or_default()
+}
+
+impl SessionHook {
+    fn new(session: Session, signal: &Arc<MediaSignal>) -> Self {
+        let on_properties = Arc::clone(signal);
+        let properties = session
+            .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                on_properties.report();
+                Ok(())
+            }))
+            .ok();
+        let on_playback = Arc::clone(signal);
+        let playback = session
+            .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                on_playback.report();
+                Ok(())
+            }))
+            .ok();
+        Self {
+            app: app_of(&session),
+            session,
+            properties,
+            playback,
+        }
+    }
+}
+
+impl Drop for SessionHook {
+    fn drop(&mut self) {
+        if let Some(token) = self.properties.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(token);
+        }
+        if let Some(token) = self.playback.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(token);
+        }
+    }
+}
+
+/// 讀取播放中的媒體，並在它改變時通知。
+#[derive(Default)]
+pub(crate) struct MediaWatch {
+    signal: Option<Arc<MediaSignal>>,
+    // 先解除播放器的通知，再放掉連線
+    session: Option<SessionHook>,
+    manager: Option<ManagerHook>,
+}
+
+impl MediaWatch {
+    pub(crate) fn new(signal: Option<Arc<MediaSignal>>) -> Self {
+        Self {
+            signal,
+            ..Self::default()
+        }
+    }
+
+    /// 沒有卡片要媒體了：解除通知、放掉連線。
+    pub(crate) fn release(&mut self) {
+        self.session = None;
+        self.manager = None;
+    }
+
+    /// 採集目前 Windows 11 SMTC 作用中媒體會話快照。
+    ///
+    /// 嚴禁於 UI 執行緒直接呼叫（應由背景 `TelemetryWorker` 執行）；若目前無任何播放會話則回傳 `None`。
+    pub(crate) fn sample(&mut self) -> Option<MediaSnapshot> {
+        if self.manager.is_none() {
+            self.manager = ManagerHook::connect(self.signal.as_ref());
+        }
+        let hook = self.manager.as_ref()?;
+        let old = hook.since.elapsed() > RECONNECT;
+        let media = hook.manager.GetCurrentSession().ok().and_then(|session| {
+            self.listen(&session);
+            read_session(&session)
+        });
+        if media.is_none() && old {
+            self.release();
+        }
+        media
+    }
+
+    /// 換成另一個播放器時改聽新的；同一個播放器不重新登記。
+    fn listen(&mut self, session: &Session) {
+        let Some(signal) = &self.signal else {
+            return;
+        };
+        let changed = signal.take_player_change();
+        let same = self
+            .session
+            .as_ref()
+            .is_some_and(|hook| hook.session == *session || hook.app == app_of(session));
+        if changed || !same {
+            self.session = None;
+            self.session = Some(SessionHook::new(session.clone(), signal));
+        }
+    }
+}
+
+fn read_session(session: &Session) -> Option<MediaSnapshot> {
     let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();

@@ -298,6 +298,7 @@ fn build(tag: &str, full: bool) -> TempDir {
                         (MARK.to_string(), id(key)),
                         ("display_style".to_string(), format!("style-{key}")),
                     ]),
+                    local_keys: BTreeSet::new(),
                     tone: None,
                     font: Some("Noto Sans TC".into()),
                     category: None,
@@ -677,9 +678,11 @@ fn 換鍵後的細節() {
     );
     let mut swept_layout = layout.clone();
     let day = 24 * 60 * 60 * 1_000;
-    for (at, expected) in [(day, vec![]), (8 * day, vec![id("battery#4")])] {
-        let swept = crate::removal::sweep_removed_instances(&keep, &mut swept_layout, &removal, at);
-        assert_eq!(swept, expected);
+    for at in 1..=10 {
+        let swept =
+            crate::removal::sweep_removed_instances(&keep, &mut swept_layout, &removal, at * day);
+        assert_eq!(swept.is_empty(), at < 10);
+        assert!(swept.iter().all(|key| *key == id("battery#4")));
     }
     assert!(dir.config(&countdown).values.contains_key(MARK));
     assert!(
@@ -2201,6 +2204,7 @@ mod mode_split {
                             ("mode".to_string(), (*mode).to_string()),
                             ("todo_layout".to_string(), "grid".to_string()),
                         ]),
+                        local_keys: BTreeSet::new(),
                         tone: None,
                         font: None,
                         category: Some("custom:1".into()),

@@ -5,9 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use deskkit_common::photo_folder::{
-    FOLDER_REJECTED, SCAN_NOTE_KEY, elide_middle, is_rejected_folder, scan_note,
-};
+use deskkit_common::photo_folder::{SCAN_NOTE_KEY, elide_middle, folder_problem, scan_note};
 use deskkit_common::{ConfigPresentation, WidgetConfigField};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
@@ -128,8 +126,8 @@ pub(super) unsafe fn paint(
 impl WindowRuntime<'_, '_> {
     /// 選好資料夾：寫入設定；不能用的資料夾只顯示說明。回傳設定是否改變。
     pub(super) fn config_folder_picked(&mut self, w_idx: usize, key: &str, path: &Path) -> bool {
-        if is_rejected_folder(path) {
-            self.ui.status_banner = Some(FOLDER_REJECTED.to_string());
+        if let Some(reason) = folder_problem(path) {
+            self.ui.status_banner = Some(reason.to_string());
             return false;
         }
         let Some(entry) = self.ui.widgets.get_mut(w_idx) else {

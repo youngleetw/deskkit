@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use deskkit_sdk::time::LocalDateTime;
+pub use deskkit_sdk::time::Zone;
 use deskkit_sdk::{ClickAction, Notification, NotifyEvent, NotifyOutcome, Urgency};
 
 /// 一張卡片最多幾個鬧鐘（宿主每個實例最多 8 個排程）。
@@ -120,39 +120,6 @@ pub fn parse_alarms(text: &str) -> Vec<Alarm> {
     alarms
 }
 
-/// 本機時區：目前的時差，以及接下來的一次變動（日光節約）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Zone {
-    /// 目前的時差（分鐘）
-    pub offset: i32,
-    /// 下一次變動：(時間 UNIX ms, 之後的時差)
-    pub next: Option<(u64, i32)>,
-}
-
-impl Zone {
-    /// 換成當地時間。
-    #[must_use]
-    pub fn local(&self, unix_ms: u64) -> LocalDateTime {
-        let offset = match self.next {
-            Some((change, after)) if unix_ms >= change => after,
-            _ => self.offset,
-        };
-        LocalDateTime::from_unix_ms(unix_ms, offset)
-    }
-
-    /// 當地第 `day` 天幾點幾分是什麼時候。春季跳過的時刻在變動的那一刻響，秋季重複的時刻取第一次。
-    #[must_use]
-    pub fn at(&self, day: i64, hour: u8, minute: u8) -> u64 {
-        let wall = day * 1_440 + i64::from(hour) * 60 + i64::from(minute);
-        let with = |offset: i32| u64::try_from(wall - i64::from(offset)).unwrap_or(0) * MINUTE_MS;
-        let before = with(self.offset);
-        match self.next {
-            Some((change, after)) if before >= change => with(after).max(change),
-            _ => before,
-        }
-    }
-}
-
 /// 一次預定的響鈴（同一分鐘的鬧鐘合成一次）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ring {
@@ -200,8 +167,10 @@ impl Ring {
 /// 要標在清單上的結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Note {
-    /// 沒有響（睡眠、關機、通知被關閉）
+    /// 沒有響，原因不明（關機、`DeskKit` 沒有執行、通知被關閉）
     Missed,
+    /// 該響的時候電腦在睡眠
+    Asleep,
     /// 響過但沒有人理會
     Unanswered,
     /// 正在玩全螢幕遊戲，沒有響
@@ -211,7 +180,7 @@ pub enum Note {
 impl Note {
     /// 沒有響（不論原因）。
     const fn is_miss(self) -> bool {
-        matches!(self, Self::Missed | Self::InGame)
+        matches!(self, Self::Missed | Self::Asleep | Self::InGame)
     }
 }
 
@@ -272,13 +241,14 @@ impl Book {
                 "hint" => book.hint_shown = value == "1",
                 "plan" => book.plan.extend(Ring::parse(value)),
                 "ringing" => book.ringing.extend(Ring::parse(value)),
-                "rang" | "missed" | "unanswered" | "game" => {
+                "rang" | "missed" | "asleep" | "unanswered" | "game" => {
                     let id = f.next().and_then(|v| v.parse::<u32>().ok());
                     let at = f.next().and_then(|v| v.parse::<u64>().ok());
                     let Some((id, at)) = id.zip(at) else { continue };
                     match key {
                         "rang" => drop(book.rang.insert(id, at)),
                         "missed" => drop(book.notes.insert(id, (Note::Missed, at))),
+                        "asleep" => drop(book.notes.insert(id, (Note::Asleep, at))),
                         "game" => drop(book.notes.insert(id, (Note::InGame, at))),
                         _ => drop(book.notes.insert(id, (Note::Unanswered, at))),
                     }
@@ -310,6 +280,7 @@ impl Book {
         lines.extend(self.notes.iter().map(|(id, (note, at))| {
             let key = match note {
                 Note::Missed => "missed",
+                Note::Asleep => "asleep",
                 Note::Unanswered => "unanswered",
                 Note::InGame => "game",
             };
@@ -585,6 +556,22 @@ impl Book {
         !(silent.is_empty() && stuck.is_empty())
     }
 
+    /// 兩次喚醒（每分鐘一次）之間隔了很久，中間該響的沒有響：電腦當時在睡眠。回傳是否有變動。
+    ///
+    /// 剛啟動時（`before` 為 0）分不出是關機還是 `DeskKit` 沒有執行，維持「沒有響」。
+    pub fn explain_misses(&mut self, before: u64, now: u64) -> bool {
+        let slept =
+            |at: u64| before > 0 && before < at && at + u64::from(EXPIRES_SECS) * 1_000 <= now;
+        let mut changed = false;
+        for (note, at) in self.notes.values_mut() {
+            if *note == Note::Missed && slept(*at) {
+                *note = Note::Asleep;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 重新排好最近的幾次響鈴；同一分鐘的合成一次。
     pub fn replan(&mut self, now: u64, zone: Zone) -> PlanChange {
         let old = std::mem::take(&mut self.plan);
@@ -698,6 +685,7 @@ impl Book {
         match scene {
             "ring" => self.ringing.push(ring),
             "snooze" => self.snooze(ring, now, 10),
+            "asleep" => drop(self.notes.insert(id, (Note::Asleep, due))),
             "missed" => drop(self.notes.insert(id, (Note::Missed, due))),
             "game" => drop(self.notes.insert(id, (Note::InGame, due))),
             "unanswered" => {

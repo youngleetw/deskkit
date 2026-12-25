@@ -513,8 +513,15 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 `days_in_month`、`weekday_from_days`（0 = 週一）、`parse_date("YYYY-MM-DD")`、`LocalDateTime::day_of_year`、
 `seconds_of_day`。
 
+同時宣告 `local_time = true` 與通知權限的小工具另外收到：
+
+- `host_tz_next=<UNIX ms>;<之後的分鐘數>`：下一次時差變動（日光節約），以 `parse_tz_next` 解析；沒有時為空。預約未來的通知時用
+  `deskkit_sdk::time::Zone { offset, next }.at(day, hour, minute)` 換算，變動之後的時間才會正確。
+- `host_clock_step_ms=<毫秒>`：系統時間被往前（正）或往回（負）調整的累計量，以 `parse_clock_step` 解析；沒有調整過時不附加，睡眠不算。
+  以時間長度計時的小工具記住上次的值，把差額加到自己記著的時間點上。
+
 鬧鐘（`[notifications] style = "alarm"`）只開放給官方小工具：通知會留在畫面上並持續響鈴，宿主把每次的結果以
-`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面，另附下一次時差變動 `host_tz_next=<UNIX ms>;<之後的分鐘數>`。
+`notify_events=<序號>;<排程 id>;<結果>;<UNIX ms>|…` 附在設定字串後面。
 `games_setting` 指向一個 `bool` 設定：值為 `true` 時，全螢幕遊戲進行中到期的鬧鐘不響，結果為 `in-game`（之後不補響）；沒有填時照常響。
 其他小工具宣告這個樣式時，manifest 驗證會失敗。
 
@@ -558,7 +565,7 @@ type = "choice"                       # bool / choice / text / number
 default = "bars"
 presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text / list / folder），見下方說明
 tier = "basic"                        # 選填：advanced 收在「進階設定」；internal 不在設定頁顯示（小工具自己維護的狀態）
-host_only = false                     # 選填：true 表示只有宿主使用（例如資料夾路徑），不會送給小工具
+host_only = false                     # 選填：true 表示只有宿主使用（例如資料夾路徑），不會送給小工具，也不隨版面檔匯出或匯入
 [[config.options]]                    # 只有 choice 需要
 value = "bars"
 label = "進度條"
@@ -633,7 +640,8 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **資料夾（`presentation = "folder"`）**：設定頁顯示路徑與「選擇資料夾…」。只能用在 `type = "text"`，而且必須同時寫
-`host_only = true`：小工具不會收到路徑，由宿主讀取內容。DeskKit、Windows 與程式安裝資料夾不能選。
+`host_only = true`：小工具不會收到路徑，由宿主讀取內容。DeskKit、Windows 與程式安裝資料夾、
+以及 `\\伺服器\共用` 這類網路位置不能選（連線成磁碟機代號後可以）。只在雲端的檔案會略過，不會觸發下載。
 
 **照片**：`photo:<格>:fill` 或 `photo:<格>:<左>,<上>,<寬>,<高>`（DIP，格為 0–2）的 `Image` 由宿主畫上目前的照片，後面加 `:shade`
 會依亮度壓暗上緣讓文字清楚，加 `:probe` 只告訴宿主格子大小。宿主以設定鍵 `album_state` 送回

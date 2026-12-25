@@ -113,8 +113,51 @@ impl TelemetryChannel {
     }
 }
 
+/// 一組頻道。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChannelSet(u32);
+
+impl ChannelSet {
+    /// 所有頻道
+    pub const ALL: Self = Self(u32::MAX);
+
+    /// 加入一個頻道。
+    pub const fn insert(&mut self, channel: TelemetryChannel) {
+        self.0 |= 1 << channel as u32;
+    }
+
+    /// 是否包含這個頻道。
+    #[must_use]
+    pub const fn contains(self, channel: TelemetryChannel) -> bool {
+        self.0 & (1 << channel as u32) != 0
+    }
+
+    /// 兩組合併。
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// 是否有小工具宣告的權限（`permissions.telemetry`）能讀到的頻道。
+    #[must_use]
+    pub fn any_declared(self, permissions: &[String]) -> bool {
+        permissions
+            .iter()
+            .filter_map(|name| TelemetryChannel::from_permission_name(name))
+            .any(|channel| self.contains(channel))
+    }
+}
+
+/// 只為了背景工作（低電量通知）需要的頻道多久讀一次。
+pub const BACKGROUND_INTERVAL_MS: u64 = 5 * 60 * 1_000;
+/// 背景讀取無線電量之後多久取回結果：詢問裝置與收聽廣播需要幾秒。
+const BACKGROUND_PICKUP_MS: u64 = 15_000;
+
 /// 可抽換之底層感測器採集提供者（方便實機 Windows 採集與單元測試 Mock 切換）。
 pub trait TelemetryProvider {
+    /// 即將讀取 `due`。以兩次讀數相減的來源在這裡確認基線是最近的：頻道停了一陣子再訂閱、暫停後恢復時，
+    /// 不可以把中間整段時間的平均當成現在的速率。
+    fn prepare(&mut self, _due: ChannelSet) {}
     /// 採集 CPU 使用率與頻率資訊，寫入分段 `batch.cpu`。
     fn sample_cpu(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集記憶體資訊，寫入分段 `batch.memory`。
@@ -133,6 +176,8 @@ pub trait TelemetryProvider {
     }
     /// 沒有卡片要音量了：放掉裝置與通知登記。
     fn release_audio(&mut self) {}
+    /// 沒有卡片要媒體了：解除通知。
+    fn release_media(&mut self) {}
     /// 採集系統開機運行秒數，寫入分段 `batch.system`。
     fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch);
     /// 採集無線週邊裝置電量，寫入分段 `batch.wireless_devices`（預設誠實回傳空清單）。
@@ -174,11 +219,18 @@ pub trait TelemetryProvider {
 pub struct TelemetryHub<P: TelemetryProvider> {
     provider: P,
     ref_counts: HashMap<TelemetryChannel, usize>,
+    /// 沒有卡片顯示也要偶爾讀一次的頻道；暫停中照樣讀取
+    background: Vec<TelemetryChannel>,
+    /// 最近一次 `tick()` 讀取的頻道
+    sampled: ChannelSet,
+    /// 要求了新的無線電量、還沒取回結果：最晚什麼時候去取
+    pickup_at: Option<u64>,
+    /// 最近一次 `tick()` 取回了新的無線電量（不是只有要求）
+    wireless_arrived: bool,
     min_intervals_ms: HashMap<TelemetryChannel, u64>,
     last_sampled_ms: HashMap<TelemetryChannel, u64>,
     suspended: bool,
     /// 最近一次 `tick()` 是否實際採集到任何頻道；工作執行緒據此決定是否通知 UI 執行緒。
-    last_tick_sampled: bool,
     /// 正在兩拍之間補採集（見 [`Self::tick_between`]）
     between_ticks: bool,
     latest: MaskedTelemetryBatch,
@@ -192,10 +244,13 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         Self {
             provider,
             ref_counts: HashMap::new(),
+            background: Vec::new(),
+            sampled: ChannelSet::default(),
+            pickup_at: None,
+            wireless_arrived: false,
             min_intervals_ms: HashMap::new(),
             last_sampled_ms: HashMap::new(),
             suspended: false,
-            last_tick_sampled: false,
             between_ticks: false,
             latest: MaskedTelemetryBatch::default(),
             latest_performance: PerformanceBatch::default(),
@@ -239,13 +294,67 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     /// 不會因為其他小工具的增刪而被迫重新取樣。
     pub fn set_channels(&mut self, channels: &[TelemetryChannel]) {
         self.ref_counts.retain(|ch, _| channels.contains(ch));
-        self.last_sampled_ms.retain(|ch, _| channels.contains(ch));
+        let background = &self.background;
+        self.last_sampled_ms
+            .retain(|ch, _| channels.contains(ch) || background.contains(ch));
         for &ch in channels {
             self.ref_counts.entry(ch).or_insert(1);
         }
         if !channels.contains(&TelemetryChannel::AudioVolume) {
             self.provider.release_audio();
         }
+        if !channels.contains(&TelemetryChannel::MediaNowPlaying) {
+            self.provider.release_media();
+        }
+    }
+
+    /// 設定沒有卡片顯示也要每 [`BACKGROUND_INTERVAL_MS`] 讀一次的頻道。
+    pub fn set_background(&mut self, channels: &[TelemetryChannel]) {
+        self.background = channels.to_vec();
+        let shown = &self.ref_counts;
+        self.last_sampled_ms
+            .retain(|ch, _| shown.contains_key(ch) || channels.contains(ch));
+    }
+
+    /// 是否有背景工作需要的頻道。
+    #[must_use]
+    pub fn has_background(&self) -> bool {
+        !self.background.is_empty()
+    }
+
+    /// 只剩背景工作時，距離下一次該醒來的毫秒數；沒有背景頻道時為 `None`。
+    #[must_use]
+    pub fn background_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        let due = |channel: &TelemetryChannel| {
+            let Some(&last) = self.last_sampled_ms.get(channel) else {
+                return 0;
+            };
+            // 時鐘往回調：不等到那個時間
+            let next = last.min(now_ms) + BACKGROUND_INTERVAL_MS;
+            next.saturating_sub(now_ms)
+        };
+        let next = self.background.iter().map(due).min()?;
+        Some(match self.pickup_at.filter(|&at| at > now_ms) {
+            Some(at) => next.min(BACKGROUND_PICKUP_MS).min(at - now_ms),
+            None => next,
+        })
+    }
+
+    /// 最近一次 `tick()` 是否取回了新的無線電量。
+    #[must_use]
+    pub const fn wireless_arrived(&self) -> bool {
+        self.wireless_arrived
+    }
+
+    /// 最近一次 `tick()` 讀取的頻道。
+    #[must_use]
+    pub const fn sampled(&self) -> ChannelSet {
+        self.sampled
+    }
+
+    fn mark(&mut self, channel: TelemetryChannel, timestamp_ms: u64) {
+        self.last_sampled_ms.insert(channel, timestamp_ms);
+        self.sampled.insert(channel);
     }
 
     /// 是否至少訂閱了一個頻道（工作執行緒據此在沒有頻道時停止計時器）。
@@ -292,17 +401,21 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     }
 
     fn channel_due(&self, channel: TelemetryChannel, now_ms: u64) -> bool {
-        if !self.is_active(channel) {
+        let shown = !self.suspended && self.is_active(channel);
+        if !shown && !self.background.contains(&channel) {
             return false;
         }
         if self.between_ticks {
             return !self.last_sampled_ms.contains_key(&channel);
         }
-        let min_interval = self
-            .min_intervals_ms
-            .get(&channel)
-            .copied()
-            .unwrap_or_else(|| channel.default_min_interval_ms());
+        let min_interval = if shown {
+            self.min_intervals_ms
+                .get(&channel)
+                .copied()
+                .unwrap_or_else(|| channel.default_min_interval_ms())
+        } else {
+            BACKGROUND_INTERVAL_MS
+        };
         match self.last_sampled_ms.get(&channel) {
             None => true,
             // 系統時間被往回調：上次的時間戳在未來，不等到那個時間才繼續
@@ -312,97 +425,92 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
 
     /// 執行單次按需採集（遵守各頻道獨立最小採集間隔），並回傳最新共享分段批次。
     pub fn tick(&mut self, timestamp_ms: u64) -> &MaskedTelemetryBatch {
-        if self.suspended || self.ref_counts.is_empty() {
+        self.sampled = ChannelSet::default();
+        self.wireless_arrived = false;
+        if self.background.is_empty() && (self.suspended || self.ref_counts.is_empty()) {
             return &self.latest;
         }
 
         // 更新速度（wave 7）：僅在本拍實際採集到任何頻道時才前進快照時間戳——空拍（所有頻道
         // 都未到期）不再觸發小工具的一輪完整 `on_telemetry`，時間戳去重維持正確
-        self.last_tick_sampled = false;
 
         // 同一份資料只查詢一次：每核心的查詢已含合計，GPU 細項已含摘要，都在採集它們之後整理
         let cpu_with_cores = self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms)
             && self.channel_due(TelemetryChannel::CpuCores, timestamp_ms);
-        let gpu_with_detail = self.is_active(TelemetryChannel::GpuEngine)
+        let gpu_with_detail = !self.suspended
+            && self.is_active(TelemetryChannel::GpuEngine)
             && self.is_active(TelemetryChannel::GpuDetail)
             && (self.channel_due(TelemetryChannel::GpuDetail, timestamp_ms)
                 || !self
                     .last_sampled_ms
                     .contains_key(&TelemetryChannel::GpuEngine));
+        let mut due = ChannelSet::default();
+        for &channel in self.ref_counts.keys() {
+            if self.channel_due(channel, timestamp_ms) {
+                due.insert(channel);
+            }
+        }
+        self.provider.prepare(due);
 
         if !cpu_with_cores && self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms) {
             self.provider.sample_cpu(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::CpuUtility, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::CpuUtility, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::MemorySummary, timestamp_ms) {
             self.provider.sample_memory(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::MemorySummary, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::MemorySummary, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::NetworkThroughput, timestamp_ms) {
             self.provider.sample_network(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::NetworkThroughput, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::NetworkThroughput, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::BatteryStatus, timestamp_ms) {
             self.provider.sample_battery(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::BatteryStatus, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::BatteryStatus, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::DiskSpace, timestamp_ms) {
             self.provider.sample_disk(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::DiskSpace, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::DiskSpace, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::AudioVolume, timestamp_ms) {
             self.provider.sample_audio(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::AudioVolume, timestamp_ms);
+            self.mark(TelemetryChannel::AudioVolume, timestamp_ms);
             if let Some(interval) = self.provider.audio_interval_ms() {
                 self.min_intervals_ms
                     .insert(TelemetryChannel::AudioVolume, interval);
             }
-            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::SystemUptime, timestamp_ms) {
             self.provider.sample_system(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::SystemUptime, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::SystemUptime, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::WirelessDevices, timestamp_ms) {
+            // 先取回上一輪的結果，再要求新的一輪
+            self.wireless_arrived = self.provider.poll_wireless_devices(&mut self.latest);
             self.provider.sample_wireless_devices(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::WirelessDevices, timestamp_ms);
-            self.last_tick_sampled = true;
-        } else if self.is_active(TelemetryChannel::WirelessDevices)
+            self.mark(TelemetryChannel::WirelessDevices, timestamp_ms);
+            self.pickup_at = Some(timestamp_ms + BACKGROUND_PICKUP_MS);
+        } else if (self.is_active(TelemetryChannel::WirelessDevices)
+            || self.background.contains(&TelemetryChannel::WirelessDevices))
             && self.provider.poll_wireless_devices(&mut self.latest)
         {
-            self.last_tick_sampled = true;
+            self.wireless_arrived = true;
+            self.pickup_at = None;
+            self.sampled.insert(TelemetryChannel::WirelessDevices);
         }
         if !self.is_active(TelemetryChannel::GpuDetail)
             && self.channel_due(TelemetryChannel::GpuEngine, timestamp_ms)
         {
             self.provider.sample_gpu(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::GpuEngine, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::GpuEngine, timestamp_ms);
         }
         if self.channel_due(TelemetryChannel::MediaNowPlaying, timestamp_ms) {
             self.provider.sample_media(&mut self.latest);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::MediaNowPlaying, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::MediaNowPlaying, timestamp_ms);
         }
         self.tick_performance(timestamp_ms);
         self.fill_from_shared_queries(cpu_with_cores, gpu_with_detail, timestamp_ms);
-        if self.last_tick_sampled {
+        if self.last_tick_sampled() {
             self.latest.timestamp_ms = timestamp_ms;
         }
 
@@ -415,8 +523,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             if !self.provider.cpu_from_cores(&mut self.latest) {
                 self.provider.sample_cpu(&mut self.latest);
             }
-            self.last_sampled_ms
-                .insert(TelemetryChannel::CpuUtility, timestamp_ms);
+            self.mark(TelemetryChannel::CpuUtility, timestamp_ms);
         }
         if gpu {
             // 摘要與細項同一次讀數：兩張卡片不會顯示不同的 GPU 數字
@@ -425,9 +532,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
                 .gpu_detail
                 .as_ref()
                 .and_then(crate::perf_collectors::gpu_summary);
-            self.last_sampled_ms
-                .insert(TelemetryChannel::GpuEngine, timestamp_ms);
-            self.last_tick_sampled = true;
+            self.mark(TelemetryChannel::GpuEngine, timestamp_ms);
         }
     }
 
@@ -445,8 +550,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         for (channel, sampler) in samplers {
             if self.channel_due(channel, timestamp_ms) {
                 sampler(&mut self.provider, &mut self.latest_performance);
-                self.last_sampled_ms.insert(channel, timestamp_ms);
-                self.last_tick_sampled = true;
+                self.mark(channel, timestamp_ms);
             }
         }
     }
@@ -461,7 +565,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     /// （空拍不佔用喚醒預算，主迴圈也已依快照時間戳去重）。
     #[must_use]
     pub const fn last_tick_sampled(&self) -> bool {
-        self.last_tick_sampled
+        self.sampled.0 != 0
     }
 
     /// 取得最近一次採集之原始完整快照。
@@ -704,6 +808,82 @@ preferred_interval_ms = 1000
         assert!(!hub.is_active(TelemetryChannel::CpuUtility));
         hub.tick(30_000);
         assert_eq!(hub.provider.cpu, 2);
+    }
+
+    /// 看不到卡片時，只有背景要的頻道每 5 分鐘讀一次；暫停中也一樣，其他頻道完全不讀。
+    #[test]
+    fn background_channels_keep_a_slow_rate_when_nothing_is_shown() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+        hub.subscribe(TelemetryChannel::CpuUtility);
+        hub.set_background(&[
+            TelemetryChannel::BatteryStatus,
+            TelemetryChannel::WirelessDevices,
+        ]);
+        hub.set_suspended(true);
+        let t0 = 1_000_000;
+        hub.tick(t0);
+        let reads = |hub: &TelemetryHub<CountingMockProvider>| {
+            (hub.provider.cpu, hub.provider.bat, hub.provider.wireless)
+        };
+        assert_eq!(reads(&hub), (0, 1, 1));
+        // 要求之後 15 秒來取結果；中間被叫醒也不會忘記
+        assert_eq!(hub.background_wait_ms(t0), Some(BACKGROUND_PICKUP_MS));
+        hub.tick(t0 + 5_000);
+        assert_eq!(hub.background_wait_ms(t0 + 5_000), Some(10_000));
+        hub.tick(t0 + 15_000);
+        assert_eq!(hub.background_wait_ms(t0 + 15_000), Some(285_000));
+        assert_eq!(reads(&hub), (0, 1, 1));
+        hub.tick(t0 + BACKGROUND_INTERVAL_MS);
+        assert_eq!(reads(&hub), (0, 2, 2));
+        // 其他卡片在顯示：不增加讀取次數
+        hub.set_suspended(false);
+        for second in 1..=60 {
+            hub.tick(t0 + BACKGROUND_INTERVAL_MS + second * 1_000);
+        }
+        assert_eq!((hub.provider.bat, hub.provider.wireless), (2, 2));
+        assert!(hub.provider.cpu > 10);
+        // 沒有人要了
+        hub.set_background(&[]);
+        assert_eq!(hub.background_wait_ms(t0), None);
+        hub.set_suspended(true);
+        hub.tick(t0 + 10 * BACKGROUND_INTERVAL_MS);
+        assert_eq!((hub.provider.bat, hub.provider.wireless), (2, 2));
+    }
+
+    /// 取樣前一定先讓來源確認基線，而且只列出這次要讀的頻道。
+    #[test]
+    fn sources_check_their_baselines_before_the_channels_that_are_due() {
+        #[derive(Default)]
+        struct Prepared(Vec<ChannelSet>);
+        impl TelemetryProvider for Prepared {
+            fn prepare(&mut self, due: ChannelSet) {
+                self.0.push(due);
+            }
+            fn sample_cpu(&mut self, _: &mut MaskedTelemetryBatch) {
+                assert!(
+                    self.0
+                        .last()
+                        .is_some_and(|due| due.contains(TelemetryChannel::CpuUtility))
+                );
+            }
+            fn sample_memory(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_network(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_battery(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_disk(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_audio(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_system(&mut self, _: &mut MaskedTelemetryBatch) {}
+            fn sample_wireless_devices(&mut self, _: &mut MaskedTelemetryBatch) {}
+        }
+        let mut hub = TelemetryHub::new(Prepared::default());
+        hub.set_channels(&[TelemetryChannel::CpuUtility, TelemetryChannel::DiskSpace]);
+        hub.tick(10_000);
+        hub.tick(20_000);
+        assert_eq!(hub.provider.0.len(), 2, "每次取樣一次");
+        let (first, second) = (hub.provider.0[0], hub.provider.0[1]);
+        assert!(first.contains(TelemetryChannel::DiskSpace));
+        assert!(second.contains(TelemetryChannel::CpuUtility));
+        assert!(!second.contains(TelemetryChannel::DiskSpace));
+        assert!(!second.contains(TelemetryChannel::DiskIo));
     }
 
     /// 無線電量在背景完成：到達的那一拍就交給小工具，不等下一個 60 秒。

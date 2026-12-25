@@ -8,8 +8,8 @@ use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 use crate::first_time;
 use crate::model::{Alarm, Book, MAX_ALARMS, Note, WEEKDAYS, Zone};
 use crate::place::{
-    Cell, band, cell, cells, centered, enabled, key, key_at, middle, note, right, row, rule, stack,
-    text, title,
+    Cell, band, cell, cells, centered, enabled, key, key_at, middle, note, right, row, rule, space,
+    stack, text, title,
 };
 
 use SemanticColor::{Primary, Secondary, Tertiary, Warning};
@@ -64,7 +64,10 @@ impl<'a> View<'a> {
     #[must_use]
     pub fn clock_text(&self, hour: u8, minute: u8) -> String {
         let clock = self.clock(hour, minute);
-        format!("{}{}", clock.half.unwrap_or_default(), clock.digits)
+        match clock.half {
+            None => clock.digits,
+            Some(half) => format!("{half} {}", clock.digits),
+        }
     }
 
     fn clock_of(&self, unix_ms: u64) -> String {
@@ -149,7 +152,8 @@ impl<'a> View<'a> {
                     format!("{} {} 沒有響", self.day_name(at), self.clock_of(at)),
                     Warning,
                 ),
-                Note::InGame => (format!("{} 遊戲中沒有響", self.clock_of(at)), Warning),
+                Note::Asleep => (format!("{} 睡眠中沒響", self.clock_of(at)), Warning),
+                Note::InGame => (format!("{} 遊戲中沒響", self.clock_of(at)), Warning),
                 Note::Unanswered => (format!("{} 響過，沒有回應", self.clock_of(at)), Secondary),
             });
         }
@@ -157,16 +161,17 @@ impl<'a> View<'a> {
         Some((format!("稍後到 {}", self.clock_of(until)), Secondary))
     }
 
-    /// 1×2 放得下的寫法。
-    fn short_status(&self, alarm: &Alarm) -> Option<(&'static str, SemanticColor)> {
+    /// 1×2 放得下的寫法，一或兩行。
+    fn short_status(&self, alarm: &Alarm) -> Option<(&'static [&'static str], SemanticColor)> {
         match self.book.note(alarm.id) {
-            Some((Note::Missed, _)) => Some(("沒有響", Warning)),
-            Some((Note::InGame, _)) => Some(("遊戲中", Warning)),
-            Some((Note::Unanswered, _)) => Some(("沒有回應", Secondary)),
+            Some((Note::Missed, _)) => Some((&["沒有響"], Warning)),
+            Some((Note::Asleep, _)) => Some((&["睡眠中", "沒響"], Warning)),
+            Some((Note::InGame, _)) => Some((&["遊戲中", "沒響"], Warning)),
+            Some((Note::Unanswered, _)) => Some((&["沒有回應"], Secondary)),
             None => self
                 .book
                 .snoozed_until(alarm.id)
-                .map(|_| ("稍後提醒", Secondary)),
+                .map(|_| (&["稍後提醒"][..], Secondary)),
         }
     }
 
@@ -223,16 +228,31 @@ fn weekday(at: &LocalDateTime) -> String {
     format!("週{}", WEEKDAYS[index])
 }
 
-/// 大字時間；12 小時制時後面接小字的上午、下午。
+/// 大字時間；12 小時制時前面是小字的上午、下午，與數字的底部對齊。
 #[must_use]
 pub fn time_node(clock: Clock, size: f32, weight: u16, color: SemanticColor) -> UiNode {
     let digits = text(clock.digits, size, weight, color);
     match clock.half {
         None => digits,
-        Some(half) => row(
-            2.0,
-            vec![digits, text(half, 11.5, 500, color), UiNode::Spacer],
-        ),
+        Some(half) => {
+            let drop = (size - HALF_SIZE) * 1.07;
+            let rest = (size * 1.335 - drop - 17.0).max(0.0);
+            let half = text(half, HALF_SIZE, 500, color);
+            let half = stack(0.0, vec![space(drop), half, space(rest)]);
+            row(3.0, vec![half, digits, UiNode::Spacer])
+        }
+    }
+}
+
+/// 大字旁邊「上午」「下午」的字級。
+const HALF_SIZE: f32 = 11.5;
+
+/// 有標示時點一下就清掉。
+fn clearable(v: &View<'_>, alarm: &Alarm, line: UiNode) -> UiNode {
+    if v.book.note(alarm.id).is_some() {
+        line.clickable(format!("seen:{}", alarm.id))
+    } else {
+        line
     }
 }
 
@@ -312,36 +332,43 @@ fn narrow(v: &View<'_>) -> Vec<UiNode> {
         ];
     };
     let clock = v.clock(alarm.hour, alarm.minute);
-    let (caption, color) = v.short_status(alarm).map_or_else(
+    let (words, color) = v.short_status(alarm).map_or_else(
         || {
-            let day = v
-                .book
-                .next_ring(alarm, v.now, v.zone)
-                .map_or_else(|| "已關閉".to_string(), |at| v.day_name(at));
-            let half = clock.half.filter(|_| alarm.on).unwrap_or_default();
-            (format!("{day}{half}"), Secondary)
+            let next = v.book.next_ring(alarm, v.now, v.zone);
+            let day = next.map_or_else(|| "已關閉".to_string(), |at| v.day_name(at));
+            (vec![day], Secondary)
         },
-        |(t, c)| (t.to_string(), c),
+        |(lines, c)| (lines.iter().map(ToString::to_string).collect(), c),
     );
     let ink = if alarm.on { Primary } else { Tertiary };
+    let lines = words
+        .iter()
+        .map(|line| centered(line, 12.0, 500, color))
+        .collect();
+    let lines = clearable(v, alarm, stack(0.0, lines));
     vec![
-        band(38.0, vec![bell()]),
-        band(
-            72.0,
-            vec![cells(
-                0.0,
-                52.0,
-                vec![
-                    (0.0, centered(&clock.digits, 18.0, 600, ink)),
-                    (26.0, centered(&caption, 12.0, 500, color)),
-                ],
-            )],
-        ),
+        band(36.0, vec![bell()]),
+        band(74.0, vec![narrow_time(&clock, ink, lines)]),
         band(
             30.0,
             vec![key_at(0.0, 0.0, 52.0, switch(alarm, "toggle_next", 30.0))],
         ),
     ]
+}
+
+/// 1×2 的時間與下面的說明；12 小時制的上午、下午在數字上面一行。
+#[must_use]
+pub fn narrow_time(clock: &Clock, ink: SemanticColor, below: UiNode) -> Cell {
+    let digits = centered(&clock.digits, 18.0, 600, ink);
+    let items = match clock.half {
+        None => vec![(2.0, digits), (28.0, below)],
+        Some(half) => vec![
+            (0.0, centered(half, 12.0, 500, ink)),
+            (15.0, digits),
+            (40.0, below),
+        ],
+    };
+    cells(0.0, 52.0, items)
 }
 
 fn short(v: &View<'_>) -> Vec<UiNode> {
@@ -364,7 +391,8 @@ fn short(v: &View<'_>) -> Vec<UiNode> {
     };
     let (caption, color) = match v.book.note(alarm.id) {
         Some((Note::Missed, at)) => (format!("{} 沒有響", v.clock_of(at)), Warning),
-        Some((Note::InGame, _)) => ("遊戲中沒有響".to_string(), Warning),
+        Some((Note::Asleep, _)) => ("睡眠中沒響".to_string(), Warning),
+        Some((Note::InGame, _)) => ("遊戲中沒響".to_string(), Warning),
         Some((Note::Unanswered, _)) => ("響過，沒有回應".to_string(), Secondary),
         None => match v.status(alarm) {
             Some(status) => status,
@@ -383,7 +411,14 @@ fn short(v: &View<'_>) -> Vec<UiNode> {
     vec![band(
         52.0,
         vec![
-            cells(0.0, 104.0, vec![(2.0, time), (32.0, note(caption, color))]),
+            cells(
+                0.0,
+                104.0,
+                vec![
+                    (2.0, time),
+                    (32.0, clearable(v, alarm, note(caption, color))),
+                ],
+            ),
             key_at(110.0, 11.0, 30.0, switch(alarm, "toggle_next", 30.0)),
         ],
     )]
@@ -401,49 +436,9 @@ fn small_top(v: &View<'_>, heading: UiNode, hero: UiNode) -> UiNode {
 }
 
 fn small(v: &View<'_>) -> Vec<UiNode> {
-    let controls = |toggle: UiNode, next: bool, more: bool| {
-        band(
-            30.0,
-            vec![
-                key_at(0.0, 0.0, 52.0, toggle),
-                key_at(
-                    56.0,
-                    0.0,
-                    38.0,
-                    key("view_next", "", &plain("next", next), 30.0),
-                ),
-                key_at(
-                    98.0,
-                    0.0,
-                    30.0,
-                    key("edit_shown", "", &plain("more", more), 30.0),
-                ),
-            ],
-        )
-    };
     let Some(alarm) = v.focus() else {
-        return vec![
-            band(
-                98.0,
-                vec![
-                    cells(
-                        0.0,
-                        98.0,
-                        vec![
-                            (2.0, title("鬧鐘")),
-                            (40.0, text("還沒有鬧鐘", 13.0, 500, Secondary)),
-                            (60.0, note("按 ＋ 新增", Tertiary)),
-                        ],
-                    ),
-                    key_at(100.0, 0.0, 28.0, add_key(v.book, 28.0)),
-                ],
-            ),
-            controls(
-                key("toggle_next", "", "switch_off:disabled", 30.0),
-                false,
-                false,
-            ),
-        ];
+        // 沒有鬧鐘時由 `first_time` 繪製
+        return Vec::new();
     };
     let alarms = v.book.alarms();
     let index = alarms.iter().position(|a| a.id == alarm.id).unwrap_or(0) + 1;
@@ -477,18 +472,24 @@ fn small(v: &View<'_>) -> Vec<UiNode> {
     let ink = if alarm.on { Primary } else { Tertiary };
     let size = if v.use_24h { 32.0 } else { 28.0 };
     let hero = time_node(v.clock(alarm.hour, alarm.minute), size, 500, ink);
-    let lines = cells(
+    let lines = stack(
         0.0,
-        128.0,
         vec![
-            (0.0, note(when, color)),
-            (17.0, text(View::sub(alarm), 11.5, 500, Tertiary)),
+            note(when, color),
+            text(View::sub(alarm), 11.5, 500, Tertiary),
         ],
     );
+    let lines = cell(0.0, 0.0, 128.0, clearable(v, alarm, lines));
+    let next = plain("next", alarms.len() > 1);
+    let controls = vec![
+        key_at(0.0, 0.0, 52.0, switch(alarm, "toggle_next", 30.0)),
+        key_at(56.0, 0.0, 38.0, key("view_next", "", &next, 30.0)),
+        key_at(98.0, 0.0, 30.0, key("edit_shown", "", "more:plain", 30.0)),
+    ];
     vec![
         small_top(v, heading, hero),
         band(34.0, vec![lines]),
-        controls(switch(alarm, "toggle_next", 30.0), alarms.len() > 1, true),
+        band(30.0, controls),
     ]
 }
 
@@ -517,7 +518,7 @@ fn medium(v: &View<'_>) -> Vec<UiNode> {
             (View::sub(alarm), color)
         });
         let time = row_time(v, alarm, next);
-        let line = note(line, color);
+        let line = clearable(v, alarm, note(line, color));
         bands.push(band(
             32.0,
             vec![
@@ -617,7 +618,8 @@ fn tall(v: &View<'_>) -> Vec<UiNode> {
             let ink = if alarm.on { Primary } else { Tertiary };
             let size = if v.use_24h { 34.0 } else { 30.0 };
             let clock = v.clock(alarm.hour, alarm.minute);
-            (time_node(clock, size, 500, ink), note(when, color))
+            let line = clearable(v, alarm, note(when, color));
+            (time_node(clock, size, 500, ink), line)
         }
     };
     let mut bands = tall_top(title("鬧鐘"), corner, hero, line);
@@ -659,23 +661,37 @@ fn tall(v: &View<'_>) -> Vec<UiNode> {
 /// 2×4 的一列：時間與鍵一行，重複與標籤一行。
 #[must_use]
 pub fn tall_row(v: &View<'_>, alarm: &Alarm, next: Option<u32>, keys: Vec<Cell>) -> UiNode {
+    let (line, color) = v
+        .status(alarm)
+        .unwrap_or_else(|| (View::sub(alarm), Tertiary));
+    let ink = View::row_color(alarm, next);
     let clock = v.clock(alarm.hour, alarm.minute);
-    let (line, color) = v.status(alarm).unwrap_or_else(|| {
-        let half = clock.half.map(|h| format!("{h} · ")).unwrap_or_default();
-        (format!("{half}{}", View::sub(alarm)), Tertiary)
-    });
-    let time = text(clock.digits, 17.0, 600, View::row_color(alarm, next));
-    let mut cells = vec![cell(0.0, 4.0, 58.0, time)];
+    let time = match clock.half {
+        None => text(clock.digits, 17.0, 600, ink),
+        // 開關前面只有 60 寬：字小一點，仍是同一行
+        Some(half) => row(
+            1.0,
+            vec![
+                text(half, HALF_SIZE, 500, ink),
+                text(clock.digits, 12.5, 600, ink),
+                UiNode::Spacer,
+            ],
+        ),
+    };
+    let line = text(line, 11.5, 500, color);
+    let line = if keys.is_empty() {
+        line
+    } else {
+        clearable(v, alarm, line)
+    };
+    let mut cells = vec![cell(0.0, middle(28.0, &time), 60.0, time)];
     cells.extend(keys);
     UiNode::VStack {
         gap: 0.0,
         padding: 0.0,
         children: vec![
             band(28.0, cells),
-            band(
-                17.0,
-                vec![cell(0.0, 0.0, 128.0, text(line, 11.5, 500, color))],
-            ),
+            band(17.0, vec![cell(0.0, 0.0, 128.0, line)]),
         ],
     }
 }
@@ -717,9 +733,11 @@ pub fn big_row(
         500,
         if alarm.on { Primary } else { Tertiary },
     );
-    let detail = v
-        .status(alarm)
-        .map_or_else(|| day_letters(alarm), |(line, color)| note(line, color));
+    let detail = match v.status(alarm) {
+        None => day_letters(alarm),
+        Some((line, color)) if keys => clearable(v, alarm, note(line, color)),
+        Some((line, color)) => note(line, color),
+    };
     let mut cells = vec![
         cell(x[0], middle(35.0, &time), 74.0, time),
         cells_two(x[1], x[2] - x[1] - 8.0, name, detail),
@@ -873,7 +891,7 @@ pub fn coming(v: &View<'_>) -> Vec<UiNode> {
         let line = note("沒有其他鬧鐘要響", Tertiary);
         lines.push(band(20.0, vec![cell(0.0, 2.0, 140.0, line)]));
     }
-    let w = if v.use_24h { 72.0 } else { 86.0 };
+    let w = if v.use_24h { 72.0 } else { 90.0 };
     for (at, alarm) in coming {
         let when = format!("{} {}", v.day_name(at), v.clock_of(at));
         lines.push(band(

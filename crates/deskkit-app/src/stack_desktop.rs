@@ -205,6 +205,18 @@ pub(super) fn wake_parked(widgets: &mut [ActiveWidget], instance_key: &str, now_
     })
 }
 
+/// 時區或系統時間變動：重新推送設定並喚醒暫存中、會預約通知的成員，讓它們調整自己的預約。
+pub(super) fn sync_parked_clock(widget: &mut ActiveWidget, now_ms: u64) {
+    for p in &mut widget.stack.parked {
+        let manifest = &p.pkg.manifest;
+        if manifest.refresh.local_time && manifest.permissions.notifications {
+            let kv = crate::serialize_config_kv(&p.config_values);
+            let _ = p.sandbox.on_config_changed(&kv);
+            let _ = p.sandbox.on_wakeup(now_ms);
+        }
+    }
+}
+
 /// 暫存中成員的（套件 ID, 設定與宿主回寫的資料）；唯讀，供小工具庫的預覽取用已有的資料。
 pub(super) fn parked_configs(
     widget: &ActiveWidget,

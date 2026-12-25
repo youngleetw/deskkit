@@ -3,12 +3,13 @@
 //! - `multi-device`：所有裝置的總覽，電量低者優先；
 //! - `single-device`：專注一部裝置（自動追蹤最低電量、本機、指定順位或依名稱關鍵字）。
 //!
+//! 低電量通知由宿主依這張卡片的設定送出（`low_battery_notify`、`low_battery_warn`），卡片看不到時也有效。
+//!
 //! 兩種模式共用同一份遙測資料、配色門檻與狀態字詞（[`shared`]），模式之間沒有各自的執行狀態。
 
 // `export_widget!` 產生的 WIT 膠合程式含 `unsafe`，只有編成元件時放行；各模組另外一律 forbid。
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
-mod alerts;
 mod history;
 mod modes;
 mod shared;
@@ -20,7 +21,6 @@ use deskkit_sdk::{
     refresh,
 };
 
-use alerts::Alerts;
 use history::History;
 use modes::{Mode, multi_device, single_device};
 use shared::{Card, PowerData};
@@ -32,7 +32,6 @@ pub struct PowerWidget {
     data: PowerData,
     multi: multi_device::Settings,
     single: single_device::Settings,
-    alerts: Alerts,
 }
 
 impl PowerWidget {
@@ -47,7 +46,6 @@ impl PowerWidget {
                         self.data.low_battery_warn = percent.clamp(5, 40);
                     }
                 }
-                "low_battery_notify" => self.alerts.set_on(value),
                 refresh::RESULT_KEY => self.data.refresh.apply_result(Some(value)),
                 "show_protocol" => self.data.show_protocol = shared::parse_bool(value),
                 _ => {
@@ -75,9 +73,6 @@ impl Widget for PowerWidget {
         if let Some(raw) = host_kv_get(history::KV_KEY) {
             self.data.history = History::load(&raw);
         }
-        if let Some(raw) = host_kv_get(alerts::KV_KEY) {
-            self.alerts.restore(&raw);
-        }
         self.apply_config(config);
         Ok(())
     }
@@ -104,16 +99,7 @@ impl Widget for PowerWidget {
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
-        let changed = self.data.update(batch);
-        // 沒有電量的批次（例如只有其他頻道）不是新的讀數
-        if batch.battery.is_some() || batch.wireless_devices.is_some() {
-            let devices = match self.mode {
-                Mode::MultiDevice => self.multi.devices(&self.data),
-                Mode::SingleDevice => self.single.watched(&self.data),
-            };
-            self.alerts.check(&self.data, &devices);
-        }
-        changed
+        self.data.update(batch)
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {

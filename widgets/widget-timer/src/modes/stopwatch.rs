@@ -142,6 +142,15 @@ impl Stopwatch {
         false
     }
 
+    /// 系統時間被調整了 `step_ms`：開始的時間點跟著移動，已經走過的時間不變。
+    pub fn shift_clock(&mut self, step_ms: i64) {
+        if self.running {
+            self.started_ms = self.started_ms.saturating_add_signed(step_ms);
+            self.now_ms = self.now_ms.saturating_add_signed(step_ms);
+            self.persist();
+        }
+    }
+
     /// 套用等著的動作並推進時間；畫面需要改變時回傳 `true`。
     pub fn on_wakeup(&mut self, now_ms: u64) -> bool {
         let before = self.elapsed_ms();

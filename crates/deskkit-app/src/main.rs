@@ -26,6 +26,7 @@ mod crash_recovery;
 mod desktop_toast;
 mod device_options;
 mod diagnostics;
+mod draw_fault;
 mod first_run_network;
 mod gallery_drop;
 mod glass_preview;
@@ -36,6 +37,7 @@ mod launcher_host;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
+mod low_battery;
 mod manager_bench;
 mod manager_cover;
 mod notifications;
@@ -135,10 +137,10 @@ use deskkit_runtime::{
 use deskkit_telemetry::{
     AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
     TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, WirelessPolicy,
-    control_audio_device, control_master_audio, control_media_playback, current_output_devices,
+    control_audio_device, control_master_audio, current_output_devices,
     enumerate_audio_output_devices, fetch_live_weather_state, request_output_switch,
-    serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
-    watch_audio_devices,
+    send_media_command, serialize_audio_devices_state, take_audio_devices_changed,
+    take_switch_report, watch_audio_devices,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
@@ -240,6 +242,8 @@ struct ActiveWidget {
     window: WidgetWindow,
     /// GPU 重建後還沒補上時為 `None`（見 [`gpu_recovery`]）：略過繪製
     surface: Option<WidgetSurface>,
+    /// 畫不出來時的重試（見 [`draw_fault`]）
+    draw_fault: draw_fault::DrawFault,
     sandbox: SandboxedComponentWidget,
     diff_cache: FrameDiffCache,
     animator: WidgetAnimator,
@@ -1456,7 +1460,7 @@ fn settle_instances(
     }
     // 情境（`R-27`）：其他情境用到的額外實例不在啟用清單中，但設定與資料不可被清除
     let mut keep = keys_in_use(persisted, &scenes, startup.data_dir);
-    let waiting = persisted.removed_instances.since_ms.clone();
+    let waiting = persisted.removed_instances.clone();
     let swept = removal::sweep_removed_instances(
         &keep,
         persisted,
@@ -1466,7 +1470,9 @@ fn settle_instances(
     // 還在保留期限內的副本，外觀與位置也一起留著
     keep.extend(persisted.removed_instances.since_ms.keys().cloned());
     let forgotten = forget_removed_instance_looks(persisted, &keep);
-    if forgotten || pruned || waiting != persisted.removed_instances.since_ms {
+    let removed = &persisted.removed_instances;
+    let counted = (&waiting.since_ms, &waiting.days) != (&removed.since_ms, &removed.days);
+    if forgotten || pruned || counted {
         tracing::info!(count = swept.len(), "已清除移除的額外實例資料");
         if let Err(err) = persist::save_layout_debounced(startup.layout_path, persisted) {
             tracing::warn!(error = %err, "更新佈局失敗");
@@ -2968,7 +2974,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
     // GPU 裝置遺失後重建失敗時不結束主迴圈：依退避重試
     let mut gpu_lost: Option<String> = None;
-    let mut gpu_retry = RetryBackoff::new(GPU_RETRY_BASE, GPU_RETRY_MAX);
+    let mut gpu_retry = gpu_recovery::Recovery::default();
     // 管理中心因為裝置遺失而關閉：重建後再打開
     let mut manager_reopen = gpu_recovery::ManagerReopen::default();
 
@@ -2979,6 +2985,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let wasm_host = new_wasm_host(opts, Some(default_widget_data_root()))?;
     // 小工具通知（`FP-34`）：宿主保存的排程與送出；只有桌面上的宿主會送出通知
     let mut notifier = notifications::Notifier::start(&wasm_host, &layout_path, current_unix_ms());
+    let mut low_battery = low_battery::LowBattery::default();
     let is_first_run = !persisted.onboarding_completed;
     if is_first_run && persisted.enabled_widgets.is_empty() {
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
@@ -3168,7 +3175,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut last_suspended = false;
     let mut global_pause = query_fullscreen_pause_state();
     let mut spin_guard = wake_plan::SpinGuard::default();
-    let mut last_tz_check = Instant::now();
     // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
     let mut open_manager_on_start =
         opts.open_manager || (is_first_run && opts.duration_secs.is_none() && !opts.benchmark);
@@ -3343,8 +3349,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
                 WakeInput::active(
-                    (gpu_lost.is_some() || gpu_recovery::any_missing(&widgets))
-                        .then(|| gpu_retry.next_due(now)),
+                    gpu_retry.next_due(gpu_lost.is_some(), &widgets, now),
                     WakeReason::GpuRetry,
                 ),
                 WakeInput::always(
@@ -3422,23 +3427,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
         }
 
-        // 時區或日光節約變動時，重新推送設定給需要本機時間的小工具
-        // 任何喚醒時最多每秒比對一次（兩個無配置的系統呼叫），另有每 15 分鐘的期限；暫停中沒有期限，
-        // 但被其他事情喚醒時照樣比對：看不到卡片時鬧鐘仍要在正確的時間響
-        if last_tz_check.elapsed() >= Duration::from_secs(1) {
-            last_tz_check = Instant::now();
-            if notifier.sync_time_zone(&persisted, &registry) {
-                for w in widgets
-                    .iter_mut()
-                    .filter(|w| w.pkg.manifest.refresh.local_time)
-                {
-                    let kv = serialize_config_kv(&w.config_values);
-                    let _ = w.sandbox.on_config_changed(&kv);
-                    w.next_wakeup_due_ms = 0;
-                    w.dirty = true;
-                }
-            }
-        }
+        // 時區、日光節約或系統時間變動時，重新推送設定給需要本機時間的小工具（暫停中被喚醒時照樣比對：
+        // 看不到卡片時鬧鐘仍要在正確的時間響）
+        notifier.sync_clock(&mut widgets, &persisted, &registry);
 
         // 穩定執行滿 5 分鐘（離開安全模式後為 10 分鐘觀察期）：連續意外結束次數歸零（`FP-18`）
         if tracks_session && crash_recovery::stable_due().is_some_and(|due| Instant::now() >= due) {
@@ -3525,6 +3516,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             });
         }
 
+        // 低電量通知：卡片被蓋住、收在堆疊後面或暫停中也照樣判斷
+        low_battery.tick(&worker, &notifier, &registry, &persisted, &configs_dir);
         // 小工具通知（`FP-34`）：送出到期的排程
         notifier.tick(notifications::NotifyTick {
             now_ms: current_unix_ms(),
@@ -3666,6 +3659,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     commands.insert(0, TrayCommand::OpenManager);
                 }
             }
+            // 顯示裝置遺失時管理中心開不起來：馬上重建，完成後再打開
+            if gpu_lost.is_some() && commands.contains(&TrayCommand::OpenManager) {
+                commands.retain(|c| *c != TrayCommand::OpenManager);
+                manager_reopen.asked = true;
+                gpu_retry.rush();
+            }
             // `--perf-scenario hidden`：暖機後全部隱藏（`FP-10`）
             if std::mem::take(&mut perf_hide_pending) {
                 commands.push(TrayCommand::ToggleHideAll);
@@ -3730,6 +3729,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::DesktopTick => {
                                     manager_cover::update(&mut widgets, manager_covers, peeking);
+                                    // 在推進小工具與送出通知之前
+                                    notifier.sync_clock(&mut widgets, &persisted, &registry);
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
                                         w.sandbox.flush_storage_if_due();
@@ -3789,6 +3790,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut widgets,
                                     );
                                     // 管理中心開著時通知照常送出
+                                    low_battery.tick(
+                                        &worker,
+                                        &notifier,
+                                        &registry,
+                                        &persisted,
+                                        &configs_dir,
+                                    );
                                     notifier.tick(notifications::NotifyTick {
                                         now_ms: current_unix_ms(),
                                         registry: &registry,
@@ -3988,15 +3996,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut dummy_d,
                                     );
                                     // 裝置遺失：`ExitPending` 關閉管理中心，由主迴圈重建後再打開
-                                    if gpu_lost.is_none() {
-                                        gpu_lost = device_lost.or_else(|| {
-                                            gpu_recovery::retry_missing(
-                                                &gpu,
-                                                &mut widgets,
-                                                &mut gpu_retry,
-                                            )
-                                        });
-                                    }
+                                    gpu_retry.watch(&gpu, &mut widgets, &mut gpu_lost, device_lost);
                                     perf_report::note_manager_tick();
                                     if let Some(p) = perf.as_mut() {
                                         let _ = p.on_loop(Instant::now());
@@ -5700,17 +5700,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             sonoma_fade = persisted.sonoma_fade;
             invalidate_all_widgets(&mut widgets);
         }
-        if let Some(reason) = device_lost {
-            if gpu_lost.is_none() {
-                tracing::warn!(reason = %reason, "偵測到 GPU 裝置遺失，開始重建所有表面");
-            }
-            gpu_lost = Some(reason);
-        }
         backdrop_sync.recheck_if_due(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
-        if gpu_lost.is_none() {
-            gpu_lost = gpu_recovery::retry_missing(&gpu, &mut widgets, &mut gpu_retry);
-        }
-        if gpu_lost.is_some() && gpu_retry.due(Instant::now()) {
+        gpu_retry.watch(&gpu, &mut widgets, &mut gpu_lost, device_lost);
+        if gpu_lost.is_some() && gpu_retry.rebuild_due(Instant::now()) {
             match gpu_recovery::rebuild(opts, wallpaper_area, &mut backdrop_sync, &mut widgets) {
                 Ok(rebuilt) => {
                     // 提示的視窗與表面綁著舊裝置：先丟掉（下次顯示時重新建立）
@@ -5728,12 +5720,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     );
                     wallpaper = rebuilt.wallpaper;
                     gpu_lost = None;
-                    if gpu_recovery::any_missing(&widgets) {
-                        // 只剩幾張卡片還沒有表面：依退避時間補上
-                        let _ = gpu_retry.record_failure(Instant::now());
-                    } else {
-                        gpu_retry.record_success();
-                    }
+                    gpu_retry.rebuilt(gpu_recovery::any_missing(&widgets), Instant::now());
                     if manager_reopen.take(Instant::now()) {
                         open_manager_on_start = true;
                         deskkit_desktop::runtime_loop::wake_ui_thread();
@@ -5741,10 +5728,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     tracing::info!("GPU 裝置與小工具表面已重建");
                 }
                 Err(err) => {
-                    let wait = gpu_retry.record_failure(Instant::now());
+                    let wait = gpu_retry.rebuild_failed(Instant::now());
                     tracing::warn!(
                         error = %format!("{err:#}"),
-                        attempts = gpu_retry.failures(),
                         retry_in_ms = wait.as_millis(),
                         "GPU 裝置重建失敗，稍後重試"
                     );
@@ -5856,11 +5842,6 @@ const USER_ACTION_ICON_QUERY_TIMEOUT: Duration = Duration::from_millis(300);
 const TRAY_RETRY_BASE: Duration = Duration::from_secs(2);
 /// 系統匣重試間隔上限。
 const TRAY_RETRY_MAX: Duration = Duration::from_secs(60);
-/// GPU 裝置重建失敗後第一次重試的等待時間。
-const GPU_RETRY_BASE: Duration = Duration::from_secs(1);
-/// GPU 裝置重建重試間隔上限。
-const GPU_RETRY_MAX: Duration = Duration::from_secs(30);
-
 /// 失敗後依指數退避重試的排程（系統匣與 GPU 裝置重建共用；時間由呼叫端傳入，可單元測試）。
 #[derive(Debug, Clone)]
 struct RetryBackoff {
@@ -6025,8 +6006,7 @@ fn step_desktop_widgets_frame(
         worker.refresh_volume();
     }
 
-    let snap = worker.latest_snapshot();
-    let batch = if snap.timestamp_ms != 0 && snap.timestamp_ms != *last_telemetry_ts {
+    let (batch, fresh) = if let Some((snap, fresh)) = worker.take_snapshot(*last_telemetry_ts) {
         *last_telemetry_ts = snap.timestamp_ms;
         if let Some(ref bat) = snap.battery {
             worker.set_power_saver_mode(bat.battery_saver);
@@ -6036,9 +6016,9 @@ fn step_desktop_widgets_frame(
                 || deskkit_desktop::is_remote_session(),
         );
         device_options::settle(widgets, &snap, configs_dir, false);
-        Some(snap)
+        (Some(snap), fresh)
     } else {
-        None
+        (None, deskkit_telemetry::ChannelSet::default())
     };
     // 進階效能批次（每核心／處理序排行／磁碟活動等）僅在有新遙測時讀取；未宣告對應權限者由執行期遮罩
     let performance = batch.as_ref().map(|_| worker.latest_performance_snapshot());
@@ -6379,11 +6359,11 @@ fn step_desktop_widgets_frame(
             continue;
         }
 
-        // 沒有宣告任何頻道的小工具不進沙盒：批次裡沒有它能讀的東西
-        if let (Some(b), Some(p), false) = (
+        // 沒有宣告任何頻道，或兩拍之間只讀了它沒有宣告的頻道（音量、媒體的通知）：不進沙盒
+        if let (Some(b), Some(p), true) = (
             batch.as_ref(),
             performance.as_ref(),
-            w.pkg.manifest.permissions.telemetry.is_empty(),
+            fresh.any_declared(&w.pkg.manifest.permissions.telemetry),
         ) {
             if w.sandbox
                 .on_telemetry_with_performance(b, p)
@@ -7292,30 +7272,10 @@ fn execute_host_actions(
                         continue;
                     }
                     match action_path.trim() {
-                        "media/play-pause" => {
-                            let _ = std::thread::Builder::new()
-                                .name("deskkit-smtc-ctrl".to_string())
-                                .spawn(|| {
-                                    let _ = control_media_playback(MediaControlCommand::PlayPause);
-                                });
-                            needs_telemetry_refresh = true;
-                        }
-                        "media/next" => {
-                            let _ = std::thread::Builder::new()
-                                .name("deskkit-smtc-ctrl".to_string())
-                                .spawn(|| {
-                                    let _ = control_media_playback(MediaControlCommand::Next);
-                                });
-                            needs_telemetry_refresh = true;
-                        }
-                        "media/prev" => {
-                            let _ = std::thread::Builder::new()
-                                .name("deskkit-smtc-ctrl".to_string())
-                                .spawn(|| {
-                                    let _ = control_media_playback(MediaControlCommand::Previous);
-                                });
-                            needs_telemetry_refresh = true;
-                        }
+                        // 播放器真的改變後才重新讀取，而且只讀媒體
+                        "media/play-pause" => send_media_command(MediaControlCommand::PlayPause),
+                        "media/next" => send_media_command(MediaControlCommand::Next),
+                        "media/prev" => send_media_command(MediaControlCommand::Previous),
                         "power/lock" => {
                             let _ = lock_workstation();
                         }
@@ -8950,8 +8910,8 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         (LAUNCHER, true, None, min, 200.0, light, "launcher_items_text150"),
         (LAUNCHER, true, Some(ManagerPreviewList::Edit(1)), min, 260.0, dark, "launcher_edit_text150"),
         (STOCKS, false, None, min, 160.0, light, "stocks_full_text150"),
-        (TIME, false, None, page, 330.0, light, "cities_light"),
-        (TIME, false, None, page, 330.0, dark, "cities_dark"),
+        (TIME, false, Some(ManagerPreviewList::Menu(3)), page, 330.0, light, "cities_move_light"),
+        (TIME, false, Some(ManagerPreviewList::Menu(3)), page, 330.0, dark, "cities_move_dark"),
         (TIME, false, Some(typed("", "")), page, 330.0, light, "cities_add_light"),
         (TIME, false, Some(typed("", "")), page, 330.0, dark, "cities_add_dark"),
         (TIME, false, None, page, 560.0, light, "event_reminder_light"),
@@ -11474,6 +11434,7 @@ fn mount_widget(
         config_values,
         window,
         surface: Some(surface),
+        draw_fault: draw_fault::DrawFault::default(),
         sandbox,
         diff_cache: FrameDiffCache::default(),
         animator,
@@ -12746,9 +12707,15 @@ fn render_dirty_widgets(
     draw_us_out: &mut Vec<u64>,
 ) -> std::result::Result<usize, RenderError> {
     let mut drawn = 0usize;
+    // 裝置遺失：之後的卡片只推進動畫、不再嘗試繪製，等主迴圈重建
+    let mut lost = None;
     let now = Instant::now();
 
     for w in widgets.iter_mut() {
+        if w.draw_fault.retry_due(now) {
+            w.dirty = true;
+            w.diff_cache = FrameDiffCache::default();
+        }
         let step_due = w.animator.step_due(now);
         let rect = w.window.screen_rect();
         // 卡片位置改變（拖移／彈簧滑移）時重新裁切自模糊桌布，玻璃底圖隨卡片即時流動
@@ -12854,6 +12821,9 @@ fn render_dirty_widgets(
         let Some(surface) = w.surface.as_mut() else {
             continue;
         };
+        if lost.is_some() || w.draw_fault.blocks(now) {
+            continue;
+        }
         let draw_started = Instant::now();
         // 懸停、進場等互動動畫每一幀都改變整張卡片，分開畫沒有好處
         let moving = if show_outgoing || w.animator.wants_vsync() {
@@ -12862,7 +12832,14 @@ fn render_dirty_widgets(
             w.animator.moving_nodes()
         };
         surface.set_roaming(w.window.is_dragging() || w.glide.is_some());
-        let prims = surface.draw_frame(gpu, resources, &packet, wallpaper, moving)?;
+        let result = surface.draw_frame(gpu, resources, &packet, wallpaper, moving);
+        let id = &w.instance_key;
+        let Some(prims) = draw_fault::settle(result, &mut w.draw_fault, &mut lost, id, now) else {
+            // 裝置遺失而呼叫端沒有理會時，下一幀再畫一次就會再發現
+            w.dirty = lost.is_some();
+            w.diff_cache = FrameDiffCache::default();
+            continue;
+        };
         // 顏色還沒跟上目前的位置：下一次照樣檢查，停下來時一定會補上
         if surface.is_behind() {
             w.last_paint_origin = None;
@@ -12879,6 +12856,9 @@ fn render_dirty_widgets(
         drawn += usize::from(painted);
     }
 
+    if let Some(lost) = lost {
+        return Err(lost);
+    }
     if drawn > 0 {
         gpu.commit()?;
     }

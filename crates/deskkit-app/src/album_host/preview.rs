@@ -29,7 +29,7 @@ type Case = (
     usize,
 );
 
-const CASES: [Case; 15] = [
+const CASES: [Case; 16] = [
     ("plain", "ok;1;24;0;2024-10-03;0", &[], false, 0),
     ("hover", "ok;1;24;0;2024-10-03;0", &[], true, 1),
     ("paused", "ok;1;24;1;2024-10-03;0", &[], true, 0),
@@ -44,6 +44,7 @@ const CASES: [Case; 15] = [
     ("missing", "missing;0;0;0;;0", &[], false, 0),
     ("denied", "denied;0;0;0;;0", &[], false, 0),
     ("unreadable", "unreadable;0;0;0;;9", &[], false, 0),
+    ("cloud", "cloud;0;0;0;;0", &[], false, 0),
     ("missing-kept", "missing;1;24;0;2024-10-03;0", &[], false, 1),
 ];
 const DATE: &[(&str, &str)] = &[("show_date", "true")];

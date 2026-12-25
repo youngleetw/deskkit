@@ -13,7 +13,7 @@ use deskkit_common::package::{
     finalize_staged_removal, pending_staged_removals, restore_staged_removal,
 };
 use deskkit_common::trust::remove_local_trust;
-use deskkit_desktop::PersistedLayout;
+use deskkit_desktop::{PersistedLayout, RemovedInstances};
 use deskkit_render::UNDO_REMOVAL_WINDOW;
 use deskkit_runtime::sanitize_widget_dir_name;
 
@@ -21,7 +21,8 @@ use deskkit_runtime::sanitize_widget_dir_name;
 const FINALIZE_MARGIN: Duration = Duration::from_secs(2);
 
 /// 從桌面移除的額外實例，設定與資料保留多久。
-const REMOVED_DATA_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+const REMOVED_DATA_RETENTION_DAYS: usize = 7;
 /// 「看過的最晚時間」每前進這麼多才更新一次，不讓每次存檔的內容都不同。
 const LATEST_TIME_STEP_MS: u64 = 60 * 60 * 1_000;
 
@@ -187,6 +188,8 @@ pub fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
 ///
 /// 期限從移除後第一次啟動算起，所以不會少於 7 天：移除當下可能還有情境在使用它，那時記下的時間不能
 /// 作準。沒有紀錄的（舊版移除的、紀錄遺失的）也從這次啟動算起，不會立刻清除。
+///
+/// 除了時鐘經過 7 天，今天之前還要有超過 7 個不同的日子用過 DeskKit：時鐘調快只多算一天，扣掉它仍滿 7 天。
 pub fn sweep_removed_instances(
     in_use: &[String],
     persisted: &mut PersistedLayout,
@@ -203,14 +206,39 @@ pub fn sweep_removed_instances(
     let mut expired = Vec::new();
     for key in unused {
         let since = *removed.since_ms.entry(key.clone()).or_insert(start);
+        let today = now_ms / DAY_MS;
+        let used = removed
+            .days
+            .get(&key)
+            .map_or(0, |days| days.iter().filter(|day| **day != today).count());
         // 系統時間比紀錄還早（被往回調）時算 0
-        if now_ms.saturating_sub(since) >= REMOVED_DATA_RETENTION_MS {
+        if used > REMOVED_DATA_RETENTION_DAYS
+            && now_ms.saturating_sub(since) >= REMOVED_DATA_RETENTION_DAYS as u64 * DAY_MS
+        {
             removed.since_ms.remove(&key);
             purge_instance_data(&key, paths);
             expired.push(key);
         }
     }
+    count_today(removed, now_ms);
     expired
+}
+
+/// 為每個等待清除的實例記下今天；只算開始計算那一天之後的日子。
+fn count_today(removed: &mut RemovedInstances, now_ms: u64) {
+    let today = now_ms / DAY_MS;
+    let RemovedInstances { since_ms, days, .. } = removed;
+    days.retain(|key, _| since_ms.contains_key(key));
+    for (key, since) in since_ms {
+        if today <= *since / DAY_MS {
+            continue;
+        }
+        let seen = days.entry(key.clone()).or_default();
+        // 滿了就不再記：最多多留一天的份，供「今天之前」判斷
+        if !seen.contains(&today) && seen.len() <= REMOVED_DATA_RETENTION_DAYS + 1 {
+            seen.push(today);
+        }
+    }
 }
 
 /// 版面改變時呼叫：回到桌面的實例不再計算保留期限（之後再移除時重新算起），並記下看過的最晚時間。
@@ -221,6 +249,7 @@ pub fn note_enabled_instances(persisted: &mut PersistedLayout, now_ms: u64) {
     if now_ms >= removed.latest_ms.saturating_add(LATEST_TIME_STEP_MS) {
         removed.latest_ms = now_ms;
     }
+    count_today(removed, now_ms);
 }
 
 /// 版面中記有尺寸、外觀或位置的額外實例（不一定有設定檔）。
@@ -405,7 +434,7 @@ mod tests {
         let mut layout = PersistedLayout::default();
         let start = 1_000 * DAY;
         // 移除後第一次啟動沒有紀錄：從現在算起，什麼都不刪
-        for day in [0, 1, 6] {
+        for day in 0..=8 {
             let swept = sweep_removed_instances(&in_use, &mut layout, &paths, start + day * DAY);
             assert_eq!(swept, Vec::<String>::new(), "第 {day} 天");
             assert!(paths.configs_dir.join("com.example.a#3.toml").exists());
@@ -413,10 +442,11 @@ mod tests {
         }
         assert_eq!(layout.removed_instances.since_ms.len(), 2);
         assert_eq!(
-            sweep_removed_instances(&in_use, &mut layout, &paths, start + 7 * DAY),
+            sweep_removed_instances(&in_use, &mut layout, &paths, start + 9 * DAY),
             vec!["com.example.a#3".to_string(), "com.toml.kit#2".to_string()]
         );
         assert!(layout.removed_instances.since_ms.is_empty());
+        assert!(layout.removed_instances.days.is_empty());
         for (name, kept) in [
             ("com.toml.kit#2.toml.corrupt-17", false),
             ("com.example.a.toml", true),
@@ -448,7 +478,43 @@ mod tests {
         assert_eq!(sweep_at(&mut layout, start - 30 * DAY), 0);
         assert_eq!(sweep_at(&mut layout, start + DAY), 0);
         assert!(paths.configs_dir.join("com.example.a#3.toml").exists());
-        assert_eq!(sweep_at(&mut layout, start + 7 * DAY), 3);
+        for day in 2..=8 {
+            assert_eq!(sweep_at(&mut layout, start + day * DAY), 0, "第 {day} 天");
+        }
+        assert_eq!(sweep_at(&mut layout, start + 9 * DAY), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clock_that_jumps_ahead_counts_as_one_day() {
+        // 任何一天時鐘調快後開機一次、再調回來：都不會提早清除
+        for jump_on in 0..=7 {
+            let (root, paths) = sweep_fixture(&format!("ahead{jump_on}"));
+            let start = 1_000 * DAY;
+            let mut layout = PersistedLayout::default();
+            let sweep_at = |layout: &mut PersistedLayout, at: u64| {
+                sweep_removed_instances(&[], layout, &paths, at).len()
+            };
+            for day in 0..=7 {
+                let now = start + day * DAY;
+                assert_eq!(sweep_at(&mut layout, now), 0, "第 {day} 天");
+                if day == jump_on {
+                    for ahead in [8, 8, 8] {
+                        let wrong = now + ahead * DAY;
+                        assert_eq!(sweep_at(&mut layout, wrong), 0, "第 {day} 天調快");
+                        note_enabled_instances(&mut layout, wrong);
+                    }
+                }
+            }
+            assert!(paths.data_root.join("com.example.a#3").exists());
+            let _ = fs::remove_dir_all(&root);
+        }
+        // 太久沒開機：時鐘過了一個月，也要再用滿 7 天
+        let (root, paths) = sweep_fixture("away");
+        let mut layout = PersistedLayout::default();
+        sweep_removed_instances(&[], &mut layout, &paths, DAY);
+        let swept = sweep_removed_instances(&[], &mut layout, &paths, 40 * DAY);
+        assert_eq!(swept, Vec::<String>::new());
         let _ = fs::remove_dir_all(&root);
     }
 

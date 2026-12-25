@@ -18,7 +18,7 @@ mod tests;
 
 use std::cell::Cell;
 
-use deskkit_sdk::time::{HOST_TZ_CONFIG_KEY, config_pairs};
+use deskkit_sdk::time::{HOST_TZ_CONFIG_KEY, HOST_TZ_NEXT_CONFIG_KEY, config_pairs, parse_tz_next};
 use deskkit_sdk::time_text::parse_clock;
 use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FlatNodeKind, FlatUiNode, FrameContext,
@@ -34,11 +34,9 @@ use model::{Book, EVERY_DAY, WEEKEND, WORKDAYS, Zone};
 pub const PACKAGE_ID: &str = "com.deskkit.alarm";
 
 /// 示意畫面的內容（只由管理中心的預覽與版面稽核推送；不保存、不排程）：
-/// 以 `|` 分隔的鬧鐘，後面可接 `@ring=<id>`、`@snooze=<id>`、`@missed=<id>`、`@game=<id>`、`@unanswered=<id>`、
+/// 以 `|` 分隔的鬧鐘，後面可接 `@ring=<id>`、`@snooze=<id>`、`@missed=<id>`、`@asleep=<id>`、`@game=<id>`、`@unanswered=<id>`、
 /// `@edit=<id>`、`@armed=<id>`。
 const PREVIEW_KEY: &str = "alarm_preview_state";
-/// 宿主附加的下一次時差變動。
-const TZ_NEXT_KEY: &str = "host_tz_next";
 const KV_ALARMS: &str = "alarms_v1";
 const KV_STATE: &str = "alarm_state_v1";
 
@@ -147,11 +145,7 @@ impl AlarmWidget {
                     }
                 }
                 HOST_TZ_CONFIG_KEY => zone.offset = value.parse().unwrap_or(zone.offset),
-                TZ_NEXT_KEY => {
-                    zone.next = value
-                        .split_once(';')
-                        .and_then(|(at, after)| Some((at.parse().ok()?, after.parse().ok()?)));
-                }
+                HOST_TZ_NEXT_CONFIG_KEY => zone.next = parse_tz_next(value),
                 NOTIFY_EVENTS_CONFIG_KEY if self.preview.is_none() => {
                     if self.book.apply(&parse_notify_events(value)) {
                         self.replan = true;
@@ -367,6 +361,7 @@ impl AlarmWidget {
                 };
                 match verb {
                     "toggle" => self.edit(id, |a| a.on = !a.on),
+                    "seen" => self.note_seen(Some(id)),
                     "edit" => {
                         self.editing = Some(id);
                         self.note_seen(Some(id));
@@ -491,6 +486,7 @@ impl AlarmWidget {
             }
             "add" | "prompt_add" => Some("新增鬧鐘".to_string()),
             "view_next" => Some("看下一個鬧鐘".to_string()),
+            "seen" => Some("清除標示".to_string()),
             "relabel" => Some("輸入時間與標籤".to_string()),
             "delete" if self.armed.is_some() => Some("再按一次刪除鬧鐘".to_string()),
             "delete" => Some("刪除鬧鐘".to_string()),
@@ -541,8 +537,11 @@ impl Widget for AlarmWidget {
             self.book.snooze(ring, now, self.snooze_minutes);
             self.changed();
         }
-        if self.preview.is_none() && self.book.settle(now) {
-            self.changed();
+        if self.preview.is_none() {
+            let settled = self.book.settle(now);
+            if self.book.explain_misses(before, now) || settled {
+                self.changed();
+            }
         }
         self.show_hint_once();
         dirty |= self.replan || self.unsaved || self.flash.is_some_and(|f| f.until.is_none());

@@ -168,29 +168,29 @@ default = ""
 tier = "internal"
 host_only = true
 
+# 換片與暫停在卡片和右鍵選單上，資料夾在上面的設定裡：管理中心只列出重新整理
 [[actions]]
 id = "next"
 label = "下一張"
-description = "換成下一張照片"
+card_only = true
 menu = true
 
 [[actions]]
 id = "prev"
 label = "上一張"
-description = "回到上一張照片"
+card_only = true
 menu = true
 
 [[actions]]
 id = "toggle"
 label = "暫停／繼續"
-description = "停在目前的照片，或繼續自動換片"
+card_only = true
 menu = true
 
 [[actions]]
 id = "pick"
 label = "選擇資料夾…"
-button_label = "選擇"
-description = "選擇要輪流顯示的照片資料夾"
+card_only = true
 menu = true
 
 [[actions]]

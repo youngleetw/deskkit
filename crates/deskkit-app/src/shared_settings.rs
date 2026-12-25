@@ -58,7 +58,7 @@ pub fn add_to(entry: &mut ManagerWidgetEntry, persisted: &PersistedLayout) {
     entry.manifest.config.push(switch(
         PHONE_LINK,
         "顯示手機電量",
-        "會讀取「手機連結」的一個本機檔案，只取手機名稱與電量。認得中文、英文與日文的手機連結；中文尚未實測。",
+        "會讀取「手機連結」的一個本機檔案，只取手機名稱與電量。中文版還沒有實際確認過，讀不到時就不顯示。",
     ));
     entry.config_values.insert(
         PHONE_LINK.to_string(),

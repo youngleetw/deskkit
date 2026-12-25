@@ -8,6 +8,12 @@
 /// 宿主附加於設定字串的本機時區鍵名。
 pub const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
 
+/// 宿主附加的下一次時差變動（`<UNIX ms>;<之後的分鐘數>`；日光節約），只給能預約通知的小工具。
+pub const HOST_TZ_NEXT_CONFIG_KEY: &str = "host_tz_next";
+/// 系統時間被往前（正）或往回（負）調整的累計毫秒數，自 `DeskKit` 啟動起算；沒有調整過時不附加。
+/// 以時間長度計時的小工具據此移動記著的時間點；睡眠經過的時間不算調整。
+pub const HOST_CLOCK_STEP_CONFIG_KEY: &str = "host_clock_step_ms";
+
 /// 逐行解析 `key = value` 設定字串，回傳去除空白與外層引號後的鍵值對。
 pub fn config_pairs(config: &str) -> impl Iterator<Item = (&str, &str)> {
     config.lines().filter_map(|line| {
@@ -27,6 +33,55 @@ pub fn parse_host_tz(config: &str) -> Option<i32> {
         .last()
         .and_then(|(_, value)| value.parse::<i32>().ok())
         .filter(|minutes| (-12 * 60..=14 * 60).contains(minutes))
+}
+
+/// 解析宿主附加的下一次時差變動（[`HOST_TZ_NEXT_CONFIG_KEY`]）；沒有變動時為 `None`。
+#[must_use]
+pub fn parse_tz_next(value: &str) -> Option<(u64, i32)> {
+    let (at, after) = value.split_once(';')?;
+    Some((at.parse().ok()?, after.parse().ok()?))
+}
+
+/// 自設定字串取出系統時間被調整的累計量（[`HOST_CLOCK_STEP_CONFIG_KEY`]，毫秒）；沒有提供時為 `None`。
+#[must_use]
+pub fn parse_clock_step(config: &str) -> Option<i64> {
+    config_pairs(config)
+        .filter(|(key, _)| *key == HOST_CLOCK_STEP_CONFIG_KEY)
+        .last()
+        .and_then(|(_, value)| value.parse().ok())
+}
+
+/// 本機時區：目前的時差，以及接下來的一次變動（日光節約）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Zone {
+    /// 目前的時差（分鐘）
+    pub offset: i32,
+    /// 下一次變動：(時間 UNIX ms, 之後的時差)
+    pub next: Option<(u64, i32)>,
+}
+
+impl Zone {
+    /// 換成當地時間。
+    #[must_use]
+    pub fn local(&self, unix_ms: u64) -> LocalDateTime {
+        let offset = match self.next {
+            Some((change, after)) if unix_ms >= change => after,
+            _ => self.offset,
+        };
+        LocalDateTime::from_unix_ms(unix_ms, offset)
+    }
+
+    /// 當地第 `day` 天幾點幾分是什麼時候。春季跳過的時刻在變動的那一刻，秋季重複的時刻取第一次。
+    #[must_use]
+    pub fn at(&self, day: i64, hour: u8, minute: u8) -> u64 {
+        let wall = day * 1_440 + i64::from(hour) * 60 + i64::from(minute);
+        let with = |offset: i32| u64::try_from(wall - i64::from(offset)).unwrap_or(0) * 60_000;
+        let before = with(self.offset);
+        match self.next {
+            Some((change, after)) if before >= change => with(after).max(change),
+            _ => before,
+        }
+    }
 }
 
 /// 由 UNIX Epoch 起算的天數換算公曆 `(年, 月, 日)`。
