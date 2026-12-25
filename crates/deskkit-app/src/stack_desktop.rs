@@ -938,7 +938,7 @@ fn switch_stack_member(
     activate_widget(
         w,
         env_.showing(),
-        &state.worker.latest_snapshot(),
+        &state.worker.latest_readings(),
         ctx.configs_dir,
         env_.weather_tx,
     );
@@ -2272,7 +2272,7 @@ fn mount_missing_after_restore(
         state.widgets,
         first_new,
         env_.showing(),
-        &state.worker.latest_snapshot(),
+        &state.worker.latest_readings(),
         ctx.configs_dir,
         env_.weather_tx,
     );
@@ -2474,7 +2474,7 @@ fn mount_stack_member(
     activate_widget(
         &mut w,
         env_.showing(),
-        &state.worker.latest_snapshot(),
+        &state.worker.latest_readings(),
         ctx.configs_dir,
         env_.weather_tx,
     );

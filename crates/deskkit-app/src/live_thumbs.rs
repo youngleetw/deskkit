@@ -38,7 +38,7 @@ use deskkit_render::{
     ManagerThumbnailRequest, OffscreenRenderer, SharedGpuDevice, TileImages, WallpaperBlurCache,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
-use deskkit_telemetry::{TelemetryChannel, TelemetryWorker};
+use deskkit_telemetry::{SECOND_SAMPLE_MS, TelemetryChannel, TelemetryWorker};
 
 use crate::ActiveWidget;
 use crate::sample_previews::{self, REAL_GRACE_MS, Readings, Sample};
@@ -183,6 +183,17 @@ impl LiveFeed {
     }
 }
 
+/// 剛訂閱的頻道最晚多久會有第二筆讀數；行程的第二筆由 [`deskkit_telemetry::TelemetryHub`] 提早讀取，
+/// 最慢在訂閱 `SECOND_SAMPLE_MS` 之後的下一個整秒。
+fn second_sample_after_ms(channel: TelemetryChannel) -> u64 {
+    let interval = channel.default_min_interval_ms();
+    if channel == TelemetryChannel::ProcessTop {
+        interval.min(SECOND_SAMPLE_MS + 1_000)
+    } else {
+        interval
+    }
+}
+
 /// 剛訂閱後的第一筆讀數不可信、要等第二筆的頻道（兩次採集之間的差值）。
 const fn needs_second_sample(channel: TelemetryChannel) -> bool {
     matches!(
@@ -244,7 +255,7 @@ impl ChannelLeases {
                 // 桌面早已在採集：目前的快照就可信（0 是「還沒有任何快照」）
                 1
             } else if needs_second_sample(channel) {
-                now_ms + channel.default_min_interval_ms() + slack
+                now_ms + second_sample_after_ms(channel) + slack
             } else {
                 now_ms
             };
@@ -1546,6 +1557,12 @@ mod tests {
         // 差值類的頻道：第一筆不可信
         assert_eq!(leases.want(&cpu, &[], 10_000), 10_250);
         assert_eq!(leases.want(&cpu, &[], 11_000), 10_250);
+        // 行程排行的第二筆提早讀取：不必等完整的 2 秒間隔
+        let mut leases = ChannelLeases::default();
+        assert_eq!(
+            leases.want(&[TelemetryChannel::ProcessTop], &[], 10_000),
+            11_500
+        );
         let mut leases = ChannelLeases::default();
         assert_eq!(
             leases.want(&[TelemetryChannel::MemorySummary], &[], 10_000),
