@@ -18726,6 +18726,14 @@ label = "重新整理"
                 include_str!("../../../widgets/widget-power/manifest.toml"),
             ),
             (
+                "sticky",
+                include_str!("../../../widgets/widget-sticky/manifest.toml"),
+            ),
+            (
+                "controls",
+                include_str!("../../../widgets/widget-controls/manifest.toml"),
+            ),
+            (
                 "stocks",
                 include_str!("../../../widgets/widget-stocks/manifest.toml"),
             ),

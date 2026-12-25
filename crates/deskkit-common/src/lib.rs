@@ -117,6 +117,7 @@ pub mod host_options;
 pub mod ai_providers;
 
 /// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
+pub mod poster_tile;
 pub mod tile_icon;
 
 /// Quiet Glass 共享設計系統常數、同心圓角幾何公式與硬體裝置名稱清洗工具。

@@ -23,6 +23,7 @@ host_actions = ["launcher.open"]
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 60000
+local_time = true
 
 [[config]]
 key = "display_style"
@@ -41,6 +42,65 @@ picture = "icon:app_grid"
 value = "list"
 label = "清單"
 picture = "icon:checklist"
+
+[[config.options]]
+value = "folder"
+label = "資料夾"
+picture = "launcher_folder"
+
+[[config.options]]
+value = "posters"
+label = "海報"
+picture = "launcher_posters"
+
+[[config]]
+key = "folder_name"
+label = "資料夾名稱"
+type = "text"
+default = ""
+description = "空白時顯示「常用項目」"
+visible_when = { key = "display_style", equals = "folder" }
+
+[[config]]
+key = "poster_folder"
+label = "海報資料夾"
+type = "text"
+default = ""
+presentation = "folder"
+host_only = true
+description = "與項目同名的圖片就會變成海報，只在這台電腦上讀取"
+visible_when = { key = "display_style", equals = "posters" }
+
+# 宿主記下使用者替各項目挑的圖片
+[[config]]
+key = "posters"
+label = "挑選的海報"
+type = "text"
+default = ""
+tier = "internal"
+host_only = true
+
+[[actions]]
+id = "poster_edit"
+label = "更換海報圖片…"
+card_only = true
+menu = true
+visible_when = { key = "display_style", equals = "posters" }
+
+[[actions]]
+id = "page_next"
+label = "下一頁"
+card_only = true
+menu = true
+visible_when = { key = "display_style", equals = "posters" }
+
+[[actions]]
+id = "poster_reload"
+label = "重新讀取海報"
+button_label = "重新讀取"
+description = "放了新圖片之後按一下"
+menu = true
+visible_when = { key = "display_style", equals = "posters" }
 
 [[config]]
 key = "group_by_kind"

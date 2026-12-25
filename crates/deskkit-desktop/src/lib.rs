@@ -22,6 +22,7 @@ pub mod layout_store;
 pub mod monitors;
 pub mod occlusion;
 pub(crate) mod popup_menu;
+pub mod quick_controls;
 pub mod runtime_loop;
 pub mod scene_store;
 pub mod single_instance;

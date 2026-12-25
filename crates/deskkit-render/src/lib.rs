@@ -21,6 +21,7 @@ pub mod layout;
 pub mod manager_center;
 mod option_art;
 pub mod painter;
+pub mod panel;
 pub mod photo;
 pub mod photo_decode;
 pub mod photo_exif;

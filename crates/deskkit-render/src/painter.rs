@@ -74,6 +74,7 @@ mod control_paint;
 mod ink_looks;
 mod motion;
 mod photo_paint;
+mod poster_paint;
 mod repaint;
 mod text_layer;
 mod tile_paint;
@@ -1592,6 +1593,18 @@ fn card_palette(
     let average = wallpaper
         .zip(src_rect.as_ref())
         .and_then(|(wp, src)| wp.average_behind(src));
+    // 便條紙蓋住整張卡片：深色字，不看桌布。全透明玻璃與高對比沒有紙
+    if !toned.high_contrast && tone.clear_factor() < 0.5 && crate::panel::has_paper(&packet.nodes) {
+        let dark_theme = !toned.has_dark_ink();
+        return CardLook {
+            palette: ThemePalette::on_paper(dark_theme).apply_sonoma_fade(packet.sonoma_fade),
+            blur: 1.0 - tone.clear_factor(),
+            ink: None,
+            toned,
+            average,
+            src_rect,
+        };
+    }
     let ink = glass::card_ink(&toned, tone, average, held);
     let palette = ink.map_or(toned, |dark| {
         let choice = glass::Choice {
@@ -1948,6 +1961,7 @@ unsafe fn draw_part(
                     return Err(e);
                 }
             }
+            let accents = crate::panel::accent_areas(primitives);
             let only_air = std::cell::Cell::new(false);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
                 for (at, primitive) in primitives.iter().enumerate() {
@@ -1969,6 +1983,18 @@ unsafe fn draw_part(
                         resources.ink = Some(inks[usize::from(*dark)].clone());
                     }
                     let mut palette = own.map_or(palette, |(palette, _)| *palette);
+                    if !accents.is_empty()
+                        && matches!(
+                            primitive.kind,
+                            PrimitiveKind::Text { .. } | PrimitiveKind::Image { .. }
+                        )
+                        && crate::panel::is_on(&accents, primitive)
+                    {
+                        palette = palette.on_accent();
+                        if let Some(inks) = &resources.inks {
+                            resources.ink = Some(inks[0].clone());
+                        }
+                    }
                     if let Some(scene) = &photo_scene {
                         let y = scene.luma_behind(photos, primitive).unwrap_or(0.5);
                         match &primitive.kind {
@@ -2183,6 +2209,19 @@ unsafe fn draw_primitive(
             };
             // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
             return unsafe { tile_paint::draw_tile(ctx, gpu, resources, palette, &draw) };
+        }
+        if let Some(poster) = deskkit_common::poster_tile::PosterTile::parse(icon) {
+            let (hover, press) = button_visual_state(button_states, action_id);
+            let draw = poster_paint::PosterDraw {
+                primitive,
+                poster: &poster,
+                label,
+                hover,
+                press,
+                image: tile_images.and_then(|images| images.get(action_id)),
+            };
+            // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+            return unsafe { poster_paint::draw_poster(ctx, gpu, resources, palette, &draw) };
         }
     }
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
@@ -2966,6 +3005,9 @@ unsafe fn draw_primitive(
                     radiusX: *corner_radius,
                     radiusY: *corner_radius,
                 };
+                if let Some(panel) = crate::panel::PanelAsset::parse(asset_id) {
+                    return draw_panel(ctx, gpu, resources, &rect, panel.look(palette));
+                }
                 let (asset_id, _) = crate::layout::split_asset_size(asset_id);
                 if let Some(rest) = asset_id.strip_prefix("icon:") {
                     // `icon:<名稱>[:<色調>][:plain]`：預設畫在淡色圓角色塊上（像 App 圖示）；
@@ -3152,6 +3194,71 @@ unsafe fn draw_plate(
                 radiusY: (rect.radiusY - 0.5).max(0.0),
             };
             ctx.DrawRoundedRectangle(&raw const inner, &make_brush(ctx, border)?, 1.0, None);
+        }
+    }
+    Ok(())
+}
+
+/// 色底：與卡片相同的連續曲率圓角，細邊畫在範圍內。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_panel(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    rect: &D2D1_ROUNDED_RECT,
+    look: crate::panel::PanelLook,
+) -> Result<(), RenderError> {
+    // SAFETY: 由呼叫端保證位於繪製區間內；幾何與筆刷由同一個工廠與 ctx 建立。
+    unsafe {
+        let side = (rect.rect.right - rect.rect.left).min(rect.rect.bottom - rect.rect.top);
+        if let Some(fill) = look.fill {
+            let brush = make_brush(ctx, fill)?;
+            // 圓點與膠囊要是真正的半圓；連續曲率的圓角會變成圓角方形
+            if rect.radiusX * 2.0 >= side - 0.1 {
+                ctx.FillRoundedRectangle(rect, &brush);
+            } else {
+                let shape = resources.squircle(&gpu.d2d_factory, rect.rect, rect.radiusX)?;
+                ctx.FillGeometry(&shape, &brush, None);
+            }
+        }
+        if let Some(mark) = look.mark {
+            // 全透明玻璃：紙不見了，只在左緣留一小條顏色
+            let top = rect.rect.top + (rect.radiusX * 0.75).max(14.0);
+            let strip = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.rect.left + 5.0,
+                    top,
+                    right: rect.rect.left + 8.0,
+                    bottom: top + 24.0,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            ctx.FillRoundedRectangle(&raw const strip, &make_brush(ctx, mark)?);
+        }
+        if let Some((color, width)) = look.line {
+            let half = width * 0.5;
+            let inner = D2D_RECT_F {
+                left: rect.rect.left + half,
+                top: rect.rect.top + half,
+                right: rect.rect.right - half,
+                bottom: rect.rect.bottom - half,
+            };
+            let radius = (rect.radiusX - half).max(0.0);
+            let brush = make_brush(ctx, color)?;
+            if rect.radiusX * 2.0 >= side - 0.1 {
+                let round = D2D1_ROUNDED_RECT {
+                    rect: inner,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                ctx.DrawRoundedRectangle(&raw const round, &brush, width, None);
+            } else {
+                let shape = resources.squircle(&gpu.d2d_factory, inner, radius)?;
+                ctx.DrawGeometry(&shape, &brush, width, None);
+            }
         }
     }
     Ok(())

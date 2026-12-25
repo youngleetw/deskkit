@@ -164,9 +164,41 @@ pub(crate) struct ThemePalette {
     pub place: Option<AccentPlace>,
     /// 小圓鈕等浮起元件底下的影子顏色（不透明度由各元件決定）
     pub shade: ColorRgba,
+    /// 卡片是一張便條紙：淡色紙配深色字；深色主題的紙稍深（`Some(true)`）
+    pub paper: Option<bool>,
 }
 
 impl ThemePalette {
+    /// 強調色的底上面的文字與圖示：白色；高對比的強調色很亮時改用黑色。
+    pub(crate) fn on_accent(self) -> Self {
+        let accent = self.accent;
+        let bright = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b > 0.62;
+        let v = if bright { 0.0 } else { 1.0 };
+        let ink = |a: f32| ColorRgba::new(v, v, v, if self.high_contrast { 1.0 } else { a });
+        Self {
+            text_primary: ink(1.0),
+            text_secondary: ink(0.92),
+            text_tertiary: ink(0.80),
+            place: None,
+            ..self
+        }
+    }
+
+    /// 便條紙上的配色：不管主題，一律是深色字；次要文字比一般淺色卡片濃，在有顏色的紙上才看得清楚。
+    pub(crate) fn on_paper(dark_theme: bool) -> Self {
+        let light = Self::for_mode(ThemeMode::Light);
+        Self {
+            text_secondary: ColorRgba::new(0.16, 0.15, 0.18, 0.84),
+            text_tertiary: ColorRgba::new(0.18, 0.17, 0.20, 0.72),
+            button_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.07),
+            button_hover_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.13),
+            button_pressed_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.20),
+            separator: ColorRgba::new(0.0, 0.0, 0.0, 0.12),
+            paper: Some(dark_theme),
+            ..light
+        }
+    }
+
     /// 依主題模式回傳預設調色盤。
     #[must_use]
     pub(crate) const fn for_mode(mode: ThemeMode) -> Self {
@@ -214,6 +246,7 @@ impl ThemePalette {
                 status: None,
                 place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                paper: None,
             },
             ThemeMode::Dark => Self {
                 // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
@@ -251,6 +284,7 @@ impl ThemePalette {
                 status: None,
                 place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                paper: None,
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -288,6 +322,7 @@ impl ThemePalette {
                     status: None,
                     place: None,
                     shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                    paper: None,
                 }
             }
             // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
@@ -340,6 +375,7 @@ impl ThemePalette {
             status: None,
             place: None,
             shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            paper: None,
         }
     }
 

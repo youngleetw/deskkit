@@ -323,6 +323,15 @@ fn read_dword(key: &str, name: &str) -> Option<u32> {
     (status == ERROR_SUCCESS).then_some(value)
 }
 
+/// Steam 的安裝資料夾（Steam 自己寫在使用者登錄檔裡）；沒有安裝時為 `None`。
+#[must_use]
+pub fn steam_folder() -> Option<std::path::PathBuf> {
+    let text = read_text(r"Software\Valve\Steam", "SteamPath", RRF_RT_REG_SZ)?;
+    let text = text.trim_end_matches('\0').replace('/', "\\");
+    let path = std::path::PathBuf::from(text);
+    path.is_absolute().then_some(path)
+}
+
 /// 讀取字串或多重字串（保留其中的 NUL）；超過 2 KiB 的視為讀不到。
 fn read_text(key: &str, name: &str, kind: REG_ROUTINE_FLAGS) -> Option<String> {
     let mut buffer = [0u16; 1024];

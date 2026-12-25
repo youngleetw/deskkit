@@ -192,9 +192,10 @@ fn mark(p: &DrawPrimitive, [left, top, right, bottom]: Box4) -> Option<Box4> {
     }
 }
 
-/// 整塊可以點的範圍（`:cover`）。
+/// 整塊可以點的範圍（`:cover`）與鋪在內容後面的色底：不參與選字色。
 fn is_cover(p: &DrawPrimitive) -> bool {
-    matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+    matches!(&p.kind, PrimitiveKind::Image { asset_id, .. } if asset_id.starts_with("panel:"))
+        || matches!(&p.kind, PrimitiveKind::Button { icon, .. }
         if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
 }
 

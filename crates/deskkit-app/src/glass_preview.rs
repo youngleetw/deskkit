@@ -191,6 +191,48 @@ const CARDS: [Placed; 26] = [
     ),
 ];
 
+/// 要輸出的一張卡片。
+struct Shot {
+    id: String,
+    config: Vec<(String, String)>,
+    size: WidgetSize,
+    at: (f32, f32),
+}
+
+/// 輸出資料夾裡的 `cards.txt`：改為只畫這些卡片，每行 `套件|欄x列|x|y|鍵=值,鍵=值`（值裡的 `|` 與 `,` 寫成 `¦` 與 `；`）；第一行可以是
+/// `glass|透明度,透明度`。沒有這個檔案時畫 [`CARDS`] 的全部透明度。
+fn listed(dir: &Path) -> Option<(Vec<Shot>, Vec<u8>)> {
+    let text = fs::read_to_string(dir.join("cards.txt")).ok()?;
+    let mut levels = vec![0, 100];
+    let mut shots = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.trim().split('|').collect();
+        match fields[..] {
+            ["glass", list] => {
+                levels = list.split(',').filter_map(|v| v.parse().ok()).collect();
+            }
+            [id, size, x, y, config] => {
+                let size = WidgetSize::ALL.into_iter().find(|s| {
+                    let (cols, rows) = s.grid_span();
+                    size == format!("{cols}x{rows}")
+                })?;
+                shots.push(Shot {
+                    id: id.to_string(),
+                    config: config
+                        .split(',')
+                        .filter_map(|pair| pair.split_once('='))
+                        .map(|(k, v)| (k.to_string(), v.replace('¦', "|").replace('；', ",")))
+                        .collect(),
+                    size,
+                    at: (x.parse().ok()?, y.parse().ok()?),
+                });
+            }
+            _ => {}
+        }
+    }
+    Some((shots, levels))
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn run(
     opts: &CliOptions,
@@ -217,15 +259,39 @@ pub fn run(
     )?;
     let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
     let mut index = String::new();
-    for (n, (id, config, size, (x, y))) in CARDS.iter().enumerate() {
+    let listed = listed(dir);
+    // 自訂清單只要畫面：不量對比，也不畫染色主題
+    let only_pictures = listed.is_some();
+    let (shots, levels) = listed.unwrap_or_else(|| {
+        let owned = |(id, config, size, at): &Placed| Shot {
+            id: (*id).to_string(),
+            config: config
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            size: *size,
+            at: *at,
+        };
+        (
+            CARDS.iter().map(owned).collect(),
+            vec![0, 7, 13, 20, 40, 60, 70, 80, 100],
+        )
+    });
+    for (n, shot) in shots.iter().enumerate() {
+        let Shot {
+            id,
+            config,
+            size,
+            at: (x, y),
+        } = shot;
         let Some(pkg) = registry.get(id) else {
             println!("[GLASS] 沒有 {id}，略過");
             continue;
         };
         let (mut sandbox, mut values): (_, BTreeMap<String, String>) =
             crate::load_preview_sandbox(&host, pkg, &defaults)?;
-        for (key, value) in *config {
-            values.insert((*key).to_string(), (*value).to_string());
+        for (key, value) in config {
+            values.insert(key.clone(), value.clone());
         }
         sandbox.on_config_changed(&crate::serialize_config_kv(&values))?;
         // 鬧鐘用稽核的狀態，預設是「七個鬧鐘」：有開有關，重複的日子各不相同
@@ -247,8 +313,19 @@ pub fn run(
                 false,
             );
         }
+        // 啟動器的真實圖示由宿主畫，與桌面上相同
+        let tile_images = (id == deskkit_common::launcher::LAUNCHER_WIDGET_ID).then(|| {
+            std::sync::Arc::new(crate::launcher_host::load_images(
+                &crate::launcher_host::configured_items(&values),
+                crate::launcher_posters::PosterSource::of(&values).as_ref(),
+                &deskkit_desktop::LaunchPolicy::default(),
+            ))
+        });
         let (width_dip, height_dip) = size.dip_dimensions();
         for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            if only_pictures && theme == ThemeMode::Tinted {
+                continue;
+            }
             let (nodes, _) = sandbox.on_render(ComponentFrameContext {
                 size: *size,
                 width_dip,
@@ -258,7 +335,7 @@ pub fn run(
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
-            for glass_pct in [0, 7, 13, 20, 40, 60, 70, 80, 100] {
+            for &glass_pct in &levels {
                 #[allow(clippy::cast_possible_truncation)]
                 let at = |v: f32| (v * SCALE).round() as i32;
                 let packet = RenderPacket {
@@ -281,15 +358,13 @@ pub fn run(
                         ..WidgetToneConfig::default()
                     },
                     font_family: None,
-                    tile_images: None,
+                    tile_images: tile_images.clone(),
                     photos: None,
                     card_hover: 0.0,
                 };
                 let name = format!("{n}_{}_{glass_pct}", crate::preview_theme_tag(theme));
                 let full = offscreen.render_to_frame(&gpu, &packet, Some(&blur))?;
-                let bare = offscreen.render_without_content(&gpu, &packet, Some(&blur))?;
                 fs::write(dir.join(format!("{name}.full")), &full.bgra_pixels)?;
-                fs::write(dir.join(format!("{name}.bare")), &bare.bgra_pixels)?;
                 let _ = writeln!(
                     index,
                     "C|{name}|{}|{}|{}|{}|{}",
@@ -299,6 +374,11 @@ pub fn run(
                     at(*y) - at(CARD_SHADOW_OUTSET_DIP),
                     id
                 );
+                if only_pictures {
+                    continue;
+                }
+                let bare = offscreen.render_without_content(&gpu, &packet, Some(&blur))?;
+                fs::write(dir.join(format!("{name}.bare")), &bare.bgra_pixels)?;
                 for (text, rect, ink) in offscreen.text_inks(&gpu, &packet, Some(&blur))? {
                     let _ = writeln!(
                         index,

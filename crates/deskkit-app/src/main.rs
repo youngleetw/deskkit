@@ -22,6 +22,7 @@ mod card_bench;
 mod card_check;
 mod card_dialogs;
 mod card_menu;
+mod controls_host;
 mod crash_recovery;
 mod desktop_toast;
 mod device_options;
@@ -34,6 +35,7 @@ mod gpu_recovery;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
+mod launcher_posters;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
@@ -3679,6 +3681,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             if std::mem::take(&mut perf_hide_pending) {
                 commands.push(TrayCommand::ToggleHideAll);
             }
+            if commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    TrayCommand::SystemSettingsChanged
+                        | TrayCommand::DisplayTopologyChanged
+                        | TrayCommand::PowerResumed
+                )
+            }) {
+                controls_host::refresh();
+            }
             for cmd in commands {
                 match cmd {
                     TrayCommand::OpenManager => {
@@ -6404,6 +6416,7 @@ fn step_desktop_widgets_frame(
         worker.trigger_refresh();
     }
     album_host::step(widgets, configs_dir, paint_resources);
+    controls_host::step(widgets);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -7270,6 +7283,7 @@ fn execute_host_actions(
                         || card_dialogs::handle_prompt(widget, action_path)
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
+                        || controls_host::handle(widget, action_path)
                     {
                         continue;
                     }

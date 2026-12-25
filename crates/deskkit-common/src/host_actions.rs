@@ -71,6 +71,11 @@ pub const PERM_CARD_PROMPT: &str = "card.prompt";
 /// 權限名稱：切換自己卡片上的照片，並開啟資料夾選擇視窗（小工具拿不到路徑與照片內容）。
 pub const PERM_ALBUM_CONTROL: &str = "album.control";
 
+/// 權限名稱：切換這台電腦的 Wi-Fi、藍牙與 HDR、調整內建螢幕亮度，並開啟對應的 Windows 設定頁。
+///
+/// 三個動詞都只接受使用者實際點擊；要切換的狀態寫在動作裡（`controls/switch?wifi=off`）。
+pub const PERM_SYSTEM_CONTROLS: &str = "system.controls";
+
 /// `card/prompt` 的動詞。
 const CARD_PROMPT_VERB: &str = "card/prompt";
 /// 輸入框預填文字的長度上限（字元）。
@@ -273,7 +278,13 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     HostActionPermission {
         name: PERM_LAUNCHER_OPEN,
         description_zh: "開啟你在此小工具設定中釘選的 App、資料夾與網址（只能開啟你自己填入的項目）",
-        verbs: &["launcher/open", "launcher/add", "launcher/more"],
+        verbs: &[
+            "launcher/open",
+            "launcher/add",
+            "launcher/more",
+            "launcher/poster",
+            "launcher/reload-posters",
+        ],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -303,6 +314,16 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
             "album/toggle",
             "album/pick-folder",
             "album/rescan",
+        ],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_SYSTEM_CONTROLS,
+        description_zh: "在你按下時切換 Wi-Fi、藍牙與 HDR，調整內建螢幕亮度，並開啟對應的 Windows 設定頁",
+        verbs: &[
+            "controls/switch",
+            "controls/brightness",
+            "controls/settings",
         ],
         requires_clipboard_write: false,
     },
@@ -803,6 +824,11 @@ preferred_interval_ms = 1000
             "launcher/open?slot=1",
             "launcher/add",
             "launcher/more",
+            "launcher/poster?slot=1",
+            "launcher/reload-posters",
+            "controls/switch?wifi=off",
+            "controls/brightness?40",
+            "controls/settings?colors",
             "card/prompt?action=label",
             "disk/open?C",
             "calendar/open?https://example.com/",

@@ -1353,7 +1353,7 @@ mod tests {
             assert_eq!(variant.package_id, package_id, "{legacy_id}");
         }
         // 除了這幾個沒有舊套件的新模式，每個模式恰好有一個來源
-        let new_modes = ["alarm", "timer", "stopwatch", "album"];
+        let new_modes = ["alarm", "timer", "stopwatch", "album", "sticky", "controls"];
         let modes: BTreeSet<&str> = LEGACY_MIGRATION_MAP.iter().map(|l| l.mode).collect();
         assert_eq!(modes.len(), expected.len());
         assert!(new_modes.iter().all(|mode| !modes.contains(mode)));

@@ -21,6 +21,8 @@ use deskkit_render::{
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget};
 
+use crate::thumbnails::DEMO_NOW_MS;
+
 /// 示意項目（依序填入 `item_1` …）。
 const DEMO_ITEMS: [&str; 12] = [
     "GitHub | https://github.com",
@@ -41,7 +43,8 @@ const DEMO_ITEMS: [&str; 12] = [
 #[must_use]
 pub fn demo_config(base: &BTreeMap<String, String>, count: usize) -> BTreeMap<String, String> {
     let mut config = base.clone();
-    for (index, item) in DEMO_ITEMS.iter().take(count).enumerate() {
+    // 超過示意項目的數量時重複使用
+    for (index, item) in DEMO_ITEMS.iter().cycle().take(count).enumerate() {
         config.insert(item_key(index + 1), (*item).to_string());
     }
     config
@@ -56,10 +59,50 @@ pub fn audit_styles(
     if widget_id != LAUNCHER_WIDGET_ID {
         return Vec::new();
     }
-    vec![
+    let mut styles = vec![
         ("示意項目 12 個".to_string(), demo_config(base, 12)),
         ("示意項目 5 個".to_string(), demo_config(base, 5)),
-    ]
+    ];
+    // 資料夾：收合與展開，項目很少與放滿
+    for (count, name) in [(1, "1 個"), (5, "5 個"), (12, "12 個"), (32, "32 個")] {
+        for open in [false, true] {
+            let mut config = demo_config(base, count);
+            config.insert("display_style".to_string(), "folder".to_string());
+            config.insert("folder_preview_open".to_string(), open.to_string());
+            config.insert(
+                "recent_preview_state".to_string(),
+                format!("2@{DEMO_NOW_MS},1@{DEMO_NOW_MS},5@{DEMO_NOW_MS}"),
+            );
+            let state = if open { "展開" } else { "收合" };
+            styles.push((format!("資料夾 {name} {state}"), config));
+        }
+    }
+    // 海報：有沒有開啟紀錄、放滿，以及選圖片的畫面
+    for (count, recent, edit) in [
+        (1, false, false),
+        (3, true, false),
+        (12, false, false),
+        (12, true, false),
+        (32, true, false),
+        (12, false, true),
+    ] {
+        let mut config = demo_config(base, count);
+        config.insert("display_style".to_string(), "posters".to_string());
+        config.insert("poster_preview_edit".to_string(), edit.to_string());
+        if recent {
+            config.insert(
+                "recent_preview_state".to_string(),
+                format!("2@{DEMO_NOW_MS},1@{DEMO_NOW_MS}"),
+            );
+        }
+        let state = match (edit, recent) {
+            (true, _) => "選圖片",
+            (_, true) => "有開啟紀錄",
+            _ => "沒有開啟紀錄",
+        };
+        styles.push((format!("海報 {count} 個 {state}"), config));
+    }
+    styles
 }
 
 /// 預覽輸出所需的繪製資源。
@@ -220,6 +263,6 @@ mod tests {
         let config = demo_config(&BTreeMap::new(), 5);
         assert_eq!(config.len(), 5);
         assert_eq!(audit_styles("com.deskkit.clock", &config).len(), 0);
-        assert_eq!(audit_styles(LAUNCHER_WIDGET_ID, &config).len(), 2);
+        assert_eq!(audit_styles(LAUNCHER_WIDGET_ID, &config).len(), 16);
     }
 }
