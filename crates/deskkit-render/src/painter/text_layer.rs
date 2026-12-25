@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::PaintResourceCache;
+use super::{PLACE_NUDGE, PaintResourceCache};
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::glass::{ShadowLayer, TextShadow};
@@ -213,8 +213,9 @@ pub(super) unsafe fn draw(
         ctx.GetDpi(&raw mut dpi, &raw mut dpi_y);
         let scale = dpi / 96.0;
         // 位圖對齊目標的像素格，貼回去時一個像素對一個像素，文字與直接繪製一樣銳利
-        let left = (transform.M31 * scale).floor() / scale;
-        let top = (transform.M32 * scale).floor() / scale;
+        // 位移換算成 DIP 有誤差：差一點點就到整數像素時算作那個像素，每次更新才切在同一處
+        let whole = |dip: f32| dip.mul_add(scale, PLACE_NUDGE).floor() / scale;
+        let (left, top) = (whole(transform.M31), whole(transform.M32));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let px = |dip: f32| ((dip * scale).ceil() + 1.0).clamp(1.0, 8192.0) as u32;
         let size = (px(width * transform.M11), px(height * transform.M22));
@@ -284,6 +285,12 @@ pub(super) unsafe fn draw(
             right: width,
             bottom: height,
         });
+        let card = D2D_RECT_F {
+            left: card.left + PLACE_NUDGE,
+            top: card.top + PLACE_NUDGE,
+            right: card.right + PLACE_NUDGE,
+            bottom: card.bottom + PLACE_NUDGE,
+        };
         ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
         ctx.SetTransform(&Matrix3x2::translation(left, top));
         let cast: Result<(), RenderError> = (|| {

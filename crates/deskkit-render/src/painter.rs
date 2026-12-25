@@ -3733,6 +3733,11 @@ fn text_job<'a>(
     (icon, job)
 }
 
+/// 每次更新時系統給的繪圖位置都不同（表面在共用材質裡的位移），換算成 DIP 有浮點誤差；
+/// 文字基線剛好落在兩個像素正中間時，會隨位移的誤差與奇偶忽上忽下跳一個像素。
+/// 先往同一邊偏一點點（DIP，遠小於一個像素、也看不出來），每一次就都取到同一個像素。
+const PLACE_NUDGE: f32 = 1.0 / 256.0;
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_text(
     ctx: &ID2D1DeviceContext,
@@ -3888,8 +3893,8 @@ unsafe fn draw_text_job(
         }
         ctx.DrawTextLayout(
             Vector2 {
-                X: rect.left,
-                Y: rect.top,
+                X: rect.left + PLACE_NUDGE,
+                Y: rect.top + PLACE_NUDGE,
             },
             &layout,
             &brush,
