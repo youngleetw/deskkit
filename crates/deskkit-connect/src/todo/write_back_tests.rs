@@ -687,12 +687,13 @@ fn a_press_runs_one_round_and_reports_the_result() {
 /// 刪除待辦小工具的資料：還沒存回的修改一起刪除、不再送出，登入保留。
 #[test]
 fn discarded_edits_are_never_sent() {
+    use crate::accounts::discard_unsaved_todo_edits;
     let desk = desk("discard");
     let service = Service::google();
     let pause = |paused| crate::accounts::pause_todo_edits(WIDGET, &desk.dir, paused);
     // 還可以復原的期間不送；復原後照常送出
     pause(true);
-    desk.put(fields("買豆腐", None));
+    desk.put(fields("買豆腐", Some("20261225")));
     desk.send(&service);
     assert!(service.with(|s| s.seen.is_empty()) && desk.outbox.unsaved() == 1);
     pause(false);
@@ -703,15 +704,66 @@ fn discarded_edits_are_never_sent() {
     let desk = super::tests::desk("discard2");
     crate::accounts::pause_todo_edits(WIDGET, &desk.dir, true);
     desk.put(fields("買豆漿", None));
-    crate::accounts::discard_unsaved_todo_edits(WIDGET, &desk.dir);
+    assert_eq!(discard_unsaved_todo_edits(WIDGET, &desk.dir), Ok(()));
     assert!(!desk.file().exists());
     desk.send(&service);
     assert!(service.with(|s| s.seen.is_empty()));
     assert!(secret_store::load(&desk.dir, &GOOGLE.secret_name(WIDGET).unwrap()).is_some());
     // 之後重新加入小工具，新的修改照常送出
-    desk.put(fields("買米", None));
+    desk.put(fields("買米", Some("20261225")));
     desk.send(&service);
     assert_eq!(service.patches(), [json!({ "title": "買米" })]);
+}
+
+/// 檔案或備份被鎖住時刪除會回報失敗：修改都在、維持暫停，放開後再試就成功。
+#[test]
+fn a_locked_file_keeps_the_package_paused() {
+    use crate::accounts::discard_unsaved_todo_edits as discard;
+    let service = Service::google();
+    let desk = desk("locked-discard");
+    desk.put(fields("買豆漿", None));
+    let backup = desk.dir.join("backups/b1/secrets");
+    std::fs::create_dir_all(&backup).unwrap();
+    let backup = backup.join(desk.file().file_name().unwrap());
+    for path in [desk.file(), backup.clone()] {
+        std::fs::write(&backup, "x").unwrap();
+        let held = secret_store::tests::lock(&path);
+        assert!(discard(WIDGET, &desk.dir).is_err(), "{path:?}");
+        drop(held);
+        assert!(path.exists() && desk.outbox.unsaved() == 1);
+        assert!(crate::accounts::has_unsaved_todo_edits(WIDGET, &desk.dir));
+        desk.send(&service);
+        assert!(service.with(|s| s.seen.is_empty()));
+    }
+    assert_eq!(discard(WIDGET, &desk.dir), Ok(()));
+    assert!(!desk.file().exists() && !backup.exists());
+    assert!(!crate::accounts::has_unsaved_todo_edits(WIDGET, &desk.dir));
+}
+
+/// 有沒有未存的修改：存好後沒有；重新啟動後、檔案鎖住或損毀時都算有，查詢不會更動檔案。
+#[test]
+fn unsaved_edits_are_reported_even_when_unreadable() {
+    let desk = desk("has-unsaved");
+    let has = || crate::accounts::has_unsaved_todo_edits(WIDGET, &desk.dir);
+    assert!(!has());
+    desk.put(fields("買豆漿", None));
+    assert!(has());
+    outbox::restart(&desk.dir);
+    let held = secret_store::tests::lock(&desk.file());
+    assert!(has());
+    drop(held);
+    assert!(has() && desk.outbox.unsaved() == 1);
+    desk.send(&Service::google());
+    assert!(!has());
+
+    outbox::restart(&desk.dir);
+    std::fs::write(desk.file(), "damaged").unwrap();
+    assert!(has());
+    assert_eq!(std::fs::read(desk.file()).unwrap(), b"damaged");
+    assert!(!crate::accounts::has_unsaved_todo_edits(
+        "com.example.other",
+        &desk.dir
+    ));
 }
 
 #[test]

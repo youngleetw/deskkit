@@ -493,6 +493,38 @@ impl Outbox {
         dropped
     }
 
+    /// 刪除全部的修改，包括整併備份裡的副本。
+    ///
+    /// # Errors
+    /// 有檔案刪不掉：修改都還在，可以再試一次。
+    pub(super) fn discard(&self) -> Result<(), String> {
+        let _writing = lock(&WRITING);
+        secret_store::delete(&self.data_dir, &self.name).and(
+            crate::credential_files::forget_everywhere(
+                &self.data_dir,
+                self.prefix,
+                &self.widget_id,
+            ),
+        )?;
+        self.with(|slot| {
+            slot.loaded = true;
+            // 已經在路上的一筆，結果不再記回來
+            slot.epoch += 1;
+            slot.edits.clear();
+        });
+        Ok(())
+    }
+
+    /// 是否有還沒存回帳號的修改；檔案讀不到、解不開或刪不掉時也算有。
+    pub(super) fn has_unsaved(&self) -> bool {
+        let file = self
+            .data_dir
+            .join(crate::credential_files::SECRETS_DIR)
+            .join(format!("{}.bin", self.name));
+        // 全部存好時檔案就會刪除
+        self.unsaved() > 0 || file.try_exists().unwrap_or(true)
+    }
+
     /// 還沒存回帳號的項目數。
     pub(super) fn unsaved(&self) -> usize {
         self.with(|slot| unsaved(&slot.edits))

@@ -910,23 +910,40 @@ fn linked_outbox(widget_id: &str, provider: Provider, data_dir: &Path) -> Option
     oauth::is_connected(widget_id, provider, data_dir).then_some(outbox)
 }
 
-/// 移除小工具：連同還沒存回帳號的修改一起刪除。
-pub(crate) fn forget_edits(widget_id: &str, data_dir: &Path) {
-    for provider in [Provider::GoogleTasks, Provider::MicrosoftTodo] {
-        if let Some(outbox) = Outbox::new(data_dir, widget_id, provider) {
-            outbox.begin_change();
-            let _ = outbox.end_sign_out(true);
-            outbox.pause(false);
-        }
+/// 這個套件每個能修改的帳號各一份待存修改；套件 ID 無效時沒有。
+fn outboxes(widget_id: &str, data_dir: &Path) -> impl Iterator<Item = Outbox> {
+    [Provider::GoogleTasks, Provider::MicrosoftTodo]
+        .into_iter()
+        .filter_map(|provider| Outbox::new(data_dir, widget_id, provider))
+}
+
+/// 刪除這個套件還沒存回帳號的修改；全部刪除後才恢復送出。
+///
+/// # Errors
+/// 有檔案刪不掉：維持暫停，可以再試一次。
+pub(crate) fn forget_edits(widget_id: &str, data_dir: &Path) -> Result<(), String> {
+    pause_edits(widget_id, data_dir, true);
+    let mut result = Ok(());
+    for outbox in outboxes(widget_id, data_dir) {
+        // 一個刪不掉時仍繼續刪另一個
+        result = result.and(outbox.discard());
     }
+    if result.is_ok() {
+        pause_edits(widget_id, data_dir, false);
+    }
+    crate::accounts::touch();
+    result
+}
+
+/// 這個套件是否有還沒存回帳號的修改（所有帳號）。
+pub(crate) fn has_unsaved_edits(widget_id: &str, data_dir: &Path) -> bool {
+    outboxes(widget_id, data_dir).any(|outbox| outbox.has_unsaved())
 }
 
 /// 暫停或恢復送出這個套件還沒存回帳號的修改。
 pub(crate) fn pause_edits(widget_id: &str, data_dir: &Path, paused: bool) {
-    for provider in [Provider::GoogleTasks, Provider::MicrosoftTodo] {
-        if let Some(outbox) = Outbox::new(data_dir, widget_id, provider) {
-            outbox.pause(paused);
-        }
+    for outbox in outboxes(widget_id, data_dir) {
+        outbox.pause(paused);
     }
 }
 
