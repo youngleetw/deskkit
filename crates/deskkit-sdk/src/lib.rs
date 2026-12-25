@@ -10,7 +10,6 @@ mod data_wait;
 #[cfg(not(feature = "wasm-component"))]
 pub mod notify_stub;
 pub mod refresh;
-mod slot_clock;
 pub mod time;
 #[cfg(feature = "wasm-component")]
 #[doc(hidden)]
@@ -48,7 +47,6 @@ pub use deskkit_common::{
 };
 pub use deskkit_common::{ai_providers, cities, host_options, launcher, tile_icon, time_text};
 pub use refresh::Refresh;
-pub use slot_clock::SlotClock;
 
 /// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。
 ///

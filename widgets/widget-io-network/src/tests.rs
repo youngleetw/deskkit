@@ -214,7 +214,7 @@ fn history_covers_the_same_seconds_whatever_the_batch_rate() {
     history.begin_frame(WidgetSize::Small2x2);
     assert_eq!((history.window_secs(), history.peak()), (20, Some(10)));
     history.begin_frame(WidgetSize::Large4x4);
-    history.record(45_250, 10, 5, None);
+    history.record(45_000, 10, 5, None);
     assert_eq!((history.len(), history.peak()), (45, Some(10)));
 
     // 不規則到達：格數等於經過的秒數，缺漏的秒數以下一筆平均值補上
@@ -222,16 +222,16 @@ fn history_covers_the_same_seconds_whatever_the_batch_rate() {
     for (ms, rate) in [(1_900, 800), (2_050, 20), (2_990, 40), (7_400, 30)] {
         history.record(ms, rate, 0, None);
     }
-    assert_eq!(history.len(), 6);
+    assert_eq!(history.len(), 7);
     // 點數固定：前面還沒發生的時間補上「沒有資料」的點，不列入峰值
     let chart = &charts(&history.chart())[0];
     assert_eq!(chart.len(), 45);
-    assert!(chart[..39].iter().all(|v| v.is_sign_negative()));
-    assert_eq!(chart[39..], [800.0, 40.0, 30.0, 30.0, 30.0, 30.0]);
-    // 格子從第一筆（1.9 秒）起算：第 46 秒仍在視窗內，第 47 秒離開
-    history.record(46_000, 30, 0, None);
+    assert!(chart[..38].iter().all(|v| v.is_sign_negative()));
+    assert_eq!(chart[38..], [800.0, 40.0, 30.0, 30.0, 30.0, 30.0, 30.0]);
+    // 峰值在第 1 秒：第 45 秒仍在視窗內，第 46 秒離開
+    history.record(45_500, 30, 0, None);
     assert_eq!(history.peak(), Some(800));
-    history.record(47_000, 30, 0, None);
+    history.record(46_000, 30, 0, None);
     assert_eq!(history.peak(), Some(40));
 
     // 中斷超過整個視窗（睡眠、全螢幕暫停）或時鐘大幅回撥：重新開始
@@ -242,21 +242,6 @@ fn history_covers_the_same_seconds_whatever_the_batch_rate() {
     // 校時回撥一兩秒：併入目前這一格
     history.record(98_500, 9, 0, None);
     assert_eq!((history.len(), history.peak()), (1, Some(9)));
-}
-
-/// 每拍落在整秒附近、早晚幾十毫秒：每拍剛好一格，不會一次兩格、下一次不動。
-#[test]
-fn beats_near_a_whole_second_move_the_chart_one_step() {
-    let mut history = FlowHistory::default();
-    history.record(999_980, 1, 0, None);
-    let mut last = charts(&history.chart())[0].clone();
-    for beat in 1..200_u64 {
-        let late = [0, 40, 0, 15][usize::try_from(beat % 4).unwrap_or(0)];
-        history.record(999_980 + beat * 1_000 + late, beat % 97, 0, None);
-        let now = charts(&history.chart())[0].clone();
-        assert_eq!(now[..44], last[1..], "第 {beat} 拍");
-        last = now;
-    }
 }
 
 #[test]
