@@ -639,7 +639,7 @@ mod tests {
         crate::own_data::note_removed(&root, PACKAGE);
         assert!(stored.exists(), "時限內不刪");
         assert_eq!(
-            crate::own_data::delete(&root, PACKAGE, true),
+            crate::own_data::delete(&root, PACKAGE, &|_| true),
             crate::own_data::Outcome::Done
         );
         assert!(!home.exists());

@@ -334,6 +334,10 @@ pub fn download(dir: &Path, model: &str, fetch: Fetch<'_>) -> Result<Spec, Strin
         MAX_SPEC_BYTES,
     )?;
     let spec = Spec::parse(&body)?;
+    // 下載途中小工具已解除安裝、資料夾刪掉了：不重建（檔名就是使用者有哪些裝置）
+    if dir.parent().is_some_and(|home| !home.exists()) {
+        return Err("裝置已經移除".to_string());
+    }
     deskkit_common::atomic_file::write_atomic(&file, &body, false)
         .map_err(|_| "無法儲存裝置規格".to_string())?;
     Ok(spec)
@@ -442,6 +446,31 @@ mod tests {
         assert!(latest_urn(index, "a.b.d").is_err());
         assert!(latest_urn(index, "x").is_err());
         assert!(latest_urn(b"nope", "x").is_err());
+    }
+
+    /// 下載途中解除安裝：晚到的規格不會把刪掉的資料夾建回來。
+    #[test]
+    fn a_late_download_never_brings_the_folder_back() {
+        let home = std::env::temp_dir().join(format!("deskkit-spec-{}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let answer = |path: &str| {
+            if path.contains("instances") {
+                br#"{"instances":[{"model":"a.b.c","type":"u1"}]}"#.to_vec()
+            } else {
+                br#"{"type":"u1","services":[{"iid":1,"type":"s"}]}"#.to_vec()
+            }
+        };
+        let removed = |path: &str, _: usize| {
+            let _ = fs::remove_dir_all(&home);
+            Ok(answer(path))
+        };
+        assert!(download(&home.join("specs"), "a.b.c", &removed).is_err());
+        assert!(!home.exists());
+        fs::create_dir_all(&home).unwrap();
+        let normal = |path: &str, _: usize| Ok(answer(path));
+        assert!(download(&home.join("specs"), "a.b.c", &normal).is_ok());
+        assert!(cached(&home.join("specs"), "a.b.c").is_some());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
