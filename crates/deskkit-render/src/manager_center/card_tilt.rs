@@ -14,6 +14,7 @@
 
 use std::time::{Duration, Instant};
 
+use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_DESTINATION_OUT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
@@ -987,8 +988,8 @@ pub unsafe fn draw_static_emphasis(
     unsafe { stroke_inset_rounded(ctx, place.card, place.radius, color, EMPHASIS_WIDTH_DIP) }
 }
 
-/// 展示架卡片的身分：套件 ID、模式與尺寸。與縮圖內容和清單索引無關。
-pub(super) type ShelfCardId = (String, Option<String>, WidgetSize);
+/// 展示架卡片的身分：套件 ID、樣子與尺寸。與縮圖內容和清單索引無關。
+pub(super) type ShelfCardId = (String, WidgetLook, WidgetSize);
 
 /// 小工具庫展示架的傾斜：動態、繪製器與最後的游標位置。
 #[derive(Default)]
@@ -1017,20 +1018,20 @@ pub(super) fn shelf_card_place(card: D2D_RECT_F, size: WidgetSize) -> CardPlace 
 }
 
 impl ManagerUiState {
-    /// 第 `w` 個小工具在展示架上以 `mode`、`size` 顯示的那張卡片。
+    /// 第 `w` 個小工具在展示架上以 `look`、`size` 顯示的那張卡片。
     pub(super) fn shelf_card_id(
         &self,
         w: usize,
-        mode: Option<&str>,
+        look: &WidgetLook,
         size: WidgetSize,
     ) -> Option<ShelfCardId> {
         let package = self.widgets.get(w)?.manifest.widget.id.clone();
-        Some((package, mode.map(str::to_string), size))
+        Some((package, look.clone(), size))
     }
 
     /// `(x, y)` 命中 `hit` 時可以傾斜的卡片。視窗不在前景、開著面板或正按著滑鼠時沒有。
     fn tiltable_card(&self, hit: Option<&HitId>) -> Option<(ShelfCardId, CardPlace)> {
-        let Some(HitId::ShelfCard(w, mode, size)) = hit else {
+        let Some(HitId::ShelfCard(w, look, size)) = hit else {
             return None;
         };
         let ready = self.active_tab == MANAGER_TAB_GALLERY
@@ -1042,7 +1043,7 @@ impl ManagerUiState {
         }
         let zone = self.hits.iter().rev().find(|z| Some(&z.id) == hit)?;
         Some((
-            self.shelf_card_id(*w, mode.as_deref(), *size)?,
+            self.shelf_card_id(*w, look, *size)?,
             shelf_card_place(zone.rect, *size),
         ))
     }
@@ -2036,7 +2037,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
                 .map(|mode| crate::ManagerPreviewThumbnail {
                     widget_id: "com.example.monitor".to_string(),
                     size: WidgetSize::Medium4x2,
-                    mode: Some(mode.to_string()),
+                    shown: WidgetLook::of_mode(Some(mode)),
                     result: Ok(shelf_thumbnail(gpu, mode, 1.2)),
                 })
                 .collect(),
@@ -2045,6 +2046,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         };
         let mut ui =
             super::super::preview_ui_state(&input, &overlay, MANAGER_TAB_GALLERY, SHELF_SCALE);
+        super::super::gallery_paint::fold_all(&mut ui);
         let mut now = Instant::now();
         while ui.step_animations(now) {
             now += ms(16);
@@ -2063,13 +2065,13 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     fn card_hit(mode: &str) -> HitId {
-        HitId::ShelfCard(0, Some(mode.to_string()), WidgetSize::Medium4x2)
+        HitId::ShelfCard(0, WidgetLook::of_mode(Some(mode)), WidgetSize::Medium4x2)
     }
 
     fn card_id(mode: &str) -> ShelfCardId {
         (
             "com.example.monitor".to_string(),
-            Some(mode.to_string()),
+            WidgetLook::of_mode(Some(mode)),
             WidgetSize::Medium4x2,
         )
     }
@@ -2145,11 +2147,15 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let before = ui.shelf_tilt.deck.pose(&card_id("cpu"));
         assert!(before.nx > 0.1 && before.nx < 0.9, "mid-flight: {before:?}");
 
-        let key =
-            super::super::gallery_paint::thumb_key(&ui, 0, WidgetSize::Medium4x2, Some("cpu"))
-                .expect("key");
+        let key = super::super::gallery_paint::thumb_key(
+            &ui,
+            0,
+            WidgetSize::Medium4x2,
+            &WidgetLook::of_mode(Some("cpu")),
+        )
+        .expect("key");
         let fresh = Ok(shelf_thumbnail(&gpu, "更新", 1.2));
-        ui.store_thumbnail(key, super::super::gallery_runtime::thumb_state_from(fresh));
+        ui.store_thumbnail(&key, super::super::gallery_runtime::thumb_state_from(fresh));
         paint_shelf(&gpu, &mut ui);
         ui.recheck_card_hover(start + ms(60));
         assert_eq!(ui.shelf_tilt.deck.pose(&card_id("cpu")), before);
@@ -2194,7 +2200,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         // 「加入」畫在卡片與投影之上：半透明底色只容許透出少許投影
         let add = zone(
             &ui,
-            &HitId::ShelfAdd(0, Some("cpu".to_string()), WidgetSize::Medium4x2),
+            &HitId::ShelfAdd(0, WidgetLook::of_mode(Some("cpu")), WidgetSize::Medium4x2),
         );
         let (cx, cy) = (
             px(f32::midpoint(add.left, add.right) * SHELF_SCALE),

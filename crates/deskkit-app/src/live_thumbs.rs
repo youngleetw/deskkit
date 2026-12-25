@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
+use deskkit_common::widget_look::StylePick;
 use deskkit_common::{
     FlatUiNode, MaskedTelemetryBatch, PerformanceBatch, RefreshMode, ThemeMode, WidgetManifest,
     WidgetSize, ui_copy,
@@ -38,7 +39,7 @@ use deskkit_render::{
     ManagerThumbnailRequest, OffscreenRenderer, SharedGpuDevice, TileImages, WallpaperBlurCache,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
-use deskkit_telemetry::{TelemetryChannel, TelemetryWorker};
+use deskkit_telemetry::{SECOND_SAMPLE_MS, TelemetryChannel, TelemetryWorker};
 
 use crate::ActiveWidget;
 use crate::sample_previews::{self, REAL_GRACE_MS, Readings, Sample};
@@ -183,6 +184,17 @@ impl LiveFeed {
     }
 }
 
+/// 剛訂閱的頻道最晚多久會有第二筆讀數；行程的第二筆由 [`deskkit_telemetry::TelemetryHub`] 提早讀取，
+/// 最慢在訂閱 `SECOND_SAMPLE_MS` 之後的下一個整秒。
+fn second_sample_after_ms(channel: TelemetryChannel) -> u64 {
+    let interval = channel.default_min_interval_ms();
+    if channel == TelemetryChannel::ProcessTop {
+        interval.min(SECOND_SAMPLE_MS + 1_000)
+    } else {
+        interval
+    }
+}
+
 /// 剛訂閱後的第一筆讀數不可信、要等第二筆的頻道（兩次採集之間的差值）。
 const fn needs_second_sample(channel: TelemetryChannel) -> bool {
     matches!(
@@ -244,7 +256,7 @@ impl ChannelLeases {
                 // 桌面早已在採集：目前的快照就可信（0 是「還沒有任何快照」）
                 1
             } else if needs_second_sample(channel) {
-                now_ms + channel.default_min_interval_ms() + slack
+                now_ms + second_sample_after_ms(channel) + slack
             } else {
                 now_ms
             };
@@ -785,10 +797,12 @@ enum Content {
     Sample(Option<Sample>),
 }
 
-/// 一個「套件＋模式」的預覽沙盒。
+/// 一個「套件＋模式＋樣式」的預覽沙盒。
 struct LiveInstance {
     package: String,
     mode: String,
+    /// 展示架上的樣式：每種樣式各有自己的沙盒，每秒更新時不必來回換設定
+    style: Option<StylePick>,
     sandbox: SandboxedComponentWidget,
     /// 已送進沙盒的設定
     config: BTreeMap<String, String>,
@@ -807,7 +821,7 @@ impl LiveInstance {
     fn load(
         wasm_host: &WasmComponentHost,
         pkg: &InstalledWidgetPackage,
-        mode: String,
+        (mode, style): (String, Option<StylePick>),
         sample: bool,
         defaults_dir: &Path,
     ) -> Result<Self, String> {
@@ -820,6 +834,7 @@ impl LiveInstance {
         Ok(Self {
             package: pkg.id().to_string(),
             mode,
+            style,
             sandbox,
             config: BTreeMap::new(),
             fed_ts: 0,
@@ -868,6 +883,11 @@ impl LiveInstance {
             {
                 self.epoch += 1;
             }
+        }
+        if let Some(at) = self.sandbox.take_next_wakeup_ms() {
+            self.wake_due_ms = self
+                .wake_due_ms
+                .min(crate::next_wakeup_due(now_ms, Some(at)));
         }
         let due = crate::policy::wakeup_is_due(now_ms, self.wake_due_ms);
         if pkg.manifest.refresh.mode == RefreshMode::OnWakeup && due {
@@ -1278,8 +1298,14 @@ impl ThumbnailHost {
             wallpaper,
             origin_px: desktop.map_or(DEFAULT_ORIGIN_PX, |state| state.origin_px),
             // 圖示依項目位置對應：項目設定完全相同時才能借用
+            // 樣式不影響圖示
             tiles: desktop
-                .filter(|state| settings.iter().all(|(k, v)| state.config.get(k) == Some(v)))
+                .filter(|state| {
+                    let style = req.shown.style.as_ref().map(|s| s.key.as_str());
+                    settings
+                        .iter()
+                        .all(|(k, v)| Some(k.as_str()) == style || state.config.get(k) == Some(v))
+                })
                 .and_then(|state| state.tiles.clone()),
         };
         let config = preview_config(&pkg.manifest, settings.clone(), desktop, &self.local);
@@ -1372,7 +1398,7 @@ impl ThumbnailHost {
             || self.probe.want(LocalQuery::Audio, now_ms)
     }
 
-    /// 取得（必要時載入）這個「套件＋模式」的沙盒（`sample` 為示意內容用的那一個）；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
+    /// 取得（必要時載入）這個「套件＋模式＋樣式」的沙盒（`sample` 為示意內容用的那一個）；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
     fn instance_index(
         &mut self,
         wasm_host: &WasmComponentHost,
@@ -1389,6 +1415,7 @@ impl ThumbnailHost {
         if let Some(index) = self.live.iter().position(|i| {
             i.package == pkg.id()
                 && i.mode == mode
+                && i.style == req.shown.style
                 && matches!(i.content, Content::Sample(_)) == sample
         }) {
             return Ok(Some(index));
@@ -1408,7 +1435,13 @@ impl ThumbnailHost {
             }
         }
         let began = Instant::now();
-        let loaded = LiveInstance::load(wasm_host, pkg, mode, sample, &self.defaults_dir);
+        let loaded = LiveInstance::load(
+            wasm_host,
+            pkg,
+            (mode, req.shown.style.clone()),
+            sample,
+            &self.defaults_dir,
+        );
         self.stats.longest_load = self.stats.longest_load.max(began.elapsed());
         match loaded {
             Ok(instance) => {
@@ -1546,6 +1579,12 @@ mod tests {
         // 差值類的頻道：第一筆不可信
         assert_eq!(leases.want(&cpu, &[], 10_000), 10_250);
         assert_eq!(leases.want(&cpu, &[], 11_000), 10_250);
+        // 行程排行的第二筆提早讀取：不必等完整的 2 秒間隔
+        let mut leases = ChannelLeases::default();
+        assert_eq!(
+            leases.want(&[TelemetryChannel::ProcessTop], &[], 10_000),
+            11_500
+        );
         let mut leases = ChannelLeases::default();
         assert_eq!(
             leases.want(&[TelemetryChannel::MemorySummary], &[], 10_000),

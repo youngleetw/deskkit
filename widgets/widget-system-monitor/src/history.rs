@@ -11,7 +11,7 @@ use deskkit_sdk::{NO_SAMPLE, WidgetSize};
 /// 保存的格數，也是最寬的走勢圖的點數。
 const MAX_SLOTS: usize = 45;
 /// 超過這段時間沒有資料就重新起算：中間發生什麼並不知道，不把前後兩段接成一條線。
-const MAX_GAP_MS: u64 = 5_000;
+pub const MAX_GAP_MS: u64 = 5_000;
 
 /// 這個尺寸的走勢圖有幾點：每一格約 6–8 DIP，線條不擠在一起，窄的圖也較快畫滿。
 #[must_use]

@@ -11,6 +11,7 @@ use deskkit_sdk::{
     UiNode, Widget, host_open_uri,
 };
 
+mod gap;
 mod history;
 mod modes;
 mod ranking;

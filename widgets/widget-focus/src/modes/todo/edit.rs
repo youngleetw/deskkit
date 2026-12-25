@@ -195,7 +195,8 @@ impl TodoMode {
                 return Some(armed);
             }
             "edit_delete" if armed => {
-                self.items.remove(idx);
+                let removed = self.items.remove(idx);
+                self.forget_completion(&removed);
                 self.editing = None;
                 self.refused = None;
                 self.persist();
@@ -244,7 +245,7 @@ impl TodoMode {
         if refusal.is_some() {
             return true;
         }
-        // 今天記過完成的項目改名後，改回未完成仍要從今天扣掉
+        // 記過完成的項目改名後，改回未完成或刪除時仍要從那一天扣掉
         let (before, after) = (fingerprint(&old), fingerprint(text));
         for (_, hash) in &mut self.counted {
             if *hash == before {

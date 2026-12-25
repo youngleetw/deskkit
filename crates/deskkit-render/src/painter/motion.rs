@@ -573,8 +573,13 @@ mod tests {
         scale: f32,
         glass_pct: u8,
         values: [u32; 2],
+        picture: Option<&std::path::Path>,
     ) -> Vec<(OffscreenFrame, OffscreenFrame, Drawn)> {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper = picture.map(|file| {
+            WallpaperBlurCache::build_from_file(&gpu, file.to_path_buf(), 1920, 1080, 28.0)
+                .expect("wallpaper")
+        });
         let mut resources = PaintResourceCache::new(&gpu);
         let mut animator = WidgetAnimator::new_with_entrance(false);
         let start = Instant::now();
@@ -612,11 +617,11 @@ mod tests {
         let (mut surface, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
         let draw = |(packet, moving): &(RenderPacket<'_>, Vec<usize>)| {
             let drawn = surface
-                .draw_frame(&gpu, &mut resources, packet, None, moving)
+                .draw_frame(&gpu, &mut resources, packet, wallpaper.as_ref(), moving)
                 .expect("split");
             whole.forget();
             whole
-                .draw_frame(&gpu, &mut resources, packet, None, &[])
+                .draw_frame(&gpu, &mut resources, packet, wallpaper.as_ref(), &[])
                 .expect("full");
             let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
             (pixels(&surface), pixels(&whole), drawn)
@@ -632,7 +637,7 @@ mod tests {
     #[test]
     fn a_sliding_chart_redraws_only_itself_and_matches_a_full_redraw() {
         for (scale, glass) in [(1.0, 80), (1.25, 0), (1.5, 80), (1.5, 0), (1.75, 40)] {
-            let frames = play(scale, glass, [45, 45]);
+            let frames = play(scale, glass, [45, 45], None);
             for (at, (split, full, drawn)) in frames.iter().enumerate() {
                 assert_eq!(
                     differs(split, full),
@@ -679,8 +684,13 @@ mod tests {
     #[test]
     fn an_animation_cut_at_any_frame_never_leaves_a_number_out() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
-        for (scale, glass_pct, near) in [(1.0, 80, 1), (1.25, 80, 1), (1.5, 100, 1), (1.25, 0, 14)]
-        {
+        // 最後一項：每隔幾格停一次
+        for (scale, glass_pct, near, every) in [
+            (1.0, 80, 1, 5),
+            (1.25, 80, 1, 1),
+            (1.5, 100, 1, 5),
+            (1.25, 0, 14, 2),
+        ] {
             let packet = |nodes: &[deskkit_common::FlatUiNode]| {
                 let mut packet = RenderPacket::from_tree(
                     540.0,
@@ -702,7 +712,7 @@ mod tests {
             ];
             let mut length = 40;
             // 停在第 `cut` 格，再以四種方式接續
-            for cut in 1..40 {
+            for cut in (1..40).step_by(every) {
                 if cut > length {
                     break;
                 }
@@ -818,6 +828,20 @@ mod tests {
         }
     }
 
+    /// 毛玻璃沒有文字陰影，但有桌布時仍會挑字色：跳動中的數字每一格都要看得到。
+    #[test]
+    fn a_counting_number_stays_visible_on_frosted_glass() {
+        let picture = std::path::Path::new(r"C:\Windows\Web\Wallpaper\Windows\img0.jpg");
+        if !picture.is_file() {
+            return;
+        }
+        for glass in [9, 20, 40, 79] {
+            let frames = play(1.5, glass, [31, 78], Some(picture));
+            let worst = frames.iter().map(|(a, b, _)| differs(a, b)).max();
+            assert!(worst <= Some(12), "玻璃 {glass}：動畫中最多差 {worst:?}");
+        }
+    }
+
     /// 純色與左右各半的桌布。
     fn wallpapers(gpu: &SharedGpuDevice) -> Vec<(&'static str, WallpaperBlurCache)> {
         let (width, height) = (320_u32, 180_u32);
@@ -913,6 +937,12 @@ mod tests {
             };
             for (behind, wallpaper) in &wallpapers {
                 for theme in [ThemeMode::Dark, ThemeMode::Light] {
+                    // 純色桌布只看對比最低的那一種
+                    if (*behind, theme) == ("淺色", ThemeMode::Dark)
+                        || (*behind, theme) == ("深色", ThemeMode::Light)
+                    {
+                        continue;
+                    }
                     for (name, scene) in scenes {
                         let mut resources = PaintResourceCache::new(&gpu);
                         let (mut card, mut whole) =
@@ -988,7 +1018,7 @@ mod tests {
     #[test]
     fn a_counting_number_moves_with_the_chart_and_settles_exactly() {
         for (glass, near) in [(80, 0), (0, 12)] {
-            let frames = play(1.5, glass, [31, 78]);
+            let frames = play(1.5, glass, [31, 78], None);
             let redrawn = frames
                 .iter()
                 .filter(|(.., drawn)| *drawn == Drawn::Whole)

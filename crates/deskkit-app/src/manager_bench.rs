@@ -278,6 +278,9 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
             .trim_end_matches("-alone")
             .trim_end_matches("-behind")
             .trim_end_matches("-covered");
+        let (spec, unfolded) = spec
+            .strip_suffix("-open")
+            .map_or((spec, false), |spec| (spec, true));
         let kind = spec.trim_end_matches(|c: char| c.is_ascii_digit());
         let glass: u8 = spec[kind.len()..].parse().unwrap_or(0);
         let bench = Bench {
@@ -293,6 +296,7 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
             length,
             alone,
             cover,
+            unfolded,
         };
         bench.scenario(name, kind)?;
     }
@@ -311,6 +315,8 @@ struct Bench<'a> {
     alone: bool,
     /// 卡片全部被管理中心擋住
     cover: Option<Cover>,
+    /// 小工具庫的內容全部展開
+    unfolded: bool,
 }
 
 /// 縮圖宿主這一段花的時間。
@@ -450,10 +456,10 @@ impl Bench<'_> {
                     let took = began.elapsed();
                     if took > Duration::from_millis(25) {
                         println!(
-                            "[BENCH-MANAGER]     {} ms：{} {:?} {:?}",
+                            "[BENCH-MANAGER]     {} ms：{} {} {:?}",
                             took.as_millis(),
                             request.widget_id,
-                            request.mode,
+                            request.shown.key(),
                             request.size
                         );
                     }
@@ -482,6 +488,9 @@ impl Bench<'_> {
             MANAGER_TAB_GALLERY
         };
         let mut manager = ManagerBench::open(self.gpu, &input, tab, 1.0, &mut on_event)?;
+        if self.unfolded {
+            manager.toggle_all();
+        }
         let measure = |label: &str, manager: &mut ManagerBench<'_, '_>, act| {
             *spent.borrow_mut() = ThumbTime::default();
             let draws = {
@@ -494,6 +503,11 @@ impl Bench<'_> {
             let wall = began.elapsed();
             let after = PerfProcessSample::capture();
             let cpu_us = (after.kernel_us + after.user_us) - (before.kernel_us + before.user_us);
+            println!(
+                "[BENCH-MANAGER] {name}・{label}：私有記憶體 {} MB、峰值 {} MB",
+                after.private_bytes >> 20,
+                after.peak_private_bytes >> 20
+            );
             let desk = desk.borrow();
             print_report(
                 &format!("{name}・{label}"),
@@ -515,8 +529,13 @@ impl Bench<'_> {
         }
         let start = Instant::now();
         while !manager.settled() && start.elapsed() < SETTLE {
-            let _ = manager.run(ManagerBenchAct::Idle, Duration::from_millis(250));
+            let _ = manager.run(ManagerBenchAct::Idle, Duration::from_millis(50));
         }
+        println!(
+            "[BENCH-MANAGER] {name}：開啟後 {} ms 備好 {} 張",
+            start.elapsed().as_millis(),
+            manager.thumbnails()
+        );
         if kind == "manager-scroll" {
             // 走完整個清單：每一張都做好
             for _ in 0..3 {

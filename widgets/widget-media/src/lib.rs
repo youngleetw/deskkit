@@ -11,9 +11,14 @@ pub mod outputs;
 pub mod panel;
 pub mod shared;
 
-use deskkit_sdk::{FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget};
+use deskkit_sdk::{
+    FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget, host_request_wakeup,
+};
 
-use modes::{now_playing::NowPlayingMode, volume_mixer::VolumeMixerMode};
+use modes::{
+    now_playing::{IDLE_WAKE_MS, NowPlayingMode},
+    volume_mixer::VolumeMixerMode,
+};
 use shared::{MediaMode, PACKAGE_ID};
 
 /// 媒體與音效小工具。
@@ -34,7 +39,7 @@ impl MediaWidget {
     /// 動作所屬的模式：播放控制與系統捷徑固定屬於一方，音量類動作屬於目前顯示的模式。
     fn owner_of(&self, action_id: &str) -> MediaMode {
         match action_id {
-            "play_pause" | "prev" | "next" => MediaMode::NowPlaying,
+            "play_pause" | "prev" | "next" | "media_seek" => MediaMode::NowPlaying,
             "refresh_devices" | "open_taskmgr" | "lock_pc" => MediaMode::VolumeMixer,
             _ => self.mode,
         }
@@ -48,6 +53,8 @@ impl Widget for MediaWidget {
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
         self.mode = MediaMode::from_config(config).unwrap_or_default();
+        self.now_playing
+            .set_hidden(self.mode != MediaMode::NowPlaying);
         self.now_playing.on_init(config)?;
         self.mixer.on_init(config)
     }
@@ -59,6 +66,7 @@ impl Widget for MediaWidget {
                 self.mixer.close_outputs();
             }
             self.mode = mode;
+            self.now_playing.set_hidden(mode != MediaMode::NowPlaying);
         }
         self.now_playing.on_config_changed(config)?;
         self.mixer.on_config_changed(config)
@@ -70,6 +78,16 @@ impl Widget for MediaWidget {
         match self.mode {
             MediaMode::NowPlaying => playing_changed,
             MediaMode::VolumeMixer => mixer_changed,
+        }
+    }
+
+    fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
+        match self.mode {
+            MediaMode::NowPlaying => self.now_playing.on_wakeup(timestamp_ms),
+            MediaMode::VolumeMixer => {
+                let _ = host_request_wakeup(timestamp_ms.saturating_add(IDLE_WAKE_MS));
+                false
+            }
         }
     }
 

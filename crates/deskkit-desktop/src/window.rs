@@ -133,6 +133,8 @@ struct WindowState {
     drag_sample_pending: bool,
     /// 放開時卡片內拖曳的最終取樣，等待宿主取走（區域索引＋客戶區 DIP）
     drag_release_pending: Option<(usize, f32, f32)>,
+    /// 卡片內拖曳中途失去滑鼠：沒有最終取樣，等待宿主取走（區域索引）
+    drag_cancel_pending: Option<usize>,
     /// 在卡片本體按下右鍵後放開的螢幕座標（實體像素），等待宿主顯示右鍵選單
     context_menu_at: Option<(i32, i32)>,
     /// 卡片取得鍵盤焦點時按了 Ctrl+Z（`FP-91`），等待宿主取走
@@ -247,6 +249,7 @@ impl WidgetWindow {
                 drag_pos_dip: (0.0, 0.0),
                 drag_sample_pending: false,
                 drag_release_pending: None,
+                drag_cancel_pending: None,
                 context_menu_at: None,
                 undo_key: false,
                 a11y: uia::new_shared(HWND(std::ptr::null_mut())),
@@ -514,6 +517,18 @@ impl WidgetWindow {
                 None
             } else {
                 (*self.state_ptr).drag_release_pending.take()
+            }
+        }
+    }
+
+    /// 取出並清除中途失去滑鼠的卡片內拖曳（拖曳區域索引）。
+    pub fn take_drag_cancel(&mut self) -> Option<usize> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                None
+            } else {
+                (*self.state_ptr).drag_cancel_pending.take()
             }
         }
     }
@@ -910,6 +925,15 @@ fn cancel_left_gesture_on_right_click(state: &mut WindowState) {
     }
 }
 
+/// 失去捕捉（例如 Alt+Tab）：卡片內拖曳一併結束，不派發最終取樣，只說明中斷了。
+/// 正常放開時旗標已先清除，不會走到這裡。
+const fn lose_surface_drag(state: &mut WindowState) {
+    if state.surface_drag {
+        state.surface_drag = false;
+        state.drag_cancel_pending = Some(state.surface_drag_zone);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn widget_wnd_proc(
     hwnd: HWND,
@@ -1279,8 +1303,7 @@ unsafe extern "system" fn widget_wnd_proc(
                         state.drag_finished = true;
                     }
                     state.pointer_down = false;
-                    // 失去捕捉（例如 Alt+Tab）：卡片內拖曳一併結束，不派發最終取樣
-                    state.surface_drag = false;
+                    lose_surface_drag(state);
                     if state.pressed_client_dip.take().is_some() {
                         state.press_changed = true;
                     }
@@ -1550,6 +1573,7 @@ mod tests {
             drag_pos_dip: (0.0, 0.0),
             drag_sample_pending: false,
             drag_release_pending: None,
+            drag_cancel_pending: None,
             context_menu_at: None,
             undo_key: false,
             a11y: uia::new_shared(HWND(std::ptr::null_mut())),
@@ -1598,6 +1622,21 @@ mod tests {
             "卡片內拖曳取消時仍須派發最終取樣（與正常放開相同路徑）"
         );
         assert!(!state.drag_finished, "卡片內拖曳不是自由拖移");
+    }
+
+    #[test]
+    fn losing_the_mouse_cancels_a_surface_drag_but_a_release_does_not() {
+        let mut state = test_window_state();
+        state.pointer_down = true;
+        state.surface_drag = true;
+        state.surface_drag_zone = 1;
+        lose_surface_drag(&mut state);
+        assert!(!state.surface_drag);
+        assert_eq!(state.drag_cancel_pending.take(), Some(1));
+        assert_eq!(state.drag_release_pending, None);
+        // 已經放開（旗標已清除）之後的 `WM_CAPTURECHANGED` 不算中斷
+        lose_surface_drag(&mut state);
+        assert_eq!(state.drag_cancel_pending, None);
     }
 
     #[test]

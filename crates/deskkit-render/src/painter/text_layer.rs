@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::{PLACE_NUDGE, PaintResourceCache};
+use super::{PaintResourceCache, in_pixels, whole_pixel};
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::glass::{ShadowLayer, TextShadow};
@@ -213,9 +213,8 @@ pub(super) unsafe fn draw(
         ctx.GetDpi(&raw mut dpi, &raw mut dpi_y);
         let scale = dpi / 96.0;
         // 位圖對齊目標的像素格，貼回去時一個像素對一個像素，文字與直接繪製一樣銳利
-        // 位移換算成 DIP 有誤差：差一點點就到整數像素時算作那個像素，每次更新才切在同一處
-        let whole = |dip: f32| dip.mul_add(scale, PLACE_NUDGE).floor() / scale;
-        let (left, top) = (whole(transform.M31), whole(transform.M32));
+        let left = whole_pixel(transform.M31 * scale).floor() / scale;
+        let top = whole_pixel(transform.M32 * scale).floor() / scale;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let px = |dip: f32| ((dip * scale).ceil() + 1.0).clamp(1.0, 8192.0) as u32;
         let size = (px(width * transform.M11), px(height * transform.M22));
@@ -251,7 +250,8 @@ pub(super) unsafe fn draw(
                 }
             }
         }
-        art.SetDpi(dpi, dpi);
+        // 圖形記錄成 DIP，重播時才對齊像素
+        art.SetDpi(96.0, 96.0);
         art.SetTarget(&list);
         art.BeginDraw();
         art.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -292,12 +292,6 @@ pub(super) unsafe fn draw(
             right: width,
             bottom: height,
         });
-        let card = D2D_RECT_F {
-            left: card.left + PLACE_NUDGE,
-            top: card.top + PLACE_NUDGE,
-            right: card.right + PLACE_NUDGE,
-            bottom: card.bottom + PLACE_NUDGE,
-        };
         ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
         ctx.SetTransform(&Matrix3x2::translation(left, top));
         let cast: Result<(), RenderError> = (|| {
@@ -316,13 +310,15 @@ pub(super) unsafe fn draw(
         ctx.PopAxisAlignedClip();
         if cast.is_ok() && layers.content && !resources.hide_content.get() {
             ctx.SetTransform(&raw const transform);
-            ctx.DrawImage(
-                &list,
-                None,
-                None,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER,
-            );
+            in_pixels(ctx, || {
+                ctx.DrawImage(
+                    &list,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            });
             if layers.bounds.is_some() {
                 ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_ALIASED);
             }

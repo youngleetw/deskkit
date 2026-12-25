@@ -531,7 +531,7 @@ fn spawn_next_batch(sc: &mut SceneCtx<'_, '_>, pending: &mut PendingApply) -> bo
         state.widgets,
         first_new,
         sc.env.showing(),
-        &state.worker.latest_snapshot(),
+        &state.worker.latest_readings(),
         sc.ctx.configs_dir,
         sc.env.weather_tx,
     );

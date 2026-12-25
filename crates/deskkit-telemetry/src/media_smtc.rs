@@ -10,16 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::MediaSnapshot;
+use deskkit_common::media_timeline::{MediaTimeline, SeekRequest, track_token};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
-    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 
+use crate::media_clock::{MediaClock, RawTimeline, Reading, seek_target, stamp_to_unix_ms};
 use crate::media_names::{Names, Signs};
 use crate::media_watch::MediaSignal;
+use crate::worker::current_unix_ms;
 
 /// 沒有播放器時多久重新連線一次：媒體服務重新啟動後，舊的連線不會再有工作階段。
 const RECONNECT: Duration = Duration::from_secs(60);
@@ -33,6 +36,19 @@ pub enum MediaControlCommand {
     Next,
     /// 上一首
     Previous,
+    /// 改變播放位置；現在播放的不是要求的那一段時不執行
+    Seek(SeekRequest),
+}
+
+/// 請播放器跳轉的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeekOutcome {
+    /// 播放器接受
+    Accepted,
+    /// 播放器收到了，但說不行
+    Refused,
+    /// 沒有送出或沒有得到答覆：換了一段內容、沒有播放器、連線失敗
+    NotAttempted,
 }
 
 /// 換成另一個播放器時的通知；丟棄時解除。
@@ -77,6 +93,7 @@ struct SessionHook {
     playback: Option<i64>,
     /// 曲名等內容改變過，還沒重新讀取
     renamed: Arc<AtomicBool>,
+    timeline: Option<i64>,
 }
 
 fn app_of(session: &Session) -> String {
@@ -105,12 +122,20 @@ impl SessionHook {
                 Ok(())
             }))
             .ok();
+        let on_timeline = Arc::clone(signal);
+        let timeline = session
+            .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                on_timeline.report_timeline(Instant::now());
+                Ok(())
+            }))
+            .ok();
         Self {
             app: app_of(&session),
             session,
             properties,
             playback,
             renamed,
+            timeline,
         }
     }
 }
@@ -123,6 +148,9 @@ impl Drop for SessionHook {
         if let Some(token) = self.playback.take() {
             let _ = self.session.RemovePlaybackInfoChanged(token);
         }
+        if let Some(token) = self.timeline.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(token);
+        }
     }
 }
 
@@ -134,6 +162,7 @@ pub(crate) struct MediaWatch {
     session: Option<SessionHook>,
     manager: Option<ManagerHook>,
     names: Names,
+    clock: MediaClock,
 }
 
 impl MediaWatch {
@@ -149,27 +178,43 @@ impl MediaWatch {
         self.session = None;
         self.manager = None;
         self.names = Names::default();
+        self.clock.reset();
     }
 
     /// 採集目前 Windows 11 SMTC 作用中媒體會話快照。
     ///
     /// 嚴禁於 UI 執行緒直接呼叫（應由背景 `TelemetryWorker` 執行）；若目前無任何播放會話則回傳 `None`。
-    pub(crate) fn sample(&mut self) -> Option<MediaSnapshot> {
+    ///
+    /// 第二項是播放位置的時間軸，總長未知時為 `None`。
+    pub(crate) fn sample(&mut self) -> (Option<MediaSnapshot>, Option<MediaTimeline>) {
+        match self.read() {
+            Some((media, timeline)) => (Some(media), timeline),
+            None => (None, None),
+        }
+    }
+
+    fn read(&mut self) -> Option<(MediaSnapshot, Option<MediaTimeline>)> {
         if self.manager.is_none() {
             self.manager = ManagerHook::connect(self.signal.as_ref());
         }
         let hook = self.manager.as_ref()?;
         let old = hook.since.elapsed() > RECONNECT;
+        if let Some(track) = self.signal.as_ref().and_then(|s| s.take_seek_refused()) {
+            self.clock.refuse_seek(track);
+        }
         let media = hook.manager.GetCurrentSession().ok().and_then(|session| {
             self.listen(&session);
             // 沒有登記到通知時每次都讀
             let told = self.session.as_ref().is_none_or(|hook| {
                 hook.properties.is_none() || hook.renamed.swap(false, Ordering::AcqRel)
             });
-            read_session(&session, &mut self.names, told)
+            read_session(&session, &mut self.names, &mut self.clock, told)
         });
-        if media.is_none() && old {
-            self.release();
+        if media.is_none() {
+            self.clock.reset();
+            if old {
+                self.release();
+            }
         }
         media
     }
@@ -191,6 +236,74 @@ impl MediaWatch {
     }
 }
 
+fn read_timeline(session: &Session) -> RawTimeline {
+    let Ok(timeline) = session.GetTimelineProperties() else {
+        return RawTimeline::default();
+    };
+    RawTimeline {
+        start: timeline.StartTime().map_or(0, |t| t.Duration),
+        end: timeline.EndTime().map_or(0, |t| t.Duration),
+        position: timeline.Position().map_or(0, |t| t.Duration),
+        updated_ms: timeline
+            .LastUpdatedTime()
+            .ok()
+            .and_then(|at| stamp_to_unix_ms(at.UniversalTime)),
+    }
+}
+
+/// 播放器說可以改變播放位置。
+fn allows_seeking(info: &PlaybackInfo) -> bool {
+    info.Controls()
+        .and_then(|controls| controls.IsPlaybackPositionEnabled())
+        .unwrap_or(false)
+}
+
+/// 請播放器跳到指定的位置；換了一段內容、現在不支援或不知道總長時不送出。
+fn seek(session: &Session, request: &SeekRequest) -> SeekOutcome {
+    if !session
+        .GetPlaybackInfo()
+        .is_ok_and(|info| allows_seeking(&info))
+    {
+        return SeekOutcome::NotAttempted;
+    }
+    let range = session.GetTimelineProperties().map_or((0, 0), |line| {
+        (
+            line.MinSeekTime().map_or(0, |t| t.Duration),
+            line.MaxSeekTime().map_or(0, |t| t.Duration),
+        )
+    });
+    let title = session
+        .TryGetMediaPropertiesAsync()
+        .and_then(|props| props.get()?.Title())
+        .map(|title| title.to_string())
+        .unwrap_or_default();
+    let track = track_token(&app_of(session), title.trim());
+    let answer = seek_target(&read_timeline(session), range, track, request)
+        .and_then(|ticks| session.TryChangePlaybackPositionAsync(ticks).ok())
+        .and_then(|done| done.get().ok());
+    outcome(answer)
+}
+
+/// 播放器的答覆；`None` 為沒有送出或沒有答覆。只有明確說不行才算拒絕。
+const fn outcome(answer: Option<bool>) -> SeekOutcome {
+    match answer {
+        Some(true) => SeekOutcome::Accepted,
+        Some(false) => SeekOutcome::Refused,
+        None => SeekOutcome::NotAttempted,
+    }
+}
+
+/// 目前的播放器。
+fn current_session() -> Option<Session> {
+    let manager = Manager::RequestAsync().ok()?.get().ok()?;
+    manager.GetCurrentSession().ok()
+}
+
+/// 請目前的播放器跳轉。
+pub(crate) fn seek_current(request: &SeekRequest) -> SeekOutcome {
+    current_session().map_or(SeekOutcome::NotAttempted, |session| seek(&session, request))
+}
+
 /// `(曲名, 創作者, 專輯)`；要等播放器回應。
 fn read_names(session: &Session) -> Option<[String; 3]> {
     let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
@@ -206,52 +319,67 @@ fn read_names(session: &Session) -> Option<[String; 3]> {
     ])
 }
 
-fn read_session(session: &Session, names: &mut Names, told: bool) -> Option<MediaSnapshot> {
+fn read_session(
+    session: &Session,
+    names: &mut Names,
+    clock: &mut MediaClock,
+    told: bool,
+) -> Option<(MediaSnapshot, Option<MediaTimeline>)> {
     let raw_app = session
         .SourceAppUserModelId()
         .map(|s| s.to_string())
         .unwrap_or_default();
     let source_app = normalize_source_app_name(&raw_app);
 
-    let is_playing = session
-        .GetPlaybackInfo()
-        .ok()
-        .and_then(|info| info.PlaybackStatus().ok())
-        .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-
-    let (position, length) = session.GetTimelineProperties().ok().map_or((0, 0), |tl| {
-        let start = tl.StartTime().map_or(0, |t| t.Duration);
-        let end = tl.EndTime().map_or(0, |t| t.Duration);
-        let pos = tl.Position().map_or(0, |t| t.Duration);
-        (pos.saturating_sub(start), end.saturating_sub(start))
-    });
-    let (position_secs, duration_secs) =
-        (ticks_100ns_to_secs(position), ticks_100ns_to_secs(length));
-
+    let raw = read_timeline(session);
     let signs = Signs {
         app: &raw_app,
-        length,
-        position,
+        length: raw.end.saturating_sub(raw.start),
+        position: raw.position.saturating_sub(raw.start),
     };
     let [title, artist, album] = names.get(signs, told, Instant::now(), || read_names(session))?;
-
     if title.is_empty() && artist.is_empty() && source_app.is_empty() {
         return None;
     }
 
-    Some(MediaSnapshot {
-        title,
-        artist,
-        album,
-        source_app,
-        is_playing,
-        position_secs: if duration_secs > 0 {
-            position_secs.min(duration_secs)
-        } else {
-            position_secs
+    let info = session.GetPlaybackInfo().ok();
+    let is_playing = info
+        .as_ref()
+        .and_then(|info| info.PlaybackStatus().ok())
+        .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    let rate = info
+        .as_ref()
+        .and_then(|info| info.PlaybackRate().ok()?.Value().ok());
+    let seekable = info.as_ref().is_some_and(allows_seeking);
+    let now_ms = current_unix_ms();
+    let timeline = clock.observe(
+        Reading {
+            app: &raw_app,
+            title: &title,
+            raw,
+            playing: is_playing,
+            rate,
+            seekable,
         },
-        duration_secs,
-    })
+        Instant::now(),
+        now_ms,
+    );
+    let secs = |ms: u64| u32::try_from(ms / 1_000).unwrap_or(u32::MAX);
+    // 總長未知：位置沒有意義
+    let timeline = Some(timeline).filter(|line| line.length_ms > 0);
+
+    Some((
+        MediaSnapshot {
+            title,
+            artist,
+            album,
+            source_app,
+            is_playing,
+            position_secs: timeline.map_or(0, |line| secs(line.position_at(now_ms))),
+            duration_secs: timeline.map_or(0, |line| secs(line.length_ms)),
+        },
+        timeline,
+    ))
 }
 
 /// 透過 Windows 11 SMTC 對目前作用中的媒體會話送出播放控制命令。
@@ -259,13 +387,7 @@ fn read_session(session: &Session, names: &mut Names, told: bool) -> Option<Medi
 /// 回傳 `true` 代表命令已成功接受執行。
 #[must_use]
 pub fn control_media_playback(cmd: MediaControlCommand) -> bool {
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return false;
-    };
-    let Ok(manager) = op.get() else {
-        return false;
-    };
-    let Ok(session) = manager.GetCurrentSession() else {
+    let Some(session) = current_session() else {
         return false;
     };
 
@@ -285,16 +407,8 @@ pub fn control_media_playback(cmd: MediaControlCommand) -> bool {
             .ok()
             .and_then(|res| res.get().ok())
             .unwrap_or(false),
+        MediaControlCommand::Seek(request) => seek(&session, &request) == SeekOutcome::Accepted,
     }
-}
-
-/// 將 `WinRT` `TimeSpan.Duration`（100 奈秒刻度）安全轉為秒數。
-#[must_use]
-pub fn ticks_100ns_to_secs(ticks: i64) -> u32 {
-    if ticks <= 0 {
-        return 0;
-    }
-    u32::try_from(ticks / 10_000_000).unwrap_or(u32::MAX)
 }
 
 /// 將 Windows `SourceAppUserModelId` 正規化為易讀的友善應用程式名稱。
@@ -365,6 +479,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_clear_no_counts_as_a_refusal() {
+        assert_eq!(outcome(Some(true)), SeekOutcome::Accepted);
+        assert_eq!(outcome(Some(false)), SeekOutcome::Refused);
+        assert_eq!(outcome(None), SeekOutcome::NotAttempted);
+    }
+
+    #[test]
     fn normalizes_common_source_app_ids() {
         assert_eq!(normalize_source_app_name("Spotify.exe"), "Spotify");
         assert_eq!(
@@ -385,12 +506,5 @@ mod tests {
             "CustomPlayer"
         );
         assert_eq!(normalize_source_app_name(""), "");
-    }
-
-    #[test]
-    fn converts_100ns_ticks_safely() {
-        assert_eq!(ticks_100ns_to_secs(-100), 0);
-        assert_eq!(ticks_100ns_to_secs(0), 0);
-        assert_eq!(ticks_100ns_to_secs(1_850_000_000), 185);
     }
 }
