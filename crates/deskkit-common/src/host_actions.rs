@@ -70,6 +70,8 @@ pub const PERM_CALENDAR_OPEN: &str = "calendar.open";
 pub const PERM_CARD_PROMPT: &str = "card.prompt";
 /// 權限名稱：切換自己卡片上的照片，並開啟資料夾選擇視窗（小工具拿不到路徑與照片內容）。
 pub const PERM_ALBUM_CONTROL: &str = "album.control";
+/// 讀取使用者選的資料夾裡的歌詞檔（只有內建的媒體小工具）。
+pub const PERM_MEDIA_LYRICS: &str = "media.lyrics";
 
 /// `card/prompt` 的動詞。
 const CARD_PROMPT_VERB: &str = "card/prompt";
@@ -304,6 +306,12 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
             "album/pick-folder",
             "album/rescan",
         ],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_MEDIA_LYRICS,
+        description_zh: "由 DeskKit 在你選的資料夾裡找目前這首歌的歌詞檔（.lrc），並把歌詞交給這張卡片",
+        verbs: &["lyrics/pick-folder"],
         requires_clipboard_write: false,
     },
 ];

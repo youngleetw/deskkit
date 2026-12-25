@@ -68,6 +68,7 @@ fn packet(
         font_family: None,
         tile_images: None,
         photos: None,
+        cover: None,
         card_hover: 0.0,
     }
 }

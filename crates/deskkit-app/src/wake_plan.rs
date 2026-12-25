@@ -58,11 +58,13 @@ pub enum WakeReason {
     Wallpaper,
     /// 相簿的下一次換片
     Album,
+    /// 唱片、頻譜、歌詞換行與網路品質（只有看得見時）
+    LiveCards,
 }
 
 impl WakeReason {
     /// 全部原因（報告輸出的固定順序）。
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::WidgetWakeup,
         Self::DeferredAction,
         Self::Stack,
@@ -84,6 +86,7 @@ impl WakeReason {
         Self::RunDeadline,
         Self::Wallpaper,
         Self::Album,
+        Self::LiveCards,
     ];
 
     /// 報告中的鍵名。
@@ -111,6 +114,7 @@ impl WakeReason {
             Self::RunDeadline => "run_deadline",
             Self::Wallpaper => "wallpaper",
             Self::Album => "album",
+            Self::LiveCards => "live_cards",
         }
     }
 
@@ -289,7 +293,7 @@ pub fn desktop_inputs(
     telemetry_paced: bool,
     widgets: &mut [crate::ActiveWidget],
     toast_wait_ms: Option<u32>,
-) -> [WakeInput; 7] {
+) -> [WakeInput; 8] {
     let widget_ms = merged_widget_wait(
         crate::policy::idle_wait_ms(
             crate::current_unix_ms(),
@@ -323,6 +327,16 @@ pub fn desktop_inputs(
         WakeInput::always(crate::persist::next_due(), WakeReason::Persist),
         WakeInput::active(gauge_due, WakeReason::GaugeStep),
         WakeInput::active(crate::album_host::next_due(widgets, now), WakeReason::Album),
+        WakeInput::active(
+            [
+                crate::media_host::next_due(paused),
+                crate::net_quality::next_due(paused),
+            ]
+            .into_iter()
+            .flatten()
+            .min(),
+            WakeReason::LiveCards,
+        ),
     ]
 }
 

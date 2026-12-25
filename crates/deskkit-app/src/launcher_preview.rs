@@ -185,6 +185,7 @@ fn render_shot(
         font_family: None,
         tile_images: shot.tile_images.clone(),
         photos: None,
+        cover: None,
         card_hover: 0.0,
     };
     let frame = target

@@ -436,6 +436,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 | `album.control` | `album/next`、`prev`、`toggle`、`pick-folder`、`rescan` | 點擊 | 換照片、暫停與選擇照片資料夾（目前只開放官方小工具） |
+| `media.lyrics` | `lyrics/pick-folder` | 點擊 | 選擇放 `.lrc` 歌詞檔的資料夾（目前只開放官方小工具） |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
@@ -631,11 +632,11 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 | :--- | :--- |
 | 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
 | 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
-| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
+| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`link_quality`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
-| 媒體 | `player`、`player_volume`、`player_cover` |
+| 媒體 | `player`、`player_volume`、`player_cover`、`vinyl`、`lyrics`、`spectrum` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
@@ -716,6 +717,10 @@ disk-space = ["disk.space"]                    # 鍵是 mode 的選項值
 [permissions.telemetry_hidden_at.all]          # 選填：mode = "all" 時，某些尺寸看不到的頻道
 "disk.io" = ["small_2x2"]
 
+[permissions.telemetry_when."disk.io"]         # 選填：設定符合時才採集
+key = "mode"
+any_of = ["disk-io", "all"]
+
 [[config]]
 key = "mode"
 label = "模式"
@@ -747,6 +752,8 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   其他小工具也在用的頻道照樣會採集，你的小工具仍可能在別的模式收到有權限的資料。
 - **`[permissions.telemetry_hidden_at.<mode>]`**：`頻道 = [尺寸]`，宿主在這些尺寸不為這張卡片採集該頻道
   （例如小卡片放不下程式排行）。只列出任何設定下都看不到的組合；同樣只影響採集，不改變權限。
+- **`[permissions.telemetry_when."頻道"]`**：選填，寫法與 `visible_when` 相同（`key` 加 `equals` 或 `any_of`）。設定符合時才採集這個頻道，
+  例如只有某一種顯示風格用得到的磁碟空間；同樣只影響採集，不改變權限。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫不列出標成 `legacy` 的 `mode` 選項；
   設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
 - **`visible_when`**（`[[config]]` 與 `[[actions]]`）：`key` 是同一份 Manifest 已宣告的設定；`equals`（單一值）與

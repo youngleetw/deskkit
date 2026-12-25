@@ -121,6 +121,7 @@ impl<'a> Pair<'a> {
             font_family: None,
             tile_images: None,
             photos: self.photos.clone(),
+            cover: None,
             card_hover: 0.0,
         }
     }

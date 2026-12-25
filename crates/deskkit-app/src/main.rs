@@ -40,6 +40,8 @@ mod logging;
 mod low_battery;
 mod manager_bench;
 mod manager_cover;
+mod media_host;
+mod net_quality;
 mod notifications;
 mod open_targets;
 mod package_file;
@@ -544,6 +546,8 @@ impl ActiveWidget {
             })
             .with_context(|| format!("WASM on_render 失敗 ({})", self.id()))?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+        let mut nodes = nodes;
+        media_host::dress(self, &mut nodes);
         Ok((nodes, elapsed_us))
     }
 }
@@ -3331,7 +3335,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let fullscreen_poll = (last_suspended
                 && !(hidden_all || session_locked || power_suspended))
                 || (!paused && widgets.iter().any(|w| w.covered));
-            let [w0, w1, w2, w3, w4, w5, w6] = wake_plan::desktop_inputs(
+            let [w0, w1, w2, w3, w4, w5, w6, w7] = wake_plan::desktop_inputs(
                 now,
                 paused,
                 worker.paces_ui_thread(),
@@ -3346,6 +3350,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 w4,
                 w5,
                 w6,
+                w7,
                 WakeInput::always(removals.next_due(), WakeReason::Removal),
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
@@ -6404,6 +6409,8 @@ fn step_desktop_widgets_frame(
         worker.trigger_refresh();
     }
     album_host::step(widgets, configs_dir, paint_resources);
+    media_host::step(widgets, configs_dir);
+    net_quality::step(widgets);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -7270,6 +7277,7 @@ fn execute_host_actions(
                         || card_dialogs::handle_prompt(widget, action_path)
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
+                        || media_host::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -7657,7 +7665,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
         for (slot, (size, theme, glass)) in variants.into_iter().enumerate() {
             let (w_dip, h_dip) = size.dip_dimensions();
-            let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                 size,
                 width_dip: w_dip,
                 height_dip: h_dip,
@@ -7666,6 +7674,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
+            media_host::dress_sample(&mut nodes);
             // 變體依序取樣桌布不同區域，檢驗玻璃材質在各種底圖上的可讀性
             let origin_x = 160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190;
             let origin_y = 120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170;
@@ -7676,6 +7685,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 theme,
                 screen_origin_px: (origin_x, origin_y),
                 photos: album_host::sample_photos(&nodes),
+                cover: media_host::sample_cover(&nodes),
                 card_hover: 0.0,
                 nodes: nodes.into(),
                 opacity: 1.0,
@@ -7826,7 +7836,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             );
             for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
                 let (w_dip, h_dip) = size.dip_dimensions();
-                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                     size: *size,
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -7835,6 +7845,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     accent_rgba: 0x0A84_FFFF,
                     timestamp_ms: now_ms,
                 })?;
+                media_host::dress_sample(&mut nodes);
                 let packet = RenderPacket {
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -7845,6 +7856,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
                     ),
                     photos: album_host::sample_photos(&nodes),
+                    cover: media_host::sample_cover(&nodes),
                     card_hover: 0.0,
                     nodes: nodes.into(),
                     opacity: 1.0,
@@ -10319,7 +10331,7 @@ fn render_all_sizes(
     let mut rendered = Vec::with_capacity(pkg.manifest.widget.sizes.len());
     for size in &pkg.manifest.widget.sizes {
         let (width_dip, height_dip) = size.dip_dimensions();
-        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+        let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
             size: *size,
             width_dip,
             height_dip,
@@ -10328,6 +10340,7 @@ fn render_all_sizes(
             accent_rgba: 0x0A84_FFFF,
             timestamp_ms: now_ms,
         })?;
+        media_host::dress_sample(&mut nodes);
         rendered.push(nodes);
     }
     Ok(rendered)
@@ -10534,6 +10547,7 @@ impl LayoutAuditor<'_> {
                 theme: self.theme,
                 screen_origin_px: (0, 0),
                 photos: album_host::sample_photos(nodes),
+                cover: media_host::sample_cover(nodes),
                 card_hover: 0.0,
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
@@ -12741,7 +12755,8 @@ fn render_dirty_widgets(
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        let gpu_only = step_due || glass_moved || tone_changed || font_changed;
+        let art_moved = media_host::take_moved(w);
+        let gpu_only = step_due || glass_moved || tone_changed || font_changed || art_moved;
         if !w.dirty && !gpu_only {
             continue;
         }
@@ -12824,6 +12839,7 @@ fn render_dirty_widgets(
             font_family: w.font_family.clone(),
             tile_images: launcher_host::tile_images(w),
             photos: album_host::photos(w, show_outgoing),
+            cover: media_host::cover(w),
             card_hover: w.animator.card_hover(),
         };
 
