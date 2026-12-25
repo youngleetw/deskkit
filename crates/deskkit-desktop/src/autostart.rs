@@ -66,7 +66,6 @@ unsafe extern "system" {
 #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn RegDeleteTreeW(hkey: isize, sub_key: *const u16) -> u32;
-    fn RegDeleteKeyW(hkey: isize, sub_key: *const u16) -> u32;
 }
 
 /// `HKEY_CURRENT_USER` 下的一個字串值位置（正式使用 [`Self::current_user_run`]；測試可改用暫存子機碼）。
@@ -432,18 +431,6 @@ fn delete_subkey_tree(subkey: &str) -> u32 {
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) }
 }
 
-/// 刪除 `HKEY_CURRENT_USER` 下的空子機碼（還有子機碼時失敗、不影響其他測試；只供測試清除共用的父機碼）。
-#[cfg(test)]
-fn delete_empty_subkey(subkey: &str) -> u32 {
-    let subkey = wide(subkey);
-    // SAFETY: 緩衝區以 NUL 結尾並存活至呼叫返回；`RegDeleteKeyW` 不會刪除仍有子機碼的機碼。
-    unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr()) }
-}
-
-/// 測試共用的暫存父機碼（`HKCU\Software\DeskKitTests`）。
-#[cfg(test)]
-const TEST_PARENT_SUBKEY: &str = r"Software\DeskKitTests";
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -504,10 +491,11 @@ mod tests {
         assert_eq!(loc.value_name, "DeskKit");
     }
 
+    /// 每個測試用自己的暫存機碼：共用父機碼時，一邊刪除父機碼會讓另一邊建立子機碼失敗。
     /// 在暫存子機碼（不是真正的 Run 機碼）上完整走過開啟、改寫、關閉與讀回，最後刪除整個暫存子機碼。
     #[test]
     fn set_and_query_round_trip_through_the_registry() {
-        let subkey = format!(r"Software\DeskKitTests\Autostart{}", std::process::id());
+        let subkey = format!(r"Software\DeskKitTests.Autostart{}", std::process::id());
         let loc = RegistryValueLocation {
             subkey: subkey.clone(),
             value_name: AUTOSTART_VALUE_NAME.to_string(),
@@ -550,8 +538,6 @@ mod tests {
         assert_eq!(read_registry_string(&loc).expect("read"), None);
 
         assert_eq!(delete_subkey_tree(&subkey), ERROR_SUCCESS);
-        // 父機碼只在已經空了時刪除（其他測試可能同時使用自己的子機碼）
-        let _ = delete_empty_subkey(TEST_PARENT_SUBKEY);
         assert_eq!(
             read_registry_string(&loc).expect("read after cleanup"),
             None
@@ -597,7 +583,7 @@ mod tests {
     #[test]
     fn startup_approval_reads_three_states_from_the_registry() {
         let subkey = format!(
-            r"{TEST_PARENT_SUBKEY}\StartupApproved{}",
+            r"Software\DeskKitTests.StartupApproved{}",
             std::process::id()
         );
         let loc = RegistryValueLocation {
@@ -627,7 +613,6 @@ mod tests {
         assert_eq!(query_startup_approval(&loc), StartupApproval::NotSet);
 
         assert_eq!(delete_subkey_tree(&subkey), ERROR_SUCCESS);
-        let _ = delete_empty_subkey(TEST_PARENT_SUBKEY);
         assert_eq!(read_registry_binary(&loc, 16), None);
     }
 }
