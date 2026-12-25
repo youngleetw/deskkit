@@ -272,8 +272,11 @@ impl LauncherWidget {
         if groups.len() < 4
             && let Some(at) = groups.iter().position(|g| g.title == FILES_TITLE)
         {
-            let (folders, files): (Vec<&Slot>, Vec<&Slot>) =
-                groups[at].slots.iter().partition(|slot| slot.is_folder());
+            let (folders, files): (Vec<&Slot>, Vec<&Slot>) = groups[at]
+                .slots
+                .iter()
+                .copied()
+                .partition(|slot| slot.is_folder());
             groups[at] = Section {
                 title: "資料夾",
                 slots: folders,
