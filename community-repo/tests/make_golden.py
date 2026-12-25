@@ -46,7 +46,6 @@ def main() -> None:
         ROOT, REPO, COMMIT, WATER, "deskkit-widgets", 12, args.built, "2026-12-24",
         build_index.describe_with(args.wgt.resolve()),
     )
-    entry["latest"]["min_host_version"] = HOST
     revocation = {
         "id": "io.github.sample-dev.example", "wasm_sha256": [REVOKED_HASH],
         "reason": "樣本：會把使用者帶到誤導的網站", "date": "2026-12-20",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tomllib
 import unittest
 
 from support import ROOT
@@ -42,6 +43,10 @@ class Golden(unittest.TestCase):
         contents = build_index.package_contents((GOLDEN / self.info["files"]["package"]).read_bytes())
         self.assertEqual(latest["manifest_sha256"], fmt.sha256(contents["manifest.toml"]))
         self.assertEqual(latest["wasm_sha256"], fmt.sha256(contents["widget.wasm"]))
+        # DeskKit 安裝時會逐項核對索引與套件裡的清單
+        widget = tomllib.loads(contents["manifest.toml"].decode("utf-8"))["widget"]
+        for key in ("version", "min_host_version", "wit_version"):
+            self.assertEqual(latest[key], widget[key], key)
         build_index.check_previews((GOLDEN / self.info["files"]["previews"]).read_bytes(), latest["styles"])
 
 
