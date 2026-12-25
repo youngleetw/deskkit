@@ -752,9 +752,14 @@ fn overview_vram_comes_from_the_gpu_detail_only() {
     assert!(widget.on_performance(&performance(12.0)));
     assert!(shows(&widget, WidgetSize::Large4x4, "3.0 / 12.0 GB"));
     assert!(!shows(&widget, WidgetSize::Large4x4, "8.0 GB"));
-    // 細項不見了：回到未知，不留下舊的用量
-    widget.on_telemetry(&telemetry(12.0, 1));
-    assert!(widget.on_performance(&PerformanceBatch::default()));
+    // 細項不見了：短暫的缺漏沿用上一筆，持續沒有才回到未知，不留下舊的用量
+    let mut redrawn = false;
+    for seq in 1..=5 {
+        assert!(shows(&widget, WidgetSize::Large4x4, "3.0 / 12.0 GB"));
+        widget.on_telemetry(&telemetry(12.0, seq));
+        redrawn |= widget.on_performance(&PerformanceBatch::default());
+    }
+    assert!(redrawn);
     assert!(!shows(&widget, WidgetSize::Large4x4, "GB"));
 }
 
@@ -777,4 +782,134 @@ fn the_manifest_knows_which_sizes_show_each_channel() {
         &looks,
         &loads,
     );
+}
+
+/// 每張走勢圖的點。
+fn chart_points(nodes: &[FlatUiNode]) -> Vec<Vec<f32>> {
+    nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::Sparkline { primary, .. } => Some(primary.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 依序少掉顯示卡細項的某一部分。
+fn gpu_gaps() -> Vec<(&'static str, Option<GpuDetailSnapshot>)> {
+    let full = || performance(40.0).gpu_detail.unwrap_or_default();
+    vec![
+        ("整份", None),
+        (
+            "引擎",
+            Some(GpuDetailSnapshot {
+                engines: Vec::new(),
+                ..full()
+            }),
+        ),
+        (
+            "一個引擎",
+            Some(GpuDetailSnapshot {
+                engines: full().engines.into_iter().take(1).collect(),
+                ..full()
+            }),
+        ),
+        (
+            "記憶體用量",
+            Some(GpuDetailSnapshot {
+                dedicated_used_bytes: 0,
+                dedicated_total_bytes: 0,
+                shared_used_bytes: 0,
+                shared_total_bytes: 0,
+                ..full()
+            }),
+        ),
+        (
+            "溫度",
+            Some(GpuDetailSnapshot {
+                temperature_c: None,
+                ..full()
+            }),
+        ),
+    ]
+}
+
+/// 讀數中斷一兩拍：每一格的文字與版面都和上一格相同，走勢仍然每拍移一格。
+#[test]
+fn a_short_gap_keeps_every_gpu_number_and_the_layout() {
+    for look in looks()
+        .into_iter()
+        .filter(|l| l.contains("mode = gpu") || l.starts_with("mode = overview"))
+    {
+        for (what, detail) in gpu_gaps() {
+            let mut widget = fed(&look, 40.0);
+            for size in SIZES {
+                let before = flat(&widget, size);
+                for seq in [10, 11] {
+                    let mut batch = telemetry(40.0, seq);
+                    if detail.as_ref().is_none_or(|d| d.engines.is_empty()) {
+                        batch.gpu = None;
+                    }
+                    widget.on_telemetry(&batch);
+                    let mut perf = performance(40.0);
+                    perf.gpu_detail.clone_from(&detail);
+                    widget.on_performance(&perf);
+                    let now = flat(&widget, size);
+                    let steady = |nodes: &[FlatUiNode]| -> Vec<String> {
+                        // 「過去 N 秒」照常增加
+                        let all = texts(nodes);
+                        all.into_iter().filter(|t| !t.contains("過去")).collect()
+                    };
+                    assert_eq!(steady(&now), steady(&before), "{look} {size:?} 少了{what}");
+                    assert_eq!(now.len(), before.len(), "{look} {size:?} 少了{what}");
+                }
+                widget = fed(&look, 40.0);
+            }
+        }
+    }
+}
+
+/// 缺漏一拍時走勢仍前進一格，下一筆到達時不會一次移兩格。
+#[test]
+fn trends_move_one_step_per_beat_through_a_gap() {
+    for look in ["mode = gpu", "mode = overview\ndisplay_mode = gpu"] {
+        let mut widget = SystemMonitorWidget::default();
+        assert!(widget.on_init(look).is_ok());
+        let mut last: Vec<Vec<f32>> = Vec::new();
+        for seq in 0..60_u16 {
+            let pct = f32::from(seq % 40) + 1.0;
+            let (mut batch, mut perf) = (telemetry(pct, u64::from(seq)), performance(pct));
+            if [50, 55, 56].contains(&seq) {
+                (batch.gpu, perf.gpu_detail) = (None, None);
+            }
+            widget.on_telemetry(&batch);
+            widget.on_performance(&perf);
+            let points = chart_points(&flat(&widget, WidgetSize::XLarge6x4));
+            if seq > 46 {
+                for (new, old) in points.iter().zip(&last) {
+                    assert_eq!(new[..new.len() - 1], old[1..], "{look} 第 {seq} 拍");
+                }
+            }
+            last = points;
+        }
+    }
+}
+
+/// 長時間暫停之後的第一批沒有細項：暫停前的數字不當成現在的。
+#[test]
+fn values_from_before_a_long_pause_are_not_shown_as_current() {
+    for look in ["mode = gpu", "mode = overview\ndisplay_mode = gpu"] {
+        let mut widget = fed(look, 40.0);
+        let mut batch = telemetry(12.0, 4_000);
+        batch.gpu = None;
+        widget.on_telemetry(&batch);
+        widget.on_performance(&PerformanceBatch::default());
+        for size in SIZES {
+            let shown = texts(&flat(&widget, size));
+            assert!(
+                !shown.iter().any(|t| t.contains("40%") || t.contains("GB")),
+                "{look} {size:?} {shown:?}"
+            );
+        }
+    }
 }

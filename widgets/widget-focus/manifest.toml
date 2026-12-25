@@ -40,6 +40,7 @@ picture = "todo_list"
 [[config.options]]
 value = "grid"
 label = "雙欄"
+same_at = ["narrow_1x2", "short_2x1", "small_2x2", "tall_2x4"]
 picture = "todo_grid"
 
 [[config.options]]

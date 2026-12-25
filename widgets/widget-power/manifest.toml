@@ -36,11 +36,13 @@ presentation = "tiles"
 [[config.options]]
 value = "multi-device"
 label = "裝置電量"
+description = "電腦、滑鼠、鍵盤與耳機的電量"
 picture = "icon:devices"
 
 [[config.options]]
 value = "single-device"
 label = "單一裝置"
+description = "專注看一部裝置的電量"
 picture = "icon:battery"
 
 [[config]]

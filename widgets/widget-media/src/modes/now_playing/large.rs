@@ -75,6 +75,7 @@ impl NowPlayingMode {
     /// 還有多久播完；長度未知時為 `None`。
     fn remaining(&self) -> Option<String> {
         let media = self.media.as_ref().filter(|m| m.duration_secs > 0)?;
+        self.timeline_drawn.set(true);
         Some(Self::format_mm_ss(
             media.duration_secs.saturating_sub(media.position_secs),
         ))
@@ -524,7 +525,7 @@ impl NowPlayingMode {
         } else {
             self.album()
         };
-        let remaining = self.remaining().filter(|_| self.show_timeline);
+        let remaining = self.show_timeline.then(|| self.remaining()).flatten();
         [
             ("專輯", album.to_string()),
             ("來源", self.source_name().to_string()),

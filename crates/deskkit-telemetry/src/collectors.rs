@@ -856,6 +856,8 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             self.audio_endpoint = None;
         }
 
+        // 現在讀不到音量：不把很久以前的音量當成目前的，拔光裝置的卡片才能說「沒有輸出裝置」
+        batch.audio = None;
         let Some(ref enumerator) = self.audio_enumerator else {
             return;
         };
@@ -922,7 +924,7 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 
     fn sample_media(&mut self, batch: &mut MaskedTelemetryBatch) {
-        batch.media = self.media.sample();
+        (batch.media, batch.media_timeline) = self.media.sample();
     }
 
     fn cpu_from_cores(&mut self, batch: &mut MaskedTelemetryBatch) -> bool {
