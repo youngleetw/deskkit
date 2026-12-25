@@ -126,6 +126,7 @@ fn ai_state_follows_the_credential_and_the_last_fetch() {
     let _serial = AI_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry().ai_seen.clear();
     let dir = temp("ai");
     let package = "com.deskkit.ai-usage";
     let (a, b) = (Account::Ai("openrouter"), Account::Ai("gemini"));
@@ -482,6 +483,7 @@ fn official_programs_run_only_after_the_user_chooses_them() {
     let _serial = AI_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry().ai_seen.clear();
     let dir = temp("local");
     let (package, account) = (ai_login::WIDGET_ID, Account::Ai("gemini"));
     let config = BTreeMap::new();

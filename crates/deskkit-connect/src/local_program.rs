@@ -232,7 +232,13 @@ mod tests {
     /// 以固定內容的指令檔代替官方程式。
     fn script(dir: &Path, text: &str, limit: Duration) -> Result<Finished, RunFault> {
         std::fs::write(dir.join("fake.cmd"), text).expect("script");
-        run(&cmd(), &["/d", "/c", "fake.cmd"], dir, limit, Permit::now())
+        run(
+            &cmd(),
+            &["/d", "/c", r".\fake.cmd"],
+            dir,
+            limit,
+            Permit::now(),
+        )
     }
 
     #[test]
@@ -296,7 +302,7 @@ mod tests {
         let worker = {
             let dir = dir.clone();
             std::thread::spawn(move || {
-                run(&cmd(), &["/d", "/c", "wait.cmd"], &dir, long, permit).err()
+                run(&cmd(), &["/d", "/c", r".\wait.cmd"], &dir, long, permit).err()
             })
         };
         let started = Instant::now();
@@ -322,7 +328,7 @@ mod tests {
         )
         .expect("child");
         let started = Instant::now();
-        let text = "@start /b cmd /d /c child.cmd\r\n@ping -n 30 127.0.0.1 >nul\r\n";
+        let text = "@start /b cmd /d /c .\\child.cmd\r\n@ping -n 30 127.0.0.1 >nul\r\n";
         let result = script(&dir, text, Duration::from_millis(1500));
         assert_eq!(result.err(), Some(RunFault::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10));
