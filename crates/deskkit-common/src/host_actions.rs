@@ -70,6 +70,8 @@ pub const PERM_CALENDAR_OPEN: &str = "calendar.open";
 pub const PERM_CARD_PROMPT: &str = "card.prompt";
 /// 權限名稱：切換自己卡片上的照片，並開啟資料夾選擇視窗（小工具拿不到路徑與照片內容）。
 pub const PERM_ALBUM_CONTROL: &str = "album.control";
+/// 權限名稱：操作使用者在管理中心加入的家庭裝置與場景（小工具拿不到位址與金鑰）。
+pub const PERM_HOME_CONTROL: &str = "home.control";
 
 /// `card/prompt` 的動詞。
 const CARD_PROMPT_VERB: &str = "card/prompt";
@@ -303,6 +305,19 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
             "album/toggle",
             "album/pick-folder",
             "album/rescan",
+        ],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_HOME_CONTROL,
+        description_zh: "在你點擊時，由 DeskKit 經區域網路操作你加入的家庭裝置與場景（小工具拿不到位址與金鑰）",
+        verbs: &[
+            "home/set",
+            "home/power",
+            "home/run",
+            "home/scene",
+            "home/refresh",
+            "home/manage",
         ],
         requires_clipboard_write: false,
     },
