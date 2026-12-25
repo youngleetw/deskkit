@@ -4046,7 +4046,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     cmd,
                     TrayCommand::SystemSettingsChanged
                         | TrayCommand::DisplayTopologyChanged
-                        | TrayCommand::PowerResumed
+                        | TrayCommand::PowerResumed { .. }
                 )
             }) {
                 controls_host::refresh();
