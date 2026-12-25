@@ -1758,7 +1758,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let gpu = crate::SharedGpuDevice::new_warp().expect("warp");
         let mut ui = shelf_ui();
         paint_offscreen(&gpu, &mut ui);
-        assert!(!ui.thumb_wants.is_empty());
+        assert_ne!(ui.thumb_wants, []);
         for want in ui.thumb_wants.clone() {
             assert!(!want.live, "收合的列不做即時更新");
             let Damage::Areas(areas) = ui.thumb_damage([&want.key].into_iter()) else {

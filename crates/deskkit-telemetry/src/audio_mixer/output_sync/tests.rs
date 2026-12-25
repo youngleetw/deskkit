@@ -342,8 +342,8 @@ fn a_device_that_never_answers_is_retried_once_per_cause() {
             assert!(!state.should_retry(Some(1)));
         }
         assert!(!state.recovery.end_round(false));
-        let stale = state.give_up(Some(vec!["dead".to_string()]));
-        assert_eq!(stale, cause == 1, "只有顯示過舊資料時才叫醒宿主");
+        let hidden = state.give_up(Some(vec!["dead".to_string()]));
+        assert_eq!(hidden, cause == 1, "只有顯示過舊資料時才叫醒宿主");
         // 放棄之後：不再重試，也不再顯示它
         for _ in 0..5 {
             assert_eq!(ids(state.accept(cause, reading())), ("ok".to_string(), 0));

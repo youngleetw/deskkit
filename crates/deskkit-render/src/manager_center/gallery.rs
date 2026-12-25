@@ -1576,7 +1576,7 @@ mod tests {
                     .flatten()
                     .zip(layout.groups.iter().flat_map(|g| &g.blocks))
                 {
-                    assert!(block.tiles.is_empty());
+                    assert_eq!(block.tiles, []);
                     if content.size.is_none() {
                         continue;
                     }
@@ -1760,7 +1760,7 @@ mod tests {
         let gone = cache.trim(3000, |k| keys[..3].contains(k));
         assert_eq!((gone.len(), cache.image_bytes()), (7, 1200));
         assert!(keys[..3].iter().all(|k| cache.contains(k)));
-        assert!(cache.trim(100, |k| keys[..3].contains(k)).is_empty());
+        assert_eq!(cache.trim(100, |k| keys[..3].contains(k)), []);
     }
 
     #[test]
