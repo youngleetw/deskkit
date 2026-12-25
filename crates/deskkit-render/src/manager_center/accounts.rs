@@ -212,6 +212,29 @@ enum ConfirmKind {
     SignIn(&'static str),
     /// 只看說明
     About(&'static str),
+    /// 家庭頁的確認（見 `home_ui`）
+    Home(HomeAsk),
+}
+
+/// 家庭頁要確認的事 `(本機編號)`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HomeAsk {
+    /// 移除裝置
+    RemoveDevice(String),
+    /// 移除場景
+    RemoveScene(String),
+    /// 把型號送到外部網站以取得完整功能
+    FetchSpec(String),
+}
+
+impl ConfirmKind {
+    /// 會刪除東西：內文是一段話，按鈕是紅色。
+    const fn is_removal(&self) -> bool {
+        matches!(
+            self,
+            Self::Remove(_) | Self::Home(HomeAsk::RemoveDevice(_) | HomeAsk::RemoveScene(_))
+        )
+    }
 }
 
 /// 顯示中的確認工作表。
@@ -252,6 +275,25 @@ pub(super) struct AccountUi {
 }
 
 impl AccountUi {
+    /// 顯示家庭頁的確認工作表。
+    pub(super) fn ask_home(
+        &mut self,
+        instance_key: String,
+        ask: HomeAsk,
+        title: String,
+        body: String,
+        button: &'static str,
+    ) {
+        self.confirm = Some(AccountConfirm {
+            instance_key,
+            kind: ConfirmKind::Home(ask),
+            title,
+            body,
+            button: Some(button),
+            origin: AccountHit::Add,
+        });
+    }
+
     /// 確認工作表開啟中（蓋在整個視窗上）。
     pub(super) fn sheet_open(&self) -> bool {
         self.confirm.is_some()
@@ -873,7 +915,7 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 改寫這個實例的設定（回傳後由呼叫端送出即時變更）。
-    fn set_account_config(&mut self, w_idx: usize, key: &str, value: String) {
+    pub(super) fn set_account_config(&mut self, w_idx: usize, key: &str, value: String) {
         if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
             entry.config_values.insert(key.to_string(), value);
             let instance = entry.instance_key.clone();
@@ -1140,6 +1182,10 @@ impl WindowRuntime<'_, '_> {
         let Some(confirm) = self.ui.accounts.confirm.take() else {
             return;
         };
+        if let ConfirmKind::Home(ask) = confirm.kind {
+            self.home_answered(hwnd, &confirm.instance_key, ask, accept);
+            return;
+        }
         let w_idx = self
             .ui
             .widgets
@@ -1160,7 +1206,7 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         match &confirm.kind {
-            ConfirmKind::About(_) => {}
+            ConfirmKind::About(_) | ConfirmKind::Home(_) => {}
             ConfirmKind::SignIn(id) => {
                 let service = self
                     .ui
@@ -1859,7 +1905,7 @@ pub(super) unsafe fn paint_confirm_sheet(
         * super::measure_wrapped_lines(dwrite, &confirm.title, 15.0, 600, text_w).clamp(1, 2)
             as f32;
     // 登入說明是一行一點的條列；登出與移除是一段話
-    let bullets = !matches!(confirm.kind, ConfirmKind::Remove(_));
+    let bullets = !confirm.kind.is_removal();
     let indent = if bullets { BULLET_INDENT } else { 0.0 };
     let gap = if bullets { BULLET_GAP } else { 0.0 };
     let mut body_h = -gap;
@@ -1936,9 +1982,10 @@ pub(super) unsafe fn paint_confirm_sheet(
         let w_idx = ui.active_tab.saturating_sub(MANAGER_FIRST_WIDGET_TAB);
         let btn_top = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
         let mut right = geom.text_r;
-        let accept_kind = match confirm.kind {
-            ConfirmKind::Remove(_) => ButtonKind::Destructive,
-            ConfirmKind::SignIn(_) | ConfirmKind::About(_) => ButtonKind::Normal,
+        let accept_kind = if confirm.kind.is_removal() {
+            ButtonKind::Destructive
+        } else {
+            ButtonKind::Normal
         };
         let accept = confirm.button.map(|label| (true, label, accept_kind));
         let dismiss = (false, confirm.dismiss_label(), ButtonKind::Primary);

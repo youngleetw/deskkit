@@ -31,6 +31,7 @@ mod first_run_network;
 mod gallery_drop;
 mod glass_preview;
 mod gpu_recovery;
+mod home_host;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
@@ -3443,6 +3444,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
+        home_host::set_paused(icons_paused, session_locked || power_suspended);
 
         let mut got_telemetry = false;
         if !pump_pending_messages(WM_APP_TELEMETRY, &mut got_telemetry) {
@@ -3792,6 +3794,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         icon_watcher_paused = icons_paused;
                                         icon_watcher.set_paused(icons_paused);
                                     }
+                                    home_host::set_paused(
+                                        icons_paused,
+                                        session_locked || power_suspended,
+                                    );
                                     backdrop_sync.recheck_if_due(
                                         opts,
                                         &gpu,
@@ -4546,8 +4552,20 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     *slot = account_desk.query(seen, &env);
                                     false
                                 }
+                                ManagerHostEvent::QueryHome(seen, slot) => {
+                                    *slot = home_host::query(seen, &configs_dir);
+                                    false
+                                }
+                                ManagerHostEvent::HomeCommand(command, problem) => {
+                                    *problem = home_host::command(command);
+                                    true
+                                }
                                 ManagerHostEvent::QueryHostOptions(seen, slot) => {
-                                    *slot = option_desk.query(seen, &worker.latest_snapshot());
+                                    *slot = option_desk.query(
+                                        seen,
+                                        &worker.latest_snapshot(),
+                                        home_host::options(),
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::AccountCommand(command) => {
@@ -5329,8 +5347,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_layout_file: &mut layout_file_cb,
                             on_event: &mut event_cb,
                         };
-                        if let Some(final_res) = show_manager_center(&gpu, &center_input, callbacks)
-                        {
+                        let final_res = show_manager_center(&gpu, &center_input, callbacks);
+                        home_host::manager_closed();
+                        if let Some(final_res) = final_res {
                             let window = final_res
                                 .window_size_dip
                                 .map_or(persisted.manager_window_dip, |(w, h)| Some([w, h]));
@@ -5516,6 +5535,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
+        home_host::set_paused(icons_paused, session_locked || power_suspended);
         if hidden_all || session_locked || power_suspended {
             // 暫停中情境的維護不執行：只銷毀淡出中的卡片、讓到期的「復原」失效（不需要喚醒）
             scenes.pause_upkeep(Instant::now());
@@ -6404,6 +6424,7 @@ fn step_desktop_widgets_frame(
         worker.trigger_refresh();
     }
     album_host::step(widgets, configs_dir, paint_resources);
+    home_host::step(widgets, configs_dir);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -7270,6 +7291,7 @@ fn execute_host_actions(
                         || card_dialogs::handle_prompt(widget, action_path)
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
+                        || home_host::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -8079,6 +8101,7 @@ fn render_manager_previews(
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
     shots.extend(device_menu_shots(&base));
+    shots.extend(home_host::preview::shots(&base));
     shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));

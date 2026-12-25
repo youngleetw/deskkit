@@ -136,6 +136,8 @@ pub enum MenuOwner {
     ConfigChoice(usize, String),
     /// 帳號清單 `(小工具索引, 選單)`；項目識別碼見 `accounts`
     Account(usize, super::accounts::AccountMenu),
+    /// 家庭頁 `(小工具索引, 選單)`；項目識別碼見 `home_ui`
+    Home(usize, super::home_ui::HomeMenu),
     /// 清單設定的一項 `(小工具索引, 設定鍵, 第幾項)`；項目識別碼見 `list_field`
     ListItem(usize, String, usize),
     /// 清單設定的「＋ 新增」 `(小工具索引, 設定鍵)`；項目識別碼為要加入的值

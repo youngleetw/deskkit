@@ -33,12 +33,18 @@ impl OptionDesk {
         &mut self,
         seen: u64,
         snap: &MaskedTelemetryBatch,
+        home: Option<HostOptionList>,
     ) -> Option<(u64, Vec<HostOptionList>)> {
         // 還沒有任何無線裝置的讀數時不能說沒有裝置
-        let wireless = snap.wireless_devices.as_deref()?;
-        let list = power_devices(snap.battery.as_ref(), wireless, snap.timestamp_ms);
-        if self.revision == 0 || self.lists.first() != Some(&list) {
-            self.lists = vec![list];
+        let wireless = snap.wireless_devices.as_deref();
+        let power =
+            wireless.map(|list| power_devices(snap.battery.as_ref(), list, snap.timestamp_ms));
+        let lists: Vec<HostOptionList> = power.into_iter().chain(home).collect();
+        if lists.is_empty() {
+            return None;
+        }
+        if self.revision == 0 || self.lists != lists {
+            self.lists = lists;
             self.revision += 1;
         }
         (seen != self.revision).then(|| (self.revision, self.lists.clone()))
@@ -127,13 +133,18 @@ mod tests {
     #[test]
     fn the_list_has_a_new_revision_only_when_it_changes() {
         let mut desk = OptionDesk::default();
-        assert_eq!(desk.query(0, &MaskedTelemetryBatch::default()), None);
-        let (first, _) = desk.query(0, &snap(&[])).expect("沒有裝置也是一份清單");
-        assert_eq!(desk.query(first, &snap(&[])), None);
-        let (second, lists) = desk.query(first, &snap(&["A"])).expect("新清單");
+        assert_eq!(desk.query(0, &MaskedTelemetryBatch::default(), None), None);
+        let (first, _) = desk
+            .query(0, &snap(&[]), None)
+            .expect("沒有裝置也是一份清單");
+        assert_eq!(desk.query(first, &snap(&[]), None), None);
+        let (second, lists) = desk.query(first, &snap(&["A"]), None).expect("新清單");
         assert!(second != first && lists[0].options.len() == 1);
-        assert_eq!(desk.query(second, &snap(&["A"])), None);
-        assert!(desk.query(0, &snap(&["A"])).is_some(), "重新開啟管理中心");
+        assert_eq!(desk.query(second, &snap(&["A"]), None), None);
+        assert!(
+            desk.query(0, &snap(&["A"]), None).is_some(),
+            "重新開啟管理中心"
+        );
     }
 
     #[test]

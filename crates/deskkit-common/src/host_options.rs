@@ -1,6 +1,7 @@
 //! 由宿主提供的設定選項（`[[config]] options_from`）：選項不是寫死在資訊清單裡，而是目前實際有的東西。
 //!
-//! 目前只有一個來源 [`POWER_DEVICES`]：本機電池與現在讀得到電量的無線裝置。
+//! 來源有 [`POWER_DEVICES`]（本機電池與現在讀得到電量的無線裝置）與 [`HOME_DEVICES`]（使用者加入的
+//! 家庭裝置）。以下的規則屬於前者；後者的值是隨機產生的本機編號。
 //!
 //! - 宿主以 [`power_devices`] 建立清單，管理中心與卡片選單以 [`fill`] 併進欄位的選項，兩邊的內容相同。
 //! - 選了的裝置不在時，選項仍然留著並註明沒有連線，不會悄悄改成別的裝置。
@@ -18,6 +19,8 @@ use crate::{
 
 /// 來源：本機電池與現在讀得到電量的無線裝置。值的格式見 [`DeviceChoice`]。
 pub const POWER_DEVICES: &str = "power.devices";
+/// 來源：使用者加入的家庭裝置。值為本機編號。
+pub const HOME_DEVICES: &str = "home.devices";
 /// 使用 [`POWER_DEVICES`] 需要的遙測權限。
 pub const POWER_DEVICES_PERMISSION: &str = "power.wireless_devices";
 /// 以前另外指定裝置名稱的設定；[`upgrade`] 把它併進選項的值。
@@ -185,6 +188,27 @@ fn option(value: String, label: String, extra: OptionExtra) -> ConfigChoiceOptio
     }
 }
 
+/// [`HOME_DEVICES`] 目前的清單；每一台為 `(本機編號, 名稱, 房間)`。
+#[must_use]
+pub fn home_devices<'a>(
+    devices: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> HostOptionList {
+    HostOptionList {
+        source: HOME_DEVICES.to_string(),
+        options: devices
+            .map(|(id, name, room)| {
+                let extra = OptionExtra {
+                    origin: OptionOrigin::Host,
+                    detail: room.to_string(),
+                    ..OptionExtra::default()
+                };
+                option(id.to_string(), name.to_string(), extra)
+            })
+            .collect(),
+        names: Vec::new(),
+    }
+}
+
 /// [`POWER_DEVICES`] 目前的清單；`now_unix_ms` 用來寫出舊讀數是多久以前的。
 #[must_use]
 pub fn power_devices(
@@ -297,7 +321,7 @@ pub fn fill(field: &mut WidgetConfigField, value: &mut String, lists: &[HostOpti
             }
         }
     }
-    if list.is_some_and(|list| list.names.is_empty()) {
+    if list.is_some_and(|list| list.source == POWER_DEVICES && list.names.is_empty()) {
         let text = NO_DEVICES.to_string();
         field.options.push(host_only(text, String::new(), true));
     }
