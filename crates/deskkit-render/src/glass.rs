@@ -32,7 +32,9 @@ const READABLE: f32 = 4.5;
 /// 中等亮度的底上，對比公式低估白字、高估深字（門檻 [`FLIP_LUMA`] 處白字約 3:1、深墨字約 6:1，看起來卻差不多）；
 /// 選字色時白字的對比乘上這個倍數。
 const LIGHT_LOOKS: f32 = 1.45;
-/// 實際對比低於這個值就很難讀，每差一倍另加這麼多（不套用 [`LIGHT_LOOKS`]）：這時才拆開同一行。
+/// 最難讀的一小塊同樣低估白字，但只補這個倍數：雪地、沙灘上的白字真的會消失，不可放過。
+const LIGHT_PART: f32 = 1.1;
+/// 最難讀的一小塊低於這個值就很難讀，每差一倍另加這麼多（白字先乘 [`LIGHT_PART`]）。
 const HARD_TO_READ: (f32, f32) = (3.2, 3.0);
 /// 整段都看不清楚時另加這麼多，依看不清楚的面積比例計算：兩種字色都有一小塊看不清楚時，看得清楚的部分多的優先。
 const LOST_PART: f32 = 5.0;
@@ -318,11 +320,11 @@ impl Seen {
     /// 用白字、深墨字各有多難讀：`0.0` 為清楚；夠清楚之後再好的部分只算一點點。
     pub(crate) fn cost(self) -> [f32; 2] {
         let short = |of: f32, c: f32| (of / c).log2().max(0.0);
-        [(0, LIGHT_LOOKS), (1, 1.0)].map(|(at, looks)| {
+        [(0, LIGHT_LOOKS, LIGHT_PART), (1, 1.0, 1.0)].map(|(at, looks, part)| {
             let c = self.firmed[at] * looks;
             short(READABLE, c)
                 + 0.1 * short(ENOUGH, c)
-                + HARD_TO_READ.1 * short(HARD_TO_READ.0, self.worst[at])
+                + HARD_TO_READ.1 * short(HARD_TO_READ.0, self.worst[at] * part)
                 + LOST_PART * self.lost[at] / self.area.max(0.001)
         })
     }
@@ -427,7 +429,7 @@ struct Contrast {
 
 impl Under {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn contrast(&self, ink: ColorRgba) -> Contrast {
+    fn contrast(&self, ink: ColorRgba, part: f32) -> Contrast {
         /// 對比 `1.0..=ENOUGH` 分成幾階；只要最低的一成，不必排序。
         const STEPS: u16 = 100;
         let table = &*LINEAR;
@@ -440,7 +442,7 @@ impl Under {
             let c = contrast_of(shown, *base).clamp(1.0, ENOUGH);
             let square = c * c;
             sum += area / (square * square);
-            if c < HARD_TO_READ.0 {
+            if c * part < HARD_TO_READ.0 {
                 lost += area;
             }
             let step = (c - 1.0) / (ENOUGH - 1.0) * f32::from(STEPS);
@@ -465,9 +467,10 @@ impl Under {
         if self.area <= 0.0 {
             return None;
         }
-        let of = |t: &Tokens, alpha: f32| self.contrast(with_alpha(t.ink, alpha));
-        let [light, dark] = [&ON_DARK, &ON_LIGHT].map(|t| of(t, t.text_secondary.0).overall);
-        let firm = [&ON_DARK, &ON_LIGHT].map(|t| of(t, t.text_primary.1));
+        let inks = [(&ON_DARK, LIGHT_PART), (&ON_LIGHT, 1.0)];
+        let of = |t: &Tokens, alpha: f32, part: f32| self.contrast(with_alpha(t.ink, alpha), part);
+        let [light, dark] = inks.map(|(t, part)| of(t, t.text_secondary.0, part).overall);
+        let firm = inks.map(|(t, part)| of(t, t.text_primary.1, part));
         Some(Seen {
             light,
             dark,
@@ -483,13 +486,13 @@ impl Under {
     pub(crate) fn steps_up(&self, tones: &[ColorRgba]) -> usize {
         tones
             .iter()
-            .position(|ink| self.contrast(*ink).worst >= LEAST_TEXT_CONTRAST)
+            .position(|ink| self.contrast(*ink, 1.0).worst >= LEAST_TEXT_CONTRAST)
             .unwrap_or(tones.len().saturating_sub(1))
     }
 
     /// 量一段狀態文字；`status` 為 0 成功、1 警告、2 危險。
     pub(crate) fn status_seen(&self, status: usize) -> Option<StatusSeen> {
-        (self.area > 0.0).then(|| STATUS[status].map(|color| self.contrast(color).worst))
+        (self.area > 0.0).then(|| STATUS[status].map(|color| self.contrast(color, 1.0).worst))
     }
 }
 
