@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "sequence": 5,
+  "generated": "2026-12-25T02:12:00Z",
+  "widgets": [
+    {
+      "id": "io.github.deskkit-widgets.water",
+      "name": "喝水紀錄",
+      "description": "點一下記一杯，看今天喝了多少",
+      "category": "life",
+      "owner": "deskkit-widgets",
+      "license": "Apache-2.0",
+      "source": "https://github.com/example-org/deskkit-widgets/tree/0123456789abcdef0123456789abcdef01234567/widgets/io.github.deskkit-widgets.water",
+      "review": "https://github.com/example-org/deskkit-widgets/pull/12",
+      "latest": {
+        "version": "1.0.0",
+        "published": "2026-12-24",
+        "min_host_version": "0.12.0",
+        "wit_version": "0.6.0",
+        "package": {
+          "url": "https://github.com/example-org/deskkit-widgets/releases/download/io.github.deskkit-widgets.water-1.0.0/water-1.0.0.dkwidget",
+          "size": 51416,
+          "sha256": "ba8bccdffd2129491edfb23e34d3f617f850a10412f7699ed45b9f3440701a4f"
+        },
+        "manifest_sha256": "3f41a77f6e04e2d6607360b52e45687f39b6babdf2b0ad8bc2242f56fc39d2bb",
+        "wasm_sha256": "81c19cae85ab55d732d62bee97ef7c7dbdb63efaedeb164f40170063257f537c",
+        "permissions": {
+          "clipboard_write": false,
+          "filesystem": "none",
+          "host_actions": [],
+          "open_uri_domains": [],
+          "telemetry": []
+        },
+        "styles": [
+          {
+            "label": "圓環",
+            "sizes": [
+              "small_2x2",
+              "medium_4x2"
+            ],
+            "value": "ring"
+          },
+          {
+            "label": "杯數",
+            "sizes": [
+              "small_2x2",
+              "medium_4x2"
+            ],
+            "value": "cups"
+          },
+          {
+            "label": "本週",
+            "sizes": [
+              "small_2x2",
+              "medium_4x2"
+            ],
+            "value": "week"
+          }
+        ],
+        "previews": {
+          "url": "https://github.com/example-org/deskkit-widgets/releases/download/io.github.deskkit-widgets.water-1.0.0/previews.zip",
+          "size": 132379,
+          "sha256": "01152bfc4c32435578f707978ad2fca6744b9c99d03550847a30e6488d06bac1"
+        }
+      }
+    }
+  ],
+  "revoked": [
+    {
+      "id": "io.github.sample-dev.example",
+      "wasm_sha256": [
+        "c476b61c09724b1951a58c9bd2e4ae4a7fc83e1e3d5850d5ff2e99ec432ea5c0"
+      ],
+      "reason": "樣本：會把使用者帶到誤導的網站",
+      "date": "2026-12-20"
+    }
+  ]
+}
