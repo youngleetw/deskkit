@@ -7070,11 +7070,12 @@ fn apply_preview_shelf(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay)
         ui.drag_hint = shelf_drag::DragHint::Sidebar { faded: false };
     }
     if let Some(n) = overlay.hover_shelf_card {
-        ui.hovered = gallery_paint::shelf_groups(ui)
-            .into_iter()
-            .flat_map(|group| group.contents)
+        let content = gallery_paint::shelf_groups(ui)
+            .iter()
+            .flat_map(|group| &group.contents)
             .nth(n)
-            .map(|content| HitId::ShelfFold(content.widget, content.id.mode));
+            .map(|content| (content.widget, content.id.mode.clone()));
+        ui.hovered = content.map(|(w, mode)| HitId::ShelfFold(w, mode));
     }
 }
 
