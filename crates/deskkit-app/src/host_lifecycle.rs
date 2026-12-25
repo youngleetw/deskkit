@@ -144,6 +144,8 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
             for w in t.widgets.iter_mut() {
                 w.sandbox.on_resume();
             }
+            // 鎖定期間（例如換成遠端桌面）換過的輸出裝置，不完全依賴 Windows 的通知
+            deskkit_telemetry::recheck_audio_devices();
             wake_all_widgets(t.widgets);
             t.worker.trigger_refresh();
         }
@@ -154,6 +156,7 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
             for w in t.widgets.iter_mut() {
                 w.sandbox.on_resume();
             }
+            deskkit_telemetry::recheck_audio_devices();
             wake_all_widgets(t.widgets);
         }
         LifecycleEffect::WakeAndRefresh => {

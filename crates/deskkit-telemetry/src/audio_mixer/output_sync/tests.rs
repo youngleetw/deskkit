@@ -245,7 +245,11 @@ fn round(registers: &[bool], reads: &[bool]) -> (bool, Vec<usize>, Vec<Duration>
         &mut || registers.get(attempt.get() - 1).copied().unwrap_or(false),
         &mut || {
             let n = attempt.get();
-            reads.get(n - 1).copied().unwrap_or(false).then_some(n)
+            reads
+                .get(n - 1)
+                .copied()
+                .unwrap_or(false)
+                .then_some((n, true))
         },
         &mut |n| delivered.borrow_mut().push(n),
         &mut |delay| {
@@ -283,6 +287,46 @@ fn a_failed_registration_is_retried_too() {
     assert!(!succeeded);
     assert_eq!(delivered, [1]);
     assert_eq!(waited, RECOVER_DELAYS);
+}
+
+/// 只讀得到一部分裝置：先交出來，繼續重試，讀到完整的清單時再交一次就停。
+#[test]
+fn an_incomplete_list_is_delivered_and_read_again() {
+    let attempt = Cell::new(0_usize);
+    let delivered = RefCell::new(Vec::new());
+    let succeeded = recover(
+        &mut || true,
+        &mut || Some((attempt.get(), attempt.get() >= 3)),
+        &mut |n| delivered.borrow_mut().push(n),
+        &mut |_| attempt.set(attempt.get() + 1),
+    );
+    assert!(succeeded);
+    assert_eq!(delivered.into_inner(), [1, 2, 3]);
+}
+
+/// 裝置還在、只是暫時讀不到音量：保留它最後的樣子，不從清單消失；真的拔除的不補回來。
+#[test]
+fn a_device_that_cannot_be_read_for_a_moment_stays_listed() {
+    let device = |id: &str, is_default| AudioOutputDevice {
+        id: id.to_string(),
+        name: id.to_string(),
+        volume_pct: 40,
+        muted: false,
+        is_default,
+        kind: OutputKind::Other,
+    };
+    let last = [device("a", true), device("b", false), device("gone", false)];
+    let reading = OutputReading {
+        devices: vec![device("b", false)],
+        unreadable: vec![("a".to_string(), true), ("new".to_string(), false)],
+    };
+    let (devices, complete) = fill_unreadable(reading.clone(), Some(&last));
+    assert_eq!(devices, [device("a", true), device("b", false)]);
+    assert!(!complete, "還要再讀");
+    assert_eq!(fill_unreadable(reading, None).0, [device("b", false)]);
+    // Windows 明確回報沒有裝置：就是空清單
+    let none = fill_unreadable(OutputReading::default(), Some(&last));
+    assert_eq!(none, (Vec::new(), true));
 }
 
 /// 同時只有一輪重試；期間沒有得到回答的要求才會再試一輪。

@@ -11,9 +11,9 @@ use std::time::Duration;
 use windows::Win32::Media::Audio::{ERole, eConsole, eMultimedia};
 
 use super::{
-    AudioOutputDevice, DEFAULT_GENERATION, DEVICES_CHANGED, OutputsUnavailable, SystemOutputs,
-    WAKE_HOST, WorkerApartment, default_output_generation, enumerate_audio_output_devices,
-    register_from_worker, registration_missing,
+    AudioOutputDevice, DEFAULT_GENERATION, DEVICES_CHANGED, OutputReading, OutputsUnavailable,
+    SystemOutputs, WAKE_HOST, WorkerApartment, default_output_generation, read_outputs,
+    register_from_worker, registration_missing, sort_outputs,
 };
 
 /// 切換輸出裝置時一起改變的角色：一般音效與多媒體。
@@ -116,26 +116,27 @@ fn confirm_switch(
         .any(|_| is_default(outputs, id))
 }
 
-/// 重試登記通知與讀取清單，兩者都成功就停止。
+/// 重試登記通知與讀取清單，兩者都成功、而且每個裝置都讀得到就停止。
 ///
-/// 清單第一次讀到時就交給 `deliver`；登記比較晚成功時再交一次，補上登記之前錯過的改變。
-/// 回傳是否兩者都成功。
+/// `read` 回傳清單與它是否完整。清單第一次讀到時就交給 `deliver`；登記比較晚成功時再交一次，
+/// 補上登記之前錯過的改變；之後才讀到完整的清單時也再交一次。回傳是否都成功。
 fn recover<T>(
     register: &mut dyn FnMut() -> bool,
-    read: &mut dyn FnMut() -> Option<T>,
+    read: &mut dyn FnMut() -> Option<(T, bool)>,
     deliver: &mut dyn FnMut(T),
     wait: &mut dyn FnMut(Duration),
 ) -> bool {
-    let mut delivered = false;
+    let (mut delivered, mut delivered_complete) = (false, false);
     for delay in RECOVER_DELAYS {
         wait(delay);
         let registered = register();
-        if let Some(list) = read() {
-            if registered || !delivered {
+        if let Some((list, complete)) = read() {
+            if registered || !delivered || (complete && !delivered_complete) {
                 deliver(list);
                 delivered = true;
+                delivered_complete |= complete;
             }
-            if registered {
+            if registered && complete {
                 return true;
             }
         }
@@ -155,6 +156,8 @@ struct SyncState {
     recovery: Recovery,
     /// 重試讀到的清單，與當時的 [`DEFAULT_GENERATION`]
     recovered: Option<(u64, Vec<AudioOutputDevice>)>,
+    /// 最近一次可靠的清單；還沒讀到過時為 `None`
+    last: Option<Vec<AudioOutputDevice>>,
 }
 
 /// 背景重試的狀態。
@@ -235,6 +238,7 @@ static STATE: Mutex<SyncState> = Mutex::new(SyncState {
         asked_this_round: false,
     },
     recovered: None,
+    last: None,
 });
 
 fn state() -> MutexGuard<'static, SyncState> {
@@ -258,6 +262,44 @@ pub fn take_audio_devices_changed() -> bool {
         && DEVICES_CHANGED.swap(false, Ordering::AcqRel)
 }
 
+/// 請宿主下一輪重新讀一次清單：工作階段恢復，或卡片上的清單與其他讀數互相矛盾時使用，不必等下一則通知。
+/// 還沒有卡片用過清單（[`super::watch_audio_devices`]）時不做事。
+pub fn recheck_audio_devices() {
+    if WAKE_HOST.get().is_some() {
+        DEVICES_CHANGED.store(true, Ordering::Release);
+    }
+}
+
+/// 最近一次可靠的清單；現在讀不到時，新的卡片先顯示它。
+#[must_use]
+pub fn last_output_devices() -> Option<Vec<AudioOutputDevice>> {
+    state().last.clone()
+}
+
+/// 把暫時讀不到內容的裝置補上最後一次的樣子；回傳清單與它是否完整。
+///
+/// 從來沒讀到過的裝置補不了，等重試。
+fn fill_unreadable(
+    reading: OutputReading,
+    last: Option<&[AudioOutputDevice]>,
+) -> (Vec<AudioOutputDevice>, bool) {
+    let OutputReading {
+        mut devices,
+        unreadable,
+    } = reading;
+    let complete = unreadable.is_empty();
+    for (id, is_default) in unreadable {
+        if let Some(known) = last.and_then(|last| last.iter().find(|d| d.id == id)) {
+            devices.push(AudioOutputDevice {
+                is_default,
+                ..known.clone()
+            });
+        }
+    }
+    sort_outputs(&mut devices);
+    (devices, complete)
+}
+
 /// 取走最近一次切換的結果。
 #[must_use]
 pub fn take_switch_report() -> Option<SwitchReport> {
@@ -266,7 +308,7 @@ pub fn take_switch_report() -> Option<SwitchReport> {
 
 /// 目前的輸出裝置；`None` 表示現在沒有可靠的清單，卡片應保留原來的內容。
 ///
-/// 切換還在確認時不讀；讀不到時在背景重試，讀到後以 [`take_audio_devices_changed`] 通知。
+/// 切換還在確認時不讀；讀不到、或只讀得到一部分裝置時在背景重試，讀到後以 [`take_audio_devices_changed`] 通知。
 #[must_use]
 pub fn current_output_devices() -> Option<Vec<AudioOutputDevice>> {
     let recovered = {
@@ -280,13 +322,24 @@ pub fn current_output_devices() -> Option<Vec<AudioOutputDevice>> {
     if let Some((generation, devices)) = recovered
         && generation == default_output_generation()
     {
+        state().last = Some(devices.clone());
         return Some(devices);
     }
-    let devices = enumerate_audio_output_devices().ok();
-    if devices.is_none() {
+    let reading = read_outputs();
+    let filled = {
+        let mut state = state();
+        let filled = reading
+            .ok()
+            .map(|reading| fill_unreadable(reading, state.last.as_deref()));
+        if let Some((devices, _)) = &filled {
+            state.last = Some(devices.clone());
+        }
+        filled
+    };
+    if !filled.as_ref().is_some_and(|(_, complete)| *complete) {
         start_recovery();
     }
-    devices
+    filled.map(|(devices, _)| devices)
 }
 
 /// 替小工具 `requester` 改用輸出裝置 `id`；結果以 [`take_switch_report`] 取得，宿主會被叫醒。
@@ -344,8 +397,9 @@ pub(super) fn start_recovery() {
                         state().recovery.before_read();
                         // 先換代再讀：主音量重新取得裝置；讀取期間有新通知時，這份清單就不再採用
                         let generation = DEFAULT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-                        let devices = enumerate_audio_output_devices().ok()?;
-                        Some((generation, devices))
+                        let reading = read_outputs().ok()?;
+                        let (devices, complete) = fill_unreadable(reading, state().last.as_deref());
+                        Some(((generation, devices), complete))
                     },
                     &mut |list| {
                         state().recovered = Some(list);
