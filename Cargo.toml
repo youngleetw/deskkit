@@ -60,6 +60,8 @@ serde_json = "1.0"
 semver = { version = "1.0", features = ["serde"] }
 toml = "0.8"
 sha2 = "0.11"
+# 社群清單的簽章驗證（只在原生宿主使用；不含金鑰產生、亂數與預先計算的表格）
+ed25519-dalek = { version = "3.0", default-features = false }
 # 強化的 zip 讀寫（`.dkwidget` 與更新安裝包；兩者皆已是 wasmtime 相依樹的一員，不新增下載）
 miniz_oxide = "0.9"
 crc32fast = "1.5"

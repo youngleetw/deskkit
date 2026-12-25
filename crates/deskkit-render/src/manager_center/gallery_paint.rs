@@ -30,6 +30,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use super::a11y::InfoZone;
 use super::card_tilt::{CardPlace, CardPose, ShelfCardId, draw_static_emphasis};
+use super::community::{self, RowButton};
 use super::gallery::{
     self, BlockLayout, ContentId, ShelfBlock, ShelfLayout, ShelfPackage, ShelfTile, SidebarRow,
     THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_SCALE, ThumbKey, ThumbLookup, ThumbState,
@@ -497,6 +498,8 @@ pub struct ShelfGroup {
 
 /// [`ManagerUiState::entry`] 的索引從這裡開始是「更多小工具」的項目。
 pub const MORE_BASE: usize = usize::MAX / 2;
+/// 從這裡開始是「更多小工具」裡社群的項目（[`super::ManagerCommunity::widgets`] 的索引）。
+pub const COMMUNITY_BASE: usize = MORE_BASE + MORE_BASE / 2;
 
 impl ManagerUiState {
     /// 展示架上第 `w` 項的套件：已安裝的（`widgets` 的索引），或「更多小工具」的
@@ -509,7 +512,10 @@ impl ManagerUiState {
 
     /// 「更多小工具」的第 `w` 項；已安裝的為 `None`。
     pub(super) fn more(&self, w: usize) -> Option<&super::ManagerAvailableWidget> {
-        self.available.get(w.checked_sub(MORE_BASE)?)
+        match w.checked_sub(COMMUNITY_BASE) {
+            Some(i) => self.community.widgets.get(i),
+            None => self.available.get(w.checked_sub(MORE_BASE)?),
+        }
     }
 }
 
@@ -663,8 +669,10 @@ pub fn tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usiz
 }
 
 fn find_tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usize)> {
-    if let Some(content) = more_contents(ui).into_iter().find(|c| c.id == *id) {
-        return Some((content.name, content.looks.len()));
+    let official = more_contents(ui, MORE_BASE, &ui.available);
+    let community = more_contents(ui, COMMUNITY_BASE, &ui.community.widgets);
+    if let Some(found) = official.into_iter().chain(community).find(|c| c.id == *id) {
+        return Some((found.name, found.looks.len()));
     }
     let entry = ui
         .gallery_order
@@ -680,10 +688,14 @@ fn find_tree_content(ui: &ManagerUiState, id: &ContentId) -> Option<(String, usi
 }
 
 /// 「更多小工具」的內容：一個小工具一列（安裝的是整個小工具），展開後是它每種內容的每種樣式，
-/// 每種內容的第一種樣式排在最前面。
-fn more_contents(ui: &ManagerUiState) -> Vec<ShelfContent> {
+/// 每種內容的第一種樣式排在最前面。`base` 為 `items` 第一項的索引。
+fn more_contents(
+    ui: &ManagerUiState,
+    base: usize,
+    items: &[super::ManagerAvailableWidget],
+) -> Vec<ShelfContent> {
     let terms = gallery::query_terms(&ui.gallery_query);
-    ui.available
+    items
         .iter()
         .enumerate()
         .filter_map(|(i, more)| {
@@ -695,13 +707,18 @@ fn more_contents(ui: &ManagerUiState) -> Vec<ShelfContent> {
                 return None;
             }
             Some(ShelfContent {
-                widget: MORE_BASE + i,
+                widget: base + i,
                 id: ContentId {
                     package: widget.id.clone(),
                     mode: None,
                 },
                 name: widget.name.clone(),
-                caption: widget.description.clone(),
+                caption: match &more.community {
+                    Some(community) => {
+                        format!("{} · 由 {} 製作", widget.description, community.author)
+                    }
+                    None => widget.description.clone(),
+                },
                 size: Some(size),
                 looks: package_looks(&entry.manifest, size),
                 others: 0,
@@ -869,9 +886,10 @@ fn shelf_signature(ui: &ManagerUiState) -> u64 {
                 .hash(&mut hasher);
         }
     }
-    for more in &ui.available {
+    for more in ui.available.iter().chain(&ui.community.widgets) {
         let widget = &more.entry.manifest.widget;
         (&widget.id, &widget.version, &more.entry.content_tag).hash(&mut hasher);
+        (&widget.name, &more.entry.category_id).hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -890,14 +908,14 @@ fn with_cache<T>(ui: &ManagerUiState, body: impl FnOnce(&mut ShelfCache) -> T) -
 
 fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
     if on_more(ui) {
-        // 目前只有官方這一段；其他來源的在這裡接成下一段（標題與說明見 `more_note`）
-        return [(MORE_OFFICIAL, more_contents(ui))]
-            .into_iter()
-            .filter(|(_, contents)| !contents.is_empty())
-            .map(|(name, contents)| ShelfGroup {
-                name: name.to_string(),
-                contents,
-            })
+        // 官方在前，社群依類別接在後面（標題的說明見 `more_note`）
+        let official = ShelfGroup {
+            name: MORE_OFFICIAL.to_string(),
+            contents: more_contents(ui, MORE_BASE, &ui.available),
+        };
+        return std::iter::once(official)
+            .chain(community_groups(ui))
+            .filter(|group| !group.contents.is_empty())
             .collect();
     }
     let active = active_shelf_category(ui).id;
@@ -913,6 +931,26 @@ fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
             name: row.name,
         })
         .filter(|group| !group.contents.is_empty())
+        .collect()
+}
+
+/// 社群小工具依展示架的類別分段，順序與側邊欄相同。
+fn community_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
+    let mut contents = more_contents(ui, COMMUNITY_BASE, &ui.community.widgets);
+    // 使用者自訂的類別不會出現在倉庫的清單上
+    ia::shelf_categories(&[], true)
+        .into_iter()
+        .map(|row| {
+            let (here, rest) = std::mem::take(&mut contents).into_iter().partition(|c| {
+                ui.entry(c.widget)
+                    .is_some_and(|entry| ia::shelf_category_of(&entry.category_id, &[]) == row.id)
+            });
+            contents = rest;
+            ShelfGroup {
+                name: format!("{MORE_COMMUNITY} · {}", row.name),
+                contents: here,
+            }
+        })
         .collect()
 }
 
@@ -1076,6 +1114,11 @@ fn shelf_layout(ui: &ManagerUiState, groups: &[ShelfGroup], width: f32) -> Shelf
                 size: c.size,
                 looks: c.looks.len(),
                 open: folds.progress(ui, &c.id),
+                detail: c
+                    .widget
+                    .checked_sub(COMMUNITY_BASE)
+                    .and_then(|i| ui.community_heights.1.get(i).copied())
+                    .unwrap_or(0.0),
             };
             group.contents.iter().map(block).collect()
         })
@@ -1483,18 +1526,29 @@ unsafe fn paint_gallery_list(
             }
         }
         let groups = shelf_groups(ui);
-        if groups.is_empty() {
+        // 社群還沒有清單可列時的說明；搜尋結果裡不出現
+        let invite = on_more(ui) && !searching && ui.community.card.is_some();
+        if on_more(ui) && ui.community.notice.is_some() {
+            y = community::paint_notice_bar(page, ui, y)? + 16.0;
+        }
+        if groups.is_empty() && !invite {
             return paint_no_results(page, ui, y, searching);
+        }
+        if on_more(ui) {
+            community::measure_details(page, ui);
         }
         let width = page.x1 - page.x0;
         ui.shelf_view = Some((y + ui.content_scroll.current - list_clip, width));
         let layout = shelf_layout(ui, &groups, width);
         let folds = ShelfFolds::of(ui, &groups);
+        let mut community_noted = false;
         for (group, place) in groups.iter().zip(&layout.groups) {
             if let Some(top) = place.heading {
                 paint_heading(page, ui, &group.name, y + top, list_clip)?;
                 if on_more(ui) {
-                    paint_more_note(page, ui, &group.name, y + top, list_clip)?;
+                    // 社群的說明只寫在第一段
+                    let note = more_note(ui, &group.name, &mut community_noted);
+                    paint_more_note(page, ui, (&group.name, &note), y + top, list_clip)?;
                 }
             }
             let card = offset(place.card, page.x0, y);
@@ -1516,6 +1570,10 @@ unsafe fn paint_gallery_list(
                 continue;
             };
             paint_row(page, ui, &row, block, size, y, list_clip)?;
+            if let Some(area) = block.detail {
+                let area = offset(area, page.x0, y);
+                paint_community_detail(page, ui, &row, area, list_clip)?;
+            }
             for ((look, name), tile) in content.looks.iter().zip(&block.tiles) {
                 cells.push(ShelfCell {
                     content,
@@ -1536,37 +1594,100 @@ unsafe fn paint_gallery_list(
             paint_separator(page, y + top)?;
         }
         paint_cells(page, ui, &cells, list_clip)?;
-        Ok(y + layout.height)
+        y += layout.height;
+        if invite {
+            let top = if groups.is_empty() { y } else { y + GROUP_GAP };
+            y = paint_invite(page, ui, top, list_clip)?;
+        } else if on_more(ui) && !ui.community.widgets.is_empty() {
+            y = community::paint_footer(page, ui, y + 16.0)?;
+        }
+        Ok(y)
+    }
+}
+
+/// 社群還沒有清單可列時的那一段：標題與說明卡片。回傳底端的 Y 座標。
+unsafe fn paint_invite(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    y: f32,
+    list_clip: f32,
+) -> Result<f32, RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        paint_heading(page, ui, MORE_COMMUNITY, y, list_clip)?;
+        let note = ui.community.note.clone();
+        paint_more_note(page, ui, (MORE_COMMUNITY, &note), y, list_clip)?;
+        community::paint_card(page, ui, y + gallery::HEADING_H + 8.0)
     }
 }
 
 /// 「更多小工具」裡隨 DeskKit 提供的那一段。
 const MORE_OFFICIAL: &str = "DeskKit 官方";
 
-/// 「更多小工具」各段標題後面的一句說明。
-fn more_note(heading: &str) -> &'static str {
+/// 其他使用者做的小工具；後面接類別名稱。
+const MORE_COMMUNITY: &str = "社群";
+
+/// 「更多小工具」各段標題後面的一句說明；社群的只寫一次（`noted`）。
+fn more_note(ui: &ManagerUiState, heading: &str, noted: &mut bool) -> String {
     if heading == MORE_OFFICIAL {
-        "隨 DeskKit 提供，不用下載"
+        "隨 DeskKit 提供，不用下載".to_string()
+    } else if std::mem::replace(noted, true) {
+        String::new()
     } else {
-        ""
+        ui.community.note.clone()
     }
+}
+
+/// 展開的社群小工具：樣式下面的權限與資訊。
+unsafe fn paint_community_detail(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    row: &ShelfRow<'_>,
+    area: FocusRect,
+    list_clip: f32,
+) -> Result<(), RenderError> {
+    let w = row.content.widget;
+    let Some(widget) = ui.community_widget(w) else {
+        return Ok(());
+    };
+    if in_view(ui, area, list_clip) && !culled(&rect(area)) && area.top < row.frame.bottom {
+        // SAFETY: 呼叫端確保位於有效繪製階段；裁切區間成對推入與彈出。
+        unsafe {
+            if row.open >= 0.999 {
+                community::paint_detail(page, ui, w, &widget, area)?;
+            } else {
+                let clip = FocusRect::new(page.x0, area.top, page.x1, row.frame.bottom);
+                page.ctx
+                    .PushAxisAlignedClip(&rect(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let drawn = with_opacity(page, clip, row.open, || {
+                    community::paint_detail(page, ui, w, &widget, area)
+                });
+                page.ctx.PopAxisAlignedClip();
+                drawn?;
+            }
+        }
+    }
+    // 收合途中的不接受點擊
+    if row.open > 0.5 {
+        community::detail_zones(page, ui, w, &widget, area);
+    }
+    Ok(())
 }
 
 /// 「更多小工具」的段落標題後面接一句灰色的說明（標題已由 [`paint_heading`] 畫好）。
 unsafe fn paint_more_note(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
-    heading: &str,
+    (heading, text): (&str, &str),
     top: f32,
     list_clip: f32,
 ) -> Result<(), RenderError> {
-    let text = more_note(heading);
     if let Some(zone) = ui.info_zones.last_mut() {
         zone.help = text.to_string();
     }
     let left = page.x0 + 2.0 + measure_ui_text(page.dwrite(), heading, 12.5, 600) + 8.0;
     let note = FocusRect::new(left, top, page.x1, top + gallery::HEADING_H);
-    if !in_view(ui, note, list_clip) {
+    if text.is_empty() || !in_view(ui, note, list_clip) {
         return Ok(());
     }
     let color = page.colors.text_muted;
@@ -1585,11 +1706,22 @@ unsafe fn paint_more_note(
     }
 }
 
-/// 名稱後面的小標記：「新」用強調色，其他用灰色。回傳它的右緣。
+/// 名稱後面小標記的顏色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagTone {
+    /// 灰色
+    Quiet,
+    /// 「新」：強調色
+    Fresh,
+    /// 「已停用」：橘色
+    Caution,
+}
+
+/// 名稱後面的小標記。回傳它的右緣。
 unsafe fn draw_state_tag(
     page: &PageCtx<'_>,
     label: &str,
-    fresh: bool,
+    tone: TagTone,
     left: f32,
     row: D2D_RECT_F,
 ) -> Result<f32, RenderError> {
@@ -1604,11 +1736,11 @@ unsafe fn draw_state_tag(
         if colors.high_contrast {
             stroke_inset_rounded(page.ctx, rect(bounds), radius, colors.text_primary, 1.0)?;
         } else {
-            let fill = if fresh {
-                let c = colors.accent_ui;
-                ColorRgba::new(c.r, c.g, c.b, 0.16)
-            } else {
-                neutral_fill(colors, 0.07)
+            let tinted = |c: ColorRgba| ColorRgba::new(c.r, c.g, c.b, 0.16);
+            let fill = match tone {
+                TagTone::Fresh => tinted(colors.accent_ui),
+                TagTone::Caution => tinted(community::caution_color(colors)),
+                TagTone::Quiet => neutral_fill(colors, 0.07),
             };
             let shape = D2D1_ROUNDED_RECT {
                 rect: rect(bounds),
@@ -1618,10 +1750,10 @@ unsafe fn draw_state_tag(
             page.ctx
                 .FillRoundedRectangle(&raw const shape, &solid(page.ctx, fill)?);
         }
-        let color = if fresh && !colors.high_contrast {
-            colors.link_text
-        } else {
-            colors.text_secondary
+        let color = match tone {
+            TagTone::Fresh if !colors.high_contrast => colors.link_text,
+            TagTone::Caution => community::caution_color(colors),
+            _ => colors.text_secondary,
         };
         draw_ui_text(
             page.ctx,
@@ -1854,7 +1986,12 @@ unsafe fn paint_row(
     let closed = 1.0 - row.open;
     // 「更多小工具」：「安裝」固定在預覽與「N 種」之間，預覽往左讓出它的位置，放不下的不畫
     let removed = ui.more(w).map(|more| more.removed);
-    let shift = if removed.is_some() { INSTALL_SLOT } else { 0.0 };
+    let community = ui.community_widget(w);
+    let shift = match (&community, removed) {
+        (Some(_), _) => community::ROW_SLOT,
+        (None, Some(_)) => INSTALL_SLOT,
+        (None, None) => 0.0,
+    };
     let text_min = bounds.left + gallery::ROW_PAD + gallery::ROW_TEXT_MIN_W;
     let previews: Vec<FocusRect> = block
         .previews
@@ -1882,12 +2019,37 @@ unsafe fn paint_row(
         .looks
         .first()
         .filter(|_| single && removed.is_none() && row.open < 0.5);
-    let install = removed.map(|_| {
+    // 社群的按鈕依狀態換文字，位置不變；旁邊的文字往左接
+    let install_button = match &community {
+        Some(widget) => widget.state.button(),
+        None => removed.map(|_| RowButton::Label(INSTALL_LABEL)),
+    };
+    let install = install_button.map(|button| {
         let top = f32::midpoint(bounds.top, bounds.bottom) - 12.0;
         let right = tail.left + 4.0;
-        let width = add_button_width(page, INSTALL_LABEL);
-        FocusRect::new(right - width, top, right, top + 24.0)
+        let width = match button {
+            RowButton::Label(label) | RowButton::Busy(label) => add_button_width(page, label),
+            RowButton::Ring(_) => 24.0,
+        };
+        (
+            button,
+            FocusRect::new(right - width, top, right, top + 24.0),
+        )
     });
+    let beside = community
+        .as_ref()
+        .and_then(|widget| widget.state.beside())
+        .map(|text| {
+            let right = install.map_or(tail.left + 4.0, |(_, place)| place.left - 8.0);
+            let width = measure_ui_text(page.dwrite(), &text, 12.0, 400).ceil() + 2.0;
+            let place = FocusRect::new(right - width, bounds.top, right, bounds.bottom);
+            (text, place)
+        });
+    // 右邊這一組最左邊的位置：展開後說明文字可以用到這裡
+    let tail_group = beside
+        .as_ref()
+        .map(|(_, place)| *place)
+        .or(install.map(|(_, place)| place));
     let button = add.map(|(look, _)| {
         let (label, hit) = add_button(w, look, size, paused);
         let width = add_button_width(page, label);
@@ -1948,7 +2110,8 @@ unsafe fn paint_row(
             // 展開後小預覽淡出，說明可以用到整列的寬度
             let text_right = if let Some((_, _, place)) = &others {
                 place.left
-            } else if let Some(place) = install.filter(|_| row.open > 0.5 || previews.is_empty()) {
+            } else if let Some(place) = tail_group.filter(|_| row.open > 0.5 || previews.is_empty())
+            {
                 place.left
             } else if row.open > 0.5 {
                 tail.left
@@ -1974,9 +2137,24 @@ unsafe fn paint_row(
             )?;
             // 名稱右邊依序是標記、實際的尺寸與「示意」
             let mut after = text.left + measure_ui_text(dwrite, &content.name, 13.0, 600);
-            if let Some(removed) = removed {
-                let label = if removed { "解除安裝過" } else { "新" };
-                after = draw_state_tag(page, label, !removed, after + 8.0, text)?;
+            if let Some(widget) = &community {
+                if let Some(label) = widget.state.tag() {
+                    let tone = match widget.state {
+                        super::CommunityState::Disabled { .. } => TagTone::Caution,
+                        _ => TagTone::Quiet,
+                    };
+                    after = draw_state_tag(page, label, tone, after + 8.0, text)?;
+                }
+            } else if ui.community.installed.contains(&content.id.package) {
+                let label = community::LIBRARY_TAG;
+                after = draw_state_tag(page, label, TagTone::Quiet, after + 8.0, text)?;
+            } else if let Some(removed) = removed {
+                let (label, tone) = if removed {
+                    ("解除安裝過", TagTone::Quiet)
+                } else {
+                    ("新", TagTone::Fresh)
+                };
+                after = draw_state_tag(page, label, tone, after + 8.0, text)?;
             }
             if let Some(entry) = ui.entry(w)
                 && gallery::nearest_size(&entry.manifest.widget.sizes, ui.shelf.size)
@@ -2003,23 +2181,41 @@ unsafe fn paint_row(
                 bottom: middle + 17.0,
                 ..text
             };
-            draw_ui_text(
-                page.ctx,
-                dwrite,
-                &content.caption,
-                11.5,
-                400,
-                caption,
-                colors.text_secondary,
-                0,
-            )?;
+            // 沒有安裝成功或被停用時，原因取代說明
+            let trouble = community.as_ref().and_then(|w| w.state.trouble());
+            let (line, color) = match trouble {
+                Some((reason, true)) => (reason, colors.danger_text),
+                Some((reason, false)) => (reason, colors.text_secondary),
+                None => (content.caption.as_str(), colors.text_secondary),
+            };
+            draw_ui_text(page.ctx, dwrite, line, 11.5, 400, caption, color, 0)?;
             if let Some((label, hit, place)) = &others {
                 let lit = ui.hovered.as_ref() == Some(hit);
                 draw_add_button(page, label, *place, lit)?;
             }
-            if let Some(place) = install {
+            if let Some((button, place)) = install {
                 let lit = ui.hovered.as_ref() == Some(&HitId::ShelfInstall(w));
-                draw_add_button(page, INSTALL_LABEL, place, lit)?;
+                match button {
+                    RowButton::Label(label) => draw_add_button(page, label, place, lit)?,
+                    RowButton::Busy(label) => {
+                        let color = colors.text_secondary;
+                        draw_ui_text(page.ctx, dwrite, label, 12.0, 500, rect(place), color, 1)?;
+                    }
+                    RowButton::Ring(percent) => {
+                        community::paint_ring(page, place, percent, lit)?;
+                    }
+                }
+            }
+            if let Some((label, place)) = &beside {
+                let asks = community.as_ref().is_some_and(|widget| {
+                    matches!(widget.state, super::CommunityState::UpdateAsks { .. })
+                });
+                let color = if asks {
+                    community::caution_color(colors)
+                } else {
+                    colors.text_secondary
+                };
+                draw_ui_text(page.ctx, dwrite, label, 12.0, 400, rect(*place), color, 2)?;
             }
             if let Some((label, hit, place)) = &button {
                 let lit = ui.hovered.as_ref() == Some(hit);
@@ -2082,7 +2278,7 @@ unsafe fn paint_row(
             rect: rect(place),
         });
     }
-    if let Some(place) = install {
+    if let Some((_, place)) = install {
         ui.hits.push(HitZone {
             id: HitId::ShelfInstall(w),
             rect: rect(place),
@@ -2558,7 +2754,10 @@ unsafe fn draw_cell_title(
 }
 
 /// 「+ 加入」：平時是安靜的淡底膠囊，滑鼠移到卡片或按鈕上時變成強調色。
-unsafe fn draw_add_button(
+///
+/// # Safety
+/// 必須在 `page.ctx` 的 `BeginDraw`／`EndDraw` 之間呼叫。
+pub(super) unsafe fn draw_add_button(
     page: &PageCtx<'_>,
     label: &str,
     bounds: FocusRect,

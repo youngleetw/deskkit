@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use semver::Version;
 
 use crate::host_actions::host_action_permission_by_name;
-use crate::{FilesystemPermission, WidgetManifest};
+use crate::{FilesystemPermission, ManifestPermissionsSection, WidgetManifest};
 
 /// 官方小工具使用的 ID 命名空間；使用者自行安裝的套件使用此前綴時，同意視窗會特別提醒。
 pub const OFFICIAL_ID_PREFIX: &str = "com.deskkit.";
@@ -142,7 +142,12 @@ pub fn telemetry_channel_description_zh(channel: &str) -> Option<(&'static str, 
 /// 把 Manifest 宣告的權限整理成白話清單（未要求的權限不列出）。
 #[must_use]
 pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
-    let perms = &manifest.permissions;
+    permission_items_of(&manifest.permissions)
+}
+
+/// 同 [`permission_items`]，只需要權限區段（社群清單在下載套件前就要顯示權限）。
+#[must_use]
+pub fn permission_items_of(perms: &ManifestPermissionsSection) -> Vec<PermissionItem> {
     let mut items = Vec::new();
     let mut push = |key: String, category, title: String, detail: &str, raw_id: &str| {
         items.push(PermissionItem {
@@ -241,25 +246,37 @@ pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
     items
 }
 
+/// 新版本的權限清單（標出已安裝版本沒有的項目）與不再需要的項目標題。
+pub(crate) fn compare_permissions(
+    candidate: &ManifestPermissionsSection,
+    installed: Option<&ManifestPermissionsSection>,
+) -> (Vec<PermissionItem>, Vec<String>) {
+    let mut items = permission_items_of(candidate);
+    let Some(old) = installed else {
+        return (items, Vec::new());
+    };
+    let old_items = permission_items_of(old);
+    for item in &mut items {
+        item.newly_added = !old_items.iter().any(|o| o.key == item.key);
+    }
+    let removed = old_items
+        .into_iter()
+        .filter(|o| !items.iter().any(|i| i.key == o.key))
+        .map(|o| o.title)
+        .collect();
+    (items, removed)
+}
+
 /// 建立同意畫面資料；`installed` 為目前已安裝的版本（升級時提供，用來標出新增的權限）。
 #[must_use]
 pub fn build_consent_summary(
     candidate: &WidgetManifest,
     installed: Option<&WidgetManifest>,
 ) -> ConsentSummary {
-    let mut items = permission_items(candidate);
-    let mut removed_titles = Vec::new();
-    if let Some(old) = installed {
-        let old_items = permission_items(old);
-        for item in &mut items {
-            item.newly_added = !old_items.iter().any(|o| o.key == item.key);
-        }
-        removed_titles = old_items
-            .into_iter()
-            .filter(|o| !items.iter().any(|i| i.key == o.key))
-            .map(|o| o.title)
-            .collect();
-    }
+    let (items, removed_titles) = compare_permissions(
+        &candidate.permissions,
+        installed.map(|manifest| &manifest.permissions),
+    );
     let author = candidate.widget.author.trim();
     ConsentSummary {
         widget_id: candidate.widget.id.clone(),

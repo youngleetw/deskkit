@@ -16,6 +16,7 @@ mod local_time;
 pub(crate) mod secret_store;
 pub mod sign_ins;
 pub(crate) mod stocks;
+pub mod store;
 pub mod sync_gate;
 pub(crate) mod todo;
 pub mod updates;

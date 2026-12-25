@@ -370,6 +370,10 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfFold(w, mode) => format!("g{w}:fold:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfFoldAll => "shelf:fold-all".to_string(),
         HitId::ShelfInstall(w) => format!("g{w}:install"),
+        HitId::CommunityConnect => "community:connect".to_string(),
+        HitId::CommunityRetry => "community:retry".to_string(),
+        HitId::CommunityLink(w, i) => format!("g{w}:link:{i}"),
+        HitId::ToggleCommunityCheck => "community:check".to_string(),
         HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
@@ -611,6 +615,53 @@ fn look_name(
     Some((content, full))
 }
 
+/// 展示架一列朗讀的名稱：來源、狀態與樣式數。
+fn row_name(ui: &ManagerUiState, w: usize, name: &str, count: usize) -> String {
+    if let Some(widget) = ui.community_widget(w) {
+        return super::community::describe_row(name, &widget, count);
+    }
+    let package = ui.entry(w).map(|entry| &entry.manifest.widget.id);
+    match ui.more(w).map(|more| more.removed) {
+        Some(true) => format!("{name}，解除安裝過，{count} 種樣式"),
+        Some(false) => format!("{name}，新，{count} 種樣式"),
+        None if package.is_some_and(|id| ui.community.installed.contains(id)) => {
+            format!("{name}，社群小工具，{count} 種樣式")
+        }
+        None => format!("{name}，{count} 種樣式"),
+    }
+}
+
+/// 社群區塊的按鈕與連結；其他控制項為 `None`。
+fn describe_community(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    Some(match hit {
+        HitId::ShelfInstall(w) => {
+            let state = &ui.community_widget(*w)?.state;
+            let widget = &ui.entry(*w)?.manifest.widget;
+            let (name, help) = super::community::describe_button(&widget.name, state);
+            Description {
+                container: Some(gallery_block(*w, None, &widget.name)),
+                focus_group: Some("shelf:installs".to_string()),
+                ..Description::button(name, help)
+            }
+        }
+        HitId::CommunityConnect => {
+            let card = ui.community.card.as_ref()?;
+            Description::button(card.button.clone(), card.title.clone())
+        }
+        HitId::CommunityRetry => Description::button("重試", "重新取得社群清單"),
+        HitId::CommunityLink(w, i) => {
+            let name = &ui.entry(*w)?.manifest.widget.name;
+            let widget = ui.community_widget(*w)?;
+            let fact = widget.facts.get(*i)?;
+            Description {
+                container: Some(gallery_block(*w, None, name)),
+                ..Description::button(format!("{}：{}", fact.label, fact.value), "以瀏覽器開啟")
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// 展示架的列、卡片、「加入」與尺寸選擇。
 fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let card = |w: usize, look: &WidgetLook, size: WidgetSize| {
@@ -646,11 +697,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
                 focus_group: Some("shelf:contents".to_string()),
                 ..Description::disclosure(
-                    match ui.more(*w).map(|more| more.removed) {
-                        Some(true) => format!("{name}，解除安裝過，{count} 種樣式"),
-                        Some(false) => format!("{name}，新，{count} 種樣式"),
-                        None => format!("{name}，{count} 種樣式"),
-                    },
+                    row_name(ui, *w, &name, count),
                     gallery::content_caption(&entry.manifest, mode.as_deref()),
                     gallery_paint::is_unfolded(ui, &id),
                 )
@@ -717,7 +764,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
 
 /// 小工具庫的控制項：展示架與搜尋欄。
 fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
-    if let Some(d) = describe_shelf(ui, hit) {
+    if let Some(d) = describe_community(ui, hit).or_else(|| describe_shelf(ui, hit)) {
         return Some(d);
     }
     let d = match hit {
@@ -965,6 +1012,13 @@ fn describe_system_toggle(ui: &ManagerUiState, hit: &HitId) -> Option<Descriptio
             _ => ui.sonoma_fade,
         };
         return Some(Description::toggle(*title, *caption, on));
+    }
+    if hit == &HitId::ToggleCommunityCheck {
+        return Some(Description::toggle(
+            deskkit_common::ui_copy::STORE_AUTO_CHECK_LABEL,
+            deskkit_common::ui_copy::STORE_AUTO_CHECK_CAPTION,
+            ui.community.auto_check,
+        ));
     }
     if hit == &HitId::ToggleAutoUpdate {
         return Some(Description::toggle(
@@ -1729,11 +1783,20 @@ fn tree_row(
     match row {
         SidebarRow::Category(id) if id == super::ia::SHELF_MORE => {
             let name = super::ia::SHELF_MORE_NAME;
-            let name = match ui.available.len() {
+            let official = ui.available.len();
+            let mut name = match official {
                 0 => name.to_string(),
                 n => format!("{name}，{n} 個可以安裝"),
             };
-            let help = "列出還沒安裝的官方小工具".to_string();
+            if ui.more_count() > official {
+                name = format!("{name}，{} 個有更新", ui.more_count() - official);
+            }
+            let help = if ui.community.enabled {
+                "列出還沒安裝的官方小工具與社群小工具"
+            } else {
+                "列出還沒安裝的官方小工具"
+            };
+            let help = help.to_string();
             Some((HitId::ShelfCategory(id.clone()), name, help, None))
         }
         SidebarRow::Category(id) => {
@@ -2194,6 +2257,9 @@ pub fn scroll_delta_into_view(rect: FocusRect, viewport: FocusRect, margin: f32)
 /// 同意面板開頭的說明（版本、作者、來源與警告）；畫面與螢幕閱讀器共用。
 pub fn consent_detail_lines(view: &ManagerConsentView) -> Vec<String> {
     let summary = &view.summary;
+    if let Some(widget) = &view.community {
+        return super::community::consent_lines(summary, widget).into();
+    }
     let mut lines = vec![
         summary
             .replace_line()
@@ -2961,6 +3027,7 @@ default = ""
                 font_override: None,
             }],
             available: Vec::new(),
+            community: crate::ManagerCommunity::default(),
             autostart: AutostartView {
                 enabled: true,
                 caption: String::new(),
@@ -3387,6 +3454,7 @@ default = ""
         let view = ManagerConsentView {
             summary,
             source_dir: r"C:\pkg".to_string(),
+            community: None,
         };
         let sheet = FocusRect::new(170.0, 100.0, 650.0, 480.0);
         ui.info_zones = consent_info_zones(&view, sheet, &[42.0], 250.0, 42.0, 0.0);

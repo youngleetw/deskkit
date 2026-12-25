@@ -73,6 +73,14 @@ pub mod atomic_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
 
+/// 社群小工具預覽圖的 PNG 解碼（純 Rust，只收固定的格式與大小；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod preview_png;
+
+/// 社群小工具清單：驗簽、解析、防重放與撤銷比對（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_index;
+
 /// 宿主對外連線的位址檢查（只允許公開位址的 https；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net_guard;
@@ -241,7 +249,7 @@ fn parse_wit_package_version(source: &str) -> Option<Version> {
 /// 規則（SemVer）：主版號必須相同；`0.x` 期間次版號也必須相同（`0.x` 的次版號變更視為破壞性變更）；
 /// 小工具要求的版本不得高於宿主。
 #[must_use]
-fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
+pub(crate) fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
     widget_wit.major == host_wit.major
         && (host_wit.major > 0 || widget_wit.minor == host_wit.minor)
         && widget_wit <= host_wit
@@ -3803,11 +3811,11 @@ impl WidgetManifest {
 }
 
 /// `widget.name` 的長度上限（字元）。同意視窗是系統訊息框，過長的名稱會把權限清單擠出畫面。
-const MAX_WIDGET_NAME_CHARS: usize = 64;
+pub(crate) const MAX_WIDGET_NAME_CHARS: usize = 64;
 /// `widget.author` 的長度上限（字元）。
 const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
 /// `widget.description` 的長度上限（字元）。
-const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+pub(crate) const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
 /// `permissions.notifications_usage` 的長度上限（字元）：管理中心「通知」群組一列的說明。
 pub const MAX_NOTIFICATIONS_USAGE_CHARS: usize = 40;
 
@@ -3820,7 +3828,11 @@ pub(crate) fn is_bidi_control(c: char) -> bool {
 }
 
 /// 檢查顯示在同意視窗與管理中心的文字欄位：長度上限與不得含控制字元（含換行）。
-fn check_display_text(field: &str, value: &str, max_chars: usize) -> Result<(), ManifestError> {
+pub(crate) fn check_display_text(
+    field: &str,
+    value: &str,
+    max_chars: usize,
+) -> Result<(), ManifestError> {
     let count = value.chars().count();
     if count > max_chars {
         return Err(ManifestError::Validation(format!(

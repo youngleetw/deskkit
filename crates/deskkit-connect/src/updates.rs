@@ -275,6 +275,17 @@ pub struct DownloadProgress {
 }
 
 impl DownloadProgress {
+    /// 開始新的下載：設定總量並把已下載歸零。
+    pub(crate) fn start(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+    }
+
+    /// 取消旗標（交給網路層逐段檢查）。
+    pub(crate) const fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
     /// 已下載與總位元組數。
     #[must_use]
     pub fn snapshot(&self) -> (u64, u64) {
@@ -297,10 +308,25 @@ impl DownloadProgress {
 }
 
 /// 寫入時累計進度、計算 SHA-256，並在取消時中止。
-struct ProgressWriter<'a, W: Write> {
+pub(crate) struct ProgressWriter<'a, W: Write> {
     inner: W,
     progress: &'a DownloadProgress,
     hasher: Sha256,
+}
+
+impl<'a, W: Write> ProgressWriter<'a, W> {
+    pub(crate) fn new(inner: W, progress: &'a DownloadProgress) -> Self {
+        Self {
+            inner,
+            progress,
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// 內層的寫入目標與目前內容的 SHA-256（小寫十六進位）。
+    pub(crate) fn finish(self) -> (W, String) {
+        (self.inner, lower_hex(&self.hasher.finalize()))
+    }
 }
 
 impl<W: Write> Write for ProgressWriter<'_, W> {
@@ -372,7 +398,7 @@ impl Default for GitHubReleaseSource {
 }
 
 /// 把 `http` 模組的錯誤字串分類：被拒絕的位址或超過上限不是「離線」。
-fn classify_transport(err: String) -> FetchError {
+pub(crate) fn classify_transport(err: String) -> FetchError {
     if err.starts_with("已拒絕") || err.contains("超出安全上限") || err.contains("寫入下載檔")
     {
         FetchError::Other(err)
@@ -390,13 +416,13 @@ const DOWNLOAD_HEADERS: [(&str, &str); 1] = [("Accept", "application/octet-strea
 /// HTTPS GET 到記憶體（每一跳主機都必須在更新允許清單內）。
 fn get_allowlisted(url: &str, max: usize, headers: &[(&str, &str)]) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
-    let (status, _) =
+    let reply =
         http::download_https_to_writer(url, headers, max, &is_allowed_update_host, &mut body, None)
             .map_err(classify_transport)?;
-    if (200..300).contains(&status) {
+    if (200..300).contains(&reply.status) {
         Ok(body)
     } else {
-        Err(FetchError::Status(status))
+        Err(FetchError::Status(reply.status))
     }
 }
 
@@ -418,7 +444,7 @@ impl ReleaseSource for GitHubReleaseSource {
         cancel: &AtomicBool,
     ) -> Result<u64, FetchError> {
         let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-        let (status, written) = http::download_https_to_writer(
+        let reply = http::download_https_to_writer(
             url,
             &DOWNLOAD_HEADERS,
             max,
@@ -427,10 +453,10 @@ impl ReleaseSource for GitHubReleaseSource {
             Some(cancel),
         )
         .map_err(classify_transport)?;
-        if (200..300).contains(&status) {
-            Ok(written)
+        if (200..300).contains(&reply.status) {
+            Ok(reply.written)
         } else {
-            Err(FetchError::Status(status))
+            Err(FetchError::Status(reply.status))
         }
     }
 }
@@ -567,8 +593,7 @@ pub fn download_and_stage(
     if info.bundle_size == 0 || info.bundle_size > MAX_BUNDLE_BYTES {
         return DownloadOutcome::Failed(ui_copy::UPDATE_ERROR_BUNDLE.to_string());
     }
-    progress.total.store(info.bundle_size, Ordering::Relaxed);
-    progress.done.store(0, Ordering::Relaxed);
+    progress.start(info.bundle_size);
     let work = updates_dir.join(format!("v{}", info.version));
     let _ = fs::remove_dir_all(&work);
     if let Err(err) = fs::create_dir_all(&work) {
@@ -657,11 +682,7 @@ fn download_hashed(
             tracing::warn!(error = %err, "無法建立下載檔");
             DownloadOutcome::Failed(ui_copy::UPDATE_ERROR_DISK.to_string())
         })?;
-    let mut writer = ProgressWriter {
-        inner: std::io::BufWriter::new(file),
-        progress,
-        hasher: Sha256::new(),
-    };
+    let mut writer = ProgressWriter::new(std::io::BufWriter::new(file), progress);
     let result = source.download_to(
         &info.bundle_url,
         info.bundle_size,
@@ -672,7 +693,7 @@ fn download_hashed(
         return Err(DownloadOutcome::Canceled);
     }
     result.map_err(fetch_failure)?;
-    let ProgressWriter { inner, hasher, .. } = writer;
+    let (inner, digest) = writer.finish();
     let file = inner.into_inner().map_err(|err| {
         tracing::warn!(error = %err, "無法寫入下載檔");
         DownloadOutcome::Failed(ui_copy::UPDATE_ERROR_DISK.to_string())
@@ -681,7 +702,7 @@ fn download_hashed(
         tracing::warn!(error = %err, "無法寫入下載檔");
         DownloadOutcome::Failed(ui_copy::UPDATE_ERROR_DISK.to_string())
     })?;
-    Ok(lower_hex(&hasher.finalize()))
+    Ok(digest)
 }
 
 fn lower_hex(bytes: &[u8]) -> String {
