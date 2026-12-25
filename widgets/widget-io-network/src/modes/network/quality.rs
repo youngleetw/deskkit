@@ -250,10 +250,16 @@ impl Network {
             WidgetSize::Small2x2 => card(self.quality_small()),
             WidgetSize::Medium4x2 => card(self.quality_medium()),
             WidgetSize::Tall2x4 => card(self.quality_tall()),
-            WidgetSize::Large4x4 => card(self.quality_large()),
+            WidgetSize::Large4x4 => card(self.quality_large(304)),
             WidgetSize::XLarge6x4 => card(vec![panes(
                 16.0,
-                vec![(288.0, self.quality_large()), (0.0, self.quality_side())],
+                vec![
+                    (
+                        288.0,
+                        vec![column(2.0, self.quality_large(288)).with_flex_share(1.0)],
+                    ),
+                    (0.0, self.quality_side()),
+                ],
             )]),
         }
     }
@@ -403,7 +409,7 @@ impl Network {
     }
 
     /// 4×4，也是 6×4 的左半。
-    fn quality_large(&self) -> Vec<UiNode> {
+    fn quality_large(&self, width: u16) -> Vec<UiNode> {
         let mut nodes = vec![
             row(
                 8.0,
@@ -428,7 +434,7 @@ impl Network {
                 ],
             ),
             UiNode::Spacer,
-            self.link.chart(288, 104),
+            self.link.chart(width, 104),
             row(4.0, vec![note("15 分鐘前"), UiNode::Spacer, note("現在")]),
             UiNode::Spacer,
             cells(&self.numbers(), 3),
