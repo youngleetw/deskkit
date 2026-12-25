@@ -93,8 +93,8 @@ use deskkit_common::widget_config::{
     LoadedWidgetConfig, load_instance_config_state, save_user_edited_widget_config_with_cipher,
 };
 use deskkit_common::{
-    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
-    RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
+    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, RefreshMode,
+    ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
     WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;

@@ -10,6 +10,8 @@
 //! 全部可能等上數十毫秒，只能在背景執行緒呼叫；真正的切換只在使用者按下時由宿主下達。
 //! 測試使用替身，不呼叫會改變系統狀態的函式。
 
+#![allow(unsafe_code)] // 顯示器、WMI 與 Shell 的 FFI 邊界；每個 unsafe 區塊都附 // SAFETY: 說明
+
 use std::sync::Arc;
 
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
