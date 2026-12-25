@@ -43,6 +43,7 @@ mod low_battery;
 mod manager_bench;
 mod manager_cover;
 mod notifications;
+mod number_watch;
 mod open_targets;
 mod package_file;
 mod package_migration;
@@ -271,6 +272,8 @@ struct ActiveWidget {
     action_gate: HostActionThrottle<HostActionRequest>,
     /// 目前桌面上顯示的是熔斷隔離卡片（熔斷狀態改變時要重繪）
     isolated_shown: bool,
+    /// 診斷：內容裡的數字忽然不見（見 [`number_watch`]）
+    number_watch: number_watch::NumberWatch,
     /// 使用者在卡片上以快速切換動作（`mirrors_setting`）改過的設定鍵：卡片顯示可能與儲存的設定不同，
     /// 管理中心據此在設定下方提示；使用者在管理中心改了那個設定後清除
     card_changed_settings: BTreeSet<String>,
@@ -11575,6 +11578,7 @@ fn mount_widget(
         behind: manager_cover::Behind::default(),
         action_gate: HostActionThrottle::new(),
         isolated_shown: false,
+        number_watch: number_watch::NumberWatch::default(),
         card_changed_settings: BTreeSet::new(),
         tone: WidgetToneConfig::default(),
         last_painted_tone: None,
@@ -12912,6 +12916,8 @@ fn render_dirty_widgets(
             }
             let summary = build_accessible_summary(&w.pkg.manifest.widget.name, &nodes);
             w.window.set_accessible_info(&w.instance_key, &summary);
+            w.number_watch
+                .check(&w.instance_key, &w.last_nodes, &nodes, now);
             w.last_nodes = nodes;
         }
 
