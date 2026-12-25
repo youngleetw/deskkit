@@ -10,11 +10,14 @@ use deskkit_sdk::{
 use super::compact::{SHORT_KEYS, TALL_KEYS};
 use super::{NowPlayingMode, PlayerStyle, SMALL_KEYS, TransportKeys};
 use crate::outputs;
-use crate::panel::{fact, section_title};
+use crate::panel::{Detail, fact, output_panel, section_title};
 use crate::shared::{card, centered, column, label, row, slim_card};
 
-/// 「最近播放」記得幾首。
+/// 「最近播放」記得幾首、列出幾首。
 const RECENT: usize = 5;
+const SHOWN_RECENT: usize = 3;
+/// 6×4 唱片右欄的寬度 (DIP)。
+const FACTS_DIP: f32 = 190.0;
 
 impl NowPlayingMode {
     /// 換歌時記下剛才那一首；只在記憶體。
@@ -178,14 +181,25 @@ impl NowPlayingMode {
             }
             WidgetSize::Tall2x4 => {
                 let mut items = vec![Self::disc(128), UiNode::Spacer];
-                items.push(self.title_block(width, &[15.0, 14.0, 13.0], 2, true));
+                items.push(self.title_block(width, &[15.0, 14.0, 13.0], 1, true));
                 items.extend(self.byline(FONT_SECONDARY_MIN_DIP, true));
+                if !self.artist().is_empty() && !self.album().is_empty() {
+                    items.push(label(
+                        format!("[center]{}", self.album()),
+                        FONT_SECONDARY_MIN_DIP,
+                        500,
+                        SemanticColor::Tertiary,
+                    ));
+                }
                 items.push(UiNode::Spacer);
                 if self.has_length() {
                     items.push(self.timeline());
                     items.push(UiNode::Spacer);
                 }
                 items.push(centered(self.transport(TALL_KEYS)));
+                if self.volume_pct.is_some() {
+                    items.extend([UiNode::Spacer, self.slim_volume()]);
+                }
                 card(0.0, items)
             }
             WidgetSize::Large4x4 => card(0.0, self.vinyl_column(width)),
@@ -213,13 +227,14 @@ impl NowPlayingMode {
         items
     }
 
-    /// 6×4 右欄：專輯、來源與輸出裝置，音量，以及這次聽過的歌。
+    /// 6×4 右欄：專輯與來源、音量、輸出裝置，以及這次聽過的歌。
+    ///
+    /// 還沒換過歌時沒有「最近播放」，空間給輸出裝置。
     fn vinyl_facts(&self) -> UiNode {
         let mut items = vec![section_title("正在播放")];
         for (name, text) in [
             ("專輯", self.album().to_string()),
             ("來源", self.source_name().to_string()),
-            ("輸出", self.output_name()),
         ] {
             if !text.is_empty() {
                 items.push(fact(name, text));
@@ -228,35 +243,33 @@ impl NowPlayingMode {
         if self.volume_pct.is_some() {
             items.extend([UiNode::Spacer, section_title("音量"), self.volume_line()]);
         }
-        items.extend([UiNode::Spacer, section_title("最近播放")]);
-        if self.recent.is_empty() {
-            items.push(label(
-                "換歌後會列在這裡",
-                FONT_SECONDARY_MIN_DIP,
-                500,
-                SemanticColor::Tertiary,
-            ));
+        let songs = self.recent.len().min(SHOWN_RECENT);
+        #[allow(clippy::cast_precision_loss)]
+        let songs_dip = if songs == 0 {
+            0.0
+        } else {
+            songs as f32 * 20.0 + 32.0
+        };
+        let panel = output_panel(
+            &self.outputs,
+            &self.devices,
+            FACTS_DIP,
+            160.0 - songs_dip,
+            None,
+            Detail::Mute,
+        );
+        if let Some(panel) = panel {
+            items.extend([UiNode::Spacer, panel]);
         }
-        for (title, artist) in self.recent.iter().take(4) {
-            let mut lines = vec![label(
-                title,
-                FONT_SECONDARY_MIN_DIP,
-                600,
-                SemanticColor::Primary,
-            )];
-            if !artist.is_empty() {
-                lines.push(label(
-                    artist,
-                    FONT_SECONDARY_MIN_DIP,
-                    500,
-                    SemanticColor::Tertiary,
-                ));
-            }
-            // 每首歌一列：歌名與演出者並排
-            items.push(row(6.0, lines).with_width(174.0));
+        if songs > 0 {
+            items.extend([UiNode::Spacer, section_title("最近播放")]);
         }
-        items.push(UiNode::Spacer);
-        column(4.0, items).with_flex_share(1.0)
+        for (title, artist) in self.recent.iter().take(songs) {
+            let name = label(title, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Primary);
+            let by = label(artist, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Tertiary);
+            items.push(row(8.0, vec![name, UiNode::Spacer, by]));
+        }
+        column(4.0, items).with_width(FACTS_DIP)
     }
 
     fn output_name(&self) -> String {
@@ -469,13 +482,14 @@ mod tests {
     fn recent_songs_are_only_what_was_really_played() {
         let mut mode = mode("display_style = vinyl");
         let text = |mode: &NowPlayingMode| texts(&nodes(mode, WidgetSize::XLarge6x4));
-        assert!(text(&mode).contains("換歌後會列在這裡"));
+        assert!(!text(&mode).contains("最近播放"));
         mode.on_telemetry(&song("Second"));
         mode.on_telemetry(&song("Third"));
         mode.on_telemetry(&song("Song"));
         // 目前這首不重複列出
         let listed: Vec<&str> = mode.recent.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(listed, ["Third", "Second"]);
+        assert!(text(&mode).contains("最近播放"));
         for i in 0..20 {
             mode.on_telemetry(&song(&format!("n{i}")));
         }

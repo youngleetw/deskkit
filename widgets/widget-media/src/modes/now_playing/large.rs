@@ -92,6 +92,17 @@ impl NowPlayingMode {
         )
     }
 
+    /// 窄卡片的音量：靜音鍵與滑桿，放不下百分比。
+    pub(super) fn slim_volume(&self) -> UiNode {
+        row(
+            4.0,
+            vec![
+                self.mute_key(),
+                volume_slider(self.volume_pct, self.muted).with_flex_share(1.0),
+            ],
+        )
+    }
+
     fn percent(&self) -> UiNode {
         value(
             self.volume_text(),

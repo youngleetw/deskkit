@@ -34,6 +34,7 @@ pub mod toast;
 mod toast_crop;
 pub mod toast_gesture;
 pub mod typography;
+mod vinyl_bake;
 pub mod wallpaper;
 
 use std::borrow::Cow;

@@ -215,6 +215,8 @@ pub struct PaintResourceCache {
     photo_bitmaps: std::cell::RefCell<photo_paint::PhotoBitmapCache>,
     /// 打好光的月亮（見 `moon_paint`）
     moons: std::cell::RefCell<moon_paint::MoonCache>,
+    /// 算好的唱片（見 `live_paint`）
+    discs: std::cell::RefCell<live_paint::DiscCache>,
 }
 
 /// 每次呼叫都不同，不同的繪圖資源之間也不會重複。
@@ -322,6 +324,7 @@ impl PaintResourceCache {
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
             photo_bitmaps: std::cell::RefCell::new(photo_paint::PhotoBitmapCache::default()),
+            discs: std::cell::RefCell::new(live_paint::DiscCache::default()),
             moons: std::cell::RefCell::default(),
         }
     }

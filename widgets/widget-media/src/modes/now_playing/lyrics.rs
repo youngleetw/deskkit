@@ -80,12 +80,9 @@ struct Verse {
 
 /// 高度固定的一格，裡面的文字垂直置中：換行時每一行的位置不變。
 fn slot(height: f32, node: Option<UiNode>) -> UiNode {
-    let rod = UiNode::VStack {
-        gap: 0.0,
-        padding: height * 0.5,
-        children: Vec::new(),
-    }
-    .with_width(0.0);
+    // 用兩個空直欄的間距撐高；內距會連左右一起撐開，文字就不貼齊左緣
+    let empty = || column(0.0, Vec::new());
+    let rod = column(height, vec![empty(), empty()]).with_width(0.0);
     let mut children = vec![rod];
     children.extend(node.map(|node| node.with_flex_share(1.0)));
     row(0.0, children)
@@ -360,10 +357,10 @@ impl NowPlayingMode {
                 let words = width - 150.0 - 24.0;
                 let mut right = vec![self.verse_area(Verse {
                     width: words,
-                    slots: 11,
+                    slots: 10,
                     before: 3,
-                    pitch: 26.0,
-                    size: 18.0,
+                    pitch: 28.0,
+                    size: 20.0,
                 })];
                 right.push(UiNode::Spacer);
                 right.extend(self.still_note());

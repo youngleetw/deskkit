@@ -17,18 +17,44 @@ use crate::layout::DrawPrimitive;
 use crate::live_art::{BAR_FULL, LiveArt, Ping};
 use crate::photo::{PhotoImage, cover};
 use crate::theme::ThemePalette;
+use crate::vinyl_bake::{LABEL_SHARE, bake};
 use deskkit_common::ColorRgba;
 
-/// 標籤直徑佔唱片的比例。
-const LABEL_SHARE: f32 = 0.42;
-/// 溝紋半徑佔唱片半徑的比例。
-const GROOVES: [f32; 3] = [0.60, 0.74, 0.88];
+/// 沒有封面時的標籤，以及上面的音符與記號。
+const BLANK_LABEL: ColorRgba = ColorRgba::new(0.30, 0.30, 0.33, 1.0);
+const ON_LABEL: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.85);
+/// 中心孔。
+const HOLE: ColorRgba = ColorRgba::new(0.06, 0.06, 0.07, 1.0);
+/// 同時留著幾種大小的唱片（換尺寸或換螢幕時新舊各一份）。
+const MOST_DISCS: usize = 3;
 /// 沒有聲音時每一條留下的高度 (DIP)。
 const QUIET_BAR: f32 = 2.0;
 /// 條寬佔一格的比例（寬 4、間距 3）。
 const BAR_SHARE: f32 = 4.0 / 7.0;
 /// 走勢縱軸至少涵蓋幾毫秒：很穩的連線畫成貼近底部的平線。
 const LEAST_PING_SPAN: f32 = 12.0;
+
+/// 算好的唱片與它的邊長（像素），最近用的在後。
+#[derive(Default)]
+pub(super) struct DiscCache {
+    discs: Vec<(u32, PhotoImage)>,
+}
+
+impl DiscCache {
+    fn get(&mut self, side: u32) -> Option<PhotoImage> {
+        if let Some(at) = self.discs.iter().position(|(size, _)| *size == side) {
+            let found = self.discs.remove(at);
+            self.discs.push(found);
+        } else {
+            if self.discs.len() >= MOST_DISCS {
+                self.discs.remove(0);
+            }
+            self.discs
+                .push((side, PhotoImage::new(side, side, bake(side))?));
+        }
+        self.discs.last().map(|(_, disc)| disc.clone())
+    }
+}
 
 fn faded(c: ColorRgba, by: f32) -> ColorRgba {
     ColorRgba { a: c.a * by, ..c }
@@ -102,7 +128,12 @@ impl Stage<'_> {
 
     /// # Safety
     /// 同 [`Self::draw`]。
-    unsafe fn icon(&self, (cx, cy): (f32, f32), side: f32) -> Result<(), RenderError> {
+    unsafe fn icon(
+        &self,
+        (cx, cy): (f32, f32),
+        side: f32,
+        color: ColorRgba,
+    ) -> Result<(), RenderError> {
         let half = side * 0.5;
         // SAFETY: 由呼叫端保證。
         unsafe {
@@ -117,12 +148,29 @@ impl Stage<'_> {
                     right: cx + half,
                     bottom: cy + half,
                 },
-                self.palette.text_secondary,
+                color,
                 self.surface,
             )
         }
     }
 
+    /// 這個大小的唱片；第一次用到時才算，之後重畫只是貼圖。
+    fn disc(&self, side: f32) -> Option<PhotoImage> {
+        let (mut dpi_x, mut dpi_y) = (96.0_f32, 96.0_f32);
+        let mut transform = Matrix3x2::identity();
+        // SAFETY: `ctx` 有效；輸出指標皆為區域變數。
+        unsafe {
+            self.ctx.GetDpi(&raw mut dpi_x, &raw mut dpi_y);
+            self.ctx.GetTransform(&raw mut transform);
+        }
+        let scale = (transform.M11.hypot(transform.M12) * dpi_x / 96.0).clamp(0.5, 8.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pixels = (side * scale).round().clamp(16.0, 1_024.0) as u32;
+        self.resources.discs.borrow_mut().get(pixels)
+    }
+
+    /// 唱片與反光不動，只有標籤跟著轉；每種主題都是同一張黑膠。
+    ///
     /// # Safety
     /// 同 [`Self::draw`]。
     unsafe fn vinyl(
@@ -133,7 +181,7 @@ impl Stage<'_> {
     ) -> Result<(), RenderError> {
         let side = p.width.min(p.height);
         let center = (p.x + p.width * 0.5, p.y + p.height * 0.5);
-        let disc = |radius: f32| D2D1_ELLIPSE {
+        let circle = |radius: f32| D2D1_ELLIPSE {
             point: Vector2 {
                 X: center.0,
                 Y: center.1,
@@ -141,24 +189,27 @@ impl Stage<'_> {
             radiusX: radius,
             radiusY: radius,
         };
-        let (radius, label) = (side * 0.5, side * LABEL_SHARE * 0.5);
-        let ink = self.palette.text_primary;
+        let label = side * LABEL_SHARE * 0.5;
         // SAFETY: 由呼叫端保證；形狀都是區域變數。
         unsafe {
             let ctx = self.ctx;
-            let face = make_brush(ctx, faded(ink, 0.08))?;
-            ctx.FillEllipse(&disc(radius - 0.5), &face);
-            let groove = make_brush(ctx, faded(self.palette.text_tertiary, 0.55))?;
-            ctx.DrawEllipse(&disc(radius - 0.5), &groove, 1.0, None);
-            for share in GROOVES {
-                ctx.DrawEllipse(&disc(radius * share), &groove, 1.0, None);
+            if let Some(disc) = self.disc(side) {
+                // 圓的邊緣已經在點陣圖裡抗鋸齒，方形範圍的四角是透明的
+                let brush = self.cover_brush(&disc, center, side, 0.0)?;
+                let area = D2D_RECT_F {
+                    left: center.0 - side * 0.5,
+                    top: center.1 - side * 0.5,
+                    right: center.0 + side * 0.5,
+                    bottom: center.1 + side * 0.5,
+                };
+                ctx.FillRectangle(&raw const area, &brush);
             }
             if let Some(photo) = photo {
                 let brush = self.cover_brush(photo, center, label * 2.0, turn)?;
-                ctx.FillEllipse(&disc(label), &brush);
+                ctx.FillEllipse(&circle(label), &brush);
             } else {
-                ctx.FillEllipse(&disc(label), &make_brush(ctx, faded(ink, 0.10))?);
-                self.icon(center, label)?;
+                ctx.FillEllipse(&circle(label), &make_brush(ctx, BLANK_LABEL)?);
+                self.icon(center, label, ON_LABEL)?;
                 // 沒有封面看不出在轉：標籤邊緣留一個記號
                 let (sin, cos) = (turn * TAU).sin_cos();
                 let mark = D2D1_ELLIPSE {
@@ -169,24 +220,11 @@ impl Stage<'_> {
                     radiusX: 1.5,
                     radiusY: 1.5,
                 };
-                ctx.FillEllipse(
-                    &raw const mark,
-                    &make_brush(ctx, self.palette.text_secondary)?,
-                );
+                ctx.FillEllipse(&raw const mark, &make_brush(ctx, ON_LABEL)?);
                 return Ok(());
             }
-            // 中心孔
-            let hole = (side * 0.022).clamp(1.5, 3.0);
-            ctx.FillEllipse(
-                &disc(hole),
-                &make_brush(
-                    ctx,
-                    ColorRgba {
-                        a: 1.0,
-                        ..self.palette.surface_bg
-                    },
-                )?,
-            );
+            let hole = (side * 0.018).clamp(1.25, 3.0);
+            ctx.FillEllipse(&circle(hole), &make_brush(ctx, HOLE)?);
         }
         Ok(())
     }
@@ -220,7 +258,11 @@ impl Stage<'_> {
             } else {
                 let face = make_brush(self.ctx, faded(self.palette.text_primary, 0.08))?;
                 self.ctx.FillRoundedRectangle(&raw const rect, &face);
-                self.icon(center, p.width.min(p.height) * 0.42)
+                self.icon(
+                    center,
+                    p.width.min(p.height) * 0.42,
+                    self.palette.text_secondary,
+                )
             }
         }
     }

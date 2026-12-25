@@ -102,6 +102,10 @@ pub(crate) enum Ink {
     Red,
     /// 便條紙的底色
     Paper(PanelTone),
+    /// 唱片的黑，深淺主題都一樣
+    Vinyl,
+    /// 唱片上的反光
+    VinylSheen,
 }
 
 /// 示意圖使用的顏色。
@@ -129,6 +133,8 @@ impl ArtColors {
                 a: 0.5,
                 ..tone.hue(self.track)
             },
+            Ink::Vinyl => ColorRgba::new(0.09, 0.09, 0.10, 1.0),
+            Ink::VinylSheen => ColorRgba::new(1.0, 1.0, 1.0, 0.16),
         }
     }
 }
@@ -674,10 +680,12 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             transport(&mut s, 48.0, 49.5);
         }
         "vinyl" => {
-            s.push(Shape::Dot(34.0, 28.0, 22.0, Track));
-            s.push(Shape::Ring(34.0, 28.0, 16.0, 1.2, 1.0, Soft));
-            s.push(Shape::Dot(34.0, 28.0, 9.0, Accent));
-            s.push(Shape::Dot(34.0, 28.0, 1.8, Strong));
+            s.push(Shape::Dot(34.0, 28.0, 22.0, Ink::Vinyl));
+            for radius in [20.5, 16.5, 13.0] {
+                s.push(Shape::Ring(34.0, 28.0, radius, 0.8, 1.0, Ink::VinylSheen));
+            }
+            s.push(Shape::Dot(34.0, 28.0, 10.0, Accent));
+            s.push(Shape::Dot(34.0, 28.0, 1.5, Ink::Vinyl));
             s.push(block(64.0, 18.0, 22.0, 4.0, Strong));
             s.push(block(64.0, 27.0, 15.0, 3.0, Soft));
             meter(&mut s, 64.0, 37.0, 22.0, 3.0, 0.4, Accent);

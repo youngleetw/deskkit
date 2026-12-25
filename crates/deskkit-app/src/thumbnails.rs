@@ -147,16 +147,39 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
             vram_total_bytes: 12 * GIB,
             adapter_name: "RTX 4070".to_string(),
         }),
-        media: Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        }),
+        media: Some(demo_song()),
     }
+}
+
+/// 示意的歌：歌名、演出者與專輯都是虛構的。
+#[must_use]
+pub fn demo_song() -> MediaSnapshot {
+    MediaSnapshot {
+        title: "第七盞路燈".to_string(),
+        artist: "紙船與貓".to_string(),
+        album: "慢慢走回家".to_string(),
+        source_app: "Spotify".to_string(),
+        is_playing: true,
+        position_secs: 98,
+        duration_secs: 243,
+    }
+}
+
+/// 示意的歌之前聽過的幾首（同樣是虛構的），舊的在前。
+#[must_use]
+pub fn demo_earlier_songs(now_ms: u64) -> Vec<MaskedTelemetryBatch> {
+    [("留一盞燈", "山腳下的人"), ("巷口的風", "北窗")]
+        .into_iter()
+        .map(|(title, artist)| MaskedTelemetryBatch {
+            timestamp_ms: now_ms.saturating_sub(600_000),
+            media: Some(MediaSnapshot {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                ..demo_song()
+            }),
+            ..MaskedTelemetryBatch::default()
+        })
+        .collect()
 }
 
 /// 固定的示意進階效能資料（非本機實測值）。

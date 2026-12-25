@@ -10856,17 +10856,15 @@ fn feed_preview_samples(
         ]);
     }
     if pkg.id() == "com.deskkit.media" && sample_batch.media.is_none() {
-        sample_batch.media = Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        });
+        sample_batch.media = Some(thumbnails::demo_song());
     }
     push_demo_states(sandbox, pkg, now_ms, live_devices);
+    // 示意的歌之前先「聽過」幾首，「最近播放」才有內容；使用者真的在播放時不加
+    if pkg.id() == "com.deskkit.media" && sample_batch.media == Some(thumbnails::demo_song()) {
+        for earlier in thumbnails::demo_earlier_songs(now_ms) {
+            let _ = sandbox.on_telemetry(&earlier);
+        }
+    }
     feed_telemetry_series(
         sandbox,
         &sample_batch,
