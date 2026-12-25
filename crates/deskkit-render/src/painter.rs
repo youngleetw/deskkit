@@ -72,9 +72,11 @@ use ink_looks::{
 mod bench_surface;
 mod control_paint;
 mod ink_looks;
+mod moon_paint;
 mod motion;
 mod photo_paint;
 mod repaint;
+mod scene_paint;
 mod text_layer;
 mod tile_paint;
 
@@ -106,7 +108,7 @@ impl TextFormatKey {
 
 /// 可繪製字級範圍（DIP）。
 const fn clamp_font_size(size: f32) -> f32 {
-    size.clamp(6.0, 96.0)
+    size.clamp(6.0, 160.0)
 }
 
 type FormatCache = std::cell::RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>;
@@ -207,6 +209,8 @@ pub struct PaintResourceCache {
     tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
     /// 相簿照片的 GPU 點陣圖快取（見 `photo_paint`）
     photo_bitmaps: std::cell::RefCell<photo_paint::PhotoBitmapCache>,
+    /// 打好光的月亮（見 `moon_paint`）
+    moons: std::cell::RefCell<moon_paint::MoonCache>,
 }
 
 /// 每次呼叫都不同，不同的繪圖資源之間也不會重複。
@@ -313,6 +317,7 @@ impl PaintResourceCache {
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
             photo_bitmaps: std::cell::RefCell::new(photo_paint::PhotoBitmapCache::default()),
+            moons: std::cell::RefCell::default(),
         }
     }
 
@@ -2956,6 +2961,15 @@ unsafe fn draw_primitive(
                 asset_id,
                 corner_radius,
             } => {
+                if let Some((art, _)) = crate::scene_art::parse(asset_id) {
+                    return scene_paint::Scene {
+                        ctx: resources.ink.as_ref().unwrap_or(ctx),
+                        gpu,
+                        resources,
+                        palette,
+                    }
+                    .paint(&art, primitive);
+                }
                 let rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: primitive.x,

@@ -189,4 +189,4 @@ Hugging Face 與 Poe 需要另外登錄的用戶端識別碼，只有內建識�
 
 ## 開源授權
 
-本專案採用 **[Apache License 2.0](./LICENSE)** 授權。
+本專案採用 **[Apache License 2.0](./LICENSE)** 授權。取自他人的素材與來源列在 [第三方素材](./docs/THIRD_PARTY_ASSETS.md)。

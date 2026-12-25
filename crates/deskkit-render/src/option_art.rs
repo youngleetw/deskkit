@@ -254,6 +254,26 @@ fn meter(out: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32, frac: f32, ink: I
     out.push(block(x, y, (w * frac).max(h), h, ink));
 }
 
+/// 由 12 點鐘方向順時針 `turn` 圈、距圓心 `reach` 的點。
+fn around((cx, cy): (f32, f32), turn: f32, reach: f32) -> (f32, f32) {
+    let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+    (cx + sin * reach, cy - cos * reach)
+}
+
+/// 由內往外的一條刻度。
+fn radial(center: (f32, f32), turn: f32, (from, to): (f32, f32), width: f32, ink: Ink) -> Shape {
+    let ends = vec![around(center, turn, from), around(center, turn, to)];
+    Shape::Line(ends, width, ink)
+}
+
+/// 指向 10:09 的時針與分針。
+fn hands(out: &mut Vec<Shape>, center: (f32, f32), reach: f32) {
+    for (turn, length, width) in [(10.15 / 12.0, 0.62, 3.0), (0.15, 0.95, 2.0)] {
+        let ends = vec![center, around(center, turn, reach * length)];
+        out.push(Shape::Line(ends, width, Ink::Strong));
+    }
+}
+
 /// 折線走勢與末端的圓點。
 fn trend(out: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32, ink: Ink) {
     // 高度比例（0 = 頂端）：起伏明顯，縮小後仍看得出是走勢
@@ -350,6 +370,98 @@ fn art(name: &str) -> Option<Vec<Shape>> {
         }
         "dial" => dial(&mut s, 48.0, 32.0, 23.0, false),
         "digits" => s.push(centered(48.0, 32.0, "10:09", 29.0, 250)),
+        "dial_ticks" => {
+            for tick in 0..36_u8 {
+                let ink = match tick {
+                    0..=5 => Strong,
+                    6 => Accent,
+                    _ => Soft,
+                };
+                s.push(radial(
+                    (48.0, 32.0),
+                    f32::from(tick) / 36.0,
+                    (21.5, 25.0),
+                    1.2,
+                    ink,
+                ));
+            }
+            s.push(centered(48.0, 32.0, "10:09", 14.0, 600));
+        }
+        "dial_square" => {
+            for (turn, reach) in [
+                (1.0, 25.5),
+                (2.0, 25.5),
+                (4.0, 25.5),
+                (5.0, 25.5),
+                (7.0, 25.5),
+                (8.0, 25.5),
+                (10.0, 25.5),
+                (11.0, 25.5),
+            ] {
+                s.push(radial(
+                    (48.0, 32.0),
+                    turn / 12.0,
+                    (reach - 4.0, reach),
+                    1.6,
+                    Soft,
+                ));
+            }
+            for (x, y, text) in [
+                (48.0, 13.0, "12"),
+                (68.5, 32.0, "3"),
+                (48.0, 51.0, "6"),
+                (27.5, 32.0, "9"),
+            ] {
+                s.push(centered(x, y, text, 9.0, 600));
+            }
+            hands(&mut s, (48.0, 32.0), 17.0);
+        }
+        "dial_simple" => {
+            for hour in 0..12_u8 {
+                let ink = if hour % 3 == 0 { Strong } else { Soft };
+                let (x, y) = around((48.0, 32.0), f32::from(hour) / 12.0, 24.0);
+                s.push(Shape::Dot(x, y, 1.3, ink));
+            }
+            hands(&mut s, (48.0, 32.0), 23.0);
+        }
+        "clock_big" => s.push(centered(48.0, 32.0, "10:09", 32.0, 700)),
+        "dials_world" => {
+            for (cx, cy, hour) in [
+                (22.0, 17.0, 10.0_f32),
+                (48.0, 17.0, 11.0),
+                (74.0, 17.0, 3.0),
+                (22.0, 45.0, 2.0),
+                (48.0, 45.0, 5.0),
+                (74.0, 45.0, 8.0),
+            ] {
+                s.push(Shape::Ring(cx, cy, 10.0, 1.2, 1.0, Soft));
+                let tip = around((cx, cy), hour / 12.0, 5.0);
+                s.push(Shape::Line(vec![(cx, cy), tip], 1.8, Strong));
+                let tip = around((cx, cy), 0.15, 7.5);
+                s.push(Shape::Line(vec![(cx, cy), tip], 1.3, Strong));
+            }
+        }
+        "date_vertical" => {
+            s.push(block(20.0, 12.0, 13.0, 3.0, Red));
+            s.push(digits(19.0, 16.0, "22", 30.0, 600));
+            for (x, count, ink) in [(64.0, 4_u8, Strong), (74.0, 3, Soft)] {
+                for i in 0..count {
+                    s.push(block(x, 12.0 + f32::from(i) * 10.5, 6.5, 7.5, ink));
+                }
+            }
+        }
+        "dots_year" => {
+            for at in 0..84_u8 {
+                let (column, row) = (at % 12, at / 12);
+                let ink = match at {
+                    0..=51 => Strong,
+                    52 => Accent,
+                    _ => Track,
+                };
+                let (x, y) = (12.0 + f32::from(column) * 6.55, 12.0 + f32::from(row) * 6.7);
+                s.push(Shape::Dot(x, y, 2.1, ink));
+            }
+        }
         // ---- 倒數與進度 ----
         "countdown_bar" => {
             s.push(block(10.0, 11.0, 18.0, 3.0, Soft));
@@ -577,6 +689,32 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             for y in [23.0, 40.5] {
                 s.push(block(50.0, y, 36.0, 0.8, Track));
             }
+        }
+        "moon_disc" => {
+            s.push(Shape::Dot(48.0, 32.0, 22.0, Track));
+            let edge = |i: u8, wide: f32| {
+                let angle = (f32::from(i) / 24.0 - 0.5) * std::f32::consts::PI;
+                (48.0 + 22.0 * wide * angle.cos(), 32.0 + 22.0 * angle.sin())
+            };
+            // 亮面由直線填滿：盈凸月
+            for i in 1..24 {
+                s.push(Shape::Line(
+                    vec![edge(i, -0.35), edge(i, 0.94)],
+                    3.0,
+                    Strong,
+                ));
+            }
+        }
+        "sun_curve" => {
+            let curve = |i: u8| {
+                let at = f32::from(i) / 32.0;
+                let height = -(at * std::f32::consts::TAU).cos();
+                (10.0 + 76.0 * at, 37.0 - 18.0 * height)
+            };
+            s.push(block(8.0, 40.0, 80.0, 1.0, Soft));
+            s.push(Shape::Line((0..=32).map(curve).collect(), 1.8, Soft));
+            let sun = curve(19);
+            s.push(Shape::Dot(sun.0, sun.1, 5.0, Accent));
         }
         // ---- 股市 ----
         "quotes_list" => {
@@ -947,6 +1085,13 @@ mod tests {
         "dial_details",
         "dial",
         "digits",
+        "dial_ticks",
+        "dial_square",
+        "dial_simple",
+        "clock_big",
+        "dials_world",
+        "date_vertical",
+        "dots_year",
         "countdown_bar",
         "countdown_ring",
         "countdown_precise",
@@ -978,6 +1123,8 @@ mod tests {
         "weather_forecast",
         "weather_now",
         "weather_details",
+        "moon_disc",
+        "sun_curve",
         "quotes_list",
         "quote_chart",
         "up_red",

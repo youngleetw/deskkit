@@ -391,6 +391,16 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
         ) => la == lb && va == vb && ca == cb,
         (FlatNodeKind::AnalogClock { .. }, FlatNodeKind::AnalogClock { .. }) => true,
         (
+            FlatNodeKind::Image {
+                asset_id: first,
+                corner_radius: a,
+            },
+            FlatNodeKind::Image {
+                asset_id: second,
+                corner_radius: b,
+            },
+        ) => a == b && (first == second || crate::scene_art::same_box(first, second)),
+        (
             FlatNodeKind::Slider {
                 action_id: aa,
                 color: ca,
@@ -483,6 +493,9 @@ fn patch_live_content(
                 primary.clone_from(first);
                 secondary.clone_from(second);
                 *auto_scale = *live;
+            }
+            (PrimitiveKind::Image { asset_id, .. }, FlatNodeKind::Image { asset_id: live, .. }) => {
+                asset_id.clone_from(live)
             }
             (
                 PrimitiveKind::ProgressBar { ratio, .. },
@@ -1269,17 +1282,20 @@ impl LayoutEngine {
                         )
                         .map_err(|e| RenderError::Layout(format!("{e:?}")));
                 }
-                // `asset_id` 可帶 `@<邊長>` 後綴指定顯示尺寸（例：`icon:music@96` 作為封面主視覺）
+                // `asset_id` 可帶 `@<邊長>` 後綴指定顯示尺寸（例：`icon:music@96` 作為封面主視覺）；
+                // 帶參數的圖形另可寫 `@<寬>x<高>`
+                let scene = crate::scene_art::parse(asset_id).map(|(_, size)| size);
                 let (base_id, explicit) = split_asset_size(asset_id);
                 let dim = explicit.unwrap_or(if base_id.starts_with("icon:") {
                     28.0_f32
                 } else {
                     48.0_f32
                 });
+                let (width, height) = scene.unwrap_or((dim, dim));
                 let style = Style {
                     size: Size {
-                        width: length(dim),
-                        height: length(dim),
+                        width: length(width),
+                        height: length(height),
                     },
                     flex_shrink: 0.0,
                     ..Style::DEFAULT

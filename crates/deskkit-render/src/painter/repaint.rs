@@ -270,8 +270,19 @@ impl Painted {
         if before == after {
             let pairs = self.primitives.iter().zip(primitives).enumerate();
             for (at, (old, new)) in pairs.filter(|(at, _)| !same(*at, *at)) {
-                add(self.look.extent(old, at));
-                add(look.extent(new, at));
+                let hand = second_hand(old, new)
+                    .filter(|_| self.look.of(at) == look.of(at))
+                    .map(|hand| {
+                        // 透明卡片上與整面錶一樣留出陰影散開的距離
+                        let reach = (new.x - look.extent(new, at).left).max(PAD);
+                        grow(hand, reach)
+                    });
+                if let Some(hand) = hand {
+                    add(hand);
+                } else {
+                    add(self.look.extent(old, at));
+                    add(look.extent(new, at));
+                }
             }
         } else {
             // 多了或少了幾項：前後相同的不動，中間的都算改變
@@ -472,6 +483,28 @@ fn nearly(a: &DrawPrimitive, b: &DrawPrimitive, scale: f32) -> bool {
     }
     *to = from;
     *a == moved
+}
+
+/// 錶面只有秒針走了：前後兩支秒針合起來的範圍；其餘情形為 `None`。
+fn second_hand(old: &DrawPrimitive, new: &DrawPrimitive) -> Option<D2D_RECT_F> {
+    let (PrimitiveKind::Image { asset_id: from, .. }, PrimitiveKind::Image { asset_id: to, .. }) =
+        (&old.kind, &new.kind)
+    else {
+        return None;
+    };
+    let place = |p: &DrawPrimitive| [p.x, p.y, p.width, p.height].map(f32::to_bits);
+    if place(old) != place(new) {
+        return None;
+    }
+    let (left, top, right, bottom) = crate::scene_art::second_hand_area(from, to)?;
+    let radius = new.width.min(new.height) * 0.5;
+    let (x, y) = (new.x + new.width * 0.5, new.y + new.height * 0.5);
+    Some(D2D_RECT_F {
+        left: radius.mul_add(left, x),
+        top: radius.mul_add(top, y),
+        right: radius.mul_add(right, x),
+        bottom: radius.mul_add(bottom, y),
+    })
 }
 
 /// 一個原語最多畫到的範圍（DIP，不含反鋸齒）。寧可大一點；各種原語的實際筆畫由測試逐一核對。
@@ -1084,6 +1117,10 @@ mod tests {
             icon: icon.map(str::to_string),
             size_hint: None,
         };
+        let scene = |id: &str| PrimitiveKind::Image {
+            asset_id: format!("icon:{id}"),
+            corner_radius: 0.0,
+        };
         let chart = |secondary, auto_scale| PrimitiveKind::Sparkline {
             primary: vec![0.0, 1.0, 0.2, 0.9, 1.0],
             secondary,
@@ -1147,6 +1184,13 @@ mod tests {
                 asset_id: "icon:bell:warning".to_string(),
                 corner_radius: 8.0,
             },
+            scene("dial_digits:19.56:pm@96"),
+            scene("dial_square:10.09.37@96"),
+            scene("dial_simple:10.09:night@96"),
+            scene("moon:0.62@96"),
+            scene("sun_arc:0.27,0.71,0.9@120x60"),
+            scene("year_dots:31.12.358.365:months:labels@200x100"),
+            scene("day_bar:0.5,0-0.2,0.8-1@120x14"),
             PrimitiveKind::Slider {
                 action_id: "a".to_string(),
                 ratio: 1.0,

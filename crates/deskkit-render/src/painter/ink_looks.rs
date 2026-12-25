@@ -198,6 +198,12 @@ fn is_cover(p: &DrawPrimitive) -> bool {
         if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
 }
 
+/// 錶面、月亮這類大圖形：跟圓環一樣各看各的，不跟著旁邊的文字選色。
+fn is_scene(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Image { asset_id, .. }
+        if crate::scene_art::parse(asset_id).is_some())
+}
+
 fn is_text(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Text { content, .. } if !matches!(content.as_str(), "[bar]" | "[col]"))
 }
@@ -388,7 +394,7 @@ fn decide(
         .map(|p| {
             (
                 inked(p),
-                !is_text(p) && !matches!(p.kind, PrimitiveKind::Image { .. }),
+                !is_text(p) && (!matches!(p.kind, PrimitiveKind::Image { .. }) || is_scene(p)),
             )
         })
         .collect();
@@ -628,7 +634,7 @@ fn glyphs([left, top, right, bottom]: Box4) -> Box4 {
 fn reads_with_its_row(p: &DrawPrimitive) -> bool {
     match &p.kind {
         PrimitiveKind::Text { .. } => is_text(p),
-        PrimitiveKind::Image { .. } => true,
+        PrimitiveKind::Image { .. } => !is_scene(p),
         PrimitiveKind::Button { .. } => weight_of(p) >= 1.0,
         _ => false,
     }

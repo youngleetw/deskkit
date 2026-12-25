@@ -245,6 +245,17 @@ UiNode::HStack {
 | `Slider` | `action_id`, `label`, `ratio`, `color` | 拖曳滑桿（填充槽＋圓形滑鈕）；搭配 `[[actions]].drag = true` 時成為卡片內拖曳區域，水平軸 `ratio` 為 0.0–1.0 |
 | `Image` | `asset_id`, `corner_radius` | 宿主提供的圖像資源 |
 
+宿主另外會畫幾種帶參數的圖形，寫成 `Image` 的 `asset_id`：`icon:<名稱>:<參數>@<寬>x<高>`（12–480 DIP）。
+小工具只給算好的數字，線寬與顏色由宿主依主題與玻璃決定；請自行設定 `accessible_label`。參數不對時不會畫出圖形。
+
+| 名稱 | 參數 | 例子 |
+| :--- | :--- | :--- |
+| `dial_digits`、`dial_square`、`dial_simple` | `時.分[.秒]`，之後可加 `:night`（深色錶面）、`:day`（淺色錶面）、`:am` 或 `:pm` | `icon:dial_square:19.56@128x128` |
+| `moon` | 月相（0 為朔、0.5 為望），之後可加傾角（度，南半球為 180） | `icon:moon:0.37@96x96` |
+| `sun_arc` | `日出,日落,現在`，皆為一天的比例 | `icon:sun_arc:0.275,0.716,0.48@304x76` |
+| `year_dots` | `欄.列.已過.總數`，之後可加 `:months`（一列一個月）與 `:labels`（列首月份） | `icon:year_dots:23.16.358.365@128x98` |
+| `day_bar` | `現在,起-迄[,起-迄]`，皆為一天的比例 | `icon:day_bar:0.5,0.33-0.71@160x14` |
+
 捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字。
 
 ```rust
@@ -629,14 +640,14 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 
 | 用途 | `picture` |
 | :--- | :--- |
-| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
-| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
+| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits`、`dial_ticks`、`dial_square`、`dial_simple`、`clock_big`、`dials_world`、`date_vertical` |
+| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`dots_year`、`timer_ring`、`timer_value` |
 | 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover` |
-| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
+| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`moon_disc`、`sun_curve`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **資料夾（`presentation = "folder"`）**：設定頁顯示路徑與「選擇資料夾…」。只能用在 `type = "text"`，而且必須同時寫
