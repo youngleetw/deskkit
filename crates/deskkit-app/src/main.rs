@@ -63,6 +63,7 @@ mod updater;
 mod virtual_desktops;
 mod wake_plan;
 mod widget_menu_host;
+mod window_rest;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -112,7 +113,7 @@ use deskkit_desktop::{
     pick_font_file_dialog, pick_launch_target_dialog, pick_package_file_dialog,
     pick_package_folder_dialog_owned, plan_drag_end_z_order, plan_drag_start_z_order,
     primary_monitor_work_area, pump_pending_messages, query_autostart, query_desktop_icon_layout,
-    query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
+    query_desktop_pause_state, query_startup_approval, query_windows_build_number,
     register_application_restart, register_ui_thread, request_running_instance_quit,
     resolve_effective_theme, sample_process_health, set_autostart, show_error_dialog,
     spawn_waking_relay, wait_for_dwm_vsync, wait_for_instance_exit, wait_for_ui_event,
@@ -469,6 +470,15 @@ fn wake_all_widgets(widgets: &mut [ActiveWidget]) {
         w.next_wakeup_due_ms = 0;
         w.dirty = true;
     }
+}
+
+/// 暫停結束、卡片又看得見了：立即更新，回來後的頭幾次直接顯示最新的數值，不從暫停前的數值慢慢變過去。
+fn wake_after_pause(widgets: &mut [ActiveWidget]) {
+    let now = Instant::now();
+    for w in widgets.iter_mut() {
+        w.behind.returned(now);
+    }
+    wake_all_widgets(widgets);
 }
 
 /// 桌面放不下而暫未顯示的小工具，每隔這麼久重新嘗試找空位。
@@ -2653,13 +2663,16 @@ fn spawn_telemetry_worker_for_widgets(
     rate: UpdateRate,
     wireless: WirelessPolicy,
 ) -> TelemetryWorker {
-    TelemetryWorker::spawn(TelemetryWorkerConfig {
+    let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
         rate,
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
         notify_ui_thread: !widgets.is_empty(),
         wireless,
-    })
+    });
+    // 之後改變時由系統匣視窗收到的通知告知，不靠桌面上有沒有電量卡片
+    host_lifecycle::follow_battery_saver(&worker, deskkit_desktop::is_battery_saver_on());
+    worker
 }
 
 /// 小工具增刪後就地調整遙測頻道與通知視窗（`FP-14`：不重建執行緒、不 `join`、不推空快照）。
@@ -2949,8 +2962,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 系統偏好（強調色、動畫效果、文字大小；`FP-23`）：啟動讀一次，之後只在系統通知時重讀
     deskkit_desktop::refresh_system_prefs();
     deskkit_common::system_prefs::set_accent_follows_system(persisted.accent_follows_system);
-    let mut session_locked = false;
-    let mut power_suspended = false;
+    // 沒有人看得到桌面的原因（鎖定、睡眠、螢幕關閉、工作階段中斷）
+    let mut away = host_lifecycle::Away::default();
+    let mut cache_release = host_lifecycle::CacheRelease::default();
     let mut drop_preview = DropPreviewWindow::try_create();
 
     // 系統匣建立失敗（例如開機時 Explorer 尚未就緒）不結束程式：主迴圈依退避定期重試，
@@ -3120,6 +3134,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let weather_rx = spawn_waking_relay(weather_rx);
     // 前景變更時喚醒主迴圈（Sonoma 淡化、全螢幕偵測不再靠每秒輪詢；`FP-13`）
     let _foreground_hook = deskkit_desktop::ForegroundWakeHook::install();
+    let mut window_rest = window_rest::WindowRest::new(persisted.rest_behind_windows);
     let mut last_telemetry_ts: u64 = 0;
     // 只在這次啟動會自動開啟管理中心（顯示歡迎說明）時保留；關閉歡迎說明或管理中心即放行
     if persisted.welcome_pending
@@ -3174,7 +3189,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             })
     };
     let mut last_suspended = false;
-    let mut global_pause = query_fullscreen_pause_state();
+    let mut global_pause = query_desktop_pause_state();
     let mut spin_guard = wake_plan::SpinGuard::default();
     // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
     let mut open_manager_on_start =
@@ -3258,8 +3273,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     peeking: &mut peeking,
                     locked: &mut locked,
                     theme: &mut active_theme,
-                    session_locked: &mut session_locked,
-                    power_suspended: &mut power_suspended,
+                    away: &mut away,
                     fullscreen: last_suspended,
                 },
                 worker: &mut worker,
@@ -3302,11 +3316,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         let any_live_widget = widgets.iter().any(|w| {
             w.uses_wakeup_timer()
                 && !w.covered
+                && !w.behind.hidden()
                 && w.next_wakeup_due_ms.saturating_sub(live_vsync_horizon_ms)
                     <= LIVE_VSYNC_WINDOW_MS
         });
         let any_animating = wake_plan::needs_vsync(
-            hidden_all || session_locked || power_suspended || last_suspended,
+            hidden_all || away.any() || last_suspended,
             widgets.iter().any(|w| w.window.is_dragging()),
             widgets
                 .iter()
@@ -3327,9 +3342,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             // 無限期等待，只被視窗訊息、遙測或背景工作投遞的訊息叫醒。暫停中（隱藏、鎖定、睡眠、
             // 全螢幕）與被全螢幕覆蓋的小工具不會被呼叫，只保留暫停中也要處理的到期時間
             let now = Instant::now();
-            let paused = hidden_all || session_locked || power_suspended || last_suspended;
-            let fullscreen_poll = (last_suspended
-                && !(hidden_all || session_locked || power_suspended))
+            let paused = hidden_all || away.any() || last_suspended;
+            let fullscreen_poll = (last_suspended && !(hidden_all || away.any()))
                 || (!paused && widgets.iter().any(|w| w.covered));
             let [w0, w1, w2, w3, w4, w5, w6] = wake_plan::desktop_inputs(
                 now,
@@ -3391,6 +3405,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     WakeReason::PerfReport,
                 ),
                 WakeInput::always(deadline, WakeReason::RunDeadline),
+                WakeInput::always(away.check_at(now), WakeReason::Presence),
+                WakeInput::always(cache_release.due(), WakeReason::CacheRelease),
                 backdrop_sync.wake_input(),
                 // 介面就緒後完成換版（`FP-24`）：準時開始，背景做完時盡快收結果
                 WakeInput::always(
@@ -3403,7 +3419,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 // 全螢幕暫停中照常檢查）
                 WakeInput::always(
                     wake_plan::after_ms(now, vd_guard.wait_ms(now))
-                        .filter(|_| !(hidden_all || session_locked || power_suspended)),
+                        .filter(|_| !(hidden_all || away.any())),
                     WakeReason::VirtualDesktop,
                 ),
                 // 通知排程準時送出、合併寫檔到期（`FP-34`；暫停中照常提醒）
@@ -3438,7 +3454,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
 
         // 隱藏、鎖定、睡眠或全螢幕時不輪詢桌面圖示（恢復時自動重新查詢一次）
-        let icons_paused = hidden_all || session_locked || power_suspended || last_suspended;
+        let icons_paused = hidden_all || away.any() || last_suspended;
         if icons_paused != icon_watcher_paused {
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
@@ -3613,6 +3629,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             open_manager_on_start = true;
         }
 
+        tray_commands::recheck_presence(&mut desk_targets!(None));
+
         // 0. 處理系統匣與 macOS 管理中心（動態獨立小工具設定 + 套件獨立安裝/升級/移除）
         let mut quit_requested = false;
         if tray.is_none() && tray_retry.due(Instant::now()) {
@@ -3733,12 +3751,30 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 ManagerHostEvent::Covers(area) => {
                                     manager_covers = area;
                                     if area.is_none() {
-                                        manager_cover::update(&mut widgets, None, false);
+                                        manager_cover::update(
+                                            &mut widgets,
+                                            None,
+                                            peeking,
+                                            &window_rest,
+                                        );
                                     }
                                     false
                                 }
                                 ManagerHostEvent::DesktopTick => {
-                                    manager_cover::update(&mut widgets, manager_covers, peeking);
+                                    if !(hidden_all || away.any() || last_suspended) {
+                                        window_rest.tick(
+                                            Instant::now(),
+                                            &widgets,
+                                            &monitors,
+                                            peeking,
+                                        );
+                                    }
+                                    manager_cover::update(
+                                        &mut widgets,
+                                        manager_covers,
+                                        peeking,
+                                        &window_rest,
+                                    );
                                     // 在推進小工具與送出通知之前
                                     notifier.sync_clock(&mut widgets, &persisted, &registry);
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
@@ -3765,6 +3801,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &layout_path,
                                         );
                                     }
+                                    tray_commands::recheck_presence(&mut desk_targets!(
+                                        gallery_drop.held()
+                                    ));
                                     // 系統匣與系統狀態的指令照常處理（與主迴圈共用）；只有結束、登出與管理中心
                                     // 自己查詢的指令留在佇列
                                     let commands = tray.as_mut().map_or_else(Vec::new, |t| {
@@ -3784,10 +3823,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         }
                                     }
                                     // 剛隱藏、鎖定或睡眠：桌面圖示監看一併暫停（與主迴圈相同）
-                                    let icons_paused = hidden_all
-                                        || session_locked
-                                        || power_suspended
-                                        || last_suspended;
+                                    let icons_paused = hidden_all || away.any() || last_suspended;
                                     if icons_paused != icon_watcher_paused {
                                         icon_watcher_paused = icons_paused;
                                         icon_watcher.set_paused(icons_paused);
@@ -3938,7 +3974,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             now_ms,
                                             &around,
                                             &mut layer,
-                                            session_locked || power_suspended,
+                                            away.any(),
                                             &|id, size| {
                                                 gallery_drop::package_usable(&registry, id, size)
                                             },
@@ -3963,7 +3999,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         );
                                         busy
                                     };
-                                    if hidden_all || session_locked || power_suspended {
+                                    if hidden_all || away.any() {
                                         scenes.pause_upkeep(Instant::now());
                                         return drag_busy;
                                     }
@@ -4316,7 +4352,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 ManagerHostEvent::IdleWait { wait_ms, paused } => {
                                     // 管理中心閒置時只等到桌面的下一個期限（`FP-11`）
                                     let now = Instant::now();
-                                    *paused = hidden_all || session_locked || power_suspended;
+                                    *paused = hidden_all || away.any();
                                     let desk_paused = *paused || last_suspended;
                                     // 只有全螢幕時 `DesktopTick` 仍執行情境的維護：情境期限只依 `*paused` 過濾
                                     let scenes_due =
@@ -4341,6 +4377,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             wake_plan::after_ms(now, u32::try_from(wait).ok())
                                         }),
                                         WakeReason::Removal,
+                                    ));
+                                    inputs.push(WakeInput::always(
+                                        away.check_at(now),
+                                        WakeReason::Presence,
                                     ));
                                     inputs.push(WakeInput::always(
                                         backdrop_sync.next_due(),
@@ -5252,12 +5292,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         w.diff_cache = FrameDiffCache::default();
                                         w.dirty = true;
                                     }
-                                    worker.set_suspended(
-                                        hidden_all
-                                            || session_locked
-                                            || power_suspended
-                                            || last_suspended,
-                                    );
+                                    worker
+                                        .set_suspended(hidden_all || away.any() || last_suspended);
 
                                     if res.reset_layout {
                                         pre_reset_snapshot = Some((
@@ -5509,14 +5545,19 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if quit_requested {
             break;
         }
+        if cache_release.tick(hidden_all || away.any() || last_suspended, Instant::now()) {
+            paint_resources.release_rebuildable();
+            gpu.release_unused();
+            tracing::info!("暫停一段時間了，已釋放繪圖快取");
+        }
         // 本輪的指令（全部隱藏、鎖定、睡眠）剛進入暫停：立即暫停桌面圖示監看與事件註冊。
         // 暫停後主迴圈可能很久不再醒來，不能等到下一輪開頭才處理（`FP-13`）
-        let icons_paused = hidden_all || session_locked || power_suspended || last_suspended;
+        let icons_paused = hidden_all || away.any() || last_suspended;
         if icons_paused != icon_watcher_paused {
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
-        if hidden_all || session_locked || power_suspended {
+        if hidden_all || away.any() {
             // 暫停中情境的維護不執行：只銷毀淡出中的卡片、讓到期的「復原」失效（不需要喚醒）
             scenes.pause_upkeep(Instant::now());
             continue;
@@ -5532,16 +5573,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
 
         // 檢查全螢幕 / 鎖定暫停：前景切換（含切換虛擬桌面）後同一輪立即重新評估，否則距上次滿 0.5 秒才查（閒置時每次喚醒都查）
-        if vd_guard.take_pause_query_due(Instant::now()) {
-            global_pause = query_fullscreen_pause_state();
+        if vd_guard.take_pause_query_due(Instant::now(), last_suspended) {
+            global_pause = query_desktop_pause_state();
         }
         let should_suspend = global_pause.should_suspend();
         if should_suspend != last_suspended {
             worker.set_suspended(should_suspend);
             last_suspended = should_suspend;
+            tracing::info!(reason = ?global_pause, "全螢幕或螢幕保護程式的暫停狀態改變");
             if !should_suspend {
                 // 離開全螢幕：立即喚醒並重繪，不停留在暫停前的畫面
-                wake_all_widgets(&mut widgets);
+                wake_after_pause(&mut widgets);
                 worker.trigger_refresh();
             }
         }
@@ -5618,6 +5660,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
         }
 
+        window_rest.tick(Instant::now(), &widgets, &monitors, peeking);
+        manager_cover::update(&mut widgets, None, peeking, &window_rest);
         let (_, device_lost) = step_desktop_widgets_frame(
             &gpu,
             &mut paint_resources,
@@ -5683,7 +5727,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 &mut state,
                 &env_,
                 &mut stack_save_due,
-                hidden_all || session_locked || power_suspended,
+                hidden_all || away.any(),
                 &mut stack_ops,
             );
             // 提示的材質跟著卡片實際的主題（`FP-97`；不是 Windows 的應用程式模式）
@@ -6018,13 +6062,7 @@ fn step_desktop_widgets_frame(
 
     let (batch, fresh) = if let Some((snap, fresh)) = worker.take_snapshot(*last_telemetry_ts) {
         *last_telemetry_ts = snap.timestamp_ms;
-        if let Some(ref bat) = snap.battery {
-            worker.set_power_saver_mode(bat.battery_saver);
-        }
-        deskkit_common::system_prefs::set_plain_motion(
-            snap.battery.as_ref().is_some_and(|b| b.battery_saver)
-                || deskkit_desktop::is_remote_session(),
-        );
+        host_lifecycle::update_plain_motion(worker);
         device_options::settle(widgets, &snap, configs_dir, false);
         (Some(snap), fresh)
     } else {
@@ -6360,6 +6398,7 @@ fn step_desktop_widgets_frame(
             w.covered = covered;
             if !covered {
                 // 全螢幕程式離開這個螢幕：這一幀就喚醒並重繪，並要求立即取得新的遙測
+                w.behind.returned(frame_now);
                 w.next_wakeup_due_ms = 0;
                 w.dirty = true;
                 trigger_worker_refresh = true;
@@ -6388,7 +6427,11 @@ fn step_desktop_widgets_frame(
             if w.sandbox.on_wakeup(ts).is_ok_and(|(dirty, _)| dirty) {
                 w.dirty = true;
             }
-            w.next_wakeup_due_ms = next_wakeup_due(ts, w.sandbox.take_next_wakeup_ms());
+            w.next_wakeup_due_ms = manager_cover::calmer_wakeup(
+                w.behind.hidden(),
+                ts,
+                next_wakeup_due(ts, w.sandbox.take_next_wakeup_ms()),
+            );
         }
         let wake_actions = w.sandbox.take_host_actions();
         if !wake_actions.is_empty()
@@ -7497,10 +7540,6 @@ fn run_live_benchmark(
         }
         let batch = if got_telemetry {
             let snap = worker.latest_snapshot();
-            // SC-20：若偵測到 Windows 省電模式啟用，自動切換背景遙測至 3 倍降頻模式
-            if let Some(ref bat) = snap.battery {
-                worker.set_power_saver_mode(bat.battery_saver);
-            }
             Some(snap)
         } else {
             None
@@ -12148,7 +12187,6 @@ fn reload_and_rebuild(
         env_.weather_tx,
     );
     *state.last_telemetry_ts = 0;
-    state.worker.set_suspended(env_.hidden_all);
     for w in state.widgets.iter_mut() {
         w.window.set_locked(env_.locked);
         if env_.hidden_all {

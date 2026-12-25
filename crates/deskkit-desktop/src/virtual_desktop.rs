@@ -16,7 +16,8 @@
 //!   0.2–0.3 ms，Explorer 卡住時可能拖住 UI 執行緒）。
 //!
 //! 刻意不做的事：不呼叫 `MoveWindowToDesktop`（工具視窗不受它管理）、不讀未公開的登錄機碼
-//! `CurrentVirtualDesktop`、不使用 `EVENT_SYSTEM_DESKTOPSWITCH`（那是安全桌面切換，與虛擬桌面無關）。
+//! `CurrentVirtualDesktop`、`EVENT_SYSTEM_DESKTOPSWITCH` 是安全桌面切換，與虛擬桌面無關，
+//! 只用來在離開螢幕保護程式時立即重新確認是否該暫停。
 
 #![allow(unsafe_code)]
 
@@ -30,8 +31,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 #[cfg(test)]
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GetWindowLongPtrW, IsWindow, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GetWindowLongPtrW,
+    IsWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[cfg(test)]
@@ -101,15 +102,24 @@ pub const fn log_due(last_log_ms: Option<u64>, now_ms: u64) -> bool {
     interval_elapsed(last_log_ms, now_ms, GUARD_LOG_INTERVAL_MS)
 }
 
-/// 這一輪是否要重新查詢全螢幕暫停狀態：前景切換過（全螢幕狀態最常在此改變，切換虛擬桌面也是），
-/// 或距上次查詢已滿 [`PAUSE_REQUERY_MS`]（涵蓋 App 原地進入全螢幕，例如按 F11）。
+/// 沒有暫停、前景視窗也沒有變時，仍每隔這麼久查一次全螢幕狀態（只在主迴圈本來就醒來時）。
+pub const PAUSE_SAFETY_MS: u64 = 5_000;
+
+/// 這一輪是否要重新查詢全螢幕暫停狀態：前景視窗換過、移動或改變大小（切換虛擬桌面、按 F11 都是），
+/// 暫停中距上次查詢已滿 [`PAUSE_REQUERY_MS`]（儘快恢復），否則已滿 [`PAUSE_SAFETY_MS`]。
 #[must_use]
 pub const fn pause_query_due(
     foreground_changed: bool,
+    paused: bool,
     last_query_ms: Option<u64>,
     now_ms: u64,
 ) -> bool {
-    foreground_changed || interval_elapsed(last_query_ms, now_ms, PAUSE_REQUERY_MS)
+    let interval = if paused {
+        PAUSE_REQUERY_MS
+    } else {
+        PAUSE_SAFETY_MS
+    };
+    foreground_changed || interval_elapsed(last_query_ms, now_ms, interval)
 }
 
 /// 每一輪主迴圈的檢查閘門結果。
@@ -281,6 +291,8 @@ unsafe extern "system" fn on_foreground_event(
 /// 回呼經該執行緒的訊息迴圈送達（會喚醒 `MsgWaitForMultipleObjects`）。
 pub struct ForegroundWatch {
     hook: HWINEVENTHOOK,
+    /// 切換到或離開安全桌面（鎖定、螢幕保護程式、使用者帳戶控制）；沒有登記成功時不影響前景監看
+    desktop_hook: HWINEVENTHOOK,
     _ui_thread_only: PhantomData<*const ()>,
 }
 
@@ -290,10 +302,10 @@ impl ForegroundWatch {
     pub fn install() -> Option<Self> {
         // SAFETY: 處理序外（`WINEVENT_OUTOFCONTEXT`，不注入任何行程）且略過本行程的事件；
         // 回呼為 `'static` 函式，只寫入靜態原子旗標。控制代碼由 `Drop` 解除。
-        let hook = unsafe {
+        let watch = |event| unsafe {
             SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
+                event,
+                event,
                 None,
                 Some(on_foreground_event),
                 0,
@@ -301,6 +313,7 @@ impl ForegroundWatch {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
+        let hook = watch(EVENT_SYSTEM_FOREGROUND);
         if hook.is_invalid() {
             return None;
         }
@@ -308,6 +321,7 @@ impl ForegroundWatch {
         FOREGROUND_CHANGED.store(false, Ordering::Release);
         Some(Self {
             hook,
+            desktop_hook: watch(EVENT_SYSTEM_DESKTOPSWITCH),
             _ui_thread_only: PhantomData,
         })
     }
@@ -324,6 +338,9 @@ impl Drop for ForegroundWatch {
         // SAFETY: `self.hook` 由 `SetWinEventHook` 於同一執行緒取得且只解除一次。
         unsafe {
             let _ = UnhookWinEvent(self.hook);
+            if !self.desktop_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.desktop_hook);
+            }
         }
     }
 }
@@ -396,22 +413,23 @@ mod tests {
     }
 
     #[test]
-    fn pause_query_runs_on_foreground_change_or_once_a_second() {
-        let r = PAUSE_REQUERY_MS;
-        // (foreground_changed, last_query, now, expected)
+    fn pause_query_runs_on_foreground_change_and_quickly_only_while_paused() {
+        let (r, safety) = (PAUSE_REQUERY_MS, PAUSE_SAFETY_MS);
+        // (foreground_changed, paused, last_query, now, expected)
         let cases = [
-            (false, None, 0, true),
-            (false, Some(1_000), 1_000, false),
-            (false, Some(1_000), 1_000 + r - 1, false),
-            (false, Some(1_000), 1_000 + r, true),
-            (true, Some(1_000), 1_001, true),
-            (false, Some(5_000), 1_000, true),
+            (false, false, None, 0, true),
+            (false, true, Some(1_000), 1_000 + r - 1, false),
+            (false, true, Some(1_000), 1_000 + r, true),
+            (false, false, Some(1_000), 1_000 + r, false),
+            (false, false, Some(1_000), 1_000 + safety, true),
+            (true, false, Some(1_000), 1_001, true),
+            (false, false, Some(5_000), 1_000, true),
         ];
-        for (fg, last, now, expected) in cases {
+        for (fg, paused, last, now, expected) in cases {
             assert_eq!(
-                pause_query_due(fg, last, now),
+                pause_query_due(fg, paused, last, now),
                 expected,
-                "fg={fg} last={last:?} now={now}"
+                "{fg} {paused} {last:?} {now}"
             );
         }
     }

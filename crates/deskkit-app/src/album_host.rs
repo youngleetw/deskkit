@@ -365,6 +365,14 @@ impl Host {
                         continue;
                     };
                     if let Some(card) = self.cards.get_mut(&key) {
+                        // 被其他視窗擋住：直接換上，不播看不到的轉場
+                        let unseen = widgets
+                            .iter()
+                            .any(|w| w.id() == key && w.behind.by_windows());
+                        let prefs = MotionPrefs {
+                            reduced: prefs.reduced || unseen,
+                            ..prefs
+                        };
                         if awaited {
                             card.player.finish(ticket, done, prefs, now);
                         } else {

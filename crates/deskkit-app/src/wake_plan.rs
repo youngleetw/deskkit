@@ -58,11 +58,15 @@ pub enum WakeReason {
     Wallpaper,
     /// 相簿的下一次換片
     Album,
+    /// 螢幕關閉或工作階段中斷時偶爾確認使用者是不是已經回來（通知沒有收到時的保底）
+    Presence,
+    /// 暫停很久：釋放一次繪圖快取
+    CacheRelease,
 }
 
 impl WakeReason {
     /// 全部原因（報告輸出的固定順序）。
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::WidgetWakeup,
         Self::DeferredAction,
         Self::Stack,
@@ -84,6 +88,8 @@ impl WakeReason {
         Self::RunDeadline,
         Self::Wallpaper,
         Self::Album,
+        Self::Presence,
+        Self::CacheRelease,
     ];
 
     /// 報告中的鍵名。
@@ -111,6 +117,8 @@ impl WakeReason {
             Self::RunDeadline => "run_deadline",
             Self::Wallpaper => "wallpaper",
             Self::Album => "album",
+            Self::Presence => "presence",
+            Self::CacheRelease => "cache_release",
         }
     }
 
@@ -311,6 +319,13 @@ pub fn desktop_inputs(
         .iter()
         .filter(|w| !w.covered && !w.behind.hidden())
         .filter_map(|w| w.animator.next_step())
+        // 在其他視窗後面、兩次重畫隔得太近而先等著的內容
+        .chain(
+            widgets
+                .iter()
+                .filter(|w| !w.covered)
+                .filter_map(|w| w.behind.pending_due()),
+        )
         .min();
     [
         WakeInput::active(after_ms(now, widget_ms), WakeReason::WidgetWakeup),

@@ -465,7 +465,13 @@ pub(super) fn queue_auto_rotation(widgets: &mut [ActiveWidget], now: Instant, pa
         if now < due {
             continue;
         }
-        if paused || w.stack.hovered || w.covered || w.window.is_dragging() || w.glide.is_some() {
+        if paused
+            || w.stack.hovered
+            || w.covered
+            || w.behind.by_windows()
+            || w.window.is_dragging()
+            || w.glide.is_some()
+        {
             w.stack.next_rotate_at = Some(now + STACK_ROTATE_HOVER_DELAY);
         } else {
             w.stack.request = Some(StackRequest::Rotate);
