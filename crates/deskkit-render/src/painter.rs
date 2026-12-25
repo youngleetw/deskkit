@@ -1644,7 +1644,10 @@ unsafe fn fill_shape_with_bitmap(
     // SAFETY: 由呼叫端保證位於繪製區間內。
     unsafe {
         let brush = bitmap_brush(ctx, bitmap, src, card_rect, opacity)?;
+        // 直邊落在半個像素上時，圖的邊緣也要淡出一半：少了這一步，卡片四邊會多一條較深的線
+        ctx.PushAxisAlignedClip(&raw const card_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         ctx.FillGeometry(shape, &brush, None);
+        ctx.PopAxisAlignedClip();
     }
     Ok(())
 }
@@ -6345,6 +6348,90 @@ mod tests {
             let worst = pairs.map(|(a, b)| a.abs_diff(*b)).max();
             assert!(worst <= Some(2), "{src:?} → {dest:?}：差 {worst:?}");
         }
+    }
+
+    /// 卡片直邊落在半個像素上：直接填進形狀與用圖層裁切的邊緣相同，四邊才沒有較深的線。
+    #[test]
+    fn a_card_side_on_half_a_pixel_fades_as_it_does_inside_a_layer() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut packet = RenderPacket::from_tree(
+            40.0,
+            40.0,
+            1.0,
+            deskkit_common::ThemeMode::Dark,
+            (0, 0),
+            &UiNode::text("", 12.0, false),
+        );
+        packet.outset_dip = 0.0;
+        let bitmap = motion::target(&gpu, &packet).expect("bitmap");
+        let whole = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: 40.0,
+            bottom: 40.0,
+        };
+        motion::draw_on(&gpu, &packet, &bitmap, &mut |ctx| {
+            // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
+            unsafe {
+                let brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+                ctx.FillRectangle(&raw const whole, &brush);
+            }
+            Ok(())
+        })
+        .expect("white");
+        let card = D2D_RECT_F {
+            left: 10.5,
+            top: 10.5,
+            right: 50.5,
+            bottom: 50.5,
+        };
+        let paint = |layered: bool| {
+            // SAFETY: `capture_offscreen` 在有效的繪製區間內呼叫，裝置相同；遮罩在最後釋放。
+            unsafe {
+                capture_offscreen(&gpu, 60, 60, 96.0, &mut |ctx| {
+                    ctx.Clear(None);
+                    let shape: ID2D1Geometry = gpu
+                        .d2d_factory
+                        .CreateRectangleGeometry(&raw const card)
+                        .map_err(|e| classify_dx_error("geometry", &e))?
+                        .into();
+                    if !layered {
+                        return fill_shape_with_bitmap(ctx, &shape, card, &bitmap, whole, 1.0);
+                    }
+                    let mut mask = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: card,
+                        geometricMask: std::mem::ManuallyDrop::new(Some(shape)),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    ctx.PushLayer(&raw const mask, None);
+                    ctx.DrawBitmap(
+                        &bitmap,
+                        Some(&raw const card),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        Some(&raw const whole),
+                        None,
+                    );
+                    ctx.PopLayer();
+                    std::mem::ManuallyDrop::drop(&mut mask.geometricMask);
+                    std::mem::ManuallyDrop::drop(&mut mask.opacityBrush);
+                    Ok(())
+                })
+            }
+            .expect("frame")
+            .bgra_pixels
+        };
+        let (direct, layered) = (paint(false), paint(true));
+        let alpha = |frame: &[u8], x: usize, y: usize| frame[(y * 60 + x) * 4 + 3];
+        for (x, y) in [(10, 30), (50, 30), (30, 10), (30, 50), (30, 30)] {
+            let (a, b) = (alpha(&direct, x, y), alpha(&layered, x, y));
+            assert!(a.abs_diff(b) <= 2, "({x}, {y})：直接填 {a}、圖層 {b}");
+        }
+        assert_eq!(alpha(&direct, 30, 30), 255);
     }
 
     #[test]
