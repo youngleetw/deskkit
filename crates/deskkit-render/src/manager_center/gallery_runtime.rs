@@ -427,6 +427,8 @@ pub enum ThumbPump {
 enum ThumbReply {
     /// 做完一部分：讓出畫格後立刻再問
     Started,
+    /// 正在背景準備，完成前可以先做別的
+    Preparing,
     /// 還在等讀數
     Pending,
     /// 與已有的內容相同
@@ -509,6 +511,7 @@ pub fn manager_thumbnail_requests(
                         result: None,
                         may_defer: false,
                         deferred: false,
+                        preparing: false,
                         pending: false,
                         on_gpu: false,
                     })
@@ -1082,7 +1085,7 @@ impl WindowRuntime<'_, '_> {
         }
         match self.render_thumbnail(&want, None, true) {
             ThumbReply::New(state) => self.ui.store_thumbnail(&want.key, state),
-            ThumbReply::Started => {}
+            ThumbReply::Started | ThumbReply::Preparing => {}
             // 還在等讀數：先問其他的，全部問過一輪後再回來；幾次都沒有就等捲到附近時再問
             ThumbReply::Pending | ThumbReply::Unchanged => {
                 let asked = &mut self.ui.thumb_progress.ahead_asked;
@@ -1177,7 +1180,7 @@ impl WindowRuntime<'_, '_> {
             let refresh = &mut self.ui.thumb_progress.refresh;
             refresh.budget.record(began.elapsed());
             match reply {
-                ThumbReply::Pending | ThumbReply::Started => {
+                ThumbReply::Pending | ThumbReply::Preparing | ThumbReply::Started => {
                     refresh.retry_later(want.key, slot, began);
                 }
                 // 偶爾更新失敗：維持上一張
@@ -1232,6 +1235,7 @@ impl WindowRuntime<'_, '_> {
         let mut produced = 0usize;
         let mut changed = Vec::new();
         let mut runnable_left = false;
+        let mut preparing = false;
         for (pos, &index) in order.iter().enumerate() {
             let Some(want) = self.ui.thumb_wants.get(index).cloned() else {
                 continue;
@@ -1278,6 +1282,8 @@ impl WindowRuntime<'_, '_> {
                     runnable_left = true;
                     break;
                 }
+                // 不論視窗在不在前景都等它做完
+                ThumbReply::Preparing => preparing = true,
                 ThumbReply::Pending | ThumbReply::Unchanged => {
                     self.ui.thumb_progress.pending.insert(want.key);
                 }
@@ -1292,6 +1298,10 @@ impl WindowRuntime<'_, '_> {
         if !self.ui.thumbnails_outstanding() {
             self.settle_thumbnails();
             return ThumbPump::Idle;
+        }
+        if preparing && !runnable_left && produced == 0 {
+            // 只剩背景準備中的：稍後再問
+            return ThumbPump::Waiting;
         }
         after_missing(runnable_left || produced > 0, live)
     }
@@ -1403,6 +1413,7 @@ impl WindowRuntime<'_, '_> {
             result: None,
             may_defer,
             deferred: false,
+            preparing: false,
             pending: false,
             // 後備的呈現方式不保證使用同一個繪圖裝置
             on_gpu: matches!(
@@ -1414,6 +1425,7 @@ impl WindowRuntime<'_, '_> {
         match request.result {
             Some(result) => ThumbReply::New(thumb_state_from(result)),
             None if request.deferred => ThumbReply::Started,
+            None if request.preparing => ThumbReply::Preparing,
             None if request.pending => ThumbReply::Pending,
             None if request.unchanged => ThumbReply::Unchanged,
             None => ThumbReply::New(ThumbState::Failed(

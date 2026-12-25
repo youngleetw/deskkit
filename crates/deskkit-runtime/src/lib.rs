@@ -28,8 +28,8 @@ pub use call_clock::ThreadCpuClock;
 #[cfg(feature = "jit")]
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
-    ComponentFrameContext, HostActionRequest, QueuedHostAction, SandboxedComponentWidget,
-    WasmComponentHost, add_host_clock_step_ms, set_host_next_utc_change,
+    ComponentFrameContext, HostActionRequest, PreviewLoader, QueuedHostAction,
+    SandboxedComponentWidget, WasmComponentHost, add_host_clock_step_ms, set_host_next_utc_change,
     set_host_utc_offset_minutes,
 };
 use isolation::{
