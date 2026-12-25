@@ -386,6 +386,15 @@ pub(super) fn target(
     gpu: &SharedGpuDevice,
     packet: &RenderPacket,
 ) -> Result<ID2D1Bitmap1, RenderError> {
+    target_with(gpu, packet, (0, 0))
+}
+
+/// 與 [`target`] 相同，右邊與下方另外多出 `more` 像素。
+pub(super) fn target_with(
+    gpu: &SharedGpuDevice,
+    packet: &RenderPacket,
+    more: (u32, u32),
+) -> Result<ID2D1Bitmap1, RenderError> {
     let scale = packet.dpi_scale.max(0.5);
     let outset = packet.outset_dip.max(0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -407,8 +416,8 @@ pub(super) fn target(
             .and_then(|ctx| {
                 ctx.CreateBitmap(
                     D2D_SIZE_U {
-                        width: px(packet.width_dip),
-                        height: px(packet.height_dip),
+                        width: px(packet.width_dip) + more.0,
+                        height: px(packet.height_dip) + more.1,
                     },
                     None,
                     0,
@@ -533,6 +542,126 @@ mod tests {
                     #[allow(clippy::cast_possible_wrap)]
                     let height = full.height_px as i32;
                     assert!(rect.bottom - rect.top < height * 2 / 3, "{rect:?}");
+                }
+            }
+        }
+    }
+
+    /// 圓環、大數字、一般文字與走勢圖，同一拍一起改變。
+    fn monitor(second: usize, cpu: u32, memory: u32) -> UiNode {
+        #[allow(clippy::cast_precision_loss)]
+        let ring = |label: &str, value: u32| UiNode::RingGauge {
+            label: label.to_string(),
+            ratio: value as f32 / 100.0,
+            value_text: format!("{value}%"),
+            color: SemanticColor::Accent,
+            value_font_size: None,
+            stroke_width: None,
+        };
+        UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                ring("處理器", cpu),
+                ring("記憶體", memory),
+                card(second, memory),
+            ],
+        }
+    }
+
+    /// 動畫在任何一格中斷，最後幾格沒有畫（電腦太忙、卡片被擋住、改為減少動態效果），
+    /// 畫面上的數字都在，與整張重畫相同；之後不論怎麼接續也一樣。
+    #[test]
+    fn an_animation_cut_at_any_frame_never_leaves_a_number_out() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for (scale, glass_pct, near) in [(1.0, 80, 1), (1.25, 80, 1), (1.5, 100, 1), (1.25, 0, 14)]
+        {
+            let packet = |nodes: &[deskkit_common::FlatUiNode]| {
+                let mut packet = RenderPacket::from_tree(
+                    540.0,
+                    170.0,
+                    scale,
+                    ThemeMode::Dark,
+                    (0, 0),
+                    &UiNode::text("", 11.0, false),
+                );
+                packet.nodes = nodes.to_vec().into();
+                packet.outset_dip = 12.0;
+                packet.tone.glass_pct = glass_pct;
+                packet
+            };
+            let beats = [
+                monitor(0, 8, 41).to_flat_nodes(),
+                monitor(1, 100, 57).to_flat_nodes(),
+                monitor(2, 9, 58).to_flat_nodes(),
+            ];
+            let mut length = 40;
+            // 停在第 `cut` 格，再以四種方式接續
+            for cut in 1..40 {
+                if cut > length {
+                    break;
+                }
+                for after in 0..4 {
+                    let mut resources = PaintResourceCache::new(&gpu);
+                    let (mut card, mut whole) =
+                        (BenchSurface::scribbling(), BenchSurface::default());
+                    let mut check = |nodes: &[deskkit_common::FlatUiNode],
+                                     moving: &[usize],
+                                     step| {
+                        let packet = packet(nodes);
+                        card.draw_frame(&gpu, &mut resources, &packet, None, moving)
+                            .expect("card");
+                        whole.forget();
+                        whole
+                            .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                            .expect("whole");
+                        let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
+                        let worst = differs(&pixels(&card), &pixels(&whole));
+                        assert!(
+                            worst <= near,
+                            "縮放 {scale} 玻璃 {glass_pct}：停在第 {cut} 格、接續 {after}、{step}，差 {worst}"
+                        );
+                    };
+                    let mut animator = WidgetAnimator::new_with_entrance(false);
+                    let mut now = Instant::now();
+                    let _ = animator.apply_to_nodes(&beats[0], now);
+                    check(&beats[0], &[], "開始");
+                    for _ in 0..cut {
+                        now += Duration::from_millis(33);
+                        let nodes = animator.apply_to_nodes(&beats[1], now);
+                        check(&nodes, animator.moving_nodes(), "動畫中");
+                        if !animator.is_animating() {
+                            break;
+                        }
+                    }
+                    if !animator.is_animating() {
+                        length = length.min(cut);
+                    }
+                    match after {
+                        // 直接跳到最後的數值
+                        0 => check(&beats[1], &[], "直接停下"),
+                        // 下一拍在動畫中到，中間沒有停下來的那一格
+                        1 => {
+                            for _ in 0..3 {
+                                now += Duration::from_millis(33);
+                                let nodes = animator.apply_to_nodes(&beats[2], now);
+                                check(&nodes, animator.moving_nodes(), "下一拍");
+                            }
+                        }
+                        // 動畫被收掉，過一會兒才畫下一拍
+                        2 => {
+                            animator.settle_values();
+                            now += Duration::from_secs(5);
+                            let nodes = animator.apply_to_nodes(&beats[2], now);
+                            check(&nodes, animator.moving_nodes(), "收掉動畫");
+                        }
+                        // 最後的數值還標成會動，之後才停下
+                        _ => {
+                            let order: Vec<usize> = animator.moving_nodes().to_vec();
+                            check(&beats[1], &order, "最後一格仍標成會動");
+                            check(&beats[1], &[], "停下");
+                        }
+                    }
                 }
             }
         }
