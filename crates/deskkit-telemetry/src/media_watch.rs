@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::media_smtc::{MediaControlCommand, control_media_playback};
+use crate::media_smtc::{MediaControlCommand, SeekOutcome, control_media_playback, seek_current};
 use crate::volume_watch::VolumeSignal;
 
 /// 命令送達後這麼久還沒有回報就補讀一次。
@@ -28,8 +28,8 @@ pub(crate) struct MediaSignal {
     player_changed: AtomicBool,
     /// 上次處理播放位置回報的時間
     timeline_at: Mutex<Option<Instant>>,
-    /// 播放器拒絕了跳轉
-    seek_refused: AtomicBool,
+    /// 播放器拒絕跳轉的那一段（代號）
+    seek_refused: Mutex<Option<u64>>,
 }
 
 impl MediaSignal {
@@ -40,7 +40,7 @@ impl MediaSignal {
             reported: Condvar::new(),
             player_changed: AtomicBool::new(false),
             timeline_at: Mutex::new(None),
-            seek_refused: AtomicBool::new(false),
+            seek_refused: Mutex::new(None),
         })
     }
 
@@ -80,9 +80,12 @@ impl MediaSignal {
         self.player_changed.swap(false, Ordering::AcqRel)
     }
 
-    /// 自上次詢問以來是否被拒絕過跳轉。
-    pub(crate) fn take_seek_refused(&self) -> bool {
-        self.seek_refused.swap(false, Ordering::AcqRel)
+    /// 自上次詢問以來拒絕跳轉的那一段。
+    pub(crate) fn take_seek_refused(&self) -> Option<u64> {
+        self.seek_refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// 自上次詢問以來是否要重新讀取。
@@ -108,21 +111,26 @@ impl MediaSignal {
 }
 
 impl MediaSignal {
-    /// 執行跳轉（回傳播放器是否接受）。被拒絕時立即讀取，卡片才會收起旋鈕；接受時除了照 [`Self::run`]
-    /// 等回報，過一會兒再讀一次：第一則回報可能還是跳轉之前的位置。
-    fn run_seek(&self, seek: impl FnOnce() -> bool, fallback: Duration) {
-        let mut accepted = false;
+    /// 在 `track` 這一段執行跳轉。沒有成功時立即讀取，只有播放器拒絕才記下來收起旋鈕；接受時除了照
+    /// [`Self::run`] 等回報，過一會兒再讀一次：第一則回報可能還是跳轉之前的位置。
+    fn run_seek(&self, track: u64, seek: impl FnOnce() -> SeekOutcome, fallback: Duration) {
+        let mut outcome = SeekOutcome::NotAttempted;
         self.run(
             || {
-                accepted = seek();
-                if !accepted {
-                    self.seek_refused.store(true, Ordering::Release);
+                outcome = seek();
+                if outcome == SeekOutcome::Refused {
+                    *self
+                        .seek_refused
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(track);
+                }
+                if outcome != SeekOutcome::Accepted {
                     self.report();
                 }
             },
             fallback,
         );
-        if accepted {
+        if outcome == SeekOutcome::Accepted {
             std::thread::sleep(fallback);
             self.wake.notify(false);
         }
@@ -145,18 +153,15 @@ pub fn send_media_command(command: MediaControlCommand) {
     let _ = std::thread::Builder::new()
         .name("deskkit-smtc-ctrl".to_string())
         .spawn(move || {
-            let act = || control_media_playback(command);
+            let act = || {
+                let _ = control_media_playback(command);
+            };
             match (signal, command) {
-                (Some(signal), MediaControlCommand::Seek(_)) => signal.run_seek(act, FALLBACK),
-                (Some(signal), _) => signal.run(
-                    || {
-                        act();
-                    },
-                    FALLBACK,
-                ),
-                (None, _) => {
-                    act();
+                (Some(signal), MediaControlCommand::Seek(request)) => {
+                    signal.run_seek(request.track, || seek_current(&request), FALLBACK);
                 }
+                (Some(signal), _) => signal.run(act, FALLBACK),
+                (None, _) => act(),
             }
         });
 }
@@ -189,20 +194,26 @@ mod tests {
     fn a_seek_is_read_back_and_a_refusal_is_remembered_once() {
         let signal = signal();
         signal.run_seek(
+            7,
             || {
                 signal.report();
                 assert!(signal.take());
-                true
+                SeekOutcome::Accepted
             },
             Duration::from_millis(5),
         );
         assert!(signal.take(), "稍後再讀一次");
-        assert!(!signal.take_seek_refused());
+        assert_eq!(signal.take_seek_refused(), None);
 
-        signal.run_seek(|| false, Duration::from_secs(20));
+        signal.run_seek(7, || SeekOutcome::Refused, Duration::from_secs(20));
         assert!(signal.take(), "被拒絕時不等待");
-        assert!(signal.take_seek_refused());
-        assert!(!signal.take_seek_refused());
+        assert_eq!(signal.take_seek_refused(), Some(7));
+        assert_eq!(signal.take_seek_refused(), None);
+
+        // 沒有送出：重新讀取，但不當成播放器不支援
+        signal.run_seek(7, || SeekOutcome::NotAttempted, Duration::from_secs(20));
+        assert!(signal.take());
+        assert_eq!(signal.take_seek_refused(), None);
     }
 
     #[test]

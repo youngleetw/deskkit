@@ -14,7 +14,6 @@ use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
-    GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
@@ -37,6 +36,17 @@ pub enum MediaControlCommand {
     Previous,
     /// 改變播放位置；現在播放的不是要求的那一段時不執行
     Seek(SeekRequest),
+}
+
+/// 請播放器跳轉的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeekOutcome {
+    /// 播放器接受
+    Accepted,
+    /// 播放器收到了，但說不行
+    Refused,
+    /// 沒有送出或沒有得到答覆：換了一段內容、沒有播放器、連線失敗
+    NotAttempted,
 }
 
 /// 換成另一個播放器時的通知；丟棄時解除。
@@ -179,8 +189,8 @@ impl MediaWatch {
         }
         let hook = self.manager.as_ref()?;
         let old = hook.since.elapsed() > RECONNECT;
-        if self.signal.as_ref().is_some_and(|s| s.take_seek_refused()) {
-            self.clock.refuse_seek();
+        if let Some(track) = self.signal.as_ref().and_then(|s| s.take_seek_refused()) {
+            self.clock.refuse_seek(track);
         }
         let media = hook.manager.GetCurrentSession().ok().and_then(|session| {
             self.listen(&session);
@@ -234,13 +244,13 @@ fn allows_seeking(info: &PlaybackInfo) -> bool {
         .unwrap_or(false)
 }
 
-/// 請播放器跳到指定的位置；換了一段內容、不支援、不知道總長或播放器拒絕時為 `false`。
-fn seek(session: &Session, request: &SeekRequest) -> bool {
+/// 請播放器跳到指定的位置；換了一段內容、現在不支援或不知道總長時不送出。
+fn seek(session: &Session, request: &SeekRequest) -> SeekOutcome {
     if !session
         .GetPlaybackInfo()
         .is_ok_and(|info| allows_seeking(&info))
     {
-        return false;
+        return SeekOutcome::NotAttempted;
     }
     let range = session.GetTimelineProperties().map_or((0, 0), |line| {
         (
@@ -254,10 +264,30 @@ fn seek(session: &Session, request: &SeekRequest) -> bool {
         .map(|title| title.to_string())
         .unwrap_or_default();
     let track = track_token(&app_of(session), title.trim());
-    seek_target(&read_timeline(session), range, track, request)
+    let answer = seek_target(&read_timeline(session), range, track, request)
         .and_then(|ticks| session.TryChangePlaybackPositionAsync(ticks).ok())
-        .and_then(|done| done.get().ok())
-        .unwrap_or(false)
+        .and_then(|done| done.get().ok());
+    outcome(answer)
+}
+
+/// 播放器的答覆；`None` 為沒有送出或沒有答覆。只有明確說不行才算拒絕。
+const fn outcome(answer: Option<bool>) -> SeekOutcome {
+    match answer {
+        Some(true) => SeekOutcome::Accepted,
+        Some(false) => SeekOutcome::Refused,
+        None => SeekOutcome::NotAttempted,
+    }
+}
+
+/// 目前的播放器。
+fn current_session() -> Option<Session> {
+    let manager = Manager::RequestAsync().ok()?.get().ok()?;
+    manager.GetCurrentSession().ok()
+}
+
+/// 請目前的播放器跳轉。
+pub(crate) fn seek_current(request: &SeekRequest) -> SeekOutcome {
+    current_session().map_or(SeekOutcome::NotAttempted, |session| seek(&session, request))
 }
 
 fn read_session(
@@ -327,13 +357,7 @@ fn read_session(
 /// 回傳 `true` 代表命令已成功接受執行。
 #[must_use]
 pub fn control_media_playback(cmd: MediaControlCommand) -> bool {
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return false;
-    };
-    let Ok(manager) = op.get() else {
-        return false;
-    };
-    let Ok(session) = manager.GetCurrentSession() else {
+    let Some(session) = current_session() else {
         return false;
     };
 
@@ -353,7 +377,7 @@ pub fn control_media_playback(cmd: MediaControlCommand) -> bool {
             .ok()
             .and_then(|res| res.get().ok())
             .unwrap_or(false),
-        MediaControlCommand::Seek(request) => seek(&session, &request),
+        MediaControlCommand::Seek(request) => seek(&session, &request) == SeekOutcome::Accepted,
     }
 }
 
@@ -423,6 +447,13 @@ pub fn normalize_source_app_name(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_clear_no_counts_as_a_refusal() {
+        assert_eq!(outcome(Some(true)), SeekOutcome::Accepted);
+        assert_eq!(outcome(Some(false)), SeekOutcome::Refused);
+        assert_eq!(outcome(None), SeekOutcome::NotAttempted);
+    }
 
     #[test]
     fn normalizes_common_source_app_ids() {

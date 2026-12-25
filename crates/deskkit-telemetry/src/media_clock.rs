@@ -144,8 +144,8 @@ impl Anchor {
 #[derive(Debug, Default)]
 pub(crate) struct MediaClock {
     anchor: Option<Anchor>,
-    /// 拒絕過跳轉的播放器與曲名：換一首之前不再提供
-    refused: Option<(String, String)>,
+    /// 拒絕過跳轉的那一段（代號）：換一首之前不再提供
+    refused: Option<u64>,
 }
 
 impl MediaClock {
@@ -154,12 +154,9 @@ impl MediaClock {
         *self = Self::default();
     }
 
-    /// 播放器拒絕了跳轉：這一首不再顯示可以拖曳。
-    pub(crate) fn refuse_seek(&mut self) {
-        self.refused = self
-            .anchor
-            .as_ref()
-            .map(|a| (a.app.clone(), a.title.clone()));
+    /// 播放器拒絕在 `track` 這一段跳轉：這一首不再顯示可以拖曳。
+    pub(crate) const fn refuse_seek(&mut self, track: u64) {
+        self.refused = Some(track);
     }
 
     /// 記下一次讀取，回傳時間軸；總長未知時 `length_ms` 為 0。
@@ -207,8 +204,8 @@ impl MediaClock {
                 stale,
             },
         };
-        self.refused
-            .take_if(|(app, title)| *app != anchor.app || *title != anchor.title);
+        let track = track_token(&anchor.app, &anchor.title);
+        self.refused = self.refused.filter(|refused| *refused == track);
         let timeline = MediaTimeline {
             position_ms: anchor.position_ms,
             at_ms: anchor.at_ms,
@@ -218,7 +215,7 @@ impl MediaClock {
                 && anchor.length_ms > 0
                 && !anchor.stale
                 && self.refused.is_none(),
-            track: track_token(&anchor.app, &anchor.title),
+            track,
         };
         self.anchor = Some(anchor);
         timeline
@@ -496,8 +493,12 @@ mod tests {
     #[test]
     fn a_refused_seek_hides_the_knob_until_the_next_track() {
         let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        let line = p.read();
+        assert!(line.can_seek);
+        // 上一首的拒絕晚到：與這一首無關
+        p.clock.refuse_seek(line.track ^ 1);
         assert!(p.read().can_seek);
-        p.clock.refuse_seek();
+        p.clock.refuse_seek(line.track);
         assert_eq!(p.after(5_000), 35);
         assert!(!p.read().can_seek);
         p.title = "B";
