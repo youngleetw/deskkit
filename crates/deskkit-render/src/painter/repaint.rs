@@ -114,6 +114,28 @@ impl Scene {
         }
     }
 
+    /// 從 `before` 到這裡，不透明度、縮放、淡化與按鈕的變化小到螢幕顯示不出來。
+    ///
+    /// 有任何一項剛到終點（0 或 1）時一定不算：停下來的那一格要畫到準確的位置。
+    fn hardly_moved(&self, before: &Self) -> bool {
+        let [opacity, scale, lift] = self.pose;
+        let [was_opacity, was_scale, was_lift] = before.pose;
+        let bits = f32::from_bits;
+        let edge = bits(self.size[0]).max(bits(self.size[1])) * 0.5 * bits(self.size[2]);
+        let others = Self {
+            pose: before.pose,
+            fade: before.fade,
+            card_hover: before.card_hover,
+            ..self.clone()
+        };
+        others == *before
+            && creeps(was_opacity, opacity, 1.0)
+            && creeps(was_scale, scale, edge)
+            && creeps(was_lift, lift, 1.0)
+            && creeps(bits(before.fade), bits(self.fade), 1.0)
+            && creeps(bits(before.card_hover), bits(self.card_hover), 1.0)
+    }
+
     /// 卡片本身沒有在動（進場、拿起、換堆疊成員）：位置能直接換算，不必整張重畫。
     fn calm(&self) -> bool {
         let [opacity, scale, lift] = self.pose;
@@ -290,7 +312,48 @@ enum Change {
     Whole,
 }
 
+/// 顏色差不到半階（8 位元），或邊緣移動造成的差別不到半階。
+const UNSEEN: f32 = 0.5 / 255.0;
+
+/// 還在往終點走，而且這一步乘上 `weight` 之後看不出來。
+#[allow(clippy::float_cmp)]
+fn creeps(from: f32, to: f32, weight: f32) -> bool {
+    from == to || (to != 0.0 && to != 1.0 && (from - to).abs() * weight < UNSEEN)
+}
+
 impl Painted {
+    /// 整張卡片的動畫接近終點時，每一格的變化小到顯示不出來：累積到看得出來或停下來才畫。
+    fn hardly_moved(&self, frame: &Frame, primitives: &[DrawPrimitive]) -> bool {
+        let buttons = |a: &ButtonVisualState, b: &ButtonVisualState| {
+            let same = ButtonVisualState {
+                hover: a.hover,
+                press: a.press,
+                ..b.clone()
+            };
+            *a == same && creeps(a.hover, b.hover, 1.0) && creeps(a.press, b.press, 1.0)
+        };
+        let still_there = Frame {
+            scene: self.frame.scene.clone(),
+            buttons: self.frame.buttons.clone(),
+            ..frame.clone()
+        };
+        self.frame == still_there
+            && frame.scene.hardly_moved(&self.frame.scene)
+            && self.frame.buttons.len() == frame.buttons.len()
+            && self
+                .frame
+                .buttons
+                .iter()
+                .zip(&frame.buttons)
+                .all(|(a, b)| buttons(a, b))
+            && self.primitives.len() == primitives.len()
+            && self
+                .primitives
+                .iter()
+                .zip(primitives)
+                .all(|(a, b)| identical(a, b))
+    }
+
     /// 動畫的這一格看不出與畫面上不同：文字相同，長條與圓環末端的移動不到半個像素。
     fn looks_the_same(&self, frame: &Frame, primitives: &[DrawPrimitive]) -> bool {
         self.frame == *frame
@@ -865,6 +928,10 @@ impl CardFrames {
         present: &mut Present<'_>,
     ) -> Result<Drawn, RenderError> {
         let frame = Frame::new(resources, packet, wallpaper);
+        let creeping = |p: &Painted| p.frame != frame && p.hardly_moved(&frame, primitives);
+        if self.painted.as_ref().is_some_and(creeping) {
+            return Ok(Drawn::Nothing);
+        }
         // 動畫的最後一格（`moving` 為空）一定畫到準確的位置
         if !moving.is_empty() {
             if let Some(painted) = &self.painted {
@@ -1358,6 +1425,51 @@ mod tests {
                 );
                 assert_ne!(drawn[4], Drawn::Nothing, "停下來要準確重畫");
             }
+        }
+    }
+
+    /// 淡化、懸停接近終點時略過的那些格，與畫面上的差別不超過一階；停下來一定準確。
+    #[test]
+    fn frames_that_no_display_can_tell_apart_are_not_painted() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for hover in [false, true] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let (mut shown, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+            let tree = UiNode::Button {
+                action_id: "go".to_string(),
+                label: "開始".to_string(),
+                icon: None,
+            };
+            let (mut skipped, mut left) = (0, 1.0_f32);
+            for step in 0..90 {
+                left *= 0.9;
+                let at = if left < 0.0012 { 1.0 } else { 1.0 - left };
+                let mut packet = packet(1.5, 80, &tree);
+                if hover {
+                    packet.button_states.push(ButtonVisualState {
+                        action_id: "go".to_string(),
+                        hover: at,
+                        press: 0.0,
+                        spin: None,
+                        check: 0.0,
+                    });
+                } else {
+                    packet.opacity = at;
+                }
+                let drawn = shown
+                    .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                    .expect("draw");
+                skipped += usize::from(drawn == Drawn::Nothing && at < 1.0);
+                whole.forget();
+                whole
+                    .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                    .expect("whole");
+                let (a, b) = (shown.pixels().expect("a"), whole.pixels().expect("b"));
+                let near = u8::from(at < 1.0);
+                let worst = differs(&a, &b);
+                assert!(worst <= near, "懸停 {hover} 第 {step} 格差 {worst}");
+            }
+            assert!(skipped >= 5, "懸停 {hover}：只略過 {skipped} 格");
         }
     }
 
