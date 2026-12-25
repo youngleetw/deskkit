@@ -6,11 +6,13 @@
 ;;   2 => memory.grow 128 頁（1 + 128 頁 > 8 MiB，應失敗）；回傳是否成長成功
 ;;   3 => memory.grow 127 頁（剛好 8 MiB，應成功）；回傳是否成長成功
 ;;   4 => unreachable（一般故障）
+;;   5 => 回傳這個實例是否收過遙測
 ;;   其他 => 回傳 true
 (component
   (core module $m
     (memory (export "memory") 1)
     (global $bump (mut i32) (i32.const 1024))
+    (global $fed (mut i32) (i32.const 0))
 
     (func (export "realloc") (param $old i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
       (local $p i32)
@@ -42,6 +44,7 @@
       (i32.store8 (i32.const 16) (i32.const 0))
       (i32.const 16))
     (func (export "on-telemetry") (param i32) (result i32)
+      (global.set $fed (i32.const 1))
       (i32.const 1))
     (func (export "on-wakeup") (param $t i64) (result i32)
       (if (i64.eq (local.get $t) (i64.const 1))
@@ -52,6 +55,8 @@
         (then (return (i32.ne (memory.grow (i32.const 127)) (i32.const -1)))))
       (if (i64.eq (local.get $t) (i64.const 4))
         (then unreachable))
+      (if (i64.eq (local.get $t) (i64.const 5))
+        (then (return (global.get $fed))))
       (i32.const 1))
     (func (export "on-action") (param i32 i32 i32 i32 i32) (result i32) (i32.const 0))
     ;; list<ui-node>：位址 32 起為 (ptr, len)。依 frame-context 的 timestamp-ms（第 7 個參數）：

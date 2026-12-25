@@ -1,5 +1,5 @@
 //! 診斷用：依序開啟指定的頻道，印出每個頻道第一次讀取要多久。
-use deskkit_telemetry::*;
+use deskkit_telemetry::{TelemetryChannel, TelemetryHub, WindowsTelemetryProvider};
 use std::time::Instant;
 fn main() {
     use TelemetryChannel as C;

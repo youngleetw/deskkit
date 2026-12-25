@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use deskkit_common::WidgetSize;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::media_timeline::{MediaTimeline, NORMAL_RATE, track_token};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
-use deskkit_common::WidgetSize;
 use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
     AudioSnapshot, BatteryPart, BatteryPartKind, BatterySnapshot, CpuCoreSample, CpuCoresSnapshot,

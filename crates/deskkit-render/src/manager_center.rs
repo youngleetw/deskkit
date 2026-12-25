@@ -7030,7 +7030,7 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
                 if overlay.thumb_fade.is_some() && result.is_ok() {
                     ui.thumb_progress.start_fade(key.clone(), Instant::now());
                 }
-                ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+                ui.store_thumbnail(&key, gallery_runtime::thumb_state_from(result.clone()));
             }
         }
     }

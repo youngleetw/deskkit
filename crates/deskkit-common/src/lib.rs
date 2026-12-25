@@ -4035,6 +4035,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_valid_manifest_and_masks_telemetry() {
         let raw = r#"
 [widget]
