@@ -1973,9 +1973,9 @@ pub(super) unsafe fn paint_confirm_sheet(
     let bullets = !confirm.kind.is_removal();
     let indent = if bullets { BULLET_INDENT } else { 0.0 };
     let gap = match confirm.kind {
-        ConfirmKind::Remove(_) => 0.0,
         ConfirmKind::Uninstall => 8.0,
-        ConfirmKind::SignIn(_) | ConfirmKind::About(_) => BULLET_GAP,
+        _ if bullets => BULLET_GAP,
+        _ => 0.0,
     };
     let mut body_h = -gap;
     let points: Vec<(&str, f32, f32)> = confirm

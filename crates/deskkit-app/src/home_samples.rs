@@ -269,6 +269,11 @@ pub fn states() -> Vec<(&'static str, String)> {
             }
         })
         .collect();
+    // 打開電暖器要再點一次；場景裡有電暖器時也一樣
+    let ask: &[(&str, Value)] = &[("ask", json!(true))];
+    let heater_first = [with(all[6].clone(), ask), all[0].clone(), all[3].clone()];
+    let mut asking_scenes = scenes(4);
+    asking_scenes[0]["ask"] = json!(true);
     let vacuum_first = [all[7].clone(), all[0].clone()];
     vec![
         ("no-devices", wire("no_devices", &[], &[])),
@@ -301,6 +306,7 @@ pub fn states() -> Vec<(&'static str, String)> {
         ("purifier", wire("ok", &all[2..5], &scenes(4))),
         ("vacuum", wire("ok", &vacuum_first, &scenes(2))),
         ("hidden-devices", wire("ok", &[], &scenes(12))),
+        ("asking", wire("ok", &heater_first, &asking_scenes)),
         ("crowded", crowded()),
     ]
 }
