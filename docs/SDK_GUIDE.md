@@ -436,6 +436,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 | `album.control` | `album/next`、`prev`、`toggle`、`pick-folder`、`rescan` | 點擊 | 換照片、暫停與選擇照片資料夾（目前只開放官方小工具） |
+| `home.control` | `home/set`、`power`、`run`、`scene`、`refresh`、`manage` | 點擊 | 操作使用者加入的家庭裝置與場景（實驗中，目前只開放官方小工具） |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
