@@ -774,13 +774,23 @@ mod tests {
     fn a_quiet_library_prepares_what_is_near_and_leaves_the_rest() {
         with_shelf(|bench| {
             assert!(prepare_all(bench), "只備好 {} 張", bench.thumbnails());
+            // 看得見與下方半個視窗高：展開的一列約 250 DIP，只有幾張
             let near = bench.thumbnails();
-            assert!((4..16).contains(&near), "{near}");
-            // 捲到那裡時才做
+            assert!((1..16).contains(&near), "{near}");
+            // 沒有動作一陣子後，自己備好再遠一點的
+            let more = (0..60).any(|_| {
+                let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(100));
+                bench.thumbnails() > near
+            });
+            assert!(more, "較遠的沒有備好：{near}");
+            // 更遠的不做，捲到那裡時才做
+            let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(1500));
+            let quiet = bench.thumbnails();
+            assert!(quiet < 16, "{quiet}");
             for _ in 0..20 {
                 let _ = bench.run(ManagerBenchAct::Scroll, Duration::from_millis(100));
             }
-            assert!(bench.thumbnails() > near);
+            assert!(bench.thumbnails() > quiet);
         });
     }
 }
