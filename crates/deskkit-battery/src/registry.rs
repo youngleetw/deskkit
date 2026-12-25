@@ -2,12 +2,14 @@
 //!
 //! 只有對照表內、集合也完全相符的裝置才會被詢問。
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::LazyLock;
 
 use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 
 use crate::engine::Access;
-use crate::interface::{Bus, HidInterface};
+use crate::interface::{Bus, HidInterface, PlaceId};
 use crate::link::{Link, LinkResult};
 use crate::reading::SlotState;
 use crate::{
@@ -484,11 +486,17 @@ impl Entry {
     }
 
     /// 是否要使用者開啟「嘗試讀取未實測的裝置」才能詢問。
-    /// 只被動收資料的裝置不送出任何東西，不受此限制。
+    /// 只被動收資料的裝置不送出任何東西，不受此限制；實機確認過的（[`VERIFIED`]）也不需要。
     #[must_use]
     pub fn needs_opt_in(&self) -> bool {
-        self.held
-            || (!self.is_passive() && (self.untested || self.evidence == BatteryEvidence::Observed))
+        self.needs_opt_in_unless(VERIFIED)
+    }
+
+    fn needs_opt_in_unless(&self, verified: &[Verified]) -> bool {
+        let unproven = self.held
+            || (!self.is_passive()
+                && (self.untested || self.evidence == BatteryEvidence::Observed));
+        unproven && !verified.iter().any(|seen| seen.is(self))
     }
 
     /// 是否只聽不問。
@@ -658,6 +666,34 @@ pub struct Scene<'a> {
     pub try_unverified: bool,
 }
 
+/// 在實機上確認過讀數的產品：預設就會讀取，不必開啟「嘗試讀取未實測的裝置」。
+///
+/// 只在看過 DeskKit 顯示的電量與原廠程式或裝置本身相符之後才加一行，例如：
+///
+/// ```text
+/// Verified { id: (0x1234, 0x5678), name: "型號", date: "2026-01-31", source: "誰、怎麼確認" },
+/// ```
+pub const VERIFIED: &[Verified] = &[];
+
+/// 一項實機確認的紀錄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    /// 廠商 ID 與產品 ID
+    pub id: (u16, u16),
+    /// 對照表中的產品名稱；共用產品 ID 的其他產品不算確認過
+    pub name: &'static str,
+    /// 確認的日期（`YYYY-MM-DD`）
+    pub date: &'static str,
+    /// 誰以什麼方式確認；不寫姓名與序號
+    pub source: &'static str,
+}
+
+impl Verified {
+    fn is(&self, entry: &Entry) -> bool {
+        (entry.vendor, entry.product) == self.id && entry.name == self.name
+    }
+}
+
 static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     [
         hidpp::entries(),
@@ -692,6 +728,102 @@ pub fn is_listed(vendor: u16, product: u16) -> bool {
     entries()
         .iter()
         .any(|e| e.vendor == vendor && e.product == product)
+}
+
+/// 對照表中是否有這個廠商。
+#[must_use]
+pub fn is_listed_vendor(vendor: u16) -> bool {
+    entries().iter().any(|e| e.vendor == vendor)
+}
+
+/// 對照表中有這個廠商，但不認得產品，或認得產品而沒有可以使用的集合。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unknown {
+    /// 廠商 ID 與產品 ID
+    pub id: (u16, u16),
+    /// 裝置自己的產品名稱；藍牙裝置的名稱可能由使用者自訂，不列出
+    pub product_text: Option<String>,
+    /// 各集合的 usage、報告長度與報告 ID
+    pub collections: Vec<String>,
+}
+
+impl fmt::Display for Unknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.product_text.as_deref().unwrap_or("（沒有名稱）");
+        write!(f, "{text} {:04X}:{:04X}", self.id.0, self.id.1)?;
+        for collection in &self.collections {
+            write!(f, "\n  {collection}")?;
+        }
+        Ok(())
+    }
+}
+
+/// 同一部裝置的集合與它們在清單中的位置。
+type Group<'a> = Vec<(usize, &'a HidInterface)>;
+
+/// 找出 [`Unknown`] 裝置。只整理已經列舉到的內容，不詢問裝置；不含路徑、序號與位址。
+#[must_use]
+pub fn unknown_devices(interfaces: &[HidInterface]) -> Vec<Unknown> {
+    let mut devices: BTreeMap<(u16, u16, Option<PlaceId>), Group<'_>> = BTreeMap::new();
+    for (index, hid) in interfaces.iter().enumerate() {
+        if hid.bus != Bus::Serial {
+            let key = (hid.vendor, hid.product, hid.place);
+            devices.entry(key).or_default().push((index, hid));
+        }
+    }
+    let mut list = Vec::new();
+    for ((vendor, product, _), group) in devices {
+        let usable = |e: &Entry| {
+            (e.vendor, e.product) == (vendor, product)
+                && (e.uses_serial_port() || e.locate(&group).is_some())
+        };
+        if !is_listed_vendor(vendor) || entries().iter().any(usable) {
+            continue;
+        }
+        let texts = group
+            .iter()
+            .filter(|(_, hid)| hid.bus == Bus::Usb)
+            .find_map(|(_, hid)| hid.product_text.as_deref());
+        let clean = |text: &str| -> String { text.chars().filter(|c| !c.is_control()).collect() };
+        let mut collections: Vec<String> = group.iter().map(|(_, hid)| outline(hid)).collect();
+        collections.sort();
+        let device = Unknown {
+            id: (vendor, product),
+            product_text: texts
+                .map(|text| clean(text).trim().to_string())
+                .filter(|text| !text.is_empty()),
+            collections,
+        };
+        if !list.contains(&device) {
+            list.push(device);
+        }
+    }
+    list
+}
+
+/// 一個集合的位置、usage、報告長度與報告 ID。
+fn outline(hid: &HidInterface) -> String {
+    let part = |label: &str, number: Option<u8>| {
+        number.map_or_else(String::new, |number| format!("{label}{number:02X} "))
+    };
+    let reports = |label: &str, len: u16, ids: &[u8]| {
+        let ids: Vec<String> = ids.iter().map(|id| format!("{id:02X}")).collect();
+        match (len, ids.is_empty()) {
+            (0, _) => format!("{label} 無"),
+            (_, true) => format!("{label} {len}"),
+            (_, false) => format!("{label} {len}（ID {}）", ids.join(" ")),
+        }
+    };
+    format!(
+        "{}{}{:04X}:{:04X} {} {} {}",
+        part("MI_", hid.number),
+        part("COL", hid.collection),
+        hid.usage_page,
+        hid.usage,
+        reports("輸入", hid.input_len, &hid.input_ids),
+        reports("輸出", hid.output_len, &hid.output_ids),
+        reports("feature", hid.feature_len, &hid.feature_ids),
+    )
 }
 
 /// 判斷這個產品是否需要 USB 字串；不需要時不向裝置要字串。
@@ -807,6 +939,50 @@ mod tests {
                 .iter()
                 .all(|e| e.vendor != 0x045E || e.product == 0x07B2)
         );
+    }
+
+    /// 確認過的產品預設就讀取；同一個產品 ID 的另一款不受影響。每一行都要對得上對照表。
+    #[test]
+    fn a_verified_product_no_longer_needs_the_switch() {
+        let held = entries().iter().find(|e| e.held).expect("預設關閉的項目");
+        let mark = Verified {
+            id: (held.vendor, held.product),
+            name: held.name,
+            date: "2026-01-31",
+            source: "測試",
+        };
+        assert!(held.needs_opt_in_unless(&[]));
+        assert!(!held.needs_opt_in_unless(&[mark]));
+        let other = Entry {
+            name: "另一款",
+            ..*held
+        };
+        assert!(other.needs_opt_in_unless(&[mark]));
+        for seen in VERIFIED {
+            assert!(entries().iter().any(|e| seen.is(e)), "{}", seen.name);
+            assert_eq!(seen.date.len(), 10, "{}", seen.name);
+            assert!(!seen.source.is_empty(), "{}", seen.name);
+        }
+    }
+
+    #[test]
+    fn only_unlisted_products_of_listed_vendors_are_reported() {
+        let make = |vendor, product, bus, text: &str| HidInterface {
+            bus,
+            product_text: Some(text.to_string()),
+            ..interface(vendor, product, 0xFF60, 0x61)
+        };
+        let list = unknown_devices(&[
+            make(0x36B0, 0x0001, Bus::Usb, "2.4G Receiver\r\n"),
+            make(0x36B0, 0x0001, Bus::Usb, "2.4G Receiver"),
+            // 藍牙名稱可能是本人取的
+            make(0x36B0, 0x0002, Bus::Bluetooth, "someone's keyboard"),
+            make(0xFFF1, 0x0001, Bus::Usb, "other vendor"),
+        ]);
+        let text: Vec<String> = list.iter().map(ToString::to_string).collect();
+        assert_eq!(text.len(), 2, "{text:?}");
+        assert!(text[0].starts_with("2.4G Receiver 36B0:0001\n  FF60:0061 "));
+        assert!(text[1].starts_with("（沒有名稱） 36B0:0002\n"));
     }
 
     #[test]

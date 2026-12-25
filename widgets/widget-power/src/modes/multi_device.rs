@@ -71,14 +71,13 @@ pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
     let devices = settings.devices(data);
     match devices.as_slice() {
         [] if data.is_loading() => Notice::loading(data).card(data, size),
-        [] if !settings.include_host && !settings.show_wireless => Notice {
-            headline: "沒有選擇裝置".to_string(),
-            short: &["沒有選擇", "裝置"],
-            details: &["請在設定中開啟", "要顯示的裝置"],
-            title: None,
-        }
+        [] if !settings.include_host && !settings.show_wireless => Notice::plain(
+            "沒有選擇裝置",
+            &["沒有選擇", "裝置"],
+            &["請在設定中開啟", "要顯示的裝置"],
+        )
         .card(data, size),
-        [] => Notice::no_devices().card(data, size),
+        [] => Notice::no_devices(data).card(data, size),
         [only] => {
             let style = match settings.style {
                 Style::Bars if size == WidgetSize::Medium4x2 || size == WidgetSize::Short2x1 => {

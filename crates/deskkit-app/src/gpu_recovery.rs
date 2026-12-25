@@ -106,7 +106,8 @@ impl Recovery {
         widgets
             .iter()
             .filter(|w| !w.covered && !w.behind.hidden())
-            .filter_map(|w| w.draw_fault.next_retry())
+            .flat_map(|w| [w.draw_fault.next_retry(), w.content_fault.next_retry()])
+            .flatten()
             .min()
     }
 }

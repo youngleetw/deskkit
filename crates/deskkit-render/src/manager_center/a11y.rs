@@ -319,7 +319,6 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::UpdateAction => "update".to_string(),
         HitId::UpdateLink(idx) => format!("update:link:{idx}"),
         HitId::ToggleAutoUpdate => "update:auto".to_string(),
-        HitId::BtnRestoreBundled => "restore-bundled".to_string(),
         HitId::BtnExportDiagnostics => "export".to_string(),
         HitId::WidgetShow(w) => format!("w{w}:show"),
         HitId::WidgetDuplicate(w) => format!("w{w}:duplicate"),
@@ -340,6 +339,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::Account(w, hit) => super::accounts::hit_key(*w, hit),
         HitId::List(w, key, hit) => super::list_field::hit_key(*w, key, hit),
+        HitId::Device(w, hit) => format!("w{w}:device:{}", hit.key()),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
         HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
@@ -368,6 +368,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfAdd(w, look, size) => shelf_card_key(*w, "add", look, *size),
         HitId::ShelfFold(w, mode) => format!("g{w}:fold:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfFoldAll => "shelf:fold-all".to_string(),
+        HitId::ShelfInstall(w) => format!("g{w}:install"),
         HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
@@ -620,8 +621,19 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
         Some((gallery_block(w, look.mode.as_deref(), &content), full, help))
     };
     let d = match hit {
+        HitId::ShelfInstall(w) => {
+            let widget = &ui.entry(*w)?.manifest.widget;
+            Description {
+                container: Some(gallery_block(*w, None, &widget.name)),
+                focus_group: Some("shelf:installs".to_string()),
+                ..Description::button(
+                    format!("安裝 {}", widget.name),
+                    "放進小工具庫，不會自己出現在桌面上",
+                )
+            }
+        }
         HitId::ShelfFold(w, mode) => {
-            let entry = ui.widgets.get(*w)?;
+            let entry = ui.entry(*w)?;
             let id = gallery::ContentId {
                 package: entry.manifest.widget.id.clone(),
                 mode: mode.clone(),
@@ -632,7 +644,11 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
                 focus_group: Some("shelf:contents".to_string()),
                 ..Description::disclosure(
-                    format!("{name}，{count} 種樣式"),
+                    match ui.more(*w).map(|more| more.removed) {
+                        Some(true) => format!("{name}，解除安裝過，{count} 種樣式"),
+                        Some(false) => format!("{name}，新，{count} 種樣式"),
+                        None => format!("{name}，{count} 種樣式"),
+                    },
                     gallery::content_caption(&entry.manifest, mode.as_deref()),
                     gallery_paint::is_unfolded(ui, &id),
                 )
@@ -1005,10 +1021,6 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 .map_or_else(String::new, |(label, _)| label.clone()),
             ui.update.title.as_str(),
         ),
-        HitId::BtnRestoreBundled => Description::button(
-            format!("還原內建小工具（{}）", ui.removed_bundled_count),
-            "",
-        ),
         HitId::BtnExportDiagnostics => Description::button(
             format!("診斷包：{}", busy.map_or("匯出…", |_| "處理中…")),
             super::DIAGNOSTICS_CAPTION,
@@ -1236,6 +1248,10 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 format!("{row}：{button}")
             };
             Description::button(name, "")
+        }
+        HitId::Device(w, hit) => {
+            let (name, help) = super::device_notes::describe(ui, *w, *hit);
+            Description::button(name, help)
         }
         HitId::WidgetUninstall(w) => {
             let name = widget_name(ui, *w);
@@ -1709,6 +1725,15 @@ fn tree_row(
     row: &SidebarRow,
 ) -> Option<(HitId, String, String, Option<bool>)> {
     match row {
+        SidebarRow::Category(id) if id == super::ia::SHELF_MORE => {
+            let name = super::ia::SHELF_MORE_NAME;
+            let name = match ui.available.len() {
+                0 => name.to_string(),
+                n => format!("{name}，{n} 個可以安裝"),
+            };
+            let help = "列出還沒安裝的官方小工具".to_string();
+            Some((HitId::ShelfCategory(id.clone()), name, help, None))
+        }
         SidebarRow::Category(id) => {
             let category = categories.iter().find(|c| c.id == *id)?;
             let open = gallery_paint::category_has_contents(ui, id)
@@ -2933,7 +2958,7 @@ default = ""
                 category_id: "life".to_string(),
                 font_override: None,
             }],
-            removed_bundled_count: 0,
+            available: Vec::new(),
             autostart: AutostartView {
                 enabled: true,
                 caption: String::new(),

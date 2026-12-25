@@ -218,11 +218,17 @@ fn sample_levels(count: usize) -> Vec<u8> {
 
 /// [`dress_sample`] 標明要用的示意封面；使用者正在播放的內容預覽時沒有封面，不拿示意的充當。
 pub fn sample_cover(nodes: &[FlatUiNode]) -> Option<Arc<PhotoImage>> {
-    let shown = nodes.iter().any(|node| {
+    shows_sample_cover(nodes)
+        .then(|| sample_photos().get(1).cloned())
+        .flatten()
+}
+
+/// 節點裡有示意的封面。
+pub fn shows_sample_cover(nodes: &[FlatUiNode]) -> bool {
+    nodes.iter().any(|node| {
         matches!(&node.kind, FlatNodeKind::Image { asset_id, .. }
             if has_cover(asset_id) && asset_id.contains(SAMPLE_COVER))
-    });
-    shown.then(|| sample_photos().get(1).cloned()).flatten()
+    })
 }
 
 /// 這張卡片要用的封面。

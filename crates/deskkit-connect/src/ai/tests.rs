@@ -1030,7 +1030,7 @@ fn refusals_and_rate_limits_back_off() {
         outcome
     };
     assert!(matches!(run(Some(429), 0), FetchOutcome::Err(_)));
-    assert!(matches!(run(None, 14), FetchOutcome::Later));
+    assert!(matches!(run(None, 0), FetchOutcome::Later));
     assert!(matches!(run(Some(403), 15), FetchOutcome::Err(_)));
     assert!(matches!(run(None, 44), FetchOutcome::Later));
     assert!(matches!(run(Some(200), 45), FetchOutcome::Ok(_)));
@@ -1041,14 +1041,14 @@ fn refusals_and_rate_limits_back_off() {
     assert!(dir.load("opencode").is_some());
     // 最長 6 小時
     for _ in 0..40 {
-        backoff.extend("opencode", start, None);
+        backoff.extend("opencode", start, &Fault::Refused);
     }
     assert!(backoff.holds("opencode", at(359)) && !backoff.holds("opencode", at(361)));
     // 服務要求更久就照做，要求更短仍用自己的間隔
     let backoff = Backoff::new();
-    backoff.extend("kimi", start, Some(Duration::from_secs(7200)));
+    backoff.extend("kimi", start, &later("HTTP 400", Some(7200)));
     assert!(backoff.holds("kimi", at(119)) && !backoff.holds("kimi", at(121)));
-    backoff.extend("poe", start, Some(Duration::from_secs(5)));
+    backoff.extend("poe", start, &later("HTTP 400", Some(5)));
     assert!(backoff.holds("poe", at(14)));
 }
 
@@ -1251,7 +1251,7 @@ fn older_services_only_ever_say_they_are_deskkit() {
         "verifier",
         "http://127.0.0.1:9/oauth2callback",
     );
-    assert_eq!(signed_in.expect("antigravity").project_id, "proj-1");
+    assert_eq!(signed_in.expect("antigravity").0.project_id, "proj-1");
     world.assert_done();
     assert_eq!(
         world.paths(),
@@ -1360,6 +1360,7 @@ fn a_refusal_is_reported_and_not_retried() {
         project_id: String::new(),
         tier_id: String::new(),
         plan_name: String::new(),
+        onboarded_at: 0,
     };
     save_credential(&dir.0, "ai-gemini", &google).expect("save");
     let world = Script::new([reply(403, "")]);
@@ -1536,4 +1537,201 @@ fn signing_out_during_a_request_is_final() {
     };
     let result = sign_in_with(connector("kimi"), &world, &dir.0, &Backoff::new());
     assert!(result.is_err() && dir.load("kimi").is_none());
+}
+
+/// 剛登入就被用量端點拒絕：保留登入並回報被拒絕，不會變成「沒有登入」。
+#[test]
+fn a_fresh_sign_in_survives_a_refused_first_read() {
+    let dir = Dir::new();
+    let saved = OpenRouterCredential {
+        api_key: ACCESS.to_string(),
+    };
+    save_credential(&dir.0, "ai-openrouter", &saved).expect("save");
+    let refused = || Script::new([reply(401, ""), reply(401, "")]);
+    let backoff = Backoff::default();
+    let now = Instant::now();
+    let first = fetch_as(&OpenRouter, &refused(), &dir.0, &backoff, now, true);
+    assert!(matches!(first, FetchOutcome::Err(text) if text == REFUSED));
+    assert!(load_credential::<OpenRouterCredential>(&dir.0, "ai-openrouter").is_some());
+    // 之後的更新仍被拒絕：金鑰真的失效，需要重新登入
+    let later = now + Duration::from_secs(3_600);
+    let next = fetch_as(&OpenRouter, &refused(), &dir.0, &backoff, later, false);
+    assert!(matches!(next, FetchOutcome::SignedOut));
+}
+
+/// 只同意登入、沒有同意使用方案：說明原因，並作廢剛換到的權杖。
+#[test]
+fn chatgpt_without_the_plan_scope_is_not_kept() {
+    let claims = format!(
+        r#"{{"iss":"https://auth.openai.com","aud":"oaiapp_a","nonce":"n","sub":"u","exp":{}}}"#,
+        crate::ai_login::now_unix() + 600
+    );
+    let tokens = |scope: &str| {
+        format!(
+            r#"{{"access_token":"{ACCESS}","refresh_token":"{REFRESH}","expires_in":3600,"id_token":"{}","scope":"{scope}"}}"#,
+            id_token(&claims)
+        )
+    };
+    let discovery = r#"{"issuer":"https://auth.openai.com","revocation_endpoint":"https://auth.openai.com/revoke"}"#;
+    let exchange = |world: &Script| {
+        let link = Link::requests(world, codex::HOSTS);
+        codex::exchange(
+            &link,
+            "code",
+            "verifier",
+            "http://127.0.0.1:9/x",
+            "oaiapp_a",
+            "n",
+            None,
+        )
+    };
+    let world = Script::new([
+        reply(200, &tokens("openid profile email")),
+        reply(200, discovery),
+        reply(200, discovery),
+        reply(200, ""),
+    ]);
+    let error = exchange(&world).expect_err("scope");
+    assert_eq!(error, crate::ai_login::LOGIN_NO_USAGE_SCOPE);
+    assert!(world.paths().last().is_some_and(|p| p.ends_with("/revoke")));
+    world.assert_done();
+    let world = Script::new([
+        reply(200, &tokens("openid chatgpt.tokens.use.direct")),
+        reply(200, discovery),
+    ]);
+    assert!(exchange(&world).is_ok());
+    world.assert_done();
+}
+
+fn later(text: &str, seconds: Option<u64>) -> Fault {
+    Fault::Later {
+        text: text.to_string(),
+        wait: seconds.map(Duration::from_secs),
+    }
+}
+
+fn google(project: &str, onboarded_at: i64) -> GeminiCredential {
+    GeminiCredential {
+        access_token: ACCESS.to_string(),
+        refresh_token: REFRESH.to_string(),
+        expires_at: NOW + 3600,
+        project_id: project.to_string(),
+        tier_id: String::new(),
+        plan_name: String::new(),
+        onboarded_at,
+    }
+}
+
+/// 被限流：1、5、15 分鐘後各再試一次，之後維持 15 分鐘；`Retry-After` 更久時照做。
+#[test]
+fn a_rate_limit_is_retried_soon_then_at_the_normal_pace() {
+    let dir = Dir::new();
+    save_credential(&dir.0, "ai-gemini", &google("proj-1", NOW)).expect("save");
+    let (backoff, start) = (Backoff::new(), Instant::now());
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let idle = Script::default();
+    let mut now = 0;
+    for (gap, early) in [(60, true), (300, true), (900, false), (900, false)] {
+        let world = Script::new([reply(429, "SECRET")]);
+        let outcome = fetch_older("gemini", &world, &dir, &backoff, at(now));
+        assert!(matches!(outcome, FetchOutcome::Err(text) if text == TOO_MANY));
+        // 只有一個請求：已有專案就不再開通
+        assert_eq!(
+            world.paths(),
+            ["daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"]
+        );
+        let outcome = fetch_older("gemini", &idle, &dir, &backoff, at(now + gap - 1));
+        assert!(matches!(outcome, FetchOutcome::Later));
+        let next = backoff.next_early();
+        assert_eq!(next, early.then(|| ("gemini", at(now + gap))));
+        // 處理過的提早重試不會重複；間隔不變
+        backoff.settle("gemini", at(now + gap));
+        assert_eq!(backoff.next_early(), None);
+        assert!(backoff.holds("gemini", at(now + gap - 1)));
+        now += gap;
+    }
+    // 恢復之後重新計算
+    let world = Script::new([reply(200, ANTIGRAVITY_USAGE)]);
+    let outcome = fetch_older("gemini", &world, &dir, &backoff, at(now));
+    assert!(matches!(outcome, FetchOutcome::Ok(_)));
+    assert!(!backoff.holds("gemini", at(now)));
+    for (asked, wait, early) in [(120, 120, true), (5, 60, true), (7200, 7200, false)] {
+        let backoff = Backoff::new();
+        let world = Script::new([busy(429, asked)]);
+        let _ = fetch_older("gemini", &world, &dir, &backoff, start);
+        assert!(backoff.holds("gemini", at(wait - 1)) && !backoff.holds("gemini", at(wait)));
+        assert_eq!(backoff.next_early().is_some(), early, "{asked}");
+    }
+    // 拒絕（403）不提早重試
+    let backoff = Backoff::new();
+    let world = Script::new([reply(403, "")]);
+    let _ = fetch_older("gemini", &world, &dir, &backoff, start);
+    assert_eq!(backoff.next_early(), None);
+    assert!(backoff.holds("gemini", at(899)));
+}
+
+/// 登入時開通被限流：不會緊接著又把整套開通重做一次；第一次讀取直接說明原因。
+#[test]
+fn a_rate_limited_onboarding_is_not_repeated_right_after_sign_in() {
+    let exchange = |world: &Script| {
+        let link = Link::requests(world, antigravity::HOSTS);
+        antigravity::exchange(
+            &link,
+            "code",
+            "verifier",
+            "http://127.0.0.1:9/oauth2callback",
+        )
+        .expect("signed in")
+    };
+    let no_project = r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#;
+    let world = Script::new([
+        reply(200, FRESH),
+        reply(200, no_project),
+        reply(200, r#"{"done":false}"#),
+        busy(429, 90),
+    ]);
+    let (saved, trouble) = exchange(&world);
+    world.assert_done();
+    assert_eq!(saved.onboarded_at, 0, "還沒完成：限流結束後再開通");
+    let trouble = trouble.expect("limited");
+    let dir = Dir::new();
+    save_credential(&dir.0, "ai-gemini", &saved).expect("save");
+    let (backoff, start) = (Backoff::new(), Instant::now());
+    backoff.extend("gemini", start, &trouble);
+    let idle = Script::default();
+    let first = fetch_as(&Antigravity, &idle, &dir.0, &backoff, start, true);
+    assert!(matches!(first, FetchOutcome::Err(text) if text == TOO_MANY));
+    // 限流結束：完成開通、記住專案並讀到用量
+    let world = Script::new([
+        reply(200, r#"{"cloudaicompanionProject":"proj-1"}"#),
+        reply(200, ANTIGRAVITY_USAGE),
+    ]);
+    let after = start + Duration::from_secs(90);
+    let outcome = fetch_as(&Antigravity, &world, &dir.0, &backoff, after, false);
+    assert!(matches!(outcome, FetchOutcome::Ok(_)));
+    let kept: GeminiCredential = load_credential(&dir.0, "ai-gemini").expect("saved");
+    assert_eq!(kept.project_id, "proj-1");
+
+    // 服務說開通完成卻沒有給專案：只問一次，之後的更新也不重做開通
+    let world = Script::new([
+        reply(200, FRESH),
+        reply(200, no_project),
+        reply(200, r#"{"done":true,"response":{}}"#),
+    ]);
+    let (saved, trouble) = exchange(&world);
+    world.assert_done();
+    assert!(trouble.is_none() && saved.project_id.is_empty());
+    assert_eq!(saved.onboarded_at, NOW);
+    save_credential(&dir.0, "ai-gemini", &saved).expect("save");
+    let world = Script::new([reply(200, ANTIGRAVITY_USAGE)]);
+    let outcome = fetch_as(&Antigravity, &world, &dir.0, &backoff, after, true);
+    assert!(matches!(outcome, FetchOutcome::Ok(_)));
+    world.assert_done();
+    // 一直沒有完成：次數有上限
+    let mut replies = vec![reply(200, FRESH), reply(200, no_project)];
+    replies.extend((0..4).map(|_| reply(200, r#"{"done":false}"#)));
+    let world = Script::new(replies);
+    let _ = exchange(&world);
+    world.assert_done();
+    assert_eq!(*world.pauses.borrow(), [5, 5, 5]);
 }

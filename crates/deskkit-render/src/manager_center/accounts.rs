@@ -10,6 +10,7 @@
 #![allow(unsafe_code)] // Direct2D 繪圖邊界
 
 use deskkit_common::account_services::{self, AccountGroup, AccountService, DeviceCode};
+use deskkit_common::widget_data::UninstallFacts;
 use deskkit_common::{ColorRgba, ThemeMode, WidgetConfigField, WidgetManifest, ics_sources};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -41,14 +42,44 @@ pub enum ManagerAccountState {
     Connecting,
     /// 等待使用者在瀏覽器完成登入
     WaitingBrowser,
+    /// 已連結，正在第一次取得用量
+    ReadingUsage,
     /// 已連結
     Linked,
     /// 需要重新登入
     NeedsSignIn,
     /// 最近一次更新失敗
     Failed,
+    /// 已連結，但服務不提供用量
+    NoUsage,
     /// 正在登出
     SigningOut,
+}
+
+/// 等待使用者在瀏覽器完成登入時的情況（只有可以重新開啟登入頁的服務）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerSignInWait {
+    /// 剛開啟登入頁
+    Fresh,
+    /// 超過一分鐘沒有結果
+    Slow,
+    /// 登入頁帶回了錯誤；仍在等待
+    PageError,
+}
+
+impl ManagerSignInWait {
+    const ALL: [Self; 3] = [Self::Fresh, Self::Slow, Self::PageError];
+
+    /// 按鈕旁的說明。
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Fresh => "在瀏覽器完成後會自動繼續。",
+            Self::Slow => {
+                "還沒收到登入結果。請在瀏覽器完成；頁面出錯或已關閉時，請重新開啟登入頁或取消。"
+            }
+            Self::PageError => "登入頁回報沒有完成。請重新開啟登入頁再試，或取消。",
+        }
+    }
 }
 
 /// 一個服務的狀態。
@@ -62,8 +93,27 @@ pub struct ManagerAccountStatus {
     pub state: ManagerAccountState,
     /// 等待瀏覽器時要使用者到網頁輸入或核對的代碼（只顯示與複製）
     pub code: Option<DeviceCode>,
+    /// 等待瀏覽器時的情況；不能重新開啟登入頁的服務為 `None`
+    pub wait: Option<ManagerSignInWait>,
+    /// 名稱下方的說明（資料從哪裡來、沒有用量的原因）
+    pub detail: Option<String>,
+    /// 不是登入，而是從這台電腦上的官方程式讀取
+    pub local: bool,
+    /// 保存了瀏覽器登入（從官方程式讀取時可以改回去）
+    pub signed_in: bool,
     /// 還沒存回帳號的修改有幾項：登出會捨棄它們
     pub unsaved: usize,
+}
+
+/// 可以不登入、改從這台電腦上的官方程式讀取的服務。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerLocalSource {
+    /// 服務識別碼
+    pub service: String,
+    /// 程式名稱
+    pub program: String,
+    /// 這台電腦上找得到
+    pub found: bool,
 }
 
 /// 一個實例可以登入的服務。
@@ -116,6 +166,8 @@ pub struct ManagerAccountsView {
     pub notice: Option<ManagerAccountNotice>,
     /// 各實例可以登入的服務；沒有列出的實例比照套件本身
     pub offers: Vec<ManagerAccountOffers>,
+    /// 可以改從官方程式讀取的服務
+    pub local: Vec<ManagerLocalSource>,
     /// 要顯示的帳號頁
     pub page: Option<ManagerAccountPage>,
 }
@@ -128,8 +180,14 @@ pub enum ManagerAccountAction {
         /// 使用者剛剛看過登入前的說明並選擇繼續
         notice_accepted: bool,
     },
+    /// 不登入，改從這台電腦上的官方程式讀取
+    UseLocal,
+    /// 從官方程式改回已保存的瀏覽器登入
+    UseBrowser,
     /// 取消等待中的登入
     Cancel,
+    /// 重新開啟等待中的登入頁
+    Reopen,
     /// 複製要到網頁輸入的代碼
     CopyCode,
     /// 立即更新
@@ -158,10 +216,14 @@ pub enum AccountHit {
     More(AccountRow),
     /// 一列的「重新登入」（登入已過期）
     SignIn(String),
+    /// 一列的「改用…」（服務不提供用量，但這台電腦上有官方程式）
+    UseLocal(String),
     /// 「新增帳號」
     Add,
     /// 取消等待中的登入
     Cancel(String),
+    /// 重新開啟等待中的登入頁
+    Reopen(String),
     /// 複製要到網頁輸入的代碼
     CopyCode(String),
     /// 新增訂閱網址的輸入框
@@ -214,6 +276,8 @@ enum ConfirmKind {
     SignIn(&'static str),
     /// 只看說明
     About(&'static str),
+    /// 解除安裝一個小工具
+    Uninstall,
 }
 
 /// 顯示中的確認工作表。
@@ -321,13 +385,24 @@ struct RowModel {
     state: ManagerAccountState,
     /// 等待瀏覽器時要輸入或核對的代碼
     code: Option<DeviceCode>,
+    /// 等待瀏覽器時的情況：這一列多出說明與「重新開啟登入頁」
+    wait: Option<ManagerSignInWait>,
+    /// 更新失敗時的狀態文字
+    failed_text: &'static str,
+    /// 從官方程式讀取（不是登入）
+    local: bool,
+    /// 服務不提供用量時可以改用的官方程式
+    offer: Option<String>,
     /// 登入已過期，而且這個版本可以重新登入
     can_sign_in: bool,
 }
 
 impl RowModel {
-    const fn height(&self) -> f32 {
-        if self.detail.is_some() {
+    /// 等待瀏覽器的列一開始就留好說明的空間：提示出現時按鈕不會移動。
+    fn height(&self, page: &PageCtx<'_>) -> f32 {
+        if self.wait.is_some() {
+            ROW_H + WaitLayout::new(page, self).height
+        } else if self.detail.is_some() {
             ROW_H_CAPTION
         } else {
             ROW_H
@@ -347,6 +422,10 @@ impl RowModel {
         match &self.code {
             Some(code) if code.prefilled => format!("請在瀏覽器確認代碼 {}", code.text),
             Some(code) => format!("請在瀏覽器輸入代碼 {}", code.text),
+            None if self.state == ManagerAccountState::Failed => self.failed_text.to_string(),
+            None if self.state == ManagerAccountState::ReadingUsage && self.local => {
+                "正在取得用量…".to_string()
+            }
             None => state_text(self.state).to_string(),
         }
     }
@@ -367,6 +446,31 @@ impl ManagerAccountsView {
             .iter()
             .find(|s| s.package == package && s.service == service)
             .map_or(ManagerAccountState::NotLinked, |s| s.state)
+    }
+
+    fn has_saved_sign_in(&self, package: &str, service: &str) -> bool {
+        self.statuses
+            .iter()
+            .any(|s| s.package == package && s.service == service && s.signed_in)
+    }
+
+    /// 名稱下方的說明，以及是不是從官方程式讀取。
+    fn source(&self, package: &str, service: &str) -> (Option<String>, bool) {
+        self.statuses
+            .iter()
+            .find(|s| s.package == package && s.service == service)
+            .map_or((None, false), |s| (s.detail.clone(), s.local))
+    }
+
+    fn local_source(&self, service: &str) -> Option<&ManagerLocalSource> {
+        self.local.iter().find(|l| l.service == service)
+    }
+
+    fn sign_in_wait(&self, package: &str, service: &str) -> Option<ManagerSignInWait> {
+        self.statuses
+            .iter()
+            .find(|s| s.package == package && s.service == service)
+            .and_then(|s| s.wait)
     }
 
     fn device_code(&self, package: &str, service: &str) -> Option<&DeviceCode> {
@@ -390,8 +494,14 @@ impl ManagerAccountsView {
             && self.offers_sign_in(entry, service)
     }
 
+    /// 暫時不能開始別的登入。還在等瀏覽器、可以重新開啟的登入不算：開始別的登入就會取代它，
+    /// 關掉瀏覽器分頁的使用者不必先找到「取消」。
     fn is_signing_in(&self, package: &str) -> bool {
-        self.signing_in.iter().any(|p| p == package)
+        let replaceable = self
+            .statuses
+            .iter()
+            .any(|s| s.package == package && s.wait.is_some());
+        !replaceable && self.signing_in.iter().any(|p| p == package)
     }
 
     fn is_syncing(&self, package: &str) -> bool {
@@ -415,7 +525,7 @@ fn rows(
     use ManagerAccountState as S;
     // 使用者按了「立即更新」：同一次更新涵蓋這個套件的全部帳號
     let shown = |state: S| match state {
-        S::Linked | S::Failed if view.is_syncing(group.package) => S::Connecting,
+        S::Linked | S::Failed | S::NoUsage if view.is_syncing(group.package) => S::Connecting,
         other => other,
     };
     let mut out: Vec<RowModel> = group
@@ -423,16 +533,36 @@ fn rows(
         .iter()
         .filter_map(|s| {
             let state = view.status(group.package, s.id);
+            let (detail, local) = view.source(group.package, s.id);
+            let offer = view
+                .local_source(s.id)
+                .filter(|l| state == S::NoUsage && l.found && !local)
+                .map(|l| l.program.clone());
+            // 讀不到用量但電腦上有官方程式：直接說可以怎麼做，不列原因
+            let detail = offer
+                .as_ref()
+                .map(|program| format!("改用這台電腦上的 {program} 讀取"))
+                .or(detail);
             (state != S::NotLinked).then(|| RowModel {
                 row: AccountRow::Service(s.id.to_string()),
                 name: s.name.to_string(),
-                detail: None,
+                detail: detail.filter(|_| state != S::WaitingBrowser),
+                local,
+                offer,
                 icon: service_icon(s),
                 state: shown(state),
                 code: view
                     .device_code(group.package, s.id)
                     .filter(|_| state == S::WaitingBrowser)
                     .cloned(),
+                wait: view
+                    .sign_in_wait(group.package, s.id)
+                    .filter(|_| state == S::WaitingBrowser),
+                failed_text: if group.package == AI_PACKAGE {
+                    "用量無法取得"
+                } else {
+                    state_text(S::Failed)
+                },
                 can_sign_in: view.is_expired(group, entry, s.id),
             })
         })
@@ -453,6 +583,10 @@ fn rows(
                     icon: "link",
                     state: shown(if failed { S::Failed } else { S::Linked }),
                     code: None,
+                    wait: None,
+                    failed_text: state_text(S::Failed),
+                    local: false,
+                    offer: None,
                     can_sign_in: false,
                 }
             }),
@@ -460,15 +594,20 @@ fn rows(
     out
 }
 
+/// AI 用量套件：帳號連結的是用量，不是行程或待辦。
+const AI_PACKAGE: &str = "com.deskkit.ai-usage";
+
 /// 狀態文字。
 const fn state_text(state: ManagerAccountState) -> &'static str {
     match state {
         ManagerAccountState::NotLinked => "未連結",
         ManagerAccountState::Connecting => "連線中…",
         ManagerAccountState::WaitingBrowser => "請在瀏覽器完成登入",
+        ManagerAccountState::ReadingUsage => "已登入，正在取得用量…",
         ManagerAccountState::Linked => "已連結",
         ManagerAccountState::NeedsSignIn => "需要重新登入",
         ManagerAccountState::Failed => "更新失敗",
+        ManagerAccountState::NoUsage => "已登入，但服務暫時不提供用量",
         ManagerAccountState::SigningOut => "登出中…",
     }
 }
@@ -477,10 +616,13 @@ const fn state_text(state: ManagerAccountState) -> &'static str {
 fn state_color(state: ManagerAccountState, colors: &ManagerColors) -> ColorRgba {
     match state {
         ManagerAccountState::Linked => colors.status_on,
-        ManagerAccountState::NeedsSignIn | ManagerAccountState::Failed => colors.danger_text,
+        ManagerAccountState::NeedsSignIn
+        | ManagerAccountState::Failed
+        | ManagerAccountState::NoUsage => colors.danger_text,
         ManagerAccountState::NotLinked
         | ManagerAccountState::Connecting
         | ManagerAccountState::WaitingBrowser
+        | ManagerAccountState::ReadingUsage
         | ManagerAccountState::SigningOut => colors.text_muted,
     }
 }
@@ -488,7 +630,9 @@ fn state_color(state: ManagerAccountState, colors: &ManagerColors) -> ColorRgba 
 /// 進行中的登入沒有可用的操作，不顯示「⋯」；更新中仍保留（位置與焦點不變）。
 fn has_menu(model: &RowModel, view: &ManagerAccountsView, package: &str) -> bool {
     match model.state {
-        ManagerAccountState::WaitingBrowser | ManagerAccountState::SigningOut => false,
+        ManagerAccountState::WaitingBrowser
+        | ManagerAccountState::ReadingUsage
+        | ManagerAccountState::SigningOut => false,
         ManagerAccountState::Connecting => view.is_syncing(package),
         _ => true,
     }
@@ -508,17 +652,37 @@ fn add_entries(
             view.status(group.package, s.id) == ManagerAccountState::NotLinked
                 && view.offers_sign_in(entry, s.id)
         })
-        .map(|s| {
-            MenuEntry::Item(MenuItem {
-                icon: Some(service_icon(s)),
-                disabled: busy,
-                description: if busy {
-                    "先完成目前的登入".to_string()
-                } else {
-                    String::new()
-                },
-                ..MenuItem::new(s.id, s.name)
-            })
+        .flat_map(|s| {
+            let item = |id: String, usable: bool, description: String| {
+                MenuEntry::Item(MenuItem {
+                    icon: Some(service_icon(s)),
+                    disabled: busy || !usable,
+                    description: if busy {
+                        "先完成目前的登入".to_string()
+                    } else {
+                        description
+                    },
+                    ..MenuItem::new(id, s.name)
+                })
+            };
+            // 有官方程式可用的服務：先列不必另外登入的方式
+            let local = view.local_source(s.id);
+            let browser = if local.is_some() {
+                "用瀏覽器登入"
+            } else {
+                ""
+            };
+            local
+                .map(|l| {
+                    let text = if l.found {
+                        format!("使用這台電腦上的 {}", l.program)
+                    } else {
+                        format!("這台電腦上找不到 {}，請先安裝", l.program)
+                    };
+                    item(format!("{LOCAL_ITEM}{}", s.id), l.found, text)
+                })
+                .into_iter()
+                .chain([item(s.id.to_string(), true, browser.to_string())])
         })
         .collect();
     let can_add_feed = group.feeds_key.is_some()
@@ -533,6 +697,10 @@ fn add_entries(
 }
 
 const FEED_ITEM: &str = "feed";
+/// 「新增帳號」選單中從官方程式讀取的項目：後面接服務識別碼。
+const LOCAL_ITEM: &str = "local:";
+const ITEM_USE_LOCAL: &str = "use-local";
+const ITEM_USE_BROWSER: &str = "use-browser";
 const ITEM_SYNC: &str = "sync";
 const ITEM_SIGN_IN: &str = "sign-in";
 const ITEM_SHOW: &str = "show";
@@ -604,10 +772,32 @@ fn row_entries(
                     ..MenuItem::new(ITEM_SHOW, "顯示在卡片上")
                 }));
             }
-            if service.notice.is_some() {
+            let (_, local) = view.source(group.package, id);
+            if let Some(source) = view.local_source(id).filter(|l| l.found && !local) {
+                out.push(MenuEntry::Item(MenuItem {
+                    disabled: view.is_signing_in(group.package),
+                    description: "瀏覽器登入會保留".to_string(),
+                    ..MenuItem::new(
+                        ITEM_USE_LOCAL,
+                        format!("改用這台電腦上的 {}", source.program),
+                    )
+                }));
+            }
+            let saved = view.has_saved_sign_in(group.package, id);
+            if local && saved {
+                out.push(MenuEntry::Item(MenuItem {
+                    disabled: view.is_signing_in(group.package),
+                    ..MenuItem::new(ITEM_USE_BROWSER, "改回瀏覽器登入")
+                }));
+            }
+            if service.notice.is_some() && (!local || saved) {
                 out.push(MenuEntry::Item(MenuItem::new(ITEM_ABOUT, "關於這個登入…")));
             }
-            out.extend(remove(service.sign_out));
+            out.extend(remove(if local && !saved {
+                "移除"
+            } else {
+                service.sign_out
+            }));
             out
         }
     }
@@ -651,7 +841,10 @@ pub(super) fn service_options(
     let view = &ui.accounts.view;
     let linked = |service: &str| {
         let state = view.status(group.package, service);
-        matches!(state, S::Linked | S::Failed | S::NeedsSignIn)
+        matches!(
+            state,
+            S::Linked | S::ReadingUsage | S::Failed | S::NoUsage | S::NeedsSignIn
+        )
     };
     if group.services.iter().filter(|s| linked(s.id)).count() < 2 {
         return Some(Vec::new());
@@ -715,6 +908,27 @@ fn build_confirm(
     let (title, body, button) = match row {
         AccountRow::Service(id) => {
             let service = group.service(id)?;
+            let program = view
+                .local_source(id)
+                .filter(|_| view.source(group.package, id).1);
+            if let Some(source) = program {
+                let (verb, saved) = if view.has_saved_sign_in(group.package, id) {
+                    ("登出", "這會刪除這台電腦上保存的登入資料。")
+                } else {
+                    ("移除", "")
+                };
+                return Some(AccountConfirm {
+                    instance_key: entry.instance_key.clone(),
+                    kind: ConfirmKind::Remove(row.clone()),
+                    title: format!("要{verb} {} 嗎？", service.name),
+                    body: format!(
+                        "{saved}DeskKit 不會再執行 {0} 讀取用量，{0} 本身的登入不受影響。",
+                        source.program
+                    ),
+                    button: Some(verb),
+                    origin: AccountHit::More(row.clone()),
+                });
+            }
             let ask = if service.sign_out == "登出" {
                 format!("要登出 {} 嗎？", service.name)
             } else {
@@ -754,6 +968,65 @@ fn build_confirm(
         button: Some(button),
         origin: AccountHit::More(row.clone()),
     })
+}
+
+/// 解除安裝前的確認：會失去什麼要說清楚，並說明只想收起卡片時該用哪個動作。
+/// `cards`：桌面上有幾張它的卡片；`facts`：現在會一併刪除的帳號內容。
+fn uninstall_confirm(
+    entry: &ManagerWidgetEntry,
+    cards: usize,
+    facts: &UninstallFacts,
+) -> AccountConfirm {
+    let widget = &entry.manifest.widget;
+    let bundled = entry.source == deskkit_common::package::PackageSource::Bundled;
+    let mut lines = Vec::new();
+    // 一個小工具可能有好幾種內容，分頁只顯示其中一種的名稱：先說清楚會一起解除安裝的有哪些
+    let contents = super::gallery::shelf_modes(&entry.manifest);
+    if contents.len() > 1 {
+        let labels: Vec<&str> = contents.iter().map(|(_, label)| label.as_str()).collect();
+        lines.push(format!("包含：{}。", labels.join("、")));
+    }
+    let gone = match cards {
+        0 => String::new(),
+        n => format!("桌面上的 {n} 張卡片會收起。"),
+    };
+    if bundled {
+        lines.push(format!(
+            "{gone}外觀與選項會留著，之後可以在「更多小工具」再安裝。"
+        ));
+        lines.extend(
+            deskkit_common::widget_data::data_of(&widget.id)
+                .map(|data| data.describe_loss(facts))
+                .filter(|text| !text.is_empty()),
+        );
+    } else {
+        lines.push(format!("{gone}它的設定與資料會一起刪除。"));
+    }
+    lines.push(format!(
+        "解除安裝後 {} 秒內可以復原。只是不想看到卡片的話，用「{}」就好，不會刪除任何東西。",
+        super::UNDO_REMOVAL_WINDOW.as_secs(),
+        deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
+    ));
+    AccountConfirm {
+        instance_key: entry.instance_key.clone(),
+        kind: ConfirmKind::Uninstall,
+        title: format!("要解除安裝「{}」嗎？", widget.name),
+        body: lines.join("\n"),
+        button: Some(deskkit_common::ui_copy::LABEL_UNINSTALL),
+        origin: AccountHit::Add,
+    }
+}
+
+impl ManagerUiState {
+    /// 打開解除安裝的確認工作表。
+    pub(super) fn ask_uninstall(&mut self, w_idx: usize, facts: &UninstallFacts) {
+        if let Some(entry) = self.widgets.get(w_idx) {
+            let id = &entry.manifest.widget.id;
+            let same = self.widgets.iter().filter(|w| &w.manifest.widget.id == id);
+            let cards = same.filter(|w| w.enabled).count();
+            self.accounts.confirm = Some(uninstall_confirm(entry, cards, facts));
+        }
+    }
 }
 
 /// 登入前的說明（`about` 時只看說明）；不需要說明的服務為 `None`。
@@ -925,8 +1198,21 @@ impl WindowRuntime<'_, '_> {
                     let _ = self.poll_accounts(hwnd);
                 }
             }
+            AccountHit::UseLocal(service) => {
+                let known = self
+                    .ui
+                    .widgets
+                    .get(w_idx)
+                    .and_then(|entry| group_of(entry)?.service(&service));
+                self.use_local(w_idx, known);
+                let _ = self.poll_accounts(hwnd);
+            }
             AccountHit::Cancel(service) => {
                 self.send_account(w_idx, Some(&service), ManagerAccountAction::Cancel);
+            }
+            AccountHit::Reopen(service) => {
+                self.send_account(w_idx, Some(&service), ManagerAccountAction::Reopen);
+                let _ = self.poll_accounts(hwnd);
             }
             AccountHit::CopyCode(service) => {
                 self.send_account(w_idx, Some(&service), ManagerAccountAction::CopyCode);
@@ -954,8 +1240,15 @@ impl WindowRuntime<'_, '_> {
         };
         match (target, id) {
             (AccountMenu::Add, FEED_ITEM) => self.open_feed_step(hwnd, w_idx),
-            (AccountMenu::Add, service) => {
-                self.sign_in(w_idx, group.service(service), AccountHit::Add);
+            (AccountMenu::Add, picked) => match picked.strip_prefix(LOCAL_ITEM) {
+                Some(id) => self.use_local(w_idx, group.service(id)),
+                None => self.sign_in(w_idx, group.service(picked), AccountHit::Add),
+            },
+            (AccountMenu::Row(AccountRow::Service(service)), ITEM_USE_LOCAL) => {
+                self.use_local(w_idx, group.service(service));
+            }
+            (AccountMenu::Row(AccountRow::Service(service)), ITEM_USE_BROWSER) => {
+                self.send_account(w_idx, Some(service), ManagerAccountAction::UseBrowser);
             }
             (AccountMenu::Row(row), ITEM_SYNC) => {
                 let service = match row {
@@ -1008,6 +1301,26 @@ impl WindowRuntime<'_, '_> {
     }
 
     fn start_sign_in(&mut self, w_idx: usize, service: &AccountService, notice_accepted: bool) {
+        self.show_and_send(
+            w_idx,
+            service,
+            ManagerAccountAction::SignIn { notice_accepted },
+        );
+    }
+
+    /// 從官方程式讀取：沒有登入，也就沒有登入前的說明。
+    fn use_local(&mut self, w_idx: usize, service: Option<&AccountService>) {
+        if let Some(service) = service {
+            self.show_and_send(w_idx, service, ManagerAccountAction::UseLocal);
+        }
+    }
+
+    fn show_and_send(
+        &mut self,
+        w_idx: usize,
+        service: &AccountService,
+        action: ManagerAccountAction,
+    ) {
         // 剛新增的帳號一定要看得到：之前隱藏過的服務重新顯示在卡片上
         if let Some(key) = service.show_key {
             let hidden = self
@@ -1022,11 +1335,7 @@ impl WindowRuntime<'_, '_> {
         if !self.ui.config_dirty_widgets.is_empty() {
             self.emit_live_change();
         }
-        self.send_account(
-            w_idx,
-            Some(service.id),
-            ManagerAccountAction::SignIn { notice_accepted },
-        );
+        self.send_account(w_idx, Some(service.id), action);
     }
 
     fn open_feed_step(&mut self, hwnd: HWND, w_idx: usize) {
@@ -1156,6 +1465,19 @@ impl WindowRuntime<'_, '_> {
             .iter()
             .position(|w| w.instance_key == confirm.instance_key);
         let accept = accept && confirm.button.is_some();
+        if confirm.kind == ConfirmKind::Uninstall {
+            // 取消時焦點回到原來的按鈕；執行後由捲動與換頁決定
+            if let Some(w_idx) = w_idx {
+                if accept {
+                    self.uninstall_widget(w_idx);
+                    self.emit_live_change();
+                } else {
+                    let key = a11y::hit_key(&HitId::WidgetUninstall(w_idx));
+                    self.ui.focus.set(Some(key));
+                }
+            }
+            return;
+        }
         // 焦點回到原來的控制項；執行後那一列會消失，改到「新增帳號」
         if let Some(w_idx) = w_idx {
             let hit = if accept {
@@ -1170,7 +1492,7 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         match &confirm.kind {
-            ConfirmKind::About(_) => {}
+            ConfirmKind::About(_) | ConfirmKind::Uninstall => {}
             ConfirmKind::SignIn(id) => {
                 let service = self
                     .ui
@@ -1300,11 +1622,11 @@ pub(super) unsafe fn paint_accounts(
         let foot_h = step
             .as_ref()
             .map_or_else(|| foot.height(), |s| step_height(page, s));
-        let rows_h: f32 = models.iter().map(RowModel::height).sum();
+        let rows_h: f32 = models.iter().map(|m| m.height(page)).sum();
         page.card(y, rows_h + foot_h)?;
         for (i, model) in models.iter().enumerate() {
             paint_row(page, ui, w_idx, group, model, y)?;
-            y += model.height();
+            y += model.height(page);
             if i + 1 < models.len() || foot_h > 0.0 {
                 page.divider(y)?;
             }
@@ -1331,7 +1653,12 @@ unsafe fn paint_row(
     y: f32,
 ) -> Result<(), RenderError> {
     let colors = page.colors;
-    let row_h = model.height();
+    // 等待瀏覽器的列：名稱與狀態在上面，說明與按鈕在下面
+    let row_h = if model.wait.is_some() {
+        ROW_H
+    } else {
+        model.height(page)
+    };
     let mid = y + row_h * 0.5;
     let left = page.x0 + CARD_PAD;
     // SAFETY: 呼叫端保證位於有效繪製階段。
@@ -1405,16 +1732,29 @@ unsafe fn paint_row(
             );
             ui.hits.push(HitZone { id, rect });
             right = rect.left - 6.0;
-            // 登入過期：唯一有用的動作直接放在列上；另一個登入進行中時先不顯示
-            if let Some(service) = service
-                .filter(|_| model.can_sign_in && !ui.accounts.view.is_signing_in(group.package))
-            {
-                let id = HitId::Account(w_idx, AccountHit::SignIn(service));
+            // 登入過期，或服務不給用量：唯一有用的動作直接放在列上；另一個登入進行中時先不顯示
+            let action = service
+                .filter(|_| !ui.accounts.view.is_signing_in(group.package))
+                .and_then(|service| match &model.offer {
+                    _ if model.can_sign_in => {
+                        Some((AccountHit::SignIn(service), SIGN_IN_AGAIN.to_string()))
+                    }
+                    Some(program) => {
+                        Some((AccountHit::UseLocal(service), format!("改用 {program}")))
+                    }
+                    None => None,
+                });
+            if let Some((hit, label)) = action {
+                let id = HitId::Account(w_idx, hit);
                 let hovered = ui.hovered.as_ref() == Some(&id);
                 let rect =
-                    page.button_right(right, y, row_h, SIGN_IN_AGAIN, ButtonKind::Normal, hovered)?;
+                    page.button_right(right, y, row_h, &label, ButtonKind::Normal, hovered)?;
                 ui.hits.push(HitZone { id, rect });
                 right = rect.left - 10.0;
+            }
+        } else if model.wait.is_some() {
+            if let Some(service) = service {
+                paint_wait(page, ui, w_idx, model, &service, y + ROW_H)?;
             }
         } else if let Some(service) =
             service.filter(|_| model.state == ManagerAccountState::WaitingBrowser)
@@ -1439,6 +1779,25 @@ unsafe fn paint_row(
         let text = text.as_str();
         let text_w = measure_ui_text(page.dwrite(), text, 12.0, 400).ceil() + 1.0;
         let text_left = right - text_w;
+        // 有第二行時名稱往上移，兩行一起置中
+        let name_mid = if model.detail.is_some() {
+            mid - 8.5
+        } else {
+            mid
+        };
+        // 服務的第二行是一句說明，要用整列的寬度：狀態與名稱同一行
+        let wide = model.detail.is_some() && matches!(model.row, AccountRow::Service(_));
+        let name_left = left + ICON + 10.0;
+        // 視窗很窄、名稱會被截斷時：狀態改寫在第二行，說明省略（列上的按鈕說的是同一件事）
+        let stacked = wide
+            && model.offer.is_some()
+            && name_left + measure_ui_text(page.dwrite(), &model.name, 13.0, 500).ceil()
+                > text_left - 24.0;
+        let (text_left, status_mid) = match (stacked, wide) {
+            (true, _) => (name_left + 13.0, mid + 9.0),
+            (false, true) => (text_left, name_mid),
+            (false, false) => (text_left, mid),
+        };
         draw_ui_text(
             page.ctx,
             page.dwrite(),
@@ -1447,9 +1806,9 @@ unsafe fn paint_row(
             400,
             D2D_RECT_F {
                 left: text_left,
-                top: mid - 9.0,
+                top: status_mid - 9.0,
                 right,
-                bottom: mid + 9.0,
+                bottom: status_mid + 9.0,
             },
             colors.text_secondary,
             0,
@@ -1457,7 +1816,7 @@ unsafe fn paint_row(
         let dot = D2D1_ELLIPSE {
             point: Vector2 {
                 X: text_left - 10.0,
-                Y: mid,
+                Y: status_mid,
             },
             radiusX: 3.5,
             radiusY: 3.5,
@@ -1466,19 +1825,13 @@ unsafe fn paint_row(
             &raw const dot,
             &solid(page.ctx, state_color(model.state, colors))?,
         );
-        // 有第二行時名稱往上移，兩行一起置中
-        let name_mid = if model.detail.is_some() {
-            mid - 8.5
-        } else {
-            mid
-        };
         let name = D2D_RECT_F {
-            left: left + ICON + 10.0,
+            left: name_left,
             top: name_mid - 9.0,
-            right: text_left - 24.0,
+            right: if stacked { right } else { text_left - 24.0 },
             bottom: name_mid + 9.0,
         };
-        if let Some(detail) = &model.detail {
+        if let Some(detail) = model.detail.as_ref().filter(|_| !stacked) {
             draw_ui_text(
                 page.ctx,
                 page.dwrite(),
@@ -1488,6 +1841,7 @@ unsafe fn paint_row(
                 D2D_RECT_F {
                     top: mid + 1.0,
                     bottom: mid + 17.0,
+                    right: if wide { right } else { name.right },
                     ..name
                 },
                 colors.text_secondary,
@@ -1512,6 +1866,107 @@ unsafe fn paint_row(
             live: true,
         });
     }
+    Ok(())
+}
+
+/// 「重新開啟登入頁」。
+const REOPEN_LABEL: &str = "重新開啟登入頁";
+
+/// 等待瀏覽器的列下半部：左邊說明、右邊按鈕。
+struct WaitLayout {
+    text_left: f32,
+    text_right: f32,
+    height: f32,
+}
+
+/// 等待列的按鈕，由右到左。
+fn wait_buttons(model: &RowModel, service: &str) -> Vec<(AccountHit, &'static str)> {
+    let id = || service.to_string();
+    let mut out = vec![
+        (AccountHit::Cancel(id()), "取消"),
+        (AccountHit::Reopen(id()), REOPEN_LABEL),
+    ];
+    if model.code.is_some() {
+        out.push((AccountHit::CopyCode(id()), "複製"));
+    }
+    out
+}
+
+impl WaitLayout {
+    fn new(page: &PageCtx<'_>, model: &RowModel) -> Self {
+        let right = page.x1 - CARD_PAD;
+        let buttons: f32 = wait_buttons(model, "")
+            .iter()
+            .map(|(_, label)| button_width(page.dwrite(), label) + 8.0)
+            .sum();
+        let text_left = page.x0 + CARD_PAD + ICON + 10.0;
+        let text_right = right - buttons - 8.0;
+        let width = (text_right - text_left).max(80.0);
+        // 以最長的說明決定高度，換成別的說明時不會變
+        let lines = ManagerSignInWait::ALL
+            .iter()
+            .map(|wait| measure_paragraph_lines(page.dwrite(), wait.hint(), 12.0, width))
+            .max()
+            .unwrap_or(1);
+        #[allow(clippy::cast_precision_loss)]
+        let text_h = lines as f32 * CAPTION_LINE_H;
+        Self {
+            text_left,
+            text_right,
+            height: text_h.max(CONTROL_H) + 10.0,
+        }
+    }
+}
+
+unsafe fn paint_wait(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    w_idx: usize,
+    model: &RowModel,
+    service: &str,
+    y: f32,
+) -> Result<(), RenderError> {
+    let Some(wait) = model.wait else {
+        return Ok(());
+    };
+    let layout = WaitLayout::new(page, model);
+    let rect = D2D_RECT_F {
+        left: layout.text_left,
+        top: y,
+        right: layout.text_right,
+        bottom: y + layout.height,
+    };
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        draw_ui_paragraph_top(
+            page.ctx,
+            page.dwrite(),
+            wait.hint(),
+            12.0,
+            rect,
+            if wait == ManagerSignInWait::Fresh {
+                page.colors.text_secondary
+            } else {
+                page.colors.text_primary
+            },
+        )?;
+        let mut right = page.x1 - CARD_PAD;
+        for (hit, label) in wait_buttons(model, service) {
+            let id = HitId::Account(w_idx, hit);
+            let hovered = ui.hovered.as_ref() == Some(&id);
+            let rect =
+                page.button_right(right, y, CONTROL_H, label, ButtonKind::Normal, hovered)?;
+            ui.hits.push(HitZone { id, rect });
+            right = rect.left - 8.0;
+        }
+    }
+    ui.info_zones.push(a11y::InfoZone {
+        key: format!("w{w_idx}:account:{service}:wait"),
+        name: wait.hint().to_string(),
+        help: String::new(),
+        rect: to_focus(rect),
+        live: true,
+    });
     Ok(())
 }
 
@@ -1869,9 +2324,13 @@ pub(super) unsafe fn paint_confirm_sheet(
         * super::measure_wrapped_lines(dwrite, &confirm.title, 15.0, 600, text_w).clamp(1, 2)
             as f32;
     // 登入說明是一行一點的條列；登出與移除是一段話
-    let bullets = !matches!(confirm.kind, ConfirmKind::Remove(_));
+    let bullets = matches!(confirm.kind, ConfirmKind::SignIn(_) | ConfirmKind::About(_));
     let indent = if bullets { BULLET_INDENT } else { 0.0 };
-    let gap = if bullets { BULLET_GAP } else { 0.0 };
+    let gap = match confirm.kind {
+        ConfirmKind::Remove(_) => 0.0,
+        ConfirmKind::Uninstall => 8.0,
+        ConfirmKind::SignIn(_) | ConfirmKind::About(_) => BULLET_GAP,
+    };
     let mut body_h = -gap;
     let points: Vec<(&str, f32, f32)> = confirm
         .body
@@ -1947,7 +2406,7 @@ pub(super) unsafe fn paint_confirm_sheet(
         let btn_top = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
         let mut right = geom.text_r;
         let accept_kind = match confirm.kind {
-            ConfirmKind::Remove(_) => ButtonKind::Destructive,
+            ConfirmKind::Remove(_) | ConfirmKind::Uninstall => ButtonKind::Destructive,
             ConfirmKind::SignIn(_) | ConfirmKind::About(_) => ButtonKind::Normal,
         };
         let accept = confirm.button.map(|label| (true, label, accept_kind));
@@ -1994,6 +2453,8 @@ pub(super) fn hit_key(w_idx: usize, hit: &AccountHit) -> String {
         AccountHit::Add => "add".to_string(),
         AccountHit::SignIn(id) => format!("{id}:signin"),
         AccountHit::Cancel(id) => format!("{id}:cancel"),
+        AccountHit::Reopen(id) => format!("{id}:reopen"),
+        AccountHit::UseLocal(id) => format!("{id}:use-local"),
         AccountHit::CopyCode(id) => format!("{id}:copy"),
         AccountHit::FeedField => "feed:field".to_string(),
         AccountHit::FeedAdd => "feed:add".to_string(),
@@ -2027,7 +2488,7 @@ pub(super) fn describe(
             let model = models.iter().find(|m| m.row == *row)?;
             Some((
                 format!("{}：更多動作", model.name),
-                state_text(model.state).to_string(),
+                model.status_text(),
                 true,
             ))
         }
@@ -2037,6 +2498,23 @@ pub(super) fn describe(
                 .service(id)?
                 .name;
             button(format!("取消登入 {name}"), "")
+        }
+        AccountHit::Reopen(id) => {
+            let name = account_services::group_for(&entry?.manifest)?
+                .service(id)?
+                .name;
+            button(format!("{REOPEN_LABEL} {name}"), "再開啟一次瀏覽器")
+        }
+        AccountHit::UseLocal(id) => {
+            let name = account_services::group_for(&entry?.manifest)?
+                .service(id)?
+                .name;
+            let local = &ui.accounts.view.local;
+            let program = &local.iter().find(|l| l.service == *id)?.program;
+            button(
+                format!("{name}：改用 {program}"),
+                &format!("改從這台電腦上的 {program} 讀取用量，保留登入"),
+            )
         }
         AccountHit::SignIn(id) => {
             let name = account_services::group_for(&entry?.manifest)?
@@ -2087,6 +2565,10 @@ pub struct ManagerPreviewAccounts {
     pub notice: Option<String>,
     /// 顯示「關於這個登入」
     pub about: Option<String>,
+    /// 顯示解除安裝這個小工具的確認工作表
+    pub uninstall: bool,
+    /// 確認工作表：會一併刪除的帳號內容
+    pub uninstall_facts: UninstallFacts,
 }
 
 /// 預覽：套用帳號狀態與開啟中的步驟或工作表。
@@ -2095,6 +2577,9 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
     let Some(w_idx) = tab.checked_sub(MANAGER_FIRST_WIDGET_TAB) else {
         return;
     };
+    if preview.uninstall {
+        ui.ask_uninstall(w_idx, &preview.uninstall_facts);
+    }
     let Some(entry) = ui.widgets.get(w_idx).cloned() else {
         return;
     };

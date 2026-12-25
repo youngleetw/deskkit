@@ -3,12 +3,16 @@
 #![deny(unsafe_code)]
 
 pub mod call_budget;
+mod call_clock;
 pub mod component_host;
 pub mod isolation;
 pub mod link_policy;
 pub mod notify_sink;
 pub mod widget_log;
 
+#[cfg(test)]
+#[cfg(feature = "jit")]
+mod real_package_tests;
 #[cfg(test)]
 #[cfg(feature = "jit")]
 mod sandbox_limit_tests;
@@ -20,11 +24,12 @@ use deskkit_common::UiNode;
 use thiserror::Error;
 
 pub use call_budget::{RenderOutputStats, render_output_stats};
+pub use call_clock::ThreadCpuClock;
 #[cfg(feature = "jit")]
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
-    ComponentFrameContext, HostActionRequest, QueuedHostAction, SandboxedComponentWidget,
-    WasmComponentHost, add_host_clock_step_ms, set_host_next_utc_change,
+    ComponentFrameContext, HostActionRequest, PreviewLoader, QueuedHostAction,
+    SandboxedComponentWidget, WasmComponentHost, add_host_clock_step_ms, set_host_next_utc_change,
     set_host_utc_offset_minutes,
 };
 use isolation::{
@@ -55,11 +60,12 @@ pub struct SandboxLimits {
     /// 預設 10 ticks：約 0.9–1.0 秒後中止
     pub max_epoch_ticks: u64,
     /// 高頻回呼（`on-render`、`on-telemetry`、`on-wakeup`、`on-suspend`、`on-resume`）的牆鐘期限（tick）。
-    /// 預設 2 ticks：約 0.1–0.2 秒後中止
+    /// 預設 2 ticks：約 0.1–0.2 秒後中止。知道執行緒的處理器時間時，期限到了但用掉的還不到
+    /// [`Self::frequent_slow_fault_us`]（低頻為 [`Self::occasional_slow_fault_us`]）會再延長，最久約 1 秒
     pub frequent_epoch_ticks: u64,
     /// 單次呼叫軟性警告閾值 (微秒)：超過只寫警告日誌
     pub render_warn_us: u64,
-    /// 高頻回呼成功但耗時超過此值 (微秒) 記為一次「慢呼叫」故障（計入熔斷視窗），預設 50 ms
+    /// 高頻回呼成功但用掉的處理器時間（讀不到時為經過的時間）超過此值 (微秒) 記為一次「慢呼叫」故障（計入熔斷視窗），預設 50 ms
     pub frequent_slow_fault_us: u64,
     /// 低頻回呼成功但耗時超過此值 (微秒) 記為一次「慢呼叫」故障，預設 500 ms
     pub occasional_slow_fault_us: u64,
@@ -113,6 +119,9 @@ pub enum RuntimeError {
     /// 小工具已進入熔斷保護狀態
     #[error("widget circuit breaker tripped: {0}")]
     CircuitOpen(String),
+    /// 電腦太忙，小工具還沒用完自己的處理器時間就等太久而中止；不算小工具的故障
+    #[error("widget call given up: {0}")]
+    Stalled(String),
     /// WASM 編譯、實例化或呼叫失敗
     #[error("wasm execution failed: {0}")]
     WasmEngine(String),
@@ -305,6 +314,11 @@ impl WidgetCircuitBreaker {
         {
             self.open_count = 0;
         }
+    }
+
+    /// 探測沒有結果（電腦太忙，不是小工具的錯）：維持原狀態，下一次呼叫再探測。
+    pub(crate) const fn release_probe(&mut self) {
+        self.probe_pending = false;
     }
 
     /// [`Self::record_success_at`] 的現在時間版本。

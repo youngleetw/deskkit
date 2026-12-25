@@ -213,15 +213,17 @@ pub fn photos(widget: &ActiveWidget, outgoing: bool) -> Option<Arc<PhotoSet>> {
 
 /// 小工具庫、設定頁與離屏預覽：節點裡有照片時用示意圖片，不使用者的照片。
 pub fn sample_photos(nodes: &[FlatUiNode]) -> Option<Arc<PhotoSet>> {
-    nodes
-        .iter()
-        .any(|node| match &node.kind {
-            FlatNodeKind::Image { asset_id, .. } => {
-                PhotoAsset::parse(asset_id).is_some_and(|asset| !asset.probe)
-            }
-            _ => false,
-        })
-        .then(|| sample_set(0))
+    shows_photos(nodes).then(|| sample_set(0))
+}
+
+/// 節點裡有要顯示的照片。
+pub fn shows_photos(nodes: &[FlatUiNode]) -> bool {
+    nodes.iter().any(|node| match &node.kind {
+        FlatNodeKind::Image { asset_id, .. } => {
+            PhotoAsset::parse(asset_id).is_some_and(|asset| !asset.probe)
+        }
+        _ => false,
+    })
 }
 
 /// 卡片上有只在滑鼠移入時出現的按鈕。

@@ -453,6 +453,8 @@ pub(super) fn poll_settings_requests(
     crate::accounts::apply_cleared(widgets);
     // 卡片上的登入要先說明，或要新增帳號：開啟那張卡片的設定頁
     page = crate::accounts::requested_page().or(page);
+    // 裝置電量卡片：有裝置等著開啟讀取
+    page = crate::device_options::requested_page().or(page);
     // 使用者點了通知時顯示那個小工具（或在管理中心開啟它）
     for (key, action) in notifier.take_clicks() {
         page = crate::notifications::handle_click(widgets, persisted, hidden_all, &key, action)

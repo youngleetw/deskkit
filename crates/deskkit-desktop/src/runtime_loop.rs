@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{FILETIME, LPARAM, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
-    GetGuiResources, GetProcessHandleCount, GetProcessTimes,
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread,
+    GetCurrentThreadId, GetGuiResources, GetProcessHandleCount, GetProcessTimes, GetThreadTimes,
 };
 use windows::Win32::System::WindowsProgramming::{
     QueryProcessCycleTime, SYSTEM_PROCESS_INFORMATION,
@@ -27,6 +27,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT,
 };
+
+/// 目前執行緒到現在為止用掉的處理器時間（使用者＋核心；精度約 16 ms）。讀不到時為 `None`。
+#[must_use]
+pub fn thread_cpu_time() -> Option<std::time::Duration> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `GetCurrentThread` 回傳不必關閉的虛擬代碼；四個指標都指向這個函式裡的有效變數。
+    unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    }
+    .ok()?;
+    let ticks = filetime_to_u64(kernel).saturating_add(filetime_to_u64(user));
+    Some(std::time::Duration::from_micros(ticks / 10))
+}
 
 /// 背景工作完成時喚醒 UI 執行緒的執行緒訊息（`WM_APP + 0x104`；只讓等待提早結束，不帶資料）。
 pub(crate) const WM_APP_WAKE: u32 = WM_APP + 0x104;
@@ -406,6 +428,21 @@ pub fn pump_pending_messages(expected_custom_msg: u32, received_custom: &mut boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_cpu_time_counts_work_but_not_waiting() {
+        let before = thread_cpu_time().expect("cpu time");
+        let used = || thread_cpu_time().expect("cpu time").saturating_sub(before);
+        thread::sleep(std::time::Duration::from_millis(200));
+        let waited = used();
+        assert!(waited < std::time::Duration::from_millis(50), "{waited:?}");
+        let mut n = 0u64;
+        let started = std::time::Instant::now();
+        while used() < std::time::Duration::from_millis(60) {
+            n = std::hint::black_box(n.wrapping_add(1));
+            assert!(started.elapsed().as_secs() < 30, "{n}");
+        }
+    }
 
     #[test]
     fn perf_sample_reads_the_current_process() {

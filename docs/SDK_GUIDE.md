@@ -35,7 +35,9 @@
 hello-widget/
 ├── Cargo.toml        # crate-type = ["rlib", "cdylib"]，feature wasm-component
 ├── manifest.toml     # 套件資訊、權限、設定項目
-└── src/lib.rs        # 實作 Widget，最後一行 export_widget!
+├── README.md         # 給使用者看的說明
+├── LICENSE           # 預設 Apache-2.0
+└── src/lib.rs        # 實作 Widget 與測試，export_widget! 匯出
 ```
 
 ```toml
@@ -48,7 +50,7 @@ default = []
 wasm-component = ["deskkit-sdk/wasm-component"]
 
 [dependencies]
-deskkit-sdk = { path = "C:/src/deskkit/crates/deskkit-sdk" }
+deskkit-sdk = { git = "https://github.com/youngleetw/deskkit", tag = "sdk-0.6.0" }
 ```
 
 `wasm-component` feature 由 `wgt build` 自動開啟；沒開的時候 `export_widget!` 是空巨集，所以 `cargo test` 可以直接在本機跑。
@@ -446,7 +448,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
 | `calendar.open` | `calendar/open?https://…` | 點擊 | 用瀏覽器開啟行程的網頁；只接受這個小工具收到的行程所附的 `https` 連結 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
-| `devices.refresh` | `devices/refresh` | 點擊 | 立即重新讀取電池與已連接裝置的電量；下一批遙測就是結果 |
+| `devices.refresh` | `devices/refresh`、`devices/settings` | 點擊 | 立即重新讀取電池與已連接裝置的電量（下一批遙測就是結果）；開啟這個小工具自己的設定頁 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
@@ -631,6 +633,11 @@ card_only = false                     # true 時只在卡片上使用（例如�
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
 drag_end = false                      # 與 drag 一起使用，true 時放開才生效（見下方說明）
 visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只在設定符合時才有意義，見下方說明
+
+[preview.all]                         # 選填：預覽圖（`wgt preview`、社群倉庫）使用的設定，套用到全部樣式；
+city = "臺北"                         # 鍵必須是上面宣告過的 [[config]]。不影響使用者的預設值
+[preview.trend]                       # 只套用到這一種樣式，優先於 all。名稱是樣式選項的 value；
+city = "東京"                         # 有 mode 時是「<mode>-<樣式>」，沒有樣式選項時是 default
 ```
 
 `wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
@@ -838,10 +845,11 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 | :--- | :--- | :--- |
 | 記憶體 | 8 MiB | 該次呼叫失敗 |
 | 單次呼叫的運算量 | 200 萬步（fuel） | 該次呼叫中止 |
-| 單次呼叫的時間：`on_render`、`on_telemetry`、`on_wakeup`、`on_suspend`／`on_resume` | 約 100–200 ms（牆鐘保底，時鐘每 100 ms 一跳、2 跳） | 該次呼叫中止 |
-| 單次呼叫的時間：`on_init`、`on_config_changed`、`on_action` | 約 1 秒（10 跳） | 該次呼叫中止 |
-| 成功但太慢的呼叫：`on_render` 等常態呼叫 | 50 ms | 回傳結果照用，但記一次失敗 |
-| 成功但太慢的呼叫：`on_init` 等偶發呼叫 | 500 ms | 回傳結果照用，但記一次失敗 |
+| 單次呼叫的時間：`on_render`、`on_telemetry`、`on_wakeup`、`on_suspend`／`on_resume` | 約 100–200 ms（時鐘每 100 ms 一跳、2 跳）；到時自己用掉的處理器時間還不到 50 ms 就延長，最久約 1 秒 | 該次呼叫中止；因延長到底而中止的不算失敗 |
+| 單次呼叫的時間：`on_init`、`on_config_changed`、`on_action` | 約 1 秒（10 跳）；到時處理器時間還不到 500 ms 就延長，最久約 1.8 秒 | 同上 |
+| 在回呼裡睡眠（`std::thread::sleep` 等） | 不允許 | 該次呼叫中止；要在之後醒來請用 `host_request_wakeup` |
+| 成功但太慢的呼叫：`on_render` 等常態呼叫 | 50 ms 處理器時間 | 回傳結果照用，但記一次失敗 |
+| 成功但太慢的呼叫：`on_init` 等偶發呼叫 | 500 ms 處理器時間 | 回傳結果照用，但記一次失敗 |
 | `on_render` 回傳的節點數 | 512 | 整次輸出作廢並記一次失敗（不會截斷） |
 | `on_render` 回傳的文字總量 | 64 KiB | 同上 |
 | `on_render` 單一字串（文字、圖示、顏色） | 4 KiB | 同上 |
@@ -905,7 +913,10 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # �
 
 | 指令 | 說明 |
 | :--- | :--- |
-| `wgt new <目錄> <widget-id> <顯示名稱> [--sdk <DeskKit 原始碼目錄>]` | 建立專案。省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄、`wgt.exe` 的上層目錄 |
+| `wgt new <目錄> <widget-id> <顯示名稱> [--template value\|list\|clock]` | 以範本建立專案。SDK 預設取自公開儲存庫的標籤；`--sdk <原始碼目錄>`（或環境變數 `DESKKIT_SDK_DIR`）改用本機原始碼，`--sdk-git`、`--sdk-tag` 指定其他來源 |
+| `wgt check [專案目錄] [--store] [--skip-tests] [--out <目錄>] [--app <deskkit-app.exe>]` | 清單、建置、大小、沙盒、排版、預覽圖與測試。`--store` 加上社群倉庫的規則；`--official` 只給官方小工具使用（允許保留的 ID 前綴） |
+| `wgt preview [專案目錄] [--out <目錄>] [--app <deskkit-app.exe>]` | 每個樣式 × 尺寸 × 深淺色各一張 PNG 與 `overview.html`；預設放在 `dist\previews` |
+| `wgt describe [專案目錄]` | 以 JSON 印出清單的內容（社群倉庫的索引產生器使用） |
 | `wgt build [專案目錄] [--install] [--force]` | 編譯、預編譯並輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`；`--install` 順便安裝；`--force` 允許裝回較舊的版本 |
 | `wgt verify <manifest.toml>` | 檢查 Manifest 與版本相容性 |
 | `wgt install <套件資料夾> [--force] [--yes] [--packages-root <目錄>] [--expect-manifest-sha256 <hex>] [--expect-wasm-sha256 <hex>]` | 從 `widget.wasm` 在本機預編譯，安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`；給了 `--expect-*` 時，檔案雜湊不符就中止。`com.deskkit.` 開頭的 ID 一律拒絕。顯示權限說明後需輸入 `y` 同意；非互動環境（腳本、CI）需加 `--yes`，或同時給兩個 `--expect-*`，否則不安裝也不寫入任何檔案 |
@@ -947,6 +958,6 @@ DeskKit 更新後若載入失敗，重新安裝或用新版的 `wgt` 重新 `bui
 - **多語系**：介面文字與 Manifest 標籤目前只有一種語言。
 - **Rust 以外的語言**：介面本身是標準的 WASM Component（WIT），理論上任何能產生 Component 的語言都可以，
   但目前只有 Rust SDK，其他語言沒有範本也沒有測試過。
-- **簽章與市集**：套件沒有數位簽章，也沒有集中的下載來源。
+- **簽章與市集**：套件沒有數位簽章，也沒有集中的下載來源。社群倉庫的設計見 [WIDGET_STORE_DESIGN.md](./WIDGET_STORE_DESIGN.md)，還沒有上線。
 
 這些項目的規劃見 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。

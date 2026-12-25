@@ -1,0 +1,37 @@
+[widget]
+id = "io.github.deskkit-widgets.year"
+name = "年度進度"
+version = "1.0.0"
+min_host_version = "0.11.0"
+wit_version = "0.6.0"
+sizes = ["short_2x1", "small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "今年過了多少，還剩幾天"
+author = "DeskKit Widgets"
+accent_color = "#BF5AF2"
+category = "time"
+
+[permissions]
+telemetry = []
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+type = "choice"
+default = "ring"
+presentation = "tiles"
+
+[[config.options]]
+value = "ring"
+label = "圓環"
+
+# 橫條放不下圓環，兩種樣式在那個尺寸看起來相同
+[[config.options]]
+value = "bar"
+label = "長條"
+same_at = ["short_2x1"]

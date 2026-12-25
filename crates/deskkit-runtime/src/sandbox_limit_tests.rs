@@ -74,6 +74,177 @@ fn a_rebuilt_widget_gets_the_recent_telemetry_back() {
     }
 }
 
+/// 沒有用到處理器時間（執行緒一直在等）。
+#[allow(clippy::unnecessary_wraps)] // 型別須與 `ThreadCpuClock` 相同
+fn waiting() -> Option<Duration> {
+    Some(Duration::ZERO)
+}
+
+/// 每次讀取都比前一次多用 200 ms 處理器時間。
+#[allow(clippy::unnecessary_wraps)] // 型別須與 `ThreadCpuClock` 相同
+fn working() -> Option<Duration> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static USED_MS: AtomicU64 = AtomicU64::new(0);
+    Some(Duration::from_millis(
+        USED_MS.fetch_add(200, Ordering::Relaxed),
+    ))
+}
+
+fn spawn_with_clock(
+    limits: SandboxLimits,
+    clock: crate::ThreadCpuClock,
+) -> (WasmComponentHost, SandboxedComponentWidget) {
+    let host = WasmComponentHost::new(limits).expect("host");
+    host.set_thread_cpu_clock(clock);
+    let mut widget = host
+        .instantiate_component(manifest(), LIMITS_WAT.as_bytes())
+        .expect("fixture");
+    widget.on_init("").expect("init");
+    (host, widget)
+}
+
+/// 期限到了但小工具幾乎沒用到處理器時間：讓它做完，不重建也不算故障。
+#[test]
+fn a_call_held_up_by_a_busy_pc_finishes_and_is_not_a_fault() {
+    let (_host, mut widget) = spawn_with_clock(SandboxLimits::default(), waiting);
+    for _ in 0..20 {
+        widget.hold_next_call(true);
+        widget.on_render(render_ctx()).expect("finishes");
+    }
+    assert_eq!(widget.rebuild_count(), 0);
+    assert_eq!(widget.circuit_breaker().last_error(), None);
+
+    // 只看牆鐘時，同樣的延遲會中止呼叫；三次就暫停執行
+    let (_host, mut widget) = spawn(SandboxLimits::default());
+    for _ in 0..3 {
+        widget.hold_next_call(true);
+        widget.on_render(render_ctx()).expect_err("aborted");
+        widget.advance_clock(Duration::from_secs(10));
+    }
+    assert_eq!(widget.circuit_state(), CircuitState::Open);
+}
+
+/// 實際日誌裡一張「系統監測」卡片所屬套件一小時內的延遲（距第一次的秒數）：最後一次之後，
+/// 卡片十五分鐘沒有再執行。只看牆鐘時會重現這個結果；算處理器時間就不會。
+#[test]
+fn an_hour_of_scattered_delays_no_longer_pauses_a_widget() {
+    const AT: [u64; 11] = [0, 62, 64, 207, 212, 598, 606, 1364, 3115, 3370, 3401];
+    let play = |mut widget: SandboxedComponentWidget| {
+        let mut last = 0;
+        for at in AT {
+            widget.advance_clock(Duration::from_secs(at - last));
+            last = at;
+            widget.hold_next_call(true);
+            let _ = widget.on_render(render_ctx());
+            // 下一拍照常更新
+            widget.advance_clock(Duration::from_millis(1));
+            let _ = widget.on_wakeup(WAKE_OK);
+        }
+        widget.advance_clock(Duration::from_secs(15 * 60));
+        widget
+    };
+    let (_host, widget) = spawn(SandboxLimits::default());
+    let mut widget = play(widget);
+    assert!(matches!(
+        widget.on_render(render_ctx()),
+        Err(RuntimeError::CircuitOpen(_))
+    ));
+    let (_host, widget) = spawn_with_clock(SandboxLimits::default(), waiting);
+    let mut widget = play(widget);
+    widget.on_render(render_ctx()).expect("still running");
+    assert_eq!(widget.rebuild_count(), 0);
+}
+
+/// 用掉的處理器時間超過預算：照舊中止並算故障。
+#[test]
+fn a_call_that_burns_cpu_time_is_still_a_fault() {
+    let (_host, mut widget) = spawn_with_clock(SandboxLimits::default(), working);
+    widget.hold_next_call(true);
+    let err = widget.on_render(render_ctx()).expect_err("aborted");
+    assert!(
+        matches!(&err, RuntimeError::ResourceLimitExceeded(msg) if msg.contains("epoch")),
+        "{err}"
+    );
+    assert_eq!(
+        widget.circuit_breaker().faults_in_window_at(Instant::now()),
+        1
+    );
+}
+
+/// 一直跑、處理器時間又怎麼看都沒增加：約 1 秒後仍會中止，不會停住 UI；不算故障，資料也留著。
+#[test]
+fn a_call_that_never_ends_is_given_up_within_about_a_second() {
+    let limits = SandboxLimits {
+        max_fuel_per_call: u64::MAX,
+        ..SandboxLimits::default()
+    };
+    let (_host, mut widget) = spawn_with_clock(limits, waiting);
+    widget
+        .on_telemetry(&deskkit_common::MaskedTelemetryBatch::default())
+        .expect("telemetry");
+    let started = Instant::now();
+    let err = widget.on_wakeup(WAKE_SPIN).expect_err("given up");
+    assert!(matches!(err, RuntimeError::Stalled(_)), "{err}");
+    let took = started.elapsed();
+    assert!(
+        took > Duration::from_millis(700) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+    assert_eq!(
+        widget.circuit_breaker().faults_in_window_at(Instant::now()),
+        0
+    );
+    assert!(widget.on_wakeup(WAKE_HAS_TELEMETRY).expect("rebuilt").0);
+    assert_eq!(widget.rebuild_count(), 1);
+}
+
+/// 睡眠不用處理器時間，也沒有檢查點能中止它：直接拒絕。
+#[test]
+fn a_widget_cannot_sleep_on_the_ui_thread() {
+    let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+    let sleeper = LIMITS_WAT
+        .replace('\r', "")
+        .replacen(
+            "(component\n  (core module $m\n",
+            "(component
+  (import \"wasi:io/poll@0.2.0\" (instance $poll
+    (export \"pollable\" (type $p (sub resource)))
+    (export \"[method]pollable.block\" (func (param \"self\" (borrow $p))))))
+  (alias export $poll \"pollable\" (type $pollable))
+  (import \"wasi:clocks/monotonic-clock@0.2.0\" (instance $clock
+    (alias outer 1 $pollable (type $q0))
+    (export \"pollable\" (type $q (eq $q0)))
+    (export \"subscribe-duration\" (func (param \"when\" u64) (result (own $q))))))
+  (core func $sleep (canon lower (func $clock \"subscribe-duration\")))
+  (core func $block (canon lower (func $poll \"[method]pollable.block\")))
+  (core instance $wasi (export \"sleep\" (func $sleep)) (export \"block\" (func $block)))
+  (core module $m
+    (import \"wasi\" \"sleep\" (func $sleep (param i64) (result i32)))
+    (import \"wasi\" \"block\" (func $block (param i32)))
+",
+            1,
+        )
+        .replacen(
+            "(core instance $i (instantiate $m))",
+            "(core instance $i (instantiate $m (with \"wasi\" (instance $wasi))))",
+            1,
+        )
+        .replacen(
+            "(if (i64.eq (local.get $t) (i64.const 4))\n        (then unreachable))",
+            "(if (i64.eq (local.get $t) (i64.const 4))
+        (then (call $block (call $sleep (i64.const 3000000000)))))",
+            1,
+        );
+    let mut widget = host
+        .instantiate_component(manifest(), sleeper.as_bytes())
+        .expect("sleeper");
+    widget.on_init("").expect("init");
+    let started = Instant::now();
+    let err = widget.on_wakeup(WAKE_TRAP).expect_err("refused");
+    assert!(err.to_string().contains("may not sleep"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 #[test]
 fn infinite_loop_is_aborted_by_fuel() {
     let (_host, mut widget) = spawn(SandboxLimits::default());
@@ -515,6 +686,62 @@ fn ephemeral_instances_share_the_cache_but_never_add_to_it_or_touch_disk() {
         Err(RuntimeError::UntrustedArtifact(_))
     ));
     drop((hit, resident));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn previews_prepared_in_the_background_need_no_file_and_keep_every_trust_check() {
+    let root = temp_data_root("prepared");
+    std::fs::create_dir_all(&root).expect("dir");
+    let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+    let id = "com.example.hostapi";
+    let msha = sha256_hex(b"manifest");
+    let cwasm = host
+        .precompile_component(host_api_wat().as_bytes())
+        .expect("precompile");
+    let path = root.join("widget.cwasm");
+    std::fs::write(&path, &cwasm).expect("write");
+    let prepare = |loader: crate::PreviewLoader| {
+        let (msha, path) = (msha.clone(), path.clone());
+        std::thread::spawn(move || loader.prepare(id, &msha, &path))
+            .join()
+            .expect("thread")
+    };
+
+    // 不受信任的檔案在背景一樣拒絕
+    assert!(matches!(
+        prepare(host.preview_loader()),
+        Err(RuntimeError::UntrustedArtifact(_))
+    ));
+    assert!(!host.preview_is_prepared(id, &msha));
+
+    host.trust_artifact(id, &sha256_hex(&cwasm), &msha);
+    prepare(host.preview_loader()).expect("prepare");
+    assert!(host.preview_is_prepared(id, &msha));
+    let no_file = || Err(RuntimeError::WasmEngine("no file".into()));
+    host.instantiate_precompiled_ephemeral(host_api_manifest(), &msha, no_file)
+        .expect("備好之後不必讀檔")
+        .on_init("")
+        .expect("init");
+    assert_eq!(host.cached_component_count(id), 0, "不佔桌面共用的快取");
+
+    // 信任被撤銷後，記憶體裡備好的也不能用
+    host.set_trusted_artifacts(deskkit_common::trust::TrustedArtifacts::new());
+    assert!(matches!(
+        host.instantiate_precompiled_ephemeral(host_api_manifest(), &msha, || Ok(cwasm.clone())),
+        Err(RuntimeError::UntrustedArtifact(_))
+    ));
+    host.trust_artifact(id, &sha256_hex(&cwasm), &msha);
+
+    // 釋放、移除之前就開始的背景載入，結果直接丟棄
+    let late = host.preview_loader();
+    host.release_preview_components();
+    prepare(late).expect("prepare");
+    assert!(!host.preview_is_prepared(id, &msha));
+    let late = host.preview_loader();
+    host.evict_widget(id);
+    prepare(late).expect("prepare");
+    assert!(!host.preview_is_prepared(id, &msha));
     let _ = std::fs::remove_dir_all(&root);
 }
 

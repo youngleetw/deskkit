@@ -1,0 +1,25 @@
+[package]
+name = "widget-year"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+wasm-component = ["deskkit-sdk/wasm-component"]
+
+[dependencies]
+deskkit-sdk = { git = "https://github.com/youngleetw/deskkit", tag = "sdk-0.6.0" }
+
+# 獨立專案：不屬於任何上層工作區
+[workspace]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

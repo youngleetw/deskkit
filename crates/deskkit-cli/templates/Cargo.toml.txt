@@ -1,0 +1,17 @@
+[package]
+name = "{{CRATE}}"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+wasm-component = ["deskkit-sdk/wasm-component"]
+
+[dependencies]
+deskkit-sdk = {{SDK}}
+{{WORKSPACE}}

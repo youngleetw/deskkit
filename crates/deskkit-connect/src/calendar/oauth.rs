@@ -557,7 +557,7 @@ fn cached_token(widget_id: &str, provider: Provider, client: &ClientConfig) -> O
         .map(|entry| entry.access_token.clone())
 }
 
-fn clear_cached_token(widget_id: &str, provider: Provider) {
+pub(crate) fn clear_cached_token(widget_id: &str, provider: Provider) {
     TOKEN_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

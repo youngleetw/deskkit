@@ -7,6 +7,8 @@
 //!   第一筆可信的讀數送達前回覆「處理中」，管理中心維持骨架或上一張圖；換外觀時若先前已有可信的讀數
 //!   （[`ChannelLeases::trusts`]），先用它們立刻重畫，新的讀數由每秒更新另外取得。
 //! - **本機狀態**（[`LocalProbe`]）：音訊裝置與 AI 用量的快取在背景執行緒讀取，UI 執行緒只讀結果。
+//! - **背景準備**（[`Preparer`]）：套件程式碼、清楚的桌布與相簿示意圖片在背景執行緒備好；載入沙盒、取得內容、排版與繪製分成
+//!   幾次做，中間讓出畫格。
 //! - **走勢歷史**：開啟期間保留最近 [`HISTORY_LEN`] 筆真實批次，新載入的沙盒重播這些批次；只有一筆讀數時
 //!   小工具自己畫成水平線，不補造數值。
 //! - **沙盒**：每個「套件＋模式」一個暫時性沙盒（KV 只在記憶體、不能發通知），最多 [`MAX_LIVE_SANDBOXES`]
@@ -43,7 +45,8 @@ use deskkit_telemetry::{SECOND_SAMPLE_MS, TelemetryChannel, TelemetryWorker};
 
 use crate::ActiveWidget;
 use crate::sample_previews::{self, REAL_GRACE_MS, Readings, Sample};
-use crate::thumbnails::{Backdrop, RenderFailure, rasterize};
+use crate::thumb_prepare::Preparer;
+use crate::thumbnails::{Backdrop, RenderFailure, packet_of, rasterize};
 
 /// 同時保留的沙盒實例上限（每個「套件＋模式」一個）。官方套件共 22 種「套件＋模式」：全部看得見時也不會
 /// 為了更新而重新載入；只載入捲到附近的卡片，閒置 [`SANDBOX_IDLE_MS`] 就釋放。記憶體見 `--bench-thumbnails`。
@@ -68,9 +71,14 @@ const DEVICE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_DEVICE_REBUILDS: u32 = 3;
 /// 預先準備另一個主題的卡片投影：每隔這麼久最多準備一種尺寸。
 const WARM_INTERVAL_MS: u64 = 900;
+/// 可以分次做時，一步超過這麼久就先讓出畫格，下一次才做下一步。
+const STEP: Duration = Duration::from_millis(2);
 /// 小工具不在桌面上時，毛玻璃取用桌布的這個位置（螢幕實體像素）。
 const DEFAULT_ORIGIN_PX: (i32, i32) = (96, 96);
 
+const ALBUM_ID: &str = "com.deskkit.album";
+/// 示意的專輯封面與相簿用同一組圖片
+const MEDIA_ID: &str = "com.deskkit.media";
 pub const AI_USAGE_ID: &str = "com.deskkit.ai-usage";
 const WEATHER_ID: &str = "com.deskkit.weather";
 const STOCKS_ID: &str = "com.deskkit.stocks";
@@ -815,6 +823,15 @@ struct LiveInstance {
     rendered: HashMap<WidgetSize, Rendered>,
     last_used_ms: u64,
     content: Content,
+    /// 這個尺寸做到哪一步就讓出了；同一步不會讓出第二次
+    paused_at: Option<(WidgetSize, Step)>,
+}
+
+/// 可以分次做的預覽，讓出畫格之前完成的一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Content,
+    Layout,
 }
 
 impl LiveInstance {
@@ -842,6 +859,7 @@ impl LiveInstance {
             epoch: 0,
             rendered: HashMap::new(),
             last_used_ms: 0,
+            paused_at: None,
             content: if sample {
                 Content::Sample(None)
             } else {
@@ -935,6 +953,13 @@ impl LiveInstance {
             .on_config_changed(&serialize_config_kv(&self.config));
     }
 
+    /// `req` 尺寸的節點不必重跑 `on_render`。
+    fn is_current(&self, req: &ManagerThumbnailRequest) -> bool {
+        self.rendered
+            .get(&req.size)
+            .is_some_and(|r| r.theme == req.theme && r.epoch == self.epoch)
+    }
+
     /// 取得 `req` 尺寸的節點與版次；內容與背景都沒變時版次不變。
     fn nodes_for(
         &mut self,
@@ -943,11 +968,7 @@ impl LiveInstance {
         now_ms: u64,
         revisions: &mut u64,
     ) -> Result<(&[FlatUiNode], u64), String> {
-        let current = self
-            .rendered
-            .get(&req.size)
-            .is_some_and(|r| r.theme == req.theme && r.epoch == self.epoch);
-        let fresh = if current {
+        let fresh = if self.is_current(req) {
             None
         } else {
             let (width_dip, height_dip) = req.size.dip_dimensions();
@@ -1072,6 +1093,7 @@ pub struct ThumbnailHost {
     /// 背景執行緒最近一次讀到的本機狀態
     local: LocalState,
     probe: LocalProbe,
+    prepare: Preparer,
     /// 只用來讀取各套件的預設設定（不存在的資料夾：一律使用預設值）
     defaults_dir: PathBuf,
     revisions: u64,
@@ -1106,6 +1128,7 @@ impl ThumbnailHost {
                 ..LocalState::default()
             },
             probe: LocalProbe::spawn(move |query| read_local(&data_dir, query)),
+            prepare: Preparer::spawn(),
             defaults_dir: std::env::temp_dir().join("deskkit-thumbnail-defaults"),
             revisions: 0,
             warmed: HashSet::new(),
@@ -1159,6 +1182,13 @@ impl ThumbnailHost {
         self.leases.expire(now_ms);
         self.live
             .retain(|i| now_ms.abs_diff(i.last_used_ms) < SANDBOX_IDLE_MS);
+        if !self
+            .live
+            .iter()
+            .any(|i| i.package == ALBUM_ID || i.package == MEDIA_ID)
+        {
+            self.prepare.release_photos();
+        }
     }
 
     /// 下一次 [`Self::release_idle`] 有東西可釋放的時間。
@@ -1180,7 +1210,7 @@ impl ThumbnailHost {
         wallpaper: Option<&WallpaperBlurCache>,
         req: &mut ManagerThumbnailRequest,
     ) {
-        let Some(pkg) = registry.get(&req.widget_id) else {
+        let Some(pkg) = registry.get_or_available(&req.widget_id) else {
             req.result = Some(Err(ui_copy::THUMB_PACKAGE_MISSING.to_string()));
             return;
         };
@@ -1320,6 +1350,17 @@ impl ThumbnailHost {
             !channels.is_empty(),
             now_ms,
         ) && req.allow_sample;
+        if req.may_defer {
+            let code = self.prepare.code_ready(wasm_host, pkg);
+            // 提早開始解碼：等得到內容時多半已經好了
+            let packet = packet_of(req, &[], &backdrop);
+            self.prepare
+                .wallpaper_ready(&mut self.offscreen, gpu, &packet, wallpaper);
+            if !code {
+                req.preparing = true;
+                return Ok(());
+            }
+        }
         let loaded = self.stats.sandbox_loads;
         let Some(index) = self.instance_index(wasm_host, pkg, (mode, sample), now_ms, req)? else {
             req.unchanged = true;
@@ -1345,10 +1386,45 @@ impl ThumbnailHost {
             instance.advance(pkg, &config, readings, now_ms);
             now_ms
         };
+        let fresh = !instance.is_current(req);
+        let paused = instance
+            .paused_at
+            .filter(|(size, _)| *size == req.size)
+            .map(|(_, step)| step);
         let (nodes, revision) = instance
             .nodes_for(req, backdrop.signature(), at_ms, &mut self.revisions)
             .map_err(RenderFailure::Message)?;
-        self.stats.longest_content = self.stats.longest_content.max(began.elapsed());
+        let took = began.elapsed();
+        self.stats.longest_content = self.stats.longest_content.max(took);
+        if req.may_defer {
+            let pictures = crate::album_host::shows_photos(nodes)
+                || crate::media_host::shows_sample_cover(nodes);
+            if pictures && !self.prepare.photos_ready() {
+                req.preparing = true;
+                return Ok(());
+            }
+            if fresh && paused.is_none() && took > STEP {
+                instance.paused_at = Some((req.size, Step::Content));
+                req.deferred = true;
+                return Ok(());
+            }
+            let packet = packet_of(req, nodes, &backdrop);
+            if !self
+                .prepare
+                .wallpaper_ready(&mut self.offscreen, gpu, &packet, wallpaper)
+            {
+                req.preparing = true;
+                return Ok(());
+            }
+            let began = Instant::now();
+            // 失敗時由繪製回報原因
+            let laid_out = self.offscreen.lay_out(gpu, &packet).is_ok();
+            if laid_out && paused != Some(Step::Layout) && began.elapsed() > STEP {
+                instance.paused_at = Some((req.size, Step::Layout));
+                req.deferred = true;
+                return Ok(());
+            }
+        }
         // 卡片投影的模糊依尺寸與深淺各做一次：趁每秒更新先備好另一個主題，切換主題時才不必等
         if let Some(other) = opposite_theme(req).filter(|_| {
             req.known_revision.is_some()
@@ -1373,6 +1449,7 @@ impl ThumbnailHost {
         let took = began.elapsed();
         self.stats.raster_time += took;
         self.stats.longest_raster = self.stats.longest_raster.max(took);
+        instance.paused_at = None;
         thumb.revision = revision;
         thumb.sample = sample;
         self.device_rebuilds = 0;
