@@ -331,13 +331,21 @@ impl<'a> Face<'a> {
         remote
     }
 
-    /// 世界時鐘的城市：依清單的順序，本地也在內。
+    /// 世界時鐘的城市：本地的在最前面，其餘依清單的順序；清單裡沒有本地的城市時不補上。
     fn world_cities(&self, count: usize) -> Vec<&'static City> {
         let mut cities = match &self.clock.cities {
             Some(chosen) => chosen.clone(),
             None if count <= ORIGINAL_COMPACT.len() => cities_by_id(ORIGINAL_COMPACT),
             None => cities_by_id(ORIGINAL_ORDER),
         };
+        let here = |c: &&City| city_offset_at(c, self.env.now_ms) == self.env.offset_minutes;
+        let local = cities
+            .iter()
+            .position(|c| c.label == self.local_label)
+            .or_else(|| cities.iter().position(here));
+        if let Some(index) = local {
+            cities[..=index].rotate_right(1);
+        }
         cities.truncate(count);
         cities
     }
@@ -1490,7 +1498,7 @@ mod tests {
         assert_eq!(names(WidgetSize::XLarge6x4, "world_clock").len(), 9);
     }
 
-    /// 使用者排的順序就是卡片的順序，前面的城市先放上小卡片。
+    /// 本地在最前面，其餘照使用者排的順序，前面的城市先放上小卡片。只放得下兩座時不列本地。
     #[test]
     fn chosen_cities_fill_every_size_in_the_chosen_order() {
         let list = "seoul,vancouver,singapore,taipei,london,mumbai,auckland,oslo,chicago,rome";
@@ -1505,10 +1513,13 @@ mod tests {
                 .filter(|t| cities::all().any(|c| c.label == t))
                 .collect::<Vec<_>>()
         };
-        let order: Vec<&str> = list.split(',').map(|id| city(id).label).collect();
+        let mut order: Vec<&str> = list.split(',').map(|id| city(id).label).collect();
+        for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+            assert_eq!(shown(size, "world_clock"), order[..2], "{size:?}");
+        }
+        order.retain(|name| *name != "台北");
+        order.insert(0, "台北");
         for (size, count) in [
-            (WidgetSize::Narrow1x2, 2),
-            (WidgetSize::Short2x1, 2),
             (WidgetSize::Small2x2, 3),
             (WidgetSize::Medium4x2, 3),
             (WidgetSize::Tall2x4, 6),

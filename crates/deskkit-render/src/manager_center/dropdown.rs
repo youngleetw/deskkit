@@ -56,6 +56,8 @@ const MIN_W: f32 = 120.0;
 const MAX_W: f32 = 340.0;
 /// 選單最高的高度（DIP）：11 個半項目，露出的半個項目表示下面還有。
 const MAX_H: f32 = PAD_Y * 2.0 + ITEM_H * 11.5;
+/// 需要捲動的長選單：下方至少有這個高度就留在控制項下方。
+const LONG_BELOW_H: f32 = PAD_Y * 2.0 + ITEM_H * 6.0;
 /// 控制項上下都放不下時，選單至少保留的高度（DIP；寧可蓋住控制項也要看得到幾個項目）。
 const MIN_VISIBLE_H: f32 = PAD_Y * 2.0 + ITEM_H * 3.0;
 /// 輸入文字找項目時，超過這段時間沒有按鍵就重新開始。
@@ -459,7 +461,13 @@ impl MenuPopover {
 
     /// 依錨點與視窗大小決定位置，並處理待捲動的反白項目。
     fn arrange(&mut self, anchor: FocusRect, content_w: f32, window: FocusRect) {
-        let desired_h = (self.content_height() + PAD_Y * 2.0).min(MAX_H);
+        let content_h = self.content_height() + PAD_Y * 2.0;
+        let mut desired_h = content_h.min(MAX_H);
+        // 本來就要捲動的長選單：下方還夠看幾項就留在控制項下方，不翻到上方
+        let below = window.bottom - WINDOW_MARGIN - (anchor.bottom + GAP);
+        if content_h > MAX_H && below >= LONG_BELOW_H {
+            desired_h = desired_h.min(below);
+        }
         self.rect = Some(place_menu(anchor, (content_w, desired_h), window));
         let view = self.view_height();
         if let Some((top, h)) = self.highlighted.and_then(|i| self.row_span(i)) {
@@ -1113,6 +1121,29 @@ mod tests {
                 assert!(r.height() >= size.1.min(MIN_VISIBLE_H) - 0.01, "{r:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_long_menu_stays_under_its_button() {
+        let ids: Vec<String> = (0..60).map(|i| i.to_string()).collect();
+        let entries = ids.iter().map(|id| MenuEntry::Item(MenuItem::new(id, id)));
+        let mut m = MenuPopover::new(
+            MenuOwner::ListAdd(0, "cities".to_string()),
+            HitId::CloseButton,
+            "新增城市",
+            MenuKind::Commands,
+            entries.collect(),
+        );
+        m.arrange(FocusRect::new(600.0, 340.0, 700.0, 364.0), 160.0, WINDOW);
+        let r = m.rect.expect("rect");
+        assert_eq!(r.top, 368.0);
+        assert!(
+            r.bottom <= WINDOW.bottom && r.height() >= LONG_BELOW_H,
+            "{r:?}"
+        );
+        // 下方連六項都放不下：翻到上方
+        m.arrange(FocusRect::new(600.0, 500.0, 700.0, 524.0), 160.0, WINDOW);
+        assert!(m.rect.is_some_and(|r| r.bottom <= 500.0));
     }
 
     #[test]

@@ -50,11 +50,23 @@ fn words_under_bell(size: f32, y: [f32; 3], caption: &str) -> Vec<(f32, UiNode)>
     ]
 }
 
-/// 小尺寸沒有這個畫面。
+/// 1×2 與 2×1 沒有這個畫面。
 #[must_use]
 pub fn render(v: &View<'_>, size: WidgetSize) -> Option<Vec<UiNode>> {
     let add = |x: f32| key_at(x, 0.0, 28.0, add_key(v.book, 28.0));
     match size {
+        // 放不下建議：只留「＋」，沒有作用的鍵不出現
+        WidgetSize::Small2x2 => Some(vec![
+            band(28.0, vec![cell(0.0, 5.0, 96.0, title("鬧鐘")), add(100.0)]),
+            band(
+                100.0,
+                vec![cells(
+                    0.0,
+                    128.0,
+                    words_under_bell(26.0, [6.0, 46.0, 68.0], "按 ＋ 新增"),
+                )],
+            ),
+        ]),
         WidgetSize::Medium4x2 => Some(vec![
             band(
                 98.0,

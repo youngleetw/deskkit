@@ -1,7 +1,8 @@
 //! 清單設定（`presentation = "list"`）：只列出已有的項目，右上角一個「＋ 新增」。
 //!
 //! - 可開啟的項目（`link`）一項一列：圖示、名稱、灰色的目標，右側「⋯」可編輯、上移、下移、移除。
-//! - 標籤與代號（`tag`、`symbol`）排成一排膠囊：「×」移除，點膠囊本身可以前後移動。
+//! - 標籤與代號（`tag`、`symbol`）排成一排膠囊：「×」移除；點膠囊選中它，標題列「＋ 新增」
+//!   左邊的「‹」「›」就能前後移動，連按時按鍵不會跑掉。
 //! - 城市（`city`）同樣排成膠囊，但「＋ 新增」打開的是城市選單，不必打字。
 //! - 新增與編輯都在清單裡就地輸入；規則與存檔格式見 [`deskkit_common::config_list`]。
 //!
@@ -48,6 +49,9 @@ const CHIP_X_W: f32 = 26.0;
 const FIELD_H: f32 = 38.0;
 const FIELD_BOX_H: f32 = 30.0;
 const FIELD_LABEL_W: f32 = 48.0;
+/// 「‹」「›」按鍵的寬度與間距。
+const MOVE_W: f32 = 28.0;
+const MOVE_GAP: f32 = 6.0;
 /// 清單主體與卡片下緣的距離。
 const BODY_PAD: f32 = 12.0;
 
@@ -99,8 +103,10 @@ impl ListInput {
 pub enum ListHit {
     /// 「＋ 新增」
     Add,
-    /// 第 n 項的選單（列尾的「⋯」，或膠囊本身）
+    /// 第 n 項：列尾的「⋯」開啟選單，膠囊則是選中它
     More(usize),
+    /// 把選中的膠囊往前（`false`）或往後（`true`）移一格
+    Move(bool),
     /// 第 n 個膠囊的「×」
     Remove(usize),
     /// 輸入欄
@@ -113,6 +119,14 @@ pub enum ListHit {
     Save,
     /// 「取消」
     Cancel,
+}
+
+/// 選中的膠囊。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ListPick {
+    instance_key: String,
+    field: String,
+    index: usize,
 }
 
 /// 進行中的新增或編輯。
@@ -208,6 +222,14 @@ fn edit_of<'a>(ui: &'a ManagerUiState, w_idx: usize, key: &str) -> Option<&'a Li
         .filter(|e| e.instance_key == entry.instance_key && e.field == key)
 }
 
+/// 這個欄位選中了第幾個膠囊（共 `count` 個；只有一個時不能移動）。
+fn picked(ui: &ManagerUiState, w_idx: usize, key: &str, count: usize) -> Option<usize> {
+    let entry = ui.widgets.get(w_idx)?;
+    let pick = ui.list_pick.as_ref()?;
+    let here = pick.instance_key == entry.instance_key && pick.field == key;
+    (here && count > 1 && pick.index < count).then_some(pick.index)
+}
+
 /// 進行中的輸入是否已不在頁面上（欄位的條件不再成立，或小工具不見了）。
 pub(super) fn edit_hidden(ui: &ManagerUiState) -> bool {
     ui.list_edit.as_ref().is_none_or(|edit| {
@@ -282,33 +304,26 @@ fn build_city_menu(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<MenuP
     ))
 }
 
-/// 一項的選單。
+/// 一列（可開啟的項目）的選單。
 fn build_menu(ui: &ManagerUiState, w_idx: usize, key: &str, index: usize) -> Option<MenuPopover> {
     let (kind, items) = items_of(ui, w_idx, key)?;
     let (name, _, _) = item_text(kind, items.get(index)?);
-    let link = kind == ListItemKind::Link;
-    let mut entries = Vec::new();
-    if link {
-        entries.push(MenuEntry::Item(MenuItem::new("edit", "編輯…")));
-    }
-    let (back, forward) = if link {
-        ("上移", "下移")
-    } else {
-        ("往前移", "往後移")
-    };
-    entries.push(MenuEntry::Item(MenuItem {
-        disabled: index == 0,
-        ..MenuItem::new("up", back)
-    }));
-    entries.push(MenuEntry::Item(MenuItem {
-        disabled: index + 1 >= items.len(),
-        ..MenuItem::new("down", forward)
-    }));
-    entries.push(MenuEntry::Separator);
-    entries.push(MenuEntry::Item(MenuItem {
-        destructive: true,
-        ..MenuItem::new("remove", "移除")
-    }));
+    let entries = vec![
+        MenuEntry::Item(MenuItem::new("edit", "編輯…")),
+        MenuEntry::Item(MenuItem {
+            disabled: index == 0,
+            ..MenuItem::new("up", "上移")
+        }),
+        MenuEntry::Item(MenuItem {
+            disabled: index + 1 >= items.len(),
+            ..MenuItem::new("down", "下移")
+        }),
+        MenuEntry::Separator,
+        MenuEntry::Item(MenuItem {
+            destructive: true,
+            ..MenuItem::new("remove", "移除")
+        }),
+    ];
     Some(MenuPopover::new(
         MenuOwner::ListItem(w_idx, key.to_string(), index),
         HitId::List(w_idx, key.to_string(), ListHit::More(index)),
@@ -338,6 +353,27 @@ impl WindowRuntime<'_, '_> {
                 }
             }
             ListHit::Add => self.open_list_form(hwnd, w_idx, key, None),
+            ListHit::More(index) if !is_link_list(&self.ui, w_idx, key) => {
+                self.ui.close_menu();
+                toggle_pick(&mut self.ui, w_idx, key, *index);
+            }
+            ListHit::Move(forward) => {
+                let count = items_of(&self.ui, w_idx, key).map_or(0, |(_, items)| items.len());
+                let Some(index) = picked(&self.ui, w_idx, key, count) else {
+                    return false;
+                };
+                let action = if *forward { "down" } else { "up" };
+                if !self.edit_list(hwnd, (w_idx, key, index), action) {
+                    return false;
+                }
+                let index = if *forward { index + 1 } else { index - 1 };
+                if let Some(pick) = self.ui.list_pick.as_mut() {
+                    pick.index = index;
+                }
+                // 焦點留在按下的那個鍵，可以連按
+                self.focus_list(w_idx, key, hit.clone());
+                return true;
+            }
             ListHit::More(index) => {
                 // 再按一次同一個控制項：關閉
                 if !self.ui.close_menu() {
@@ -434,6 +470,7 @@ impl WindowRuntime<'_, '_> {
                 ListHit::More(index + 1)
             }
             "remove" => {
+                self.ui.list_pick = None;
                 items.remove(index);
                 match items.len() {
                     0 => ListHit::Add,
@@ -634,13 +671,13 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// Esc：收起輸入欄位；沒有開啟時回傳 `false`。
+    /// Esc：收起輸入欄位，或取消選中的膠囊；都沒有時回傳 `false`。
     pub(super) fn escape_list(&mut self, hwnd: HWND) -> bool {
-        let open = self.ui.list_edit.is_some();
-        if open {
+        if self.ui.list_edit.is_some() {
             self.close_list_form(hwnd);
+            return true;
         }
-        open
+        self.ui.list_pick.take().is_some()
     }
 
     /// 檔案或資料夾選擇器關閉後：填入選到的路徑，回到目標欄。
@@ -653,6 +690,27 @@ impl WindowRuntime<'_, '_> {
         }
         self.open_list_input(hwnd, ListInput::Text);
     }
+}
+
+fn is_link_list(ui: &ManagerUiState, w_idx: usize, key: &str) -> bool {
+    items_of(ui, w_idx, key).is_none_or(|(kind, _)| kind == ListItemKind::Link)
+}
+
+/// 選中第 `index` 個膠囊；已經選中時取消。
+fn toggle_pick(ui: &mut ManagerUiState, w_idx: usize, key: &str, index: usize) {
+    let Some(entry) = ui.widgets.get(w_idx) else {
+        return;
+    };
+    let pick = ListPick {
+        instance_key: entry.instance_key.clone(),
+        field: key.to_string(),
+        index,
+    };
+    ui.list_pick = if ui.list_pick.as_ref() == Some(&pick) {
+        None
+    } else {
+        Some(pick)
+    };
 }
 
 /// 移除之後提供與其他移除相同的浮動「復原」。
@@ -805,12 +863,19 @@ pub(super) fn layout(
         parts.push(Part::Empty(y));
         y += 24.0 + BODY_PAD;
     }
+    // 膠囊可以移動時一律留出「‹」「›」的位置，選中時版面不變
+    let moves = spec.item != ListItemKind::Link && items.len() > 1;
+    let moves_w = if moves {
+        MOVE_W * 2.0 + MOVE_GAP * 2.0
+    } else {
+        0.0
+    };
     let action_w = if edit.is_some() {
         0.0
     } else if items.len() >= spec.max_items {
-        measure_ui_text(page.dwrite(), ui_copy::LIST_FULL, 12.0, 400) + 2.0
+        measure_ui_text(page.dwrite(), ui_copy::LIST_FULL, 12.0, 400) + 2.0 + moves_w
     } else {
-        button_width(page.dwrite(), ui_copy::LIST_ADD)
+        button_width(page.dwrite(), ui_copy::LIST_ADD) + moves_w
     };
     Some(ListLayout {
         parts,
@@ -893,6 +958,11 @@ pub(super) unsafe fn paint(
             )?;
             ui.hits.push(HitZone { id, rect });
         }
+        if let Some(index) = picked(ui, w_idx, &field.key, items.len()).filter(|_| edit.is_none()) {
+            let x = right - layout.action_w;
+            let y = head.0 + (head.1 - CONTROL_H) * 0.5;
+            paint_moves(page, ui, (w_idx, &field.key), (index, items.len()), (x, y))?;
+        }
         let top = head.0 + head.1;
         for part in &layout.parts {
             match part {
@@ -946,6 +1016,60 @@ pub(super) unsafe fn paint(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// 「‹」「›」：把選中的膠囊往前、往後移一格；到底時變淡。
+unsafe fn paint_moves(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    (w_idx, key): (usize, &str),
+    (index, count): (usize, usize),
+    (x, y): (f32, f32),
+) -> Result<(), RenderError> {
+    let colors = page.colors;
+    for (forward, icon, works) in [
+        (false, "chevron_left", index > 0),
+        (true, "chevron_right", index + 1 < count),
+    ] {
+        let left = if forward { x + MOVE_W + MOVE_GAP } else { x };
+        let rect = D2D_RECT_F {
+            left,
+            top: y,
+            right: left + MOVE_W,
+            bottom: y + CONTROL_H,
+        };
+        let id = HitId::List(w_idx, key.to_string(), ListHit::Move(forward));
+        let hovered = works && ui.hovered.as_ref() == Some(&id);
+        let (cx, cy) = (left + MOVE_W * 0.5, y + CONTROL_H * 0.5);
+        let ink = if works {
+            colors.text_primary
+        } else {
+            colors.disabled_text
+        };
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
+            paint_plate(page, rect, dropdown::BUTTON_RADIUS, hovered)?;
+            let _ = draw_vector_icon_on(
+                page.ctx,
+                page.gpu,
+                page.stroke,
+                icon,
+                D2D_RECT_F {
+                    left: cx - 6.0,
+                    top: cy - 6.0,
+                    right: cx + 6.0,
+                    bottom: cy + 6.0,
+                },
+                ink,
+                IconSurface {
+                    high_contrast: colors.high_contrast,
+                    light_surface: matches!(ui.theme, ThemeMode::Light),
+                },
+            );
+        }
+        ui.hits.push(HitZone { id, rect });
     }
     Ok(())
 }
@@ -1154,7 +1278,8 @@ unsafe fn paint_chip(
     let radius = CHIP_H * 0.5;
     let body = HitId::List(w_idx, key.to_string(), ListHit::More(index));
     let remove = HitId::List(w_idx, key.to_string(), ListHit::Remove(index));
-    let open = ui.menu.as_ref().is_some_and(|m| m.anchor == body);
+    let count = items_of(ui, w_idx, key).map_or(0, |(_, items)| items.len());
+    let chosen = picked(ui, w_idx, key, count) == Some(index);
     let failed = config_list::stored_item_error(kind, item).is_some();
     let cross = D2D_RECT_F {
         left: rect.right - CHIP_X_W,
@@ -1166,8 +1291,11 @@ unsafe fn paint_chip(
             page,
             rect,
             radius,
-            open || ui.hovered.as_ref() == Some(&body),
+            chosen || ui.hovered.as_ref() == Some(&body),
         )?;
+        if chosen {
+            stroke_inset_rounded(page.ctx, rect, radius, colors.accent_ui, 1.5)?;
+        }
         draw_ui_text(
             page.ctx,
             page.dwrite(),
@@ -1442,6 +1570,7 @@ pub(super) fn hit_key(w_idx: usize, key: &str, hit: &ListHit) -> String {
     let part = match hit {
         ListHit::Add => "add".to_string(),
         ListHit::More(i) => format!("more{i}"),
+        ListHit::Move(forward) => if *forward { "next" } else { "prev" }.to_string(),
         ListHit::Remove(i) => format!("remove{i}"),
         ListHit::Input(ListInput::Name) => "name".to_string(),
         ListHit::Input(ListInput::Text) => "text".to_string(),
@@ -1477,9 +1606,16 @@ pub(super) fn describe(
             let (name, detail, _) = item(*i)?;
             Some(if kind == ListItemKind::Link {
                 (format!("{name}：更多動作"), detail, true)
+            } else if picked(ui, w_idx, key, items.len()) == Some(*i) {
+                (name, "已選中，可以前後移動".to_string(), false)
             } else {
-                (name, detail, true)
+                (name, detail, false)
             })
+        }
+        ListHit::Move(forward) => {
+            let name = item(picked(ui, w_idx, key, items.len())?)?.0;
+            let way = if *forward { "往後移" } else { "往前移" };
+            button(format!("{way} {name}"), "")
         }
         ListHit::Remove(i) => button(format!("移除 {}", item(*i)?.0), ""),
         ListHit::Input(input) => {
@@ -1515,7 +1651,7 @@ pub enum ManagerPreviewList {
     Add(String, String),
     /// 編輯第 n 項
     Edit(usize),
-    /// 開啟第 n 項的選單
+    /// 開啟第 n 項的選單；膠囊則是選中第 n 個
     Menu(usize),
     /// 剛移除第 n 項，畫面下方可以復原
     Removed(usize),
@@ -1560,7 +1696,12 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewLis
         ManagerPreviewList::Add(..) if is_city_list(ui, w_idx, &key) => return,
         ManagerPreviewList::Add(..) => None,
         ManagerPreviewList::Edit(i) => Some(*i),
-        ManagerPreviewList::Menu(_) => return,
+        ManagerPreviewList::Menu(i) => {
+            if !is_link_list(ui, w_idx, &key) {
+                toggle_pick(ui, w_idx, &key, *i);
+            }
+            return;
+        }
         ManagerPreviewList::Removed(i) => {
             remove_for_preview(ui, w_idx, &key, *i);
             return;
@@ -1587,7 +1728,9 @@ pub(super) fn open_preview_menu(ui: &mut ManagerUiState, preview: &ManagerPrevie
         return;
     };
     let menu = match preview {
-        ManagerPreviewList::Menu(index) => build_menu(ui, w_idx, &key, *index),
+        ManagerPreviewList::Menu(index) if is_link_list(ui, w_idx, &key) => {
+            build_menu(ui, w_idx, &key, *index)
+        }
         ManagerPreviewList::Add(..) if is_city_list(ui, w_idx, &key) => {
             build_city_menu(ui, w_idx, &key)
         }
@@ -1817,6 +1960,45 @@ mod tests {
                 assert_eq!(controls(&rt.ui).len(), 24);
             },
         );
+    }
+
+    #[test]
+    fn a_chosen_chip_moves_with_keys_that_stay_put() {
+        let hwnd = HWND::default();
+        let ui = page(
+            "widget-time",
+            &[("mode", "clock"), ("cities", "taipei,oslo,seoul")],
+        );
+        run(ui, |rt| {
+            let gpu = SharedGpuDevice::new_warp().expect("WARP");
+            let spot = |rt: &mut WindowRuntime<'_, '_>, forward: bool| {
+                paint_offscreen(&gpu, &mut rt.ui);
+                let id = HitId::List(0, "cities".to_string(), ListHit::Move(forward));
+                rt.ui.hits.iter().find(|z| z.id == id).map(|z| z.rect)
+            };
+            assert!(spot(rt, true).is_none(), "沒有選中時不出現");
+            rt.handle_list_click(hwnd, 0, "cities", &ListHit::More(0));
+            let before = spot(rt, true).expect("next");
+            for (list, moved) in [
+                ("oslo,taipei,seoul", true),
+                ("oslo,seoul,taipei", true),
+                ("oslo,seoul,taipei", false),
+            ] {
+                assert_eq!(
+                    rt.handle_list_click(hwnd, 0, "cities", &ListHit::Move(true)),
+                    moved
+                );
+                assert_eq!(value(rt, "cities"), list);
+                assert_eq!(spot(rt, true).map(|r| r.left), Some(before.left));
+            }
+            assert!(rt.handle_list_click(hwnd, 0, "cities", &ListHit::Move(false)));
+            assert_eq!(value(rt, "cities"), "oslo,taipei,seoul");
+            // 再點一次取消；Esc 也可以
+            rt.handle_list_click(hwnd, 0, "cities", &ListHit::More(1));
+            assert!(spot(rt, false).is_none());
+            rt.handle_list_click(hwnd, 0, "cities", &ListHit::More(1));
+            assert!(rt.escape_list(hwnd) && rt.ui.list_pick.is_none());
+        });
     }
 
     #[test]

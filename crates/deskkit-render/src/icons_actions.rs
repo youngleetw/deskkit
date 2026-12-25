@@ -38,6 +38,7 @@ pub fn is_action_icon(name: &str) -> bool {
             | "eye_off"
             | "appearance"
             | "more"
+            | "pencil"
             | "activity"
             | "link"
             | "folder"
@@ -320,6 +321,15 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 for x in [-0.56, 0.0, 0.56] {
                     pen.dot(x, 0.0, 0.15);
                 }
+            }
+            "pencil" => {
+                // 斜放的筆身、筆尖與尾端的橫線
+                pen.line(-0.70, 0.70, -0.60, 0.26);
+                pen.line(-0.70, 0.70, -0.26, 0.60);
+                pen.line(-0.60, 0.26, 0.36, -0.70);
+                pen.line(-0.26, 0.60, 0.70, -0.36);
+                pen.line(0.36, -0.70, 0.70, -0.36);
+                pen.line(0.12, -0.46, 0.46, -0.12);
             }
             "activity" => {
                 pen.line(-0.86, 0.10, -0.42, 0.10);

@@ -210,7 +210,7 @@ picture = "digits"
 [[config]]
 key = "cities"
 label = "城市"
-description = "依照這裡的順序放上卡片；小卡片只放得下前面兩三座。點城市可以前後移動"
+description = "本地的城市排第一，其餘照這裡的順序；小卡片只放得下前面兩三座。點一座城市，再按 ‹ › 移動"
 type = "text"
 default = "taipei,tokyo,san_francisco,singapore,london,new_york,sydney,paris,dubai,new_delhi,chicago,honolulu"
 presentation = "list"

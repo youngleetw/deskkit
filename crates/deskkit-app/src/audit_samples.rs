@@ -1398,6 +1398,8 @@ fn alarm() -> Vec<AuditSample> {
         sample("all-off", SEVEN_ALARMS.replace(";1;", ";0;")),
         scene("missed", "missed=2"),
         scene("in-game", "game=2"),
+        scene("asleep", "asleep=2"),
+        twelve(scene("asleep-12h", "asleep=4")),
         twelve(scene("in-game-12h", "game=2")),
         scene("snoozed", "snooze=2"),
         scene("unanswered", "unanswered=2"),
