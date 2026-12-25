@@ -279,6 +279,10 @@ fn wrong_tokens_and_silent_addresses_are_not_added() {
     let b = bench("refuse");
     let add = |token: Token| {
         let _ = b.engine.edit(Edit::Dismiss);
+        // 上一次的失敗收起之後才算這一次的結果
+        wait("收起", || {
+            !matches!(b.engine.manage().task, TaskState::Failed(_))
+        });
         let _ = b.engine.edit(Edit::Add {
             addr: lamp.addr,
             token,

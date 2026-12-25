@@ -25,6 +25,7 @@ use crate::builtin;
 use crate::client::{Client, Error};
 use crate::controls::{Target, parse_key};
 use crate::discovery::{self, Found, Lan};
+use crate::miot::Prop;
 use crate::packet::Token;
 use crate::runner::{Op, Runner, Text, now_ms};
 use crate::spec;
@@ -708,9 +709,10 @@ impl Core {
             };
             if !spawn("deskkit-home-io", job) {
                 self.rebuild(&id);
+                let again = now + self.setup.pace.after_error;
                 if let Some(slot) = self.slot(&id) {
                     slot.error = "電腦目前太忙，請再試一次".to_string();
-                    slot.due = now + self.setup.pace.after_error;
+                    slot.due = again;
                 }
                 self.answer = true;
             }

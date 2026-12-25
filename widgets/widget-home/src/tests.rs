@@ -637,13 +637,16 @@ fn the_real_host_state_can_be_read_and_answered() {
     let shown = texts(&w, WidgetSize::Large4x4);
     assert!(shown.iter().any(|t| t.contains("60%")), "{shown:?}");
     assert!(w.on_action("choice_1_1"));
+    assert!(!w.on_action("run_2"), "上一個操作還沒有結果");
+    assert_eq!(
+        take_open_uri_calls(),
+        [format!("deskkit-action://home/set?id={id}&key=2.5&value=3")]
+    );
+    let mut w = widget("device", &wire);
     assert!(w.on_action("run_2"));
     assert_eq!(
         take_open_uri_calls(),
-        [
-            format!("deskkit-action://home/set?id={id}&key=2.5&value=3"),
-            format!("deskkit-action://home/run?id={id}&key=a2.1"),
-        ]
+        [format!("deskkit-action://home/run?id={id}&key=a2.1")]
     );
 }
 

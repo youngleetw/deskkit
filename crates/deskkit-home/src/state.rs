@@ -34,6 +34,7 @@ pub enum Link {
 
 /// 一台裝置。
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // 互不相關的狀態
 pub struct DeviceView {
     /// 本機編號
     pub id: String,

@@ -27,6 +27,10 @@ network_http = []
 filesystem = "none"
 host_actions = ["home.control"]
 
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 60000
+
 [[config]]
 key = "home_hidden"
 label = "不顯示的裝置"
@@ -94,6 +98,8 @@ struct Host {
     hidden: Vec<String>,
     view: ManagerHomeView,
     revision: u64,
+    /// 每次詢問時已看過的版本；外層 `None` 表示沒有人在看
+    #[allow(clippy::option_option)]
     asked: Vec<Option<Option<u64>>>,
 }
 
@@ -170,7 +176,7 @@ fn adding_waits_for_the_answer_and_keeps_the_token_private() {
         type_into(rt, 0, "192.168.1.30");
         // Token 還沒填：跳過去，不送出
         rt.submit_home_step(w());
-        assert!(host.borrow().commands.is_empty());
+        assert_eq!(host.borrow().commands, []);
         let edit = rt.ui.inline_edit.as_ref().expect("token field");
         assert!(edit.sensitive && step_field(edit) == Some(1));
         type_into(rt, 1, TOKEN);

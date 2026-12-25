@@ -45,7 +45,7 @@ fn service(iid: u32, name: &str, props: &[P]) -> Service {
                 },
                 range: match limits {
                     F::Range(r) => Some(r.to_vec()),
-                    _ => None,
+                    F::None => None,
                 },
                 list: None,
             })

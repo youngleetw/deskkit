@@ -176,6 +176,7 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 處理一個按鍵；有處理時回傳 `true`。
+    #[allow(clippy::too_many_lines)]
     pub(super) fn handle_nav_key(&mut self, hwnd: HWND, key: NavKey, repeat: bool) -> bool {
         if self.handle_menu_key(hwnd, key, repeat) {
             return true;

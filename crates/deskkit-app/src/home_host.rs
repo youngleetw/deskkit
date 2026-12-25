@@ -248,9 +248,7 @@ pub fn manager_closed() {
 
 /// 「單一裝置」可以選擇的裝置；引擎沒有執行時為 `None`。
 pub fn options() -> Option<HostOptionList> {
-    HOST.with_borrow(|host| {
-        Some(device_options(&host.engine.as_ref()?.snapshot()))
-    })
+    HOST.with_borrow(|host| Some(device_options(&host.engine.as_ref()?.snapshot())))
 }
 
 fn device_options(snapshot: &Snapshot) -> HostOptionList {

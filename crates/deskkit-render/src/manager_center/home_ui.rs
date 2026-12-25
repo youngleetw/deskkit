@@ -1317,6 +1317,7 @@ unsafe fn paint_group(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe fn paint_row(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
