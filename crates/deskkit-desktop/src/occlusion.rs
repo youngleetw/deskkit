@@ -9,12 +9,14 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    SPI_GETSCREENSAVERRUNNING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 use crate::grid::RectI32;
 
@@ -37,6 +39,8 @@ pub enum PauseReason {
     FullscreenGame,
     /// 偵測到全螢幕簡報或全螢幕影片播放
     PresentationOrBusy,
+    /// 螢幕保護程式執行中（只由 [`query_desktop_pause_state`] 回報）
+    ScreenSaver,
 }
 
 impl PauseReason {
@@ -58,16 +62,46 @@ pub fn monitor_id_for_window(hwnd: HWND) -> MonitorId {
 /// 查詢目前 Windows 全域前景是否處於全螢幕遊戲或簡報狀態。
 #[must_use]
 pub fn query_fullscreen_pause_state() -> PauseReason {
+    classify_pause(notification_state(), || false)
+}
+
+/// 桌面是否該因全螢幕程式或螢幕保護程式暫停。通知仍以 [`query_fullscreen_pause_state`] 判斷，
+/// 螢幕保護程式執行時照常送出。
+#[must_use]
+pub fn query_desktop_pause_state() -> PauseReason {
+    classify_pause(notification_state(), is_screen_saver_running)
+}
+
+fn notification_state() -> Option<QUERY_USER_NOTIFICATION_STATE> {
     // SAFETY: `SHQueryUserNotificationState` 為唯讀標準 Shell API，無額外狀態副作用。
-    unsafe {
-        match SHQueryUserNotificationState() {
-            Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN => PauseReason::FullscreenGame,
-            Ok(state) if state == QUNS_BUSY || state == QUNS_PRESENTATION_MODE => {
-                PauseReason::PresentationOrBusy
-            }
-            _ => PauseReason::Active,
-        }
+    unsafe { SHQueryUserNotificationState() }.ok()
+}
+
+fn classify_pause(
+    state: Option<QUERY_USER_NOTIFICATION_STATE>,
+    screen_saver: impl FnOnce() -> bool,
+) -> PauseReason {
+    match state {
+        Some(QUNS_RUNNING_D3D_FULL_SCREEN) => PauseReason::FullscreenGame,
+        Some(QUNS_BUSY | QUNS_PRESENTATION_MODE) => PauseReason::PresentationOrBusy,
+        // 鎖定與切換使用者也是這個值，剛解除時可能還沒更新：再確認真的是螢幕保護程式
+        Some(QUNS_NOT_PRESENT) if screen_saver() => PauseReason::ScreenSaver,
+        _ => PauseReason::Active,
     }
+}
+
+fn is_screen_saver_running() -> bool {
+    let mut running = BOOL::default();
+    // SAFETY: 這個查詢把 `BOOL` 寫入有效的區域變數。
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETSCREENSAVERRUNNING,
+            0,
+            Some((&raw mut running).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_ok() && running.as_bool()
 }
 
 /// 判斷**指定螢幕**目前是否被全螢幕前景應用程式完全覆蓋（達成單螢幕獨立休眠）。
@@ -226,6 +260,21 @@ pub fn foreground_cover(target: RectI32) -> ForegroundCover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_saver_pauses_only_when_both_answers_agree() {
+        let pause = |state, saver| classify_pause(Some(state), || saver);
+        assert_eq!(pause(QUNS_NOT_PRESENT, true), PauseReason::ScreenSaver);
+        // 剛解除鎖定時 Windows 可能還回報「不在場」：當作看得見
+        assert_eq!(pause(QUNS_NOT_PRESENT, false), PauseReason::Active);
+        assert_eq!(pause(QUNS_BUSY, false), PauseReason::PresentationOrBusy);
+        assert_eq!(
+            pause(QUNS_RUNNING_D3D_FULL_SCREEN, true),
+            PauseReason::FullscreenGame,
+            "遊戲中鬧鐘不響的判斷不受影響"
+        );
+        assert_eq!(classify_pause(None, || true), PauseReason::Active);
+    }
 
     #[test]
     fn only_other_apps_over_the_card_cover_it() {

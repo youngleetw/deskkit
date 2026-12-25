@@ -16,7 +16,8 @@
 //!   0.2–0.3 ms，Explorer 卡住時可能拖住 UI 執行緒）。
 //!
 //! 刻意不做的事：不呼叫 `MoveWindowToDesktop`（工具視窗不受它管理）、不讀未公開的登錄機碼
-//! `CurrentVirtualDesktop`、不使用 `EVENT_SYSTEM_DESKTOPSWITCH`（那是安全桌面切換，與虛擬桌面無關）。
+//! `CurrentVirtualDesktop`、`EVENT_SYSTEM_DESKTOPSWITCH` 是安全桌面切換，與虛擬桌面無關，
+//! 只用來在離開螢幕保護程式時立即重新確認是否該暫停。
 
 #![allow(unsafe_code)]
 
@@ -30,8 +31,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 #[cfg(test)]
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GetWindowLongPtrW, IsWindow, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GWLP_HWNDPARENT, GetWindowLongPtrW,
+    IsWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 #[cfg(test)]
@@ -281,6 +282,8 @@ unsafe extern "system" fn on_foreground_event(
 /// 回呼經該執行緒的訊息迴圈送達（會喚醒 `MsgWaitForMultipleObjects`）。
 pub struct ForegroundWatch {
     hook: HWINEVENTHOOK,
+    /// 切換到或離開安全桌面（鎖定、螢幕保護程式、使用者帳戶控制）；沒有登記成功時不影響前景監看
+    desktop_hook: HWINEVENTHOOK,
     _ui_thread_only: PhantomData<*const ()>,
 }
 
@@ -290,10 +293,10 @@ impl ForegroundWatch {
     pub fn install() -> Option<Self> {
         // SAFETY: 處理序外（`WINEVENT_OUTOFCONTEXT`，不注入任何行程）且略過本行程的事件；
         // 回呼為 `'static` 函式，只寫入靜態原子旗標。控制代碼由 `Drop` 解除。
-        let hook = unsafe {
+        let watch = |event| unsafe {
             SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
+                event,
+                event,
                 None,
                 Some(on_foreground_event),
                 0,
@@ -301,6 +304,7 @@ impl ForegroundWatch {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
+        let hook = watch(EVENT_SYSTEM_FOREGROUND);
         if hook.is_invalid() {
             return None;
         }
@@ -308,6 +312,7 @@ impl ForegroundWatch {
         FOREGROUND_CHANGED.store(false, Ordering::Release);
         Some(Self {
             hook,
+            desktop_hook: watch(EVENT_SYSTEM_DESKTOPSWITCH),
             _ui_thread_only: PhantomData,
         })
     }
@@ -324,6 +329,9 @@ impl Drop for ForegroundWatch {
         // SAFETY: `self.hook` 由 `SetWinEventHook` 於同一執行緒取得且只解除一次。
         unsafe {
             let _ = UnhookWinEvent(self.hook);
+            if !self.desktop_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.desktop_hook);
+            }
         }
     }
 }

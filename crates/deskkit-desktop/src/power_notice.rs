@@ -10,11 +10,15 @@ use windows::Win32::System::Power::{
     GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
     SYSTEM_POWER_STATUS, UnregisterPowerSettingNotification,
 };
-use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
 use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
 use windows::core::GUID;
 
 use crate::tray::TrayCommand;
+
+/// 省電模式是否開啟（`winnt.h`）。
+const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+/// 這個工作階段的螢幕狀態（`winnt.h`）。
+const GUID_SESSION_DISPLAY_STATUS: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
 /// 一項登記；釋放時取消。
 struct Notice(HPOWERNOTIFY);
@@ -42,6 +46,7 @@ impl Drop for Notice {
 /// 系統匣控制視窗的電源設定登記。
 pub(crate) struct PowerNotices {
     saver: Option<Notice>,
+    _display: Option<Notice>,
 }
 
 impl PowerNotices {
@@ -49,6 +54,8 @@ impl PowerNotices {
     pub(crate) fn register(hwnd: HWND) -> Self {
         let notices = Self {
             saver: Notice::register(hwnd, &GUID_POWER_SAVING_STATUS),
+            // 這個設定以工作階段為準：遠端桌面看的是用戶端，不是主機的螢幕
+            _display: Notice::register(hwnd, &GUID_SESSION_DISPLAY_STATUS),
         };
         if notices.saver.is_none() {
             tracing::warn!("無法登記省電模式的通知，改在電源狀態改變時讀取");
@@ -64,7 +71,12 @@ impl PowerNotices {
 
 /// 電源設定改變成 `value` 時要做的事；不認得的設定為 `None`。
 fn command_for(setting: &GUID, value: u32) -> Option<TrayCommand> {
-    (*setting == GUID_POWER_SAVING_STATUS).then_some(TrayCommand::BatterySaverChanged(value != 0))
+    match *setting {
+        GUID_POWER_SAVING_STATUS => Some(TrayCommand::BatterySaverChanged(value != 0)),
+        // 0 = 關閉、1 = 開啟、2 = 變暗；變暗時仍看得到
+        GUID_SESSION_DISPLAY_STATUS => Some(TrayCommand::DisplayOn(value != 0)),
+        _ => None,
+    }
 }
 
 /// 讀出 `PBT_POWERSETTINGCHANGE` 的內容。
@@ -107,6 +119,14 @@ mod tests {
         assert_eq!(on(1), Some(TrayCommand::BatterySaverChanged(true)));
         assert_eq!(on(0), Some(TrayCommand::BatterySaverChanged(false)));
         assert_eq!(command_for(&GUID::zeroed(), 1), None);
+    }
+
+    #[test]
+    fn only_a_display_that_is_off_counts_as_off() {
+        let display = |value| command_for(&GUID_SESSION_DISPLAY_STATUS, value);
+        assert_eq!(display(0), Some(TrayCommand::DisplayOn(false)));
+        assert_eq!(display(1), Some(TrayCommand::DisplayOn(true)));
+        assert_eq!(display(2), Some(TrayCommand::DisplayOn(true)), "變暗");
     }
 
     #[test]

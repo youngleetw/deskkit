@@ -24,7 +24,7 @@ use super::{
     crash_recovery, effective_theme, host_lifecycle, invalidate_all_widgets, merge_widget_notes,
     notifications, persist, persist_widget_positions, relayout_widgets_multi_monitor, save_status,
     scenes, smart_stack, stack_desktop, sync_all_widget_exclusions, theme_follows_system,
-    usable_monitors, virtual_desktops, wake_all_widgets,
+    usable_monitors, virtual_desktops, wake_after_pause,
 };
 use crate::smart_stack::DeskBefore;
 use crate::widget_menu_host::ManagerRequest;
@@ -49,15 +49,14 @@ pub(super) struct DeskFlags<'a> {
     pub peeking: &'a mut bool,
     pub locked: &'a mut bool,
     pub theme: &'a mut ThemeMode,
-    pub session_locked: &'a mut bool,
-    pub power_suspended: &'a mut bool,
+    pub away: &'a mut host_lifecycle::Away,
     /// 全螢幕暫停中
     pub fullscreen: bool,
 }
 
 impl DeskFlags<'_> {
     const fn telemetry_suspended(&self) -> bool {
-        *self.hidden_all || *self.session_locked || *self.power_suspended || self.fullscreen
+        *self.hidden_all || self.away.any() || self.fullscreen
     }
 }
 
@@ -139,21 +138,13 @@ pub(super) fn apply_desk_command(
         }
         TrayCommand::SessionLocked(_)
         | TrayCommand::PowerSuspended
-        | TrayCommand::PowerResumed
+        | TrayCommand::PowerResumed { .. }
+        | TrayCommand::DisplayOn(_)
+        | TrayCommand::SessionConnected(_)
         | TrayCommand::PowerStatusChanged
         | TrayCommand::SystemTimeChanged
         | TrayCommand::DevicesChanged => {
-            host_lifecycle::apply_lifecycle_command(
-                cmd,
-                &mut host_lifecycle::LifecycleTargets {
-                    widgets: t.desk.widgets,
-                    worker: t.worker,
-                    hidden_all: *t.flags.hidden_all,
-                    session_locked: t.flags.session_locked,
-                    power_suspended: t.flags.power_suspended,
-                    fullscreen: t.flags.fullscreen,
-                },
-            );
+            host_lifecycle::apply_lifecycle_command(cmd, &mut lifecycle_targets(t));
         }
         TrayCommand::BatterySaverChanged(on) => {
             host_lifecycle::follow_battery_saver(t.worker, on);
@@ -176,6 +167,21 @@ pub(super) fn apply_desk_command(
         | TrayCommand::OpenUpdates => {}
     }
     None
+}
+
+fn lifecycle_targets<'a>(t: &'a mut DeskTargets<'_>) -> host_lifecycle::LifecycleTargets<'a> {
+    host_lifecycle::LifecycleTargets {
+        widgets: t.desk.widgets,
+        worker: t.worker,
+        hidden_all: *t.flags.hidden_all,
+        away: t.flags.away,
+        fullscreen: t.flags.fullscreen,
+    }
+}
+
+/// 每次醒來時確認使用者是不是已經回來，見 [`host_lifecycle::Away::recheck`]；平常沒有成本。
+pub(super) fn recheck_presence(t: &mut DeskTargets<'_>) {
+    host_lifecycle::recheck_presence(&mut lifecycle_targets(t));
 }
 
 fn save_layout(t: &DeskTargets<'_>) {
@@ -202,7 +208,7 @@ fn show_all(t: &mut DeskTargets<'_>) {
         }
     }
     t.worker.set_suspended(t.flags.telemetry_suspended());
-    wake_all_widgets(t.desk.widgets);
+    wake_after_pause(t.desk.widgets);
     t.worker.trigger_refresh();
 }
 
@@ -365,8 +371,11 @@ mod tests {
             T::SystemSettingsChanged,
             T::SessionLocked(true),
             T::PowerSuspended,
-            T::PowerResumed,
+            T::PowerResumed { user: false },
             T::PowerStatusChanged,
+            T::BatterySaverChanged(true),
+            T::DisplayOn(false),
+            T::SessionConnected(false),
             T::SystemTimeChanged,
             T::DevicesChanged,
             T::SessionEndCanceled,

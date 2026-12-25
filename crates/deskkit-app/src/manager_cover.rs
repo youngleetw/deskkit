@@ -15,6 +15,9 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// 露出來這麼久以後才有的變化照常播動畫。
 const FRESH: Duration = Duration::from_millis(200);
 
+/// 暫停結束後這麼久以內不播數值動畫：先畫出來的可能還是暫停前的數值，新的一份約 0.3 秒內到。
+const CALM: Duration = Duration::from_millis(1_500);
+
 /// 一張卡片被擋住的狀態。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Behind {
@@ -22,6 +25,8 @@ pub struct Behind {
     due: Option<Instant>,
     /// 剛露出來：下一次重畫直接顯示最新的數值，不從舊的數值慢慢變過去
     fresh: Option<Instant>,
+    /// 暫停（鎖定、螢幕關閉、全螢幕…）剛結束：在這之前都直接顯示最新的數值
+    calm_until: Option<Instant>,
 }
 
 /// 現在要怎麼畫。
@@ -52,6 +57,11 @@ impl Behind {
         }
     }
 
+    /// 暫停結束，卡片又看得見了：接下來的更新直接顯示，不播追趕的動畫。
+    pub fn returned(&mut self, now: Instant) {
+        self.calm_until = Some(now + CALM);
+    }
+
     /// 畫面沒有了（表面剛重建）：被擋住也不等，下一幀就畫。
     pub fn repaint(&mut self, now: Instant) {
         if let Some(due) = &mut self.due {
@@ -65,6 +75,10 @@ impl Behind {
             Some(due) if now < due => Paint::Later,
             Some(_) => {
                 self.due = Some(now + REFRESH);
+                Paint::Settled
+            }
+            None if self.calm_until.is_some_and(|until| now < until) => {
+                self.fresh = None;
                 Paint::Settled
             }
             None => match self.fresh.take() {
@@ -127,6 +141,18 @@ mod tests {
         card.set(true, at(6_000));
         card.set(false, at(6_100));
         assert_eq!(card.paint(at(6_900)), Paint::Normal);
+    }
+
+    #[test]
+    fn a_card_that_returns_from_a_pause_shows_the_new_values_without_catching_up() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut card = Behind::default();
+        card.returned(start);
+        // 第一次是立即喚醒的重畫，第二次是新讀到的數值
+        assert_eq!(card.paint(start), Paint::Settled);
+        assert_eq!(card.paint(at(300)), Paint::Settled);
+        assert_eq!(card.paint(at(1_500)), Paint::Normal, "之後照常播動畫");
     }
 
     #[test]

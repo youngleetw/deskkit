@@ -44,13 +44,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, FindWindowW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
     GetWindowThreadProcessId, HICON, HMENU, ICONINFO, IDI_APPLICATION, IsIconic, LoadIconW,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
-    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION,
+    SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMECHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -150,8 +151,16 @@ pub enum TrayCommand {
     SessionLocked(bool),
     /// 偵測到系統進入睡眠/休眠（`WM_POWERBROADCAST` + `PBT_APMSUSPEND`）
     PowerSuspended,
-    /// 偵測到系統自睡眠/休眠喚醒（`WM_POWERBROADCAST` + `PBT_APMRESUME*`），需重建遙測控制代碼
-    PowerResumed,
+    /// 偵測到系統自睡眠/休眠喚醒，需重建遙測控制代碼。`user` 為真（`PBT_APMRESUMESUSPEND`）表示有人在用，
+    /// 只在有人時才會跟著自動喚醒（`PBT_APMRESUMEAUTOMATIC`）再送一次
+    PowerResumed {
+        /// 使用者在電腦前
+        user: bool,
+    },
+    /// 這個工作階段的螢幕開啟（含變暗）或關閉（`GUID_SESSION_DISPLAY_STATUS`；登記後立即收到一次）
+    DisplayOn(bool),
+    /// 工作階段連上或中斷（遠端桌面、快速切換使用者）
+    SessionConnected(bool),
     /// 偵測到外部電源/省電模式切換（`WM_POWERBROADCAST` + `PBT_APMPOWERSTATUSCHANGE`）
     PowerStatusChanged,
     /// Windows 省電模式開啟或關閉（`GUID_POWER_SAVING_STATUS`；登記後立即收到一次目前的狀態）
@@ -586,7 +595,9 @@ impl SystemTrayHost {
             let wts_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
             let power_notices = PowerNotices::register(hwnd);
-            (*state_ptr).saver_reported.set(power_notices.reports_saver());
+            (*state_ptr)
+                .saver_reported
+                .set(power_notices.reports_saver());
 
             Ok(Self {
                 hwnd,
@@ -1340,6 +1351,15 @@ fn bring_own_manager_to_front() -> bool {
     }
 }
 
+/// `WM_WTSSESSION_CHANGE` 的連線事件：連上為 `true`、中斷為 `false`，其他事件為 `None`。
+const fn session_connection(event: u32) -> Option<bool> {
+    match event {
+        WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => Some(true),
+        WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => Some(false),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
@@ -1490,6 +1510,11 @@ unsafe extern "system" fn tray_wnd_proc(
                         .queue
                         .borrow_mut()
                         .push_back(TrayCommand::SessionLocked(false));
+                } else if let Some(connected) = session_connection(evt) {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::SessionConnected(connected));
                 }
                 return LRESULT(0);
             }
@@ -1501,10 +1526,11 @@ unsafe extern "system" fn tray_wnd_proc(
                         .borrow_mut()
                         .push_back(TrayCommand::PowerSuspended);
                 } else if evt == PBT_APMRESUMEAUTOMATIC || evt == PBT_APMRESUMESUSPEND {
+                    let user = evt == PBT_APMRESUMESUSPEND;
                     state
                         .queue
                         .borrow_mut()
-                        .push_back(TrayCommand::PowerResumed);
+                        .push_back(TrayCommand::PowerResumed { user });
                 } else if evt == PBT_APMPOWERSTATUSCHANGE {
                     state
                         .queue
@@ -1573,6 +1599,20 @@ unsafe extern "system" fn tray_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_changes_say_whether_somebody_is_connected() {
+        for (event, connected) in [
+            (WTS_REMOTE_DISCONNECT, Some(false)),
+            (WTS_CONSOLE_DISCONNECT, Some(false)),
+            (WTS_REMOTE_CONNECT, Some(true)),
+            (WTS_CONSOLE_CONNECT, Some(true)),
+            (WTS_SESSION_LOCK, None),
+            (WTS_SESSION_UNLOCK, None),
+        ] {
+            assert_eq!(session_connection(event), connected, "{event}");
+        }
+    }
 
     #[test]
     fn tray_menu_choices_map_to_commands() {
