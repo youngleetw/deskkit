@@ -28,7 +28,7 @@ const QUIET_BAR: f32 = 2.0;
 /// 條寬佔一格的比例（寬 4、間距 3）。
 const BAR_SHARE: f32 = 4.0 / 7.0;
 /// 走勢縱軸至少涵蓋幾毫秒：很穩的連線畫成貼近底部的平線。
-const LEAST_PING_SPAN: f32 = 20.0;
+const LEAST_PING_SPAN: f32 = 12.0;
 
 fn faded(c: ColorRgba, by: f32) -> ColorRgba {
     ColorRgba { a: c.a * by, ..c }

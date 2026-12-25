@@ -16,6 +16,16 @@ use crate::shared::{
 /// 磁碟這一項的名稱。
 pub(super) const DISK: &str = "磁碟";
 
+/// 固定高度的一行：中文比英文高一點，不固定時「磁碟」那一環會比其他環高。
+fn even_line(size: f32, line: UiNode) -> UiNode {
+    let rod = UiNode::VStack {
+        gap: 0.0,
+        padding: (size * 0.7).ceil(),
+        children: Vec::new(),
+    };
+    row(0.0, vec![rod.with_width(0.0), flex_column(0.0, vec![line])])
+}
+
 impl Overview {
     /// 是否為四環風格（只有它需要磁碟的資料）。
     pub(super) fn is_four(&self) -> bool {
@@ -58,14 +68,15 @@ impl Overview {
         let ring = self.four_ring(m, percent(m.pct), diameter, font, line);
         let mut lines = vec![
             row(0.0, vec![UiNode::Spacer, ring, UiNode::Spacer]),
-            centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary),
+            even_line(
+                LABEL_SIZE,
+                centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary),
+            ),
         ];
         if let Some(words) = m.short.first().filter(|_| detail) {
-            lines.push(centered(
-                words,
+            lines.push(even_line(
                 FONT_CAPTION_MIN_DIP,
-                400,
-                SemanticColor::Secondary,
+                centered(words, FONT_CAPTION_MIN_DIP, 400, SemanticColor::Secondary),
             ));
         }
         flex_column(1.0, lines)
@@ -106,7 +117,7 @@ impl Overview {
                         let ring = self.four_ring(m, value, 32.0, FONT_CAPTION_MIN_DIP, 3.0);
                         let name =
                             centered(m.name, FONT_CAPTION_MIN_DIP, 600, SemanticColor::Secondary);
-                        fixed_column(32.0, 1.0, vec![ring, name])
+                        fixed_column(32.0, 1.0, vec![ring, even_line(FONT_CAPTION_MIN_DIP, name)])
                     })
                     .collect();
                 slim_card(0.0, vec![row(0.0, spread(cells))])
