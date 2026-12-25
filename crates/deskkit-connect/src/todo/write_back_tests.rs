@@ -689,6 +689,19 @@ fn a_press_runs_one_round_and_reports_the_result() {
 fn discarded_edits_are_never_sent() {
     let desk = desk("discard");
     let service = Service::google();
+    let pause = |paused| crate::accounts::pause_todo_edits(WIDGET, &desk.dir, paused);
+    // 還可以復原的期間不送；復原後照常送出
+    pause(true);
+    desk.put(fields("買豆腐", None));
+    desk.send(&service);
+    assert!(service.with(|s| s.seen.is_empty()) && desk.outbox.unsaved() == 1);
+    pause(false);
+    desk.send(&service);
+    assert_eq!(service.patches(), [json!({ "title": "買豆腐" })]);
+
+    let service = Service::google();
+    let desk = super::tests::desk("discard2");
+    crate::accounts::pause_todo_edits(WIDGET, &desk.dir, true);
     desk.put(fields("買豆漿", None));
     crate::accounts::discard_unsaved_todo_edits(WIDGET, &desk.dir);
     assert!(!desk.file().exists());

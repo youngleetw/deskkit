@@ -916,6 +916,16 @@ pub(crate) fn forget_edits(widget_id: &str, data_dir: &Path) {
         if let Some(outbox) = Outbox::new(data_dir, widget_id, provider) {
             outbox.begin_change();
             let _ = outbox.end_sign_out(true);
+            outbox.pause(false);
+        }
+    }
+}
+
+/// 暫停或恢復送出這個套件還沒存回帳號的修改。
+pub(crate) fn pause_edits(widget_id: &str, data_dir: &Path, paused: bool) {
+    for provider in [Provider::GoogleTasks, Provider::MicrosoftTodo] {
+        if let Some(outbox) = Outbox::new(data_dir, widget_id, provider) {
+            outbox.pause(paused);
         }
     }
 }

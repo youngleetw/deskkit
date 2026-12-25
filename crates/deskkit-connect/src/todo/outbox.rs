@@ -153,6 +153,8 @@ struct Slot {
     loaded: bool,
     /// 進行中的登入與登出數：期間不送出
     changing: u32,
+    /// 小工具已移除、還可以復原：期間不送出
+    paused: bool,
     /// 登入狀態改變的次數
     epoch: u64,
     /// 每次修改遞增
@@ -162,6 +164,10 @@ struct Slot {
 }
 
 impl Slot {
+    const fn sendable(&self) -> bool {
+        self.changing == 0 && !self.paused
+    }
+
     fn load(&mut self, data_dir: &Path, name: &str) {
         if self.loaded {
             return;
@@ -334,6 +340,11 @@ impl Outbox {
         });
     }
 
+    /// 暫停或恢復送出；只在記憶體，修改都保留，恢復後由下一次同步送出。
+    pub(super) fn pause(&self, paused: bool) {
+        self.with(|slot| slot.paused = paused);
+    }
+
     /// 目前的登入狀態；要在取得權杖**之前**讀取，再交給 [`Self::next`] 核對。
     pub(super) fn epoch(&self) -> u64 {
         self.with(|slot| slot.epoch)
@@ -341,13 +352,13 @@ impl Outbox {
 
     /// 現在有沒有要送出的修改。
     pub(super) fn has_due(&self, now: i64) -> bool {
-        self.with(|slot| slot.changing == 0 && slot.edits.iter().any(|e| e.due_to_send(now)))
+        self.with(|slot| slot.sendable() && slot.edits.iter().any(|e| e.due_to_send(now)))
     }
 
     /// 下一筆要送出的修改；取得權杖之後登入狀態變過就不送（權杖與修改可能屬於不同帳號）。
     pub(super) fn next(&self, epoch: u64, now: i64) -> Option<Ticket> {
         self.with(|slot| {
-            if slot.changing > 0 || slot.epoch != epoch {
+            if !slot.sendable() || slot.epoch != epoch {
                 return None;
             }
             // 改回原樣：沒有要存的內容

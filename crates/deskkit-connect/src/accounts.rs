@@ -364,6 +364,14 @@ pub fn feed_names() -> Vec<(u64, String)> {
         .collect()
 }
 
+/// 暫停（`true`）或恢復（`false`）送出待辦小工具還沒存回帳號的修改：移除小工具後、還可以復原的期間使用。
+///
+/// 修改都保留，恢復後由下一次同步送出；已經送到一半的不會中斷。只在記憶體：程式重新啟動後不再暫停，
+/// 要在小工具載入前決定復原或刪除。[`discard_unsaved_todo_edits`] 之後自動恢復。
+pub fn pause_todo_edits(package: &str, data_dir: &Path, paused: bool) {
+    todo::pause_edits(package, data_dir, paused);
+}
+
 /// 刪除待辦小工具還沒存回帳號的修改（所有帳號），保留登入；之後不會再送出。
 ///
 /// 它們依套件加密保存在 `secrets`，不在小工具自己的資料裡：刪除小工具的資料時要另外呼叫。
