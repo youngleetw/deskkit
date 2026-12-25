@@ -240,7 +240,7 @@ impl LauncherWidget {
         let groups = self.folder_groups();
         let tray = |at: usize, look: Preview| {
             let group = groups.get(at)?;
-            Some(self.group_tray(at, group, look).with_flex_share(1.0))
+            Some(Self::group_tray(at, group, look).with_flex_share(1.0))
         };
         let line = |trays: Vec<Option<UiNode>>| row(10.0, trays.into_iter().flatten().collect());
         let half = |columns| Preview::new(columns, 2, 34, 6.0);
@@ -306,7 +306,7 @@ impl LauncherWidget {
     }
 
     /// 一組的縮圖格：名稱、項數與最前面的幾個圖示，整格可以點。
-    fn group_tray(&self, at: usize, group: &Section<'_>, look: Preview) -> UiNode {
+    fn group_tray(at: usize, group: &Section<'_>, look: Preview) -> UiNode {
         let shown = usize::from(look.columns) * usize::from(look.rows);
         let slots: Vec<&Slot> = group.slots.iter().copied().take(shown).collect();
         let rows = slots.len().div_ceil(usize::from(look.columns)).max(1);
