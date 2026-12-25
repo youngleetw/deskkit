@@ -1,0 +1,46 @@
+[widget]
+id = "{{ID}}"
+name = "{{NAME}}"
+version = "0.1.0"
+min_host_version = "{{HOST}}"
+wit_version = "{{WIT}}"
+sizes = ["short_2x1", "small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "目前時間與日期，數字或指針"
+author = "{{AUTHOR}}"
+accent_color = "#FF9F0A"
+# 小工具庫的類別：system、storage、power、time、focus、media、life、finance、ai、tools
+category = "time"
+
+[permissions]
+telemetry = []
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+# 請宿主提供時區；時區或日光節約改變時會重新送來
+local_time = true
+
+# 鍵名以 style 結尾、presentation = "tiles" 的選項，會在小工具庫各列成一張卡片
+[[config]]
+key = "display_style"
+label = "顯示風格"
+type = "choice"
+default = "digits"
+presentation = "tiles"
+
+[[config.options]]
+value = "digits"
+label = "數字"
+
+# 橫條放不下鐘面，兩種樣式看起來相同：小工具庫在這個尺寸只列前面那一種
+[[config.options]]
+value = "dial"
+label = "指針"
+same_at = ["short_2x1"]
+
+[[config]]
+key = "show_date"
+label = "顯示日期"
+type = "bool"
+default = "true"

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.dkwidget binary
+*.zip binary
+# 樣本的雜湊與簽章綁定原始位元組
+tests/golden/** -text

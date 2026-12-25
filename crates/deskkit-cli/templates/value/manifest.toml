@@ -1,0 +1,51 @@
+[widget]
+id = "{{ID}}"
+name = "{{NAME}}"
+version = "0.1.0"
+min_host_version = "{{HOST}}"
+wit_version = "{{WIT}}"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "small_2x2"
+description = "處理器使用率，以圓環或走勢圖顯示"
+author = "{{AUTHOR}}"
+accent_color = "#0A84FF"
+# 小工具庫的類別：system、storage、power、time、focus、media、life、finance、ai、tools
+category = "system"
+
+[permissions]
+# 只宣告用得到的頻道；使用者安裝前會看到每一項
+telemetry = ["cpu.utility"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1000
+
+# 鍵名以 style 結尾、presentation = "tiles" 的選項，會在小工具庫各列成一張卡片
+[[config]]
+key = "display_style"
+label = "顯示風格"
+type = "choice"
+default = "ring"
+presentation = "tiles"
+
+[[config.options]]
+value = "ring"
+label = "圓環"
+
+[[config.options]]
+value = "trend"
+label = "走勢"
+
+[[config]]
+key = "warn_at"
+label = "變色提醒（%）"
+description = "達到這個數值時改用警戒色"
+type = "number"
+default = "80"
+min = 50
+max = 100
+step = 5
+
+# 倉庫預覽圖用的設定：[preview.all] 套用到全部樣式，[preview.<樣式>] 只套用到那一種
+[preview.trend]
+warn_at = "90"

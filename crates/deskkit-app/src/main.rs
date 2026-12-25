@@ -69,6 +69,7 @@ mod shared_settings;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
+mod store_previews;
 mod style_matrix;
 mod thumb_bench;
 mod thumbnails;
@@ -97,6 +98,7 @@ use deskkit_common::package::{
     WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
     load_package_source_dir, serialize_config_kv, stage_package_removal,
 };
+use deskkit_common::store_listing::{PREVIEW_ALL, listed_styles, preview_config};
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::widget_config::{
@@ -582,6 +584,8 @@ struct CliOptions {
     audit_png_dir: Option<PathBuf>,
     /// `--render-glass <輸出資料夾> <桌布檔>`：把示意小工具以各種玻璃設定疊在桌布上，並量測文字對比
     render_glass: Option<(PathBuf, PathBuf)>,
+    /// `--render-store-previews <目錄> [100|150]`：社群倉庫用的預覽圖（見 [`store_previews`]）
+    store_previews: Option<store_previews::StorePreviewOptions>,
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
     quit: bool,
@@ -693,6 +697,7 @@ impl CliOptions {
             audit_strict: false,
             audit_png_dir: None,
             render_glass: None,
+            store_previews: None,
             open_manager: false,
             quit: false,
             install_file: None,
@@ -769,6 +774,14 @@ impl CliOptions {
                     if let (Some(dir), Some(file)) = (args.get(i + 1), args.get(i + 2)) {
                         opts.render_glass = Some((PathBuf::from(dir), PathBuf::from(file)));
                         i += 2;
+                    }
+                }
+                "--render-store-previews" => {
+                    if let Some((preview, used)) =
+                        store_previews::StorePreviewOptions::parse(&args[i + 1..])
+                    {
+                        opts.store_previews = Some(preview);
+                        i += used;
                     }
                 }
                 "--open-manager" => opts.open_manager = true,
@@ -2019,6 +2032,9 @@ fn print_usage() {
     println!(
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
     );
+    println!(
+        "      --render-store-previews <目錄> [100|150]  輸出社群倉庫用的預覽圖（每個樣式 × 尺寸 × 深淺色；由 wgt preview 呼叫）"
+    );
     println!("      --audit-strict          搭配 --audit-layout：字級過小與走勢圖抖動也視為失敗");
     println!(
         "      --text-scale <百分比>   搭配 --audit-layout：另外稽核管理中心在此 Windows 文字大小（100–225，預設 150）"
@@ -2198,6 +2214,7 @@ const fn is_resident_mode(opts: &CliOptions) -> bool {
         && opts.render_preview_dir.is_none()
         && !opts.audit_layout
         && opts.render_glass.is_none()
+        && opts.store_previews.is_none()
         && !opts.benchmark
         && !opts.bench_thumbnails
         && !opts.quit
@@ -2455,6 +2472,10 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     if let Some(ref preview_dir) = opts.render_preview_dir {
         run_render_preview(opts, &registry, preview_dir)?;
         return Ok(());
+    }
+
+    if let Some(preview) = &opts.store_previews {
+        return store_previews::run(opts, &registry, preview);
     }
 
     if let Some((dir, file)) = &opts.render_glass {
@@ -10512,6 +10533,10 @@ fn audit_look_alikes(
             if let Some((_, filled)) = launcher_preview::audit_styles(pkg.id(), &config).first() {
                 config.clone_from(filled);
             }
+            // 同理：預設是空白狀態的小工具，以作者在 [preview.all] 寫的內容比較
+            if let Some(content) = manifest.preview.get(PREVIEW_ALL) {
+                config.extend(content.clone());
+            }
             WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style.clone()),
@@ -10824,6 +10849,17 @@ fn run_layout_audit(
         let (mut sandbox, base_config) = load_preview_sandbox(&wasm_host, pkg, &configs_dir)?;
         // 每個模式的預設樣式 + 每個版面相關選項
         let mut styles = style_matrix::style_cases(&pkg.manifest, &base_config);
+        // 有 [preview] 的套件：預覽圖用的內容也要排得下
+        if !pkg.manifest.preview.is_empty() {
+            styles.extend(listed_styles(&pkg.manifest).iter().map(|style| {
+                style_matrix::StyleCase {
+                    name: format!("preview={}", style.value),
+                    config: preview_config(&pkg.manifest, style),
+                    is_base: false,
+                    is_toggle: false,
+                }
+            }));
+        }
         styles.extend(
             launcher_preview::audit_styles(pkg.id(), &base_config)
                 .into_iter()
