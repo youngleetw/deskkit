@@ -31,7 +31,7 @@ const SPLIT_WIDE: PanelSpec = PanelSpec {
 impl Calendar {
     pub(super) fn render_large(&self, today: &Today) -> UiNode {
         match self.style {
-            Style::AppleSplit => self.split_large(today),
+            Style::AppleSplit | Style::LunarVertical => self.split_large(today),
             Style::MonthGrid => self.month_large(today),
             Style::LunarFocus => self.lunar_large(today),
         }
@@ -39,7 +39,7 @@ impl Calendar {
 
     pub(super) fn render_xlarge(&self, today: &Today) -> UiNode {
         match self.style {
-            Style::AppleSplit => self.split_wide(today),
+            Style::AppleSplit | Style::LunarVertical => self.split_wide(today),
             Style::MonthGrid => self.month_wide(today),
             Style::LunarFocus => self.lunar_wide(today),
         }
@@ -133,6 +133,7 @@ impl Calendar {
             DayStyle {
                 today: today.date.epoch_day,
                 notes: self.show_lunar,
+                sparse: false,
                 min_weeks,
                 marked: &self.marks(),
             },
@@ -408,6 +409,7 @@ impl Calendar {
             DayStyle {
                 today: today.date.epoch_day,
                 notes: self.show_lunar,
+                sparse: false,
                 min_weeks: 0,
                 marked: &self.marks(),
             },

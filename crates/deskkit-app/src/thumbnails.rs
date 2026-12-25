@@ -150,15 +150,7 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
             vram_total_bytes: 12 * GIB,
             adapter_name: "RTX 4070".to_string(),
         }),
-        media: Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        }),
+        media: Some(demo_song()),
         media_timeline: Some(demo_timeline(98, 243, now_ms)),
     }
 }
@@ -175,6 +167,37 @@ pub fn demo_timeline(position_secs: u32, length_secs: u32, now_ms: u64) -> Media
         track: track_token("demo", "demo"),
         jumps: 0,
     }
+}
+
+/// 示意的歌：歌名、演出者與專輯都是虛構的。
+#[must_use]
+pub fn demo_song() -> MediaSnapshot {
+    MediaSnapshot {
+        title: "第七盞路燈".to_string(),
+        artist: "紙船與貓".to_string(),
+        album: "慢慢走回家".to_string(),
+        source_app: "Spotify".to_string(),
+        is_playing: true,
+        position_secs: 98,
+        duration_secs: 243,
+    }
+}
+
+/// 示意的歌之前聽過的幾首（同樣是虛構的），舊的在前。
+#[must_use]
+pub fn demo_earlier_songs(now_ms: u64) -> Vec<MaskedTelemetryBatch> {
+    [("留一盞燈", "山腳下的人"), ("巷口的風", "北窗")]
+        .into_iter()
+        .map(|(title, artist)| MaskedTelemetryBatch {
+            timestamp_ms: now_ms.saturating_sub(600_000),
+            media: Some(MediaSnapshot {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                ..demo_song()
+            }),
+            ..MaskedTelemetryBatch::default()
+        })
+        .collect()
 }
 
 /// 固定的示意進階效能資料（非本機實測值）。
@@ -348,6 +371,7 @@ pub fn packet_of<'a>(
         font_family: req.font_family.clone(),
         tile_images: backdrop.tiles.clone(),
         photos: crate::album_host::sample_photos(nodes),
+        cover: crate::media_host::sample_cover(nodes),
         card_hover: 0.0,
     }
 }
@@ -556,7 +580,10 @@ impl PreviewThumbnails {
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: DEMO_NOW_MS,
             })
-            .map(|(nodes, _)| nodes)
+            .map(|(mut nodes, _)| {
+                crate::media_host::dress_sample(&mut nodes);
+                nodes
+            })
             .map_err(|err| {
                 tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
                 failed()
@@ -637,8 +664,8 @@ mod tests {
         let none = BTreeMap::new();
         for empty in [false, true] {
             for id in [
-                "focus", "timer", "alarm", "album", "weather", "stocks", "ai-usage", "launcher",
-                "home",
+                "focus", "timer", "alarm", "album", "sticky", "weather", "stocks", "ai-usage",
+                "launcher", "home",
             ] {
                 let id = format!("com.deskkit.{id}");
                 assert!(lacks_data(&id, &none, empty), "{id} {empty}");

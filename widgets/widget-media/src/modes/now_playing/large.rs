@@ -24,7 +24,7 @@ const TIMELINE_DIP: f32 = 34.0;
 /// 音量列的高度 (DIP)。
 const VOLUME_DIP: f32 = 28.0;
 
-const KEYS: TransportKeys = TransportKeys {
+pub(super) const KEYS: TransportKeys = TransportKeys {
     side: 40.0,
     main: 64.0,
     gap: 14.0,
@@ -46,7 +46,7 @@ impl NowPlayingMode {
         }
     }
 
-    fn source_node(&self) -> UiNode {
+    pub(super) fn source_node(&self) -> UiNode {
         label(
             self.panel_source(),
             FONT_SECONDARY_MIN_DIP,
@@ -82,13 +82,24 @@ impl NowPlayingMode {
     }
 
     /// 靜音鍵、滑桿與百分比。
-    fn volume_line(&self) -> UiNode {
+    pub(super) fn volume_line(&self) -> UiNode {
         row(
             6.0,
             vec![
                 self.mute_key(),
                 volume_slider(self.volume_pct, self.muted).with_flex_share(1.0),
                 trailing_value(self.percent(), VOLUME_TEXT_WIDTH),
+            ],
+        )
+    }
+
+    /// 窄卡片的音量：靜音鍵與滑桿，放不下百分比。
+    pub(super) fn slim_volume(&self) -> UiNode {
+        row(
+            4.0,
+            vec![
+                self.mute_key(),
+                volume_slider(self.volume_pct, self.muted).with_flex_share(1.0),
             ],
         )
     }
@@ -152,9 +163,9 @@ impl NowPlayingMode {
             return self.render_idle(width, Detail::Bars);
         }
         match self.style {
-            PlayerStyle::Classic => self.render_large_classic(width),
             PlayerStyle::Minimal => self.render_large_cover(width),
             PlayerStyle::Studio => self.render_large_studio(width),
+            _ => self.render_large_classic(width),
         }
     }
 
@@ -361,9 +372,9 @@ impl NowPlayingMode {
             return self.render_idle(width, Detail::Wide);
         }
         match self.style {
-            PlayerStyle::Classic => self.render_xlarge_classic(width),
             PlayerStyle::Minimal => self.render_xlarge_cover(width),
             PlayerStyle::Studio => self.render_xlarge_studio(width),
+            _ => self.render_xlarge_classic(width),
         }
     }
 

@@ -73,6 +73,13 @@ pub const PERM_CARD_PROMPT: &str = "card.prompt";
 pub const PERM_ALBUM_CONTROL: &str = "album.control";
 /// 權限名稱：操作使用者在管理中心加入的家庭裝置與場景（小工具拿不到位址與金鑰）。
 pub const PERM_HOME_CONTROL: &str = "home.control";
+/// 讀取使用者選的資料夾裡的歌詞檔（只有內建的媒體小工具）。
+pub const PERM_MEDIA_LYRICS: &str = "media.lyrics";
+
+/// 權限名稱：切換這台電腦的 Wi-Fi、藍牙與 HDR、調整內建螢幕亮度，並開啟對應的 Windows 設定頁。
+///
+/// 三個動詞都只接受使用者實際點擊；要切換的狀態寫在動作裡（`controls/switch?wifi=off`）。
+pub const PERM_SYSTEM_CONTROLS: &str = "system.controls";
 
 /// `card/prompt` 的動詞。
 const CARD_PROMPT_VERB: &str = "card/prompt";
@@ -281,7 +288,13 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     HostActionPermission {
         name: PERM_LAUNCHER_OPEN,
         description_zh: "開啟你在此小工具設定中釘選的 App、資料夾與網址（只能開啟你自己填入的項目）",
-        verbs: &["launcher/open", "launcher/add", "launcher/more"],
+        verbs: &[
+            "launcher/open",
+            "launcher/add",
+            "launcher/more",
+            "launcher/poster",
+            "launcher/reload-posters",
+        ],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -324,6 +337,22 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
             "home/scene",
             "home/refresh",
             "home/manage",
+        ],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_MEDIA_LYRICS,
+        description_zh: "由 DeskKit 在你選的資料夾裡找目前這首歌的歌詞檔（.lrc），並把歌詞交給這張卡片",
+        verbs: &["lyrics/pick-folder"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_SYSTEM_CONTROLS,
+        description_zh: "在你按下時切換 Wi-Fi、藍牙與 HDR，調整內建螢幕亮度，並開啟對應的 Windows 設定頁",
+        verbs: &[
+            "controls/switch",
+            "controls/brightness",
+            "controls/settings",
         ],
         requires_clipboard_write: false,
     },
@@ -833,6 +862,11 @@ preferred_interval_ms = 1000
             "launcher/open?slot=1",
             "launcher/add",
             "launcher/more",
+            "launcher/poster?slot=1",
+            "launcher/reload-posters",
+            "controls/switch?wifi=off",
+            "controls/brightness?40",
+            "controls/settings?colors",
             "card/prompt?action=label",
             "disk/open?C",
             "calendar/open?https://example.com/",

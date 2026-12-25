@@ -164,11 +164,64 @@ pub(crate) struct ThemePalette {
     pub place: Option<AccentPlace>,
     /// 小圓鈕等浮起元件底下的影子顏色（不透明度由各元件決定）
     pub shade: ColorRgba,
+    /// 卡片是一張便條紙：淡色紙配深色字；深色主題的紙稍深（`Some(true)`）
+    pub paper: Option<bool>,
     /// 高對比時畫在強調色色塊上的文字與圖示（系統的選取文字色）；其他主題為 `None`，見 [`Self::solid_ink`]
     pub on_accent: Option<ColorRgba>,
 }
 
 impl ThemePalette {
+    /// 強調色的底上面的文字與圖示：高對比用系統的選取文字色；其他主題用白色，強調色很亮時改用黑色。
+    pub(crate) fn on_accent_tile(self) -> Self {
+        let accent = self.accent;
+        let bright = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b > 0.62;
+        let v = if bright { 0.0 } else { 1.0 };
+        let paired = self.solid_ink(SemanticColor::Accent);
+        let ink = |a: f32| paired.unwrap_or(ColorRgba::new(v, v, v, a));
+        Self {
+            text_primary: ink(1.0),
+            text_secondary: ink(0.92),
+            text_tertiary: ink(0.80),
+            place: None,
+            ..self
+        }
+    }
+
+    /// 透明卡片上強調色的底與上面的字：整張卡片同一種藍，不隨每一塊後方的桌布變；
+    /// 白字不夠清楚的顏色稍微加深。
+    pub(crate) fn accent_fill(self) -> Self {
+        /// 次要文字是半透明的白，留一點餘裕
+        const LEAST: f32 = 5.0;
+        let mut out = self.on_accent_tile();
+        if out.high_contrast || out.text_primary.r < 0.5 {
+            return out;
+        }
+        for _ in 0..40 {
+            if contrast_of(1.0, relative_luminance(out.accent)) >= LEAST {
+                break;
+            }
+            for part in [&mut out.accent.r, &mut out.accent.g, &mut out.accent.b] {
+                *part *= 0.97;
+            }
+        }
+        out
+    }
+
+    /// 便條紙上的配色：不管主題，一律是深色字；次要文字比一般淺色卡片濃，在有顏色的紙上才看得清楚。
+    pub(crate) fn on_paper(dark_theme: bool) -> Self {
+        let light = Self::for_mode(ThemeMode::Light);
+        Self {
+            text_secondary: ColorRgba::new(0.16, 0.15, 0.18, 0.84),
+            text_tertiary: ColorRgba::new(0.18, 0.17, 0.20, 0.74),
+            button_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.07),
+            button_hover_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.13),
+            button_pressed_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.20),
+            separator: ColorRgba::new(0.0, 0.0, 0.0, 0.12),
+            paper: Some(dark_theme),
+            ..light
+        }
+    }
+
     /// 依主題模式回傳預設調色盤。
     #[must_use]
     pub(crate) const fn for_mode(mode: ThemeMode) -> Self {
@@ -216,6 +269,7 @@ impl ThemePalette {
                 status: None,
                 place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                paper: None,
                 on_accent: None,
             },
             ThemeMode::Dark => Self {
@@ -254,6 +308,7 @@ impl ThemePalette {
                 status: None,
                 place: None,
                 shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                paper: None,
                 on_accent: None,
             },
             ThemeMode::Tinted => {
@@ -292,6 +347,7 @@ impl ThemePalette {
                     status: None,
                     place: None,
                     shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+                    paper: None,
                     on_accent: None,
                 }
             }
@@ -345,6 +401,7 @@ impl ThemePalette {
             status: None,
             place: None,
             shade: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            paper: None,
             on_accent: Some(sys.highlight_text),
         }
     }
@@ -920,6 +977,9 @@ mod tests {
             card.solid_ink(SemanticColor::Accent),
             Some(white.highlight_text)
         );
+        let tile = card.on_accent_tile();
+        assert_eq!(tile.text_primary, white.highlight_text);
+        assert_eq!(tile.text_secondary, white.highlight_text);
         assert_eq!(card.solid_ink(SemanticColor::Danger), Some(white.window));
         // 使用者自訂的配色（例如深藍底、米色字）也直接套用
         let custom = HighContrastPalette {

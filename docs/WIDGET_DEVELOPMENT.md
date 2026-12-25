@@ -98,7 +98,7 @@ deskkit_sdk::export_widget!(Hello);
 3. **畫面長怎樣**：`on_render` 回傳一棵 `UiNode` 樹（`VStack`、`HStack`、`Text`、`RingGauge`、`ProgressBar`、`Sparkline`、`Button`…），
    每個尺寸各寫一種版面。
 
-各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 13 個官方小工具都是用同一套 SDK 寫的：
+各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 15 個官方小工具都是用同一套 SDK 寫的：
 `widget-launcher` 適合入門（單一畫面、不用遙測），`widget-power` 示範遙測資料與兩種模式，
 `widget-time` 示範多種模式與定點喚醒。
 

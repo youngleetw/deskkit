@@ -36,6 +36,8 @@ use deskkit_render::{DrawPrimitive, FrameDiffCache, PaintResourceCache, Primitiv
 
 use crate::launcher_host::{LauncherNotice, push_notice};
 use crate::{ActiveWidget, persist, save_status, stack_desktop};
+pub use root::local_folder;
+
 use player::{Cursor, MotionPrefs, Now, Player, Settings};
 use worker::{Crew, Reply};
 
@@ -462,8 +464,18 @@ fn save_progress(widget: &mut ActiveWidget, card: &mut Card, configs_dir: &Path,
     }
 }
 
-/// 使用者在卡片上選了資料夾。
+/// 使用者在卡片上選了相簿的資料夾。
 fn use_folder(widget: &mut ActiveWidget, folder: &Path, configs_dir: &Path) {
+    let _ = store_folder(widget, FOLDER_KEY, folder, configs_dir);
+}
+
+/// 確認並存下使用者在卡片上選的資料夾；不能用時顯示原因並回傳 `false`。歌詞資料夾也用同一套規則。
+pub fn store_folder(
+    widget: &mut ActiveWidget,
+    key: &str,
+    folder: &Path,
+    configs_dir: &Path,
+) -> bool {
     if let Some(reason) = folder_problem(folder) {
         push_notice(LauncherNotice {
             widget_id: widget.id().to_string(),
@@ -472,16 +484,18 @@ fn use_folder(widget: &mut ActiveWidget, folder: &Path, configs_dir: &Path) {
         });
         // 提示由主迴圈的下一輪取出
         wake_thread(current_thread_id());
-        return;
+        return false;
     }
     // 不是有效 Unicode 的路徑無法存進設定檔
     let Some(folder) = folder.to_str() else {
-        return;
+        return false;
     };
     widget
         .config_values
-        .insert(FOLDER_KEY.to_string(), folder.to_string());
-    widget.config_values.remove(SCAN_NOTE_KEY);
+        .insert(key.to_string(), folder.to_string());
+    if key == FOLDER_KEY {
+        widget.config_values.remove(SCAN_NOTE_KEY);
+    }
     let defaults = widget.pkg.manifest.default_config_map();
     save_status::check_config(
         widget.id(),
@@ -493,6 +507,7 @@ fn use_folder(widget: &mut ActiveWidget, folder: &Path, configs_dir: &Path) {
         )
         .map(|_| ()),
     );
+    true
 }
 
 #[cfg(test)]

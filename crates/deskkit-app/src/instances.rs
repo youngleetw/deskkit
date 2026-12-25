@@ -28,10 +28,10 @@ use crate::{
 
 /// 複製實例時一起帶走的 KV：屬於內容或選擇，不是執行狀態。
 ///
-/// 待辦清單的內容（清空過的清單只有這裡看得出來，不帶走會變回範例項目）與磁碟卡片選的磁碟機。
+/// 待辦清單的內容（清空過的清單只有這裡看得出來，不帶走會變回範例項目）、便條紙與磁碟卡片選的磁碟機。
 /// 其餘一律不複製：進行中的番茄鐘（`pomodoro_state`）、倒數提醒（`reminder_state`）複製後會響兩次，
 /// 第三方小工具的 KV 無從得知內容，也不複製。
-const COPIED_KV_KEYS: [&str; 2] = ["notes_v1", "disk_space_drive"];
+const COPIED_KV_KEYS: [&str; 3] = ["notes_v1", "sticky_v1", "disk_space_drive"];
 
 /// 同一小工具已佔用的實例數（第一個的位置永遠保留；與管理中心同一規則，`FP-30`）。
 pub fn instance_count_of(persisted: &PersistedLayout, package: &str) -> usize {
@@ -465,7 +465,7 @@ impl RemovedInstance {
 }
 
 /// [`preview_desktop`] 依序放的小工具 `(套件, 模式, 尺寸)`。
-const PREVIEW_ROWS: [(&str, &str, WidgetSize); 26] = [
+const PREVIEW_ROWS: [(&str, &str, WidgetSize); 28] = [
     ("system-monitor", "memory", WidgetSize::Medium4x2),
     ("system-monitor", "gpu", WidgetSize::Medium4x2),
     ("weather", "", WidgetSize::Medium4x2),
@@ -482,6 +482,8 @@ const PREVIEW_ROWS: [(&str, &str, WidgetSize); 26] = [
     ("alarm", "", WidgetSize::Medium4x2),
     ("album", "", WidgetSize::Small2x2),
     ("home", "", WidgetSize::Medium4x2),
+    ("sticky", "", WidgetSize::Small2x2),
+    ("controls", "", WidgetSize::Medium4x2),
     ("media", "now-playing", WidgetSize::Medium4x2),
     ("stocks", "", WidgetSize::Large4x4),
     ("system-monitor", "processes", WidgetSize::Medium4x2),

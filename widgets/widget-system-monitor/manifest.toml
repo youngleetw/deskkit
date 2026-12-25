@@ -14,13 +14,13 @@ family = "hardware-performance"
 variant = "overview"
 
 [permissions]
-telemetry = ["cpu.utility", "cpu.cores", "sensors.thermal", "memory.summary", "memory.detail", "gpu.engine", "gpu.detail", "process.top"]
+telemetry = ["cpu.utility", "cpu.cores", "sensors.thermal", "memory.summary", "memory.detail", "gpu.engine", "gpu.detail", "process.top", "disk.space"]
 network_http = []
 filesystem = "none"
 host_actions = ["system.task_manager"]
 
 [permissions.telemetry_by_mode]
-overview = ["cpu.utility", "memory.summary", "gpu.engine", "gpu.detail", "process.top"]
+overview = ["cpu.utility", "memory.summary", "gpu.engine", "gpu.detail", "process.top", "disk.space"]
 cpu = ["cpu.utility", "cpu.cores", "sensors.thermal", "process.top"]
 memory = ["memory.summary", "memory.detail", "process.top"]
 gpu = ["gpu.detail"]
@@ -28,7 +28,13 @@ processes = ["process.top", "memory.detail"]
 
 # 這些尺寸在任何設定下都看不到的資料，宿主不為它們採集（測試逐一對照實際畫面）
 [permissions.telemetry_hidden_at.overview]
+"disk.space" = ["narrow_1x2"]
 "process.top" = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2"]
+
+# 只有四環風格顯示磁碟用量：其他風格不為它讀取磁碟
+[permissions.telemetry_when."disk.space"]
+key = "chart_style"
+equals = "rings4"
 
 [permissions.telemetry_hidden_at.cpu]
 "process.top" = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2"]
@@ -130,6 +136,11 @@ picture = "bars_three"
 value = "sparkline_combo"
 label = "走勢"
 picture = "values_trend"
+
+[[config.options]]
+value = "rings4"
+label = "四環"
+picture = "rings_four"
 
 [[config]]
 key = "show_freq"

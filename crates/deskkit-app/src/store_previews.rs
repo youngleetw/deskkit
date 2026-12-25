@@ -151,6 +151,7 @@ fn render_style(
                 theme,
                 screen_origin_px: (0, 0),
                 photos: album_host::sample_photos(&nodes),
+                cover: crate::media_host::sample_cover(&nodes),
                 card_hover: 0.0,
                 nodes: nodes.into(),
                 opacity: 1.0,

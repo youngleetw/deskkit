@@ -98,12 +98,12 @@ pub const WIDGET_DATA: &[WidgetData] = &[
     },
     WidgetData {
         package: "com.deskkit.launcher",
-        config_keys: &["item_*"],
+        config_keys: &["item_*", "folder_name", "poster_folder", "posters"],
         folders: &[],
         in_scenes: true,
-        lost: "釘選的項目會全部移除。",
+        lost: "釘選的項目與替它們挑的海報會全部移除。",
         unsent: None,
-        untouched: Some("程式、檔案與資料夾本身不會刪除。"),
+        untouched: Some("程式、檔案、圖片與資料夾本身不會刪除。"),
     },
     WidgetData {
         package: "com.deskkit.album",
@@ -169,9 +169,33 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         untouched: None,
     },
     WidgetData {
-        // 宿主寫入的狀態：裝置名稱與播放位置
+        // 後兩項是宿主寫入的狀態：裝置名稱與播放位置
         package: "com.deskkit.media",
-        config_keys: &["audio_devices_state", "media_timeline_state"],
+        config_keys: &[
+            "lyrics_folder",
+            "audio_devices_state",
+            "media_timeline_state",
+        ],
+        folders: &[],
+        in_scenes: true,
+        lost: "選好的歌詞資料夾會清除。",
+        unsent: None,
+        untouched: Some("歌詞檔不受影響。"),
+    },
+    WidgetData {
+        // 文字只在它的隔離資料夾
+        package: "com.deskkit.sticky",
+        config_keys: &[],
+        folders: &[],
+        in_scenes: false,
+        lost: "便條上寫的內容會全部刪除。",
+        unsent: None,
+        untouched: None,
+    },
+    WidgetData {
+        // 宿主寫入的狀態：輸出裝置的名稱
+        package: "com.deskkit.controls",
+        config_keys: &["audio_devices_state"],
         folders: &[],
         in_scenes: false,
         lost: "",

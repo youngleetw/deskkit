@@ -1132,6 +1132,8 @@ mod tests {
             include_str!("../../../../widgets/widget-alarm/manifest.toml"),
             include_str!("../../../../widgets/widget-focus/manifest.toml"),
             include_str!("../../../../widgets/widget-timer/manifest.toml"),
+            include_str!("../../../../widgets/widget-sticky/manifest.toml"),
+            include_str!("../../../../widgets/widget-controls/manifest.toml"),
             include_str!("../../../../widgets/widget-media/manifest.toml"),
             include_str!("../../../../widgets/widget-weather/manifest.toml"),
             include_str!("../../../../widgets/widget-album/manifest.toml"),
@@ -1206,10 +1208,16 @@ mod tests {
             ("鬧鐘", vec![("alarm", None)]),
             ("照片", vec![("album", None)]),
             ("智慧家庭", vec![("home", None)]),
+            ("便條紙", vec![("sticky", None)]),
+            ("控制中心", vec![("controls", None)]),
             ("記憶體", vec![("system-monitor", Some("memory"))]),
             ("處理器", vec![("system-monitor", Some("cpu"))]),
             ("GPU", vec![("system-monitor", Some("gpu"))]),
-            ("農曆", vec![("time", Some("clock"))]),
+            // 行事曆與時鐘都有農曆的樣式
+            (
+                "農曆",
+                vec![("time", Some("calendar")), ("time", Some("clock"))],
+            ),
             ("行事曆", vec![("time", Some("calendar"))]),
             // 改名前的名稱也找得到
             ("處理序排行", vec![("system-monitor", Some("processes"))]),

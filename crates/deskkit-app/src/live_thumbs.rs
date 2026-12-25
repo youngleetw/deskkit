@@ -77,6 +77,8 @@ const STEP: Duration = Duration::from_millis(2);
 const DEFAULT_ORIGIN_PX: (i32, i32) = (96, 96);
 
 const ALBUM_ID: &str = "com.deskkit.album";
+/// 示意的專輯封面與相簿用同一組圖片
+const MEDIA_ID: &str = "com.deskkit.media";
 pub const AI_USAGE_ID: &str = "com.deskkit.ai-usage";
 const WEATHER_ID: &str = "com.deskkit.weather";
 const STOCKS_ID: &str = "com.deskkit.stocks";
@@ -970,7 +972,7 @@ impl LiveInstance {
             None
         } else {
             let (width_dip, height_dip) = req.size.dip_dimensions();
-            let (nodes, _) = self
+            let (mut nodes, _) = self
                 .sandbox
                 .on_render(ComponentFrameContext {
                     size: req.size,
@@ -985,6 +987,9 @@ impl LiveInstance {
                     tracing::warn!(id = %self.package, error = %err, "產生小工具預覽失敗");
                     ui_copy::THUMB_RENDER_FAILED.to_string()
                 })?;
+            if matches!(self.content, Content::Sample(_)) {
+                crate::media_host::dress_sample(&mut nodes);
+            }
             Some(nodes)
         };
         let epoch = self.epoch;
@@ -1177,7 +1182,11 @@ impl ThumbnailHost {
         self.leases.expire(now_ms);
         self.live
             .retain(|i| now_ms.abs_diff(i.last_used_ms) < SANDBOX_IDLE_MS);
-        if !self.live.iter().any(|i| i.package == ALBUM_ID) {
+        if !self
+            .live
+            .iter()
+            .any(|i| i.package == ALBUM_ID || i.package == MEDIA_ID)
+        {
             self.prepare.release_photos();
         }
     }
@@ -1388,7 +1397,9 @@ impl ThumbnailHost {
         let took = began.elapsed();
         self.stats.longest_content = self.stats.longest_content.max(took);
         if req.may_defer {
-            if crate::album_host::shows_photos(nodes) && !self.prepare.photos_ready() {
+            let pictures = crate::album_host::shows_photos(nodes)
+                || crate::media_host::shows_sample_cover(nodes);
+            if pictures && !self.prepare.photos_ready() {
                 req.preparing = true;
                 return Ok(());
             }

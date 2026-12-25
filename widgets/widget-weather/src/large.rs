@@ -115,7 +115,7 @@ pub(super) fn dew_point_c(temp_c: i32, humidity_pct: u8) -> Option<i32> {
 }
 
 /// 當地午夜起的分鐘數寫成 `17:08`。
-fn clock_text(minutes: u16) -> String {
+pub(super) fn clock_text(minutes: u16) -> String {
     format!("{}:{:02}", minutes / 60, minutes % 60)
 }
 
@@ -187,7 +187,7 @@ pub(super) fn pair_row((label, value): Pair) -> UiNode {
 }
 
 /// 兩欄的「名稱 …… 內容」，由左而右、由上而下。
-fn pair_grid(items: Vec<Pair>) -> UiNode {
+pub(super) fn pair_grid(items: Vec<Pair>) -> UiNode {
     let mut columns = [Vec::new(), Vec::new()];
     for (index, item) in items.into_iter().enumerate() {
         columns[index % 2].push(pair_row(item));
@@ -541,7 +541,7 @@ impl WeatherWidget {
         let mut parts = Vec::with_capacity(4);
         let mut title_note = Some(Self::rain_note(data));
         match self.style {
-            WeatherStyle::Standard => {
+            WeatherStyle::Standard | WeatherStyle::SunArc | WeatherStyle::Moon => {
                 let mut extras = Vec::new();
                 if self.show_details {
                     let facts =
@@ -628,7 +628,9 @@ impl WeatherWidget {
             return card(SECTION_GAP, sections(Some(title), parts));
         }
         match self.style {
-            WeatherStyle::Standard => self.render_wide_standard(data, now_ms),
+            WeatherStyle::Standard | WeatherStyle::SunArc | WeatherStyle::Moon => {
+                self.render_wide_standard(data, now_ms)
+            }
             WeatherStyle::Minimal => self.render_wide_minimal(data, now_ms),
             WeatherStyle::Metrics => self.render_wide_metrics(data, now_ms),
         }
@@ -791,6 +793,19 @@ impl WeatherWidget {
                 stack(right_title, right).with_flex_share(1.0),
             ],
         }
+    }
+}
+
+/// 6×4 的兩欄骨架，左欄寬度固定。
+pub(super) fn split_columns(left: Vec<UiNode>, right: Vec<UiNode>, left_width: f32) -> UiNode {
+    UiNode::HStack {
+        gap: WIDE_COLUMN_GAP,
+        padding: CARD_PADDING_DIP,
+        children: vec![
+            column(0.0, left).with_width(left_width),
+            UiNode::v_divider(),
+            column(0.0, right).with_flex_share(1.0),
+        ],
     }
 }
 

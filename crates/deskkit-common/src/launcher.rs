@@ -44,6 +44,10 @@ pub const OPEN_ACTION_PREFIX: &str = "launcher/open?slot=";
 pub const ADD_ACTION: &str = "launcher/add";
 /// 在管理中心開啟這個啟動器的設定（卡片放不下全部項目時的「+N」圖示磚）。
 pub const MORE_ACTION: &str = "launcher/more";
+/// 替第 N 個項目挑一張海報圖片的宿主動作路徑前綴（只開啟選檔視窗）。
+pub const POSTER_ACTION_PREFIX: &str = "launcher/poster?slot=";
+/// 重新讀取海報圖片。
+pub const RELOAD_POSTERS_ACTION: &str = "launcher/reload-posters";
 /// 卡片上「開啟第 N 個項目」圖示磚的動作識別碼前綴（`open:3`）。宿主以它對應
 /// 真實圖示與開啟回饋，因此小工具與宿主共用。
 pub const OPEN_TILE_PREFIX: &str = "open:";
@@ -266,6 +270,12 @@ pub fn open_action_path(slot: usize) -> String {
 #[must_use]
 pub fn slot_of_open_action(action_path: &str) -> Option<usize> {
     parse_slot(action_path.trim().strip_prefix(OPEN_ACTION_PREFIX)?)
+}
+
+/// 自「換海報」的宿主動作取出項目序號。
+#[must_use]
+pub fn slot_of_poster_action(action_path: &str) -> Option<usize> {
+    parse_slot(action_path.trim().strip_prefix(POSTER_ACTION_PREFIX)?)
 }
 
 /// 第 `slot` 個項目的圖示磚動作識別碼（`open:3`）。

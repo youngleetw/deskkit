@@ -31,7 +31,7 @@ const ALLOWED_CRATES_FILE: &str = "allowed-crates.toml";
 const BUILTIN_ALLOWED_CRATES: &str = include_str!("../../../community-repo/allowed-crates.toml");
 
 /// 官方小工具的顯示名稱；社群小工具不能取相同的名字（測試會核對 `widgets/`）。
-const OFFICIAL_NAMES: [&str; 13] = [
+const OFFICIAL_NAMES: [&str; 15] = [
     "AI 使用量",
     "鬧鐘",
     "相簿",
@@ -42,6 +42,8 @@ const OFFICIAL_NAMES: [&str; 13] = [
     "電力與裝置",
     "股市資訊",
     "系統監測",
+    "便條紙",
+    "快速控制",
     "日期與時間",
     "計時",
     "天氣預報",

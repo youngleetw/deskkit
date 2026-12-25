@@ -90,7 +90,9 @@ mod shown_telemetry;
 #[test]
 fn the_manifest_knows_which_sizes_show_each_channel() {
     let mut looks = vec![format!("mode = volume-mixer\n{DEVICES}")];
-    for style in ["classic", "minimal", "studio"] {
+    for style in [
+        "classic", "minimal", "studio", "vinyl", "lyrics", "spectrum",
+    ] {
         for devices in ["", DEVICES] {
             looks.push(format!(
                 "mode = now-playing\ndisplay_style = {style}\n{devices}"

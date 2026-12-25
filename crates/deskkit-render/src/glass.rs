@@ -365,6 +365,16 @@ impl Seen {
         }
     }
 
+    /// 換成這種字色（`true` 為深墨字）不會比另一種難讀：整體與最難讀的一小塊都是。
+    pub(crate) fn no_worse(self, dark: bool) -> bool {
+        /// 差這麼多看不出來
+        const SAME: f32 = 0.1;
+        let (to, from) = (usize::from(dark), usize::from(!dark));
+        [self.firmed, self.worst]
+            .iter()
+            .all(|c| c[to] + SAME >= c[from])
+    }
+
     /// 白字最難讀的一小塊還差多少（`0.0..=1.0`）。
     pub(crate) fn lacks(self) -> f32 {
         ((LEAST_TEXT_CONTRAST - self.worst[0]) / (LEAST_TEXT_CONTRAST - 1.6)).clamp(0.0, 1.0)

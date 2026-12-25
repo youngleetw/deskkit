@@ -39,7 +39,7 @@ impl MediaWidget {
     /// 動作所屬的模式：播放控制與系統捷徑固定屬於一方，音量類動作屬於目前顯示的模式。
     fn owner_of(&self, action_id: &str) -> MediaMode {
         match action_id {
-            "play_pause" | "prev" | "next" | "media_seek" => MediaMode::NowPlaying,
+            "play_pause" | "prev" | "next" | "media_seek" | "pick_lyrics" => MediaMode::NowPlaying,
             "refresh_devices" | "open_taskmgr" | "lock_pc" => MediaMode::VolumeMixer,
             _ => self.mode,
         }

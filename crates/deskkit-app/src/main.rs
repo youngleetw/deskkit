@@ -23,6 +23,7 @@ mod card_check;
 mod card_dialogs;
 mod card_drag;
 mod card_menu;
+mod controls_host;
 // 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
 #[cfg(test)]
 mod busy_pc_tests;
@@ -49,12 +50,15 @@ mod home_samples;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
+mod launcher_posters;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
 mod low_battery;
 mod manager_bench;
 mod manager_cover;
+mod media_host;
+mod net_quality;
 mod notifications;
 mod number_watch;
 mod open_targets;
@@ -110,8 +114,8 @@ use deskkit_common::widget_config::{
 };
 use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
-    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
-    RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
+    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, RefreshMode,
+    ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
     WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;
@@ -569,6 +573,8 @@ impl ActiveWidget {
             })
             .with_context(|| format!("WASM on_render 失敗 ({})", self.id()))?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+        let mut nodes = nodes;
+        media_host::dress(self, &mut nodes);
         Ok((nodes, elapsed_us))
     }
 }
@@ -3492,7 +3498,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let fullscreen_poll = (last_suspended
                 && !(hidden_all || session_locked || power_suspended))
                 || (!paused && widgets.iter().any(|w| w.covered));
-            let [w0, w1, w2, w3, w4, w5, w6] = wake_plan::desktop_inputs(
+            let [w0, w1, w2, w3, w4, w5, w6, w7] = wake_plan::desktop_inputs(
                 now,
                 paused,
                 worker.paces_ui_thread(),
@@ -3507,6 +3513,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 w4,
                 w5,
                 w6,
+                w7,
                 WakeInput::always(removals.next_due(), WakeReason::Removal),
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
@@ -3845,6 +3852,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             // `--perf-scenario hidden`：暖機後全部隱藏（`FP-10`）
             if std::mem::take(&mut perf_hide_pending) {
                 commands.push(TrayCommand::ToggleHideAll);
+            }
+            if commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    TrayCommand::SystemSettingsChanged
+                        | TrayCommand::DisplayTopologyChanged
+                        | TrayCommand::PowerResumed
+                )
+            }) {
+                controls_host::refresh();
             }
             for cmd in commands {
                 match cmd {
@@ -6639,6 +6656,9 @@ fn step_desktop_widgets_frame(
     }
     album_host::step(widgets, configs_dir, paint_resources);
     home_host::step(widgets, configs_dir);
+    media_host::step(widgets, configs_dir);
+    net_quality::step(widgets);
+    controls_host::step(widgets);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -7526,6 +7546,8 @@ fn execute_host_actions(
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
                         || home_host::handle(widget, action_path)
+                        || media_host::handle(widget, action_path)
+                        || controls_host::handle(widget, action_path)
                         || device_options::handle(widget, action_path)
                     {
                         continue;
@@ -7924,7 +7946,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
         for (slot, (size, theme, glass)) in variants.into_iter().enumerate() {
             let (w_dip, h_dip) = size.dip_dimensions();
-            let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                 size,
                 width_dip: w_dip,
                 height_dip: h_dip,
@@ -7933,6 +7955,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
+            media_host::dress_sample(&mut nodes);
             // 變體依序取樣桌布不同區域，檢驗玻璃材質在各種底圖上的可讀性
             let origin_x = 160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190;
             let origin_y = 120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170;
@@ -7943,6 +7966,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 theme,
                 screen_origin_px: (origin_x, origin_y),
                 photos: album_host::sample_photos(&nodes),
+                cover: media_host::sample_cover(&nodes),
                 card_hover: 0.0,
                 nodes: nodes.into(),
                 opacity: 1.0,
@@ -8093,7 +8117,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             );
             for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
                 let (w_dip, h_dip) = size.dip_dimensions();
-                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                     size: *size,
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -8102,6 +8126,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     accent_rgba: 0x0A84_FFFF,
                     timestamp_ms: now_ms,
                 })?;
+                media_host::dress_sample(&mut nodes);
                 let packet = RenderPacket {
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -8112,6 +8137,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
                     ),
                     photos: album_host::sample_photos(&nodes),
+                    cover: media_host::sample_cover(&nodes),
                     card_hover: 0.0,
                     nodes: nodes.into(),
                     opacity: 1.0,
@@ -10310,6 +10336,41 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 category("ai-tools", in_window(1000.0, 1000.0)),
             ),
         ),
+        (
+            "playing_1200",
+            only(
+                "media",
+                "media",
+                Some("now-playing"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "network_1200",
+            only(
+                "storage",
+                "io-network",
+                Some("network"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "launcher_1200",
+            only("ai-tools", "launcher", None, in_window(1200.0, 1000.0)),
+        ),
+        (
+            "overview_1200",
+            only(
+                "system",
+                "system-monitor",
+                Some("overview"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "sticky_1200",
+            only("focus", "sticky", None, in_window(1200.0, 1000.0)),
+        ),
         ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
         ("search_memory", searching("記憶體", (1000.0, 720.0))),
     ];
@@ -10783,7 +10844,7 @@ fn render_all_sizes(
     let mut rendered = Vec::with_capacity(pkg.manifest.widget.sizes.len());
     for size in &pkg.manifest.widget.sizes {
         let (width_dip, height_dip) = size.dip_dimensions();
-        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+        let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
             size: *size,
             width_dip,
             height_dip,
@@ -10792,6 +10853,7 @@ fn render_all_sizes(
             accent_rgba: 0x0A84_FFFF,
             timestamp_ms: now_ms,
         })?;
+        media_host::dress_sample(&mut nodes);
         rendered.push(nodes);
     }
     Ok(rendered)
@@ -10971,11 +11033,12 @@ impl LayoutAuditor<'_> {
         all_scales: bool,
     ) -> Result<()> {
         for (size, nodes) in pkg.manifest.widget.sizes.iter().zip(rendered) {
-            // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
-            let audit_fonts: &[Option<&str>] = if style.is_base {
-                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
-            } else {
+            // 每種樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）；
+            // 開關的相反值只用內建字型
+            let audit_fonts: &[Option<&str>] = if style.is_toggle {
                 &[None]
+            } else {
+                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
             };
             for &audit_font in audit_fonts {
                 self.check_nodes(pkg, style, *size, nodes, audit_font)?;
@@ -11064,6 +11127,7 @@ impl LayoutAuditor<'_> {
                 theme: self.theme,
                 screen_origin_px: (0, 0),
                 photos: album_host::sample_photos(nodes),
+                cover: media_host::sample_cover(nodes),
                 card_hover: 0.0,
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
@@ -11387,18 +11451,16 @@ fn feed_preview_samples(
         ]);
     }
     if pkg.id() == "com.deskkit.media" && sample_batch.media.is_none() {
-        sample_batch.media = Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        });
+        sample_batch.media = Some(thumbnails::demo_song());
         sample_batch.media_timeline = Some(thumbnails::demo_timeline(98, 243, now_ms));
     }
     push_demo_states(sandbox, pkg, now_ms, live_devices);
+    // 示意的歌之前先「聽過」幾首，「最近播放」才有內容；使用者真的在播放時不加
+    if pkg.id() == "com.deskkit.media" && sample_batch.media == Some(thumbnails::demo_song()) {
+        for earlier in thumbnails::demo_earlier_songs(now_ms) {
+            let _ = sandbox.on_telemetry(&earlier);
+        }
+    }
     feed_telemetry_series(
         sandbox,
         &sample_batch,
@@ -13317,7 +13379,8 @@ fn render_dirty_widgets(
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        let gpu_only = step_due || glass_moved || tone_changed || font_changed;
+        let art_moved = media_host::take_moved(w);
+        let gpu_only = step_due || glass_moved || tone_changed || font_changed || art_moved;
         if !w.dirty && !gpu_only {
             continue;
         }
@@ -13412,6 +13475,7 @@ fn render_dirty_widgets(
             font_family: w.font_family.clone(),
             tile_images: launcher_host::tile_images(w),
             photos: album_host::photos(w, show_outgoing),
+            cover: media_host::cover(w),
             card_hover: w.animator.card_hover(),
         };
 

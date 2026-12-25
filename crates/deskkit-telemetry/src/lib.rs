@@ -4,12 +4,15 @@
 
 pub mod audio_mixer;
 pub mod collectors;
+pub mod gateway_ping;
 pub mod hub;
 mod media_clock;
+pub mod media_live;
 pub mod media_smtc;
 mod media_watch;
 pub mod pace;
 mod perf_collectors;
+pub mod spectrum;
 mod volume_watch;
 pub mod weather_client;
 pub mod wireless;

@@ -1,4 +1,4 @@
-//! 官方套件與模式的靜態註冊表：13 個深度整合套件（每個家族恰好一個套件）、26 個內建模式，
+//! 官方套件與模式的靜態註冊表：15 個深度整合套件（每個家族恰好一個套件）、28 個內建模式，
 //! 以及依 ID／實例鍵的查詢與模糊搜尋。
 //!
 //! 這是官方套件、類別與模式的唯一真相來源：
@@ -52,7 +52,7 @@ pub struct WidgetVariant {
     pub aliases: &'static [&'static str],
 }
 
-/// 13 個官方家族／套件（依管理中心預設展示順序排列）。
+/// 15 個官方家族／套件（依管理中心預設展示順序排列）。
 pub const FAMILIES: &[WidgetFamily] = &[
     WidgetFamily {
         id: "hardware-performance",
@@ -60,6 +60,14 @@ pub const FAMILIES: &[WidgetFamily] = &[
         category_id: "system",
         package_id: "com.deskkit.system-monitor",
         aliases: &["硬體效能", "硬體", "效能"],
+        official: true,
+    },
+    WidgetFamily {
+        id: "controls",
+        name: "快速控制",
+        category_id: "system",
+        package_id: "com.deskkit.controls",
+        aliases: &["控制中心", "開關"],
         official: true,
     },
     WidgetFamily {
@@ -116,6 +124,14 @@ pub const FAMILIES: &[WidgetFamily] = &[
         category_id: "focus",
         package_id: "com.deskkit.timer",
         aliases: &["計時器"],
+        official: true,
+    },
+    WidgetFamily {
+        id: "sticky",
+        name: "便條紙",
+        category_id: "focus",
+        package_id: "com.deskkit.sticky",
+        aliases: &["便利貼", "便條"],
         official: true,
     },
     WidgetFamily {
@@ -178,7 +194,7 @@ pub const FAMILY_OTHER: WidgetFamily = WidgetFamily {
     official: false,
 };
 
-/// 26 個內建模式（依套件分組；每組第一個為該套件的預設模式）。
+/// 28 個內建模式（依套件分組；每組第一個為該套件的預設模式）。
 pub const VARIANTS: &[WidgetVariant] = &[
     // com.deskkit.system-monitor
     WidgetVariant {
@@ -220,6 +236,23 @@ pub const VARIANTS: &[WidgetVariant] = &[
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["處理序排行", "程序", "工作管理員"],
+    },
+    // com.deskkit.controls
+    WidgetVariant {
+        id: "controls",
+        name: "快速控制",
+        icon: "switch_on",
+        package_id: "com.deskkit.controls",
+        family_id: "controls",
+        aliases: &[
+            "控制中心",
+            "開關",
+            "Wi-Fi",
+            "藍牙",
+            "亮度",
+            "深色模式",
+            "HDR",
+        ],
     },
     // com.deskkit.io-network
     WidgetVariant {
@@ -338,6 +371,15 @@ pub const VARIANTS: &[WidgetVariant] = &[
         package_id: "com.deskkit.timer",
         family_id: "timer",
         aliases: &["專注番茄鐘", "番茄", "專注"],
+    },
+    // com.deskkit.sticky
+    WidgetVariant {
+        id: "sticky",
+        name: "便條紙",
+        icon: "note",
+        package_id: "com.deskkit.sticky",
+        family_id: "sticky",
+        aliases: &["便利貼", "便條", "筆記", "Sticky Notes"],
     },
     // com.deskkit.media
     WidgetVariant {
@@ -509,7 +551,7 @@ fn first_variant_of(family_id: &str) -> Option<&'static WidgetVariant> {
 /// 家族另比對整合後套件 ID 的尾段。
 ///
 /// - 家族命中時附上其**第一個**款式（若有）以便一歩定位；同一家族只出現一次。
-/// - 空查詢（或純空白）回傳全部 13 個官方家族；比對不到任何項目時回傳空 Vec。
+/// - 空查詢（或純空白）回傳全部 15 個官方家族；比對不到任何項目時回傳空 Vec。
 #[must_use]
 pub fn search(query: &str) -> Vec<SearchHit> {
     let needle = query.trim().to_lowercase();
@@ -572,9 +614,9 @@ mod tests {
     }
 
     #[test]
-    fn 註冊表完整性_家族十四個且唯一() {
-        assert_eq!(official_family_count(), 14);
-        assert_eq!(FAMILIES.len(), 14);
+    fn 註冊表完整性_家族十六個且唯一() {
+        assert_eq!(official_family_count(), 16);
+        assert_eq!(FAMILIES.len(), 16);
         let mut ids: Vec<&str> = FAMILIES.iter().map(|family| family.id).collect();
         let total = ids.len();
         ids.sort_unstable();
@@ -588,8 +630,8 @@ mod tests {
     }
 
     #[test]
-    fn 註冊表完整性_模式二十七個且全域唯一() {
-        assert_eq!(VARIANTS.len(), 27);
+    fn 註冊表完整性_模式二十九個且全域唯一() {
+        assert_eq!(VARIANTS.len(), 29);
         for variant in VARIANTS {
             let family = family_by_id(variant.family_id).expect("款式的家族必存在");
             assert_eq!(variant.package_id, family.package_id, "{}", variant.id);
@@ -606,7 +648,7 @@ mod tests {
         assert_eq!(variant_ids.len(), total);
     }
 
-    /// 規格表：14 個套件的名稱、類別與模式清單（順序即展示順序，第一個為預設模式）。
+    /// 規格表：16 個套件的名稱、類別與模式清單（順序即展示順序，第一個為預設模式）。
     #[test]
     fn 官方套件的類別與模式符合規格() {
         let spec: &[(&str, &str, &[&str])] = &[
@@ -615,6 +657,7 @@ mod tests {
                 "系統監測",
                 &["overview", "cpu", "memory", "gpu", "processes"],
             ),
+            ("com.deskkit.controls", "快速控制", &["controls"]),
             (
                 "com.deskkit.io-network",
                 "磁碟與網路",
@@ -638,6 +681,7 @@ mod tests {
                 "計時",
                 &["timer", "stopwatch", "pomodoro"],
             ),
+            ("com.deskkit.sticky", "便條紙", &["sticky"]),
             (
                 "com.deskkit.media",
                 "媒體與音效",
@@ -692,6 +736,8 @@ mod tests {
         for family_id in [
             "alarm",
             "focus-tasks",
+            "sticky",
+            "controls",
             "weather",
             "album",
             "home",
@@ -759,7 +805,7 @@ mod tests {
         assert_eq!(hits[0].family.id, "hardware-performance");
         assert_eq!(hits[0].variant.map(|variant| variant.id), Some("gpu"));
         let hits = search("  ");
-        assert_eq!(hits.len(), 14);
+        assert_eq!(hits.len(), 16);
         assert!(hits.iter().all(|hit| hit.family.official));
         assert!(hits.iter().all(|hit| hit.variant.is_some()));
         assert_eq!(search("zzz-不存在-zzz").len(), 0);

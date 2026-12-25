@@ -153,6 +153,7 @@ fn draw(
         font_family: None,
         tile_images: None,
         photos: Some(photos),
+        cover: None,
         card_hover: f32::from(u8::from(hover)),
     };
     let frame = target

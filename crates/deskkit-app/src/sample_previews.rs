@@ -42,7 +42,7 @@ const LAUNCHER_ITEMS: [&str; 6] = [
     "Figma | https://www.figma.com",
 ];
 /// 示意內容不採用使用者這些設定：帳號、私人網址，以及會讓示意裝置被濾掉的條件。
-const DROPPED_KEYS: [&str; 8] = [
+const DROPPED_KEYS: [&str; 9] = [
     "ics_url",
     "google_client_id",
     "google_client_secret",
@@ -51,6 +51,7 @@ const DROPPED_KEYS: [&str; 8] = [
     "apple_app_password",
     "device_keyword",
     "folder",
+    "lyrics_folder",
 ];
 
 /// 宿主目前的資料。
@@ -88,10 +89,15 @@ pub fn needs_sample(
         ("com.deskkit.time", "calendar") => {
             on("show_events") && !wire("calendar_events_state").contains(";ev=")
         }
-        // 待辦內容不帶進預覽（`preview_settings`），也讀不到卡片上的計時、紀錄與鬧鐘，
-        // 使用者的照片只出現在桌面的卡片上：預覽永遠沒有真實內容
+        // 待辦與便條紙的內容不帶進預覽（`preview_settings`），也讀不到卡片上的計時、紀錄與鬧鐘，
+        // 使用者的照片只出現在桌面的卡片上，開關的狀態也只送到那裡：預覽永遠沒有真實內容
         (
-            "com.deskkit.focus" | "com.deskkit.timer" | "com.deskkit.alarm" | "com.deskkit.album",
+            "com.deskkit.focus"
+            | "com.deskkit.timer"
+            | "com.deskkit.alarm"
+            | "com.deskkit.album"
+            | "com.deskkit.sticky"
+            | "com.deskkit.controls",
             _,
         ) => true,
         ("com.deskkit.media", "now-playing") => {

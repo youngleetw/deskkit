@@ -2041,6 +2041,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-controls"
+version = "0.11.0"
+dependencies = [
+ "deskkit-render",
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-focus"
 version = "0.11.0"
 dependencies = [
@@ -2082,6 +2090,14 @@ dependencies = [
 name = "widget-power"
 version = "0.11.0"
 dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
+name = "widget-sticky"
+version = "0.11.0"
+dependencies = [
+ "deskkit-render",
  "deskkit-sdk",
 ]
 

@@ -64,6 +64,60 @@ struct CachedBitmap {
     brush: Option<ID2D1BitmapBrush1>,
 }
 
+impl CachedBitmap {
+    /// 第一次需要時建立點陣圖筆刷。
+    ///
+    /// # Safety
+    /// `ctx` 必須是有效的裝置內容。
+    unsafe fn ensure_brush(&mut self, ctx: &ID2D1DeviceContext) -> Result<(), RenderError> {
+        // SAFETY: 點陣圖與筆刷屬於 `ctx` 的同一個裝置；參數結構存活至呼叫結束。
+        unsafe {
+            if self.brush.is_none() {
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                };
+                let brush_props = D2D1_BRUSH_PROPERTIES {
+                    opacity: 1.0,
+                    transform: Matrix3x2::identity(),
+                };
+                self.brush = Some(
+                    ctx.CreateBitmapBrush(
+                        &self.bitmap,
+                        Some(&raw const props),
+                        Some(&raw const brush_props),
+                    )
+                    .map_err(|e| {
+                        crate::device::classify_dx_error("CreateBitmapBrush(tile icon)", &e)
+                    })?,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 裁切填滿用的點陣圖筆刷（與圖示共用快取）；呼叫端自行設定位置與縮放。
+///
+/// # Safety
+/// `ctx` 必須是有效的裝置內容。
+pub(super) unsafe fn image_brush(
+    ctx: &ID2D1DeviceContext,
+    resources: &PaintResourceCache,
+    image: &TileImage,
+) -> Result<ID2D1BitmapBrush1, RenderError> {
+    let mut cache = resources.tile_bitmaps.borrow_mut();
+    // SAFETY: 由呼叫端保證 `ctx` 有效。
+    unsafe {
+        let cached = cache.entry(ctx, image)?;
+        cached.ensure_brush(ctx)?;
+    }
+    let missing = || RenderError::DeviceInit("tile image brush".to_string());
+    let cached = cache.entries.get(&TileBitmapCache::key(image));
+    cached.and_then(|c| c.brush.clone()).ok_or_else(missing)
+}
+
 /// 圖示磚的繪圖資源快取：點陣圖示的 GPU 點陣圖（鍵為像素緩衝區的位址）。
 /// 所有繪圖內容都來自同一個共用 `ID2D1Device`，資源可跨卡片與離屏繪製共用；裝置重建時
 /// 整個 `PaintResourceCache` 跟著重建。
@@ -73,6 +127,10 @@ pub(super) struct TileBitmapCache {
 }
 
 impl TileBitmapCache {
+    fn key(image: &TileImage) -> usize {
+        Arc::as_ptr(&image.bgra).cast::<u8>() as usize
+    }
+
     /// 取得（必要時建立）`image` 的 GPU 點陣圖快取項目。
     ///
     /// # Safety
@@ -82,7 +140,7 @@ impl TileBitmapCache {
         ctx: &ID2D1DeviceContext,
         image: &TileImage,
     ) -> Result<&mut CachedBitmap, RenderError> {
-        let key = Arc::as_ptr(&image.bgra).cast::<u8>() as usize;
+        let key = Self::key(image);
         if !self.entries.contains_key(&key) {
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -228,7 +286,7 @@ pub(super) unsafe fn draw_tile(
 }
 
 /// 以 `(cx, cy)` 為中心、邊長 `side` 的 Apple 圓角方形。
-fn rounded_square(cx: f32, cy: f32, side: f32) -> D2D1_ROUNDED_RECT {
+pub(super) fn rounded_square(cx: f32, cy: f32, side: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: cx - side * 0.5,
@@ -246,7 +304,7 @@ fn rounded_square(cx: f32, cy: f32, side: f32) -> D2D1_ROUNDED_RECT {
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
-unsafe fn draw_image(
+pub(super) unsafe fn draw_image(
     ctx: &ID2D1DeviceContext,
     resources: &PaintResourceCache,
     image: &TileImage,
@@ -261,27 +319,7 @@ unsafe fn draw_image(
     unsafe {
         let cached = cache.entry(ctx, image)?;
         if image.has_opaque_corners() {
-            if cached.brush.is_none() {
-                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                    interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                };
-                let brush_props = D2D1_BRUSH_PROPERTIES {
-                    opacity: 1.0,
-                    transform: Matrix3x2::identity(),
-                };
-                cached.brush = Some(
-                    ctx.CreateBitmapBrush(
-                        &cached.bitmap,
-                        Some(&raw const props),
-                        Some(&raw const brush_props),
-                    )
-                    .map_err(|e| {
-                        crate::device::classify_dx_error("CreateBitmapBrush(tile icon)", &e)
-                    })?,
-                );
-            }
+            cached.ensure_brush(ctx)?;
             if let Some(brush) = &cached.brush {
                 #[allow(clippy::cast_precision_loss)]
                 let (sx, sy) = (side / image.width as f32, side / image.height as f32);
@@ -477,7 +515,7 @@ unsafe fn fill_tint(
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
-unsafe fn draw_glyph(
+pub(super) unsafe fn draw_glyph(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpuDevice,
     resources: &PaintResourceCache,
