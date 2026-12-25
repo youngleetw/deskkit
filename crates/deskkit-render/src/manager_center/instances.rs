@@ -1099,6 +1099,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
+    #[allow(clippy::panic)]
     fn page_of_a_widget_not_on_the_desktop_highlights_its_category() {
         use super::super::gallery::SidebarRow;
         use super::super::gallery_paint::highlighted_row;

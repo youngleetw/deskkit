@@ -1752,6 +1752,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
+    #[allow(clippy::panic)]
     fn a_folded_row_is_repainted_when_its_preview_arrives_later() {
         use super::super::{retained::Damage, tests::paint_offscreen};
         let gpu = crate::SharedGpuDevice::new_warp().expect("warp");

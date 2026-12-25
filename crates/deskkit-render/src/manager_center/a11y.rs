@@ -643,10 +643,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
             let label = gallery_paint::others_label(ui, &id)?;
             Description {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
-                ..Description::button(
-                    format!("{name}，{label}"),
-                    "列出或收起不符合搜尋的樣式",
-                )
+                ..Description::button(format!("{name}，{label}"), "列出或收起不符合搜尋的樣式")
             }
         }
         HitId::ShelfFoldAll => {

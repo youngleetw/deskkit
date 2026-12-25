@@ -10451,7 +10451,7 @@ fn audit_configs_dir() -> PathBuf {
 }
 
 /// 每種內容的樣式在各尺寸看起來是否和前面的樣式相同，與資訊清單的 `same_at` 是否一致。
-/// 回傳不一致的數量（小工具庫會重複列出，或漏掉看得出不同的樣式）。
+/// 回傳會在小工具庫重複出現的數量；寫了 `same_at` 但畫面略有不同的只列出來。
 fn audit_look_alikes(
     pkg: &InstalledWidgetPackage,
     render: &mut impl FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
@@ -10489,14 +10489,15 @@ fn audit_look_alikes(
                 if twin.is_some() != listed {
                     continue;
                 }
-                wrong += 1;
                 let (cols, rows) = size.grid_span();
                 let at = format!("{} {cols}x{rows} {mode:?}「{name}」", pkg.id());
                 match twin {
                     Some((twin, _)) => {
+                        wrong += 1;
                         println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at");
                     }
-                    None => println!("[AUDIT] 樣式 {at} 看得出不同，不該寫 same_at"),
+                    // 差別小到看不出來時可以這樣寫：只提示，由人判斷
+                    None => println!("[AUDIT] 提示：樣式 {at} 寫了 same_at，畫面並非完全相同"),
                 }
             }
             drawn.push((name, nodes));

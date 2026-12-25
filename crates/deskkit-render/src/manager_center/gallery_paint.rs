@@ -842,14 +842,20 @@ impl ShelfFolds {
 /// 一種內容在目前清單上列出的樣式數；不在清單上時為 `None`。
 pub fn listed_looks(ui: &ManagerUiState, id: &ContentId) -> Option<usize> {
     let groups = shelf_groups(ui);
-    let content = groups.iter().flat_map(|g| &g.contents).find(|c| c.id == *id)?;
+    let content = groups
+        .iter()
+        .flat_map(|g| &g.contents)
+        .find(|c| c.id == *id)?;
     Some(content.looks.len())
 }
 
 /// 搜尋時「另外 N 種」的按鈕文字；沒有藏起來的樣式時為 `None`。
 pub fn others_label(ui: &ManagerUiState, id: &ContentId) -> Option<String> {
     let groups = shelf_groups(ui);
-    let content = groups.iter().flat_map(|g| &g.contents).find(|c| c.id == *id)?;
+    let content = groups
+        .iter()
+        .flat_map(|g| &g.contents)
+        .find(|c| c.id == *id)?;
     match content.others {
         0 => None,
         _ if ui.shelf.every_look.contains(id) => Some("只看符合的".to_string()),

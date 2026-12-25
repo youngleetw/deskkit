@@ -57,7 +57,8 @@ pub(crate) mod fs_lock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_config;
 
-/// 小工具的樣子（模式與款式）：小工具庫列出的每一張卡片
+/// 小工具的樣子（模式與款式）：小工具庫列出的每一張卡片（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
 pub mod widget_look;
 
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
