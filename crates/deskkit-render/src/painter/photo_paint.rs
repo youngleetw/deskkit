@@ -1,10 +1,10 @@
 //! 照片卡片（相簿）的繪製：滿版照片、換片效果、日期的字色與照片上的播放鍵。
 //!
-//! 照片以點陣圖筆刷填進卡片外形，格子的直邊用矩形裁切，換片時不建立圖層。GPU 點陣圖依像素
-//! 緩衝區快取，宿主換掉照片後在下一次畫照片時釋放。
+//! 照片以點陣圖筆刷填進卡片外形，格子的直邊用矩形裁切，換片時不建立圖層。GPU 點陣圖依照片
+//! 快取，宿主換掉照片後在下一次畫照片時釋放。桌面上的照片只留 GPU 這一份。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use deskkit_common::ColorRgba;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -22,7 +22,9 @@ use super::{PaintResourceCache, draw_icon, linear_gradient_brush, make_brush, mi
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::icons::{ButtonStyle, IconSurface, button_style, is_hover_only};
 use crate::layout::{DrawPrimitive, PrimitiveKind};
-use crate::photo::{MAX_PHOTO_CELLS, PhotoAsset, PhotoImage, PhotoPose, PhotoSet, cover};
+use crate::photo::{
+    MAX_PHOTO_CELLS, PhotoAsset, PhotoImage, PhotoPixels, PhotoPose, PhotoSet, cover,
+};
 use crate::theme::ThemePalette;
 use crate::{RenderError, RenderPacket};
 
@@ -46,29 +48,37 @@ const fn ink(a: f32) -> ColorRgba {
     ColorRgba::new(INK[0], INK[1], INK[2], a)
 }
 
-/// 照片的 GPU 點陣圖筆刷（鍵為像素緩衝區的位址）。
+/// 照片的 GPU 點陣圖筆刷（鍵為 [`PhotoPixels`] 的位址；弱參考保證位址不被重複使用）。
 #[derive(Default)]
 pub(super) struct PhotoBitmapCache {
-    entries: HashMap<usize, (Arc<[u8]>, ID2D1BitmapBrush1)>,
+    entries: HashMap<usize, (Weak<PhotoPixels>, ID2D1BitmapBrush1)>,
 }
 
 impl PhotoBitmapCache {
     /// 釋放宿主已經換掉的照片。
     pub(super) fn evict_stale(&mut self) {
         self.entries
-            .retain(|_, (pixels, _)| Arc::strong_count(pixels) > 1);
+            .retain(|_, (photo, _)| photo.strong_count() > 0);
     }
 
+    /// 釋放還能由記憶體重新產生的複本；像素已經放掉的照片只剩 GPU 這一份，要留著。
+    pub(super) fn release_rebuildable(&mut self) {
+        self.entries
+            .retain(|_, (photo, _)| photo.upgrade().is_some_and(|photo| photo.only_on_gpu()));
+    }
+
+    /// 照片的筆刷；GPU 上沒有、像素也已經放掉（裝置剛重建）時為 `None`。
+    ///
     /// # Safety
     /// `ctx` 必須是有效的裝置內容。
     unsafe fn brush(
         &mut self,
         ctx: &ID2D1DeviceContext,
         photo: &PhotoImage,
-    ) -> Result<ID2D1BitmapBrush1, RenderError> {
-        let key = Arc::as_ptr(&photo.bgra).cast::<u8>() as usize;
+    ) -> Result<Option<ID2D1BitmapBrush1>, RenderError> {
+        let key = Arc::as_ptr(&photo.pixels) as usize;
         if let Some((_, brush)) = self.entries.get(&key) {
-            return Ok(brush.clone());
+            return Ok(Some(brush.clone()));
         }
         let (width, height) = photo.size();
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -87,20 +97,22 @@ impl PhotoBitmapCache {
             interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
         };
         // SAFETY: `PhotoImage::new` 保證像素長度為 `寬 × 高 × 4`；Direct2D 只在呼叫期間讀取來源。
-        let brush = unsafe {
+        let brush = photo.upload(|bgra| unsafe {
             let bitmap = ctx
                 .CreateBitmap(
                     D2D_SIZE_U { width, height },
-                    Some(photo.bgra.as_ptr().cast()),
+                    Some(bgra.as_ptr().cast()),
                     width.saturating_mul(4),
                     &raw const props,
                 )
                 .map_err(|e| classify_dx_error("CreateBitmap(photo)", &e))?;
             ctx.CreateBitmapBrush(&bitmap, Some(&raw const brush_props), None)
-                .map_err(|e| classify_dx_error("CreateBitmapBrush(photo)", &e))?
-        };
-        self.entries
-            .insert(key, (Arc::clone(&photo.bgra), brush.clone()));
+                .map_err(|e| classify_dx_error("CreateBitmapBrush(photo)", &e))
+        })?;
+        if let Some(brush) = &brush {
+            self.entries
+                .insert(key, (Arc::downgrade(&photo.pixels), brush.clone()));
+        }
         Ok(brush)
     }
 }
@@ -211,7 +223,13 @@ impl PhotoScene {
                     .and_then(|p| p.cells.get(asset.slot))
                     .map(crate::photo::PhotoCell::layers)
                     .unwrap_or_default();
-                if layers.is_empty() {
+                let mut brushes = Vec::with_capacity(layers.len());
+                for (photo, pose) in layers {
+                    if let Some(brush) = cache.brush(ctx, photo)? {
+                        brushes.push((photo, brush, pose));
+                    }
+                }
+                if brushes.is_empty() {
                     clipped(ctx, &snapped, || {
                         let brush = make_brush(ctx, palette.button_bg)?;
                         ctx.FillGeometry(shape, &brush, None);
@@ -219,8 +237,7 @@ impl PhotoScene {
                     })?;
                     continue;
                 }
-                for (photo, pose) in layers {
-                    let brush = cache.brush(ctx, photo)?;
+                for (photo, brush, pose) in brushes {
                     draw_photo(ctx, photo, &brush, pose, &snapped, shape)?;
                 }
             }
@@ -596,6 +613,51 @@ mod tests {
             let contrast = (light(over(glyph, back)) + 0.05) / (light(back) + 0.05);
             assert!(contrast >= 4.0, "{photo:?}: {contrast}");
         }
+    }
+
+    #[test]
+    fn a_desktop_photo_lives_only_on_the_gpu_and_looks_the_same() {
+        use deskkit_common::{ThemeMode, UiNode};
+
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let bytes: Vec<u8> = (0..160_u8)
+            .flat_map(|y| (0..160_u8).flat_map(move |x| [x, y, x ^ y, 255]))
+            .collect();
+        let kept = PhotoImage::new(160, 160, bytes).expect("photo");
+        let size = kept.byte_len();
+        let tree = UiNode::Image {
+            asset_id: "photo:0:fill".into(),
+            corner_radius: 0.0,
+        };
+        let packet = |photo: &PhotoImage| RenderPacket {
+            photos: Some(Arc::new(PhotoSet::still([Arc::new(photo.clone())]))),
+            ..RenderPacket::from_tree(160.0, 160.0, 1.0, ThemeMode::Dark, (0, 0), &tree)
+        };
+        let mut offscreen = crate::painter::OffscreenRenderer::new(&gpu);
+        let mut draw = |photo: &PhotoImage| {
+            let frame = offscreen.render_to_frame(&gpu, &packet(photo), None);
+            frame.expect("draw").bgra_pixels
+        };
+        let expected = draw(&kept);
+        assert_eq!(kept.byte_len(), size, "示意圖片可以畫在好幾個地方");
+
+        let once = kept.release_after_upload();
+        assert_eq!(once.byte_len(), size, "畫之前還在");
+        assert!(draw(&once) == expected);
+        assert_eq!(once.byte_len(), 0, "畫過之後只留 GPU 的那份");
+        assert!(draw(&once) == expected, "之後照樣能畫");
+        // 桌面長時間看不到而釋放快取：只剩 GPU 這一份的照片要留著
+        offscreen.resources.release_rebuildable();
+        let back = offscreen.render_to_frame(&gpu, &packet(&once), None);
+        assert!(
+            back.expect("draw").bgra_pixels == expected,
+            "釋放快取之後相簿不能變成空白"
+        );
+
+        // 換了裝置：沒有像素時畫中性底色，不出錯
+        let mut fresh = crate::painter::OffscreenRenderer::new(&gpu);
+        let blank = fresh.render_to_frame(&gpu, &packet(&once), None);
+        assert!(blank.expect("draw").bgra_pixels != expected);
     }
 
     #[test]

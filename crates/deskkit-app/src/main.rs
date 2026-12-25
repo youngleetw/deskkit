@@ -40,6 +40,8 @@ mod logging;
 mod low_battery;
 mod manager_bench;
 mod manager_cover;
+#[cfg(test)]
+mod memory_bench;
 mod notifications;
 mod open_targets;
 mod package_file;
@@ -59,6 +61,7 @@ mod style_matrix;
 mod thumb_bench;
 mod thumbnails;
 mod tray_commands;
+mod unplaced;
 mod updater;
 mod virtual_desktops;
 mod wake_plan;
@@ -369,7 +372,7 @@ fn imported_font_paths(fonts_root: &Path) -> Vec<PathBuf> {
 }
 
 /// 常駐桌面卡片實際用到的已匯入字型檔：只有啟用中小工具實際生效的字族才載入，
-/// 匯入但未使用的字型不佔常駐程序記憶體（DirectWrite 記憶體內載入會複製整個檔案）。
+/// 匯入但未使用的字型不必讀取與解析。
 fn referenced_font_paths(fonts_root: &Path, persisted: &PersistedLayout) -> Vec<PathBuf> {
     // 只看「顯示在桌面」的小工具實際生效的字型：停用小工具的覆寫與沒人跟隨的全域字型都不載入
     let mut families: Vec<String> = persisted
@@ -481,8 +484,8 @@ fn wake_after_pause(widgets: &mut [ActiveWidget]) {
     wake_all_widgets(widgets);
 }
 
-/// 桌面放不下而暫未顯示的小工具，每隔這麼久重新嘗試找空位。
-const UNPLACED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// 桌面放不下而暫未顯示的小工具，就算桌面看起來沒有變化，每隔這麼久也再找一次空位（見 [`unplaced`]）。
+const UNPLACED_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 兩次喚醒之間至少間隔這麼久：8ms ≈ 120Hz 幀間隔——類比時鐘的指針得以依螢幕刷新率預約
 /// 每幀更新，其他小工具就算每次都預約「現在 + 1 ms」也不會讓 UI 執行緒空轉。
@@ -3061,6 +3064,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
     sync_all_widget_exclusions(&mut widgets, &desktop_icons);
     let mut last_unplaced_retry = Instant::now();
+    let mut unplaced = unplaced::Unplaced::default();
     // 換堆疊成員後延後寫入版面檔的時間（結束時一定寫入）
     let mut stack_save_due: Option<Instant> = None;
     // 移出、解散、復原與管理中心的堆疊變更：等桌面靜止後依序執行（`FP-78`）
@@ -5592,13 +5596,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             continue;
         }
 
-        // 桌面曾經放不下的小工具：空間可能因圖示移動、解析度或工作列改變而釋出，定期重新嘗試
-        if widget_notes.values().any(|note| note == NOTE_NO_ROOM)
-            && last_unplaced_retry.elapsed() >= UNPLACED_RETRY_INTERVAL
-            && !widgets
-                .iter()
-                .any(|w| w.window.is_dragging() || w.glide.is_some())
-        {
+        // 桌面曾經放不下的小工具：圖示、其他卡片、解析度或工作列改變時重新找空位
+        if unplaced.retry_due(
+            &widget_notes,
+            &active_specs,
+            &widgets,
+            &monitors,
+            &desktop_icons,
+            last_unplaced_retry,
+        ) {
             last_unplaced_retry = Instant::now();
             let retry_specs: Vec<ActiveSpec> = active_specs
                 .iter()
@@ -5772,6 +5778,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         &mut desktop_fonts_loaded,
                         &mut widgets,
                     );
+                    album_host::gpu_lost();
                     wallpaper = rebuilt.wallpaper;
                     gpu_lost = None;
                     gpu_retry.rebuilt(gpu_recovery::any_missing(&widgets), Instant::now());
@@ -11988,7 +11995,7 @@ fn spawn_missing_widgets(
             occupied.push(rect);
             planned.push((pkg, key.as_str(), *size, mon, rect));
         } else {
-            tracing::info!(id = %key, size = ?size, "桌面已無空位，小工具暫不顯示");
+            tracing::debug!(id = %key, size = ?size, "桌面已無空位");
             notes.insert(key.clone(), NOTE_NO_ROOM.to_string());
         }
     }

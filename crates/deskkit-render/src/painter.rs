@@ -327,12 +327,12 @@ impl PaintResourceCache {
     }
 
     /// 釋放下次繪製時會自動重新產生的點陣圖（投影、文字層、照片與圖示的複本）：桌面長時間看不到時使用。
-    /// 卡片目前的畫面不受影響。
+    /// 卡片目前的畫面不受影響。只留在 GPU 上的相簿照片不釋放，否則回來時沒有像素可畫。
     pub fn release_rebuildable(&mut self) {
         self.text_layer = None;
         self.shadow_bitmaps.clear();
         self.tile_bitmaps = std::cell::RefCell::default();
-        self.photo_bitmaps = std::cell::RefCell::default();
+        self.photo_bitmaps.borrow_mut().release_rebuildable();
     }
 
     /// 重新載入使用者免安裝字型檔並清空文字格式快取，使新匯入或刪除的字型立即於下一幀生效。

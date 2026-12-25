@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::MediaSnapshot;
@@ -17,6 +18,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 
+use crate::media_names::{Names, Signs};
 use crate::media_watch::MediaSignal;
 
 /// 沒有播放器時多久重新連線一次：媒體服務重新啟動後，舊的連線不會再有工作階段。
@@ -73,6 +75,8 @@ struct SessionHook {
     app: String,
     properties: Option<i64>,
     playback: Option<i64>,
+    /// 曲名等內容改變過，還沒重新讀取
+    renamed: Arc<AtomicBool>,
 }
 
 fn app_of(session: &Session) -> String {
@@ -85,8 +89,11 @@ fn app_of(session: &Session) -> String {
 impl SessionHook {
     fn new(session: Session, signal: &Arc<MediaSignal>) -> Self {
         let on_properties = Arc::clone(signal);
+        let renamed = Arc::new(AtomicBool::new(true));
+        let on_renamed = Arc::clone(&renamed);
         let properties = session
             .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                on_renamed.store(true, Ordering::Release);
                 on_properties.report();
                 Ok(())
             }))
@@ -103,6 +110,7 @@ impl SessionHook {
             session,
             properties,
             playback,
+            renamed,
         }
     }
 }
@@ -125,6 +133,7 @@ pub(crate) struct MediaWatch {
     // 先解除播放器的通知，再放掉連線
     session: Option<SessionHook>,
     manager: Option<ManagerHook>,
+    names: Names,
 }
 
 impl MediaWatch {
@@ -139,6 +148,7 @@ impl MediaWatch {
     pub(crate) fn release(&mut self) {
         self.session = None;
         self.manager = None;
+        self.names = Names::default();
     }
 
     /// 採集目前 Windows 11 SMTC 作用中媒體會話快照。
@@ -152,7 +162,11 @@ impl MediaWatch {
         let old = hook.since.elapsed() > RECONNECT;
         let media = hook.manager.GetCurrentSession().ok().and_then(|session| {
             self.listen(&session);
-            read_session(&session)
+            // 沒有登記到通知時每次都讀
+            let told = self.session.as_ref().is_none_or(|hook| {
+                hook.properties.is_none() || hook.renamed.swap(false, Ordering::AcqRel)
+            });
+            read_session(&session, &mut self.names, told)
         });
         if media.is_none() && old {
             self.release();
@@ -177,15 +191,22 @@ impl MediaWatch {
     }
 }
 
-fn read_session(session: &Session) -> Option<MediaSnapshot> {
+/// `(曲名, 創作者, 專輯)`；要等播放器回應。
+fn read_names(session: &Session) -> Option<[String; 3]> {
     let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-    let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-    let album = props
-        .AlbumTitle()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+    let text = |value: windows::core::Result<windows::core::HSTRING>| {
+        value
+            .map(|s| s.to_string().trim().to_string())
+            .unwrap_or_default()
+    };
+    Some([
+        text(props.Title()),
+        text(props.Artist()),
+        text(props.AlbumTitle()),
+    ])
+}
 
+fn read_session(session: &Session, names: &mut Names, told: bool) -> Option<MediaSnapshot> {
     let raw_app = session
         .SourceAppUserModelId()
         .map(|s| s.to_string())
@@ -198,25 +219,30 @@ fn read_session(session: &Session) -> Option<MediaSnapshot> {
         .and_then(|info| info.PlaybackStatus().ok())
         .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
 
+    let (position, length) = session.GetTimelineProperties().ok().map_or((0, 0), |tl| {
+        let start = tl.StartTime().map_or(0, |t| t.Duration);
+        let end = tl.EndTime().map_or(0, |t| t.Duration);
+        let pos = tl.Position().map_or(0, |t| t.Duration);
+        (pos.saturating_sub(start), end.saturating_sub(start))
+    });
     let (position_secs, duration_secs) =
-        session.GetTimelineProperties().ok().map_or((0, 0), |tl| {
-            let start = tl.StartTime().map_or(0, |t| t.Duration);
-            let end = tl.EndTime().map_or(0, |t| t.Duration);
-            let pos = tl.Position().map_or(0, |t| t.Duration);
-            (
-                ticks_100ns_to_secs(pos.saturating_sub(start)),
-                ticks_100ns_to_secs(end.saturating_sub(start)),
-            )
-        });
+        (ticks_100ns_to_secs(position), ticks_100ns_to_secs(length));
 
-    if title.trim().is_empty() && artist.trim().is_empty() && source_app.is_empty() {
+    let signs = Signs {
+        app: &raw_app,
+        length,
+        position,
+    };
+    let [title, artist, album] = names.get(signs, told, Instant::now(), || read_names(session))?;
+
+    if title.is_empty() && artist.is_empty() && source_app.is_empty() {
         return None;
     }
 
     Some(MediaSnapshot {
-        title: title.trim().to_string(),
-        artist: artist.trim().to_string(),
-        album: album.trim().to_string(),
+        title,
+        artist,
+        album,
         source_app,
         is_playing,
         position_secs: if duration_secs > 0 {

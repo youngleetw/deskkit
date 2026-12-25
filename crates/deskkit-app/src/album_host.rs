@@ -169,6 +169,20 @@ pub fn step(widgets: &mut [ActiveWidget], configs_dir: &Path, resources: &mut Pa
     });
 }
 
+/// GPU 裝置重建之後呼叫：照片在記憶體裡沒有複本，重新解碼目前顯示的。
+pub fn gpu_lost() {
+    let any = HOST.with_borrow_mut(|host| {
+        for card in host.cards.values_mut() {
+            card.player.gpu_lost();
+        }
+        !host.cards.is_empty()
+    });
+    if any {
+        // 這一輪的 `step` 已經過了：主迴圈不要先睡著
+        wake_thread(current_thread_id());
+    }
+}
+
 /// 下一次需要醒來的時間。
 pub fn next_due(widgets: &[ActiveWidget], at: Instant) -> Option<Instant> {
     HOST.with_borrow(|host| {

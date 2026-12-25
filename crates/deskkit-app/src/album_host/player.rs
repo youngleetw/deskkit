@@ -232,6 +232,8 @@ pub struct Player {
     decoded_for: Vec<(u32, u32)>,
     /// 畫面上的照片來自舊的清單：位置不能沿用
     stale: bool,
+    /// GPU 裝置重建過：畫面上的照片已經沒有像素，等著重新解碼
+    lost: bool,
     /// 下一個要換的格子
     turn: usize,
     due_ms: Option<u64>,
@@ -269,6 +271,7 @@ impl Player {
             frames: Vec::new(),
             decoded_for: Vec::new(),
             stale: false,
+            lost: false,
             turn: 0,
             due_ms: None,
             pending: None,
@@ -395,7 +398,27 @@ impl Player {
         self.retry_at = Some(now.at);
     }
 
+    /// GPU 裝置重建了：照片只存在舊的裝置上，以同樣的位置重新解碼。
+    pub fn gpu_lost(&mut self) {
+        if !self.has_photos() {
+            return;
+        }
+        if self.trouble.is_some() {
+            // 資料夾不在，沒有東西可以重新解碼：改為顯示原因
+            self.frames.clear();
+            return;
+        }
+        for frame in self.frames.iter_mut().flatten() {
+            frame.motion = None;
+        }
+        self.decoded_for.clear();
+        self.lost = true;
+    }
+
     fn missing(&mut self, now: Now) {
+        if std::mem::take(&mut self.lost) {
+            self.frames.clear();
+        }
         self.listing = None;
         self.bad.clear();
         self.trouble = Some(Trouble::Missing);
@@ -563,7 +586,7 @@ impl Player {
             listing: self.listing.clone().unwrap_or_default(),
             sequence: self.sequence.clone(),
             // 剛讀完清單或只是換尺寸時不必再看一次資料夾
-            check: (pending != Pending::Fill).then(|| self.settings.source.clone()),
+            check: (pending != Pending::Fill || self.lost).then(|| self.settings.source.clone()),
             pick,
             wants,
             bad: self.bad.clone(),
@@ -620,8 +643,22 @@ impl Player {
     }
 
     fn show(&mut self, pending: Pending, shots: Vec<Shot>, prefs: MotionPrefs, now: Now) {
+        let lost = self.lost;
         if pending == Pending::Fill {
+            if lost && shots.is_empty() && self.total() > 0 {
+                // 暫時讀不到（例如隨身碟剛被拔掉）：稍後重新讀取資料夾
+                self.missing(now);
+                return;
+            }
             self.decoded_for.clone_from(&self.cells);
+            if std::mem::take(&mut self.lost) {
+                // 沒有重新解碼成功的不留下空的位置
+                for (cell, frame) in self.frames.iter_mut().enumerate() {
+                    if !shots.iter().any(|s| s.cell == cell) {
+                        *frame = None;
+                    }
+                }
+            }
         }
         self.known = self.total();
         let Some(last) = shots.iter().map(|s| s.pos).max() else {
@@ -643,13 +680,15 @@ impl Player {
             };
             let before = slot.take();
             let previous_date = before.as_ref().and_then(|b| b.date);
-            let motion = before.filter(|_| !length.is_zero()).map(|b| Motion {
-                previous: b.image,
-                kind,
-                forward,
-                started: now.at,
-                length,
-            });
+            let motion = before
+                .filter(|_| !length.is_zero() && !lost)
+                .map(|b| Motion {
+                    previous: b.image,
+                    kind,
+                    forward,
+                    started: now.at,
+                    length,
+                });
             *slot = Some(Frame {
                 pos: shot.pos,
                 index: shot.index,
