@@ -21,4 +21,6 @@ wasm-component = ["deskkit-sdk/wasm-component"]
 deskkit-sdk.workspace = true
 
 [dev-dependencies]
+deskkit-home.workspace = true
 deskkit-render.workspace = true
+serde_json.workspace = true

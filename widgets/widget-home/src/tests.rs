@@ -560,3 +560,78 @@ fn a_tile_lights_up_only_while_the_device_is_known_to_be_on() {
     let gone = [("\"link\":\"online\"", "\"link\":\"offline\"")];
     assert_eq!(tile(&gone, "power:a"), None);
 }
+
+/// 宿主真正送出的狀態：鍵帶小數點、選項的值是數字、沒有錯誤時為空字串。
+#[test]
+fn the_real_host_state_can_be_read_and_answered() {
+    use deskkit_home::controls::{Choice, Control as Sent, ControlType};
+    use deskkit_home::state::{CardChoice, DeviceView, Link as SentLink, Snapshot};
+    use serde_json::json;
+
+    let id = "00000000000000aa";
+    let control = |key: &str, role, kind, value| Sent {
+        key: key.to_string(),
+        label: "名稱",
+        role,
+        kind,
+        value,
+        min: None,
+        max: None,
+        step: None,
+        unit: "",
+        options: Vec::new(),
+    };
+    let snapshot = Snapshot {
+        status: deskkit_home::state::Status::Ok,
+        updated: 9,
+        devices: vec![DeviceView {
+            id: id.to_string(),
+            name: "落地燈".to_string(),
+            room: String::new(),
+            kind: "light",
+            link: SentLink::Online,
+            on: Some(true),
+            busy: false,
+            error: String::new(),
+            seen: 0,
+            controls: vec![
+                Sent {
+                    min: Some(json!(1)),
+                    max: Some(json!(100)),
+                    step: Some(json!(1)),
+                    unit: "%",
+                    ..control("2.2", "brightness", ControlType::Range, json!(60))
+                },
+                Sent {
+                    options: vec![
+                        Choice {
+                            v: 0,
+                            label: "一般".to_string(),
+                        },
+                        Choice {
+                            v: 3,
+                            label: "閱讀".to_string(),
+                        },
+                    ],
+                    ..control("2.5", "mode", ControlType::Choice, json!(0))
+                },
+                control("a2.1", "action", ControlType::Action, json!(null)),
+            ],
+            basic: false,
+        }],
+        scenes: Vec::new(),
+    };
+    let wire = format!("home_state={}", snapshot.card_json(&CardChoice::default()));
+    let mut w = widget("device", &wire);
+    let shown = texts(&w, WidgetSize::Large4x4);
+    assert!(shown.iter().any(|t| t.contains("60%")), "{shown:?}");
+    assert!(w.on_action("choice_1_1"));
+    assert!(w.on_action("run_2"));
+    assert_eq!(
+        take_open_uri_calls(),
+        [
+            format!("deskkit-action://home/set?id={id}&key=2.5&value=3"),
+            format!("deskkit-action://home/run?id={id}&key=a2.1"),
+        ]
+    );
+}
