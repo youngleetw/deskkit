@@ -9,6 +9,7 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -37,6 +38,8 @@ use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFO
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows::core::{PCWSTR, w};
 
+use crate::hub::{ChannelSet, TelemetryChannel};
+
 /// 處理序排行每個榜單保留的項目數。
 const TOP_PROCESS_COUNT: usize = 8;
 /// GPU 引擎類型最多回報的數量。
@@ -46,8 +49,11 @@ const GPU_ADAPTER_CACHE_SECS: u64 = 60;
 /// `STATUS_INFO_LENGTH_MISMATCH`：`NtQuerySystemInformation` 緩衝區不足。
 const STATUS_INFO_LENGTH_MISMATCH: i32 = i32::from_ne_bytes(0xC000_0004_u32.to_ne_bytes());
 
-/// 開啟差值型計數器後先等這麼久再讀第一次：間隔太短的比率沒有意義。
-pub(crate) const RATE_BASELINE: Duration = Duration::from_millis(50);
+/// 兩次讀取差值型計數器至少相隔這麼久：間隔太短的比率沒有意義。
+const RATE_BASELINE: Duration = Duration::from_millis(50);
+/// 上一次讀取超過這麼久（沒有卡片要這份資料、暫停中）就重新取基線：拿它計算會把很久的平均當成現在。
+/// 比任何一種正常的採集間隔長（Windows 省電模式每 3 秒）。
+pub(crate) const BASELINE_MAX_AGE: Duration = Duration::from_secs(5);
 
 /// 延遲初始化狀態：頻道第一次取樣時才嘗試開啟，失敗後不再重試以免每秒重複付出開啟成本。
 pub(crate) enum Lazy<T> {
@@ -69,37 +75,68 @@ impl<T> Lazy<T> {
 }
 
 /// RAII 封裝的 PDH 查詢控制代碼。
-struct PdhQuery(PDH_HQUERY);
+pub(crate) struct PdhQuery {
+    handle: PDH_HQUERY,
+    /// 上一次讀取的時間，也就是下一次比率的起點
+    collected_at: Cell<Option<Instant>>,
+}
 
 impl PdhQuery {
-    fn open() -> Option<Self> {
-        let mut query = PDH_HQUERY::default();
+    pub(crate) fn open() -> Option<Self> {
+        let mut handle = PDH_HQUERY::default();
         // SAFETY: 傳入有效輸出指標；成功後由 `Drop` 保證呼叫 `PdhCloseQuery`。
-        let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &raw mut query) };
-        (status == 0).then_some(Self(query))
+        let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &raw mut handle) };
+        (status == 0).then(|| Self {
+            handle,
+            collected_at: Cell::new(None),
+        })
     }
 
-    fn add(&self, path: PCWSTR) -> Option<PDH_HCOUNTER> {
+    pub(crate) fn add(&self, path: PCWSTR) -> Option<PDH_HCOUNTER> {
         let mut counter = PDH_HCOUNTER::default();
-        // SAFETY: `self.0` 為有效查詢控制代碼，`path` 為 NUL 結尾靜態寬字串。
-        let status = unsafe { PdhAddEnglishCounterW(self.0, path, 0, &raw mut counter) };
+        // SAFETY: `self.handle` 為有效查詢控制代碼，`path` 為 NUL 結尾靜態寬字串。
+        let status = unsafe { PdhAddEnglishCounterW(self.handle, path, 0, &raw mut counter) };
         (status == 0).then_some(counter)
     }
 
     fn collect(&self) -> bool {
-        // SAFETY: `self.0` 在 `Drop` 前維持有效。
-        unsafe { PdhCollectQueryData(self.0) == 0 }
+        self.collected_at.set(Some(Instant::now()));
+        // SAFETY: `self.handle` 在 `Drop` 前維持有效。
+        unsafe { PdhCollectQueryData(self.handle) == 0 }
+    }
+
+    /// 沒有基線或基線太舊時重新讀一次，作為下一次比率的起點。
+    pub(crate) fn renew(&self) {
+        let fresh = self
+            .collected_at
+            .get()
+            .is_some_and(|at| at.elapsed() <= BASELINE_MAX_AGE);
+        if !fresh {
+            let _ = self.collect();
+        }
+    }
+
+    /// 讀取差值型計數器：先確定基線是最近的，而且至少隔了 [`RATE_BASELINE`]。
+    pub(crate) fn collect_rates(&self) -> bool {
+        self.renew();
+        if let Some(at) = self.collected_at.get() {
+            let wait = RATE_BASELINE.saturating_sub(at.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        self.collect()
     }
 }
 
 impl Drop for PdhQuery {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        if !self.handle.is_invalid() {
             // SAFETY: 釋放由 `PdhOpenQueryW` 建立之查詢控制代碼（連同其下所有計數器）。
             unsafe {
-                let _ = PdhCloseQuery(self.0);
+                let _ = PdhCloseQuery(self.handle);
             }
-            self.0 = PDH_HQUERY::default();
+            self.handle = PDH_HQUERY::default();
         }
     }
 }
@@ -261,9 +298,6 @@ impl CpuCoresQuery {
         let utility = query.add(w!(r"\Processor Information(*)\% Processor Utility"))?;
         let base_frequency = query.add(w!(r"\Processor Information(*)\Processor Frequency"));
         let performance = query.add(w!(r"\Processor Information(*)\% Processor Performance"));
-        // 差值型計數器需先預採一次基線
-        let _ = query.collect();
-        std::thread::sleep(RATE_BASELINE);
         Some(Self {
             query,
             utility,
@@ -277,7 +311,7 @@ impl CpuCoresQuery {
 
     fn sample(&mut self) -> Option<CpuCoresSnapshot> {
         self.total = TotalRow::default();
-        if !self.query.collect() {
+        if !self.query.collect_rates() {
             return None;
         }
         self.rows.clear();
@@ -363,7 +397,6 @@ impl DiskIoQuery {
         let read_bytes = query.add(w!(r"\PhysicalDisk(*)\Disk Read Bytes/sec"))?;
         let write_bytes = query.add(w!(r"\PhysicalDisk(*)\Disk Write Bytes/sec"))?;
         let idle_time = query.add(w!(r"\PhysicalDisk(*)\% Idle Time"));
-        let _ = query.collect();
         Some(Self {
             query,
             read_bytes,
@@ -374,7 +407,7 @@ impl DiskIoQuery {
     }
 
     fn sample(&mut self) -> Option<DiskIoSnapshot> {
-        if !self.query.collect() {
+        if !self.query.collect_rates() {
             return None;
         }
         let mut rows: Vec<DiskRow> = Vec::new();
@@ -624,7 +657,6 @@ impl GpuDetailQuery {
         let engines = query.add(w!(r"\GPU Engine(*)\Utilization Percentage"))?;
         let dedicated_usage = query.add(w!(r"\GPU Adapter Memory(*)\Dedicated Usage"));
         let shared_usage = query.add(w!(r"\GPU Adapter Memory(*)\Shared Usage"));
-        let _ = query.collect();
         Some(Self {
             query,
             engines,
@@ -653,7 +685,7 @@ impl GpuDetailQuery {
     }
 
     fn sample(&mut self) -> Option<GpuDetailSnapshot> {
-        if !self.query.collect() {
+        if !self.query.collect_rates() {
             return None;
         }
         let adapter = self.adapter_info();
@@ -860,6 +892,14 @@ impl ProcessSampler {
     fn sample(&mut self) -> Option<ProcessSnapshot> {
         let valid_len = self.query()?;
         let now = Instant::now();
+        // 很久以前的一次不能當基線：從頭計算，下一次取樣才有使用率
+        if self
+            .sampled_at
+            .is_some_and(|at| now.duration_since(at) > BASELINE_MAX_AGE)
+        {
+            self.sampled_at = None;
+            self.previous.clear();
+        }
         let elapsed_100ns = self
             .sampled_at
             .map(|at| now.duration_since(at).as_nanos() / 100)
@@ -1084,6 +1124,25 @@ impl PerformanceCollectors {
         }
     }
 
+    /// 即將讀取 `due`：太舊的基線先一起換新，之後只需要等一次。
+    pub(crate) fn renew_baselines(&mut self, due: ChannelSet) {
+        if due.contains(TelemetryChannel::CpuCores)
+            && let Some(cores) = self.cpu_cores.get_or_init(CpuCoresQuery::open)
+        {
+            cores.query.renew();
+        }
+        if due.contains(TelemetryChannel::DiskIo)
+            && let Some(disk) = self.disk_io.get_or_init(DiskIoQuery::open)
+        {
+            disk.query.renew();
+        }
+        if (due.contains(TelemetryChannel::GpuDetail) || due.contains(TelemetryChannel::GpuEngine))
+            && let Some(gpu) = self.gpu_detail.get_or_init(GpuDetailQuery::open)
+        {
+            gpu.query.renew();
+        }
+    }
+
     pub(crate) fn sample_cpu_cores(&mut self, perf: &mut PerformanceBatch) {
         // 剛開啟查詢、尚無第二筆樣本時回傳 `None`，此時保留前值
         if let Some(snapshot) = self
@@ -1156,6 +1215,53 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn an_old_or_missing_baseline_is_never_the_start_of_a_rate() {
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        let mut all = PerformanceCollectors::new(1);
+        let mut due = ChannelSet::default();
+        for channel in [
+            TelemetryChannel::CpuCores,
+            TelemetryChannel::DiskIo,
+            TelemetryChannel::GpuDetail,
+        ] {
+            due.insert(channel);
+        }
+        all.renew_baselines(due);
+        let queries = [
+            all.cpu_cores.get_or_init(|| None).map(|q| &q.query),
+            all.disk_io.get_or_init(|| None).map(|q| &q.query),
+            all.gpu_detail.get_or_init(|| None).map(|q| &q.query),
+        ];
+        // 建置機可能沒有其中某一種計數器
+        for query in queries.into_iter().flatten() {
+            let opened = query.collected_at.get().expect("開啟後已有基線");
+            assert!(query.collect_rates());
+            let read = query.collected_at.get().expect("讀過");
+            assert!(read - opened >= RATE_BASELINE, "第一次的間隔太短");
+            // 正常的間隔：沿用上一次，不另取基線
+            query.collected_at.set(ago(3));
+            let before = query.collected_at.get();
+            query.renew();
+            assert_eq!(query.collected_at.get(), before);
+            // 頻道停了十分鐘後再訂閱
+            if let Some(old) = ago(600) {
+                query.collected_at.set(Some(old));
+                query.renew();
+                let at = query.collected_at.get().expect("基線");
+                assert!(at.elapsed() < BASELINE_MAX_AGE, "沿用了十分鐘前的基線");
+            }
+        }
+        let mut sampler = ProcessSampler::new(1);
+        assert!(sampler.sample().is_some_and(|s| s.top_cpu.is_empty()));
+        std::thread::sleep(RATE_BASELINE);
+        assert!(sampler.sample().is_some_and(|s| !s.top_cpu.is_empty()));
+        if let Some(old) = ago(600) {
+            sampler.sampled_at = Some(old);
+            assert!(sampler.sample().is_some_and(|s| s.top_cpu.is_empty()));
+        }
+    }
 
     #[test]
     fn disks_without_readings_are_unknown_and_no_disks_is_an_empty_list() {

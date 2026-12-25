@@ -70,11 +70,25 @@ impl Pace {
         }) as u64
     }
 
-    /// 距離下一拍的毫秒數。
+    /// 距離下一個還沒處理的拍的毫秒數；`last_beat` 為最近處理過的一拍（[`Self::slot`]）。
+    ///
+    /// 不在節拍上重新啟動計時器時（改變更新速度、恢復），即將到來或剛過幾毫秒的那一拍不會漏掉。
     #[must_use]
-    pub fn ms_until_next(self, now_unix_ms: u64) -> u32 {
-        let next = self.slot(now_unix_ms) + u64::from(self.period_ms + SECOND_PHASE_MS);
-        u32::try_from(next.saturating_sub(now_unix_ms)).unwrap_or(self.period_ms)
+    pub fn ms_until_next(self, now_unix_ms: u64, last_beat: Option<u64>) -> u32 {
+        let period = u64::from(self.period_ms);
+        let mut beat = now_unix_ms / period * period;
+        // 剛過的一拍還來得及
+        if now_unix_ms - beat > u64::from(PHASE_TOLERANCE_MS) {
+            beat += period;
+        }
+        // 時鐘往回調時，上一拍可能在很久以後：不等它
+        if let Some(last) = last_beat.filter(|&last| last <= now_unix_ms + period) {
+            while beat <= last {
+                beat += period;
+            }
+        }
+        let due = beat + u64::from(SECOND_PHASE_MS);
+        u32::try_from(due.saturating_sub(now_unix_ms).max(1)).unwrap_or(self.period_ms)
     }
 
     /// `now` 之後的第一個整秒是否也是一拍。
@@ -107,13 +121,13 @@ mod tests {
     fn run(pace: Pace, for_ms: u64, drift_per_tick: i64, jitter: u64) -> Vec<u64> {
         let mut noise = Noise(7);
         let start = START + 123;
-        let mut due = start + u64::from(pace.ms_until_next(start));
+        let mut due = start + u64::from(pace.ms_until_next(start, None));
         let mut wakes = Vec::new();
         while due < start + for_ms {
             let now = due + noise.next(jitter);
             wakes.push(now);
             due = if pace.needs_rephase(now) {
-                now + u64::from(pace.ms_until_next(now))
+                now + u64::from(pace.ms_until_next(now, Some(pace.slot(now))))
             } else {
                 due.saturating_add_signed(i64::from(pace.period_ms) + drift_per_tick)
             };
@@ -147,7 +161,11 @@ mod tests {
 
     #[test]
     fn beats_fall_on_whole_and_half_seconds_and_even_seconds() {
-        let after = |rate, now| now + u64::from(Pace::new(rate, false).ms_until_next(now));
+        // 節拍上重新對齊：這一拍已經處理過
+        let after = |rate, now| {
+            let pace = Pace::new(rate, false);
+            now + u64::from(pace.ms_until_next(now, Some(pace.slot(now))))
+        };
         assert_eq!(after(UpdateRate::Standard, START + 700), START + 1_005);
         assert_eq!(after(UpdateRate::Fast, START + 5), START + 505);
         assert_eq!(after(UpdateRate::Fast, START + 520), START + 1_005);
@@ -157,6 +175,23 @@ mod tests {
         // 遲到很久：下一拍仍在整拍
         assert_eq!(after(UpdateRate::Fast, START + 460), START + 1_005);
         assert_eq!(after(UpdateRate::Fast, START + 430), START + 505);
+    }
+
+    /// 不在節拍上重新啟動計時器（例如剛改變更新速度）：即將到來與剛過的一拍都不會漏掉。
+    #[test]
+    fn arming_between_beats_does_not_skip_the_next_one() {
+        let pace = Pace::new(UpdateRate::Standard, false);
+        let after = |now, last| now + u64::from(pace.ms_until_next(now, last));
+        let last = Some(START);
+        assert_eq!(after(START + 990, last), START + 1_005);
+        assert_eq!(after(START + 941, None), START + 1_005);
+        // 整秒剛過、計時器還沒觸發
+        assert_eq!(after(START + 1_002, last), START + 1_005);
+        assert_eq!(after(START + 1_030, last), START + 1_031);
+        // 這一拍已經處理過：等下一拍
+        assert_eq!(after(START + 1_030, Some(START + 1_000)), START + 2_005);
+        // 時鐘往回調一小時
+        assert_eq!(after(START + 300, Some(START + 3_600_000)), START + 1_005);
     }
 
     #[test]

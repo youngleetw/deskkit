@@ -37,6 +37,7 @@ mod launcher_host;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
+mod low_battery;
 mod manager_bench;
 mod manager_cover;
 mod notifications;
@@ -136,10 +137,10 @@ use deskkit_runtime::{
 use deskkit_telemetry::{
     AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
     TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, WirelessPolicy,
-    control_audio_device, control_master_audio, control_media_playback, current_output_devices,
+    control_audio_device, control_master_audio, current_output_devices,
     enumerate_audio_output_devices, fetch_live_weather_state, request_output_switch,
-    serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
-    watch_audio_devices,
+    send_media_command, serialize_audio_devices_state, take_audio_devices_changed,
+    take_switch_report, watch_audio_devices,
 };
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
@@ -2984,6 +2985,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let wasm_host = new_wasm_host(opts, Some(default_widget_data_root()))?;
     // 小工具通知（`FP-34`）：宿主保存的排程與送出；只有桌面上的宿主會送出通知
     let mut notifier = notifications::Notifier::start(&wasm_host, &layout_path, current_unix_ms());
+    let mut low_battery = low_battery::LowBattery::default();
     let is_first_run = !persisted.onboarding_completed;
     if is_first_run && persisted.enabled_widgets.is_empty() {
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
@@ -3514,6 +3516,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             });
         }
 
+        // 低電量通知：卡片被蓋住、收在堆疊後面或暫停中也照樣判斷
+        low_battery.tick(&worker, &notifier, &registry, &persisted, &configs_dir);
         // 小工具通知（`FP-34`）：送出到期的排程
         notifier.tick(notifications::NotifyTick {
             now_ms: current_unix_ms(),
@@ -3786,6 +3790,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut widgets,
                                     );
                                     // 管理中心開著時通知照常送出
+                                    low_battery.tick(
+                                        &worker,
+                                        &notifier,
+                                        &registry,
+                                        &persisted,
+                                        &configs_dir,
+                                    );
                                     notifier.tick(notifications::NotifyTick {
                                         now_ms: current_unix_ms(),
                                         registry: &registry,
@@ -5995,8 +6006,7 @@ fn step_desktop_widgets_frame(
         worker.refresh_volume();
     }
 
-    let snap = worker.latest_snapshot();
-    let batch = if snap.timestamp_ms != 0 && snap.timestamp_ms != *last_telemetry_ts {
+    let (batch, fresh) = if let Some((snap, fresh)) = worker.take_snapshot(*last_telemetry_ts) {
         *last_telemetry_ts = snap.timestamp_ms;
         if let Some(ref bat) = snap.battery {
             worker.set_power_saver_mode(bat.battery_saver);
@@ -6006,9 +6016,9 @@ fn step_desktop_widgets_frame(
                 || deskkit_desktop::is_remote_session(),
         );
         device_options::settle(widgets, &snap, configs_dir, false);
-        Some(snap)
+        (Some(snap), fresh)
     } else {
-        None
+        (None, deskkit_telemetry::ChannelSet::default())
     };
     // 進階效能批次（每核心／處理序排行／磁碟活動等）僅在有新遙測時讀取；未宣告對應權限者由執行期遮罩
     let performance = batch.as_ref().map(|_| worker.latest_performance_snapshot());
@@ -6349,11 +6359,11 @@ fn step_desktop_widgets_frame(
             continue;
         }
 
-        // 沒有宣告任何頻道的小工具不進沙盒：批次裡沒有它能讀的東西
-        if let (Some(b), Some(p), false) = (
+        // 沒有宣告任何頻道，或兩拍之間只讀了它沒有宣告的頻道（音量、媒體的通知）：不進沙盒
+        if let (Some(b), Some(p), true) = (
             batch.as_ref(),
             performance.as_ref(),
-            w.pkg.manifest.permissions.telemetry.is_empty(),
+            fresh.any_declared(&w.pkg.manifest.permissions.telemetry),
         ) {
             if w.sandbox
                 .on_telemetry_with_performance(b, p)
@@ -7262,30 +7272,10 @@ fn execute_host_actions(
                         continue;
                     }
                     match action_path.trim() {
-                        "media/play-pause" => {
-                            let _ = std::thread::Builder::new()
-                                .name("deskkit-smtc-ctrl".to_string())
-                                .spawn(|| {
-                                    let _ = control_media_playback(MediaControlCommand::PlayPause);
-                                });
-                            needs_telemetry_refresh = true;
-                        }
-                        "media/next" => {
-                            let _ = std::thread::Builder::new()
-                                .name("deskkit-smtc-ctrl".to_string())
-                                .spawn(|| {
-                                    let _ = control_media_playback(MediaControlCommand::Next);
-                                });
-                            needs_telemetry_refresh = true;
-                        }
-                        "media/prev" => {
-                            let _ = std::thread::Builder::new()
-                                .name("deskkit-smtc-ctrl".to_string())
-                                .spawn(|| {
-                                    let _ = control_media_playback(MediaControlCommand::Previous);
-                                });
-                            needs_telemetry_refresh = true;
-                        }
+                        // 播放器真的改變後才重新讀取，而且只讀媒體
+                        "media/play-pause" => send_media_command(MediaControlCommand::PlayPause),
+                        "media/next" => send_media_command(MediaControlCommand::Next),
+                        "media/prev" => send_media_command(MediaControlCommand::Previous),
                         "power/lock" => {
                             let _ = lock_workstation();
                         }

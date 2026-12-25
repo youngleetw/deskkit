@@ -12,7 +12,7 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use deskkit_battery::{Reading, Sighting, Source};
+use deskkit_battery::{Reading, Sighting, Source, merge};
 use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 use serde_json::Value;
 
@@ -82,7 +82,7 @@ fn connected_name(speak: &str) -> Option<String> {
                     .any(|w| w.ends_with(['腦', '脑']) || *w == "PC")
         });
     let name = name.trim();
-    (connected && !name.is_empty()).then(|| name.to_string())
+    (connected && !name.is_empty()).then(|| merge::short_name(name))
 }
 
 /// 中文的連線字樣可以用到的詞。沒有「未」「無法」「中斷」，所以沒有連線的說法一定不符。
@@ -287,6 +287,13 @@ mod tests {
     const EN: &str = "Test Phone - Connected to your PC";
 
     /// 規格範例 1–4（自行編寫，不是擷取的內容）。
+    #[test]
+    fn a_very_long_phone_name_is_cut() {
+        let speak = format!("{} - Connected to your PC", "n".repeat(100_000));
+        let name = connected_name(&speak).expect("名稱");
+        assert_eq!(name.chars().count(), merge::MAX_NAME_CHARS);
+    }
+
     #[test]
     fn reads_english_and_japanese() {
         let phone = |name: &str, p, c| Some((name.to_string(), Some(p), c));

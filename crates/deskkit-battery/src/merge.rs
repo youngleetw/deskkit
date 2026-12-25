@@ -143,10 +143,28 @@ fn drop_duplicate_xinput(all: &mut Vec<Sighting>) {
     }
 }
 
+/// 裝置名稱最多幾個字；名稱由裝置或手機決定，可以非常長。
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// 整理成可以顯示與儲存的名稱：控制字元換成空白，太長時截斷並加上「…」。
+#[must_use]
+pub fn short_name(raw: &str) -> String {
+    let mut chars = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c });
+    let mut name: String = chars.by_ref().take(MAX_NAME_CHARS).collect();
+    if chars.next().is_some() {
+        name.pop();
+        name.push('…');
+    }
+    name
+}
+
 fn finish(s: Sighting, now_unix_ms: u64) -> WirelessDeviceBattery {
     let reading = s.reading;
     let mut device = WirelessDeviceBattery {
-        name: s.name.trim().to_string(),
+        name: short_name(&s.name),
         kind: s.kind,
         percent: reading.percent.unwrap_or(0),
         charging: reading.charging == Some(true),
@@ -202,6 +220,17 @@ mod tests {
             list(vec![field, system, vendor]),
             [("MX Master 3S".to_string(), 72)]
         );
+    }
+
+    #[test]
+    fn very_long_names_are_cut() {
+        let long = "耳".repeat(5_000);
+        let found = list(vec![sighting(Source::Bluetooth, 1, &long, 50)]);
+        assert_eq!(found[0].0.chars().count(), MAX_NAME_CHARS);
+        assert!(found[0].0.ends_with('…'));
+        let fits = "a".repeat(MAX_NAME_CHARS);
+        assert_eq!(short_name(&fits), fits);
+        assert_eq!(short_name(" A\nB "), "A B");
     }
 
     #[test]

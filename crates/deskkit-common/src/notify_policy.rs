@@ -721,6 +721,9 @@ pub struct NotifyStore {
     /// 已送出的共用排程（`套件 ID|id` → 送出時間；見 [`SHARED_ID_PREFIX`]）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_sent: BTreeMap<String, u64>,
+    /// 這次放電已經通知過低電量的裝置，舊的在前
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub low_battery: Vec<String>,
 }
 
 impl Default for NotifyStore {
@@ -732,6 +735,7 @@ impl Default for NotifyStore {
             scheduled: Vec::new(),
             events: BTreeMap::new(),
             shared_sent: BTreeMap::new(),
+            low_battery: Vec::new(),
         }
     }
 }

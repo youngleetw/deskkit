@@ -21,7 +21,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskkit_common::update_rate::UpdateRate;
-use deskkit_common::{MaskedTelemetryBatch, PerformanceBatch};
+use deskkit_common::{
+    BatterySnapshot, MaskedTelemetryBatch, PerformanceBatch, WirelessDeviceBattery,
+};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_EVENT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{
     CancelWaitableTimer, CreateEventW, CreateWaitableTimerExW, GetCurrentThreadId, INFINITE,
@@ -31,13 +33,18 @@ use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 use windows::core::PCWSTR;
 
 use crate::collectors::WindowsTelemetryProvider;
-use crate::hub::{TelemetryChannel, TelemetryHub};
+use crate::hub::{ChannelSet, TelemetryChannel, TelemetryHub};
+use crate::media_watch::MediaSignal;
 use crate::pace::Pace;
 use crate::volume_watch::VolumeSignal;
 use crate::{WirelessCollector, WirelessPolicy};
 
 /// 兩次因音量通知而讀取之間至少間隔這麼久。
 const VOLUME_GAP: Duration = Duration::from_millis(40);
+/// 兩次因媒體通知而讀取之間至少間隔這麼久；換歌時會連續收到幾則。
+const MEDIA_GAP: Duration = Duration::from_millis(100);
+/// 只剩背景工作時，Windows 可以延後多久叫醒。
+const BACKGROUND_TOLERANCE_MS: u32 = 10_000;
 
 /// UI 執行緒接收最新遙測批次之自訂視窗訊息 ID（`WM_APP + 0x101`）。
 pub const WM_APP_TELEMETRY: u32 = WM_APP + 0x101;
@@ -143,20 +150,30 @@ impl WaitableTimerGuard {
         }
     }
 
-    fn arm_coalesced(&self, pace: Pace) -> bool {
-        // 負值代表相對時間，單位為 100ns（1ms = 10_000 * 100ns）。首拍對齊下一個整拍之後不久，
-        // 與小工具預約的整秒喚醒合併成一次（`FP-11`）
-        let due_time: i64 = -(i64::from(pace.ms_until_next(current_unix_ms())) * 10_000);
+    /// 首拍對齊下一個還沒處理的整拍之後不久，與小工具預約的整秒喚醒合併成一次（`FP-11`）。
+    fn arm_coalesced(&self, pace: Pace, last_beat: Option<u64>) -> bool {
+        let first = pace.ms_until_next(current_unix_ms(), last_beat);
+        self.arm(u64::from(first), pace.period_ms, pace.tolerance_ms)
+    }
+
+    /// 只叫醒一次。
+    fn arm_once(&self, after_ms: u64) -> bool {
+        self.arm(after_ms.max(1), 0, BACKGROUND_TOLERANCE_MS)
+    }
+
+    fn arm(&self, first_ms: u64, period_ms: u32, tolerance_ms: u32) -> bool {
+        // 負值代表相對時間，單位為 100ns（1ms = 10_000 * 100ns）
+        let due_time = -(i64::try_from(first_ms).unwrap_or(1_000) * 10_000);
         // SAFETY: `self.0` 為有效計時器控制代碼，`due_time` 指標在呼叫期間有效。
         unsafe {
             SetWaitableTimerEx(
                 self.0,
                 &raw const due_time,
-                i32::try_from(pace.period_ms).unwrap_or(1_000),
+                i32::try_from(period_ms).unwrap_or(1_000),
                 None,
                 None,
                 None,
-                pace.tolerance_ms,
+                tolerance_ms,
             )
             .is_ok()
         }
@@ -187,20 +204,56 @@ impl Drop for WaitableTimerGuard {
     }
 }
 
+/// 工作執行緒的計時器目前的狀態。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Armed {
+    /// 沒有啟動
+    Off,
+    /// 依更新速度
+    Beats,
+    /// 只剩背景工作：下一次該讀取時叫醒一次
+    Once,
+}
+
+/// 最新的快照，與 UI 執行緒取用前讀過哪些頻道。
+#[derive(Default)]
+struct Latest {
+    batch: MaskedTelemetryBatch,
+    fresh: ChannelSet,
+    /// 讀過幾次本機電池與無線電量
+    battery_reads: u64,
+    wireless_reads: u64,
+}
+
+/// 新讀到的電量（見 [`TelemetryWorker::power_readings`]）。
+#[derive(Debug, Clone, Default)]
+pub struct PowerReadings {
+    /// 本機電池；沒有新的讀數時為 `None`
+    pub battery: Option<BatterySnapshot>,
+    /// 無線裝置；沒有新的讀數時為 `None`
+    pub wireless: Option<Vec<WirelessDeviceBattery>>,
+    /// 讀取的時間
+    pub timestamp_ms: u64,
+}
+
 /// 獨立背景遙測工作執行緒控制器；`Drop` 時立即透過 Event 喚醒並回收執行緒（零殘留 Handle）。
 pub struct TelemetryWorker {
-    latest: Arc<Mutex<MaskedTelemetryBatch>>,
+    latest: Arc<Mutex<Latest>>,
     latest_performance: Arc<Mutex<PerformanceBatch>>,
     suspended: Arc<AtomicBool>,
     power_saver: Arc<AtomicBool>,
     /// 更新速度在 [`UpdateRate::ALL`] 中的位置
     rate: Arc<AtomicUsize>,
     volume: Arc<VolumeSignal>,
+    /// 播放按鈕（[`crate::send_media_command`]）經由它要求重新讀取
+    #[cfg_attr(not(test), allow(dead_code))]
+    media: Arc<MediaSignal>,
     /// 工作執行緒醒來的次數
     wakeups: Arc<AtomicU64>,
     force_refresh: Arc<AtomicBool>,
     rebuild_provider: Arc<AtomicBool>,
     pending_channels: Arc<Mutex<Option<Vec<TelemetryChannel>>>>,
+    background: Arc<Mutex<Vec<TelemetryChannel>>>,
     notify_enabled: Arc<AtomicBool>,
     wireless: WirelessCollector,
     stop: Arc<AtomicBool>,
@@ -214,7 +267,7 @@ impl TelemetryWorker {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn spawn(config: TelemetryWorkerConfig) -> Self {
-        let latest = Arc::new(Mutex::new(MaskedTelemetryBatch::default()));
+        let latest = Arc::new(Mutex::new(Latest::default()));
         let latest_performance = Arc::new(Mutex::new(PerformanceBatch::default()));
         let suspended = Arc::new(AtomicBool::new(false));
         let power_saver = Arc::new(AtomicBool::new(false));
@@ -224,6 +277,7 @@ impl TelemetryWorker {
         let rebuild_provider = Arc::new(AtomicBool::new(false));
         let pending_channels: Arc<Mutex<Option<Vec<TelemetryChannel>>>> =
             Arc::new(Mutex::new(None));
+        let background = Arc::new(Mutex::new(Vec::new()));
         let notify_enabled = Arc::new(AtomicBool::new(config.notify_ui_thread));
         // SAFETY: 無參數查詢目前（建立者）執行緒 ID。
         let ui_thread_id = unsafe { GetCurrentThreadId() };
@@ -232,6 +286,11 @@ impl TelemetryWorker {
         let stop_event = SharedEventGuard::create(true).map(Arc::new);
         let wake_event = SharedEventGuard::create(false).map(Arc::new);
         let volume = VolumeSignal::new(Arc::clone(&suspended), wake_event.clone());
+        let media = MediaSignal::new(VolumeSignal::new(
+            Arc::clone(&suspended),
+            wake_event.clone(),
+        ));
+        crate::media_watch::set_current(&media);
 
         let latest_bg = Arc::clone(&latest);
         let latest_performance_bg = Arc::clone(&latest_performance);
@@ -239,10 +298,12 @@ impl TelemetryWorker {
         let power_saver_bg = Arc::clone(&power_saver);
         let rate_bg = Arc::clone(&rate);
         let volume_bg = Arc::clone(&volume);
+        let media_bg = Arc::clone(&media);
         let wakeups_bg = Arc::clone(&wakeups);
         let force_refresh_bg = Arc::clone(&force_refresh);
         let rebuild_provider_bg = Arc::clone(&rebuild_provider);
         let pending_channels_bg = Arc::clone(&pending_channels);
+        let background_bg = Arc::clone(&background);
         let notify_enabled_bg = Arc::clone(&notify_enabled);
         let wireless_bg = wireless.clone();
         let stop_bg = Arc::clone(&stop);
@@ -256,6 +317,7 @@ impl TelemetryWorker {
                 let provider = || {
                     WindowsTelemetryProvider::with_wireless(wireless_bg.clone())
                         .notify_volume(Arc::clone(&volume_bg))
+                        .notify_media(Arc::clone(&media_bg))
                 };
                 let mut hub = TelemetryHub::new(provider());
                 for ch in config.channels {
@@ -272,8 +334,24 @@ impl TelemetryWorker {
                 let mut pace = wanted_pace();
                 let mut last_published_ms = 0;
                 let mut volume_read_at: Option<Instant> = None;
+                let mut media_read_at: Option<Instant> = None;
+                // 通知接連而來時，第一則立即處理，其餘等 `gap` 過後合併；回傳是否收到停止訊號
+                let too_soon = |read_at: Option<Instant>, gap: Duration| {
+                    let wait =
+                        read_at.map_or(Duration::ZERO, |at| gap.saturating_sub(at.elapsed()));
+                    let ms = u32::try_from(wait.as_millis()).unwrap_or(0) + 1;
+                    !wait.is_zero() && stop_ev_bg.as_ref().is_some_and(|ev| ev.wait(ms))
+                };
+                // 最近處理過的一拍
+                let mut last_beat = None;
+                let beats = |pace, last_beat| {
+                    let armed = timer
+                        .as_ref()
+                        .is_some_and(|t| t.arm_coalesced(pace, last_beat));
+                    if armed { Armed::Beats } else { Armed::Off }
+                };
                 // 計時器目前是否在跑；暫停期間取消，恢復時重新啟動
-                let mut timer_armed = timer.as_ref().is_some_and(|t| t.arm_coalesced(pace));
+                let mut armed = beats(pace, last_beat);
 
                 // 計時器的首拍對齊整拍：啟動時先立即採集一次，小工具不必等到下一秒
                 if let Some(wake) = wake_ev_bg.as_ref() {
@@ -294,7 +372,7 @@ impl TelemetryWorker {
                         on_beat = wait_res != WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
                     } else {
                         thread::sleep(Duration::from_millis(u64::from(
-                            pace.ms_until_next(current_unix_ms()),
+                            pace.ms_until_next(current_unix_ms(), last_beat),
                         )));
                     }
                     wakeups_bg.fetch_add(1, Ordering::Relaxed);
@@ -315,58 +393,76 @@ impl TelemetryWorker {
                         hub.set_channels(&channels);
                     }
 
+                    if let Ok(background) = background_bg.lock() {
+                        hub.set_background(&background);
+                    }
+
                     let is_suspended = suspended_bg.load(Ordering::Acquire);
                     hub.set_suspended(is_suspended);
-                    if is_suspended || !hub.has_channels() {
+                    let resting = is_suspended || !hub.has_channels();
+                    if resting && !hub.has_background() {
                         // 暫停中（隱藏、鎖定、睡眠、全螢幕）或沒有任何頻道：取消計時器，
                         // 之後只被停止／喚醒事件（恢復、`set_channels`）叫醒
-                        if timer_armed {
+                        if armed != Armed::Off {
                             if let Some(ref t) = timer {
                                 t.cancel();
                             }
-                            timer_armed = false;
+                            armed = Armed::Off;
                         }
                         continue;
                     }
 
                     // 更新速度或 Windows 省電模式改變、暫停後恢復：重新啟動計時器
                     let next_pace = wanted_pace();
-                    if next_pace != pace || !timer_armed {
+                    if !resting && (next_pace != pace || armed != Armed::Beats) {
                         pace = next_pace;
-                        if let Some(ref t) = timer {
-                            timer_armed = t.arm_coalesced(pace);
-                        }
+                        armed = beats(pace, last_beat);
+                        // 只剩背景工作時的計時器不在節拍上
+                        on_beat = false;
                     }
 
-                    if force_refresh_bg.swap(false, Ordering::AcqRel) {
+                    // 暫停中不清除：恢復時才全部重新讀取
+                    if !is_suspended && force_refresh_bg.swap(false, Ordering::AcqRel) {
                         hub.invalidate_intervals();
                     }
 
-                    if volume_bg.take() {
-                        // 連續拖曳音量時一秒可收到上百則通知：第一則立即處理，其餘合併
-                        let wait = volume_read_at
-                            .map_or(Duration::ZERO, |at| VOLUME_GAP.saturating_sub(at.elapsed()));
-                        if !on_beat && !wait.is_zero() {
-                            let ms = u32::try_from(wait.as_millis()).unwrap_or(0) + 1;
-                            if stop_ev_bg.as_ref().is_some_and(|ev| ev.wait(ms)) {
-                                break;
-                            }
-                            let _ = volume_bg.take();
+                    if !resting && volume_bg.take() {
+                        // 連續拖曳音量時一秒可收到上百則通知
+                        if !on_beat && too_soon(volume_read_at, VOLUME_GAP) {
+                            break;
                         }
+                        let _ = volume_bg.take();
                         volume_read_at = Some(Instant::now());
                         hub.invalidate(TelemetryChannel::AudioVolume);
+                    }
+                    if !resting && media_bg.take() {
+                        if !on_beat && too_soon(media_read_at, MEDIA_GAP) {
+                            break;
+                        }
+                        let _ = media_bg.take();
+                        media_read_at = Some(Instant::now());
+                        hub.invalidate(TelemetryChannel::MediaNowPlaying);
                     }
 
                     let now_ms = current_unix_ms();
                     // 週期計時器跟系統時鐘會慢慢錯開（也可能被調整時間、睡眠打斷）：這一拍偏離整拍時
                     // 重新對齊，否則 UI 執行緒的整秒喚醒會默默分成兩次
-                    if on_beat && timer_armed && pace.needs_rephase(now_ms) {
-                        if let Some(ref t) = timer {
-                            timer_armed = t.arm_coalesced(pace);
+                    let slot = pace.slot(now_ms);
+                    if on_beat && !resting {
+                        last_beat = Some(slot);
+                        if armed == Armed::Beats && pace.needs_rephase(now_ms) {
+                            armed = beats(pace, last_beat);
                         }
                     }
-                    let slot = pace.slot(now_ms);
-                    if on_beat {
+                    if resting {
+                        hub.tick(now_ms);
+                        // 只剩背景工作：睡到下一次該讀取的時間，不跟著更新速度
+                        let wait = hub.background_wait_ms(now_ms);
+                        let once = wait
+                            .zip(timer.as_ref())
+                            .is_some_and(|(ms, t)| t.arm_once(ms));
+                        armed = if once { Armed::Once } else { Armed::Off };
+                    } else if on_beat {
                         hub.tick(slot);
                     } else {
                         hub.tick_between(slot);
@@ -393,13 +489,24 @@ impl TelemetryWorker {
                             *guard = performance;
                         }
                     }
+                    // 兩拍之間只讀了少數頻道：其他小工具不必為此執行一次
+                    let sampled = hub.sampled();
+                    let fresh = if on_beat && !resting {
+                        ChannelSet::ALL
+                    } else {
+                        sampled
+                    };
                     if let Ok(mut guard) = latest_bg.lock() {
-                        *guard = batch;
+                        guard.batch = batch;
+                        guard.fresh = guard.fresh.union(fresh);
+                        guard.battery_reads +=
+                            u64::from(sampled.contains(TelemetryChannel::BatteryStatus));
+                        guard.wireless_reads += u64::from(hub.wireless_arrived());
                     }
 
                     // 更新速度（wave 7）：僅在本拍實際採集到任何頻道時才通知——空拍不再佔用
                     // UI 執行緒的喚醒預算（主迴圈也已依快照時間戳去重，行為一致）
-                    if notify_enabled_bg.load(Ordering::Acquire) {
+                    if resting || notify_enabled_bg.load(Ordering::Acquire) {
                         // SAFETY: 投遞到建立者執行緒的訊息佇列（執行緒安全、非同步）；執行緒已結束時失敗並被忽略。
                         unsafe {
                             let _ = PostThreadMessageW(
@@ -421,10 +528,12 @@ impl TelemetryWorker {
             power_saver,
             rate,
             volume,
+            media,
             wakeups,
             force_refresh,
             rebuild_provider,
             pending_channels,
+            background,
             notify_enabled,
             wireless,
             stop,
@@ -498,6 +607,20 @@ impl TelemetryWorker {
         }
     }
 
+    /// 沒有卡片顯示、但背景工作（低電量通知）仍要偶爾讀取的頻道；暫停中也照樣讀取，見
+    /// [`crate::hub::BACKGROUND_INTERVAL_MS`]。空的清單停止。
+    pub fn set_background_channels(&self, channels: Vec<TelemetryChannel>) {
+        if let Ok(mut guard) = self.background.lock() {
+            if *guard == channels {
+                return;
+            }
+            *guard = channels;
+        }
+        if let Some(ref wake) = self.wake_event {
+            wake.signal();
+        }
+    }
+
     /// 開關每次採集後對建立者執行緒的 `WM_APP_TELEMETRY` 通知（沒有小工具時關閉）。
     pub fn set_notify_ui_thread(&self, enabled: bool) {
         self.notify_enabled.store(enabled, Ordering::Release);
@@ -531,7 +654,40 @@ impl TelemetryWorker {
     /// 取得目前最新採集到的遙測分段快照副本。
     #[must_use]
     pub fn latest_snapshot(&self) -> MaskedTelemetryBatch {
-        self.latest.lock().map(|g| g.clone()).unwrap_or_default()
+        self.latest
+            .lock()
+            .map(|g| g.batch.clone())
+            .unwrap_or_default()
+    }
+
+    /// 時間戳與 `seen` 不同時取出快照，以及上次取出以來讀過的頻道；`seen` 為 0 時視為全部。
+    #[must_use]
+    pub fn take_snapshot(&self, seen: u64) -> Option<(MaskedTelemetryBatch, ChannelSet)> {
+        let mut latest = self.latest.lock().ok()?;
+        let at = latest.batch.timestamp_ms;
+        if at == 0 || at == seen {
+            return None;
+        }
+        let fresh = std::mem::take(&mut latest.fresh);
+        let fresh = if seen == 0 { ChannelSet::ALL } else { fresh };
+        Some((latest.batch.clone(), fresh))
+    }
+
+    /// 上次詢問以來新讀到的電量；`seen` 記住看到哪裡，第一次（預設值）只記住目前的位置。
+    #[must_use]
+    pub fn power_readings(&self, seen: &mut Option<(u64, u64)>) -> Option<PowerReadings> {
+        let latest = self.latest.lock().ok()?;
+        let now = (latest.battery_reads, latest.wireless_reads);
+        let (battery, wireless) = seen.replace(now)?;
+        ((battery, wireless) != now).then(|| PowerReadings {
+            battery: (battery != now.0)
+                .then(|| latest.batch.battery.clone())
+                .flatten(),
+            wireless: (wireless != now.1)
+                .then(|| latest.batch.wireless_devices.clone())
+                .flatten(),
+            timestamp_ms: latest.batch.timestamp_ms,
+        })
     }
 
     /// 取得目前最新採集到的進階效能批次副本（未遮罩；無相關頻道被訂閱時為空批次）。
@@ -631,6 +787,77 @@ mod tests {
         assert!(!worker.paces_ui_thread());
     }
 
+    /// 暫停中與沒有卡片時，只有背景工作要的頻道會被讀取。
+    #[test]
+    fn background_channels_are_read_while_paused_and_nothing_else_is() {
+        let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
+            channels: vec![TelemetryChannel::MemorySummary],
+            ..TelemetryWorkerConfig::default()
+        });
+        worker.set_suspended(true);
+        thread::sleep(Duration::from_millis(300));
+        let mut seen = None;
+        assert!(worker.power_readings(&mut seen).is_none());
+        let (paused, asleep) = (worker.latest_snapshot(), worker.wakeups());
+        thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(worker.wakeups(), asleep, "沒有人要背景讀取時完全不醒");
+
+        worker.set_background_channels(vec![TelemetryChannel::BatteryStatus]);
+        let at = Instant::now();
+        while worker.latest_snapshot().timestamp_ms == paused.timestamp_ms {
+            assert!(at.elapsed() < Duration::from_secs(3), "暫停中沒有讀取電量");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worker.power_readings(&mut seen).is_some());
+        assert!(worker.latest_snapshot().battery.is_some());
+        assert_eq!(worker.latest_snapshot().memory, paused.memory);
+        let read = worker.wakeups();
+        thread::sleep(Duration::from_millis(2_500));
+        assert_eq!(worker.wakeups(), read, "五分鐘才讀一次，不跟著更新速度");
+        // 恢復：照常每一拍
+        worker.set_suspended(false);
+        assert!(stamps(&worker, 2_500).len() >= 2);
+    }
+
+    #[test]
+    fn a_reading_between_beats_only_names_its_own_channel() {
+        let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
+            rate: UpdateRate::Saver,
+            channels: vec![
+                TelemetryChannel::AudioVolume,
+                TelemetryChannel::MediaNowPlaying,
+                TelemetryChannel::MemorySummary,
+            ],
+            ..TelemetryWorkerConfig::default()
+        });
+        let next = |seen| {
+            let at = Instant::now();
+            loop {
+                if let Some(found) = worker.take_snapshot(seen) {
+                    return found;
+                }
+                assert!(at.elapsed() < Duration::from_secs(5), "沒有新的快照");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let (first, fresh) = next(0);
+        assert_eq!(fresh, ChannelSet::ALL);
+        // 等到剛過一拍，離下一拍還有一段時間
+        let (beat, fresh) = next(first.timestamp_ms);
+        assert_eq!(fresh, ChannelSet::ALL);
+        worker.volume.notify(false);
+        let (off_beat, fresh) = next(beat.timestamp_ms);
+        assert!(fresh.contains(TelemetryChannel::AudioVolume));
+        assert!(!fresh.contains(TelemetryChannel::MemorySummary));
+        assert!(fresh.any_declared(&["audio.volume".to_string()]));
+        assert!(!fresh.any_declared(&["memory.summary".to_string()]));
+        // 播放按鈕也只讀媒體
+        worker.media.report();
+        let (_, fresh) = next(off_beat.timestamp_ms);
+        assert!(fresh.contains(TelemetryChannel::MediaNowPlaying));
+        assert!(!fresh.contains(TelemetryChannel::MemorySummary));
+    }
+
     #[test]
     fn a_volume_notification_is_read_without_waiting_for_the_tick() {
         let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
@@ -643,7 +870,7 @@ mod tests {
         }
         // 離下一拍還有一段時間
         let pace = Pace::new(UpdateRate::Saver, false);
-        while pace.ms_until_next(current_unix_ms()) < 1_200 {
+        while pace.ms_until_next(current_unix_ms(), None) < 1_200 {
             thread::sleep(Duration::from_millis(20));
         }
         let before = worker.latest_snapshot().timestamp_ms;
