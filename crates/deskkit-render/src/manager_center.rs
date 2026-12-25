@@ -1799,6 +1799,8 @@ struct ManagerUiState {
     inline_edit: Option<InlineEditState>,
     /// 清單設定進行中的新增或編輯
     list_edit: Option<list_field::ListEdit>,
+    /// 選中、可以前後移動的膠囊
+    list_pick: Option<list_field::ListPick>,
     /// 實機視窗中原生列內文字編輯欄的視窗代碼（0 = 離屏預覽模式）
     inline_hwnd: isize,
     /// 原生列內 `EDIT` 本幀是否處於可見狀態（被捲出視區隱藏時改由 Direct2D 補繪內容避免空白框，對應 P0-3）
@@ -2111,6 +2113,7 @@ impl ManagerUiState {
             collapsed: CollapsedGroups::new(),
             inline_edit: None,
             list_edit: None,
+            list_pick: None,
             inline_hwnd: 0,
             inline_visible: false,
             floating_toast_rect: None,
@@ -9411,7 +9414,9 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         }
         HitId::Account(_, accounts::AccountHit::FeedField)
         | HitId::List(_, _, list_field::ListHit::Input(_)) => 7.0,
-        HitId::List(_, _, list_field::ListHit::More(_)) if rect.right - rect.left < 34.0 => {
+        HitId::List(_, _, list_field::ListHit::More(_) | list_field::ListHit::Move(_))
+            if rect.right - rect.left < 34.0 =>
+        {
             dropdown::BUTTON_RADIUS
         }
         // 展示架的卡片：與桌面卡片同比例縮小的圓角

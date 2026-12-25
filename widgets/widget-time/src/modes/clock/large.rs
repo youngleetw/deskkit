@@ -374,7 +374,7 @@ impl Face<'_> {
 
     // ---- 世界時鐘 ----
 
-    /// 清單沒動過時本地在第一格，其餘依原本的順序；使用者排過的清單照順序放。
+    /// 清單沒動過時本地在第一格，其餘依原本的順序；使用者排過的清單也是本地在前。
     fn grid_cities(&self, count: usize) -> Vec<&'static City> {
         if self.clock.cities.is_some() {
             return self.world_cities(count);
