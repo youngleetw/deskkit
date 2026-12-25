@@ -164,10 +164,11 @@ fn shade(albedo: f32, facing: f32, softness: f32, z: f32, ground: Ground, edge: 
     let light = (1.0 + softness) * sunlit / (sunlit + softness);
     let round = 0.74 + 0.26 * z.sqrt();
     let day = smooth(0.0, 0.62, light);
-    // 夜側只有一點地球反照，幾乎融進卡片；交界處由夜側的顏色過渡，不留一圈黑邊
+    // 深色卡片的夜側只有一點地球反照；淺色卡片上夜側要夠深，細月牙才看得出來。
+    // 交界處由夜側的顏色過渡，不留一圈黑邊
     let (night, thin, floor): ([f32; 3], f32, f32) = match ground {
         Ground::Dark => ([0.52, 0.57, 0.66], 0.11, 0.30),
-        Ground::Light => ([0.47, 0.51, 0.59], 0.36, 0.72),
+        Ground::Light => ([0.26, 0.29, 0.36], 0.58, 0.80),
     };
     let glow = 0.75 + 0.35 * albedo;
     let lit = (albedo * round * ((1.0 - floor) * light + floor)).clamp(0.0, 1.0);
@@ -215,6 +216,21 @@ mod tests {
         // 上弦亮右邊、下弦亮左邊
         assert!(lit_share(0.25, true) > 0.85 && lit_share(0.25, false) < 0.02);
         assert!(lit_share(0.75, false) > 0.85 && lit_share(0.75, true) < 0.02);
+    }
+
+    /// 淺色卡片上的細月牙：最亮的一圈明顯比夜側亮。
+    #[test]
+    fn a_thin_crescent_stands_out_on_a_light_card() {
+        let side = 200;
+        let pixels = bake(None, side, 0.09, 0.0, Ground::Light);
+        let shown = |column: usize| {
+            let p = &pixels[(side / 2 * side + column) * 4..][..4];
+            f32::from(p[1]) + (255.0 - f32::from(p[3])) * 0.87
+        };
+        let lit = (side * 9 / 10..side).map(shown);
+        // 圓外是卡片本身，只看圓內
+        let lit = lit.take(side / 10 - 3).fold(0.0, f32::max);
+        assert!(lit > shown(side / 2) * 1.35, "{lit} {}", shown(side / 2));
     }
 
     #[test]

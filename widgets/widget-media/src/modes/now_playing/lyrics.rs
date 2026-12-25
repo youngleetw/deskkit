@@ -363,9 +363,9 @@ impl NowPlayingMode {
                     width: words,
                     slots: 7,
                     before: 2,
-                    pitch: 40.0,
+                    pitch: 38.0,
                     size: 28.0,
-                    rest: 18.0,
+                    rest: 20.0,
                 })];
                 right.push(UiNode::Spacer);
                 right.extend(self.still_note());
