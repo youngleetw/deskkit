@@ -726,7 +726,7 @@ preferred_interval_ms = 1000
         for path in [
             "power/lock",
             "media/play-pause",
-            "media/seek?98000",
+            "media/seek?98000&7&243000",
             "audio/set-default?dev",
             "devices/copy-report",
             "calendar/sync",
@@ -755,7 +755,7 @@ preferred_interval_ms = 1000
         );
         assert_eq!(
             manifest
-                .authorize_host_action("media/seek?98000")
+                .authorize_host_action("media/seek?98000&7&243000")
                 .map(|p| p.name),
             Ok(PERM_MEDIA_CONTROL)
         );
@@ -810,7 +810,7 @@ preferred_interval_ms = 1000
             "devices/copy-report",
             "devices/refresh",
             "media/play-pause",
-            "media/seek?98000",
+            "media/seek?98000&7&243000",
             "audio/set-default?{dev}",
             "notes/add",
             "launcher/open?slot=1",

@@ -3,7 +3,7 @@
 //!
 //! `media.position_secs` 一律是卡片上顯示的秒數，已播、剩餘與進度條都從它算出來，不會各走各的。
 
-use deskkit_sdk::media_timeline::{MediaTimeline, SEEK_VERB};
+use deskkit_sdk::media_timeline::MediaTimeline;
 use deskkit_sdk::{FlatNodeKind, FlatUiNode, MediaSnapshot, host_open_uri, host_request_wakeup};
 
 use super::NowPlayingMode;
@@ -68,9 +68,23 @@ fn whole_secs(ms: u64) -> u32 {
 impl NowPlayingMode {
     /// 宿主送來的時間軸；空字串是設定的預設值，不代表任何狀態。
     pub(super) fn apply_timeline(&mut self, raw: &str) {
-        if !raw.is_empty() {
-            self.timeline = MediaTimeline::parse(raw);
+        if raw.is_empty() {
+            return;
         }
+        let next = MediaTimeline::parse(raw);
+        let same = matches!((&self.timeline, &next), (Some(a), Some(b)) if a.same_content(b));
+        if !same {
+            self.drop_scrub();
+        }
+        self.timeline = next;
+    }
+
+    /// 換了一段內容或不能再跳轉：按住中的這一次作廢，也不再等播放器跳過去。
+    const fn drop_scrub(&mut self) {
+        self.scrub = match self.scrub {
+            Scrub::Dragging(_) | Scrub::Dropped => Scrub::Dropped,
+            Scrub::Idle | Scrub::Released { .. } => Scrub::Idle,
+        };
     }
 
     /// 收到一批媒體遙測；回傳畫面是否改變。只有位置改變、而這個尺寸又看不到位置時不重繪。
@@ -83,10 +97,7 @@ impl NowPlayingMode {
                 .map(|m| (m.title.clone(), m.artist.clone(), m.source_app.clone()))
         };
         if !self.seekable() || track(&before) != track(&self.media) {
-            self.scrub = match self.scrub {
-                Scrub::Dragging(_) | Scrub::Dropped => Scrub::Dropped,
-                Scrub::Idle | Scrub::Released { .. } => Scrub::Idle,
-            };
+            self.drop_scrub();
         }
         self.place(now_ms);
         let shown = |media: &Option<MediaSnapshot>| media.as_ref().map(|m| m.position_secs);
@@ -187,9 +198,11 @@ impl NowPlayingMode {
                 self.show_secs(secs)
             }
             ("end", Scrub::Dragging(_), Some(secs)) => {
-                let ms = u64::from(secs) * 1_000;
-                let sent = host_open_uri(&format!("deskkit-action://{SEEK_VERB}?{ms}")).is_ok();
-                self.scrub = match self.timeline.filter(|_| sent) {
+                let sent = self.timeline.filter(|timeline| {
+                    let request = timeline.seek_to(u64::from(secs) * 1_000);
+                    host_open_uri(&format!("deskkit-action://{}", request.to_action())).is_ok()
+                });
+                self.scrub = match sent {
                     Some(from) => Scrub::Released {
                         secs,
                         until: None,

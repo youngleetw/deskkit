@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deskkit_common::MediaSnapshot;
-use deskkit_common::media_timeline::MediaTimeline;
+use deskkit_common::media_timeline::{MediaTimeline, SeekRequest, track_token};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
@@ -35,11 +35,8 @@ pub enum MediaControlCommand {
     Next,
     /// 上一首
     Previous,
-    /// 改變播放位置
-    Seek {
-        /// 從內容開頭算起的毫秒數
-        position_ms: u64,
-    },
+    /// 改變播放位置；現在播放的不是要求的那一段時不執行
+    Seek(SeekRequest),
 }
 
 /// 換成另一個播放器時的通知；丟棄時解除。
@@ -237,8 +234,8 @@ fn allows_seeking(info: &PlaybackInfo) -> bool {
         .unwrap_or(false)
 }
 
-/// 請播放器跳到指定的位置；不支援、不知道總長或播放器拒絕時為 `false`。
-fn seek(session: &Session, position_ms: u64) -> bool {
+/// 請播放器跳到指定的位置；換了一段內容、不支援、不知道總長或播放器拒絕時為 `false`。
+fn seek(session: &Session, request: &SeekRequest) -> bool {
     if !session
         .GetPlaybackInfo()
         .is_ok_and(|info| allows_seeking(&info))
@@ -251,7 +248,13 @@ fn seek(session: &Session, position_ms: u64) -> bool {
             line.MaxSeekTime().map_or(0, |t| t.Duration),
         )
     });
-    seek_target(&read_timeline(session), range, position_ms)
+    let title = session
+        .TryGetMediaPropertiesAsync()
+        .and_then(|props| props.get()?.Title())
+        .map(|title| title.to_string())
+        .unwrap_or_default();
+    let track = track_token(&app_of(session), title.trim());
+    seek_target(&read_timeline(session), range, track, request)
         .and_then(|ticks| session.TryChangePlaybackPositionAsync(ticks).ok())
         .and_then(|done| done.get().ok())
         .unwrap_or(false)
@@ -350,7 +353,7 @@ pub fn control_media_playback(cmd: MediaControlCommand) -> bool {
             .ok()
             .and_then(|res| res.get().ok())
             .unwrap_or(false),
-        MediaControlCommand::Seek { position_ms } => seek(&session, position_ms),
+        MediaControlCommand::Seek(request) => seek(&session, &request),
     }
 }
 

@@ -147,7 +147,7 @@ pub fn send_media_command(command: MediaControlCommand) {
         .spawn(move || {
             let act = || control_media_playback(command);
             match (signal, command) {
-                (Some(signal), MediaControlCommand::Seek { .. }) => signal.run_seek(act, FALLBACK),
+                (Some(signal), MediaControlCommand::Seek(_)) => signal.run_seek(act, FALLBACK),
                 (Some(signal), _) => signal.run(
                     || {
                         act();

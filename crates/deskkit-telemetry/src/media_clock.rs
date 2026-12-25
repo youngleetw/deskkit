@@ -8,7 +8,9 @@
 
 use std::time::Instant;
 
-use deskkit_common::media_timeline::{MAX_LENGTH_MS, MediaTimeline, NORMAL_RATE};
+use deskkit_common::media_timeline::{
+    MAX_LENGTH_MS, MediaTimeline, NORMAL_RATE, SeekRequest, track_token,
+};
 
 /// 2000-01-01 的 UNIX 毫秒：更早的時間戳記是沒有填。
 const OLDEST_STAMP_MS: u64 = 946_684_800_000;
@@ -47,13 +49,20 @@ fn ticks_to_ms(ticks: i64) -> u64 {
     u64::try_from(ticks / 10_000).unwrap_or(0)
 }
 
-/// 跳到 `position_ms`（從內容開頭算起）時要交給播放器的刻度；不知道總長時為 `None`。
+/// 跳轉時要交給播放器的刻度；`track` 是現在這一段的代號，不是要求的那一段或不知道總長時為 `None`。
 /// `range` 是播放器允許跳轉的範圍，沒有填（兩者相同）時只以頭尾為界。
-pub(crate) fn seek_target(raw: &RawTimeline, range: (i64, i64), position_ms: u64) -> Option<i64> {
-    if raw.length_ms() == 0 {
+pub(crate) fn seek_target(
+    raw: &RawTimeline,
+    range: (i64, i64),
+    track: u64,
+    request: &SeekRequest,
+) -> Option<i64> {
+    if raw.length_ms() == 0 || !request.is_for(track, raw.length_ms()) {
         return None;
     }
-    let offset = i64::try_from(position_ms).ok()?.checked_mul(10_000)?;
+    let offset = i64::try_from(request.position_ms)
+        .ok()?
+        .checked_mul(10_000)?;
     let target = raw.start.checked_add(offset)?.min(raw.end);
     let (min, max) = range;
     Some(if min < max {
@@ -209,6 +218,7 @@ impl MediaClock {
                 && anchor.length_ms > 0
                 && !anchor.stale
                 && self.refused.is_none(),
+            track: track_token(&anchor.app, &anchor.title),
         };
         self.anchor = Some(anchor);
         timeline
@@ -504,14 +514,41 @@ mod tests {
             start: 100_000_000,
             ..raw(0, 70, None)
         };
-        assert_eq!(seek_target(&line, (0, 0), 0), Some(100_000_000));
-        assert_eq!(seek_target(&line, (0, 0), 5_000), Some(150_000_000));
-        assert_eq!(seek_target(&line, (0, 0), 900_000), Some(700_000_000));
+        let target = |range, position_ms| {
+            let request = SeekRequest {
+                position_ms,
+                track: 7,
+                length_ms: 60_000,
+            };
+            seek_target(&line, range, 7, &request)
+        };
+        assert_eq!(target((0, 0), 0), Some(100_000_000));
+        assert_eq!(target((0, 0), 5_000), Some(150_000_000));
+        assert_eq!(target((0, 0), 900_000), Some(700_000_000));
         let range = (200_000_000, 300_000_000);
-        assert_eq!(seek_target(&line, range, 5_000), Some(200_000_000));
-        assert_eq!(seek_target(&line, range, 50_000), Some(300_000_000));
-        assert_eq!(seek_target(&line, (0, 0), u64::MAX), None);
-        assert_eq!(seek_target(&raw(0, 0, None), (0, 0), 5_000), None);
+        assert_eq!(target(range, 5_000), Some(200_000_000));
+        assert_eq!(target(range, 50_000), Some(300_000_000));
+        assert_eq!(target((0, 0), u64::MAX), None);
+    }
+
+    /// 放開之後才換歌或換播放器：不可以把新的一段跳走。
+    #[test]
+    fn a_seek_for_another_track_or_player_is_dropped() {
+        let mut p = Player::new(raw(30, 243, Some(NOW_MS)));
+        let request = p.read().seek_to(98_000);
+        let target =
+            |line: MediaTimeline, raw: &RawTimeline| seek_target(raw, (0, 0), line.track, &request);
+        assert_eq!(target(p.read(), &p.raw), Some(980_000_000));
+        p.title = "B";
+        assert_eq!(target(p.read(), &p.raw), None, "另一首一樣長的");
+        p.title = "A";
+        p.raw = raw(0, 180, Some(NOW_MS));
+        assert_eq!(target(p.read(), &p.raw), None, "同名但不一樣長");
+        p.raw = raw(0, 0, None);
+        assert_eq!(target(p.read(), &p.raw), None, "不知道總長");
+        let other_player = track_token("other", "A");
+        let same = raw(30, 243, Some(NOW_MS));
+        assert_eq!(seek_target(&same, (0, 0), other_player, &request), None);
     }
 
     #[test]

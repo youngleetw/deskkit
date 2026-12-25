@@ -7294,10 +7294,10 @@ fn execute_host_actions(
                         // 且所有效能分析小工具都會隨拖曳同步閃動。
                         continue;
                     }
-                    if let Some(position_ms) =
-                        deskkit_common::media_timeline::parse_seek(action_path)
+                    if let Some(request) =
+                        deskkit_common::media_timeline::SeekRequest::parse(action_path)
                     {
-                        send_media_command(MediaControlCommand::Seek { position_ms });
+                        send_media_command(MediaControlCommand::Seek(request));
                         continue;
                     }
                     match action_path.trim() {

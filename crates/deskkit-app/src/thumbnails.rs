@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
-use deskkit_common::media_timeline::{MediaTimeline, NORMAL_RATE};
+use deskkit_common::media_timeline::{MediaTimeline, NORMAL_RATE, track_token};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
 use deskkit_common::widget_look::WidgetLook;
@@ -171,6 +171,7 @@ pub fn demo_timeline(position_secs: u32, length_secs: u32, now_ms: u64) -> Media
         rate_permille: NORMAL_RATE,
         length_ms: u64::from(length_secs) * 1_000,
         can_seek: true,
+        track: track_token("demo", "demo"),
     }
 }
 

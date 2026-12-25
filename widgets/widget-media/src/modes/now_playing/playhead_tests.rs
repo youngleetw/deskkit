@@ -13,6 +13,7 @@ fn line(position_ms: u64, at_ms: u64) -> MediaTimeline {
         rate_permille: NORMAL_RATE,
         length_ms: 243_000,
         can_seek: true,
+        track: 7,
     }
 }
 
@@ -169,7 +170,7 @@ fn dragging_follows_the_pointer_and_seeks_once_on_release() {
     assert!(!drag(&mut w, "pos:0.7500:0.6000"), "同一秒不重繪");
     assert!(seeks().is_empty(), "按住時不送");
     assert!(!drag(&mut w, "end:0.7500:0.5000"));
-    assert_eq!(seeks(), ["deskkit-action://media/seek?182000"]);
+    assert_eq!(seeks(), ["deskkit-action://media/seek?182000&7&243000"]);
     assert!(has(&w, size, "03:02"));
     // 沒有按住就放開：不送
     assert!(!drag(&mut w, "end:0.1000:0.5000"));
@@ -298,6 +299,38 @@ fn a_track_change_or_an_interruption_drops_the_drag() {
     assert!(!drag(&mut w, "end:0.5000:0.5000") && seeks().is_empty());
 }
 
+/// 曲名看起來一樣，其實是另一個播放器或另一段內容：拖曳同樣作廢。
+#[test]
+fn the_same_title_from_another_player_drops_the_drag() {
+    let other_player = MediaTimeline {
+        track: 8,
+        ..line(5_000, AT + 1_000)
+    };
+    let other_length = MediaTimeline {
+        length_ms: 200_000,
+        ..line(5_000, AT + 1_000)
+    };
+    for next in [other_player, other_length] {
+        let mut w = playing(WidgetSize::Medium4x2);
+        let _ = seeks();
+        assert!(drag(&mut w, "pos:0.7500:0.5000"));
+        assert!(feed(&mut w, "Midnight City", next, AT + 1_000));
+        assert!(!drag(&mut w, "end:0.7500:0.5000"));
+        assert!(seeks().is_empty(), "{next:?}");
+        assert!(has(&w, WidgetSize::Medium4x2, "00:05"));
+    }
+    // 直播回放的總長慢慢變長：還是同一段
+    let mut w = playing(WidgetSize::Medium4x2);
+    assert!(drag(&mut w, "pos:0.5000:0.5000"));
+    let longer = MediaTimeline {
+        length_ms: 244_000,
+        ..line(98_400, AT)
+    };
+    let _ = feed(&mut w, "Midnight City", longer, AT + 1_000);
+    let _ = drag(&mut w, "end:0.5000:0.5000");
+    assert_eq!(seeks(), ["deskkit-action://media/seek?122000&7&244000"]);
+}
+
 #[test]
 fn seek_payloads_are_strict_and_bounded() {
     let mut w = playing(WidgetSize::Medium4x2);
@@ -326,6 +359,9 @@ fn seek_payloads_are_strict_and_bounded() {
     for (rx, wanted) in [("1.0000", 242_000), ("0.0000", 0)] {
         assert!(drag(&mut w, &format!("pos:{rx}:0.5000")));
         let _ = drag(&mut w, &format!("end:{rx}:0.5000"));
-        assert_eq!(seeks(), [format!("deskkit-action://media/seek?{wanted}")]);
+        assert_eq!(
+            seeks(),
+            [format!("deskkit-action://media/seek?{wanted}&7&243000")]
+        );
     }
 }

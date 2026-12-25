@@ -385,7 +385,7 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 **播放位置**：播放器大多只在播放、暫停或跳轉時回報位置。想每秒前進的小工具宣告
 `[[config]] key = "media_timeline_state"`（`type = "text"`、`tier = "internal"`）與 `media.now_playing`，宿主會在時間軸改變時
 單獨送出這一行設定（`on_config_changed`，緊接著才是遙測）；沒有宣告的小工具不受影響。內容是
-`位置毫秒|當時的 UNIX 毫秒|速度（千分之一，暫停為 0）|總長毫秒|可否跳轉（0／1）`，沒有播放器或不知道總長時為 `none`，空字串請忽略。
+`位置毫秒|當時的 UNIX 毫秒|速度（千分之一，暫停為 0）|總長毫秒|可否跳轉（0／1）|播放器與曲名的代號`，沒有播放器或不知道總長時為 `none`，空字串請忽略。
 `deskkit_sdk::media_timeline::MediaTimeline` 提供 `parse`、`position_at(now)` 與 `next_second_at(now)`（交給 `host_request_wakeup`，
 需要 `[refresh].mode = "on_wakeup"`；在 `on_telemetry` 裡的預約比原本的早時也有效）。WIT 介面沒有改變。
 
@@ -429,7 +429,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 
 | `host_actions` 權限 | 允許的動作 | 觸發 | 說明 |
 | :--- | :--- | :--- | :--- |
-| `media.control` | `media/play-pause`、`media/next`、`media/prev`、`media/seek` | 點擊 | 控制正在播放的媒體。`media/seek?<毫秒>` 從內容開頭算起，只接受數字；播放器可能拒絕 |
+| `media.control` | `media/play-pause`、`media/next`、`media/prev`、`media/seek` | 點擊 | 控制正在播放的媒體。`media/seek?<毫秒>&<代號>&<總長毫秒>` 以 `MediaTimeline::seek_to(毫秒).to_action()` 產生；已經換了一首或換了播放器時不執行，播放器也可能拒絕 |
 | `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 點擊（`refresh-devices` 為背景） | 調整音量與切換音訊裝置；`set-default?<裝置代碼>` 只接受 `audio_devices_state` 目前列出的裝置，沒有成功時下一次推送的清單以 `;!switch-failed` 結尾。清單每筆為 `代碼\|名稱\|音量\|靜音\|預設`，Windows 有回報時再加 `\|headphones` 或 `\|display` |
 | `power.lock` | `power/lock` | 點擊 | 鎖定電腦 |
 | `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
