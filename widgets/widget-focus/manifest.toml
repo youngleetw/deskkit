@@ -145,7 +145,7 @@ primary = true
 id = "connect_google"
 label = "連結 Google 工作"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Google 工作"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取、勾選與修改你的 Google 工作"
 
 [[actions]]
 id = "disconnect_google"
@@ -157,7 +157,7 @@ description = "刪除這台電腦上保存的 Google 登入授權"
 id = "connect_microsoft"
 label = "連結 Microsoft To Do"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Microsoft To Do 清單"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取、勾選與修改你的 Microsoft To Do 清單"
 
 [[actions]]
 id = "disconnect_microsoft"

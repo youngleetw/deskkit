@@ -260,8 +260,8 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     },
     HostActionPermission {
         name: PERM_TODO_WRITE,
-        description_zh: "把待辦事項的完成狀態回寫到你已連結的帳號",
-        verbs: &["todo/set_done"],
+        description_zh: "把待辦事項的完成狀態、文字與到期日回寫到你已連結的帳號",
+        verbs: &["todo/set_done", "todo/edit", "todo/resolve"],
         requires_clipboard_write: false,
     },
     HostActionPermission {

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cloud;
 mod edit;
 mod large;
 
@@ -14,9 +15,11 @@ use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext,
     SemanticColor, UiNode, Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
     time::parse_host_tz,
+    todo_wire::{EDITS_KEY, unescape},
 };
 
-use self::edit::{Editing, due_centered, due_label, due_node, due_suffix, parse_day, split_due};
+use self::cloud::{CloudEdit, Stage, find_task, parse_edits};
+use self::edit::{Editing, due_centered, due_node, due_suffix, parse_day, split_due};
 use crate::history::{Clock, DayLog};
 use crate::shared::{
     PACKAGE_ID, card_title, centered, centered_text, column, flatten, row, shown_text,
@@ -204,6 +207,8 @@ struct CloudTask {
     title: String,
     /// 到期日（由 UNIX Epoch 起算的天數）
     due: Option<i64>,
+    /// 重複的工作：不從這裡改日期
+    repeats: bool,
 }
 
 /// 雲端同步狀態（`todo_state` 線路的內容）。
@@ -225,6 +230,10 @@ struct TodoItem {
     due: Option<i64>,
     /// 雲端來源與項目代碼（`None` ＝本機項目，不回寫任何帳號）。
     cloud: Option<(TodoSource, String)>,
+    /// 還沒存回帳號（或剛存好）的修改
+    stage: Option<Stage>,
+    /// 重複的工作：不從這裡改日期
+    repeats: bool,
 }
 
 /// 清單的一項：原始索引（勾選動作使用）與內容。
@@ -262,6 +271,10 @@ pub struct TodoMode {
     accounts: AccountLinks,
     /// 雲端同步狀態（宿主以 `todo_state` 回寫）。
     cloud: CloudSync,
+    /// 上次套用的 `todo_state`：沒有變就不重新套用，剛勾選的狀態不會被舊內容蓋回去
+    cloud_wire: String,
+    /// 還沒存回帳號的修改（宿主以 [`EDITS_KEY`] 回寫）
+    edits: Vec<CloudEdit>,
     /// 最近一次喚醒的時間戳（毫秒，宿主時鐘）；帳號訊息 TTL 以此為準。
     last_timestamp_ms: u64,
     /// 拒絕新增的時間與原因
@@ -276,8 +289,8 @@ pub struct TodoMode {
     last_sync_ms: Option<u64>,
     /// 卡片上正在編輯的項目
     editing: Option<Editing>,
-    /// 輸入視窗正在修改哪一項（文字與到期日）
-    renaming: Option<(String, Option<i64>)>,
+    /// 輸入視窗正在修改哪一項
+    renaming: Option<Editing>,
 }
 
 impl Default for TodoMode {
@@ -288,6 +301,8 @@ impl Default for TodoMode {
             layout_setting: None,
             accounts: AccountLinks::default(),
             cloud: CloudSync::default(),
+            cloud_wire: String::new(),
+            edits: Vec::new(),
             last_timestamp_ms: 0,
             refused: None,
             clock: Clock::default(),
@@ -339,6 +354,8 @@ impl TodoMode {
                     text: text.to_string(),
                     due,
                     cloud: None,
+                    stage: None,
+                    repeats: false,
                 }
             })
             .collect()
@@ -357,7 +374,9 @@ impl TodoMode {
             .filter_map(|line| line.split_once('='))
         {
             match key.trim() {
+                STATE_KEY if self.cloud_wire == value => {}
                 STATE_KEY => {
+                    self.cloud_wire = value.to_string();
                     let next = Self::parse_cloud_state(value.trim());
                     let changes = Self::cloud_changes(&self.cloud.tasks, &self.items, &next.tasks);
                     self.cloud = next;
@@ -365,6 +384,7 @@ impl TodoMode {
                         self.record_done(&key, done);
                     }
                 }
+                EDITS_KEY => self.edits = parse_edits(value.trim()),
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
                 LAYOUT_KEY => {
                     let layout = NotesStyle::from_setting(value.trim());
@@ -377,23 +397,11 @@ impl TodoMode {
                 _ => {}
             }
         }
-        let mut items = match split.notes {
-            Some(lines) => Self::parse_note_lines(&lines),
-            // 沒有待辦內容：保留既有的本機項目
-            None => self
-                .items
-                .iter()
-                .filter(|it| it.cloud.is_none())
-                .cloned()
-                .collect(),
-        };
-        items.extend(self.cloud.tasks.iter().map(|task| TodoItem {
-            done: task.done,
-            text: task.title.clone(),
-            due: task.due,
-            cloud: Some((task.src, task.handle.clone())),
-        }));
-        self.items = items;
+        // 沒有待辦內容時保留既有的本機項目
+        if let Some(lines) = split.notes {
+            self.items = Self::parse_note_lines(&lines);
+        }
+        self.rebuild_cloud();
     }
 
     /// 解析帳號連結狀態線路（`todo_account_state`）。
@@ -450,6 +458,14 @@ impl TodoMode {
                 if let Some(task) = Self::parse_cloud_task(rest) {
                     cloud.tasks.push(task);
                 }
+            } else if let Some(rest) = field.strip_prefix("l=") {
+                if let Some((task, title)) = find_task(&mut cloud.tasks, rest) {
+                    task.title = unescape(title);
+                }
+            } else if let Some(rest) = field.strip_prefix("r=") {
+                if let Some((task, _)) = find_task(&mut cloud.tasks, rest) {
+                    task.repeats = true;
+                }
             }
         }
         cloud
@@ -478,6 +494,7 @@ impl TodoMode {
             done,
             title: parts.next().unwrap_or("").trim().to_string(),
             due: parts.next().and_then(|day| parse_day(day.trim())),
+            repeats: false,
         })
     }
 
@@ -516,7 +533,7 @@ impl TodoMode {
 
     /// 單列待辦：圓形勾選圖示鈕 + 純文字（已完成項目以次要色呈現）。
     ///
-    /// 到期日寫在右側；`short` 為窄欄。這台電腦的項目可以點文字編輯，雲端項目不行。
+    /// 到期日寫在右側；`short` 為窄欄。點文字開啟編輯畫面；iCloud 項目在那裡只能查看。
     fn item_row(&self, idx: usize, item: &TodoItem, size: f32, short: bool) -> UiNode {
         let text = UiNode::Text {
             content: shown_text(&item.text).into(),
@@ -531,7 +548,11 @@ impl TodoMode {
             ellipsis: true,
         };
         let mut cells = vec![text.with_flex_share(1.0)];
-        cells.extend(due_label(item, self.clock.today(), short).map(due_node));
+        cells.extend(
+            item.tags(self.clock.today(), short)
+                .into_iter()
+                .map(due_node),
+        );
         row(
             CHECK_GAP,
             vec![
@@ -542,9 +563,9 @@ impl TodoMode {
         )
     }
 
-    /// 這台電腦的項目可以點；雲端項目還不能在這裡修改，維持原樣。
+    /// 點文字開啟編輯畫面（`open`）或直接修改文字（`rename`）；不能修改文字的項目沒有後者。
     fn opens(verb: &str, idx: usize, item: &TodoItem, node: UiNode) -> UiNode {
-        if item.cloud.is_some() {
+        if verb == "rename" && !item.text_editable() {
             return node;
         }
         node.clickable(format!("{verb}:{idx}"))
@@ -860,8 +881,12 @@ impl TodoMode {
 
     /// 是否還能新增一項；上限只計本機項目，雲端待辦不佔名額。
     fn has_room_for(&self, text: &str) -> bool {
+        self.has_room_for_bytes(text.len())
+    }
+
+    fn has_room_for_bytes(&self, len: usize) -> bool {
         let local = self.items.iter().filter(|it| it.cloud.is_none()).count();
-        local < MAX_LOCAL_ITEMS && self.fits_with("\n[ ] ".len() + text.len())
+        local < MAX_LOCAL_ITEMS && self.fits_with("\n[ ] ".len() + len)
     }
 
     /// 目前項目總數。
@@ -902,6 +927,8 @@ impl Widget for TodoMode {
             self.items.clear();
             self.accounts = AccountLinks::default();
             self.cloud = CloudSync::default();
+            self.cloud_wire.clear();
+            self.edits.clear();
         } else {
             self.apply_config(config);
         }
@@ -935,6 +962,9 @@ impl Widget for TodoMode {
             return false;
         }
         if let Some(changed) = self.edit_action(action_id, payload) {
+            return changed;
+        }
+        if let Some(changed) = self.cloud_choice(action_id) {
             return changed;
         }
         // 雲端同步與帳號管理動作：轉交宿主處理（見 `deskkit-connect` 的 todo 模組）
@@ -972,6 +1002,8 @@ impl Widget for TodoMode {
                         text: text.to_string(),
                         due: None,
                         cloud: None,
+                        stage: None,
+                        repeats: false,
                     },
                 );
                 self.persist();
@@ -1009,7 +1041,8 @@ impl Widget for TodoMode {
                         .map(|(src, handle)| (src.wire_char(), handle.clone()));
                     if let Some((c, handle)) = target {
                         // 雲端項目：本地樂觀翻轉，並把完成狀態回寫到帳號
-                        let mark = if item.done { '1' } else { '0' };
+                        let mark = if done { '1' } else { '0' };
+                        self.mark_done(&handle, done);
                         let _ = host_open_uri(&format!(
                             "deskkit-action://todo/set_done?{c}~{handle}~{mark}"
                         ));
@@ -1051,15 +1084,16 @@ impl Widget for TodoMode {
         };
 
         if ctx.size.is_slim() {
-            return self.render_slim(ctx.size, &pending);
+            return self
+                .slim_decision(ctx.size == WidgetSize::Narrow1x2)
+                .unwrap_or_else(|| self.render_slim(ctx.size, &pending));
         }
 
-        if let Some(item) = self.editing_index().and_then(|idx| self.items.get(idx)) {
-            match ctx.size {
-                WidgetSize::Small2x2 => return self.edit_card(self.edit_small(item)),
-                WidgetSize::Medium4x2 => return self.edit_card(self.edit_medium(item)),
-                size => return self.edit_card(self.edit_beside(size, item, &pending, &done)),
-            }
+        let editing = self.editing_index();
+        if let Some((idx, item)) = editing.and_then(|idx| Some((idx, self.items.get(idx)?))) {
+            let body = self.edit_body(ctx.size, (idx, item), &pending, &done);
+            let wide = !matches!(ctx.size, WidgetSize::Small2x2 | WidgetSize::Tall2x4);
+            return self.edit_card(item, wide, body);
         }
 
         if matches!(
@@ -1204,7 +1238,7 @@ impl TodoMode {
             .map(|text| caption(text, SemanticColor::Warning));
         let focus = self.style == NotesStyle::FocusTop;
         let has_alert = alert.is_some();
-        let due = due_label(item, self.clock.today(), true);
+        let due = item.tags(self.clock.today(), true).into_iter().next();
         let mut lines = wrap_two(&item.text, COMPACT_TEXT_SIZE, NARROW_WIDTH);
         // 到期日占去第二行
         if due.is_some() {
@@ -1258,7 +1292,8 @@ impl TodoMode {
             ellipsis: true,
         };
         if self.style == NotesStyle::FocusTop {
-            let due = due_label(item, self.clock.today(), true).filter(|_| alert.is_none());
+            let due = item.tags(self.clock.today(), true).into_iter().next();
+            let due = due.filter(|_| alert.is_none());
             let mut lines = if alert.is_some() || due.is_some() {
                 vec![shown_text(&item.text).into()]
             } else {
@@ -1312,7 +1347,11 @@ impl TodoMode {
             }
             .with_flex_share(1.0),
         ];
-        cells.extend(due_label(item, self.clock.today(), true).map(due_node));
+        cells.extend(
+            item.tags(self.clock.today(), true)
+                .into_iter()
+                .map(due_node),
+        );
         row(
             CHECK_GAP,
             vec![

@@ -2,7 +2,7 @@
 //!
 //! 項目多時每列 24 DIP 緊密排列；項目少時長標題排成兩行，空出來的高度留給最近 7 天的紀錄。
 
-use super::edit::{due_label, due_node, due_width};
+use super::edit::due_node;
 use super::{
     AccountLink, CHECK_GAP, COMPACT_TEXT_SIZE, Entry, HEADER_LIFT, NotesStyle, ROOMY_TEXT_SIZE,
     ROOT_PADDING, TEXT_INDENT, TodoMode, TodoSource,
@@ -186,16 +186,27 @@ impl TodoMode {
         }
     }
 
-    /// 編輯時：2×4 整張都是編輯畫面；4×4 在清單上方、6×4 在清單右側。
-    pub(super) fn edit_beside(
+    /// 編輯時：2×2、4×2 與 2×4 整張都是編輯畫面；4×4 在清單上方、6×4 在清單右側。
+    pub(super) fn edit_body(
         &self,
         size: WidgetSize,
-        item: &super::TodoItem,
+        (idx, item): Entry<'_>,
         pending: &[Entry<'_>],
         done: &[Entry<'_>],
     ) -> UiNode {
-        if size == WidgetSize::Tall2x4 {
-            return self.edit_tall(item, 128.0);
+        // 要使用者決定的修改在同一個位置改為兩個選擇
+        let editor = |width: f32| {
+            self.decision(idx, item, size, width)
+                .unwrap_or_else(|| match size {
+                    WidgetSize::Small2x2 => self.edit_small(idx, item),
+                    WidgetSize::Tall2x4 | WidgetSize::XLarge6x4 => self.edit_tall(idx, item, width),
+                    _ => self.edit_medium(idx, item),
+                })
+        };
+        match size {
+            WidgetSize::Small2x2 | WidgetSize::Tall2x4 => return editor(128.0),
+            WidgetSize::Medium4x2 => return editor(304.0),
+            _ => {}
         }
         let (width, height) = if size == WidgetSize::Large4x4 {
             (304.0, BODY_HEIGHT - EDIT_HEIGHT - BREAK)
@@ -205,14 +216,11 @@ impl TodoMode {
         let blocks = Self::open_and_done(pending, done, height, None);
         let list = self.blocks(blocks, width, height, self.mixed_sources());
         if size == WidgetSize::Large4x4 {
-            return stack(vec![
-                self.edit_medium(item).with_size_hint(EDIT_HEIGHT),
-                list,
-            ]);
+            return stack(vec![editor(304.0).with_size_hint(EDIT_HEIGHT), list]);
         }
         side_by_side(
             list.with_width(WIDE_LEFT),
-            self.edit_tall(item, WIDE_RIGHT).with_width(WIDE_RIGHT),
+            editor(WIDE_RIGHT).with_width(WIDE_RIGHT),
         )
     }
 
@@ -334,7 +342,11 @@ impl TodoMode {
             .map(|line| label(line, size, weight, color));
         let text = column(0.0, lines.collect());
         let mut cells = vec![text.with_flex_share(1.0)];
-        cells.extend(due_label(item, self.clock.today(), short).map(due_node));
+        cells.extend(
+            item.tags(self.clock.today(), short)
+                .into_iter()
+                .map(due_node),
+        );
         if let Some((src, _)) = item.cloud.as_ref().filter(|_| source) {
             cells.push(value(
                 src.label(),
@@ -365,7 +377,7 @@ impl TodoMode {
         let today = self.clock.today();
         let layout = |entry: &Entry<'_>| {
             let tag = source && entry.1.cloud.is_some();
-            let due = due_label(entry.1, today, short).map_or(0.0, |(text, _)| due_width(&text));
+            let due = entry.1.tags_width(today, short);
             (
                 tag,
                 width - TEXT_INDENT - due - if tag { 62.0 } else { 0.0 },
@@ -684,13 +696,13 @@ impl TodoMode {
             .into_iter()
             .map(|line| label(line, ROOMY_TEXT_SIZE, 600, SemanticColor::Primary))
             .collect();
-        // 帳號與到期日寫在同一行
-        let due = due_label(item, self.clock.today(), false);
-        let color = due.as_ref().map_or(SemanticColor::Secondary, |(_, c)| *c);
+        // 帳號、儲存狀態與到期日寫在同一行
+        let tags = item.tags(self.clock.today(), false);
+        let color = tags.first().map_or(SemanticColor::Secondary, |(_, c)| *c);
         let source = item.cloud.as_ref().map(|(src, _)| src.label().to_string());
         let note: Vec<String> = source
             .into_iter()
-            .chain(due.map(|(text, _)| text))
+            .chain(tags.into_iter().map(|(text, _)| text))
             .collect();
         if !note.is_empty() {
             lines.push(label(note.join(" · "), FONT_SECONDARY_MIN_DIP, 500, color));

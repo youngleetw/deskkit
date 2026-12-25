@@ -1,4 +1,7 @@
+use deskkit_sdk::notify_stub::take_open_uri_calls;
 use deskkit_sdk::{FlatNodeKind, ThemeMode, card_prompt_uri};
+
+use super::edit::due_label;
 
 use super::*;
 
@@ -983,7 +986,6 @@ fn overdue_items_come_first_and_are_marked() {
 
 #[test]
 fn one_item_can_be_edited_dated_and_deleted_with_two_presses() {
-    use deskkit_sdk::notify_stub::take_open_uri_calls;
     let mut w = on_day("[ ] 買牛奶\n[ ] 寄信");
     assert!(w.on_action("open:1"));
     for size in [
@@ -1053,32 +1055,256 @@ fn one_item_can_be_edited_dated_and_deleted_with_two_presses() {
     );
 }
 
-/// 雲端項目顯示到期日，但沒有任何編輯或刪除的入口，也不會寫回帳號。
+/// iCloud 項目點開只能查看：說明清楚、按鍵都停用，也不會送出任何東西。
 #[test]
-fn account_items_show_the_due_date_and_offer_no_editing() {
-    use deskkit_sdk::notify_stub::take_open_uri_calls;
+fn icloud_items_open_but_cannot_be_changed() {
     let mut w = on_day(
-        "todo_account_state=v1;g=connected;m=none;a=none\ntodo_state=v1;st=ok;at=1;t=g~abc~0~買蛋~20261207",
+        "todo_account_state=v1;g=none;m=none;a=connected\ntodo_state=v1;st=ok;at=1;t=a~l|x~0~買蛋~20261207",
     );
     assert_eq!(w.items[0].due, Some(20_794));
-    for size in SIZES {
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        assert!(!actions_on(&w, size).iter().any(|k| k.starts_with("rename")));
+    }
+    assert!(w.on_action("open:0"));
+    for size in EDIT_SIZES {
+        let shown = lines(&w, size);
         assert!(
-            !actions_on(&w, size)
-                .iter()
-                .any(|k| k.starts_with("open:") || k.starts_with("rename:")),
-            "{size:?}"
+            shown.iter().any(|(t, _)| t.contains("只能查看")),
+            "{size:?} {shown:?}"
         );
-        assert!(
-            lines(&w, size).iter().any(|(t, _)| t.contains("逾期")),
-            "{size:?}"
-        );
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        for node in w.on_render(&ctx).to_flat_nodes() {
+            if let FlatNodeKind::Button {
+                action_id, icon, ..
+            } = node.kind
+            {
+                assert_ne!(action_id, "edit_delete", "{size:?}");
+                if action_id == "edit_text" || action_id.starts_with("due:") {
+                    let icon = icon.unwrap_or_default();
+                    assert!(icon.ends_with(":disabled"), "{size:?} {action_id} {icon}");
+                }
+            }
+        }
     }
     let _ = take_open_uri_calls();
-    for action in ["open:0", "rename:0", "edit_delete", "due:none"] {
+    for action in [
+        "rename:0",
+        "edit_text",
+        "edit_delete",
+        "edit_delete",
+        "due:none",
+    ] {
         let _ = w.on_action(action);
     }
     assert_eq!((w.len(), w.items[0].due), (1, Some(20_794)));
     assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+}
+
+const EDIT_SIZES: [WidgetSize; 5] = [
+    WidgetSize::Small2x2,
+    WidgetSize::Medium4x2,
+    WidgetSize::Tall2x4,
+    WidgetSize::Large4x4,
+    WidgetSize::XLarge6x4,
+];
+
+const STATE: &str = "todo_account_state=v1;g=connected;m=connected;a=none\ntodo_state=v1;st=ok;at=1;t=g~l|a~0~買蛋~20261207;t=m~l|b~0~澆花~20261210;r=m~l|b";
+
+fn with_edit(rest: &str) -> TodoMode {
+    on_day(&format!("{STATE}\ntodo_edits_state=v1;e=g~l|a~{rest}"))
+}
+
+/// Google 與 Microsoft 項目和本機項目用同樣的按鍵修改；只有刪除鍵不在。
+#[test]
+fn account_items_are_edited_with_the_same_controls() {
+    let mut w = on_day(&format!("[ ] 買牛奶 {{due:2026-12-07}}\n{STATE}"));
+    let keys = |w: &TodoMode, size| {
+        let mut keys = actions_on(w, size);
+        keys.retain(|k| k.starts_with("edit_") || k.starts_with("due:"));
+        keys
+    };
+    for size in EDIT_SIZES {
+        assert!(w.on_action("open:0"));
+        let mut local = keys(&w, size);
+        local.retain(|k| k != "edit_delete");
+        assert!(w.on_action("open:1"));
+        assert_eq!(keys(&w, size), local, "{size:?}");
+    }
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("due:inc"));
+    assert_eq!(w.items[1].due, Some(20_795));
+    let _ = w.on_action("edit_text");
+    assert!(w.on_action_with_payload("edit_item", Some("買蛋；一盒~;%")));
+    assert!(w.on_action("due:none"));
+    assert_eq!(
+        take_open_uri_calls(),
+        [
+            "deskkit-action://todo/edit?g~l|a~0~買蛋~20261207~買蛋~20261208".to_string(),
+            card_prompt_uri("edit_item", "買蛋"),
+            "deskkit-action://todo/edit?g~l|a~0~買蛋~20261207~買蛋；一盒%7E%3B%25~20261208"
+                .to_string(),
+            "deskkit-action://todo/edit?g~l|a~0~買蛋~20261207~買蛋；一盒%7E%3B%25~".to_string(),
+        ]
+    );
+    // 帳號的內容不進入這台電腦的清單
+    assert_eq!(w.serialize_items(), "[ ] 買牛奶 {due:2026-12-07}");
+    // 重複的工作：日期不能改，文字可以
+    assert!(w.on_action("open:2"));
+    assert!(!w.on_action("due:inc"));
+    assert!(w.items[2].text_editable());
+}
+
+/// 還沒存好的修改馬上顯示並標示；同步回來的舊內容不會蓋掉它。
+#[test]
+fn unsaved_edits_stay_on_top_of_refreshed_content() {
+    let mut w = on_day(STATE);
+    let _ = w.on_action("open:0");
+    let _ = w.on_action("edit_text");
+    assert!(w.on_action_with_payload("edit_item", Some("買豆腐")));
+    for size in EDIT_SIZES {
+        assert!(
+            lines(&w, size)
+                .iter()
+                .any(|(t, _)| t.contains("儲存中") || t.contains("正在存到 Google")),
+            "{size:?}"
+        );
+    }
+    let refreshed = STATE
+        .replace("at=1", "at=2")
+        .replace("20261207", "20261209");
+    let edits = |stage: &str| {
+        format!("{refreshed}\ntodo_edits_state=v1;e=g~l|a~{stage}~0~t~買豆腐~20261207")
+    };
+    assert!(w.on_config_changed(&edits("f")).is_ok());
+    // 使用者改的是文字：文字是他的，日期是帳號裡最新的
+    assert_eq!(
+        (w.items[0].text.as_str(), w.items[0].due),
+        ("買豆腐", Some(20_796))
+    );
+    for size in EDIT_SIZES {
+        assert!(
+            lines(&w, size)
+                .iter()
+                .any(|(t, c)| t.starts_with("還沒存") && *c == SemanticColor::Warning),
+            "{size:?}"
+        );
+        assert!(actions_on(&w, size).contains(&"cloud_retry:0".to_string()));
+    }
+    let _ = take_open_uri_calls();
+    assert!(w.on_action("cloud_retry:0"));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://todo/resolve?g~l|a~retry"]
+    );
+    let _ = w.on_action("edit_done");
+    for size in SIZES {
+        assert!(
+            lines(&w, size).iter().any(|(t, _)| t.contains("儲存中")),
+            "{size:?} {:?}",
+            lines(&w, size)
+        );
+    }
+    // 存好了：沒有標示
+    assert!(w.on_config_changed(&edits("s")).is_ok());
+    assert_eq!(w.items[0].tags(w.clock.today(), false).len(), 1);
+    // 沒有這個帳號的項目資料時（例如重新啟動後）仍看得到
+    let only = on_day("todo_edits_state=v1;e=g~l|z~f~0~t~買鹽~");
+    assert_eq!(only.items[0].text, "買鹽");
+}
+
+/// 勾選後立刻來的修改狀態不會把勾選變回去。
+#[test]
+fn a_status_update_does_not_undo_a_fresh_tick() {
+    let mut w = on_day(STATE);
+    assert!(w.on_action("toggle:0"));
+    let next = format!("{STATE}\ntodo_edits_state=v1;e=m~l|b~p~0~t~澆花草~20261210");
+    assert!(w.on_config_changed(&next).is_ok());
+    assert!(w.items[0].done && w.items[1].text == "澆花草");
+}
+
+/// 兩邊都改過、項目不見了、帳號不接受：說明原因並由使用者決定，每個尺寸都做得到。
+#[test]
+fn the_user_decides_when_an_edit_cannot_be_saved() {
+    for (rest, why, left, right) in [
+        (
+            "c~0~t~買豆腐~20261207~買雞蛋~20261212",
+            "改過",
+            "cloud_mine:0",
+            "cloud_drop:0",
+        ),
+        ("g~0~t~買豆腐~", "", "cloud_keep:0", "cloud_drop:0"),
+        ("x~0~t~買豆腐~", "不接受", "cloud_retry:0", "cloud_drop:0"),
+        ("r~0~d~買蛋~20261209", "", "cloud_retry:0", "cloud_drop:0"),
+        ("h~0~t~買豆腐~", "", "cloud_retry:0", "cloud_drop:0"),
+    ] {
+        let mut w = with_edit(rest);
+        for size in EDIT_SIZES {
+            assert!(
+                lines(&w, size).iter().any(|(t, _)| t.contains("待確認")),
+                "{size:?} {rest}"
+            );
+        }
+        let _ = w.on_action("open:0");
+        for size in SIZES {
+            let keys = actions_on(&w, size);
+            for key in [left, right] {
+                assert!(keys.contains(&key.to_string()), "{size:?} {key} {keys:?}");
+            }
+            let shown = lines(&w, size);
+            assert!(shown.iter().any(|(t, _)| t.contains(why)), "{size:?}");
+            // 兩份內容都看得到
+            if why == "改過" && !size.is_slim() {
+                for text in ["買豆腐", "買雞蛋", "2026/12/12"] {
+                    assert!(
+                        shown.iter().any(|(t, _)| t.contains(text)),
+                        "{size:?} {text}"
+                    );
+                }
+            }
+        }
+        // 決定之前不能再改
+        assert!(!w.on_action("due:today"));
+    }
+
+    let _ = take_open_uri_calls();
+    let mut w = with_edit("c~0~t~買豆腐~20261207~買雞蛋~20261212");
+    assert!(w.on_action("cloud_drop:0"));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://todo/resolve?g~l|a~drop"]
+    );
+    assert_eq!(
+        (w.items[0].text.as_str(), w.items[0].due),
+        ("買雞蛋", Some(20_799))
+    );
+    // 帳號裡沒有了：留在這台電腦
+    let mut w = with_edit("g~0~t~買豆腐~20261207");
+    assert!(w.on_action("cloud_keep:0"));
+    assert_eq!(w.serialize_items(), "[ ] 買豆腐 {due:2026-12-07}");
+    assert!(w.edits.is_empty() && w.len() == 2);
+}
+
+/// 清單上被截短的標題可以完整修改；太長的不能，免得確定時被截短。
+#[test]
+fn long_account_titles_are_complete_or_locked() {
+    let long = "字".repeat(300);
+    let state = |title: &str| {
+        format!(
+            "todo_state=v1;st=ok;at=1;t=g~l|a~0~{}…~;l=g~l|a~{title}",
+            "字".repeat(79)
+        )
+    };
+    let mut w = on_day(&state(&format!("{long}%3B")));
+    assert_eq!(w.items[0].text, format!("{long};"));
+    let _ = take_open_uri_calls();
+    let _ = w.on_action("open:0");
+    let _ = w.on_action("edit_text");
+    assert_eq!(take_open_uri_calls().len(), 1);
+    let mut w = on_day(&state(&"字".repeat(501)));
+    let _ = w.on_action("open:0");
+    let _ = w.on_action("edit_text");
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+    assert!(w.on_action("due:today"));
 }
 
 /// 1×2 與 2×1 沒有編輯畫面：點文字直接修改；清單在輸入期間改變時仍改到同一項。

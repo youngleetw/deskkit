@@ -133,6 +133,9 @@ pub mod update_rate;
 
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
+
+/// 帳號待辦的線路文字編碼
+pub mod todo_wire;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
 pub mod wireless_details;
 

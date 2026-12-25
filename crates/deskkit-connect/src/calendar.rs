@@ -350,6 +350,7 @@ pub(crate) fn linked_wire(widget_id: &str, data_dir: &std::path::Path) -> Option
 /// 移除第三方小工具套件時呼叫；權杖本來就依小工具 ID 隔離，不會影響其他小工具。
 pub fn forget_widget_tokens(widget_id: &str, data_dir: &std::path::Path) {
     oauth::forget_widget_tokens(widget_id, data_dir);
+    crate::todo::forget_edits(widget_id, data_dir);
 }
 
 /// 產生離屏預覽與截圖用的示範行程線路字串（以 `now_unix_secs` 當日為基準；不連線、不含真實資料）。

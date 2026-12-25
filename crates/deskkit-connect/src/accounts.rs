@@ -559,6 +559,27 @@ pub fn cancel(account: Account, package: &str) -> bool {
     waiting
 }
 
+/// 帳號清單顯示的內容可能改變了。
+pub(crate) fn touch() {
+    registry().revision += 1;
+}
+
+/// 這個帳號有幾項待辦修改還沒存回去：登出會捨棄它們，要先告訴使用者。
+#[must_use]
+pub fn unsaved_edits(account: Account, package: &str, data_dir: &Path) -> usize {
+    match account {
+        Account::TodoGoogle => todo::unsaved_edits(package, Provider::GoogleTasks, data_dir),
+        Account::TodoMicrosoft => todo::unsaved_edits(package, Provider::MicrosoftTodo, data_dir),
+        _ => 0,
+    }
+}
+
+/// 小工具載入時要知道的、還沒存回帳號的待辦修改（設定鍵、值）；沒有時為 `None`。
+#[must_use]
+pub fn unsaved_edits_state(package: &str, data_dir: &Path) -> Option<(&'static str, String)> {
+    todo::pending_wire(package, data_dir).map(|wire| (deskkit_common::todo_wire::EDITS_KEY, wire))
+}
+
 /// 小工具載入時就要知道的帳號狀態（設定鍵、值）：本機已有連結的行事曆或待辦帳號。
 ///
 /// 行事曆與待辦小工具看這個值決定要不要定期同步；沒有連結時為 `None`。
