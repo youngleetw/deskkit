@@ -1,4 +1,4 @@
-use deskkit_sdk::{FlatNodeKind, ThemeMode};
+use deskkit_sdk::{FlatNodeKind, ThemeMode, card_prompt_uri};
 
 use super::*;
 
@@ -656,7 +656,9 @@ fn slim_sizes_tick_the_next_item_until_everything_is_done() {
                 }));
                 assert!(shown.iter().any(|t| t == next), "{size:?} {shown:?}");
                 assert!(shown.iter().any(|t| t == left), "{size:?} {shown:?}");
-                let keys = actions(&flat);
+                let mut keys = actions(&flat);
+                // 點文字是改內容，勾選圈才是完成
+                keys.retain(|key| !key.starts_with("rename:"));
                 assert_eq!(keys.len(), 1, "{size:?} {keys:?}");
                 assert!(w.on_action(&keys[0]));
             }
@@ -877,4 +879,224 @@ fn rechecking_after_a_restart_does_not_inflate_today() {
     }
     again.restore_counted("garbage");
     assert_eq!(again.counted, []);
+}
+
+// ---- 編輯、刪除與到期日 ----
+
+/// 2026-12-09（週三）09:00 台北。
+const NOW: u64 = 1_796_778_000_000;
+
+fn on_day(notes: &str) -> TodoMode {
+    let mut w = TodoMode::default();
+    assert!(
+        w.on_init(&format!("{notes}\nhost_tz_offset_min=480"))
+            .is_ok()
+    );
+    let _ = w.on_wakeup(NOW);
+    assert_eq!(w.clock.today(), Some(20_796), "測試的今天");
+    w
+}
+
+fn actions_on(w: &TodoMode, size: WidgetSize) -> Vec<String> {
+    w.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+        .to_flat_nodes()
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Button { action_id, .. } => Some(action_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn lines(w: &TodoMode, size: WidgetSize) -> Vec<(String, SemanticColor)> {
+    let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+    texts(&w.on_render(&ctx).to_flat_nodes())
+}
+
+#[test]
+fn due_dates_are_kept_beside_the_text_and_old_lists_still_load() {
+    let saved = "[ ] 繳電費 {due:2026-12-08}\n[x] 寄信\n[ ] 看 {due:明天}";
+    let w = on_day(saved);
+    assert_eq!(w.items[0].text, "繳電費");
+    assert_eq!(w.items[0].due, Some(20_795));
+    // 不是日期的大括號是使用者打的字
+    assert_eq!(
+        (w.items[2].text.as_str(), w.items[2].due),
+        ("看 {due:明天}", None)
+    );
+    assert_eq!(w.serialize_items(), saved);
+}
+
+#[test]
+fn overdue_items_come_first_and_are_marked() {
+    let w = on_day(
+        "[ ] 之後 {due:2026-12-11}\n[ ] 沒有日期\n[ ] 今天的 {due:2026-12-09}\n[ ] 晚了 {due:2026-12-06}\n[x] 做完 {due:2026-12-01}",
+    );
+    for size in [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        let shown = lines(&w, size);
+        let late = shown.iter().position(|(t, _)| t == "晚了").expect("late");
+        let today = shown
+            .iter()
+            .position(|(t, _)| t == "今天的")
+            .expect("today");
+        assert!(late < today, "{size:?}");
+        let label = if size == WidgetSize::Small2x2 {
+            "逾期"
+        } else {
+            "逾期 3 天"
+        };
+        assert!(
+            shown.contains(&(label.to_string(), SemanticColor::Danger)),
+            "{size:?} {shown:?}"
+        );
+        // 完成的項目不再標示逾期
+        assert_eq!(
+            shown.iter().filter(|(t, _)| t.starts_with("逾期")).count(),
+            1
+        );
+    }
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        assert!(
+            lines(&w, size).iter().any(|(t, _)| t.ends_with("逾期")),
+            "{size:?}"
+        );
+    }
+    let labels = |due: &str| {
+        let w = on_day(&format!("[ ] 甲 {{due:{due}}}"));
+        due_label(&w.items[0], w.clock.today(), false).map(|(t, _)| t)
+    };
+    for (due, text) in [
+        ("2026-12-10", "明天"),
+        ("2026-12-11", "週五"),
+        ("2026-12-15", "週二"),
+        ("2026-12-16", "12/16"),
+        ("2027-01-05", "2027/1/5"),
+    ] {
+        assert_eq!(labels(due).as_deref(), Some(text));
+    }
+}
+
+#[test]
+fn one_item_can_be_edited_dated_and_deleted_with_two_presses() {
+    use deskkit_sdk::notify_stub::take_open_uri_calls;
+    let mut w = on_day("[ ] 買牛奶\n[ ] 寄信");
+    assert!(w.on_action("open:1"));
+    for size in [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        let keys = actions_on(&w, size);
+        for key in [
+            "edit_done",
+            "edit_text",
+            "edit_delete",
+            "due:inc",
+            "due:dec",
+            "due:none",
+        ] {
+            assert!(keys.iter().any(|k| k == key), "{size:?} {key}");
+        }
+    }
+    let _ = take_open_uri_calls();
+    let _ = w.on_action("edit_text");
+    assert_eq!(
+        take_open_uri_calls(),
+        [card_prompt_uri("edit_item", "寄信")]
+    );
+    assert!(w.on_action_with_payload("edit_item", Some(" 寄信給\n房東 ")));
+    assert_eq!(w.items[1].text, "寄信給 房東");
+    assert!(
+        lines(&w, WidgetSize::Large4x4)
+            .iter()
+            .any(|(t, _)| t == "編輯待辦")
+    );
+    // 視窗關了之後沒有對象：不影響任何項目
+    assert!(!w.on_action_with_payload("edit_item", Some("別的")));
+
+    assert!(!w.on_action("due:dec"));
+    assert!(w.on_action("due:inc"));
+    assert_eq!(w.items[1].due, Some(20_796));
+    assert!(w.on_action("due:monday"));
+    assert_eq!(
+        w.serialize_items(),
+        "[ ] 買牛奶\n[ ] 寄信給 房東 {due:2026-12-14}"
+    );
+    assert!(w.on_action("due:none"));
+    assert_eq!(w.items[1].due, None);
+
+    assert!(w.on_action("edit_delete"));
+    assert_eq!(w.len(), 2);
+    // 放著不管：恢復原狀，之後要重新按兩次
+    assert!(!w.on_wakeup(NOW + 1_000));
+    assert!(w.next_edit_change().is_some());
+    assert!(w.on_wakeup(NOW + 10_000));
+    assert_eq!(w.next_edit_change(), None);
+    assert!(w.on_action("edit_delete"));
+    // 按了別的按鍵也取消
+    assert!(w.on_action("due:today"));
+    assert!(w.on_action("edit_delete"));
+    assert_eq!(w.len(), 2);
+    assert!(w.on_action("edit_delete"));
+    assert_eq!(w.serialize_items(), "[ ] 買牛奶");
+    assert!(
+        !actions_on(&w, WidgetSize::Large4x4)
+            .iter()
+            .any(|k| k == "edit_done")
+    );
+}
+
+/// 雲端項目顯示到期日，但沒有任何編輯或刪除的入口，也不會寫回帳號。
+#[test]
+fn account_items_show_the_due_date_and_offer_no_editing() {
+    use deskkit_sdk::notify_stub::take_open_uri_calls;
+    let mut w = on_day(
+        "todo_account_state=v1;g=connected;m=none;a=none\ntodo_state=v1;st=ok;at=1;t=g~abc~0~買蛋~20261207",
+    );
+    assert_eq!(w.items[0].due, Some(20_794));
+    for size in SIZES {
+        assert!(
+            !actions_on(&w, size)
+                .iter()
+                .any(|k| k.starts_with("open:") || k.starts_with("rename:")),
+            "{size:?}"
+        );
+        assert!(
+            lines(&w, size).iter().any(|(t, _)| t.contains("逾期")),
+            "{size:?}"
+        );
+    }
+    let _ = take_open_uri_calls();
+    for action in ["open:0", "rename:0", "edit_delete", "due:none"] {
+        let _ = w.on_action(action);
+    }
+    assert_eq!((w.len(), w.items[0].due), (1, Some(20_794)));
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+}
+
+/// 1×2 與 2×1 沒有編輯畫面：點文字直接修改；清單在輸入期間改變時仍改到同一項。
+#[test]
+fn small_cards_rename_and_survive_list_changes() {
+    let mut w = on_day("[ ] 買牛奶\n[ ] 寄信");
+    for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
+        assert!(
+            actions_on(&w, size).iter().any(|k| k == "rename:0"),
+            "{size:?}"
+        );
+    }
+    let _ = w.on_action("rename:0");
+    assert!(w.on_action_with_payload("add_note", Some("插隊")));
+    assert!(w.on_action_with_payload("edit_item", Some("買豆漿")));
+    assert_eq!(w.serialize_items(), "[ ] 插隊\n[ ] 買豆漿\n[ ] 寄信");
+    let _ = w.on_action("rename:1");
+    let long = "字".repeat(MAX_ITEM_CHARS + 1);
+    assert!(w.on_action_with_payload("edit_item", Some(&long)));
+    assert_eq!(w.items[1].text, "買豆漿");
 }

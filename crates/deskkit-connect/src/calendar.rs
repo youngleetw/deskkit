@@ -19,7 +19,7 @@ pub(crate) mod oauth;
 mod pkce;
 mod providers;
 mod rrule;
-mod time;
+pub(crate) mod time;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;

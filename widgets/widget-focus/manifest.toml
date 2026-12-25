@@ -17,7 +17,7 @@ variant = "todo"
 telemetry = []
 network_http = []
 filesystem = "none"
-host_actions = ["notes.storage", "todo.sync", "todo.accounts", "todo.write"]
+host_actions = ["notes.storage", "todo.sync", "todo.accounts", "todo.write", "card.prompt"]
 
 [refresh]
 mode = "on_wakeup"
@@ -108,6 +108,17 @@ prompt_placeholder = "要做什麼？"
 prompt_confirm = "新增"
 menu = true
 primary = true
+
+[[actions]]
+id = "edit_item"
+label = "編輯待辦"
+button_label = "編輯"
+description = "修改在卡片上選的待辦"
+card_only = true
+prompt_text = true
+prompt_title = "編輯待辦"
+prompt_placeholder = "要做什麼？"
+prompt_confirm = "完成"
 
 [[actions]]
 id = "clear_done"

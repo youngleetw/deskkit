@@ -1332,7 +1332,36 @@ fn focus() -> Vec<AuditSample> {
         AuditSample::new("all-done", &[]).push("[x] 預約牙醫\n[x] 買牛奶"),
         AuditSample::new("empty-list", &[]).push(""),
         AuditSample::new("twenty-long-todos", &[]).push(notes.join("\n")),
+        dated("due-dates"),
+        dated("editing").step(Step::Action("open:1")),
+        dated("editing-undated").step(Step::Action("open:4")),
+        dated("bin-pressed")
+            .step(Step::Action("open:0"))
+            .step(Step::Action("edit_delete")),
+        AuditSample::new("many-due-dates", &[]).push(
+            notes[..12]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| format!("{line} {{due:2026-12-{:02}}}", i + 4))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
     ]
+}
+
+/// 逾期、今天、之後與沒有到期日的項目，以及一項雲端待辦。
+fn dated(name: &'static str) -> AuditSample {
+    AuditSample::new(name, &[]).push(format!(
+        "[ ] 繳信用卡費 {{due:2026-12-07}}\n\
+         [ ] 回覆房東關於冷氣維修時間與費用分攤方式的訊息 {{due:2026-12-10}}\n\
+         [ ] 準備週五的簡報 {{due:2026-12-11}}\n\
+         [ ] 預約牙醫 {{due:2026-12-22}}\n\
+         [ ] 整理照片\n\
+         [x] 買牛奶\n\
+         todo_account_state=v1;g=connected;m=none;a=none\n\
+         todo_state=v1;st=ok;at={};t=g~a~0~寄出合約~20261209",
+        DEMO_NOW_MS / 1_000
+    ))
 }
 
 /// 鬧鐘小工具的示意內容鍵：只在記憶體使用，不排程、不響。

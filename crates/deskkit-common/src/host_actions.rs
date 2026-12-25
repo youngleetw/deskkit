@@ -74,7 +74,7 @@ pub const PERM_ALBUM_CONTROL: &str = "album.control";
 /// `card/prompt` 的動詞。
 const CARD_PROMPT_VERB: &str = "card/prompt";
 /// 輸入框預填文字的長度上限（字元）。
-pub const MAX_PROMPT_INITIAL_CHARS: usize = 200;
+pub const MAX_PROMPT_INITIAL_CHARS: usize = 500;
 
 /// 小工具請宿主開啟的輸入框：標題、提示字、按鈕與檢查方式取自 `[[actions]]` 中 `action` 的欄位
 /// （必須宣告 `prompt_text = true`），結果以 `on_action(action, Some(文字))` 送回。
