@@ -25,6 +25,8 @@ pub(super) struct CalTask {
     pub summary: String,
     /// STATUS 是否為 COMPLETED 或 CANCELLED
     pub done: bool,
+    /// 到期日（本機的 `YYYYMMDD`）
+    pub(super) due: Option<String>,
 }
 
 /// 組出 Basic 驗證標頭的值。
@@ -274,6 +276,7 @@ pub(super) fn fetch_all(host: &str, auth: &str) -> Result<Vec<TodoTask>, String>
                 handle: format!("{}|{}", percent_encode(&path), percent_encode(&task.uid)),
                 done: task.done,
                 title: task.summary,
+                due: task.due,
             });
             if tasks.len() >= MAX_CALTASKS {
                 break;
@@ -321,6 +324,21 @@ fn unescape_ics(text: &str) -> String {
     out
 }
 
+/// `DUE` 的日期：`Z` 結尾的換算成本機日期，其餘（只有日期、浮動或指定時區）直接取日期。
+fn due_date(value: &str, offset: impl Fn(u64) -> Option<i32>) -> Option<String> {
+    let date = value.get(..8)?;
+    if !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !value.ends_with(['Z', 'z']) {
+        return Some(date.to_string());
+    }
+    let (y, m, d) = (date.get(..4)?, date.get(4..6)?, date.get(6..8)?);
+    let (hh, mm, ss) = (value.get(9..11)?, value.get(11..13)?, value.get(13..15)?);
+    let at = super::parse_rfc3339(&format!("{y}-{m}-{d}T{hh}:{mm}:{ss}Z"))?;
+    super::local_date(at, offset)
+}
+
 /// 解析 VCALENDAR 內的所有 VTODO；沒有 UID 的區塊忽略。
 pub(super) fn parse_vtodos(body: &str) -> Vec<CalTask> {
     let lines = unfold(body);
@@ -329,6 +347,7 @@ pub(super) fn parse_vtodos(body: &str) -> Vec<CalTask> {
     let mut uid = String::new();
     let mut summary = String::new();
     let mut done = false;
+    let mut due = None;
     let mut has_uid = false;
     for line in &lines {
         let trimmed = line.trim();
@@ -338,6 +357,7 @@ pub(super) fn parse_vtodos(body: &str) -> Vec<CalTask> {
             uid.clear();
             summary.clear();
             done = false;
+            due = None;
             has_uid = false;
             continue;
         }
@@ -347,6 +367,7 @@ pub(super) fn parse_vtodos(body: &str) -> Vec<CalTask> {
                     uid: std::mem::take(&mut uid),
                     summary: std::mem::take(&mut summary),
                     done,
+                    due: due.take(),
                 });
             }
             in_block = false;
@@ -365,6 +386,8 @@ pub(super) fn parse_vtodos(body: &str) -> Vec<CalTask> {
             has_uid = true;
         } else if key.eq_ignore_ascii_case("SUMMARY") {
             summary = unescape_ics(value);
+        } else if key.eq_ignore_ascii_case("DUE") {
+            due = due_date(value, crate::local_time::offset_at);
         } else if key.eq_ignore_ascii_case("STATUS") {
             let status = value.to_ascii_uppercase();
             done = status == "COMPLETED" || status == "CANCELLED";
@@ -438,6 +461,33 @@ pub(super) fn flip_status(body: &str, uid: &str, done: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn due_dates_in_every_form() {
+        let taipei = |_| Some(480);
+        for (value, day) in [
+            ("20261225", Some("20261225")),
+            ("20261225T090000", Some("20261225")),
+            ("20261224T160000Z", Some("20261225")),
+            ("20261224T155959Z", Some("20261224")),
+            ("soon", None),
+            ("2026Z", None),
+        ] {
+            assert_eq!(due_date(value, taipei).as_deref(), day, "{value}");
+        }
+        let body = "BEGIN:VTODO\r\nUID:a\r\nDUE;VALUE=DATE:20261225\r\nEND:VTODO\r\n\
+                    BEGIN:VTODO\r\nUID:b\r\nDUE;TZID=Asia/Taipei:20261226T090000\r\nEND:VTODO\r\n\
+                    BEGIN:VTODO\r\nUID:c\r\nEND:VTODO\r\n";
+        let due: Vec<Option<String>> = parse_vtodos(body).into_iter().map(|t| t.due).collect();
+        assert_eq!(
+            due,
+            [
+                Some("20261225".to_string()),
+                Some("20261226".to_string()),
+                None
+            ]
+        );
+    }
 
     #[test]
     fn base64_matches_rfc4648() {

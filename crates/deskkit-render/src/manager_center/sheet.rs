@@ -54,7 +54,7 @@ pub struct SheetRequest {
 }
 
 /// 待辦與一般文字的長度上限。
-const MAX_TEXT_CHARS: usize = 200;
+const MAX_TEXT_CHARS: usize = 500;
 /// 情境名稱的長度上限（與情境檔相同）。
 const MAX_SCENE_NAME_CHARS: usize = 24;
 /// 時長、時刻的長度上限。

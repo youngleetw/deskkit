@@ -24,6 +24,10 @@ use crate::theme::ThemePalette;
 const SWITCH: (f32, f32, f32) = (30.0, 18.0, 14.0);
 /// 透明卡片上細邊的不透明度：亮墨色與暗墨色。
 const EDGE_ALPHA: (f32, f32) = (0.22, 0.14);
+/// 可以點的一列在滑過與按下時的底色不透明度。
+const COVER_ALPHA: (f32, f32) = (0.08, 0.14);
+/// 可以點的一列的底色圓角 (DIP)。
+const COVER_RADIUS: f32 = 6.0;
 /// 強調色與後方桌布幾乎同色時，細邊改用這麼濃的白色。
 const EDGE_STRONG: f32 = 0.62;
 /// 強調色與桌布的顏色相差（RGB 距離）：低於第一個值算同色，超過第二個值就夠分明。
@@ -74,6 +78,46 @@ pub(super) fn accent_edge(palette: &ThemePalette, color: ColorRgba) -> Option<Co
         a: alpha * palette.clear,
         ..rgb
     })
+}
+
+/// 可以點的一列：平時不畫，滑鼠移上去或按下時整塊變淡色。
+///
+/// 畫在內容之上，所以只用很低的不透明度，文字的對比幾乎不變。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+pub(super) unsafe fn draw_cover(
+    ctx: &ID2D1DeviceContext,
+    primitive: &DrawPrimitive,
+    palette: &ThemePalette,
+    hover: f32,
+    press: f32,
+) -> Result<(), RenderError> {
+    let strength = (hover * COVER_ALPHA.0).max(press * COVER_ALPHA.1);
+    if strength <= 0.001 {
+        return Ok(());
+    }
+    let radius = (primitive.height / 2.0).min(COVER_RADIUS);
+    let shape = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: primitive.x,
+            top: primitive.y,
+            right: primitive.x + primitive.width,
+            bottom: primitive.y + primitive.height,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let color = ColorRgba {
+        a: strength,
+        ..palette.text_primary
+    };
+    // SAFETY: 呼叫端保證位於 BeginDraw / EndDraw 之間；shape 為區域變數，筆刷由同一個 ctx 建立。
+    unsafe {
+        let brush = make_brush(ctx, color)?;
+        ctx.FillRoundedRectangle(&raw const shape, &brush);
+    }
+    Ok(())
 }
 
 /// 沿著膠囊內緣畫 1 DIP 的細邊。

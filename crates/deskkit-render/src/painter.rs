@@ -2682,6 +2682,10 @@ unsafe fn draw_primitive(
                 } else {
                     button_visual_state(button_states, action_id)
                 };
+                if style == ButtonStyle::Cover {
+                    control_paint::draw_cover(ctx, primitive, palette, hover, press)?;
+                    return Ok(());
+                }
                 // 按壓時整顆按鈕等比縮到 0.96（Apple 觸控回饋），無描邊純填色
                 let shrink_x = press * primitive.width * 0.02;
                 let shrink_y = press * primitive.height * 0.02;

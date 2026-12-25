@@ -45,6 +45,8 @@ pub enum ButtonStyle {
     Hover,
     /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）；`:plain` 的鍵寫 `:plain:disabled`，不畫底色
     Disabled,
+    /// `:cover`：蓋住所在的容器、平時看不見；滑鼠移上去或按下時整塊變淡色（點一列就打開）
+    Cover,
 }
 
 /// 拆出按鈕圖示名稱與樣式後綴：`"play:primary"` → `(Some("play"), Primary)`；
@@ -79,6 +81,8 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
                 .unwrap_or(base),
             ButtonStyle::Disabled,
         )
+    } else if let Some(base) = name.strip_suffix(":cover") {
+        (base, ButtonStyle::Cover)
     } else {
         (name, ButtonStyle::Standard)
     };
@@ -2283,6 +2287,7 @@ mod tests {
             button_style(Some("refresh")),
             (Some("refresh"), ButtonStyle::Standard)
         );
+        assert_eq!(button_style(Some(":cover")), (None, ButtonStyle::Cover));
         assert_eq!(button_style(None), (None, ButtonStyle::Standard));
     }
 

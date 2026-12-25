@@ -9,7 +9,7 @@ use super::compact::{fit_price, narrow_pct, text_width};
 use super::{
     CARD_PADDING_DIP, Entry, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, Quote, SemanticColor,
     StockStyle, StocksWidget, Trend, UiNode, column, detail_row, flush_right, format_pct,
-    format_price, in_session, is_tw_symbol, is_us_symbol, period_caption, row, small_text,
+    format_price, in_session, is_tw_symbol, is_us_symbol, opens, period_caption, row, small_text,
     text_node,
 };
 
@@ -343,13 +343,11 @@ impl StocksWidget {
     /// 現價與當日漲跌。
     fn hero_price(&self, entry: &Entry, width: f32) -> UiNode {
         let (price, size) = Self::price_in(entry, 30.0, 18.0, width);
-        column(
-            0.0,
-            vec![
-                text_node(price, size, 500, self.price_color(entry), true),
-                self.change_or_pct(entry, width),
-            ],
-        )
+        let lines = vec![
+            text_node(price, size, 500, self.price_color(entry), true),
+            self.change_or_pct(entry, width),
+        ];
+        opens(entry, column(0.0, lines))
     }
 
     fn market_and_currency(entry: &Entry, now_ms: u64) -> Option<UiNode> {
@@ -637,7 +635,7 @@ impl StocksWidget {
                 ])
                 .with_width(PRICE_WIDTH),
             );
-            row(8.0, cells)
+            opens(entry, row(8.0, cells))
         }));
         column(0.0, rows)
     }
@@ -652,7 +650,7 @@ impl StocksWidget {
             .clamp(0.0, 14.0);
         let rows = entries.iter().map(|entry| {
             let (price, size) = Self::price_in(entry, 13.0, 13.0, PRICE_WIDTH);
-            row(
+            let line = row(
                 6.0,
                 vec![
                     self.symbol_name_row(entry, 14, now_ms).with_flex_share(1.0),
@@ -662,7 +660,8 @@ impl StocksWidget {
                     ),
                     right_cell(self.pct_node(entry, FONT_SECONDARY_MIN_DIP), PCT_WIDTH),
                 ],
-            )
+            );
+            opens(entry, line)
         });
         column(gap, rows.collect())
     }
@@ -675,14 +674,15 @@ impl StocksWidget {
     /// 代號、名稱、現價與漲跌幅同一行。
     fn quote_row(&self, entry: &Entry, now_ms: u64) -> UiNode {
         let (price, size) = Self::price_in(entry, 15.0, 13.0, 84.0);
-        row(
+        let line = row(
             8.0,
             vec![
                 self.symbol_name_row(entry, 12, now_ms).with_flex_share(1.0),
                 text_node(price, size, 600, self.price_color(entry), true),
                 self.pct_node(entry, FONT_BODY_MIN_DIP),
             ],
-        )
+        );
+        opens(entry, line)
     }
 
     /// 三檔以內：每一檔有自己的走勢圖與明細，之間以細線分開。

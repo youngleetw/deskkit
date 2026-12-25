@@ -18,6 +18,7 @@ telemetry = ["disk.io", "disk.space", "network.throughput", "network.interfaces"
 network_http = []
 filesystem = "none"
 clipboard_write = true
+host_actions = ["disk.open"]
 
 [permissions.telemetry_by_mode]
 disk-io = ["disk.io"]

@@ -34,6 +34,8 @@ struct StubState {
     calls: Vec<NotifyCall>,
     /// 目前「排程中」的 id（取消時據此回答是否真的有取消）
     pending: Vec<String>,
+    /// `host_open_uri` 收到的網址與宿主動作
+    opened: Vec<String>,
 }
 
 thread_local! {
@@ -44,6 +46,16 @@ thread_local! {
 #[must_use]
 pub fn take_notify_calls() -> Vec<NotifyCall> {
     STATE.with(|s| std::mem::take(&mut s.borrow_mut().calls))
+}
+
+/// 取出並清空這個執行緒請宿主開啟的網址與宿主動作。
+#[must_use]
+pub fn take_open_uri_calls() -> Vec<String> {
+    STATE.with(|s| std::mem::take(&mut s.borrow_mut().opened))
+}
+
+pub(crate) fn record_open_uri(uri: &str) {
+    STATE.with(|s| s.borrow_mut().opened.push(uri.to_string()));
 }
 
 /// 這個執行緒目前排程中的 id（依排程順序）。

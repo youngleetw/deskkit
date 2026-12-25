@@ -203,6 +203,7 @@ fn apply_config(&mut self, config: &str) {
 | `.with_width(124.0)` | `width-dip` | 固定寬度；在 `HStack` 中不伸展也不收縮 |
 | `.with_width_range(Some(80.0), Some(160.0))` | `min-width-dip`, `max-width-dip` | 限制寬度範圍；上限小於下限時以下限為準 |
 | `.with_flex_share(2.0)` | `flex-grow` + `flex-basis-zero` | 在 `HStack` 中只依比例分配寬度，不看內容長度，例如兩欄 `2.0` 與 `1.0` 固定為 2:1；數值須大於 0。容器放在 `VStack` 裡時則是分配剩餘高度的比例 |
+| `.clickable("open:1")` | `cursor-pointer` + `hover:bg-*` | 整塊可以點：滑鼠移上去時變淡色，點擊時以這個 `action_id` 呼叫 `on_action`；排版不變。裡面原有的按鈕會被蓋住，不能一起用 |
 
 ```rust
 UiNode::HStack {
@@ -424,6 +425,8 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `media.control` | `media/play-pause`、`media/next`、`media/prev` | 點擊 | 控制正在播放的媒體 |
 | `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 點擊（`refresh-devices` 為背景） | 調整音量與切換音訊裝置；`set-default?<裝置代碼>` 只接受 `audio_devices_state` 目前列出的裝置，沒有成功時下一次推送的清單以 `;!switch-failed` 結尾。清單每筆為 `代碼\|名稱\|音量\|靜音\|預設`，Windows 有回報時再加 `\|headphones` 或 `\|display` |
 | `power.lock` | `power/lock` | 點擊 | 鎖定電腦 |
+| `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
+| `calendar.open` | `calendar/open?https://…` | 點擊 | 用瀏覽器開啟行程的網頁；只接受這個小工具收到的行程所附的 `https` 連結 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
 | `devices.refresh` | `devices/refresh` | 點擊 | 立即重新讀取電池與已連接裝置的電量；下一批遙測就是結果 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
@@ -651,14 +654,14 @@ list = { item = "symbol", max_items = 12, empty = "還沒有股票" }
 
 | `list` 的欄位 | 說明 |
 | :--- | :--- |
-| `item` | `tag`（預設，一段文字，最多 40 字元、不含逗號）、`symbol`（英數字與 `^ . - =`，最多 16 字元，存成大寫）或 `link`（名稱與目標，存成 `名稱 \| 目標`；目標可以是網址、App、資料夾或檔案） |
+| `item` | `tag`（預設，一段文字，最多 40 字元、不含逗號）、`symbol`（英數字與 `^ . - =`，最多 16 字元，存成大寫）、`city`（從內建城市表挑選，存識別碼如 `taipei`；小工具以 `deskkit_sdk::cities::find` 換回名稱與時差）或 `link`（名稱與目標，存成 `名稱 \| 目標`；目標可以是網址、App、資料夾或檔案） |
 | `max_items` | 最多幾項，1–32，預設 12 |
 | `empty` | 沒有項目時顯示的文字，最多 24 字元；省略時為「還沒有項目」 |
 | `slots` | 每項各存一個設定鍵時的鍵名前綴。`link` 必填，其他種類選填 |
 
 使用 `slots = "item_"` 時，`presentation = "list"` 寫在 `item_1`，`item_2` 到 `item_<max_items>` 也都要宣告成
 `type = "text"`、`tier = "internal"`，否則 `wgt verify` 失敗。使用者修改清單後，項目從 `item_1` 起依序存放，
-用不到的鍵寫成空字串。`tag` 與 `symbol` 顯示成可移除的標籤，`link` 每項一列。
+用不到的鍵寫成空字串。`tag`、`symbol` 與 `city` 顯示成可移除的標籤，`link` 每項一列。
 
 清單只改變設定頁的操作方式，小工具收到的值與一般文字設定相同，所以既有的文字設定改成清單時不必轉換舊值。
 小工具仍要檢查內容：舊版存下的值可能不符合規則，設定頁會保留並標出原因，不會自動刪除。

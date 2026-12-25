@@ -29,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::accounts::{self, Account, ConnectTrack, Health};
 use crate::calendar::oauth::{self, Provider};
+use crate::calendar::time::{civil_from_days, parse_rfc3339};
 use crate::http::{self, HttpRequest, percent_encode};
 use crate::{ActionContext, LiveUpdate, secret_store, spawn_job};
 
@@ -138,6 +139,39 @@ struct TodoTask {
     done: bool,
     /// 標題
     title: String,
+    /// 到期日（本機時區的 `YYYYMMDD`）
+    due: Option<String>,
+}
+
+/// `2026-12-25…` 開頭的日期換成 `YYYYMMDD`。
+fn compact_date(text: &str) -> Option<String> {
+    let date = text.get(..10)?;
+    let digits: String = date.split('-').collect();
+    (digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+/// UTC 時刻落在本機的哪一天；`offset` 查詢某個 UNIX 毫秒的時差（分鐘）。
+fn local_date(unix_secs: i64, offset: impl Fn(u64) -> Option<i32>) -> Option<String> {
+    let ms = u64::try_from(unix_secs).ok()?.checked_mul(1_000)?;
+    let local = unix_secs + i64::from(offset(ms)?) * 60;
+    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
+    Some(format!("{year:04}{month:02}{day:02}"))
+}
+
+/// Google 工作的到期日：只有日期有意義，時間固定為 UTC 零時。
+fn google_due(item: &serde_json::Value) -> Option<String> {
+    compact_date(item.get("due")?.as_str()?)
+}
+
+/// Microsoft To Do 的到期日：以所選日期當地零時的 UTC 時刻表示，要換回本機的日期。
+fn microsoft_due(item: &serde_json::Value, offset: impl Fn(u64) -> Option<i32>) -> Option<String> {
+    let due = item.get("dueDateTime")?;
+    let text = due.get("dateTime")?.as_str()?;
+    if due.get("timeZone").and_then(|v| v.as_str()) == Some("UTC") {
+        let at = parse_rfc3339(&format!("{}Z", text.get(..19)?))?;
+        return local_date(at, offset);
+    }
+    compact_date(text)
 }
 
 /// 清洗要回寫給小工具的文字：移除結構字元與控制字元、壓縮空白並限制長度。
@@ -171,7 +205,7 @@ fn sanitize(text: &str, max_chars: usize) -> String {
 }
 
 /// 組出 `todo_state` 線路字串：
-/// `v1;st=<none|ok|partial|err>;at=<UNIX 秒>[;msg=<訊息>][;t=<src>~<handle>~<done>~<title>;…]`。
+/// `v1;st=<none|ok|partial|err>;at=<UNIX 秒>[;msg=<訊息>][;t=<src>~<handle>~<done>~<title>[~<到期日 YYYYMMDD>];…]`。
 fn build_state_wire(tasks: &[TodoTask], status: &str, at: i64, message: Option<&str>) -> String {
     let mut wire = format!("v1;st={status};at={at}");
     if let Some(text) = message {
@@ -186,6 +220,9 @@ fn build_state_wire(tasks: &[TodoTask], status: &str, at: i64, message: Option<&
             src = task.src.wire_char(),
             handle = task.handle,
         );
+        if let Some(due) = &task.due {
+            let _ = write!(wire, "~{due}");
+        }
     }
     wire
 }
@@ -668,7 +705,7 @@ fn fetch_google_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
             continue;
         };
         let items: &[serde_json::Value] = json
-            .get("tasks")
+            .get("items")
             .and_then(|v| v.as_array())
             .map_or(&[], |v| v.as_slice());
         for item in items {
@@ -685,6 +722,7 @@ fn fetch_google_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
                 handle: format!("{}|{}", percent_encode(list_id), percent_encode(task_id)),
                 done,
                 title: title.to_string(),
+                due: google_due(item),
             });
         }
     }
@@ -736,6 +774,7 @@ fn fetch_microsoft_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
                 handle: format!("{}|{}", percent_encode(list_id), percent_encode(task_id)),
                 done,
                 title: title.to_string(),
+                due: microsoft_due(item, crate::local_time::offset_at),
             });
         }
     }
@@ -865,12 +904,14 @@ mod tests {
                 handle: "list1%40g|task1".to_string(),
                 done: true,
                 title: "買牛奶;買麵包".to_string(),
+                due: Some("20261225".to_string()),
             },
             TodoTask {
                 src: Src::Apple,
                 handle: "cal%2Fhref|uid1".to_string(),
                 done: false,
                 title: "約 doctor ~ tomorrow".to_string(),
+                due: None,
             },
         ];
         let wire = build_state_wire(&tasks, "partial", 1_700_000_000, Some("部分失敗"));
@@ -882,15 +923,47 @@ mod tests {
             .collect();
         assert_eq!(records.len(), 2);
         let first: Vec<&str> = records[0].split('~').collect();
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 5);
+        assert_eq!(first[4], "20261225");
         assert_eq!(first[0], "g");
         assert_eq!(first[1], "list1%40g|task1");
         assert_eq!(first[2], "1");
         assert_eq!(first[3], "買牛奶 買麵包");
         let second: Vec<&str> = records[1].split('~').collect();
+        assert_eq!(second.len(), 4);
         assert_eq!(second[0], "a");
         assert_eq!(second[2], "0");
         assert_eq!(second[3], "約 doctor tomorrow");
+    }
+
+    #[test]
+    fn due_dates_are_local_days() {
+        let google = serde_json::json!({ "due": "2026-12-25T00:00:00.000Z" });
+        assert_eq!(google_due(&google).as_deref(), Some("20261225"));
+        // 台北的 12/25 零時是 UTC 的 12/24 16:00
+        let graph = serde_json::json!({ "dueDateTime": {
+            "dateTime": "2026-12-24T16:00:00.0000000", "timeZone": "UTC"
+        } });
+        let taipei = |_| Some(480);
+        assert_eq!(microsoft_due(&graph, taipei).as_deref(), Some("20261225"));
+        let west = serde_json::json!({ "dueDateTime": {
+            "dateTime": "2026-12-25T08:00:00.0000000", "timeZone": "UTC"
+        } });
+        assert_eq!(
+            microsoft_due(&west, |_| Some(-480)).as_deref(),
+            Some("20261225")
+        );
+        let named = serde_json::json!({ "dueDateTime": {
+            "dateTime": "2026-12-25T00:00:00.0000000", "timeZone": "Asia/Taipei"
+        } });
+        assert_eq!(microsoft_due(&named, taipei).as_deref(), Some("20261225"));
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "due": "soon", "dueDateTime": { "dateTime": "x" } }),
+        ] {
+            assert_eq!(google_due(&none), None);
+            assert_eq!(microsoft_due(&none, taipei), None);
+        }
     }
 
     #[test]

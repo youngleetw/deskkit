@@ -18,6 +18,8 @@ telemetry = []
 network_http = []
 filesystem = "none"
 host_actions = ["stocks.sync"]
+open_uri = true
+open_uri_domains = ["tw.stock.yahoo.com", "finance.yahoo.com"]
 
 [refresh]
 mode = "on_wakeup"

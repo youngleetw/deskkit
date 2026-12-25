@@ -18,6 +18,8 @@ telemetry = ["power.battery", "power.wireless_devices"]
 network_http = []
 filesystem = "none"
 clipboard_write = true
+notifications = true
+notifications_usage = "裝置電量偏低時提醒你充電"
 host_actions = ["devices.copy_report", "devices.refresh"]
 
 [refresh]
@@ -141,6 +143,14 @@ default = "15"
 min = 5
 max = 40
 step = 5
+tier = "advanced"
+
+[[config]]
+key = "low_battery_notify"
+label = "低電量時通知"
+description = "每部裝置低於上面的電量時通知一次"
+type = "bool"
+default = "true"
 tier = "advanced"
 
 [[config]]

@@ -171,6 +171,12 @@ fn status_of(p: &DrawPrimitive) -> Option<usize> {
     }
 }
 
+/// 整塊可以點的範圍（`:cover`）。
+fn is_cover(p: &DrawPrimitive) -> bool {
+    matches!(&p.kind, PrimitiveKind::Button { icon, .. }
+        if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
+}
+
 fn is_text(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Text { content, .. } if !matches!(content.as_str(), "[bar]" | "[col]"))
 }
@@ -339,9 +345,13 @@ fn decide(
         }
     };
 
-    // 每個原語一項，圓環下方的標籤接在後面
-    let mut items: Vec<(Box4, bool)> = primitives
+    // 每個原語一項，圓環下方的標籤接在後面；點擊範圍平時不畫東西，不參與選色
+    let drawn: Vec<usize> = (0..primitives.len())
+        .filter(|&at| !is_cover(&primitives[at]))
+        .collect();
+    let mut items: Vec<(Box4, bool)> = drawn
         .iter()
+        .map(|&at| &primitives[at])
         .map(|p| {
             (
                 inked(p),
@@ -350,8 +360,8 @@ fn decide(
         })
         .collect();
     let mut captions = Vec::new();
-    for (at, p) in primitives.iter().enumerate() {
-        if let Some(rect) = caption_rect(p) {
+    for &at in &drawn {
+        if let Some(rect) = caption_rect(&primitives[at]) {
             captions.push((at, items.len()));
             items.push((rect, true));
         }
@@ -374,7 +384,10 @@ fn decide(
     let mut sums = vec![([0.0_f32; 3], 0.0_f32); count];
     let mut weights = vec![0.0_f32; count];
     for (at, ((area, _), segment)) in items.iter().zip(&of).enumerate() {
-        let (p, own) = (primitives.get(at), &mut behind[*segment]);
+        let (p, own) = (
+            drawn.get(at).map(|&at| &primitives[at]),
+            &mut behind[*segment],
+        );
         // 沒有對應原語的是圓環標籤
         weights[*segment] = weights[*segment].max(p.map_or(1.0, weight_of));
         let sum = &mut sums[*segment];
@@ -474,10 +487,12 @@ fn decide(
         })
         .collect();
     // 還是看不清楚的次要文字換成上一層的濃度
-    let mut quiet: Vec<Quiet> = primitives
+    let mut quiet: Vec<Quiet> = drawn
         .iter()
         .enumerate()
-        .filter_map(|(at, p)| quiet_text(p).map(|(level, size)| (at, level, size)))
+        .filter_map(|(item, &at)| {
+            quiet_text(&primitives[at]).map(|(level, size)| (item, level, size))
+        })
         .chain(captions.iter().map(|(_, item)| (*item, 1, 0.0)))
         .map(|(item, level, size)| {
             let area = items[item].0;
@@ -526,8 +541,14 @@ fn decide(
         .into_iter()
         .filter_map(|(at, item)| Some((at, *looks.get(*of.get(item)?)?)))
         .collect();
+    // 點擊範圍跟著它蓋住的內容（排在它前面）
+    let mut by_primitive = vec![0; primitives.len()];
+    for (item, &at) in drawn.iter().enumerate() {
+        let end = drawn.get(item + 1).copied().unwrap_or(primitives.len());
+        by_primitive[at..end].fill(of[item]);
+    }
     let looks = BlockLooks {
-        of,
+        of: by_primitive,
         looks,
         captions,
         shadows,
@@ -715,5 +736,49 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&first, &again) && Arc::ptr_eq(&first, &digits));
         assert!(!Arc::ptr_eq(&digits, &moved) && !Arc::ptr_eq(&moved, &wider));
+    }
+
+    /// 可以點的一列平時看起來和不能點的一樣：分段與每一項的字色都相同。
+    #[test]
+    fn clickable_rows_do_not_change_the_colours() {
+        let tree = |clickable: bool| UiNode::VStack {
+            gap: 6.0,
+            padding: 14.0,
+            children: (0..4)
+                .map(|_| {
+                    let line = row("名稱", "12:30");
+                    if clickable { line.clickable("a") } else { line }
+                })
+                // 次要文字排在點擊範圍後面：編號不能錯開
+                .chain([UiNode::caption("還有 5 項", 12.0, false)])
+                .collect(),
+        };
+        let run = |clickable: bool| {
+            let mut packet = RenderPacket::from_tree(
+                160.0,
+                160.0,
+                1.0,
+                ThemeMode::Dark,
+                (0, 0),
+                &tree(clickable),
+            );
+            packet.tone.glass_pct = 0;
+            let primitives = LayoutEngine::default()
+                .compute_flat_uncached(&packet.nodes, 160.0, 160.0, &ApproxTextMeasurer)
+                .expect("layout");
+            let look = super::super::card_palette(&packet, None, None);
+            let mut held = InkMemory::default();
+            let looks = block_looks(&packet, None, &look, &primitives, &mut held);
+            let looks = looks.expect("clear card");
+            let of: Vec<usize> = primitives
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !is_cover(p))
+                .map(|(at, _)| looks.of[at])
+                .collect();
+            let inks: Vec<bool> = looks.looks.iter().map(|(_, dark)| *dark).collect();
+            (of, inks)
+        };
+        assert_eq!(run(true), run(false));
     }
 }

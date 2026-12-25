@@ -734,7 +734,7 @@ impl LayoutEngine {
                         matches!(
                             nodes[ci].kind,
                             FlatNodeKind::VStack | FlatNodeKind::Divider { vertical: true }
-                        )
+                        ) || is_cover(&nodes[ci].kind)
                     }) {
                     ParentSlot::EqualColumn {
                         has_chart: charts[idx],
@@ -1175,7 +1175,19 @@ impl LayoutEngine {
                 let hint_h = size_hint
                     .filter(|h| h.is_finite())
                     .map(|h| h.clamp(24.0, 52.0));
-                let style = if let Some(tile) = &tile {
+                let style = if is_cover(&node.kind) {
+                    // 不占位置：蓋住所在的容器
+                    Style {
+                        position: Position::Absolute,
+                        inset: Rect {
+                            left: length(-COVER_BLEED.0),
+                            right: length(-COVER_BLEED.0),
+                            top: length(-COVER_BLEED.1),
+                            bottom: length(-COVER_BLEED.1),
+                        },
+                        ..Style::DEFAULT
+                    }
+                } else if let Some(tile) = &tile {
                     tile_button_style(tile, in_row)
                 } else {
                     let min_h = hint_h.unwrap_or(28.0_f32);
@@ -1495,6 +1507,15 @@ fn gauge_style(props: &StyleProps) -> Style {
     }
 }
 
+/// 蓋住所在容器的點擊範圍：不佔位置，判斷版面形式時也不算一個子節點。
+fn is_cover(kind: &FlatNodeKind) -> bool {
+    matches!(kind, FlatNodeKind::Button { icon, .. }
+        if crate::icons::button_style(icon.as_deref()).1 == ButtonStyle::Cover)
+}
+
+/// 蓋住一列的點擊範圍（`:cover`）比內容多出的 (左右, 上下) 邊距 (DIP)：滑過時底色不貼著文字。
+pub(crate) const COVER_BLEED: (f32, f32) = (6.0, 3.0);
+
 /// 小於這個寬度的儀表是固定大小的正方形（DIP）。
 const SMALL_GAUGE_DIP: f32 = 56.0;
 /// 更新按鈕的點擊範圍比圖形大一圈（DIP）：不佔版面，圖形右緣才會對齊內距、標題列也不會變高。
@@ -1767,6 +1788,11 @@ pub(crate) fn audit_primitives_with_padding(
                         ) =>
                 {
                     QUIET_BUTTON_BLEED
+                }
+                PrimitiveKind::Button { icon, .. }
+                    if crate::icons::button_style(icon.as_deref()).1 == ButtonStyle::Cover =>
+                {
+                    COVER_BLEED
                 }
                 _ => (0.0, 0.0),
             };
@@ -2959,6 +2985,88 @@ mod tests {
         assert!((button.width - 24.0).abs() < 0.01 && (button.height - 24.0).abs() < 0.01);
         // 14 DIP 的圖形置中：右緣正好在內距上
         assert!((button.x + button.width - 5.0 - 144.0).abs() < 0.01);
+    }
+
+    /// 可以點的一列：點擊範圍蓋住整列、不影響排版，列裡的其他按鈕仍然點得到。
+    #[test]
+    fn a_clickable_row_covers_its_content_without_moving_it() {
+        let line = |clickable: bool| {
+            let line = UiNode::HStack {
+                gap: 6.0,
+                padding: 0.0,
+                children: vec![
+                    ring_fixture_text("C:", 13.0),
+                    UiNode::Spacer,
+                    ring_fixture_text("73%", 13.0),
+                ],
+            };
+            let tree = UiNode::VStack {
+                gap: 8.0,
+                padding: 16.0,
+                children: vec![
+                    if clickable {
+                        line.clickable("open_drive:C")
+                    } else {
+                        line
+                    },
+                    ring_fixture_text("below", 13.0),
+                ],
+            };
+            compute_layout(&tree, 160.0, 160.0).expect("layout")
+        };
+        let (plain, covered) = (line(false), line(true));
+        assert_eq!(covered.len(), plain.len() + 1);
+        let at = |frame: &[DrawPrimitive]| -> Vec<(f32, f32)> {
+            frame
+                .iter()
+                .filter(|p| matches!(p.kind, PrimitiveKind::Text { .. }))
+                .map(|p| (p.x, p.y))
+                .collect()
+        };
+        assert_eq!(at(&plain), at(&covered));
+        // 兩段文字中間的空白也點得到，下一列點不到
+        assert_eq!(hit_test_action(&covered, 80.0, 24.0), Some("open_drive:C"));
+        let below = covered.last().map(|p| p.y).unwrap_or_default();
+        assert_eq!(hit_test_action(&covered, 80.0, below + 4.0), None);
+        assert_eq!(
+            audit_primitives_with_padding(&covered, 160.0, 160.0, 16.0, &ApproxTextMeasurer),
+            audit_primitives_with_padding(&plain, 160.0, 160.0, 16.0, &ApproxTextMeasurer)
+        );
+    }
+
+    /// 圓環會隨空間放大：可以點之後仍是原來的大小，直接放在卡片裡或與文字並排都一樣。
+    #[test]
+    fn a_clickable_ring_keeps_its_size() {
+        let column = |children: Vec<UiNode>| UiNode::VStack {
+            gap: 4.0,
+            padding: 0.0,
+            children,
+        };
+        let ring_of = |body: UiNode| {
+            let tree = UiNode::VStack {
+                gap: 6.0,
+                padding: 16.0,
+                children: vec![ring_fixture_text("C:", 13.0), body],
+            };
+            let frame = compute_layout(&tree, 160.0, 160.0).expect("layout");
+            let ring = frame
+                .iter()
+                .find(|p| matches!(p.kind, PrimitiveKind::RingGauge { .. }))
+                .expect("ring");
+            (ring.x, ring.y, ring.width, ring.height)
+        };
+        let beside = || UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                column(vec![ring_fixture_ring(8.0, 14.0)]).with_width(80.0),
+                column(vec![ring_fixture_text("612 GB", 13.0)]).with_flex_share(1.0),
+            ],
+        };
+        let plain = ring_of(ring_fixture_ring(8.0, 14.0));
+        assert!(plain.3 > 64.0, "{plain:?}");
+        assert_eq!(ring_of(ring_fixture_ring(8.0, 14.0).clickable("a")), plain);
+        assert_eq!(ring_of(beside().clickable("a")), ring_of(beside()));
     }
 
     #[test]

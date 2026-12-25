@@ -19,7 +19,9 @@ pub use audio_mixer::{
     serialize_audio_devices_state, take_audio_devices_changed, take_switch_report,
     watch_audio_devices,
 };
-pub use collectors::{AudioControlCommand, WindowsTelemetryProvider, control_master_audio};
+pub use collectors::{
+    AudioControlCommand, WindowsTelemetryProvider, control_master_audio, is_listed_drive,
+};
 /// 使用者對無線電量採集的選擇。
 pub use deskkit_battery::Policy as WirelessPolicy;
 pub use deskkit_common::RingBuffer;

@@ -20,6 +20,7 @@ fn timed(start: &str, end: &str, title: &str, source: Source) -> CalEvent {
         end: utc(end),
         title: title.to_string(),
         location: String::new(),
+        link: String::new(),
         source,
     }
 }
@@ -32,6 +33,7 @@ fn all_day(from: (i64, u32, u32), days: i64, title: &str) -> CalEvent {
         end: start + days,
         title: title.to_string(),
         location: String::new(),
+        link: String::new(),
         source: Source::Ics,
     }
 }
@@ -436,4 +438,72 @@ fn preview_state_lists_sample_events_relative_to_today() {
         5
     );
     assert!(wire.contains("|g|設計評審|3F 會議室"));
+}
+
+/// 只有公開網站的 https 連結會交給卡片；開啟時必須就是行程資料裡的那一筆。
+#[test]
+fn event_links_are_checked_and_only_listed_ones_open() {
+    let now = utc("2026-12-09T01:00:00Z");
+    let wire_of = |link: &str| {
+        let mut event = timed(
+            "2026-12-09T05:00:00Z",
+            "2026-12-09T06:00:00Z",
+            "會議",
+            Source::Ics,
+        );
+        event.link = link.to_string();
+        build_events_wire(&[event], "ok", now, &|_| 480)
+    };
+    let link_of = |wire: &str| {
+        let row = wire.split(";ev=").nth(1).unwrap_or_default();
+        row.split('|').nth(6).map(str::to_string)
+    };
+    assert_eq!(
+        link_of(&wire_of("https://Example.com/a;b|c?x=1#part")).as_deref(),
+        Some("https://example.com/a%3Bb%7Cc?x=1")
+    );
+    for bad in [
+        "",
+        "http://example.com/",
+        "webcal://example.com/",
+        "javascript:alert(1)",
+        "file:///C:/Windows",
+        "https://calendar.google.com@evil.example/",
+        "https://127.0.0.1/",
+        "https://localhost/",
+        "https://example.com:8443/",
+        "https://exa mple.com/",
+        "ms-settings:",
+    ] {
+        assert_eq!(link_of(&wire_of(bad)), None, "{bad}");
+    }
+    assert_eq!(
+        link_of(&wire_of(&format!(
+            "https://example.com/{}",
+            "a".repeat(1_000)
+        ))),
+        None
+    );
+
+    let config = BTreeMap::from([(
+        EVENTS_KEY.to_string(),
+        wire_of("https://example.com/meet?id=1"),
+    )]);
+    assert_eq!(
+        event_link(&config, "calendar/open?https://example.com/meet?id=1"),
+        Some("https://example.com/meet?id=1")
+    );
+    for bad in [
+        "calendar/open",
+        "calendar/open?",
+        "calendar/open?https://example.com/",
+        "calendar/open?https://evil.example/",
+        "calendar/open?會議",
+    ] {
+        assert_eq!(event_link(&config, bad), None, "{bad}");
+    }
+    assert_eq!(
+        event_link(&BTreeMap::new(), "calendar/open?https://example.com/"),
+        None
+    );
 }

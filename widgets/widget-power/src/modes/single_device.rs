@@ -83,6 +83,14 @@ impl Settings {
         }
     }
 
+    /// 低電量時要通知的裝置：指定了哪一部就只看它；「電量最低的裝置」會換來換去，所以全部都看。
+    pub fn watched(&self, data: &PowerData) -> Vec<Device> {
+        if self.choice() == DeviceChoice::Lowest {
+            return data.host().into_iter().chain(data.wireless()).collect();
+        }
+        self.resolve(data).into_iter().collect()
+    }
+
     /// 找不到裝置時的說明。
     fn notice(&self, data: &PowerData) -> Notice {
         if data.is_loading() {

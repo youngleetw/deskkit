@@ -128,7 +128,7 @@ impl NotifyCenter {
         entry: ScheduledNotification,
         now_ms: u64,
     ) -> Result<(), NotifyError> {
-        if self.schedule.contains(&entry) {
+        if self.schedule.contains(&entry) || self.store.already_sent(&entry) {
             return Ok(());
         }
         // 鬧鐘一次重排好幾天份：不扣額度（只有官方小工具能用，數量另有上限）
@@ -223,6 +223,11 @@ impl NotifyCenter {
                 }
                 continue;
             }
+            // 兩張卡片預約了同一則：先到期的送出，其餘略過
+            if self.store.already_sent(&entry) {
+                continue;
+            }
+            self.store.mark_sent(&entry, now_ms);
             let ScheduledNotification {
                 instance_key,
                 notification,
@@ -490,6 +495,8 @@ impl Notifier {
     ) {
         let token = self.next_token;
         self.next_token += 1;
+        let silent = out.silent
+            || (alarm.is_none() && silent_in_game(&out.instance_key, || self.games.is_playing()));
         let n = out.notification;
         let delivered = Delivered {
             token,
@@ -499,7 +506,7 @@ impl Notifier {
             body: n.body.clone(),
             expires_at_ms: now_ms.saturating_add(n.expires_ms()),
             alarm: alarm.is_some(),
-            silent: out.silent,
+            silent,
         };
         if self.recent.len() >= RECENT_DELIVERIES {
             self.recent.pop_front();
@@ -511,7 +518,7 @@ impl Notifier {
             body: n.body,
             attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", name),
             passive: n.urgency == Urgency::Passive,
-            silent: out.silent,
+            silent,
             expires_at_ms: delivered.expires_at_ms,
             tag: out.alarm.as_ref().map_or_else(
                 || toast_tag(&delivered.instance_key),
@@ -674,6 +681,14 @@ fn flush_pending(center: &mut NotifyCenter, path: &Path) -> bool {
     };
     save_store(path, &store);
     true
+}
+
+/// 玩全螢幕遊戲時通知照樣顯示、但不出聲的套件：行程與倒數日的提醒、低電量通知。
+const SILENT_IN_GAMES: [&str; 2] = ["com.deskkit.time", "com.deskkit.power"];
+
+/// 這則通知是否因為正在玩遊戲而不出聲。只在真的要送出這些套件的通知時才查詢前景程式。
+fn silent_in_game(instance_key: &str, playing: impl FnOnce() -> bool) -> bool {
+    SILENT_IN_GAMES.contains(&deskkit_common::package_of(instance_key)) && playing()
 }
 
 fn save_store(path: &Path, store: &NotifyStore) {
@@ -950,6 +965,22 @@ fn keeps_schedule(key: &str, persisted: &PersistedLayout, registry: &PackageRegi
 mod tests {
     use super::*;
 
+    /// 只有行程與低電量通知會問有沒有在玩遊戲；其他小工具不受影響，也不多查一次。
+    #[test]
+    fn event_and_battery_notices_are_silent_during_a_game() {
+        for key in [
+            "com.deskkit.time",
+            "com.deskkit.time#2",
+            "com.deskkit.power",
+        ] {
+            assert!(silent_in_game(key, || true), "{key}");
+            assert!(!silent_in_game(key, || false), "{key}");
+        }
+        assert!(!silent_in_game("com.deskkit.timer", || {
+            unreachable!("不必查詢前景程式")
+        }));
+    }
+
     #[test]
     fn schedules_of_widgets_waiting_for_migration_are_kept() {
         let registry = PackageRegistry::default();
@@ -1065,6 +1096,43 @@ mod tests {
         assert_eq!(store.scheduled.len(), 1);
         assert_eq!(store.scheduled[0].at_ms, waiting.at_ms + 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 兩張行事曆卡片提醒同一場行程：不同的提前時間也只送最早的一則，重新啟動後也不再送。
+    #[test]
+    fn copies_of_a_card_send_a_shared_reminder_once() {
+        let t0 = crate::current_unix_ms() + STARTUP_HOLD_MS + 1;
+        let h = handle(0);
+        let shared = |copy: &str, at_ms: u64| ScheduledNotification {
+            instance_key: copy.to_string(),
+            id: "shared:event-1".to_string(),
+            at_ms,
+            notification: note("會議"),
+            alarm: false,
+        };
+        let (first, second) = ("com.deskkit.time", "com.deskkit.time#2");
+        assert_eq!(h.lock().schedule_entry(shared(first, t0), t0), Ok(()));
+        assert_eq!(
+            h.lock().schedule_entry(shared(second, t0 + 300_000), t0),
+            Ok(())
+        );
+        assert!(h.lock().poll(t0));
+        assert_eq!(h.lock().take_outbox().len(), 1);
+        assert!(h.lock().poll(t0 + 300_000));
+        assert_eq!(h.lock().take_outbox().len(), 0);
+        // 重新啟動、卡片重新預約
+        let store = NotifyStore::from_json(&h.lock().to_store().to_json());
+        let h = CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(store, 0))));
+        assert_eq!(
+            h.lock().schedule_entry(shared(second, t0 + 400_000), t0),
+            Ok(())
+        );
+        assert!(!h.lock().poll(t0 + 400_000));
+        // 別的小工具用了相同的 id 不受影響
+        let other = shared("com.example.other", t0 + 400_000);
+        assert_eq!(h.lock().schedule_entry(other, t0), Ok(()));
+        assert!(h.lock().poll(t0 + 400_000));
+        assert_eq!(h.lock().take_outbox().len(), 1);
     }
 
     fn note(title: &str) -> Notification {

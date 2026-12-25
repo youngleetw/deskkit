@@ -16,6 +16,15 @@ const MAX_PAGES: usize = 3;
 /// 單一帳號保留的行程上限。
 const MAX_EVENTS: usize = 1_000;
 
+/// 網址不能截短：太長的整個不要（見 `safe_link`）。
+fn link_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
 fn text_field(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -103,6 +112,7 @@ fn google_event(item: &Value) -> Option<CalEvent> {
         end: end_at,
         title: text_field(item, "summary"),
         location: text_field(item, "location"),
+        link: link_field(item, "htmlLink"),
         source: Source::Google,
     })
 }
@@ -136,7 +146,7 @@ pub(super) fn google_events_path(
         percent_encode(calendar_id),
         percent_encode(&format_rfc3339_utc(from_utc)),
         percent_encode(&format_rfc3339_utc(to_utc)),
-        percent_encode("items(status,summary,location,start,end),nextPageToken"),
+        percent_encode("items(status,summary,location,htmlLink,start,end),nextPageToken"),
     );
     if let Some(token) = page_token {
         path.push_str("&pageToken=");
@@ -237,6 +247,7 @@ fn graph_event(item: &Value) -> Option<CalEvent> {
         end,
         title: text_field(item, "subject"),
         location,
+        link: link_field(item, "webLink"),
         source: Source::Microsoft,
     })
 }
@@ -264,7 +275,7 @@ pub(super) fn parse_graph_events(body: &str) -> Option<(Vec<CalEvent>, Option<St
 pub(super) fn graph_events_path(from_utc: i64, to_utc: i64) -> String {
     format!(
         "/v1.0/me/calendarView?startDateTime={}&endDateTime={}\
-         &$select=subject,start,end,isAllDay,isCancelled,location&$orderby=start/dateTime&$top=200",
+         &$select=subject,start,end,isAllDay,isCancelled,location,webLink&$orderby=start/dateTime&$top=200",
         percent_encode(&format_rfc3339_utc(from_utc)),
         percent_encode(&format_rfc3339_utc(to_utc)),
     )
@@ -365,7 +376,7 @@ mod tests {
             path,
             "/calendar/v3/calendars/a%20b%23c%40x.com/events?singleEvents=true&orderBy=startTime\
              &maxResults=250&timeMin=2026-12-09T01%3A00%3A00Z&timeMax=2026-12-10T01%3A00%3A00Z\
-             &fields=items%28status%2Csummary%2Clocation%2Cstart%2Cend%29%2CnextPageToken\
+             &fields=items%28status%2Csummary%2Clocation%2ChtmlLink%2Cstart%2Cend%29%2CnextPageToken\
              &pageToken=p%2F1"
         );
     }
@@ -425,7 +436,7 @@ mod tests {
             graph_events_path(1_796_778_000, 1_796_864_400),
             "/v1.0/me/calendarView?startDateTime=2026-12-09T01%3A00%3A00Z\
              &endDateTime=2026-12-10T01%3A00%3A00Z\
-             &$select=subject,start,end,isAllDay,isCancelled,location&$orderby=start/dateTime&$top=200"
+             &$select=subject,start,end,isAllDay,isCancelled,location,webLink&$orderby=start/dateTime&$top=200"
         );
     }
 }

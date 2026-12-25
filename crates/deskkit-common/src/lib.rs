@@ -107,6 +107,9 @@ pub mod launcher;
 /// 清單設定（`presentation = "list"`）的存檔格式與輸入檢查。
 pub mod config_list;
 
+/// 世界時鐘的城市表
+pub mod cities;
+
 /// 由宿主提供的設定選項（`options_from`）：目前連線的裝置。
 pub mod host_options;
 
@@ -1406,6 +1409,42 @@ impl UiNode {
     #[must_use]
     pub fn with_flex_share(self, share: f32) -> Self {
         self.map_width(|w| w.flex_share = Some(share))
+    }
+
+    /// 整塊可以點：滑鼠移上去時變淡色，點擊時送出 `action_id`；排版不變。
+    ///
+    /// 直欄與橫列直接加上點擊範圍，其他節點先包一層直欄。裡面原有的按鈕會被蓋住，不能一起用。
+    #[must_use]
+    pub fn clickable(self, action_id: impl Into<String>) -> Self {
+        let cover = Self::Button {
+            action_id: action_id.into(),
+            label: String::new(),
+            icon: Some(":cover".to_string()),
+        };
+        match self {
+            Self::Sized { node, width } => {
+                Self::map_sized(*node, width, |node| node.with_cover(cover))
+            }
+            // 會隨空間放大的圖形：外面那一層也要跟著放大，圖形才維持原來的大小
+            node @ (Self::RingGauge { .. } | Self::ArcGauge { .. } | Self::Sparkline { .. }) => {
+                node.with_cover(cover).with_flex_share(1.0)
+            }
+            node => node.with_cover(cover),
+        }
+    }
+
+    fn with_cover(mut self, cover: Self) -> Self {
+        match &mut self {
+            Self::VStack { children, .. } | Self::HStack { children, .. } => children.push(cover),
+            _ => {
+                return Self::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![self, cover],
+                };
+            }
+        }
+        self
     }
 
     /// 修改寬度屬性；已經包過一層時直接改那一層。

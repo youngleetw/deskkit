@@ -4,7 +4,7 @@
 //! 前一個模式的風格、行程與預約都不會留到下一個模式。
 //!
 //! - 只有行事曆模式會請宿主同步行程；其他模式的喚醒與動作都不會觸發 `calendar/*`。
-//! - 只有倒數日模式會預約通知；離開時（包含未載入期間被切走）清掉宿主保存的提醒。
+//! - 倒數日與行事曆模式會預約通知；離開時（包含未載入期間被切走）清掉宿主保存的提醒。
 //! - 喚醒頻率由目前模式決定：時鐘顯示秒數時每秒，其餘一律預約下一個整分。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -23,6 +23,7 @@ use deskkit_sdk::{
     host_kv_get, host_kv_set, host_open_uri, host_request_wakeup,
 };
 use modes::calendar::Calendar;
+use modes::calendar::reminders::EVENT_REMINDERS_KV_KEY;
 use modes::clock::Clock;
 use modes::countdown::{Countdown, REMINDER_STATE_KV_KEY};
 use modes::progress::Progress;
@@ -101,7 +102,7 @@ pub struct TimeWidget {
     local_offset_minutes: i32,
     /// 宿主是否給過本機時區；給過之後不再採用行程資料附帶的時區（可能是旅行前的舊值）
     host_tz_known: bool,
-    /// 宿主可能還保存著倒數日的提醒，下次喚醒時清掉
+    /// 宿主可能還保存著其他模式的提醒，下次喚醒時清掉
     stale_reminder: bool,
 }
 
@@ -118,12 +119,12 @@ impl Default for TimeWidget {
 }
 
 impl TimeWidget {
-    /// 套用宿主推送的設定。`reminder_state` 是宿主 KV 裡的倒數日提醒狀態，只在建立模式時讀取。
+    /// 套用宿主推送的設定。`read_state` 讀取宿主 KV 裡的提醒狀態，只在建立模式時呼叫。
     fn apply_config(
         &mut self,
         config: &str,
         initial: bool,
-        reminder_state: impl FnOnce() -> Option<String>,
+        read_state: impl Fn(&str) -> Option<String>,
     ) {
         if let Some(offset) = parse_host_tz(config) {
             self.local_offset_minutes = offset;
@@ -140,28 +141,33 @@ impl TimeWidget {
             self.configure_active(config, None);
             return;
         }
-        let countdown = mode == Mode::Countdown;
-        let saved = if initial || countdown {
-            reminder_state()
-        } else {
-            None
+        // 每種模式只留自己的提醒：離開（或上次載入時還是）別的模式時，宿主可能還保存著
+        let saved = |key: &str| read_state(key).unwrap_or_default();
+        let countdown_state = saved(REMINDER_STATE_KV_KEY);
+        let event_state = saved(EVENT_REMINDERS_KV_KEY);
+        let left = |owner: Mode, state: &str| {
+            mode != owner && ((!initial && current == owner) || !state.is_empty())
         };
-        // 離開倒數日（或上次載入時還是倒數日）：宿主可能還保存著提醒
-        self.stale_reminder = !countdown
-            && ((!initial && current == Mode::Countdown)
-                || saved.as_deref().is_some_and(|raw| !raw.is_empty()));
+        self.stale_reminder =
+            left(Mode::Countdown, &countdown_state) || left(Mode::Calendar, &event_state);
         self.active = Active::new(mode);
-        self.configure_active(
-            config,
-            countdown.then_some(saved.as_deref().unwrap_or_default()),
-        );
+        let restored = match mode {
+            Mode::Countdown => Some(countdown_state),
+            // 別的模式留下的要整批清掉：清掉之後重新預約
+            Mode::Calendar if !self.stale_reminder => Some(event_state),
+            _ => None,
+        };
+        self.configure_active(config, restored.as_deref());
     }
 
-    /// 把設定交給目前模式；`restored` 只有剛進入倒數日時才有值。
+    /// 把設定交給目前模式；`restored` 只有剛進入倒數日或行事曆時才有值。
     fn configure_active(&mut self, config: &str, restored: Option<&str>) {
         let offset = self.local_offset_minutes;
         match &mut self.active {
             Active::Calendar(calendar) => {
+                if let Some(raw) = restored {
+                    calendar.restore_reminders(raw);
+                }
                 if calendar.configure(config) {
                     calendar.mark_synced(self.last_timestamp_ms);
                     request_calendar_sync();
@@ -203,12 +209,12 @@ impl Widget for TimeWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
-        self.apply_config(config, true, || host_kv_get(REMINDER_STATE_KV_KEY));
+        self.apply_config(config, true, host_kv_get);
         Ok(())
     }
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
-        self.apply_config(config, false, || host_kv_get(REMINDER_STATE_KV_KEY));
+        self.apply_config(config, false, host_kv_get);
         Ok(())
     }
 
@@ -217,7 +223,9 @@ impl Widget for TimeWidget {
         if self.stale_reminder {
             host_cancel_all_notifications();
             // 清空失敗時下次載入會再清一次，不影響目前模式
-            self.stale_reminder = host_kv_set(REMINDER_STATE_KV_KEY, "").is_err();
+            let cleared = [REMINDER_STATE_KV_KEY, EVENT_REMINDERS_KV_KEY]
+                .map(|key| host_kv_set(key, "").is_ok());
+            self.stale_reminder = cleared.contains(&false);
         }
         if let Some(at_ms) = self.active.next_wakeup(timestamp_ms) {
             let _ = host_request_wakeup(at_ms);
@@ -242,6 +250,12 @@ impl Widget for TimeWidget {
             Active::Calendar(calendar) => {
                 if action_id == "cycle_calendar_style" {
                     calendar.cycle_style();
+                    return true;
+                }
+                if action_id.starts_with(modes::calendar::OPEN_PREFIX) {
+                    if let Some(link) = calendar.press_event(action_id) {
+                        let _ = host_open_uri(&format!("deskkit-action://calendar/open?{link}"));
+                    }
                     return true;
                 }
                 let Some(verb) = modes::calendar::host_action(action_id) else {

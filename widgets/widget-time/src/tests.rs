@@ -76,6 +76,7 @@ fn each_mode_shows_only_its_own_settings() {
             "calendar_display_style",
             "calendar_show_lunar",
             "show_events",
+            "event_reminder",
             "ics_url",
             "google_client_id",
             "google_client_secret",
@@ -88,6 +89,7 @@ fn each_mode_shows_only_its_own_settings() {
         [
             "mode",
             "clock_display_style",
+            "cities",
             "use_24h",
             "show_seconds",
             "clock_show_lunar"
@@ -258,12 +260,12 @@ fn leaving_countdown_cancels_its_reminder() {
 fn mode_changed_while_unloaded_clears_the_saved_reminder_once() {
     let _ = take_notify_calls();
     let mut w = TimeWidget::default();
-    w.apply_config("mode = clock", true, || Some("1\n\nsignature".to_string()));
+    w.apply_config("mode = clock", true, |_| Some("1\n\nsignature".to_string()));
     let _ = w.on_wakeup(TS);
     let _ = w.on_wakeup(TS + 1_000);
     assert_eq!(take_notify_calls(), [NotifyCall::CancelAll]);
     let mut clean = TimeWidget::default();
-    clean.apply_config("mode = clock", true, || Some(String::new()));
+    clean.apply_config("mode = clock", true, |_| Some(String::new()));
     let _ = clean.on_wakeup(TS);
     assert_eq!(take_notify_calls(), []);
 }
@@ -670,6 +672,147 @@ fn compact_month_drops_its_title_only_for_six_week_months() {
         assert!(has(&shown, "[center] 31"), "{size:?}: {shown:?}");
     }
     assert!(has(&texts(&w, WidgetSize::Large4x4), "一月"));
+}
+
+// ---- 行程提醒 ----
+
+/// 不在卡片上顯示行程時仍可提醒；切到別的模式就清掉宿主保存的提醒。
+#[test]
+fn event_reminders_follow_the_mode() {
+    use deskkit_sdk::notify_stub::pending_notification_ids;
+    let mut w = with_events("event_reminder = 10\nshow_events = false");
+    assert!(w.on_wakeup(TS + 60_000) || !w.on_wakeup(TS + 60_000));
+    // 今天 14:00 與明天 10:00；全天行程不提醒
+    assert_eq!(pending_notification_ids().len(), 2);
+    assert!(!has(&texts(&w, WidgetSize::Large4x4), "設計評審"));
+    push(&mut w, "mode = clock");
+    let _ = w.on_wakeup(TS + 120_000);
+    assert_eq!(pending_notification_ids(), Vec::<String>::new());
+    // 沒有打開時完全不預約
+    let _ = take_notify_calls();
+    let mut quiet = with_events("");
+    let _ = quiet.on_wakeup(TS + 60_000);
+    assert_eq!(take_notify_calls(), []);
+}
+
+// ---- 點行程開啟網頁 ----
+
+/// 網域只從前面整段省略；寫不下網站名稱時那個尺寸不能點。
+#[test]
+fn a_domain_is_never_cut_inside_a_name() {
+    use crate::events::fit_host;
+    let fit = |host: &str, units| fit_host(host, units);
+    assert_eq!(
+        fit("meet.evil.example", 2_000).as_deref(),
+        Some("meet.evil.example")
+    );
+    assert_eq!(
+        fit("calendar.google.com", 680).as_deref(),
+        Some("…google.com")
+    );
+    assert_eq!(fit("evilgoogle.com", 680), None);
+    assert_eq!(
+        fit("www.shop.example.co.uk", 900).as_deref(),
+        Some("…example.co.uk")
+    );
+    assert_eq!(fit("www.shop.example.co.uk", 500), None);
+}
+
+/// 帳號自己的行程頁面點一次就開；別人寫的連結先顯示網域，再點一次才開；沒有連結的不能點。
+#[test]
+fn an_event_opens_its_own_page_and_shows_the_domain_first() {
+    use deskkit_sdk::notify_stub::take_open_uri_calls;
+    let wire = |link: &str, source: &str| {
+        format!(
+            "calendar_events_state = v1;tz=480;st=ok;ev=20261209|1700|1800|{source}|會議|三樓{link}"
+        )
+    };
+    let actions = |w: &TimeWidget, size| -> Vec<String> {
+        w.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                // 「立即更新」不是行程
+                FlatNodeKind::Button { action_id, .. } if action_id != "sync_calendar" => {
+                    Some(action_id)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let load = |link: &str, source: &str| {
+        let mut w = widget(SOURCE);
+        push(&mut w, &wire(link, source));
+        let _ = w.on_wakeup(TS);
+        // 載入時的同步要求不是點擊送出的
+        let _ = take_open_uri_calls();
+        w
+    };
+    let shown = [
+        WidgetSize::Short2x1,
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ];
+    let plain = load("", "i");
+    for size in shown {
+        assert_eq!(actions(&plain, size), Vec::<String>::new(), "{size:?}");
+    }
+
+    let mut w = load("|https://meet.evil.site/x?pwd=secret", "i");
+    let id = actions(&w, WidgetSize::Large4x4).pop().expect("action");
+    assert!(!id.contains("secret") && !id.contains("evil"), "{id}");
+    // 1×2 放不下網域，所以不能點
+    assert_eq!(actions(&w, WidgetSize::Narrow1x2), Vec::<String>::new());
+    let _ = take_open_uri_calls();
+    assert!(w.on_action(&id));
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+    // 2×1 寫得下 `…evil.site`
+    for size in shown {
+        assert_eq!(actions(&w, size), std::slice::from_ref(&id), "{size:?}");
+        let seen = texts(&w, size);
+        assert!(
+            has(&seen, "再按一次開啟")
+                && seen
+                    .iter()
+                    .any(|t| t == "meet.evil.site" || t == "…evil.site"),
+            "{size:?} {seen:?}"
+        );
+    }
+    assert!(w.on_action(&id));
+    assert_eq!(
+        take_open_uri_calls(),
+        ["deskkit-action://calendar/open?https://meet.evil.site/x?pwd=secret"]
+    );
+    assert!(has(&texts(&w, WidgetSize::Large4x4), "正在開啟"));
+    // 幾秒後恢復
+    let _ = w.on_wakeup(TS + 1_000);
+    assert!(w.on_wakeup(TS + 10_000));
+    assert!(has(&texts(&w, WidgetSize::Large4x4), "會議"));
+    // 沒有第二次點擊：說明收起後又要重新確認
+    assert!(w.on_action(&id));
+    let _ = w.on_wakeup(TS + 11_000);
+    assert!(w.on_wakeup(TS + 20_000));
+    assert!(w.on_action(&id));
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+
+    let page = "|https://www.google.com/calendar/event?eid=abc";
+    let mut w = load(page, "g");
+    let id = actions(&w, WidgetSize::Small2x2).pop().expect("action");
+    assert!(w.on_action(&id));
+    assert_eq!(take_open_uri_calls().len(), 1);
+    assert!(has(&texts(&w, WidgetSize::Small2x2), "www.google.com"));
+    // 同一個網站寫在訂閱裡時可能是轉址，仍要再點一次
+    let mut w = load(page, "i");
+    assert!(w.on_action(&id));
+    assert_eq!(take_open_uri_calls(), Vec::<String>::new());
+
+    // 2×1 寫不下網站名稱：那個尺寸不能點，大一點的可以
+    let w = load("|https://long-company-name.example/x", "i");
+    assert_eq!(actions(&w, WidgetSize::Short2x1), Vec::<String>::new());
+    assert_eq!(actions(&w, WidgetSize::Medium4x2).len(), 1);
 }
 
 // ---- 立即更新 ----

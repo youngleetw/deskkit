@@ -1224,6 +1224,20 @@ fn time() -> Vec<AuditSample> {
             .with_config("use_24h", "false")
             .with_config("show_seconds", "true")
             .at(LATE_EVENING_MS, Varies::Config),
+        // 使用者自選城市：很少、剛好幾座，以及名稱與時差都最長的情況
+        config_only("no-cities", &["clock"]).with_config("cities", ""),
+        config_only("one-city", &["clock"]).with_config("cities", "vancouver"),
+        config_only("two-cities", &["clock"]).with_config("cities", "taipei,vancouver"),
+        config_only("four-cities", &["clock"]).with_config("cities", "taipei,seoul,london,vancouver"),
+        config_only("six-cities", &["clock"])
+            .with_config("cities", "seoul,taipei,paris,sydney,chicago,mumbai"),
+        config_only("long-cities", &["clock"])
+            .with_config(
+                "cities",
+                "stockholm,amsterdam,kathmandu,johannesburg,san_francisco,honolulu,ho_chi_minh,barcelona,copenhagen",
+            )
+            .with_config("use_24h", "false")
+            .at(LATE_EVENING_MS, Varies::Config),
         config_only("five-digit-countdown", &["countdown"])
             .with_config("title", "全家人一起環遊世界的約定")
             .with_config("target_date", "2060-10-01"),
@@ -1246,7 +1260,23 @@ fn time() -> Vec<AuditSample> {
                 deskkit_connect::local_utc_offset_minutes(),
                 DEMO_NOW_MS / 1_000
             )),
+        // 有網頁的行程：平時，以及點過一次、顯示網域等第二次點擊
+        linked_events("event-links"),
+        linked_events("event-link-asked").step(Step::Action("open_event:4ce1922f1e8e2c98")),
     ]
+}
+
+fn linked_events(name: &'static str) -> AuditSample {
+    AuditSample::new(name, &["calendar"])
+        .with_config("ics_url", "https://example.com/calendar.ics")
+        .push(format!(
+            "calendar_events_state = v1;tz={};at={};st=ok;marks=20261201:0;\
+             ev=20261210|1400|1530|i|設計評審|3F 會議室|https://meet.example.com/deskkit/review?room=3;\
+             ev=20261211|1000|1030|m|牙醫回診||https://outlook.office.com/calendar/item/1;\
+             ev=20261212|A||i|繳信用卡費|",
+            deskkit_connect::local_utc_offset_minutes(),
+            DEMO_NOW_MS / 1_000
+        ))
 }
 
 fn focus() -> Vec<AuditSample> {
@@ -1302,7 +1332,36 @@ fn focus() -> Vec<AuditSample> {
         AuditSample::new("all-done", &[]).push("[x] 預約牙醫\n[x] 買牛奶"),
         AuditSample::new("empty-list", &[]).push(""),
         AuditSample::new("twenty-long-todos", &[]).push(notes.join("\n")),
+        dated("due-dates"),
+        dated("editing").step(Step::Action("open:1")),
+        dated("editing-undated").step(Step::Action("open:4")),
+        dated("bin-pressed")
+            .step(Step::Action("open:0"))
+            .step(Step::Action("edit_delete")),
+        AuditSample::new("many-due-dates", &[]).push(
+            notes[..12]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| format!("{line} {{due:2026-12-{:02}}}", i + 4))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
     ]
+}
+
+/// 逾期、今天、之後與沒有到期日的項目，以及一項雲端待辦。
+fn dated(name: &'static str) -> AuditSample {
+    AuditSample::new(name, &[]).push(format!(
+        "[ ] 繳信用卡費 {{due:2026-12-07}}\n\
+         [ ] 回覆房東關於冷氣維修時間與費用分攤方式的訊息 {{due:2026-12-10}}\n\
+         [ ] 準備週五的簡報 {{due:2026-12-11}}\n\
+         [ ] 預約牙醫 {{due:2026-12-22}}\n\
+         [ ] 整理照片\n\
+         [x] 買牛奶\n\
+         todo_account_state=v1;g=connected;m=none;a=none\n\
+         todo_state=v1;st=ok;at={};t=g~a~0~寄出合約~20261209",
+        DEMO_NOW_MS / 1_000
+    ))
 }
 
 /// 鬧鐘小工具的示意內容鍵：只在記憶體使用，不排程、不響。

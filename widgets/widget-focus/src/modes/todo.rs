@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod edit;
 mod large;
 
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ use deskkit_sdk::{
     time::parse_host_tz,
 };
 
+use self::edit::{Editing, due_centered, due_label, due_node, due_suffix, parse_day, split_due};
 use crate::history::{Clock, DayLog};
 use crate::shared::{
     PACKAGE_ID, card_title, centered, centered_text, column, flatten, row, shown_text,
@@ -200,6 +202,8 @@ struct CloudTask {
     done: bool,
     /// 標題
     title: String,
+    /// 到期日（由 UNIX Epoch 起算的天數）
+    due: Option<i64>,
 }
 
 /// 雲端同步狀態（`todo_state` 線路的內容）。
@@ -217,6 +221,8 @@ struct CloudSync {
 struct TodoItem {
     done: bool,
     text: String,
+    /// 到期日（由 UNIX Epoch 起算的天數，本機時區）
+    due: Option<i64>,
     /// 雲端來源與項目代碼（`None` ＝本機項目，不回寫任何帳號）。
     cloud: Option<(TodoSource, String)>,
 }
@@ -268,6 +274,10 @@ pub struct TodoMode {
     counted: Vec<(i64, u64)>,
     /// 最近一次要求雲端同步的時間（毫秒）；尚未要求過時為 `None`。
     last_sync_ms: Option<u64>,
+    /// 卡片上正在編輯的項目
+    editing: Option<Editing>,
+    /// 輸入視窗正在修改哪一項（文字與到期日）
+    renaming: Option<(String, Option<i64>)>,
 }
 
 impl Default for TodoMode {
@@ -284,12 +294,14 @@ impl Default for TodoMode {
             log: DayLog::default(),
             counted: Vec::new(),
             last_sync_ms: None,
+            editing: None,
+            renaming: None,
         }
     }
 }
 
 impl TodoMode {
-    /// 序列化為簡潔純文字清單（`[x] ...` / `[ ] ...`）供宿主 KV 與佈局檔原子持久化；
+    /// 序列化為簡潔純文字清單（`[x] ...` / `[ ] ...`，有到期日的接 ` {due:2026-12-25}`）供宿主 KV 與佈局檔原子持久化；
     /// 只含本機項目（雲端項目由 `todo_state` 同步維護，不寫入筆記）。
     #[must_use]
     pub fn serialize_items(&self) -> String {
@@ -298,7 +310,7 @@ impl TodoMode {
             .filter(|it| it.cloud.is_none())
             .map(|it| {
                 let mark = if it.done { "[x]" } else { "[ ]" };
-                format!("{mark} {}", it.text)
+                format!("{mark} {}{}", it.text, due_suffix(it.due))
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -313,27 +325,20 @@ impl TodoMode {
             .copied()
             .filter(|l| !l.is_empty())
             .map(|line| {
-                if let Some(rest) = line
+                let (done, rest) = if let Some(rest) = line
                     .strip_prefix("[x] ")
                     .or_else(|| line.strip_prefix("[X] "))
                 {
-                    TodoItem {
-                        done: true,
-                        text: rest.trim().to_string(),
-                        cloud: None,
-                    }
-                } else if let Some(rest) = line.strip_prefix("[ ] ") {
-                    TodoItem {
-                        done: false,
-                        text: rest.trim().to_string(),
-                        cloud: None,
-                    }
+                    (true, rest.trim())
                 } else {
-                    TodoItem {
-                        done: false,
-                        text: line.to_string(),
-                        cloud: None,
-                    }
+                    (false, line.strip_prefix("[ ] ").map_or(line, str::trim))
+                };
+                let (text, due) = split_due(rest);
+                TodoItem {
+                    done,
+                    text: text.to_string(),
+                    due,
+                    cloud: None,
                 }
             })
             .collect()
@@ -385,6 +390,7 @@ impl TodoMode {
         items.extend(self.cloud.tasks.iter().map(|task| TodoItem {
             done: task.done,
             text: task.title.clone(),
+            due: task.due,
             cloud: Some((task.src, task.handle.clone())),
         }));
         self.items = items;
@@ -449,9 +455,9 @@ impl TodoMode {
         cloud
     }
 
-    /// 解析單一 `t=<src>~<handle>~<done>~<title>` 雲端待辦項目。
+    /// 解析單一 `t=<src>~<handle>~<done>~<title>[~<到期日>]` 雲端待辦項目。
     fn parse_cloud_task(entry: &str) -> Option<CloudTask> {
-        let mut parts = entry.splitn(4, '~');
+        let mut parts = entry.splitn(5, '~');
         let src = parts
             .next()?
             .chars()
@@ -471,6 +477,7 @@ impl TodoMode {
             handle: handle.to_string(),
             done,
             title: parts.next().unwrap_or("").trim().to_string(),
+            due: parts.next().and_then(|day| parse_day(day.trim())),
         })
     }
 
@@ -508,7 +515,9 @@ impl TodoMode {
     }
 
     /// 單列待辦：圓形勾選圖示鈕 + 純文字（已完成項目以次要色呈現）。
-    fn item_row(idx: usize, item: &TodoItem, size: f32) -> UiNode {
+    ///
+    /// 到期日寫在右側；`short` 為窄欄。這台電腦的項目可以點文字編輯，雲端項目不行。
+    fn item_row(&self, idx: usize, item: &TodoItem, size: f32, short: bool) -> UiNode {
         let text = UiNode::Text {
             content: shown_text(&item.text).into(),
             size,
@@ -521,18 +530,34 @@ impl TodoMode {
             tabular_nums: false,
             ellipsis: true,
         };
+        let mut cells = vec![text.with_flex_share(1.0)];
+        cells.extend(due_label(item, self.clock.today(), short).map(due_node));
         row(
             CHECK_GAP,
             vec![
                 Self::check_key(idx, item),
                 // 文字取用勾選圈以外的寬度，過長時由排版引擎省略，不擠壓勾選圈
-                text.with_flex_share(1.0),
+                Self::opens("open", idx, item, row(6.0, cells)).with_flex_share(1.0),
             ],
         )
     }
 
+    /// 這台電腦的項目可以點；雲端項目還不能在這裡修改，維持原樣。
+    fn opens(verb: &str, idx: usize, item: &TodoItem, node: UiNode) -> UiNode {
+        if item.cloud.is_some() {
+            return node;
+        }
+        node.clickable(format!("{verb}:{idx}"))
+    }
+
     /// 將項目轉為一欄的列節點；超過 `cap` 列時最後一列改為「還有 N 項」，與項目文字對齊。
-    fn column_rows(entries: &[Entry<'_>], cap: usize, size: f32) -> Vec<UiNode> {
+    fn column_rows(
+        &self,
+        entries: &[Entry<'_>],
+        cap: usize,
+        size: f32,
+        short: bool,
+    ) -> Vec<UiNode> {
         let shown = if entries.len() > cap {
             cap.saturating_sub(1)
         } else {
@@ -541,7 +566,7 @@ impl TodoMode {
         let mut rows: Vec<UiNode> = entries
             .iter()
             .take(shown)
-            .map(|(idx, item)| Self::item_row(*idx, item, size))
+            .map(|(idx, item)| self.item_row(*idx, item, size, short))
             .collect();
         if entries.len() > shown {
             rows.push(row(
@@ -750,7 +775,7 @@ impl TodoMode {
         let split = entries.len().div_ceil(2).min(self.short_rows());
         let (left, right) = entries.split_at(split);
         let list = |side| {
-            self.short_list(side, COMPACT_TEXT_SIZE)
+            self.short_list(side, COMPACT_TEXT_SIZE, true)
                 .with_flex_share(1.0)
         };
         row(16.0, vec![list(left), list(right)]).with_flex_share(1.0)
@@ -773,6 +798,10 @@ impl TodoMode {
             return;
         }
         let _ = host_kv_set(LOG_KV_KEY, &self.log.to_wire());
+        self.save_counted();
+    }
+
+    fn save_counted(&self) {
         let _ = host_kv_set(COUNTED_KV_KEY, &self.counted_wire());
     }
 
@@ -824,11 +853,15 @@ impl TodoMode {
             .collect()
     }
 
+    /// 清單再多 `extra` 個位元組是否還存得下。
+    fn fits_with(&self, extra: usize) -> bool {
+        self.serialize_items().len() + extra <= MAX_LIST_BYTES
+    }
+
     /// 是否還能新增一項；上限只計本機項目，雲端待辦不佔名額。
     fn has_room_for(&self, text: &str) -> bool {
         let local = self.items.iter().filter(|it| it.cloud.is_none()).count();
-        let bytes = self.serialize_items().len() + "\n[ ] ".len() + text.len();
-        local < MAX_LOCAL_ITEMS && bytes <= MAX_LIST_BYTES
+        local < MAX_LOCAL_ITEMS && self.fits_with("\n[ ] ".len() + text.len())
     }
 
     /// 目前項目總數。
@@ -879,6 +912,7 @@ impl Widget for TodoMode {
         let had_message = self.fresh_account_message().is_some() || self.refused.is_some();
         self.last_timestamp_ms = timestamp_ms;
         let new_day = self.clock.tick(timestamp_ms);
+        let settled = self.settle_edit(timestamp_ms);
         if self.sync_due(timestamp_ms) {
             let _ = host_open_uri("deskkit-action://todo/sync");
         }
@@ -886,7 +920,9 @@ impl Widget for TodoMode {
             .refused
             .filter(|(at, _)| timestamp_ms.saturating_sub(*at) < FULL_NOTICE_MS);
         // 訊息到期時重繪一次，換回一般的同步狀態
-        new_day || had_message != (self.fresh_account_message().is_some() || self.refused.is_some())
+        new_day
+            || settled
+            || had_message != (self.fresh_account_message().is_some() || self.refused.is_some())
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -897,6 +933,9 @@ impl Widget for TodoMode {
         if action_id == ADD_ACTION {
             let _ = host_open_uri("deskkit-action://notes/add");
             return false;
+        }
+        if let Some(changed) = self.edit_action(action_id, payload) {
+            return changed;
         }
         // 雲端同步與帳號管理動作：轉交宿主處理（見 `deskkit-connect` 的 todo 模組）
         let host_action = match action_id {
@@ -931,6 +970,7 @@ impl Widget for TodoMode {
                     TodoItem {
                         done: false,
                         text: text.to_string(),
+                        due: None,
                         cloud: None,
                     },
                 );
@@ -991,12 +1031,13 @@ impl Widget for TodoMode {
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         // 未完成在前、已完成在後（保留原始索引供勾選動作使用）
-        let pending: Vec<Entry<'_>> = self
+        let mut pending: Vec<Entry<'_>> = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, it)| !it.done)
             .collect();
+        edit::urgent_first(&mut pending, self.clock.today());
         let done: Vec<Entry<'_>> = self
             .items
             .iter()
@@ -1011,6 +1052,14 @@ impl Widget for TodoMode {
 
         if ctx.size.is_slim() {
             return self.render_slim(ctx.size, &pending);
+        }
+
+        if let Some(item) = self.editing_index().and_then(|idx| self.items.get(idx)) {
+            match ctx.size {
+                WidgetSize::Small2x2 => return self.edit_card(self.edit_small(item)),
+                WidgetSize::Medium4x2 => return self.edit_card(self.edit_medium(item)),
+                size => return self.edit_card(self.edit_beside(size, item, &pending, &done)),
+            }
         }
 
         if matches!(
@@ -1057,7 +1106,7 @@ impl TodoMode {
             (NotesStyle::FocusTop, _) => self.focus_body(size, ordered, pending_count),
             // 兩格寬的卡片放不下兩欄，與清單相同
             (NotesStyle::CompactGrid, WidgetSize::Medium4x2) => self.two_columns(ordered),
-            _ => self.short_list(ordered, COMPACT_TEXT_SIZE),
+            _ => self.short_list(ordered, COMPACT_TEXT_SIZE, size == WidgetSize::Small2x2),
         }
     }
 
@@ -1154,7 +1203,13 @@ impl TodoMode {
             .slim_alert()
             .map(|text| caption(text, SemanticColor::Warning));
         let focus = self.style == NotesStyle::FocusTop;
+        let has_alert = alert.is_some();
+        let due = due_label(item, self.clock.today(), true);
         let mut lines = wrap_two(&item.text, COMPACT_TEXT_SIZE, NARROW_WIDTH);
+        // 到期日占去第二行
+        if due.is_some() {
+            lines = vec![shown_text(&item.text).into()];
+        }
         let mut children = if focus {
             vec![self.count_ring(pending_count, NARROW_WIDTH)]
         } else {
@@ -1177,11 +1232,15 @@ impl TodoMode {
             children.push(alert.unwrap_or_else(|| caption("項待完成", SemanticColor::Secondary)));
             children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer]);
         }
-        children.extend(
-            lines.into_iter().map(|line| {
-                centered_text(line, COMPACT_TEXT_SIZE, 500, SemanticColor::Primary, true)
-            }),
-        );
+        let mut next: Vec<UiNode> = lines
+            .into_iter()
+            .map(|line| centered_text(line, COMPACT_TEXT_SIZE, 500, SemanticColor::Primary, true))
+            .collect();
+        // 「焦點」又有異常訊息時高度只剩一行
+        if !(focus && has_alert) {
+            next.extend(due.as_ref().map(due_centered));
+        }
+        children.push(Self::opens("rename", idx, item, column(0.0, next)));
         children.push(UiNode::Spacer);
         children.push(centered(Self::check_key(idx, item)));
         children
@@ -1199,7 +1258,8 @@ impl TodoMode {
             ellipsis: true,
         };
         if self.style == NotesStyle::FocusTop {
-            let mut lines = if alert.is_some() {
+            let due = due_label(item, self.clock.today(), true).filter(|_| alert.is_none());
+            let mut lines = if alert.is_some() || due.is_some() {
                 vec![shown_text(&item.text).into()]
             } else {
                 wrap_two(&item.text, COMPACT_TEXT_SIZE, SHORT_TEXT_WIDTH)
@@ -1215,9 +1275,11 @@ impl TodoMode {
                     SemanticColor::Warning,
                 )
             }));
+            lines.extend(due.map(due_node));
+            let lines = Self::opens("rename", idx, item, column(1.0, lines));
             return vec![
                 self.count_ring(pending_count, 46.0),
-                column(1.0, lines).with_flex_share(1.0),
+                lines.with_flex_share(1.0),
                 Self::check_key(idx, item),
             ];
         }
@@ -1233,15 +1295,38 @@ impl TodoMode {
                     UiNode::Spacer,
                 ],
             ),
-            Self::item_row(idx, item, COMPACT_TEXT_SIZE),
+            self.slim_row(idx, item),
         ]
     }
 
+    /// 2×1 的下一項；點文字直接修改。
+    fn slim_row(&self, idx: usize, item: &TodoItem) -> UiNode {
+        let mut cells = vec![
+            UiNode::Text {
+                content: shown_text(&item.text).into(),
+                size: COMPACT_TEXT_SIZE,
+                weight: 500,
+                color: SemanticColor::Primary,
+                tabular_nums: false,
+                ellipsis: true,
+            }
+            .with_flex_share(1.0),
+        ];
+        cells.extend(due_label(item, self.clock.today(), true).map(due_node));
+        row(
+            CHECK_GAP,
+            vec![
+                Self::check_key(idx, item),
+                Self::opens("rename", idx, item, row(6.0, cells)).with_flex_share(1.0),
+            ],
+        )
+    }
+
     /// 高兩格的卡片的一欄清單。
-    fn short_list(&self, entries: &[Entry<'_>], text_size: f32) -> UiNode {
+    fn short_list(&self, entries: &[Entry<'_>], text_size: f32, short: bool) -> UiNode {
         column(
             SHORT_ROW_GAP,
-            Self::column_rows(entries, self.short_rows(), text_size),
+            self.column_rows(entries, self.short_rows(), text_size, short),
         )
     }
 
@@ -1254,7 +1339,7 @@ impl TodoMode {
                 vec![
                     column(0.0, Self::summary(pending_count, medium).into())
                         .with_width(MEDIUM_SUMMARY_WIDTH),
-                    self.short_list(ordered, ROOMY_TEXT_SIZE)
+                    self.short_list(ordered, ROOMY_TEXT_SIZE, true)
                         .with_flex_share(1.0),
                 ],
             );
@@ -1262,7 +1347,7 @@ impl TodoMode {
         // 數量已寫在上面，放不下的項目不必再占一列說明
         let rows = ordered.len().min(self.short_rows() - 1);
         let mut children = vec![Self::summary_line(pending_count, small)];
-        children.extend(Self::column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE));
+        children.extend(self.column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE, true));
         column(SHORT_ROW_GAP, children)
     }
 }

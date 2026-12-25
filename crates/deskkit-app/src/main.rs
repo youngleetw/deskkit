@@ -39,6 +39,7 @@ mod logging;
 mod manager_bench;
 mod manager_cover;
 mod notifications;
+mod open_targets;
 mod package_file;
 mod package_migration;
 mod perf_report;
@@ -7277,6 +7278,7 @@ fn execute_host_actions(
                     }
                     if launcher_host::handle(widget, action_path, configs_dir)
                         || card_dialogs::handle_prompt(widget, action_path)
+                        || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
                     {
                         continue;
@@ -7354,7 +7356,7 @@ fn execute_host_actions(
                         _ => {}
                     }
                 } else {
-                    let _ = open_safe_external_uri(uri);
+                    open_targets::open_link(uri);
                 }
             }
         }
@@ -8913,6 +8915,8 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
 fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     const LAUNCHER: &str = "com.deskkit.launcher";
     const STOCKS: &str = "com.deskkit.stocks";
+    const TIME: &str = "com.deskkit.time";
+    const POWER: &str = "com.deskkit.power";
     let typed =
         |name: &str, text: &str| ManagerPreviewList::Add(name.to_string(), text.to_string());
     let page = (820.0, 760.0);
@@ -8946,6 +8950,14 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         (LAUNCHER, true, None, min, 200.0, light, "launcher_items_text150"),
         (LAUNCHER, true, Some(ManagerPreviewList::Edit(1)), min, 260.0, dark, "launcher_edit_text150"),
         (STOCKS, false, None, min, 160.0, light, "stocks_full_text150"),
+        (TIME, false, None, page, 330.0, light, "cities_light"),
+        (TIME, false, None, page, 330.0, dark, "cities_dark"),
+        (TIME, false, Some(typed("", "")), page, 330.0, light, "cities_add_light"),
+        (TIME, false, Some(typed("", "")), page, 330.0, dark, "cities_add_dark"),
+        (TIME, false, None, page, 560.0, light, "event_reminder_light"),
+        (TIME, false, None, page, 560.0, dark, "event_reminder_dark"),
+        (POWER, false, None, page, 9_999.0, light, "low_battery_light"),
+        (POWER, false, None, page, 9_999.0, dark, "low_battery_dark"),
     ];
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (id, pinned, list, window, scroll, theme, name) in rows {
@@ -8957,6 +8969,12 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         if theme == ThemeMode::HighContrast {
             input.system_high_contrast = true;
             input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+        }
+        let reminder = name.starts_with("event_reminder");
+        if id == TIME && !reminder {
+            let values = &mut input.widgets[idx].config_values;
+            values.insert("mode".to_string(), "clock".to_string());
+            values.insert("clock_display_style".to_string(), "world_clock".to_string());
         }
         // 放滿的清單：啟動器 32 項、股市 12 個代號
         let full = name.contains("_full_");
@@ -8988,6 +9006,8 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             window_size_dip: Some(window),
             content_scroll: scroll,
             list,
+            advanced_open: id == POWER,
+            open_dropdown: (reminder && theme == dark).then(|| "event_reminder".to_string()),
             ..ManagerPreviewOverlay::default()
         };
         let tab = MANAGER_FIRST_WIDGET_TAB + idx;
