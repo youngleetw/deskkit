@@ -18,6 +18,8 @@ mod audit_samples;
 mod backdrop_sync;
 mod background;
 mod callback_timing;
+mod card_bench;
+mod card_check;
 mod card_dialogs;
 mod card_menu;
 mod crash_recovery;
@@ -552,6 +554,8 @@ struct CliOptions {
     bench_thumbnails: bool,
     /// `--bench-scenario <live|live12,…>`：展示架同時看得見幾張卡片（見 [`thumb_bench`]）
     bench_scenario: Option<String>,
+    /// `--bench-wallpaper <圖檔>`：量測桌面卡片時墊在後面的桌布（見 [`card_bench`]）
+    bench_wallpaper: Option<PathBuf>,
     debug: bool,
     pause_on_exit: bool,
     show_help: bool,
@@ -663,6 +667,7 @@ impl CliOptions {
             benchmark: false,
             bench_thumbnails: false,
             bench_scenario: None,
+            bench_wallpaper: None,
             debug,
             pause_on_exit: false,
             show_help: false,
@@ -714,6 +719,12 @@ impl CliOptions {
                     if let Some(name) = args.get(i + 1) {
                         opts.bench_thumbnails = true;
                         opts.bench_scenario = Some(name.clone());
+                        i += 1;
+                    }
+                }
+                "--bench-wallpaper" => {
+                    if let Some(path) = args.get(i + 1) {
+                        opts.bench_wallpaper = Some(PathBuf::from(path));
                         i += 1;
                     }
                 }
@@ -2437,7 +2448,9 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     }
 
     if opts.bench_thumbnails {
-        return if manager_bench::wanted(opts) {
+        return if card_bench::wanted(opts) {
+            card_bench::run(opts, &registry)
+        } else if manager_bench::wanted(opts) {
             manager_bench::run(opts, &registry)
         } else {
             thumb_bench::run(opts, &registry)
@@ -12848,13 +12861,22 @@ fn render_dirty_widgets(
         } else {
             w.animator.moving_nodes()
         };
+        surface.set_roaming(w.window.is_dragging() || w.glide.is_some());
         let prims = surface.draw_frame(gpu, resources, &packet, wallpaper, moving)?;
+        // 顏色還沒跟上目前的位置：下一次照樣檢查，停下來時一定會補上
+        if surface.is_behind() {
+            w.last_paint_origin = None;
+        }
+        let painted = surface.last_draw() != deskkit_render::Drawn::Nothing;
         draw_us_out.push(u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0));
         // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
-        w.window
-            .set_accessible_buttons(accessible_buttons(&prims, &w.last_nodes));
+        if painted || need_wasm {
+            w.window
+                .set_accessible_buttons(accessible_buttons(&prims, &w.last_nodes));
+        }
         w.last_primitives = prims;
-        drawn += 1;
+        // 看不出變化的那一格沒有畫，也不必送出
+        drawn += usize::from(painted);
     }
 
     if drawn > 0 {

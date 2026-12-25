@@ -4,6 +4,8 @@
 
 #![allow(unsafe_code)]
 
+use std::rc::Rc;
+
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -16,14 +18,13 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Matrix3x2;
 
+use super::repaint::{self, Frame};
 use super::{FrameLook, PaintResourceCache, Part, draw_part, frame_look};
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::layout::{DrawPrimitive, PrimitiveKind};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{RenderError, RenderPacket};
 
-/// 走勢圖的筆畫、文字的邊緣最多超出原語範圍多少（DIP）。
-const BLEED: f32 = 3.0;
 /// 行高比字本身高：文字與走勢圖上下重疊在這個比例以內時，筆畫其實沒有碰到。
 const LINE_PADDING: f32 = 0.2;
 
@@ -31,65 +32,13 @@ const LINE_PADDING: f32 = 0.2;
 pub(super) struct Still {
     /// 整張卡片，沒有會動的內容
     bitmap: ID2D1Bitmap1,
-    look: FrameLook,
+    look: Rc<FrameLook>,
     primitives: Vec<DrawPrimitive>,
     /// 會動的原語
     moving: Vec<bool>,
     /// 上一格會動的內容所在的範圍（DIP）
     last: Option<D2D_RECT_F>,
-    key: Key,
-}
-
-/// 這些改變時整張重畫。
-#[derive(PartialEq)]
-struct Key {
-    size: [u32; 4],
-    origin: (i32, i32),
-    theme: deskkit_common::ThemeMode,
-    tone: deskkit_common::WidgetToneConfig,
-    fade: u32,
-    stack: crate::StackVisual,
-    buttons: Vec<crate::ButtonVisualState>,
-    font: Option<String>,
-    high_contrast: Option<crate::HighContrastPalette>,
-    wallpaper: Option<ID2D1Bitmap1>,
-}
-
-impl Key {
-    /// 卡片本身在動（進場、拿起、換堆疊成員）或有圖示磚時為 `None`，照常整張重畫。
-    fn new(packet: &RenderPacket, wallpaper: Option<&WallpaperBlurCache>) -> Option<Self> {
-        let stack = packet.stack;
-        let calm = packet.opacity >= 0.999
-            && (packet.scale - 1.0).abs() <= 0.0005
-            && packet.lift <= 0.0
-            && stack.content_alpha >= 0.999
-            && stack.content_offset_dip.abs() <= 0.01
-            && stack.drop_hint_alpha <= 0.004
-            && packet.tile_images.is_none()
-            && packet.photos.is_none()
-            && packet.card_hover <= 0.0;
-        calm.then(|| Self {
-            size: [
-                packet.width_dip,
-                packet.height_dip,
-                packet.dpi_scale,
-                packet.outset_dip,
-            ]
-            .map(f32::to_bits),
-            origin: packet.screen_origin_px,
-            theme: packet.theme,
-            tone: super::card_tone(packet),
-            fade: packet.sonoma_fade.to_bits(),
-            stack,
-            buttons: packet.button_states.clone(),
-            font: packet.font_family.clone(),
-            high_contrast: packet.high_contrast,
-            wallpaper: wallpaper.map(|w| {
-                let (x, y) = packet.screen_origin_px;
-                w.at(x, y).bitmap().clone()
-            }),
-        })
-    }
+    frame: Frame,
 }
 
 /// 只有圖形、沒有文字。
@@ -102,13 +51,22 @@ pub(super) fn is_art(p: &DrawPrimitive) -> bool {
     )
 }
 
-fn bounds(p: &DrawPrimitive) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: p.x - BLEED,
-        top: p.y - BLEED,
-        right: p.x + p.width + BLEED,
-        bottom: p.y + p.height + BLEED,
+/// 有文字或圖示：透明卡片上畫在文字層，帶有陰影。
+pub(super) fn has_text(p: &DrawPrimitive) -> bool {
+    match &p.kind {
+        PrimitiveKind::Sparkline { .. }
+        | PrimitiveKind::Divider { .. }
+        | PrimitiveKind::RangeBar { .. }
+        | PrimitiveKind::Slider { .. } => false,
+        PrimitiveKind::ProgressBar {
+            label, value_text, ..
+        } => !label.is_empty() || !value_text.is_empty(),
+        _ => true,
     }
+}
+
+fn bounds(p: &DrawPrimitive) -> D2D_RECT_F {
+    repaint::grow(repaint::extent(p), repaint::PAD)
 }
 
 /// 會動的文字的範圍；只有圖形在動時為 `None`。
@@ -116,12 +74,12 @@ pub(super) fn text_extent(primitives: &[DrawPrimitive], moving: &[bool]) -> Opti
     primitives
         .iter()
         .zip(moving)
-        .filter(|(p, moves)| **moves && !is_art(p))
+        .filter(|(p, moves)| **moves && has_text(p))
         .map(|(p, _)| bounds(p))
         .reduce(union)
 }
 
-fn union(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
+pub(super) fn union(a: D2D_RECT_F, b: D2D_RECT_F) -> D2D_RECT_F {
     D2D_RECT_F {
         left: a.left.min(b.left),
         top: a.top.min(b.top),
@@ -160,25 +118,27 @@ impl Still {
     /// 畫出不動的部分；這張卡片不適合分開畫時為 `None`。
     ///
     /// `nodes` 為會動的節點索引，`before` 為上一張（字色與位圖沿用它的）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         gpu: &SharedGpuDevice,
         resources: &mut PaintResourceCache,
         packet: &RenderPacket,
         primitives: &[DrawPrimitive],
         wallpaper: Option<&WallpaperBlurCache>,
+        frame: &Frame,
         nodes: &[usize],
         before: Option<Self>,
     ) -> Result<Option<Self>, RenderError> {
-        let Some(key) = Key::new(packet, wallpaper) else {
+        if !frame.splits() {
             return Ok(None);
-        };
+        }
         let order = crate::layout::leaf_node_order(&packet.nodes);
         if order.len() != primitives.len() {
             return Ok(None);
         }
         let mut moving: Vec<bool> = order.iter().map(|node| nodes.contains(node)).collect();
         let mut spare = None;
-        if let Some(before) = before.filter(|b| b.key == key) {
+        if let Some(before) = before.filter(|b| b.frame == *frame) {
             // 數字變寬時旁邊的單位也跟著移動：一起當作會動的
             if before.primitives.len() == primitives.len() && before.agrees(&moving) {
                 for ((moves, a), b) in moving.iter_mut().zip(primitives).zip(&before.primitives) {
@@ -190,7 +150,7 @@ impl Still {
         if !moving.contains(&true) || !on_top(primitives, &moving) {
             return Ok(None);
         }
-        let look = frame_look(resources, packet, primitives, wallpaper);
+        let look = Rc::new(frame_look(resources, packet, primitives, wallpaper));
         let bitmap = match spare {
             Some(bitmap) => bitmap,
             None => target(gpu, packet)?,
@@ -228,7 +188,7 @@ impl Still {
             primitives: primitives.to_vec(),
             moving,
             last: None,
-            key,
+            frame: frame.clone(),
         }))
     }
 
@@ -241,12 +201,12 @@ impl Still {
     }
 
     /// 這一格除了會動的內容之外都沒變。`nodes` 是空的表示動畫剛結束：
-    /// 結果與整張重畫相同時（見 [`Self::exact`]）只補最後一格。
+    /// 只補最後一格；透明的卡片上文字動過時要依最後的內容重新決定字色與陰影，不在這裡畫。
     pub(super) fn covers(
         &self,
         packet: &RenderPacket,
         primitives: &[DrawPrimitive],
-        wallpaper: Option<&WallpaperBlurCache>,
+        frame: &Frame,
         nodes: &[usize],
     ) -> bool {
         let same = primitives.len() == self.primitives.len()
@@ -258,9 +218,9 @@ impl Still {
                     *moves && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
                         || a == b
                 });
-        same && Key::new(packet, wallpaper).is_some_and(|key| key == self.key)
+        same && self.frame == *frame
             && if nodes.is_empty() {
-                self.exact()
+                self.look.blocks.is_none() || text_extent(primitives, &self.moving).is_none()
             } else {
                 let order = crate::layout::leaf_node_order(&packet.nodes);
                 let moving: Vec<bool> = order.iter().map(|node| nodes.contains(node)).collect();
@@ -268,33 +228,18 @@ impl Still {
             }
     }
 
-    /// 停下來時分開畫的結果與整張重畫相同（透明卡片的陰影最多差一階進位）：會動的文字附近沒有別的文字，貼近字緣的陰影不會重疊兩次。
-    fn exact(&self) -> bool {
-        if self.look.blocks.is_none() {
-            return true;
-        }
-        let texts = |moves: bool| {
-            let pairs = self.primitives.iter().zip(&self.moving);
-            pairs
-                .filter(move |(p, m)| **m == moves && !is_art(p))
-                .map(|(p, _)| bounds(p))
-        };
-        let shares = |inks: [bool; 2]| inks == [true; 2];
-        let all = vec![true; self.moving.len()];
-        let blocks = self.look.blocks.as_ref();
-        let used = inks_used(&self.primitives, &all, |at| {
-            blocks.and_then(|b| b.palette(at)).map(|(_, dark)| *dark)
-        });
-        texts(true).next().is_none()
-            || (!shares(used)
-                && texts(true).all(|a| {
-                    texts(false).all(|b| {
-                        a.left >= b.right
-                            || b.left >= a.right
-                            || a.top + BLEED >= b.bottom
-                            || b.top + BLEED >= a.bottom
-                    })
-                }))
+    pub(super) fn look(&self) -> Rc<FrameLook> {
+        Rc::clone(&self.look)
+    }
+
+    /// 透明卡片上，會動的文字的陰影留在底圖上、與旁邊的文字分兩次疊：這個範圍（卡片座標，DIP）只是近似。
+    pub(super) fn rough(&self, primitives: &[DrawPrimitive]) -> Option<D2D_RECT_F> {
+        self.look.blocks.as_ref()?;
+        let pairs = primitives.iter().zip(&self.moving).enumerate();
+        pairs
+            .filter(|(_, (p, moves))| **moves && has_text(p))
+            .flat_map(|(at, (p, _))| [p, &self.primitives[at]].map(|p| self.look.extent(p, at)))
+            .reduce(union)
     }
 
     /// 這一格要重畫的範圍：`(像素, DIP)`，由表面的左上角算起。
@@ -306,28 +251,7 @@ impl Still {
     ) -> Option<(RECT, D2D_RECT_F)> {
         let now = self.extent(primitives)?;
         let area = self.last.map_or(now, |last| union(last, now));
-        let scale = packet.dpi_scale.max(0.5);
-        let outset = packet.outset_dip.max(0.0);
-        let px = |dip: f32| (dip + outset) * scale;
-        let limit = |size: u32| i32::try_from(size).unwrap_or(i32::MAX);
-        #[allow(clippy::cast_possible_truncation)]
-        let rect = RECT {
-            left: (px(area.left).floor() as i32).clamp(0, limit(surface.0)),
-            top: (px(area.top).floor() as i32).clamp(0, limit(surface.1)),
-            right: (px(area.right).ceil() as i32).clamp(0, limit(surface.0)),
-            bottom: (px(area.bottom).ceil() as i32).clamp(0, limit(surface.1)),
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let dip = |px: i32| px as f32 / scale;
-        (rect.right > rect.left && rect.bottom > rect.top).then(|| {
-            let area = D2D_RECT_F {
-                left: dip(rect.left),
-                top: dip(rect.top),
-                right: dip(rect.right),
-                bottom: dip(rect.bottom),
-            };
-            (rect, area)
-        })
+        repaint::to_pixels(area, packet, surface)
     }
 
     fn extent(&self, primitives: &[DrawPrimitive]) -> Option<D2D_RECT_F> {
@@ -408,11 +332,12 @@ pub(super) fn plan(
     packet: &RenderPacket,
     primitives: &[DrawPrimitive],
     wallpaper: Option<&WallpaperBlurCache>,
+    frame: &Frame,
     moving: &[usize],
     surface: (u32, u32),
 ) -> Result<Plan, RenderError> {
     if let Some(ready) = &before {
-        if ready.covers(packet, primitives, wallpaper, moving) {
+        if ready.covers(packet, primitives, frame, moving) {
             let region = ready.region(packet, primitives, surface);
             if region.is_some() {
                 return Ok((before, region));
@@ -428,6 +353,7 @@ pub(super) fn plan(
         packet,
         primitives,
         wallpaper,
+        frame,
         moving,
         before.map(|b| *b),
     )?;
@@ -442,7 +368,7 @@ pub(super) fn inks_used(
 ) -> [bool; 2] {
     let mut used = [false; 2];
     for (at, (p, moves)) in primitives.iter().zip(moving).enumerate() {
-        if *moves && !is_art(p) {
+        if *moves && has_text(p) {
             match (dark(at), &p.kind) {
                 // 圓環下方的標籤可能與圓環不同色
                 (_, PrimitiveKind::RingGauge { .. } | PrimitiveKind::ArcGauge { .. }) => {
@@ -499,7 +425,7 @@ mod tests {
 
     use deskkit_common::{SemanticColor, ThemeMode, UiNode, WidgetToneConfig};
 
-    use super::super::{OffscreenFrame, OffscreenRenderer, capture_offscreen};
+    use super::super::{BenchSurface, Drawn, OffscreenFrame};
     use super::*;
     use crate::animator::WidgetAnimator;
 
@@ -527,14 +453,13 @@ mod tests {
     }
 
     /// 同一段動畫分開畫（模擬桌面視窗的表面）與整張重畫，每一格的 `(分開畫, 整張, 更新範圍)`。
-    #[allow(clippy::too_many_lines)]
     fn play(
         scale: f32,
         glass_pct: u8,
         values: [u32; 2],
-    ) -> Vec<(OffscreenFrame, OffscreenFrame, Option<RECT>)> {
+    ) -> Vec<(OffscreenFrame, OffscreenFrame, Drawn)> {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
-        let mut renderer = OffscreenRenderer::new(&gpu);
+        let mut resources = PaintResourceCache::new(&gpu);
         let mut animator = WidgetAnimator::new_with_entrance(false);
         let start = Instant::now();
         let packet = |second, value| {
@@ -568,73 +493,19 @@ mod tests {
             }
         }
         assert!(frames.len() > 8 && !animator.is_animating());
-        let full: Vec<_> = frames
-            .iter()
-            .map(|(packet, _)| renderer.render_to_frame(&gpu, packet, None).expect("full"))
-            .collect();
-        let size = (full[0].width_px, full[0].height_px);
-        let mut out = Vec::new();
-        for (upto, full) in full.into_iter().enumerate() {
-            let resources = &mut renderer.resources;
-            resources.held = super::super::InkMemory::default();
-            let mut region = None;
-            // SAFETY: `capture_offscreen` 在有效的 `BeginDraw`/`EndDraw` 區間內呼叫；同一張位圖由第一格依序畫到這一格。
-            let split = unsafe {
-                capture_offscreen(&gpu, size.0, size.1, scale * 96.0, &mut |ctx| {
-                    let mut still = None;
-                    for (packet, moving) in &frames[..=upto] {
-                        let measurer = super::super::DirectWriteMeasurer {
-                            dwrite: &gpu.dwrite_factory,
-                            formats: &resources.formats,
-                            fonts: &resources.fonts,
-                            audit_family: None,
-                            heavier: super::super::card_heavier(packet),
-                        };
-                        let primitives = resources.layout_engine.compute_flat(
-                            &packet.nodes,
-                            packet.width_dip,
-                            packet.height_dip,
-                            &measurer,
-                        )?;
-                        let (next, part) = plan(
-                            still.take(),
-                            &gpu,
-                            resources,
-                            packet,
-                            &primitives,
-                            None,
-                            moving,
-                            size,
-                        )?;
-                        region = part.map(|(rect, _)| rect);
-                        still = next;
-                        match &mut still {
-                            Some(still) => still.paint(
-                                ctx,
-                                &gpu,
-                                resources,
-                                packet,
-                                &primitives,
-                                None,
-                                part.map(|(_, area)| area),
-                            )?,
-                            None => super::super::draw_packet_into_context(
-                                ctx,
-                                &gpu,
-                                resources,
-                                packet,
-                                &primitives,
-                                None,
-                            )?,
-                        }
-                    }
-                    Ok(())
-                })
-            }
-            .expect("split");
-            out.push((split, full, region));
-        }
-        out
+        let (mut surface, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+        let draw = |(packet, moving): &(RenderPacket<'_>, Vec<usize>)| {
+            let drawn = surface
+                .draw_frame(&gpu, &mut resources, packet, None, moving)
+                .expect("split");
+            whole.forget();
+            whole
+                .draw_frame(&gpu, &mut resources, packet, None, &[])
+                .expect("full");
+            let pixels = |s: &BenchSurface| s.pixels().expect("pixels");
+            (pixels(&surface), pixels(&whole), drawn)
+        };
+        frames.iter().map(draw).collect()
     }
 
     fn differs(a: &OffscreenFrame, b: &OffscreenFrame) -> u8 {
@@ -646,7 +517,7 @@ mod tests {
     fn a_sliding_chart_redraws_only_itself_and_matches_a_full_redraw() {
         for (scale, glass) in [(1.0, 80), (1.25, 0), (1.5, 80), (1.5, 0), (1.75, 40)] {
             let frames = play(scale, glass, [45, 45]);
-            for (at, (split, full, region)) in frames.iter().enumerate() {
+            for (at, (split, full, drawn)) in frames.iter().enumerate() {
                 assert_eq!(
                     differs(split, full),
                     0,
@@ -654,11 +525,11 @@ mod tests {
                 );
                 // 第一格整張，之後（含最後補上的一格）都只有走勢圖
                 assert_eq!(
-                    region.is_none(),
+                    *drawn == Drawn::Whole,
                     at == 0,
                     "縮放 {scale} 玻璃 {glass} 第 {at} 格"
                 );
-                if let Some(rect) = region {
+                if let Drawn::Part(rect) = drawn {
                     #[allow(clippy::cast_possible_wrap)]
                     let height = full.height_px as i32;
                     assert!(rect.bottom - rect.top < height * 2 / 3, "{rect:?}");
@@ -673,14 +544,14 @@ mod tests {
             let frames = play(1.5, glass, [31, 78]);
             let redrawn = frames
                 .iter()
-                .filter(|(.., region)| region.is_none())
+                .filter(|(.., drawn)| *drawn == Drawn::Whole)
                 .count();
             // 只有第一格，以及數字旁邊的內容第一次移動時
             assert!(redrawn <= 2, "整張重畫 {redrawn} 次");
             let worst = frames.iter().map(|(a, b, _)| differs(a, b)).max();
             assert!(worst <= Some(near), "玻璃 {glass}：動畫中最多差 {worst:?}");
             let (split, full, _) = frames.last().expect("frames");
-            // 透明的卡片上陰影分兩次疊，8 位元進位最多差一階
+            // 透明的卡片上模糊的陰影只算一部分時，8 位元進位最多差一階
             let rounding = u8::from(glass == 0);
             assert!(
                 differs(split, full) <= rounding,

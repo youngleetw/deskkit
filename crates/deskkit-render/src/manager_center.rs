@@ -2720,7 +2720,7 @@ enum Presenter {
     /// `Windows.UI.Composition`：圓角裁切、材質、陰影與進出場動畫由系統合成器處理
     Composition(CompositionHost),
     /// 系統合成器無法建立時的後備：直接以 `DirectComposition` 表面呈現（無陰影與材質）
-    Legacy(WidgetSurface),
+    Legacy(Box<WidgetSurface>),
     /// 量測用的離屏位圖，沒有視窗（[`bench`]）
     Offscreen(bench::Canvas),
 }
@@ -3646,7 +3646,7 @@ impl WindowRuntime<'_, '_> {
         let presenter = rebuilt.or_else(|| {
             WidgetSurface::attach(self.gpu, hwnd, w, h)
                 .ok()
-                .map(Presenter::Legacy)
+                .map(|surface| Presenter::Legacy(Box::new(surface)))
         });
         // 無法重建繪圖表面：關閉管理中心（宿主照常運作，可再次開啟）
         self.done |= presenter.is_none();
@@ -3745,7 +3745,7 @@ impl WindowRuntime<'_, '_> {
                     self.presenter = Presenter::Pending;
                     if let Ok(surface) = WidgetSurface::attach(self.gpu, hwnd, width_px, height_px)
                     {
-                        self.presenter = Presenter::Legacy(surface);
+                        self.presenter = Presenter::Legacy(Box::new(surface));
                         true
                     } else {
                         false
@@ -3768,7 +3768,7 @@ impl WindowRuntime<'_, '_> {
                 } else if let Ok(surface) =
                     WidgetSurface::attach(self.gpu, hwnd, width_px, height_px)
                 {
-                    self.presenter = Presenter::Legacy(surface);
+                    self.presenter = Presenter::Legacy(Box::new(surface));
                 }
             }
             let max_sb = compute_max_sidebar_scroll(&self.ui);
@@ -6455,7 +6455,7 @@ pub fn show_manager_center(
                     let _ = ShowWindow(shadow, SW_HIDE);
                 }
                 if let Ok(surface) = WidgetSurface::attach(gpu, hwnd, width_px, height_px) {
-                    runtime.presenter = Presenter::Legacy(surface);
+                    runtime.presenter = Presenter::Legacy(Box::new(surface));
                     true
                 } else {
                     false
