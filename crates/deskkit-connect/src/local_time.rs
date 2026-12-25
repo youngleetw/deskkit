@@ -3,7 +3,10 @@
 
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
+use windows::Win32::System::Time::{
+    DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+    SystemTimeToTzSpecificLocalTimeEx,
+};
 
 /// 一天的分鐘數。
 const DAY_MINUTES: i32 = 24 * 60;
@@ -14,6 +17,18 @@ pub(crate) fn utc_offset_minutes() -> i32 {
     // SAFETY: 兩個函式皆無參數、僅回傳以值傳遞的 `SYSTEMTIME`，沒有指標或生命週期前置條件。
     let (local, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
     offset_between(&local, &utc)
+}
+
+/// 目前時區的 Windows 識別名稱（例如 `Taipei Standard Time`，不隨系統語言改變）；沒有名稱時為 `None`。
+pub(crate) fn zone_name() -> Option<String> {
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: 指標指向本函式堆疊上的結構，只在呼叫期間寫入；失敗時結構維持全零，名稱為空。
+    let _ = unsafe { GetDynamicTimeZoneInformation(&raw mut zone) };
+    let name = zone.TimeZoneKeyName;
+    let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    String::from_utf16(name.get(..len)?)
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 /// 往後找時差變動的範圍。
@@ -124,6 +139,13 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
         assert_eq!(offset_at(now), Some(utc_offset_minutes()));
+    }
+
+    /// 名稱是登錄檔的機碼名稱（英文），不是翻譯過的顯示名稱。
+    #[test]
+    fn the_zone_has_a_language_neutral_name() {
+        let name = zone_name().expect("時區名稱");
+        assert!(name.is_ascii(), "{name}");
     }
 
     #[test]

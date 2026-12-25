@@ -974,6 +974,7 @@ pub(super) fn render_pomodoro_finished_preview(
             font_family: None,
             tile_images: None,
             photos: None,
+            cover: None,
             card_hover: 0.0,
         };
         let backdrop = palette.map_or(wallpaper, |_| None);

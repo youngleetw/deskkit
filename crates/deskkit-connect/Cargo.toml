@@ -17,3 +17,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tracing.workspace = true
 windows.workspace = true
+
+[dev-dependencies]
+# 測試當下產生金鑰並簽署假的社群清單
+ed25519-dalek.workspace = true

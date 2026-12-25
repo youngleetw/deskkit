@@ -167,6 +167,7 @@ pub const MODE_SPLITS: &[ModeSplit] = &[ModeSplit {
         "notes_raw",
         "todo_state",
         "todo_account_state",
+        crate::todo_wire::EDITS_KEY,
     ],
 }];
 
@@ -1353,7 +1354,15 @@ mod tests {
             assert_eq!(variant.package_id, package_id, "{legacy_id}");
         }
         // 除了這幾個沒有舊套件的新模式，每個模式恰好有一個來源
-        let new_modes = ["alarm", "timer", "stopwatch", "album"];
+        let new_modes = [
+            "alarm",
+            "timer",
+            "stopwatch",
+            "album",
+            "home",
+            "sticky",
+            "controls",
+        ];
         let modes: BTreeSet<&str> = LEGACY_MIGRATION_MAP.iter().map(|l| l.mode).collect();
         assert_eq!(modes.len(), expected.len());
         assert!(new_modes.iter().all(|mode| !modes.contains(mode)));
@@ -1557,6 +1566,7 @@ mod tests {
             notifications: None,
             config: Vec::new(),
             actions: Vec::new(),
+            preview: std::collections::BTreeMap::new(),
         }
     }
 

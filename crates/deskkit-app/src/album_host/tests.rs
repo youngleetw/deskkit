@@ -794,6 +794,7 @@ fn measure() {
             font_family: None,
             tile_images: None,
             photos: stage.player.photos(stage.now.at),
+            cover: None,
             card_hover: 0.0,
         };
         offscreen

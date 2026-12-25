@@ -5,8 +5,8 @@ use serde_json::Value;
 use super::{Call, Fault, Link, Service, unreadable};
 use crate::ai_login::{
     CODEX_DISCOVERY_URL, CODEX_ISSUER, CODEX_TOKEN_URL, CODEX_USAGE_HOST, CODEX_USAGE_PATH,
-    CodexCredential, UsageSnapshot, codex_credential, jwt_account_id, parse_wham_usage,
-    split_https_url, token_set_from_value,
+    CODEX_USAGE_SCOPE, CodexCredential, LOGIN_NO_USAGE_SCOPE, UsageSnapshot, codex_credential,
+    jwt_account_id, parse_wham_usage, split_https_url, token_set_from_value,
 };
 
 pub(in crate::ai_login) const HOSTS: &[&str] = &["auth.openai.com", CODEX_USAGE_HOST];
@@ -126,5 +126,13 @@ pub(in crate::ai_login) fn exchange(
     let parsed = token(link, &fields).map_err(Fault::text)?;
     // 發行者以 discovery 公布的為準；取不到時用官方文件寫明的值
     let issuer = discovery_value(link, "issuer").unwrap_or_else(|| CODEX_ISSUER.to_string());
-    codex_credential(&parsed, &issuer, client_id, nonce, previous)
+    let credential = codex_credential(&parsed, &issuer, client_id, nonce, previous)?;
+    // 官方文件要求先看實際同意的範圍：只同意登入時讀不到用量，不留下沒有用的登入
+    if !credential.scopes.iter().any(|s| s == CODEX_USAGE_SCOPE) {
+        if previous.is_none() {
+            Codex.withdraw(link, &credential);
+        }
+        return Err(LOGIN_NO_USAGE_SCOPE.to_string());
+    }
+    Ok(credential)
 }

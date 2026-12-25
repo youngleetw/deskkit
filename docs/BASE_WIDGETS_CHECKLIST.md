@@ -7,9 +7,9 @@
 
 ---
 
-## 目前的 13 個官方小工具
+## 目前的 15 個官方小工具
 
-官方小工具先由 22 個合併為 10 個，再加上鬧鐘、計時與相簿共 13 個，原始碼在 `widgets/`。多數套件以設定 `mode` 切換顯示內容；舊套件的原始碼已移除，
+官方小工具先由 22 個合併為 10 個，再加上鬧鐘、計時、相簿、便條紙與快速控制共 15 個，原始碼在 `widgets/`。多數套件以設定 `mode` 切換顯示內容；舊套件的原始碼已移除，
 使用者的設定與資料在啟動時自動換到新套件（對照表：`crates/deskkit-common/src/family/migration.rs`）。
 下方以 `BW-*` 編號的規格沿用合併前的套件 ID，仍是各顯示內容要做到的事；尺寸以這張表為準。
 
@@ -22,6 +22,8 @@
 | **鬧鐘** | `com.deskkit.alarm` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | 新增 | `[ ]` 尚未實測 |
 | **待辦** | `com.deskkit.focus` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-08` notes-todo | `[ ]` 尚未實測 |
 | **計時** | `com.deskkit.timer` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 倒數計時 `timer`<br>碼錶 `stopwatch`<br>番茄鐘 `pomodoro` | `BW-09` pomodoro（番茄鐘由 `com.deskkit.focus` 搬來） | `[ ]` 尚未實測 |
+| **便條紙** | `com.deskkit.sticky` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | 新增：四種顏色，一張卡片最多八則；文字只存在卡片自己的資料 | `[ ]` 尚未實測 |
+| **快速控制** | `com.deskkit.controls` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | 新增：Wi-Fi、藍牙、深色模式、HDR、亮度與音量 | `[ ]` 尚未實測 |
 | **媒體與音效** | `com.deskkit.media` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 正在播放 `now-playing`<br>音量 `volume-mixer` | `BW-06` media-player<br>`BW-13`／`BW-14` quick-actions | `[ ]` 尚未實測 |
 | **天氣預報** | `com.deskkit.weather` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-07`（ID 不變） | `[ ]` 尚未實測 |
 | **相簿** | `com.deskkit.album` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-12` photos | `[ ]` 尚未實測 |
@@ -29,6 +31,7 @@
 | **AI 使用量** | `com.deskkit.ai-usage` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | ID 不變 | `[ ]` 尚未實測 |
 | **啟動器** | `com.deskkit.launcher` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | `BW-10`（ID 不變） | `[ ]` 尚未實測 |
 | **相簿** | `com.deskkit.album` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | — | 新增：輪流顯示資料夾裡的照片，只讀取、不複製；小工具拿不到路徑與檔名 | `[ ]` 尚未實測 |
+| **家庭**（實驗） | `com.deskkit.home` | `1×2`, `2×1`, `2×2`, `4×2`, `2×4`, `4×4`, `6×4` | 樣式：裝置總覽、單一裝置、場景 | 新增：開關與調整家裡的裝置、執行場景；小工具拿不到位址與金鑰。只以示意資料與離屏圖檢查 | `[ ]` 尚未實測 |
 
 「尚未實測」：已通過單元測試與沙盒載入檢查，還沒有在真實桌面上逐項操作；行事曆、待辦與 AI 使用量也沒有以真實帳號登入驗證。
 
@@ -118,6 +121,8 @@
   - 預設詢問：Logitech HID++（接收器、直接連接與部分耳機）、Razer 滑鼠鍵盤、SteelSeries、Corsair、ASUS、HyperX 的部分型號、ASTRO、Audeze Maxwell、Jabra、EPOS H3PRO、Flydigi（Apex 5／6、Vader 5 Pro）、NVIDIA SHIELD、MCHOSE V9／X9、FIFINE、MOONDROP，以及格式有公開資料佐證的代工方案滑鼠與鍵盤（`crates/deskkit-battery/src/odm`）。
   - 只接收、不送出查詢：DualSense／DualShock 4、INZONE、PULSE 3D、Nintendo、8BitDo 手把、SInput、Steam Controller、Luna、AULA G9、雷柏 VT／V30 系列滑鼠（第一代的 `BB` 與第二代的 `07` 報告）與 V700DIY、aesco A83 Air、Razer BlackShark V2 Pro（PlayStation），以及 AirPods／Beats 的藍牙廣播（左右耳與充電盒，只在同型號已連接到這台電腦時）。
   - 預設關閉（「嘗試讀取未實測的裝置」；在「電力與裝置」的設定頁，適用於所有裝置電量小工具，切換後立即生效；`layout.json` 的 `try_unverified_batteries`，沒有寫明 `true` 就是關閉）：只在單一專案觀察到或規格標為未測試的查詢，例如 GameSir、HECATE、EDIFIER、XIBERIA、Lenovo VoIP、Turtle Beach Stealth 600 Gen 3、較舊的 Flydigi（04B4:2412）、Keychron Nape Pro、雷柏 MT760／MT760 NL／VT7 ULTRA NL、VT3SE 系列、V500 Pro 鍵盤，與只有型號清單的雷柏機種。
+  - 沒有讀到的裝置（只以模擬的介面測試，尚未實機驗證）：認得的產品與原因列在設定頁（`Engine::unread`、`Buds::unread`），等著開啟讀取的數量以 `devices_waiting` 傳給卡片，只在沒有任何裝置可顯示時才說。關閉開關時不列舉序列埠，所以 ATK N9 不會列為「可以開啟讀取」。「列出偵測到的裝置」按下時才另外讀取產品名稱（USB 字串，不送出報告），藍牙裝置的名稱不列。
+  - 實機確認過的產品記在 `deskkit_battery::registry::VERIFIED`（產品 ID、名稱、日期、來源），加了一行就預設讀取；目前是空的。雷柏 VT9 Pro 只聽不問，本來就預設讀取，不需要這一行。
   - 藍牙耳機與喇叭（`crates/deskkit-battery/src/buds`，全部未在實機驗證）：
     - 預設開啟，只接收：Windows 自己的藍牙電量（0 視為未知；耳機斷線後不再顯示留下的舊數值）、Fast Pair 廣播（發送位址必須就是已連接的那部裝置，因此很少收得到；數值最多保留 5 分鐘）。
     - 預設關閉（同一個「嘗試讀取未實測的裝置」開關）：任何由 DeskKit 開啟的連線。先收聽 Fast Pair 訊息流（不送出任何東西）；它沒有電量時才用廠商的服務：Samsung Galaxy Buds、Nothing／CMF、Sony、Soundcore、華為／榮耀、Moto Buds。EMBERTON II 與 JBL（Charge 6、Flip 7、Live 770NC）的電量在低功耗藍牙那一側，只在 Windows 已顯示該側連上時才讀，因此多半不會有數值。
@@ -150,7 +155,7 @@
 - `BW-08` **快速便條 / 待辦清單**：`2×2` / `4×2` / `4×4`，桌面直接打勾完成；新增/編輯文字時彈出**Windows 標準控制項迷你輸入視窗**（完整支援中文輸入法、選取與螢幕閱讀器，送出即關閉）。
   - **Wave 7 對話框重新設計**：輸入對話框改以自繪（owner-draw）方式實作，配色與小工具主題同步（淺色／深色玻璃表面、`Segoe UI` + ClearType 文字）、圓角面板與強調色按鈕（Hover／Pressed 態），取代舊版樸素系統樣式。
   - **Wave 7 雲端同步**：
-    - **外部待辦（`crates/deskkit-connect/src/todo.rs` + `todo/todo_caldav.rs`）**：宿主背景執行緒同步 **Google 工作**、**Microsoft To Do**（授權碼 + PKCE、系統預設瀏覽器 OAuth，與行事曆共用 `calendar/oauth.rs` 的回路埠與 DPAPI 權杖保存）與 **iCloud 提醒事項**（CalDAV，Apple ID + 應用程式密碼 Basic auth）；同步結果以 `todo_state`／`todo_account_state` 回寫小工具設定（30 秒節流）。
+    - **外部待辦（`crates/deskkit-connect/src/todo.rs` + `todo/todo_caldav.rs`）**：宿主背景執行緒同步 **Google 工作**、**Microsoft To Do**（授權碼 + PKCE、系統預設瀏覽器 OAuth，與行事曆共用 `calendar/oauth.rs` 的回路埠與 DPAPI 權杖保存）與 **iCloud 提醒事項**（CalDAV，Apple ID + 應用程式密碼 Basic auth）；同步結果以 `todo_state`／`todo_account_state` 回寫小工具設定（30 秒節流）。Google 與 Microsoft 項目可修改文字與到期日：待存的修改以 DPAPI 加密保存（`todo/outbox.rs`），送出前先讀取比對，只以 `PATCH` 送改過的欄位（`todo/write_back.rs`），狀態以 `todo_edits_state` 回報（只在記憶體，不寫入設定檔）。
     - **小工具端**：雲端項目接在本機項目之後顯示（本機項目仍持久化於 `notes_raw`，雲端項目不寫入）；勾選雲端項目本地樂觀更新並回寫完成狀態；卡片顯示「雲端同步：<帳號>」狀態列、同步訊息與失敗提示；提供立即同步與各帳號連結／中斷動作。
     - 登入一律在預設瀏覽器完成，設定頁沒有任何帳號、密碼或用戶端 ID 的輸入欄；用戶端由編譯時的環境變數提供（見 `docs/RELEASING.md`），沒有提供的版本不顯示該服務。iCloud 沒有瀏覽器登入，不能再新增；已連結的照常同步並可中斷連結。**僅有單元測試，尚未以真實帳號實機驗證。**
 - `BW-09` **番茄鐘 / 倒數計時器（審核新增）**：`2×2` / `4×2`，直接驗證 `request-wakeup`、`Button` 互動（開始/暫停/重置）與 Toast 通知（需 Package Identity）。

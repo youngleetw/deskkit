@@ -1,0 +1,99 @@
+name: 檢查
+
+# PR 的程式碼是陌生人寫的，會在這裡建置與執行：
+# - 用 pull_request（不是 pull_request_target），fork 來的 PR 拿不到任何密鑰，權限唯讀。
+# - 不在指令裡直接展開 ${{ … }}：值一律先放進 env，才不會被當成指令的一部分。
+# - 用到的 action 都釘住提交雜湊。
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # 與 toolchain.toml 相同（tests/ 會核對）；同時讓專案裡的 rust-toolchain 檔失效
+  RUSTUP_TOOLCHAIN: "1.100.1"
+
+jobs:
+  scope:
+    name: 範圍
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      widgets: ${{ steps.check.outputs.widgets }}
+    steps:
+      # 取出的是 main，檢查用的程式不受 PR 影響；PR 的內容只當成資料讀
+      - name: 取出 main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 檢查誰改了什麼
+        id: check
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --quiet origin "refs/pull/${PR_NUMBER}/head"
+          python3 tools/check_pr.py --base "$BASE_SHA" --head "$HEAD_SHA" --author "$PR_AUTHOR"
+
+  tools:
+    name: 倉庫工具的測試
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: 取出 PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 測試
+        shell: bash
+        run: python3 -m unittest discover -s tests -v
+
+  widget:
+    name: 小工具
+    needs: scope
+    if: needs.scope.outputs.widgets != '[]'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJSON(needs.scope.outputs.widgets) }}
+    env:
+      WIDGET_ID: ${{ matrix.id }}
+    steps:
+      - name: 取出 PR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 安裝工具
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-wasip2
+          python tools/install_deskkit.py --out "$RUNNER_TEMP/deskkit"
+      - name: wgt check
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/deskkit/wgt.exe" check "widgets/$WIDGET_ID" --store --out "$RUNNER_TEMP/out"
+      - name: 附上預覽圖
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-${{ matrix.id }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 14

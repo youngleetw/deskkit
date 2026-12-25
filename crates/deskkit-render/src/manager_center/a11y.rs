@@ -319,7 +319,6 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::UpdateAction => "update".to_string(),
         HitId::UpdateLink(idx) => format!("update:link:{idx}"),
         HitId::ToggleAutoUpdate => "update:auto".to_string(),
-        HitId::BtnRestoreBundled => "restore-bundled".to_string(),
         HitId::BtnExportDiagnostics => "export".to_string(),
         HitId::WidgetShow(w) => format!("w{w}:show"),
         HitId::WidgetDuplicate(w) => format!("w{w}:duplicate"),
@@ -339,7 +338,9 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::InlineEditCancel => "inline:cancel".to_string(),
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::Account(w, hit) => super::accounts::hit_key(*w, hit),
+        HitId::Home(w, hit) => super::home_ui::hit_key(*w, hit),
         HitId::List(w, key, hit) => super::list_field::hit_key(*w, key, hit),
+        HitId::Device(w, hit) => format!("w{w}:device:{}", hit.key()),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
         HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
@@ -368,6 +369,11 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ShelfAdd(w, look, size) => shelf_card_key(*w, "add", look, *size),
         HitId::ShelfFold(w, mode) => format!("g{w}:fold:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfFoldAll => "shelf:fold-all".to_string(),
+        HitId::ShelfInstall(w) => format!("g{w}:install"),
+        HitId::CommunityConnect => "community:connect".to_string(),
+        HitId::CommunityRetry => "community:retry".to_string(),
+        HitId::CommunityLink(w, i) => format!("g{w}:link:{i}"),
+        HitId::ToggleCommunityCheck => "community:check".to_string(),
         HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
@@ -450,6 +456,7 @@ fn scene_sheet_key(choice: ManagerImportChoice) -> String {
 fn describe_account_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let (name, help, menu) = match hit {
         HitId::Account(w, account) => super::accounts::describe(ui, *w, account)?,
+        HitId::Home(_, home) => super::home_ui::describe(ui, home)?,
         HitId::List(w, key, part) => super::list_field::describe(ui, *w, key, part)?,
         _ => return None,
     };
@@ -586,12 +593,17 @@ fn gallery_block(w: usize, mode: Option<&str>, name: &str) -> Container {
     }
 }
 
-/// 樣子的朗讀名稱：「時鐘，指針」；沒有樣式可選時只有內容名稱。
-fn look_name(ui: &ManagerUiState, w: usize, look: &WidgetLook) -> Option<(String, String)> {
+/// 樣子的朗讀名稱：「時鐘，指針」；這個尺寸只有一種樣子時只有內容名稱。
+fn look_name(
+    ui: &ManagerUiState,
+    w: usize,
+    look: &WidgetLook,
+    size: WidgetSize,
+) -> Option<(String, String)> {
     let entry = ui.widgets.get(w)?;
     let mode = look.mode.as_deref();
     let content = super::instances::content_name(&entry.manifest, mode);
-    let style = gallery::shelf_looks(&entry.manifest, mode, None)
+    let style = gallery::shelf_looks(&entry.manifest, mode, Some(size))
         .into_iter()
         .find(|(known, _)| known == look)
         .map(|(_, name)| name)
@@ -603,10 +615,57 @@ fn look_name(ui: &ManagerUiState, w: usize, look: &WidgetLook) -> Option<(String
     Some((content, full))
 }
 
+/// 展示架一列朗讀的名稱：來源、狀態與樣式數。
+fn row_name(ui: &ManagerUiState, w: usize, name: &str, count: usize) -> String {
+    if let Some(widget) = ui.community_widget(w) {
+        return super::community::describe_row(name, &widget, count);
+    }
+    let package = ui.entry(w).map(|entry| &entry.manifest.widget.id);
+    match ui.more(w).map(|more| more.removed) {
+        Some(true) => format!("{name}，解除安裝過，{count} 種樣式"),
+        Some(false) => format!("{name}，新，{count} 種樣式"),
+        None if package.is_some_and(|id| ui.community.installed.contains(id)) => {
+            format!("{name}，社群小工具，{count} 種樣式")
+        }
+        None => format!("{name}，{count} 種樣式"),
+    }
+}
+
+/// 社群區塊的按鈕與連結；其他控制項為 `None`。
+fn describe_community(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    Some(match hit {
+        HitId::ShelfInstall(w) => {
+            let state = &ui.community_widget(*w)?.state;
+            let widget = &ui.entry(*w)?.manifest.widget;
+            let (name, help) = super::community::describe_button(&widget.name, state);
+            Description {
+                container: Some(gallery_block(*w, None, &widget.name)),
+                focus_group: Some("shelf:installs".to_string()),
+                ..Description::button(name, help)
+            }
+        }
+        HitId::CommunityConnect => {
+            let card = ui.community.card.as_ref()?;
+            Description::button(card.button.clone(), card.title.clone())
+        }
+        HitId::CommunityRetry => Description::button("重試", "重新取得社群清單"),
+        HitId::CommunityLink(w, i) => {
+            let name = &ui.entry(*w)?.manifest.widget.name;
+            let widget = ui.community_widget(*w)?;
+            let fact = widget.facts.get(*i)?;
+            Description {
+                container: Some(gallery_block(*w, None, name)),
+                ..Description::button(format!("{}：{}", fact.label, fact.value), "以瀏覽器開啟")
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// 展示架的列、卡片、「加入」與尺寸選擇。
 fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let card = |w: usize, look: &WidgetLook, size: WidgetSize| {
-        let (content, full) = look_name(ui, w, look)?;
+        let (content, full) = look_name(ui, w, look, size)?;
         let placed = gallery_paint::placed_sizes(ui, w, size, look);
         let help = match placed.iter().filter(|s| **s == size).count() {
             0 => String::new(),
@@ -615,8 +674,19 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
         Some((gallery_block(w, look.mode.as_deref(), &content), full, help))
     };
     let d = match hit {
+        HitId::ShelfInstall(w) => {
+            let widget = &ui.entry(*w)?.manifest.widget;
+            Description {
+                container: Some(gallery_block(*w, None, &widget.name)),
+                focus_group: Some("shelf:installs".to_string()),
+                ..Description::button(
+                    format!("安裝 {}", widget.name),
+                    "放進小工具庫，不會自己出現在桌面上",
+                )
+            }
+        }
         HitId::ShelfFold(w, mode) => {
-            let entry = ui.widgets.get(*w)?;
+            let entry = ui.entry(*w)?;
             let id = gallery::ContentId {
                 package: entry.manifest.widget.id.clone(),
                 mode: mode.clone(),
@@ -627,7 +697,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 container: Some(gallery_block(*w, mode.as_deref(), &name)),
                 focus_group: Some("shelf:contents".to_string()),
                 ..Description::disclosure(
-                    format!("{name}，{count} 種樣式"),
+                    row_name(ui, *w, &name, count),
                     gallery::content_caption(&entry.manifest, mode.as_deref()),
                     gallery_paint::is_unfolded(ui, &id),
                 )
@@ -694,7 +764,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
 
 /// 小工具庫的控制項：展示架與搜尋欄。
 fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
-    if let Some(d) = describe_shelf(ui, hit) {
+    if let Some(d) = describe_community(ui, hit).or_else(|| describe_shelf(ui, hit)) {
         return Some(d);
     }
     let d = match hit {
@@ -943,6 +1013,13 @@ fn describe_system_toggle(ui: &ManagerUiState, hit: &HitId) -> Option<Descriptio
         };
         return Some(Description::toggle(*title, *caption, on));
     }
+    if hit == &HitId::ToggleCommunityCheck {
+        return Some(Description::toggle(
+            deskkit_common::ui_copy::STORE_AUTO_CHECK_LABEL,
+            deskkit_common::ui_copy::STORE_AUTO_CHECK_CAPTION,
+            ui.community.auto_check,
+        ));
+    }
     if hit == &HitId::ToggleAutoUpdate {
         return Some(Description::toggle(
             deskkit_common::ui_copy::UPDATE_AUTO_CHECK_LABEL,
@@ -999,10 +1076,6 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 .get(*idx)
                 .map_or_else(String::new, |(label, _)| label.clone()),
             ui.update.title.as_str(),
-        ),
-        HitId::BtnRestoreBundled => Description::button(
-            format!("還原內建小工具（{}）", ui.removed_bundled_count),
-            "",
         ),
         HitId::BtnExportDiagnostics => Description::button(
             format!("診斷包：{}", busy.map_or("匯出…", |_| "處理中…")),
@@ -1231,6 +1304,10 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 format!("{row}：{button}")
             };
             Description::button(name, "")
+        }
+        HitId::Device(w, hit) => {
+            let (name, help) = super::device_notes::describe(ui, *w, *hit);
+            Description::button(name, help)
         }
         HitId::WidgetUninstall(w) => {
             let name = widget_name(ui, *w);
@@ -1704,6 +1781,24 @@ fn tree_row(
     row: &SidebarRow,
 ) -> Option<(HitId, String, String, Option<bool>)> {
     match row {
+        SidebarRow::Category(id) if id == super::ia::SHELF_MORE => {
+            let name = super::ia::SHELF_MORE_NAME;
+            let official = ui.available.len();
+            let mut name = match official {
+                0 => name.to_string(),
+                n => format!("{name}，{n} 個可以安裝"),
+            };
+            if ui.more_count() > official {
+                name = format!("{name}，{} 個有更新", ui.more_count() - official);
+            }
+            let help = if ui.community.enabled {
+                "列出還沒安裝的官方小工具與社群小工具"
+            } else {
+                "列出還沒安裝的官方小工具"
+            };
+            let help = help.to_string();
+            Some((HitId::ShelfCategory(id.clone()), name, help, None))
+        }
         SidebarRow::Category(id) => {
             let category = categories.iter().find(|c| c.id == *id)?;
             let open = gallery_paint::category_has_contents(ui, id)
@@ -2162,6 +2257,9 @@ pub fn scroll_delta_into_view(rect: FocusRect, viewport: FocusRect, margin: f32)
 /// 同意面板開頭的說明（版本、作者、來源與警告）；畫面與螢幕閱讀器共用。
 pub fn consent_detail_lines(view: &ManagerConsentView) -> Vec<String> {
     let summary = &view.summary;
+    if let Some(widget) = &view.community {
+        return super::community::consent_lines(summary, widget).into();
+    }
     let mut lines = vec![
         summary
             .replace_line()
@@ -2928,7 +3026,8 @@ default = ""
                 category_id: "life".to_string(),
                 font_override: None,
             }],
-            removed_bundled_count: 0,
+            available: Vec::new(),
+            community: crate::ManagerCommunity::default(),
             autostart: AutostartView {
                 enabled: true,
                 caption: String::new(),
@@ -3355,6 +3454,7 @@ default = ""
         let view = ManagerConsentView {
             summary,
             source_dir: r"C:\pkg".to_string(),
+            community: None,
         };
         let sheet = FocusRect::new(170.0, 100.0, 650.0, 480.0);
         ui.info_zones = consent_info_zones(&view, sheet, &[42.0], 250.0, 42.0, 0.0);

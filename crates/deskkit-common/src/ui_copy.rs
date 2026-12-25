@@ -115,6 +115,8 @@ pub const MANAGER_STACK_UNAVAILABLE: &str = "目前無法顯示";
 pub const MANAGER_STACK_REASON_LOAD_FAILED: &str = "載入失敗";
 /// 無法顯示的原因：安全模式暫停中。
 pub const MANAGER_STACK_REASON_PAUSED: &str = "安全模式暫停中";
+/// 無法顯示的原因：這個版本被社群倉庫停用。
+pub const MANAGER_STACK_REASON_DISABLED: &str = "倉庫已停用";
 /// 無法顯示的原因：套件已不在電腦上。
 pub const MANAGER_STACK_REASON_MISSING: &str = "套件已移除";
 
@@ -340,6 +342,10 @@ pub const LAUNCHER_FOLDER_LABEL: &str = "選擇資料夾…";
 pub const LAUNCHER_CHECKING: &str = "正在檢查…";
 /// 啟動器：檔案選擇器的標題。
 pub const LAUNCHER_PICK_TITLE: &str = "選擇要加入啟動器的 App、捷徑或檔案";
+/// 啟動器：選擇海報圖片的視窗標題。
+pub const LAUNCHER_PICK_POSTER_TITLE: &str = "選擇海報圖片";
+/// 選擇海報圖片時的檔案類型。
+pub const LAUNCHER_PICK_POSTER_FILTER: &str = "圖片";
 /// 啟動器：資料夾選擇器的標題。
 pub const LAUNCHER_PICK_FOLDER_TITLE: &str = "選擇資料夾";
 /// 啟動器：檔案選擇器的「App 與捷徑」篩選。
@@ -612,6 +618,11 @@ pub const UPDATE_AUTO_CHECK_LABEL: &str = "自動檢查更新";
 /// 「自動檢查更新」開關的說明。
 pub const UPDATE_AUTO_CHECK_CAPTION: &str =
     "每天最多檢查一次，有新版本時在系統匣通知一次；不會自動安裝";
+/// 裝了社群小工具時的每日檢查開關。
+pub const STORE_AUTO_CHECK_LABEL: &str = "自動檢查社群小工具";
+/// 「自動檢查社群小工具」開關的說明。
+pub const STORE_AUTO_CHECK_CAPTION: &str =
+    "裝了社群小工具時每天檢查一次更新與停用通知；不會自動安裝";
 /// 自動檢查找到新版本時的系統匣通知標題。
 pub const UPDATE_NOTIFY_TITLE: &str = "DeskKit 有新版本";
 /// 自動檢查找到新版本時的系統匣通知內文（`{version}` 為新版本）。
@@ -656,6 +667,23 @@ pub const PACKAGE_FILE_MISSING: &str =
 /// `.dkwidget` 錯誤：找不到檔案（`{path}`）
 pub const PACKAGE_FILE_NOT_FOUND: &str =
     "找不到 .dkwidget 套件檔：{path}。請確認檔案仍在原處後再試。";
+
+// ── 社群小工具 ──
+
+/// 安裝失敗：連不上。
+pub const STORE_FAIL_OFFLINE: &str = "無法連線，沒有安裝。";
+/// 安裝失敗：大小或雜湊與清單不同。
+pub const STORE_FAIL_MISMATCH: &str = "下載的內容與清單不符，沒有安裝。";
+/// 安裝失敗：伺服器錯誤。
+pub const STORE_FAIL_SERVER: &str = "GitHub 暫時無法提供檔案，沒有安裝。";
+/// 安裝失敗：磁碟。
+pub const STORE_FAIL_DISK: &str = "無法寫入磁碟，沒有安裝。請確認磁碟空間。";
+/// 安裝失敗：背景工作無法開始或中止。
+pub const STORE_FAIL_BUSY: &str = "系統資源不足，沒有安裝。請稍後再試。";
+/// 安裝失敗：這個版本在同意之後被撤銷。
+pub const STORE_FAIL_REVOKED: &str = "倉庫已停用這個版本，沒有安裝。";
+/// 撤銷沒有寫原因時的說明。
+pub const STORE_REVOKED_NO_REASON: &str = "沒有說明原因";
 
 // ── 小對話框與卡片右鍵選單 ──
 

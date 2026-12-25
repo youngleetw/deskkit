@@ -80,6 +80,40 @@ pub fn is_reserved_widget_id(widget_id: &str) -> bool {
         || lower.starts_with(RESERVED_WIDGET_ID_PREFIX)
 }
 
+/// 隨主程式發行、但預設不安裝的官方小工具：使用者在「更多小工具」按「安裝」後才算已安裝。
+///
+/// 檔案一直都在，所以離線也能安裝，也一定與主程式同版。
+pub const OPT_IN_BUNDLED_IDS: &[&str] = &["com.deskkit.home"];
+
+/// 內建小工具是否預設不安裝。
+#[must_use]
+pub fn is_opt_in_bundled(widget_id: &str) -> bool {
+    OPT_IN_BUNDLED_IDS.contains(&widget_id)
+}
+
+/// 內建小工具的安裝狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundledState {
+    /// 已安裝
+    Installed,
+    /// 使用者移除過
+    Removed,
+    /// 預設不安裝，使用者還沒裝過
+    New,
+}
+
+/// 內建小工具的安裝狀態，只由版面檔的兩張清單決定。`removed` 永遠優先：更新不會把移除過的裝回來。
+#[must_use]
+pub fn bundled_state(widget_id: &str, removed: &[String], added: &[String]) -> BundledState {
+    if removed.iter().any(|id| id == widget_id) {
+        BundledState::Removed
+    } else if is_opt_in_bundled(widget_id) && !added.iter().any(|id| id == widget_id) {
+        BundledState::New
+    } else {
+        BundledState::Installed
+    }
+}
+
 /// 使用者在同意視窗看到（並同意）的來源套件內容指紋；安裝時重新計算並比對，不符即拒絕。
 ///
 /// 欄位為 `None` 時不檢查該檔案（例如直接在命令列執行 `wgt install`，看到的就是當下的內容）。
@@ -328,6 +362,8 @@ pub enum PackageError {
 #[derive(Debug, Clone, Default)]
 pub struct PackageRegistry {
     packages: BTreeMap<String, InstalledWidgetPackage>,
+    /// 隨主程式提供、目前沒有安裝的內建套件，以及使用者是否移除過
+    available: BTreeMap<String, (InstalledWidgetPackage, BundledState)>,
     rejected: Vec<RejectedPackage>,
 }
 
@@ -415,7 +451,11 @@ impl PackageRegistry {
         rejected
             .retain(|r| !(superseded.contains(&r.widget_id.as_str()) && bundled(&r.package_dir)));
 
-        Self { packages, rejected }
+        Self {
+            packages,
+            available: BTreeMap::new(),
+            rejected,
+        }
     }
 
     /// 探索時因與目前宿主不相容而略過的套件（供記錄與顯示原因）。
@@ -424,22 +464,30 @@ impl PackageRegistry {
         &self.rejected
     }
 
-    /// 探索套件，並略過使用者已移除的**內建**套件（`removed_bundled`）。
+    /// 探索套件，並略過沒有安裝的**內建**套件（見 [`bundled_state`]；`removed` 為使用者移除過的、
+    /// `added` 為使用者裝過的選用小工具）。它們改列在 [`Self::available`]。
     ///
-    /// 內建套件的檔案隨主程式發行，無法也不應從安裝目錄刪除；「移除」改以隱藏清單實作。
+    /// 內建套件的檔案隨主程式發行，無法也不應從安裝目錄刪除；「移除」只是記入清單。
     /// 過濾在挑選版本之前進行：同一 ID 若另有使用者自行安裝的套件，仍會正常出現。
     #[must_use]
-    pub fn discover_excluding_bundled(
+    pub fn discover_installed(
         search_dirs: &[(PathBuf, PackageSource)],
-        removed_bundled: &[String],
+        removed: &[String],
+        added: &[String],
     ) -> Self {
         let mut registry = Self::discover(search_dirs);
-        if removed_bundled.is_empty() {
+        let mut hidden = BTreeMap::new();
+        for (id, pkg) in std::mem::take(&mut registry.packages) {
+            let state = bundled_state(&id, removed, added);
+            if pkg.source != PackageSource::Bundled || state == BundledState::Installed {
+                registry.packages.insert(id, pkg);
+            } else {
+                hidden.insert(id, (pkg, state));
+            }
+        }
+        if hidden.is_empty() {
             return registry;
         }
-        registry.packages.retain(|id, pkg| {
-            pkg.source != PackageSource::Bundled || !removed_bundled.iter().any(|r| r == id)
-        });
         // 被隱藏的內建套件若有較舊的使用者安裝版本，改用該版本
         let user_dirs: Vec<(PathBuf, PackageSource)> = search_dirs
             .iter()
@@ -449,7 +497,22 @@ impl PackageRegistry {
         for (id, pkg) in Self::discover(&user_dirs).packages {
             registry.packages.entry(id).or_insert(pkg);
         }
+        hidden.retain(|id, _| !registry.packages.contains_key(id));
+        registry.available = hidden;
         registry
+    }
+
+    /// 可以安裝的內建套件（依 ID 排序）與它們的狀態。它們不算已安裝：[`Self::get`]、[`Self::all`]
+    /// 都不包含，所以不會有實例、沙盒或遙測。
+    pub fn available(&self) -> impl Iterator<Item = (&InstalledWidgetPackage, BundledState)> {
+        self.available.values().map(|(pkg, state)| (pkg, *state))
+    }
+
+    /// 已安裝或可以安裝的套件（只供「更多小工具」的預覽）。
+    #[must_use]
+    pub fn get_or_available(&self, widget_id: &str) -> Option<&InstalledWidgetPackage> {
+        self.get(widget_id)
+            .or_else(|| self.available.get(widget_id).map(|(pkg, _)| pkg))
     }
 
     /// 依套件 ID 查詢已安裝套件。
@@ -1138,15 +1201,20 @@ default = "true"
             (bundled, PackageSource::Bundled),
         ];
 
-        let all = PackageRegistry::discover_excluding_bundled(&dirs, &[]);
+        let all = PackageRegistry::discover_installed(&dirs, &[], &[]);
         assert_eq!(all.len(), 3);
+        assert_eq!(all.available().count(), 0);
         assert_eq!(
             all.get("com.example.a").map(|p| p.source),
             Some(PackageSource::Bundled)
         );
 
         let removed = vec!["com.example.a".to_string(), "com.example.b".to_string()];
-        let reg = PackageRegistry::discover_excluding_bundled(&dirs, &removed);
+        let reg = PackageRegistry::discover_installed(&dirs, &removed, &[]);
+        // 可以安裝的只有 b：a 已有使用者安裝的版本
+        let available: Vec<_> = reg.available().map(|(p, s)| (p.id(), s)).collect();
+        assert_eq!(available, [("com.example.b", BundledState::Removed)]);
+        assert!(reg.get_or_available("com.example.b").is_some());
         // 內建 b 被隱藏；a 的內建版被隱藏後改用使用者安裝的 0.2.0；第三方 c 不受影響
         assert!(reg.get("com.example.b").is_none());
         let a = reg.get("com.example.a").expect("user copy of a");
@@ -1154,10 +1222,61 @@ default = "true"
         assert_eq!(a.version(), &Version::new(0, 2, 0));
         assert!(reg.get("com.example.c").is_some());
         // 清單寫了第三方 ID 也不會隱藏使用者安裝的套件
-        let reg =
-            PackageRegistry::discover_excluding_bundled(&dirs, &["com.example.c".to_string()]);
+        let reg = PackageRegistry::discover_installed(&dirs, &["com.example.c".to_string()], &[]);
         assert!(reg.get("com.example.c").is_some());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_two_lists_decide_what_is_installed() {
+        let (clock, home) = (
+            "com.deskkit.time".to_string(),
+            "com.deskkit.home".to_string(),
+        );
+        let none: &[String] = &[];
+        let state = bundled_state;
+        assert_eq!(state(&clock, none, none), BundledState::Installed);
+        assert_eq!(
+            state(&clock, std::slice::from_ref(&clock), none),
+            BundledState::Removed
+        );
+        assert_eq!(state(&home, none, none), BundledState::New);
+        assert_eq!(
+            state(&home, none, std::slice::from_ref(&home)),
+            BundledState::Installed
+        );
+        // 移除過的永遠優先，兩張清單矛盾時也一樣
+        for id in [&clock, &home] {
+            let both = std::slice::from_ref(id);
+            assert_eq!(state(id, both, both), BundledState::Removed);
+            assert_eq!(state(id, both, none), BundledState::Removed);
+        }
+        // 清單裡看不懂的 ID 不影響其他小工具
+        let unknown = ["com.deskkit.future".to_string(), String::new()];
+        assert_eq!(state(&clock, &unknown, &unknown), BundledState::Installed);
+        assert_eq!(state(&home, &unknown, &unknown), BundledState::New);
+    }
+
+    #[test]
+    fn optional_official_widgets_are_available_but_not_installed() {
+        let root = std::env::temp_dir().join("deskkit_pkg_opt_in_test");
+        let _ = fs::remove_dir_all(&root);
+        for id in ["com.deskkit.home", "com.deskkit.time"] {
+            write_sample_package(&root.join(id), id, "0.1.0");
+        }
+        let dirs = [(root.clone(), PackageSource::Bundled)];
+        let home = ["com.deskkit.home".to_string()];
+        let fresh = PackageRegistry::discover_installed(&dirs, &[], &[]);
+        assert!(fresh.get("com.deskkit.home").is_none());
+        assert_eq!(fresh.len(), 1);
+        let available: Vec<_> = fresh.available().map(|(p, s)| (p.id(), s)).collect();
+        assert_eq!(available, [("com.deskkit.home", BundledState::New)]);
+        let added = PackageRegistry::discover_installed(&dirs, &[], &home);
+        assert!(added.get("com.deskkit.home").is_some());
+        assert_eq!(added.available().count(), 0);
+        let removed = PackageRegistry::discover_installed(&dirs, &home, &home);
+        assert!(removed.get("com.deskkit.home").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1470,7 +1589,7 @@ default = "true"
         ];
         for reg in [
             PackageRegistry::discover(&dirs),
-            PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]),
+            PackageRegistry::discover_installed(&dirs, &["com.deskkit.calendar".into()], &[]),
         ] {
             assert!(reg.get("Com.DeskKit.ai-usage").is_none());
             assert!(reg.get("com.deskkit.ai-usage").is_none());
@@ -1489,7 +1608,7 @@ default = "true"
         );
         // 隱藏官方內建版本後，被拒絕的使用者副本也不會補上
         let hidden =
-            PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]);
+            PackageRegistry::discover_installed(&dirs, &["com.deskkit.calendar".into()], &[]);
         assert!(hidden.is_empty());
         let _ = fs::remove_dir_all(&root);
     }

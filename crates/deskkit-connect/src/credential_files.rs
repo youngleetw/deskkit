@@ -90,7 +90,7 @@ pub(crate) fn forget_secret(data_dir: &Path, name: &str) -> Result<(), String> {
 /// 從資料資料夾與每一份整併備份（含 `superseded`）刪除這些憑證檔；一個刪不掉時仍繼續刪其他的。
 fn forget_files(data_dir: &Path, names: &[String]) -> Result<(), String> {
     let mut result = Ok(());
-    let mut forget_in = |base: &Path| {
+    for base in bases(data_dir) {
         for name in names {
             let removed = crate::secret_store::remove(&base.join(SECRETS_DIR).join(name));
             if let Err(err) = removed {
@@ -98,15 +98,37 @@ fn forget_files(data_dir: &Path, names: &[String]) -> Result<(), String> {
                 result = Err(err);
             }
         }
-    };
-    forget_in(data_dir);
-    for backup in folders_in(&data_dir.join("backups")) {
-        forget_in(&backup);
-        for kept in folders_in(&backup.join("superseded")) {
-            forget_in(&kept);
-        }
     }
     result
+}
+
+/// 可能有憑證檔的地方：資料資料夾、每一份整併備份與它的 `superseded`。
+fn bases(data_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut bases = vec![data_dir.to_path_buf()];
+    for backup in folders_in(&data_dir.join("backups")) {
+        let superseded = folders_in(&backup.join("superseded"));
+        bases.push(backup);
+        bases.extend(superseded);
+    }
+    bases
+}
+
+/// 每一個 `secrets` 資料夾解析連結之後都還在資料資料夾裡：解除安裝不可以刪到外面的檔案。
+///
+/// # Errors
+/// 有一個指向別處，或無法確認。
+pub(crate) fn secrets_stay_inside(data_dir: &Path) -> Result<(), String> {
+    let fail = |err: &dyn std::fmt::Display| format!("無法確認登入資料的位置: {err}");
+    let root = fs::canonicalize(data_dir).map_err(|err| fail(&err))?;
+    for base in bases(data_dir) {
+        match fs::canonicalize(base.join(SECRETS_DIR)) {
+            Ok(real) if real.starts_with(&root) => {}
+            Ok(_) => return Err(fail(&"資料夾指向 DeskKit 以外的地方")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(fail(&err)),
+        }
+    }
+    Ok(())
 }
 
 fn folders_in(dir: &Path) -> Vec<std::path::PathBuf> {

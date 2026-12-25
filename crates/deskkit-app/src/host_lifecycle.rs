@@ -138,6 +138,7 @@ pub fn follow_battery_saver(worker: &TelemetryWorker, on: bool) {
         tracing::info!(on, "Windows 省電模式");
     }
     worker.set_power_saver_mode(on);
+    crate::accounts::set_battery_saver(on);
     update_plain_motion(worker);
 }
 

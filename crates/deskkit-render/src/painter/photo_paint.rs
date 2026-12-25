@@ -71,7 +71,7 @@ impl PhotoBitmapCache {
     ///
     /// # Safety
     /// `ctx` 必須是有效的裝置內容。
-    unsafe fn brush(
+    pub(super) unsafe fn brush(
         &mut self,
         ctx: &ID2D1DeviceContext,
         photo: &PhotoImage,
@@ -815,6 +815,7 @@ mod tests {
                         font_family: None,
                         tile_images: None,
                         photos: Some(Arc::new(set)),
+                        cover: None,
                         card_hover: 0.0,
                     };
                     ctx.BeginDraw();

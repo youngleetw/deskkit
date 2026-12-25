@@ -5,13 +5,13 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::PCWSTR;
 
@@ -119,6 +119,19 @@ struct RawResponse {
     location: Option<String>,
     /// 429 與 5xx 的 `Retry-After`
     retry_after: Option<String>,
+    /// 200 的 `ETag`
+    etag: Option<String>,
+}
+
+/// [`download_https_to_writer`] 的結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadReply {
+    /// 狀態碼（非 2xx 時本文仍會寫入，由呼叫端捨棄；304 沒有本文）
+    pub status: u32,
+    /// 寫入的位元組數
+    pub written: u64,
+    /// 200 的 `ETag`（下次以 `If-None-Match` 詢問內容有沒有改變）
+    pub etag: Option<String>,
 }
 
 /// 送出 HTTPS 請求並回傳狀態碼與本文（連線、傳送、接收逾時各 8 秒）。
@@ -186,8 +199,7 @@ fn send_streaming(
     // 轉址變更主機後不沿用 `Authorization`：權杖不應透過跨來源轉址送到不相關的主機。
     let mut stripped: Option<Vec<(&str, &str)>> = None;
     for _ in 0..=MAX_REDIRECTS {
-        deskkit_common::net_guard::check_host_is_public(&host)
-            .map_err(|denied| format!("已拒絕連線：{denied}"))?;
+        check_host(&host).map_err(|denied| format!("已拒絕連線：{denied}"))?;
         if !allow_host(&host) {
             return Err(format!("已拒絕連線：{host} 不在允許的主機清單"));
         }
@@ -238,11 +250,57 @@ fn send_streaming(
     Err("轉址次數過多".to_string())
 }
 
+#[cfg(not(test))]
+fn check_host(host: &str) -> Result<(), deskkit_common::net_guard::OutboundDenied> {
+    deskkit_common::net_guard::check_host_is_public(host).map(|_| ())
+}
+
+/// 測試以本機假伺服器代替時不查詢 DNS（名稱本身的檢查照做）。
+#[cfg(test)]
+fn check_host(host: &str) -> Result<(), deskkit_common::net_guard::OutboundDenied> {
+    if fake_server::port().is_none() {
+        return deskkit_common::net_guard::check_host_is_public(host).map(|_| ());
+    }
+    if deskkit_common::net_guard::is_blocked_host_literal(host) {
+        return Err(deskkit_common::net_guard::OutboundDenied::PrivateAddress);
+    }
+    Ok(())
+}
+
+/// 實際連線的位置：主機、連接埠、是否使用 TLS、Proxy 設定與要另外送出的 `Host`。
+struct Route<'a> {
+    host: &'a str,
+    port: u16,
+    flags: WINHTTP_OPEN_REQUEST_FLAGS,
+    proxy: WINHTTP_ACCESS_TYPE,
+    host_header: Option<&'a str>,
+}
+
+fn route(host: &str) -> Route<'_> {
+    #[cfg(test)]
+    if let Some(port) = fake_server::port() {
+        return Route {
+            host: "127.0.0.1",
+            port,
+            flags: WINHTTP_OPEN_REQUEST_FLAGS(0),
+            proxy: windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NO_PROXY,
+            host_header: Some(host),
+        };
+    }
+    Route {
+        host,
+        port: 443,
+        flags: WINHTTP_FLAG_SECURE,
+        proxy: WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        host_header: None,
+    }
+}
+
 /// 下載被取消時的錯誤訊息。
 pub const DOWNLOAD_CANCELED: &str = "下載已取消";
 
 /// 以完整的 `https://` 網址串流下載到 `out`（每一跳主機都必須通過 `allow_host`，總量不超過
-/// `max_bytes`）。回傳 `(狀態碼, 寫入的位元組數)`；狀態碼非 2xx 時本文仍會寫入，由呼叫端捨棄。
+/// `max_bytes`）。狀態碼非 2xx 時本文仍會寫入，由呼叫端捨棄。
 ///
 /// # Errors
 /// 網址不合法、主機不允許、連線失敗、逾時、超過上限或寫入失敗時回傳錯誤訊息。
@@ -253,7 +311,7 @@ pub fn download_https_to_writer(
     allow_host: &dyn Fn(&str) -> bool,
     out: &mut dyn std::io::Write,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(u32, u64), String> {
+) -> Result<DownloadReply, String> {
     let target = deskkit_common::net_guard::parse_outbound_url(url)
         .map_err(|denied| format!("已拒絕下載網址：{denied}"))?;
     let mut req = HttpRequest::get(&target.host, &target.path_and_query);
@@ -267,7 +325,11 @@ pub fn download_https_to_writer(
         written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         Ok(())
     })?;
-    Ok((last.status, written))
+    Ok(DownloadReply {
+        status: last.status,
+        written,
+        etag: last.etag,
+    })
 }
 
 /// 便利函式：以完整安全 `https://` 網址下載二進位資料（驗證公開位址、逐跳檢查轉址並嚴格限制大小上限）。
@@ -325,6 +387,7 @@ unsafe fn describe(request: *mut c_void, status: u32) -> RawResponse {
     RawResponse {
         status,
         location: header((300..400).contains(&status), WINHTTP_QUERY_LOCATION),
+        etag: header(status == 200, WINHTTP_QUERY_ETAG),
         retry_after: header(status == 429 || status >= 500, WINHTTP_QUERY_RETRY_AFTER),
     }
 }
@@ -343,7 +406,8 @@ fn send_once(
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<RawResponse, String> {
     let agent_w = wide("DeskKit/0.1 (Windows; WinHTTP)");
-    let host_w = wide(host);
+    let route = route(host);
+    let host_w = wide(route.host);
     let verb_w = wide(req.method);
     let path_w = wide(path);
     let body = req.body.unwrap_or(&[]);
@@ -354,15 +418,20 @@ fn send_once(
     unsafe {
         let session = Handle::from_raw(WinHttpOpen(
             PCWSTR(agent_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            route.proxy,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ))
         .ok_or_else(|| "WinHttpOpen 失敗".to_string())?;
         let _ = WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 8_000);
-        let connect = Handle::from_raw(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0))
-            .ok_or_else(|| format!("無法連線到 {host}"))?;
+        let connect = Handle::from_raw(WinHttpConnect(
+            session.0,
+            PCWSTR(host_w.as_ptr()),
+            route.port,
+            0,
+        ))
+        .ok_or_else(|| format!("無法連線到 {host}"))?;
         let request = Handle::from_raw(WinHttpOpenRequest(
             connect.0,
             PCWSTR(verb_w.as_ptr()),
@@ -370,7 +439,7 @@ fn send_once(
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            route.flags,
         ))
         .ok_or_else(|| "WinHttpOpenRequest 失敗".to_string())?;
         // 停用自動轉址：轉址目標必須先經過位址檢查（見 `send`）；設定失敗就不送出
@@ -381,7 +450,8 @@ fn send_once(
         )
         .map_err(|e| format!("無法停用自動轉址: {e}"))?;
 
-        for (name, value) in req.headers {
+        let host_header = route.host_header.map(|host| ("Host", host));
+        for (name, value) in req.headers.iter().copied().chain(host_header) {
             let line: Vec<u16> = format!("{name}: {value}").encode_utf16().collect();
             WinHttpAddRequestHeaders(request.0, &line, WINHTTP_ADDREQ_FLAG_ADD)
                 .map_err(|e| format!("設定標頭失敗: {e}"))?;
@@ -458,6 +528,11 @@ pub fn get_text(host: &str, path: &str, headers: &[(&str, &str)]) -> Result<Stri
         Err(format!("{host} 回應 HTTP {}", resp.status))
     }
 }
+
+/// 測試用的本機假伺服器：這個執行緒之後的請求都以真正的 `WinHTTP` 送到本機（不加密），
+/// 原本要連的主機寫在 `Host`。
+#[cfg(test)]
+pub(crate) mod fake_server;
 
 #[cfg(test)]
 mod tests {

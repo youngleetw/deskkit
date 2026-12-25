@@ -2,6 +2,7 @@
 //!
 //! 關閉秒數時每個整分才喚醒一次；開啟秒數或使用有秒針的風格時每秒更新。
 
+mod dials;
 mod large;
 
 use std::cell::RefCell;
@@ -73,10 +74,18 @@ enum Style {
     AnalogFull,
     AnalogHands,
     Digits,
+    /// 中央數字，外圈刻度走到目前的分
+    DialDigits,
+    /// 方形錶面，四個數字
+    DialSquare,
+    /// 沒有外框的指針
+    DialSimple,
+    BigDigits,
+    WorldDials,
 }
 
 /// 風格與設定值，依輪替順序排列。
-const STYLES: [(&str, Style); 7] = [
+const STYLES: [(&str, Style); 12] = [
     ("classic", Style::Classic),
     ("world_clock", Style::WorldClock),
     ("minimal_giant", Style::MinimalGiant),
@@ -84,6 +93,11 @@ const STYLES: [(&str, Style); 7] = [
     ("analog_full", Style::AnalogFull),
     ("analog_hands", Style::AnalogHands),
     ("digits", Style::Digits),
+    ("dial_digits", Style::DialDigits),
+    ("dial_square", Style::DialSquare),
+    ("dial_simple", Style::DialSimple),
+    ("big_digits", Style::BigDigits),
+    ("world_dials", Style::WorldDials),
 ];
 
 /// 大字下方光學補償空白的字級比例：抵銷數字上方行距造成的視覺重心偏低。
@@ -93,10 +107,13 @@ const OPTICAL_PAD_MIN_HERO_DIP: f32 = 55.0;
 
 /// 時鐘模式的狀態。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // 各自對應一個設定
 pub(crate) struct Clock {
     memory: ConfigMemory,
     use_24h: bool,
     show_seconds: bool,
+    /// 有指針的新錶面畫不畫秒針
+    second_hand: bool,
     show_lunar: bool,
     style: Style,
     /// 使用者排過的城市；`None` 為沒有動過清單
@@ -128,6 +145,7 @@ impl Default for Clock {
             memory: ConfigMemory::default(),
             use_24h: true,
             show_seconds: false,
+            second_hand: true,
             show_lunar: true,
             style: Style::Classic,
             cities: None,
@@ -144,6 +162,7 @@ impl Clock {
             match key {
                 "use_24h" => self.use_24h = is_on(value),
                 "show_seconds" => self.show_seconds = is_on(value),
+                "show_second_hand" => self.second_hand = is_on(value),
                 "cities" => {
                     self.cities = (value != DEFAULT_CITIES).then(|| cities_by_id(value.split(',')));
                 }
@@ -160,8 +179,14 @@ impl Clock {
     }
 
     /// 畫面是否每秒都會變：開啟秒數，或類比風格（秒針恆常顯示、分針隨秒平滑移動）。
+    ///
+    /// 有指針的新錶面看「顯示秒針」；一張卡片有好幾面錶時，同一次更新一起走。
     pub(crate) const fn ticks_every_second(&self) -> bool {
-        self.show_seconds || matches!(self.style, Style::AnalogFull | Style::AnalogHands)
+        match self.style {
+            Style::AnalogFull | Style::AnalogHands => true,
+            Style::DialSquare | Style::DialSimple | Style::WorldDials => self.second_hand,
+            _ => self.show_seconds,
+        }
     }
 
     pub(crate) fn wakeup(&mut self, env: Env) -> bool {
@@ -192,7 +217,28 @@ impl Clock {
         true
     }
 
-    /// 某時區的 `(時間, AM/PM)`；24 小時制時後者為 `None`。
+    /// 12 小時制寫成「下午 1:48」的風格；原有的風格維持 `01:48 PM`。
+    const fn chinese_half(&self) -> bool {
+        matches!(
+            self.style,
+            Style::DialDigits
+                | Style::DialSquare
+                | Style::DialSimple
+                | Style::BigDigits
+                | Style::WorldDials
+        )
+    }
+
+    /// 某時區的時間寫成一段文字，不含秒。
+    fn time_text(&self, now_ms: u64, offset_minutes: i32) -> String {
+        match self.format_time(now_ms, offset_minutes, false) {
+            (time, Some(half)) if self.chinese_half() => format!("{half} {time}"),
+            (time, Some(half)) => format!("{time} {half}"),
+            (time, None) => time,
+        }
+    }
+
+    /// 某時區的 `(時間, 上下午)`；24 小時制時後者為 `None`。
     fn format_time(
         &self,
         now_ms: u64,
@@ -204,9 +250,19 @@ impl Clock {
             (at.hour, None)
         } else {
             let hour = if at.hour % 12 == 0 { 12 } else { at.hour % 12 };
-            (hour, Some(if at.hour >= 12 { "PM" } else { "AM" }))
+            let half = match (at.hour >= 12, self.chinese_half()) {
+                (true, true) => "下午",
+                (false, true) => "上午",
+                (true, false) => "PM",
+                (false, false) => "AM",
+            };
+            (hour, Some(half))
         };
-        let mut time = format!("{hour:02}:{:02}", at.minute);
+        let mut time = if suffix.is_some() && self.chinese_half() {
+            format!("{hour}:{:02}", at.minute)
+        } else {
+            format!("{hour:02}:{:02}", at.minute)
+        };
         if seconds {
             let _ = write!(time, ":{:02}", at.second);
         }
@@ -215,11 +271,16 @@ impl Clock {
 
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let face = Face::new(self, size, env);
+        match self.style {
+            Style::DialDigits | Style::DialSquare | Style::DialSimple => return face.dial_card(),
+            Style::BigDigits => return face.big_card(),
+            Style::WorldDials => return face.world_dials(),
+            _ => {}
+        }
         if matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
             return face.large();
         }
         match self.style {
-            Style::Classic => face.classic(),
             Style::WorldClock => face.world(),
             Style::MinimalGiant => face.giant(),
             Style::EditorialLunar => face.editorial(),
@@ -237,6 +298,7 @@ impl Clock {
             Style::AnalogHands if size == WidgetSize::Tall2x4 => face.two_faces(),
             Style::AnalogHands => card(0.0, vec![dial(env, true)]),
             Style::Digits => face.digits(),
+            _ => face.classic(),
         }
     }
 }
@@ -455,11 +517,8 @@ impl<'a> Face<'a> {
     // ---- 城市 ----
 
     fn city_time(&self, city: &City) -> String {
-        let offset = city_offset_at(city, self.env.now_ms);
-        match self.clock.format_time(self.env.now_ms, offset, false) {
-            (time, Some(suffix)) => format!("{time} {suffix}"),
-            (time, None) => time,
-        }
+        self.clock
+            .time_text(self.env.now_ms, city_offset_at(city, self.env.now_ms))
     }
 
     /// 城市相對本地是「昨天」或「明天」。
@@ -1251,6 +1310,81 @@ mod tests {
         );
     }
 
+    /// 節點裡的圖形識別碼。
+    fn scenes(config: &str, size: WidgetSize, at: Env) -> Vec<String> {
+        clock(config)
+            .render(size, at)
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Image { asset_id, .. } => Some(asset_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 有指針的新錶面預設有秒針，關掉後每分鐘才動一次；數字的風格看「顯示秒數」。
+    #[test]
+    fn new_faces_move_every_second_only_with_a_second_hand_or_seconds() {
+        let at = env(NOW_MS + 7_000, 480);
+        for (style, key, on_by_default) in [
+            ("dial_square", "show_second_hand", true),
+            ("dial_simple", "show_second_hand", true),
+            ("world_dials", "show_second_hand", true),
+            ("dial_digits", "show_seconds", false),
+            ("big_digits", "show_seconds", false),
+        ] {
+            let base = format!("clock_display_style = {style}");
+            assert_eq!(clock(&base).ticks_every_second(), on_by_default, "{style}");
+            for on in [true, false] {
+                let config = format!("{base}\n{key} = {on}");
+                assert_eq!(clock(&config).ticks_every_second(), on, "{style}");
+                for size in WidgetSize::ALL {
+                    for id in scenes(&config, size, at) {
+                        let moving = id.contains(".07");
+                        // 刻度數字的小錶面放不下秒的刻度
+                        let too_small = style == "dial_digits" && !id.contains("@1");
+                        let dial = id.starts_with("icon:dial_");
+                        let tick = on && (!too_small || id.contains("@212"));
+                        assert!(!dial || moving == tick, "{style} {on} {size:?} {id}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 台北 19:56：台北與東京是夜晚，倫敦 11:56 是白天。
+    #[test]
+    fn world_dials_mark_the_cities_where_it_is_night() {
+        let shown = scenes(
+            "clock_display_style = world_dials\nshow_second_hand = false\ncities = taipei,tokyo,london",
+            WidgetSize::Medium4x2,
+            env(NOW_MS, 480),
+        );
+        assert_eq!(
+            shown,
+            [
+                "icon:dial_simple:19.56:night@68x68",
+                "icon:dial_simple:20.56:night@68x68",
+                "icon:dial_simple:11.56:day@68x68",
+            ]
+        );
+    }
+
+    /// 倫敦（冬天）的 9 到 18 點是台北的 17 點到隔天 2 點：分成兩段。
+    #[test]
+    fn office_hours_wrap_around_local_midnight() {
+        let shown = scenes(
+            "clock_display_style = world_dials\ncities = tokyo,london",
+            WidgetSize::XLarge6x4,
+            env(NOW_MS, 480),
+        );
+        let bars: Vec<&String> = shown.iter().filter(|id| id.contains("day_bar")).collect();
+        assert_eq!(bars.len(), 2);
+        assert!(bars[0].contains(",0.3333-0.7083@"), "{bars:?}");
+        assert!(bars[1].contains(",0-0.0833,0.7083-1@"), "{bars:?}");
+    }
+
     /// 遠端與本地不同日時，時差前面標示「昨天」／「明天」；同日不標。
     #[test]
     fn world_clock_marks_remote_cities_on_another_day() {
@@ -1305,6 +1439,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 新的風格把 12 小時制寫成「下午 1:48」；小錶面放不下時由旁邊的文字寫出上下午。
+    #[test]
+    fn new_faces_write_the_half_of_the_day_in_chinese() {
+        for size in WidgetSize::ALL {
+            for style in ["dial_digits", "dial_square", "dial_simple", "big_digits"] {
+                let config = format!("clock_display_style = {style}\nuse_24h = false");
+                let at = env(NOW_MS, 480);
+                let all = texts(&config, size, at).join("|");
+                assert!(!all.contains("PM") && !all.contains("AM"), "{style}: {all}");
+                let faces = scenes(&config, size, at).join("|");
+                // 只有一面錶的 2×2 與窄直條是指針，跟一般時鐘一樣不寫上下午
+                let hands_only = matches!(style, "dial_square" | "dial_simple")
+                    && matches!(size, WidgetSize::Small2x2 | WidgetSize::Narrow1x2);
+                assert!(
+                    hands_only || all.contains("下午") || faces.contains(":pm"),
+                    "{style} {size:?}: {all}"
+                );
+            }
+        }
+        let square = texts(
+            "clock_display_style = dial_square\nuse_24h = false",
+            WidgetSize::Medium4x2,
+            env(NOW_MS, 480),
+        );
+        assert_eq!(square[0], "下午 7:56");
     }
 
     fn city(id: &str) -> &'static City {
@@ -1549,10 +1710,11 @@ mod tests {
                 for (style, _) in STYLES {
                     let config = format!("clock_display_style = {style}\ncities = {list}");
                     let node = clock(&config).render(size, env(NOW_MS, 480));
-                    let dial = node
-                        .to_flat_nodes()
-                        .iter()
-                        .any(|n| matches!(n.kind, FlatNodeKind::AnalogClock { .. }));
+                    let dial = node.to_flat_nodes().iter().any(|n| match &n.kind {
+                        FlatNodeKind::AnalogClock { .. } => true,
+                        FlatNodeKind::Image { asset_id, .. } => asset_id.starts_with("icon:dial_"),
+                        _ => false,
+                    });
                     assert!(
                         dial || visible_texts(&node).join("|").contains(":56")
                             || visible_texts(&node).join("|").contains(":26")

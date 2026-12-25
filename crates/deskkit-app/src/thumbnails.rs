@@ -150,15 +150,7 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
             vram_total_bytes: 12 * GIB,
             adapter_name: "RTX 4070".to_string(),
         }),
-        media: Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        }),
+        media: Some(demo_song()),
         media_timeline: Some(demo_timeline(98, 243, now_ms)),
     }
 }
@@ -175,6 +167,37 @@ pub fn demo_timeline(position_secs: u32, length_secs: u32, now_ms: u64) -> Media
         track: track_token("demo", "demo"),
         jumps: 0,
     }
+}
+
+/// 示意的歌：歌名、演出者與專輯都是虛構的。
+#[must_use]
+pub fn demo_song() -> MediaSnapshot {
+    MediaSnapshot {
+        title: "第七盞路燈".to_string(),
+        artist: "紙船與貓".to_string(),
+        album: "慢慢走回家".to_string(),
+        source_app: "Spotify".to_string(),
+        is_playing: true,
+        position_secs: 98,
+        duration_secs: 243,
+    }
+}
+
+/// 示意的歌之前聽過的幾首（同樣是虛構的），舊的在前。
+#[must_use]
+pub fn demo_earlier_songs(now_ms: u64) -> Vec<MaskedTelemetryBatch> {
+    [("留一盞燈", "山腳下的人"), ("巷口的風", "北窗")]
+        .into_iter()
+        .map(|(title, artist)| MaskedTelemetryBatch {
+            timestamp_ms: now_ms.saturating_sub(600_000),
+            media: Some(MediaSnapshot {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                ..demo_song()
+            }),
+            ..MaskedTelemetryBatch::default()
+        })
+        .collect()
 }
 
 /// 固定的示意進階效能資料（非本機實測值）。
@@ -291,28 +314,7 @@ pub fn rasterize(
     nodes: &[FlatUiNode],
     backdrop: &Backdrop<'_>,
 ) -> Result<ManagerThumbnail, RenderFailure> {
-    let (width_dip, height_dip) = req.size.dip_dimensions();
-    let packet = RenderPacket {
-        width_dip,
-        height_dip,
-        dpi_scale: req.pixels_per_dip,
-        theme: req.theme,
-        screen_origin_px: backdrop.origin_px,
-        nodes: nodes.into(),
-        opacity: 1.0,
-        sonoma_fade: 0.0,
-        stack: deskkit_render::StackVisual::default(),
-        scale: 1.0,
-        outset_dip: req.outset_dip,
-        lift: 0.0,
-        button_states: Vec::new(),
-        high_contrast: req.high_contrast,
-        tone: req.tone,
-        font_family: req.font_family.clone(),
-        tile_images: backdrop.tiles.clone(),
-        photos: crate::album_host::sample_photos(nodes),
-        card_hover: 0.0,
-    };
+    let packet = packet_of(req, nodes, backdrop);
     let failure = |err: RenderError| {
         tracing::warn!(id = %req.widget_id, error = %err, "繪製小工具預覽失敗");
         if matches!(err, RenderError::DeviceLost(_)) {
@@ -341,6 +343,37 @@ pub fn rasterize(
         revision: 0,
         sample: false,
     })
+}
+
+/// 一張預覽的繪製參數。
+pub fn packet_of<'a>(
+    req: &ManagerThumbnailRequest,
+    nodes: &'a [FlatUiNode],
+    backdrop: &Backdrop<'_>,
+) -> RenderPacket<'a> {
+    let (width_dip, height_dip) = req.size.dip_dimensions();
+    RenderPacket {
+        width_dip,
+        height_dip,
+        dpi_scale: req.pixels_per_dip,
+        theme: req.theme,
+        screen_origin_px: backdrop.origin_px,
+        nodes: nodes.into(),
+        opacity: 1.0,
+        sonoma_fade: 0.0,
+        stack: deskkit_render::StackVisual::default(),
+        scale: 1.0,
+        outset_dip: req.outset_dip,
+        lift: 0.0,
+        button_states: Vec::new(),
+        high_contrast: req.high_contrast,
+        tone: req.tone,
+        font_family: req.font_family.clone(),
+        tile_images: backdrop.tiles.clone(),
+        photos: crate::album_host::sample_photos(nodes),
+        cover: crate::media_host::sample_cover(nodes),
+        card_hover: 0.0,
+    }
 }
 
 /// 餵入示意資料的沙盒與它目前的設定。
@@ -402,7 +435,13 @@ impl PreviewThumbnails {
     ) -> Vec<ManagerPreviewThumbnail> {
         let shelf_size = shelf_size.unwrap_or(WidgetSize::Medium4x2);
         let sizes = |id: &str| -> (Vec<WidgetSize>, Option<WidgetSize>) {
-            let of_package = input.widgets.iter().filter(|w| w.manifest.widget.id == id);
+            // 「更多小工具」的縮圖與已安裝的相同畫法
+            let more = input.available.iter().map(|more| &more.entry);
+            let of_package = input
+                .widgets
+                .iter()
+                .chain(more)
+                .filter(|w| w.manifest.widget.id == id);
             let nearest = of_package
                 .clone()
                 .next()
@@ -541,7 +580,10 @@ impl PreviewThumbnails {
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: DEMO_NOW_MS,
             })
-            .map(|(nodes, _)| nodes)
+            .map(|(mut nodes, _)| {
+                crate::media_host::dress_sample(&mut nodes);
+                nodes
+            })
             .map_err(|err| {
                 tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
                 failed()
@@ -575,7 +617,9 @@ fn feed_demo(
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
-    if instance.empty && lacks_data(pkg.id(), &instance.config, true) {
+    // 一般示意資料沒有啟動器的項目：與實機的小工具庫一樣改用示意項目，才看得出圖示與清單的差別
+    let bare_launcher = pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID;
+    if (instance.empty || bare_launcher) && lacks_data(pkg.id(), &instance.config, instance.empty) {
         let mode = instance
             .config
             .get(MODE_CONFIG_KEY)
@@ -620,7 +664,8 @@ mod tests {
         let none = BTreeMap::new();
         for empty in [false, true] {
             for id in [
-                "focus", "timer", "alarm", "album", "weather", "stocks", "ai-usage", "launcher",
+                "focus", "timer", "alarm", "album", "sticky", "weather", "stocks", "ai-usage",
+                "launcher", "home",
             ] {
                 let id = format!("com.deskkit.{id}");
                 assert!(lacks_data(&id, &none, empty), "{id} {empty}");

@@ -32,7 +32,7 @@ type Placed = (
 );
 
 /// 前六張排成一個畫面，其餘排成其他幾個畫面（位置互相重疊，各自疊圖）。
-const CARDS: [Placed; 26] = [
+const CARDS: [Placed; 29] = [
     (
         "com.deskkit.weather",
         &[],
@@ -189,7 +189,159 @@ const CARDS: [Placed; 26] = [
         WidgetSize::Medium4x2,
         (400.0, 40.0),
     ),
+    (
+        "com.deskkit.focus",
+        &[("mode", "todo"), ("sample", "cloud-failed")],
+        WidgetSize::Medium4x2,
+        (40.0, 40.0),
+    ),
+    (
+        "com.deskkit.focus",
+        &[("mode", "todo"), ("sample", "cloud-conflict")],
+        WidgetSize::Large4x4,
+        (40.0, 232.0),
+    ),
+    (
+        "com.deskkit.focus",
+        &[("mode", "todo"), ("sample", "cloud-conflict")],
+        WidgetSize::Small2x2,
+        (400.0, 40.0),
+    ),
 ];
+
+/// `--bench-scenario faces`：時間與天空的風格，每種風格的七種尺寸排成一個畫面。
+const FACES: [(&str, &[(&str, &str)]); 9] = [
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "dial_digits")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "dial_square")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "dial_simple")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "big_digits")],
+    ),
+    (
+        "com.deskkit.time",
+        &[("mode", "clock"), ("clock_display_style", "world_dials")],
+    ),
+    (
+        "com.deskkit.time",
+        &[
+            ("mode", "calendar"),
+            ("calendar_display_style", "lunar_vertical"),
+        ],
+    ),
+    (
+        "com.deskkit.time",
+        &[
+            ("mode", "progress"),
+            ("progress_display_style", "year_dots"),
+        ],
+    ),
+    ("com.deskkit.weather", &[("display_style", "moon_real")]),
+    ("com.deskkit.weather", &[("display_style", "sun_arc")]),
+];
+
+/// 一種風格的七種尺寸在畫面上的位置。
+const FACE_PLACES: [(WidgetSize, (f32, f32)); 7] = [
+    (WidgetSize::XLarge6x4, (40.0, 40.0)),
+    (WidgetSize::Large4x4, (564.0, 40.0)),
+    (WidgetSize::Tall2x4, (912.0, 40.0)),
+    (WidgetSize::Narrow1x2, (1084.0, 40.0)),
+    (WidgetSize::Short2x1, (1084.0, 216.0)),
+    (WidgetSize::Medium4x2, (40.0, 392.0)),
+    (WidgetSize::Small2x2, (564.0, 392.0)),
+];
+
+/// 各種月相的 4×4 卡片（接在 [`FACES`] 之後）：`(幾天後, 位置)`，依序是細月牙、上弦、凸月、望與朔。
+const MOONS: [(u64, (f32, f32)); 5] = [
+    (2, (40.0, 40.0)),
+    (6, (388.0, 40.0)),
+    (9, (736.0, 40.0)),
+    (14, (40.0, 392.0)),
+    (28, (388.0, 392.0)),
+];
+
+fn face_cards() -> Vec<Placed> {
+    let moon = FACES[7];
+    FACES
+        .iter()
+        .flat_map(|(id, config)| FACE_PLACES.map(|(size, at)| (*id, *config, size, at)))
+        .chain(MOONS.map(|(_, at)| (moon.0, moon.1, WidgetSize::Large4x4, at)))
+        .collect()
+}
+
+/// 第 `n` 張卡片的時刻：錶面是 10:09:36，指針不遮住 12 與 6；月亮是照亮約四分之三的那一天。
+fn face_time(n: usize) -> u64 {
+    const DAY_MS: u64 = 86_400_000;
+    let style = n / FACE_PLACES.len();
+    match n.checked_sub(FACES.len() * FACE_PLACES.len()) {
+        Some(moon) => DEMO_NOW_MS + MOONS.get(moon).map_or(0, |(days, _)| days * DAY_MS),
+        None if style == 7 => DEMO_NOW_MS + 9 * DAY_MS,
+        None => DEMO_NOW_MS - (20 * 60 + 24) * 1_000,
+    }
+}
+
+/// 要輸出的一張卡片。
+struct Shot {
+    id: String,
+    config: Vec<(String, String)>,
+    size: WidgetSize,
+    at: (f32, f32),
+}
+
+/// 輸出資料夾裡的 `cards.txt`：改為只畫這些卡片，每行 `套件|欄x列|x|y|鍵=值,鍵=值`（值裡的 `|` 與 `,` 寫成 `¦` 與 `；`）；第一行可以是
+/// `glass|透明度,透明度`。沒有這個檔案時畫 [`CARDS`] 的全部透明度。
+fn listed(dir: &Path) -> Option<(Vec<Shot>, Vec<u8>)> {
+    let text = fs::read_to_string(dir.join("cards.txt")).ok()?;
+    let mut levels = vec![0, 100];
+    let mut shots = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.trim().split('|').collect();
+        match fields[..] {
+            ["glass", list] => {
+                levels = list.split(',').filter_map(|v| v.parse().ok()).collect();
+            }
+            [id, size, x, y, config] => {
+                let size = WidgetSize::ALL.into_iter().find(|s| {
+                    let (cols, rows) = s.grid_span();
+                    size == format!("{cols}x{rows}")
+                })?;
+                shots.push(Shot {
+                    id: id.to_string(),
+                    config: config
+                        .split(',')
+                        .filter_map(|pair| pair.split_once('='))
+                        .map(|(k, v)| (k.to_string(), v.replace('¦', "|").replace('；', ",")))
+                        .collect(),
+                    size,
+                    at: (x.parse().ok()?, y.parse().ok()?),
+                });
+            }
+            _ => {}
+        }
+    }
+    Some((shots, levels))
+}
+
+fn shot((id, config, size, at): &Placed) -> Shot {
+    Shot {
+        id: (*id).to_string(),
+        config: config
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        size: *size,
+        at: *at,
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 pub fn run(
@@ -217,23 +369,46 @@ pub fn run(
     )?;
     let defaults = std::env::temp_dir().join("deskkit-thumbnail-defaults");
     let mut index = String::new();
-    for (n, (id, config, size, (x, y))) in CARDS.iter().enumerate() {
+    let faces = opts.bench_scenario.as_deref() == Some("faces");
+    let listed = listed(dir);
+    // 自訂清單只要畫面：不量對比，也不畫染色主題
+    let only_pictures = listed.is_some();
+    let (shots, levels) = listed.unwrap_or_else(|| {
+        if faces {
+            (face_cards().iter().map(shot).collect(), vec![0, 80])
+        } else {
+            let levels = vec![0, 7, 13, 20, 40, 60, 70, 80, 100];
+            (CARDS.iter().map(shot).collect(), levels)
+        }
+    });
+    let faces = faces && !only_pictures;
+    for (n, shot) in shots.iter().enumerate() {
+        let Shot {
+            id,
+            config,
+            size,
+            at: (x, y),
+        } = shot;
         let Some(pkg) = registry.get(id) else {
             println!("[GLASS] 沒有 {id}，略過");
             continue;
         };
         let (mut sandbox, mut values): (_, BTreeMap<String, String>) =
             crate::load_preview_sandbox(&host, pkg, &defaults)?;
-        for (key, value) in *config {
-            values.insert((*key).to_string(), (*value).to_string());
+        for (key, value) in config {
+            values.insert(key.clone(), value.clone());
         }
         sandbox.on_config_changed(&crate::serialize_config_kv(&values))?;
-        // 鬧鐘用稽核的狀態，預設是「七個鬧鐘」：有開有關，重複的日子各不相同
+        // 用稽核的狀態；鬧鐘預設是「七個鬧鐘」：有開有關，重複的日子各不相同
         let wanted = values.remove("sample").unwrap_or_else(|| "seven".into());
         let alarms = crate::audit_samples::samples_for(id)
             .into_iter()
             .find(|sample| sample.name == wanted);
-        let now_ms = alarms.as_ref().map_or(DEMO_NOW_MS, |sample| sample.now_ms);
+        let now_ms = if faces {
+            face_time(n)
+        } else {
+            alarms.as_ref().map_or(DEMO_NOW_MS, |sample| sample.now_ms)
+        };
         if let Some(sample) = alarms {
             sample.apply(&mut sandbox, &values)?;
         } else {
@@ -247,9 +422,23 @@ pub fn run(
                 false,
             );
         }
+        if faces {
+            sandbox.on_wakeup(now_ms)?;
+        }
+        // 啟動器的真實圖示由宿主畫，與桌面上相同
+        let tile_images = (id == deskkit_common::launcher::LAUNCHER_WIDGET_ID).then(|| {
+            std::sync::Arc::new(crate::launcher_host::load_images(
+                &crate::launcher_host::configured_items(&values),
+                crate::launcher_posters::PosterSource::of(&values).as_ref(),
+                &deskkit_desktop::LaunchPolicy::default(),
+            ))
+        });
         let (width_dip, height_dip) = size.dip_dimensions();
         for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
-            let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            if only_pictures && theme == ThemeMode::Tinted {
+                continue;
+            }
+            let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                 size: *size,
                 width_dip,
                 height_dip,
@@ -258,7 +447,8 @@ pub fn run(
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
-            for glass_pct in [0, 7, 13, 20, 40, 60, 70, 80, 100] {
+            crate::media_host::dress_sample(&mut nodes);
+            for &glass_pct in &levels {
                 #[allow(clippy::cast_possible_truncation)]
                 let at = |v: f32| (v * SCALE).round() as i32;
                 let packet = RenderPacket {
@@ -281,15 +471,14 @@ pub fn run(
                         ..WidgetToneConfig::default()
                     },
                     font_family: None,
-                    tile_images: None,
+                    tile_images: tile_images.clone(),
                     photos: None,
+                    cover: crate::media_host::sample_cover(&nodes),
                     card_hover: 0.0,
                 };
                 let name = format!("{n}_{}_{glass_pct}", crate::preview_theme_tag(theme));
                 let full = offscreen.render_to_frame(&gpu, &packet, Some(&blur))?;
-                let bare = offscreen.render_without_content(&gpu, &packet, Some(&blur))?;
                 fs::write(dir.join(format!("{name}.full")), &full.bgra_pixels)?;
-                fs::write(dir.join(format!("{name}.bare")), &bare.bgra_pixels)?;
                 let _ = writeln!(
                     index,
                     "C|{name}|{}|{}|{}|{}|{}",
@@ -299,6 +488,11 @@ pub fn run(
                     at(*y) - at(CARD_SHADOW_OUTSET_DIP),
                     id
                 );
+                if only_pictures {
+                    continue;
+                }
+                let bare = offscreen.render_without_content(&gpu, &packet, Some(&blur))?;
+                fs::write(dir.join(format!("{name}.bare")), &bare.bgra_pixels)?;
                 for (text, rect, ink) in offscreen.text_inks(&gpu, &packet, Some(&blur))? {
                     let _ = writeln!(
                         index,

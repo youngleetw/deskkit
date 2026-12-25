@@ -503,6 +503,7 @@ mod tests {
         assert_eq!(category("com.deskkit.alarm", ""), CATEGORY_TIME);
         assert_eq!(category("com.deskkit.timer", ""), CATEGORY_FOCUS);
         assert_eq!(category("com.deskkit.album", ""), CATEGORY_LIFE);
+        assert_eq!(category("com.deskkit.home", ""), CATEGORY_POWER);
         assert_eq!(category("com.example.thirdparty", ""), CATEGORY_OTHER);
         // 第三方以舊顯示名稱宣告仍可對應
         assert_eq!(

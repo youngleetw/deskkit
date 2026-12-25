@@ -24,7 +24,12 @@ deskkit-render.workspace = true
 deskkit-runtime = { workspace = true, default-features = false }
 deskkit-telemetry.workspace = true
 deskkit-connect.workspace = true
+deskkit-home.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# 測試當下產生金鑰並簽署假的社群清單
+ed25519-dalek.workspace = true

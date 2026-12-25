@@ -56,9 +56,9 @@ const GROUPS: [Group; 4] = [Group::App, Group::Web, Group::File, Group::Invalid]
 
 /// 一個分區：小標題與其中的項目（維持使用者排的順序）。
 #[derive(Debug)]
-struct Section<'a> {
-    title: &'static str,
-    slots: Vec<&'a Slot>,
+pub(crate) struct Section<'a> {
+    pub title: &'static str,
+    pub slots: Vec<&'a Slot>,
 }
 
 impl Slot {
@@ -76,6 +76,10 @@ impl Slot {
             Some(TargetKind::Folder | TargetKind::Document) => Group::File,
             None => Group::Invalid,
         }
+    }
+
+    pub(crate) fn is_folder(&self) -> bool {
+        self.kind() == Some(TargetKind::Folder)
     }
 
     /// 清單裡的種類圖示。
@@ -479,7 +483,7 @@ fn row_button(action_id: String, label: String, icon: &str) -> UiNode {
 
 impl LauncherWidget {
     /// 有項目的分區；小標題只提到實際有的種類。
-    fn sections(&self) -> Vec<Section<'_>> {
+    pub(crate) fn sections(&self) -> Vec<Section<'_>> {
         GROUPS
             .into_iter()
             .filter_map(|group| {

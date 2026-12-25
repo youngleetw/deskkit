@@ -266,7 +266,8 @@ pub(super) fn update_card_height(page: &PageCtx<'_>, ui: &mut ManagerUiState) ->
         ui.update_height.set(target);
         ui.animating = true;
     }
-    ui.update_height.current.max(ROW_H_CAPTION) + ROW_H_CAPTION
+    let toggles = if ui.community.enabled { 2.0 } else { 1.0 };
+    ui.update_height.current.max(ROW_H_CAPTION) + toggles * ROW_H_CAPTION
 }
 
 /// 以不透明度圖層包住一段繪製（交叉淡入淡出）。`opacity` 接近 1 時不建立圖層。
@@ -368,6 +369,28 @@ pub(super) unsafe fn paint_update_rows(
         )?;
         ui.hits.push(HitZone {
             id: HitId::ToggleAutoUpdate,
+            rect: D2D_RECT_F {
+                left: page.x0,
+                top: y,
+                right: page.x1,
+                bottom: y + toggle_h,
+            },
+        });
+        let y = y + toggle_h;
+        if !ui.community.enabled {
+            return Ok(y);
+        }
+        page.divider(y)?;
+        let on = f32::from(u8::from(ui.community.auto_check));
+        let toggle_h = page.toggle_row(
+            y,
+            deskkit_common::ui_copy::STORE_AUTO_CHECK_LABEL,
+            deskkit_common::ui_copy::STORE_AUTO_CHECK_CAPTION,
+            page.colors.text_secondary,
+            ui.spring_value(super::community::CHECK_SPRING, on),
+        )?;
+        ui.hits.push(HitZone {
+            id: HitId::ToggleCommunityCheck,
             rect: D2D_RECT_F {
                 left: page.x0,
                 top: y,
@@ -790,7 +813,7 @@ fn badge_mark_color(page: &PageCtx<'_>, high_contrast: bool) -> deskkit_common::
 ///
 /// # Safety
 /// 必須在 `page.ctx` 的 `BeginDraw`／`EndDraw` 之間呼叫。
-unsafe fn polyline(
+pub(super) unsafe fn polyline(
     page: &PageCtx<'_>,
     points: &[Vector2],
     color: deskkit_common::ColorRgba,

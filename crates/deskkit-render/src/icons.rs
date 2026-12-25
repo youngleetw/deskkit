@@ -89,6 +89,34 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     ((!base.is_empty()).then_some(base), style)
 }
 
+/// 卡片裡的一格底板，見 [`panel`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Panel<'a> {
+    /// 可以點
+    pub clickable: bool,
+    /// 點亮的底板與它的色調；平時的底板為 `None`
+    pub lit: Option<&'a str>,
+}
+
+/// 卡片裡的一格底板：與 `:cover` 一樣蓋住所在的容器，但平時就畫出圓角底色。要放在容器的
+/// **第一個**子節點，內容與裡面的按鈕畫在它上面、也先收到點擊。
+///
+/// `panel:cover` 是安靜的底板，`panel_off:cover` 不能點；`panel_on.<色調>:cover` 與
+/// `panel_hold.<色調>:cover`（不能點）是點亮的底板：淺色底，上面的內容一律改用深色字。
+#[must_use]
+pub(crate) fn panel(icon: Option<&str>) -> Option<Panel<'_>> {
+    let name = icon?.strip_suffix(":cover")?;
+    let (kind, tone) = name.split_once('.').unwrap_or((name, ""));
+    let (clickable, lit) = match kind {
+        "panel" => (true, None),
+        "panel_off" => (false, None),
+        "panel_on" => (true, Some(tone)),
+        "panel_hold" => (false, Some(tone)),
+        _ => return None,
+    };
+    Some(Panel { clickable, lit })
+}
+
 /// 按鈕是否只在滑鼠停在卡片上時出現（`:hover` 或 `:hover:disabled`）。
 #[must_use]
 pub fn is_hover_only(icon: Option<&str>) -> bool {
@@ -2242,6 +2270,18 @@ pub(crate) unsafe fn make_brush(
 #[cfg(test)]
 mod tests {
     use super::{ButtonStyle, button_style, icon_stroke_width};
+
+    #[test]
+    fn panels_are_quiet_or_lit() {
+        let read = |icon| super::panel(Some(icon)).map(|p| (p.clickable, p.lit));
+        assert_eq!(read("panel:cover"), Some((true, None)));
+        assert_eq!(read("panel_off:cover"), Some((false, None)));
+        assert_eq!(read("panel_on.water:cover"), Some((true, Some("water"))));
+        assert_eq!(read("panel_hold.coral:cover"), Some((false, Some("coral"))));
+        for other in ["panel", ":cover", "play:cover", "panel:plain"] {
+            assert_eq!(read(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn button_style_suffixes() {

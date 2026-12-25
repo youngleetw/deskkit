@@ -16,6 +16,7 @@ pub mod ghost_window;
 pub mod grid;
 pub mod health_monitor;
 pub mod host;
+pub mod lan;
 pub mod launcher_shell;
 pub mod layout_bundle;
 pub mod layout_store;
@@ -24,6 +25,7 @@ pub mod occlusion;
 pub(crate) mod popup_menu;
 pub mod power_notice;
 pub mod presence;
+pub mod quick_controls;
 pub mod runtime_loop;
 pub mod scene_store;
 pub mod single_instance;
@@ -75,6 +77,7 @@ pub use host::{
     locate_desktop_shell, primary_monitor_work_area, query_windows_build_number, read_system_prefs,
     refresh_system_prefs,
 };
+pub use lan::{LanNetwork, lan_networks};
 pub use launcher_shell::{
     IconPixels, IconSource, LaunchPolicy, VettedLaunch, current_thread_id, icon_pixels,
     launch_vetted, resolve_and_vet, wake_thread,
@@ -97,8 +100,8 @@ pub use power_notice::is_battery_saver_on;
 pub use presence::{last_input_tick, session_is_active};
 pub use runtime_loop::{
     ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, foreground_event_count,
-    pump_pending_messages, register_ui_thread, spawn_waking_relay, ui_vsync_count, ui_wait_counts,
-    uptime_ms, wait_for_dwm_vsync, wait_for_ui_event, wake_ui_thread,
+    pump_pending_messages, register_ui_thread, spawn_waking_relay, thread_cpu_time, ui_vsync_count,
+    ui_wait_counts, uptime_ms, wait_for_dwm_vsync, wait_for_ui_event, wake_ui_thread,
 };
 pub use single_instance::{
     InstanceClaim, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, claim_single_instance,

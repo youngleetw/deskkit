@@ -112,6 +112,19 @@ pub struct PhotoImage {
     average: [f32; 3],
 }
 
+impl PhotoImage {
+    /// 換成按鈕上的圖片（海報），像素另存一份。超過 512×512 或像素已經放掉時為 `None`。
+    #[must_use]
+    pub fn to_tile_image(&self) -> Option<crate::TileImage> {
+        let bgra = self.lock();
+        (self.width <= 512 && self.height <= 512 && !bgra.is_empty()).then(|| crate::TileImage {
+            width: self.width,
+            height: self.height,
+            bgra: Arc::from(bgra.as_slice()),
+        })
+    }
+}
+
 impl PartialEq for PhotoImage {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pixels, &other.pixels)

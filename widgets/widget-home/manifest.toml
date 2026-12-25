@@ -1,0 +1,181 @@
+[widget]
+id = "com.deskkit.home"
+name = "家庭"
+version = "0.1.0"
+min_host_version = "0.11.0"
+wit_version = "0.6.0"
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "看家裡的燈、插座與電器，點一下就能開關或換場景"
+author = "DeskKit Official"
+accent_color = "#F59E0B"
+category = "power"
+family = "home"
+variant = "home"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+host_actions = ["home.control"]
+
+# 狀態由宿主在改變時送來，小工具不輪詢也不預約喚醒；時區只用來寫「上次看到」的時刻
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "style"
+label = "樣式"
+type = "choice"
+default = "overview"
+presentation = "tiles"
+menu = true
+
+[[config.options]]
+value = "overview"
+label = "裝置總覽"
+picture = "home_overview"
+
+[[config.options]]
+value = "device"
+label = "單一裝置"
+picture = "home_device"
+same_at = ["narrow_1x2", "short_2x1"]
+
+[[config.options]]
+value = "scenes"
+label = "場景"
+picture = "home_scenes"
+
+[[config]]
+key = "device"
+label = "裝置"
+type = "choice"
+default = "auto"
+presentation = "dropdown"
+options_from = "home.devices"
+visible_when = { key = "style", equals = "device" }
+
+[[config.options]]
+value = "auto"
+label = "自動"
+
+[[config]]
+key = "home_hidden"
+label = "不顯示的裝置"
+type = "text"
+default = ""
+tier = "internal"
+host_only = true
+
+# 滑桿可以拖曳：依控制項在裝置裡的位置編號，一台最多 8 個
+[[actions]]
+id = "range_0"
+label = "調整第 1 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_1"
+label = "調整第 2 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_2"
+label = "調整第 3 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_3"
+label = "調整第 4 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_4"
+label = "調整第 5 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_5"
+label = "調整第 6 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_6"
+label = "調整第 7 項"
+card_only = true
+drag = true
+
+[[actions]]
+id = "range_7"
+label = "調整第 8 項"
+card_only = true
+drag = true
+
+# 色溫的滑桿：軌道由暖到冷
+[[actions]]
+id = "warmth_0"
+label = "調整第 1 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_1"
+label = "調整第 2 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_2"
+label = "調整第 3 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_3"
+label = "調整第 4 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_4"
+label = "調整第 5 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_5"
+label = "調整第 6 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_6"
+label = "調整第 7 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "warmth_7"
+label = "調整第 8 項的色溫"
+card_only = true
+drag = true
+
+[[actions]]
+id = "refresh"
+label = "重新整理"
+description = "重新確認每一台裝置的狀態"
+menu = true
+
+[[actions]]
+id = "manage"
+label = "管理家庭裝置…"
+card_only = true
+menu = true

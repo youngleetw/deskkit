@@ -2,6 +2,7 @@
 //!
 //! 只在畫面上的整數百分比或剩餘時間改變時才重繪。
 
+mod dots;
 mod large;
 
 use deskkit_sdk::time::{LocalDateTime, config_pairs, days_in_month, is_leap_year};
@@ -46,6 +47,8 @@ const LARGE_SCOPES: [Scope; 5] = [
 enum Style {
     Bars,
     Rings,
+    /// 一天一點的一年
+    YearDots,
 }
 
 /// 單一時間範圍目前的進度。
@@ -146,6 +149,12 @@ impl Scope {
         }
     }
 
+    /// 窄欄用：`剩 7 天`。
+    fn short_remaining(self, progress: ScopeProgress) -> String {
+        let (amount, unit) = self.remaining(progress);
+        format!("剩 {amount} {unit}")
+    }
+
     fn remaining_text(self, progress: ScopeProgress) -> String {
         let (amount, unit) = self.remaining(progress);
         format!("還剩 {amount} {unit}")
@@ -183,10 +192,10 @@ impl Progress {
         for (key, value) in config_pairs(&config) {
             match key {
                 "progress_display_style" => {
-                    self.style = if value == "rings" {
-                        Style::Rings
-                    } else {
-                        Style::Bars
+                    self.style = match value {
+                        "rings" => Style::Rings,
+                        "year_dots" => Style::YearDots,
+                        _ => Style::Bars,
                     };
                 }
                 "focus_scope" => {
@@ -207,7 +216,8 @@ impl Progress {
     pub(crate) const fn cycle_style(&mut self) -> bool {
         self.style = match self.style {
             Style::Bars => Style::Rings,
-            Style::Rings => Style::Bars,
+            Style::Rings => Style::YearDots,
+            Style::YearDots => Style::Bars,
         };
         true
     }
@@ -230,6 +240,7 @@ impl Progress {
     pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
         let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
         match (size, self.style) {
+            (_, Style::YearDots) => self.year_dots(size, &now),
             (WidgetSize::Small2x2, _) => self.render_small(&now),
             (WidgetSize::Narrow1x2, _) => self.render_narrow(&now),
             (WidgetSize::Short2x1, _) => self.render_short(&now),
@@ -311,7 +322,7 @@ impl Progress {
                             centered_caption(scope.label()),
                         ]
                     }
-                    Style::Bars => vec![
+                    Style::Bars | Style::YearDots => vec![
                         caption(scope.label()),
                         Self::number(progress, 20.0),
                         Self::focus_bar(progress),
@@ -344,7 +355,7 @@ impl Progress {
                     .with_flex_share(1.0),
                 ],
             },
-            Style::Bars => slim_card(
+            Style::Bars | Style::YearDots => slim_card(
                 2.0,
                 vec![
                     hstack(
@@ -435,7 +446,7 @@ impl Progress {
                     Self::ring("", progress),
                     caption(format!("[center]{remaining}")),
                 ],
-                Style::Bars => vec![
+                Style::Bars | Style::YearDots => vec![
                     title(self.focus.label()),
                     Self::number(progress, 40.0),
                     caption(remaining),

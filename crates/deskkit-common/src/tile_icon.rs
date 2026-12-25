@@ -123,6 +123,16 @@ impl TileIcon {
     pub fn height_dip(&self) -> f32 {
         tile_height_dip(f32::from(self.side_dip))
     }
+
+    /// 同 [`Self::height_dip`]；沒有名稱的圖示磚不留文字那一行。
+    #[must_use]
+    pub fn height_with(&self, label: &str) -> f32 {
+        if label.is_empty() {
+            TILE_TOP_INSET_DIP * 2.0 + f32::from(self.side_dip)
+        } else {
+            self.height_dip()
+        }
+    }
 }
 
 /// 邊長 `side` 的圖示磚佔用的版面高度：上方留白 + 圖示 + 間距 + 一行文字。

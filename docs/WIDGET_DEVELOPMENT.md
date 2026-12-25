@@ -13,29 +13,34 @@ DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有
 
 ## 1. 準備環境
 
-需要 Windows 11、Rust（stable）與 MSVC 建置工具。
+需要 Windows 11、DeskKit、Rust（stable）與 MSVC 建置工具。不需要 DeskKit 原始碼。
 
 ```powershell
 rustup target add wasm32-wasip2
-git clone https://github.com/youngleetw/deskkit C:\src\deskkit
-cd C:\src\deskkit
-cargo build --release -p deskkit-cli        # 產生 target\release\wgt.exe
 ```
 
-把 `C:\src\deskkit\target\release` 加進 `PATH`，或以完整路徑執行 `wgt.exe`。
-（已安裝 DeskKit 的話，安裝目錄內也有一份 `wgt.exe`；但 SDK 原始碼仍然需要。）
+`wgt.exe` 在 DeskKit 的安裝目錄（`%LOCALAPPDATA%\Programs\DeskKit`）；把該目錄加進 `PATH`，或以完整路徑執行。
+`wgt check` 與 `wgt preview` 會呼叫同目錄的 `deskkit-app.exe`。
 
 ## 2. 建立、建置、安裝
 
-專案可以放在任何位置，不必放進 DeskKit 原始碼目錄：
-
 ```powershell
-wgt new C:\work\hello-widget com.example.hello "Hello 小工具" --sdk C:\src\deskkit
+wgt new C:\work\hello-widget io.github.<你的帳號>.hello "Hello 小工具" --template value
 wgt build C:\work\hello-widget --install
 ```
 
-- `wgt new` 產生 `Cargo.toml`（自成工作區、指向 `--sdk` 目錄內的 SDK）、`manifest.toml`、`src/lib.rs`。
-  省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄與 `wgt.exe` 的上層目錄。
+- `--template` 有三種，省略時是 `value`：
+
+  | 範本 | 內容 |
+  | :-- | :-- |
+  | `value` | 會變動的數值：圓環與走勢圖兩種樣式、讀取遙測、超過門檻改色 |
+  | `list` | 點一下打勾的清單：由設定填內容、記住狀態、空白狀態、`[preview]` |
+  | `clock` | 時間：每分鐘醒來一次、當地時區、兩種樣式、`same_at` |
+
+  每一種都有多種尺寸、測試、`LICENSE` 與 `README.md`，改成自己的內容即可。
+- 專案以 git 標籤（`sdk-<WIT 版本>`）相依 `deskkit-sdk`，第一次建置時 Cargo 會自動下載。
+  要用本機的 DeskKit 原始碼開發，加上 `--sdk <原始碼目錄>`，或設定環境變數 `DESKKIT_SDK_DIR`。
+  從分支或自己的 fork 取得時用 `--sdk-git <網址>` 與 `--sdk-tag <標籤>`。
 - `wgt build` 會編譯成 WASM Component、在本機預編譯，輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`，
   並把這份 `widget.cwasm` 的雜湊記入本機信任紀錄（所以 `--packages-dir dist` 可以直接載入）；
   加上 `--install` 會從 `widget.wasm` 編譯後安裝到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
@@ -93,25 +98,34 @@ deskkit_sdk::export_widget!(Hello);
 3. **畫面長怎樣**：`on_render` 回傳一棵 `UiNode` 樹（`VStack`、`HStack`、`Text`、`RingGauge`、`ProgressBar`、`Sparkline`、`Button`…），
    每個尺寸各寫一種版面。
 
-各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 13 個官方小工具都是用同一套 SDK 寫的：
+各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 15 個官方小工具都是用同一套 SDK 寫的：
 `widget-launcher` 適合入門（單一畫面、不用遙測），`widget-power` 示範遙測資料與兩種模式，
 `widget-time` 示範多種模式與定點喚醒。
 
 ## 4. 檢查
 
-不必安裝也能檢查：
+```powershell
+wgt check C:\work\hello-widget       # 清單、建置、大小、沙盒、排版、預覽圖、測試，一次跑完
+wgt preview C:\work\hello-widget     # 每個樣式 × 尺寸 × 深淺色各一張圖，加上一頁總覽
+```
+
+- 沒過的項目會寫出問題與修法，並以非零代碼結束。加上 `--store` 會再檢查社群倉庫的規則（權限範圍、名稱、相依套件、
+  授權、原始碼限制…），和倉庫的自動檢查是同一個指令。`--out <目錄>` 會留下打包好的 `.dkwidget` 與預覽圖。
+- 檢查在暫存資料夾進行，不會讀寫你的 DeskKit 設定，也不會安裝。
+- 預覽圖的遙測與時間是固定的示意值，小工具自己存的資料是空的。想示範不同的設定，在 `manifest.toml` 加 `[preview]`，
+  寫法見 [SDK 使用說明第 8 節](./SDK_GUIDE.md#8-manifesttoml-完整欄位)。
+
+`wgt check` 的沙盒與排版兩項就是下面的指令；要看各縮放比的圖或自己除錯時可以單獨執行：
 
 ```powershell
-wgt verify C:\work\hello-widget\manifest.toml
 deskkit-app --packages-dir C:\work\hello-widget\dist --dry-run        # 沙盒載入 + 排版自檢
 deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 ```
 
 `--audit-layout` 會以實際文字量測檢查每個尺寸與樣式：內容超出卡片、文字重疊或被壓扁會回報「跑版」並以非零代碼結束；
-給目錄時另輸出 100%–300% 七種縮放比的 PNG。
-
-另外會列出「字小」（低於 11.5 DIP 的文字）與「抖動」（走勢圖的位置或寬度隨數值長短改變）。這兩類目前只提示、不影響結束代碼；
-寬度的鎖定方式見 [SDK_GUIDE.md](./SDK_GUIDE.md) 的「寬度」一節。
+給目錄時另輸出 100%–300% 七種縮放比的 PNG。另外會列出「字小」（低於 11.5 DIP 的文字）與「抖動」（走勢圖的位置或寬度
+隨數值長短改變）；`wgt check` 加上 `--audit-strict`，這兩類也算不通過。寬度的鎖定方式見
+[SDK_GUIDE.md](./SDK_GUIDE.md) 的「寬度」一節。
 
 ## 5. 分享、升級與移除
 
@@ -124,7 +138,7 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 - 移除：管理中心 → 該小工具的設定頁 →「移除小工具」，或 `wgt uninstall <widget-id>`。
   在管理中心移除自行安裝的小工具後，20 秒內可按「復原」；之後（或 DeskKit 結束時）才刪除套件資料夾，並一併刪除
   `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`、`widget-data\<widget-id>`、該小工具的行事曆登入資料與本機信任紀錄。
-  內建小工具也能移除（實際上是隱藏，設定保留），可用「系統」頁的「還原內建小工具」找回。
+  內建小工具也能解除安裝：外觀與選項保留，它自己的資料（列在 `deskkit-common/src/widget_data.rs`）在 20 秒的復原時限後刪除；可以從小工具庫的「更多小工具」裝回。
 - `wgt uninstall` 只刪除套件資料夾，設定檔與資料夾會保留。
 
 > **給使用者的提醒也請轉達**：DeskKit 只執行在使用者自己電腦上由 `widget.wasm` 編譯的 `.cwasm`（以及隨主程式發行的官方套件），

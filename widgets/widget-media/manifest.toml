@@ -17,7 +17,7 @@ variant = "now-playing"
 telemetry = ["media.now_playing", "audio.volume"]
 network_http = []
 filesystem = "none"
-host_actions = ["media.control", "audio.control", "power.lock", "system.task_manager"]
+host_actions = ["media.control", "audio.control", "power.lock", "system.task_manager", "media.lyrics"]
 
 [permissions.telemetry_by_mode]
 now-playing = ["media.now_playing", "audio.volume"]
@@ -69,6 +69,31 @@ picture = "player_cover"
 value = "studio"
 label = "含音量"
 picture = "player_volume"
+
+[[config.options]]
+value = "vinyl"
+label = "唱片"
+picture = "vinyl"
+
+[[config.options]]
+value = "lyrics"
+label = "歌詞"
+picture = "lyrics"
+
+[[config.options]]
+value = "spectrum"
+label = "頻譜"
+picture = "spectrum"
+
+[[config]]
+key = "lyrics_folder"
+label = "歌詞資料夾"
+description = "只讀這台電腦上的 .lrc 檔，檔名為「歌手 - 歌名.lrc」或「歌名.lrc」；不會上網找"
+type = "text"
+default = ""
+presentation = "folder"
+host_only = true
+visible_when = { key = "display_style", equals = "lyrics" }
 
 [[config]]
 key = "show_source_app"
@@ -134,6 +159,14 @@ button_label = "下一首"
 description = "跳到下一首"
 card_only = true
 visible_when = { key = "mode", equals = "now-playing" }
+
+[[actions]]
+id = "pick_lyrics"
+label = "選擇歌詞資料夾"
+button_label = "選擇資料夾"
+description = "選擇放 .lrc 歌詞檔的資料夾"
+card_only = true
+visible_when = { key = "display_style", equals = "lyrics" }
 
 [[actions]]
 id = "media_seek"

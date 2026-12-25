@@ -12,10 +12,10 @@ use std::path::Path;
 use thiserror::Error;
 use windows::Win32::Foundation::{FILETIME, GENERIC_READ};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
-    IWICBitmapSourceTransform, IWICImagingFactory, IWICProgressiveLevelControl,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand, WICRect,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder,
+    IWICBitmapFrameDecode, IWICBitmapSourceTransform, IWICImagingFactory,
+    IWICProgressiveLevelControl, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -30,7 +30,7 @@ use windows::core::{HSTRING, Interface, w};
 use deskkit_common::photo_folder::needs_download;
 
 use crate::photo::{MAX_PHOTO_SIDE, PhotoImage, cover};
-use crate::photo_exif::{EXIF_HEAD_BYTES, PhotoDate, read_exif};
+use crate::photo_exif::{EXIF_HEAD_BYTES, ExifInfo, PhotoDate, read_exif};
 
 /// 原圖邊長上限（像素）。
 pub const MAX_SOURCE_SIDE: u32 = 16_384;
@@ -125,6 +125,48 @@ impl PhotoDecoder {
                     WICDecodeMetadataCacheOnDemand,
                 )
                 .map_err(bad)?;
+            self.finish(&decoder, &head, &exif, target)
+        }
+    }
+
+    /// 解碼已經在記憶體裡的圖片（例如播放器提供的封面）；上限與 [`Self::decode`] 相同。
+    ///
+    /// # Errors
+    /// 格式不支援或尺寸過大時回傳 [`PhotoError`]。
+    pub fn decode_bytes(
+        &self,
+        bytes: &[u8],
+        target: (u32, u32),
+    ) -> Result<DecodedPhoto, PhotoError> {
+        let head = &bytes[..bytes.len().min(EXIF_HEAD_BYTES)];
+        let exif = read_exif(head);
+        let bad = |_| PhotoError::Format;
+        // SAFETY: 串流只讀取 `bytes`，它活得比在這裡建立並釋放的所有 COM 物件久。
+        unsafe {
+            let stream = self.wic.CreateStream().map_err(bad)?;
+            stream.InitializeFromMemory(bytes).map_err(bad)?;
+            let decoder = self
+                .wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .map_err(bad)?;
+            self.finish(&decoder, head, &exif, target)
+        }
+    }
+
+    /// 縮放、裁切並轉正第一個影格。
+    ///
+    /// # Safety
+    /// `decoder` 必須是目前執行緒可用的解碼器，而且它的來源在呼叫期間有效。
+    unsafe fn finish(
+        &self,
+        decoder: &IWICBitmapDecoder,
+        head: &[u8],
+        exif: &ExifInfo,
+        target: (u32, u32),
+    ) -> Result<DecodedPhoto, PhotoError> {
+        let bad = |_| PhotoError::Format;
+        // SAFETY: 由呼叫端保證；緩衝區大小與 `stride`、裁切範圍相符，讀取後立即釋放所有 COM 物件。
+        unsafe {
             let frame = decoder.GetFrame(0).map_err(bad)?;
             let (mut sw, mut sh) = (0_u32, 0_u32);
             frame.GetSize(&raw mut sw, &raw mut sh).map_err(bad)?;
@@ -140,7 +182,7 @@ impl PhotoDecoder {
                 frame_metadata(&frame)
             };
             // HEIF／AVIF 解碼器已依檔案內的旋轉資訊轉正，再依 EXIF 轉一次會變成側著
-            let upright = is_heif(&head);
+            let upright = is_heif(head);
             let orientation = exif
                 .orientation
                 .or(stored)

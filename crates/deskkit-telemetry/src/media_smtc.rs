@@ -15,11 +15,14 @@ use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::DataReader;
 
 use crate::media_clock::{MediaClock, RawTimeline, Reading, seek_target, stamp_to_unix_ms};
+use crate::media_live::{self, LiveMedia};
 use crate::media_names::{Names, Signs};
 use crate::media_watch::MediaSignal;
 use crate::worker::current_unix_ms;
@@ -179,6 +182,7 @@ impl MediaWatch {
         self.manager = None;
         self.names = Names::default();
         self.clock.reset();
+        media_live::clear();
     }
 
     /// 採集目前 Windows 11 SMTC 作用中媒體會話快照。
@@ -211,6 +215,7 @@ impl MediaWatch {
             read_session(&session, &mut self.names, &mut self.clock, told)
         });
         if media.is_none() {
+            media_live::clear();
             self.clock.reset();
             if old {
                 self.release();
@@ -367,6 +372,20 @@ fn read_session(
     let secs = |ms: u64| u32::try_from(ms / 1_000).unwrap_or(u32::MAX);
     // 總長未知：位置沒有意義
     let timeline = Some(timeline).filter(|line| line.length_ms > 0);
+    media_live::note(
+        LiveMedia {
+            title: title.clone(),
+            artist: artist.clone(),
+            playing: is_playing,
+            position: timeline.map(|line| {
+                let position = Duration::from_millis(line.position_at(now_ms));
+                (position, Instant::now())
+            }),
+            rate_permille: timeline.map_or(0, |line| line.rate_permille),
+            cover: None,
+        },
+        || read_cover(&session.TryGetMediaPropertiesAsync().ok()?.get().ok()?),
+    );
 
     Some((
         MediaSnapshot {
@@ -380,6 +399,20 @@ fn read_session(
         },
         timeline,
     ))
+}
+
+/// 播放器交給 Windows 的封面縮圖；沒有、太大或讀不到時為 `None`。
+fn read_cover(props: &MediaProperties) -> Option<Vec<u8>> {
+    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+    let size = u32::try_from(stream.Size().ok()?).ok()?;
+    if size == 0 || size > media_live::MAX_COVER_BYTES {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let read = reader.LoadAsync(size).ok()?.get().ok()?;
+    let mut bytes = vec![0_u8; read as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// 透過 Windows 11 SMTC 對目前作用中的媒體會話送出播放控制命令。

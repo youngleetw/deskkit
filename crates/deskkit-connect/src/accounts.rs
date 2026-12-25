@@ -15,6 +15,7 @@ use deskkit_common::account_services::{self, DeviceCode};
 
 use crate::LiveUpdate;
 use crate::ai_login;
+pub use crate::ai_login::{LocalSource, Quiet};
 use crate::calendar::oauth::{self, AuthError, Provider};
 use crate::todo;
 
@@ -44,12 +45,16 @@ pub enum AccountState {
     Connecting,
     /// 等待使用者在瀏覽器完成登入
     WaitingBrowser,
+    /// 已連結，正在第一次取得用量
+    ReadingUsage,
     /// 已連結
     Linked,
     /// 授權已失效，需要重新登入
     NeedsSignIn,
     /// 已連結，但最近一次更新失敗
     Failed,
+    /// 已連結，但服務暫時不提供用量（拒絕或限流）
+    NoUsage,
     /// 正在登出
     SigningOut,
 }
@@ -95,6 +100,14 @@ impl Account {
         Some(path.to_string())
     }
 
+    /// 切換用量來源的動作路徑（只有帳號介面能用）。
+    fn source_action(self, source: &str) -> Option<String> {
+        match self {
+            Self::Ai(key) => Some(format!("ai/{source}?{key}")),
+            _ => None,
+        }
+    }
+
     /// 登出／中斷連結的宿主動作路徑。
     #[must_use]
     pub fn disconnect_action(self) -> String {
@@ -116,6 +129,15 @@ impl Account {
             Self::CalendarGoogle | Self::CalendarMicrosoft => "calendar/sync",
             Self::TodoGoogle | Self::TodoMicrosoft | Self::TodoApple => "todo/sync",
             Self::Ai(_) => "ai/fetch",
+        }
+    }
+
+    /// 使用者按了「立即更新」時的動作路徑。
+    #[must_use]
+    pub const fn sync_now_action(self) -> &'static str {
+        match self {
+            Self::Ai(_) => ai_login::FETCH_NOW,
+            _ => self.sync_action(),
         }
     }
 
@@ -204,6 +226,49 @@ type Key = (Account, String);
 /// 等待 AI 模組空出來的上限（比登入的等待上限長）。
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(660);
 
+/// 開啟登入頁之後多久沒有結果，就提示可以怎麼做。
+const HINT_AFTER: Duration = Duration::from_secs(60);
+/// 開啟管理中心之前多久內的失敗仍然要說明。
+const RECENT_NOTICE: Duration = Duration::from_secs(900);
+
+/// 等待使用者在瀏覽器完成登入時的情況。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInWait {
+    /// 剛開啟登入頁
+    Fresh,
+    /// 超過一分鐘沒有結果
+    Slow,
+    /// 登入頁帶回了錯誤或不能使用的結果；仍在等待
+    PageError,
+}
+
+/// 登入頁的網址。含有這次登入的識別值：只留在記憶體，也不能印出來。
+#[derive(Clone)]
+struct PageUrl(String);
+
+impl std::fmt::Debug for PageUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageUrl")
+    }
+}
+
+/// AI 登入進行到哪裡。
+#[derive(Debug, Clone)]
+enum Stage {
+    /// 還沒開啟登入頁
+    Preparing,
+    /// 登入頁已開啟
+    Waiting {
+        since: Instant,
+        wait: SignInWait,
+        page: PageUrl,
+    },
+    /// 已收到授權，正在換取並保存登入資料
+    Finishing,
+    /// 登入完成，正在第一次取得用量
+    Reading,
+}
+
 /// 進行中的 AI 登入。
 #[derive(Debug, Clone)]
 struct AiLogin {
@@ -214,8 +279,9 @@ struct AiLogin {
     had_credential: bool,
     /// 使用者取消了：不算失敗
     cancelled: bool,
-    /// 服務拒絕了這次登入：要顯示的原因
-    refused: Option<&'static str>,
+    /// 登入失敗：要顯示的原因
+    failed: Option<&'static str>,
+    stage: Stage,
     /// 要在瀏覽器輸入的裝置代碼
     code: Option<DeviceCode>,
 }
@@ -225,7 +291,8 @@ struct Registry {
     revision: u64,
     phases: BTreeMap<Key, Phase>,
     health: BTreeMap<Key, Health>,
-    notices: BTreeMap<Key, (u64, String)>,
+    /// 識別碼、文字與時間
+    notices: BTreeMap<Key, (u64, String, Instant)>,
     failed_feeds: BTreeSet<u64>,
     /// 訂閱的行事曆名稱（已整理；只留在記憶體，下次同步會再取得）
     feed_names: BTreeMap<u64, String>,
@@ -233,6 +300,8 @@ struct Registry {
     syncs: BTreeMap<String, u64>,
     ai_busy: bool,
     ai_login: Option<AiLogin>,
+    /// 等 AI 模組空出來的登入（識別碼、帳號）；只保留最新的一個
+    ai_queued: Option<(u64, Account)>,
     /// 這次執行期間見過憑證的 AI 帳號：憑證後來不見又不是使用者登出，就是授權失效
     ai_seen: BTreeSet<Account>,
 }
@@ -247,6 +316,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     syncs: BTreeMap::new(),
     ai_busy: false,
     ai_login: None,
+    ai_queued: None,
     ai_seen: BTreeSet::new(),
 });
 
@@ -259,7 +329,8 @@ fn registry() -> MutexGuard<'static, Registry> {
 impl Registry {
     fn note(&mut self, key: Key, text: &str) {
         self.revision += 1;
-        self.notices.insert(key, (self.revision, text.to_string()));
+        self.notices
+            .insert(key, (self.revision, text.to_string(), Instant::now()));
     }
 
     /// 跟上 AI 工作的開始與結束（AI 模組只有一個忙碌旗標）。
@@ -269,16 +340,35 @@ impl Registry {
             self.revision += 1;
         }
         if busy {
+            let slow = self
+                .ai_login
+                .as_mut()
+                .and_then(|login| match &mut login.stage {
+                    Stage::Waiting { since, wait, .. }
+                        if *wait == SignInWait::Fresh && since.elapsed() >= HINT_AFTER =>
+                    {
+                        Some(wait)
+                    }
+                    _ => None,
+                });
+            if let Some(wait) = slow {
+                *wait = SignInWait::Slow;
+                self.revision += 1;
+            }
             return;
         }
         if let Some(login) = self.ai_login.take() {
             self.revision += 1;
-            if !login.cancelled
-                && !login
+            // 重新登入失敗時原本的憑證可能還在：有原因就一定要說明
+            let lost = || {
+                !login
                     .account
                     .has_credential(&login.package, &login.data_dir)
-            {
-                let text = login.refused.unwrap_or("登入沒有完成，請再試一次");
+            };
+            let text = login
+                .failed
+                .or_else(|| lost().then_some("登入沒有完成，請再試一次"));
+            if let Some(text) = text.filter(|_| !login.cancelled) {
                 self.note((login.account, login.package), text);
             }
         }
@@ -310,7 +400,11 @@ pub fn state(account: Account, package: &str, data_dir: &Path) -> AccountState {
     let health = if let Account::Ai(provider) = account {
         if let Some(login) = reg.ai_login.as_ref().filter(|l| l.account == account) {
             // 憑證剛寫入：登入已完成，正在抓第一次用量
-            return if linked && !login.had_credential {
+            if matches!(login.stage, Stage::Reading) {
+                return AccountState::ReadingUsage;
+            }
+            let waiting = matches!(login.stage, Stage::Waiting { .. });
+            return if !waiting || (linked && !login.had_credential) {
                 AccountState::Connecting
             } else {
                 AccountState::WaitingBrowser
@@ -318,9 +412,15 @@ pub fn state(account: Account, package: &str, data_dir: &Path) -> AccountState {
         }
         if linked {
             reg.ai_seen.insert(account);
-            match ai_login::cached_status(provider, data_dir).as_deref() {
-                Some("error") => Some(Health::Failed),
-                Some("signed_out") => Some(Health::NeedsSignIn),
+            let last = ai_login::LastFetch::of(provider, data_dir);
+            // 從官方程式讀取時沒有「重新登入」：要做什麼寫在 [`detail`]
+            let local = ai_login::local_program_in_use(provider, data_dir).is_some();
+            match last.status.as_str() {
+                "error" if !local && last.usage_denied().is_some() => {
+                    return AccountState::NoUsage;
+                }
+                "error" => Some(Health::Failed),
+                "signed_out" if !local => Some(Health::NeedsSignIn),
                 _ => None,
             }
         } else if reg.ai_seen.contains(&account) {
@@ -345,7 +445,16 @@ pub fn notice(account: Account, package: &str) -> Option<(u64, String)> {
     registry()
         .notices
         .get(&(account, package.to_string()))
-        .cloned()
+        .map(|(id, text, _)| (*id, text.clone()))
+}
+
+/// 這個帳號的說明是不是剛剛才發生：登入時關掉了管理中心，再打開時仍然看得到原因。
+#[must_use]
+pub fn notice_is_recent(account: Account, package: &str) -> bool {
+    registry()
+        .notices
+        .get(&(account, package.to_string()))
+        .is_some_and(|(_, _, at)| at.elapsed() < RECENT_NOTICE)
 }
 
 /// 最近一次下載失敗的行事曆訂閱（[`deskkit_common::ics_sources::fingerprint`]）。
@@ -362,6 +471,31 @@ pub fn feed_names() -> Vec<(u64, String)> {
         .iter()
         .map(|(id, name)| (*id, name.clone()))
         .collect()
+}
+
+/// 暫停（`true`）或恢復（`false`）送出待辦小工具還沒存回帳號的修改：移除小工具後、還可以復原的期間使用。
+///
+/// 修改都保留，恢復後由下一次同步送出；已經送到一半的不會中斷。只在記憶體：程式重新啟動後不再暫停，
+/// 要在小工具載入前決定復原或刪除。[`discard_unsaved_todo_edits`] 成功後自動恢復。
+pub fn pause_todo_edits(package: &str, data_dir: &Path, paused: bool) {
+    todo::pause_edits(package, data_dir, paused);
+}
+
+/// 刪除待辦小工具還沒存回帳號的修改（所有帳號），保留登入；之後不會再送出。
+///
+/// 它們依套件加密保存在 `secrets`，不在小工具自己的資料裡：刪除小工具的資料時要另外呼叫。
+///
+/// # Errors
+/// 有檔案刪不掉（例如被其他程式鎖住）：這個套件維持暫停送出，可以再呼叫一次。暫停只在記憶體，
+/// 重新啟動後要在小工具載入前再試。
+pub fn discard_unsaved_todo_edits(package: &str, data_dir: &Path) -> Result<(), String> {
+    todo::forget_edits(package, data_dir)
+}
+
+/// 套件是否有還沒存回帳號的待辦修改（所有帳號）；檔案讀不到時也算有。只讀取，不送出也不更動。
+#[must_use]
+pub fn has_unsaved_todo_edits(package: &str, data_dir: &Path) -> bool {
+    todo::has_unsaved_edits(package, data_dir)
 }
 
 /// 指定套件完成過幾次同步（判斷「立即更新」做完了沒）。
@@ -406,6 +540,116 @@ pub fn device_code(account: Account) -> Option<DeviceCode> {
     login.code.clone()
 }
 
+/// 這個 AI 帳號正在等待瀏覽器時的情況；登入頁還沒開啟或已收到授權時為 `None`。
+#[must_use]
+pub fn sign_in_wait(account: Account) -> Option<SignInWait> {
+    let reg = registry();
+    let login = reg.ai_login.as_ref().filter(|l| l.account == account)?;
+    match &login.stage {
+        Stage::Waiting { wait, .. } => Some(*wait),
+        Stage::Preparing | Stage::Finishing | Stage::Reading => None,
+    }
+}
+
+/// 再開啟一次等待中的登入頁（分頁關掉了或顯示錯誤）；回傳是否有登入頁可以開。
+///
+/// 開啟的是同一次登入的同一個網址：之前的分頁仍然有效，在哪一個完成都可以。
+#[must_use]
+pub fn reopen(account: Account) -> bool {
+    let mut reg = registry();
+    let Some(login) = reg.ai_login.as_mut().filter(|l| l.account == account) else {
+        return false;
+    };
+    let key = (login.account, login.package.clone());
+    let Stage::Waiting { since, wait, page } = &mut login.stage else {
+        return false;
+    };
+    *since = Instant::now();
+    *wait = SignInWait::Fresh;
+    let url = page.0.clone();
+    reg.revision += 1;
+    drop(reg);
+    ai_login::reopen_page(url, move |reason| registry().note(key, reason));
+    true
+}
+
+/// 開始一次 AI 登入（工作執行緒開始之前）。
+pub(crate) fn begin_ai_sign_in(service: &str, package: &str, data_dir: &Path) {
+    let Some(account) = Account::from_service(service) else {
+        return;
+    };
+    let had_credential = account.has_credential(package, data_dir);
+    let mut reg = registry();
+    reg.notices.remove(&(account, package.to_string()));
+    reg.ai_login = Some(AiLogin {
+        account,
+        package: package.to_string(),
+        data_dir: data_dir.to_path_buf(),
+        had_credential,
+        cancelled: false,
+        failed: None,
+        stage: Stage::Preparing,
+        code: None,
+    });
+    reg.ai_busy = true;
+    reg.revision += 1;
+}
+
+/// 進行中的 AI 登入進到下一個階段。
+fn set_stage(stage: Stage) {
+    let mut reg = registry();
+    if let Some(login) = reg.ai_login.as_mut() {
+        login.stage = stage;
+        reg.revision += 1;
+    }
+}
+
+/// 進行中的 AI 登入已開啟登入頁。
+pub(crate) fn ai_page_opened(url: &str) {
+    set_stage(Stage::Waiting {
+        since: Instant::now(),
+        wait: SignInWait::Fresh,
+        page: PageUrl(url.to_string()),
+    });
+}
+
+/// 進行中的 AI 登入已收到授權。
+pub(crate) fn ai_finishing() {
+    set_stage(Stage::Finishing);
+}
+
+/// 登入已完成（或選擇了官方程式），正在第一次取得用量。
+pub(crate) fn ai_reading() {
+    set_stage(Stage::Reading);
+}
+
+/// 剛登入的帳號已經有結果；AI 模組可能還在更新其他服務。
+pub(crate) fn ai_sign_in_done() {
+    let mut reg = registry();
+    if reg.ai_login.take().is_some() {
+        reg.revision += 1;
+    }
+}
+
+/// 登入頁帶回了不能使用的結果。任何本機網頁都能造成這種情況：只改變提示，不結束登入。
+pub(crate) fn ai_page_error() {
+    let mut reg = registry();
+    if let Some(Stage::Waiting { wait, .. }) = reg.ai_login.as_mut().map(|l| &mut l.stage) {
+        if *wait != SignInWait::PageError {
+            *wait = SignInWait::PageError;
+            reg.revision += 1;
+        }
+    }
+}
+
+/// 進行中的 AI 登入是哪個服務（只用於記錄）。
+pub(crate) fn ai_sign_in_service() -> &'static str {
+    match registry().ai_login.as_ref().map(|l| l.account) {
+        Some(Account::Ai(id)) => id,
+        _ => "",
+    }
+}
+
 /// 是否有登入正在進行：AI 帳號之間、行事曆與待辦帳號之間，同一時間都只能登入一個。
 #[must_use]
 pub fn sign_in_active(ai: bool) -> bool {
@@ -432,14 +676,76 @@ pub enum AiRequest {
         /// 使用者剛剛看過登入前的說明並選擇繼續（不需要說明的服務不看這個值）
         notice_accepted: bool,
     },
+    /// 不另外登入，改由這台電腦上的官方程式讀取（見 [`local_source`]）
+    UseLocal,
+    /// 從官方程式改回已保存的瀏覽器登入
+    UseBrowser,
     /// 登出
     SignOut,
 }
 
+/// 這個帳號可以改用的官方程式；沒有時為 `None`。會查看磁碟，不要每次重繪都呼叫。
+#[must_use]
+pub fn local_source(account: Account, data_dir: &Path) -> Option<LocalSource> {
+    match account {
+        Account::Ai(id) => ai_login::local_source(id, data_dir),
+        _ => None,
+    }
+}
+
+/// 帳號名稱下方的說明：從哪個官方程式讀取，或沒有用量的原因與可以怎麼做。只有固定文字。
+#[must_use]
+pub fn detail(account: Account, data_dir: &Path) -> Option<String> {
+    let Account::Ai(id) = account else {
+        return None;
+    };
+    let last = ai_login::LastFetch::of(id, data_dir);
+    if let Some(program) = ai_login::local_program_in_use(id, data_dir) {
+        return Some(
+            last.local_fault(id)
+                .map_or_else(|| format!("使用這台電腦上的 {program}"), str::to_string),
+        );
+    }
+    last.usage_denied().map(str::to_string)
+}
+
+/// 使用者是否選擇從官方程式讀取這個帳號的用量。
+#[must_use]
+pub fn reads_locally(account: Account, data_dir: &Path) -> bool {
+    matches!(account, Account::Ai(id) if ai_login::local_program_in_use(id, data_dir).is_some())
+}
+
+/// 這個小工具是否正從使用者安裝的官方程式讀取（解除安裝的說明要提到那些程式不受影響）。
+#[must_use]
+pub fn uses_local_programs(package: &str, data_dir: &Path) -> bool {
+    package == ai_login::WIDGET_ID && ai_login::uses_local_programs(data_dir)
+}
+
+/// 這個 AI 帳號有沒有保存瀏覽器登入（正在用官方程式讀取時也看得到）。
+#[must_use]
+pub fn sign_in_saved(account: Account, data_dir: &Path) -> bool {
+    matches!(account, Account::Ai(id) if ai_login::sign_in_saved(id, data_dir))
+}
+
+/// 目前不該執行外部程式的原因；由宿主在送出 AI 動作之前更新。
+static QUIET: Mutex<Option<Quiet>> = Mutex::new(None);
+
+/// 告訴連結層現在是不是正在玩遊戲或省電：這段期間不執行官方程式（連網更新不受影響）。
+pub fn set_quiet(quiet: Option<Quiet>) {
+    *QUIET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = quiet;
+}
+
+pub(crate) fn quiet() -> Option<Quiet> {
+    *QUIET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// 執行 AI 帳號的登入或登出。
 ///
-/// 登出立即執行，不必等進行中的抓取或登入：它們之後不會把權杖寫回來。登入則要等 AI 模組空出來；
-/// 等不到時留下說明，不會無聲無息地消失。
+/// 登出立即執行，不必等進行中的抓取或登入：它們之後不會把權杖寫回來。登入見 [`queue_sign_in`]。
 pub fn dispatch_ai_when_idle(
     account: Account,
     request: AiRequest,
@@ -449,14 +755,51 @@ pub fn dispatch_ai_when_idle(
     let (path, accepted) = match request {
         AiRequest::SignOut => (Some(account.disconnect_action()), false),
         AiRequest::SignIn { notice_accepted } => (account.connect_action(), notice_accepted),
+        // 使用者剛剛在清單選的；小工具送出的同一個動作不會被接受
+        AiRequest::UseLocal => (account.source_action("local"), true),
+        AiRequest::UseBrowser => (account.source_action("browser"), true),
     };
     let Some(path) = path.filter(|p| accepted || notice_required(p).is_none()) else {
         return;
     };
-    if crate::run_ai(&path, ctx, tx, accepted) != ai_login::Handled::Busy {
-        return;
+    if crate::run_ai(&path, ctx, tx, accepted) == ai_login::Handled::Busy {
+        queue_sign_in(account, path, ctx, tx, accepted);
     }
+}
+
+/// 這個動作要登入的 AI 帳號；其他動作為 `None`。
+pub(crate) fn sign_in_target(action_path: &str) -> Option<Account> {
+    let (name, service) = action_path.trim().split_once('?')?;
+    Account::from_service(service.trim()).filter(|a| name == "ai/login" && a.is_ai())
+}
+
+/// AI 模組正在忙：空出來時立刻開始這個登入。
+///
+/// 還在等瀏覽器的登入視為已放棄（使用者可能關掉了那個分頁），直接取消讓出位置；正在抓取用量時
+/// 等它結束，等不到就留下說明。只有最後一次要求的登入會開始。
+pub(crate) fn queue_sign_in(
+    account: Account,
+    path: String,
+    ctx: &crate::ActionContext<'_>,
+    tx: &Sender<LiveUpdate>,
+    accepted: bool,
+) {
     let queued = ConnectTrack::begin(account, ctx.widget_id);
+    let turn = {
+        let mut reg = registry();
+        if let Some(login) = reg
+            .ai_login
+            .as_mut()
+            .filter(|l| matches!(l.stage, Stage::Preparing | Stage::Waiting { .. }))
+        {
+            login.cancelled = true;
+            ai_login::cancel_login();
+        }
+        reg.revision += 1;
+        let turn = (reg.revision, account);
+        reg.ai_queued = Some(turn);
+        turn
+    };
     let (package, instance) = (ctx.widget_id.to_string(), ctx.instance_key.to_string());
     let (config, connection) = (ctx.config.clone(), ctx.connection_config.clone());
     let (data_dir, perms) = (ctx.data_dir.to_path_buf(), ctx.host_actions.to_vec());
@@ -471,13 +814,23 @@ pub fn dispatch_ai_when_idle(
             data_dir: &data_dir,
             host_actions: &perms,
         };
-        // 空出來的那一刻可能又被別的工作搶先：繼續等，直到真的開始或逾時
-        while ai_busy() || crate::run_ai(&path, &ctx, &tx, accepted) == ai_login::Handled::Busy {
-            if Instant::now() >= deadline {
-                queued.finish(Err("正在更新用量，沒有開始登入，請稍後再試"));
+        // 空出來的那一刻可能又被別的工作搶先：繼續等，直到真的開始、被取代或逾時
+        loop {
+            if registry().ai_queued != Some(turn) {
                 return;
             }
+            if !ai_busy() && crate::run_ai(&path, &ctx, &tx, accepted) != ai_login::Handled::Busy {
+                break;
+            }
+            if Instant::now() >= deadline {
+                queued.finish(Err("正在更新用量，沒有開始登入，請稍後再試"));
+                break;
+            }
             std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut reg = registry();
+        if reg.ai_queued == Some(turn) {
+            reg.ai_queued = None;
         }
     });
 }
@@ -515,24 +868,27 @@ pub(crate) fn end_ai_sign_out(
     }
 }
 
-/// 進行中的 AI 登入被服務拒絕：結束時顯示這個原因。
-pub(crate) fn ai_sign_in_refused(reason: &'static str) {
+/// 進行中的 AI 登入失敗：結束時顯示這個原因。
+pub(crate) fn ai_sign_in_failed(reason: &'static str) {
     if let Some(login) = registry().ai_login.as_mut() {
-        login.refused = Some(reason);
+        login.failed = Some(reason);
     }
 }
 
-/// 一次用量更新是否被服務拒絕（`reason`）；同一個原因只提示一次。
-pub(crate) fn ai_fetch_refused(service: &str, reason: Option<&'static str>) {
+/// 一次用量更新要說明的原因；成功（`None`）時收起之前的說明。同一個原因只提示一次。
+pub(crate) fn ai_fetch_note(service: &str, reason: Option<&'static str>) {
     let Some(account) = Account::from_service(service) else {
         return;
     };
     let key = (account, ai_login::WIDGET_ID.to_string());
     let mut reg = registry();
-    let shown = reg.notices.get(&key).map(|(_, text)| text.as_str());
+    let shown = reg.notices.get(&key).map(|(_, text, _)| text.as_str());
     match reason {
         Some(reason) if shown != Some(reason) => reg.note(key, reason),
-        None if shown == Some(ai_login::FETCH_REFUSED) => {
+        None if shown.is_some_and(|text| {
+            text == ai_login::FETCH_REFUSED || ai_login::is_quiet_text(text)
+        }) =>
+        {
             reg.notices.remove(&key);
             reg.revision += 1;
         }
@@ -545,8 +901,10 @@ pub(crate) fn ai_fetch_refused(service: &str, reason: Option<&'static str>) {
 pub fn cancel(account: Account, package: &str) -> bool {
     let mut reg = registry();
     if account.is_ai() {
+        // 還在排隊的登入：不再開始
+        let queued = reg.ai_queued.take_if(|(_, a)| *a == account).is_some();
         let Some(login) = reg.ai_login.as_mut().filter(|l| l.account == account) else {
-            return false;
+            return queued;
         };
         login.cancelled = true;
         ai_login::cancel_login();
@@ -557,6 +915,45 @@ pub fn cancel(account: Account, package: &str) -> bool {
         oauth::cancel_flow();
     }
     waiting
+}
+
+/// 小工具解除安裝：不再記得它的帳號狀態。憑證不見是因為解除安裝，不是授權失效。
+pub(crate) fn forget_package(package: &str) {
+    let mut reg = registry();
+    reg.health.retain(|(_, owner), _| owner != package);
+    if package == ai_login::WIDGET_ID {
+        reg.ai_seen.clear();
+    }
+    drop(reg);
+    forget_notices(package);
+}
+
+/// 清掉這個小工具留下的登入訊息。
+pub(crate) fn forget_notices(package: &str) {
+    let mut reg = registry();
+    reg.notices.retain(|(_, owner), _| owner != package);
+    reg.revision += 1;
+}
+
+/// 帳號清單顯示的內容可能改變了。
+pub(crate) fn touch() {
+    registry().revision += 1;
+}
+
+/// 這個帳號有幾項待辦修改還沒存回去：登出會捨棄它們，要先告訴使用者。
+#[must_use]
+pub fn unsaved_edits(account: Account, package: &str, data_dir: &Path) -> usize {
+    match account {
+        Account::TodoGoogle => todo::unsaved_edits(package, Provider::GoogleTasks, data_dir),
+        Account::TodoMicrosoft => todo::unsaved_edits(package, Provider::MicrosoftTodo, data_dir),
+        _ => 0,
+    }
+}
+
+/// 小工具載入時要知道的、還沒存回帳號的待辦修改（設定鍵、值）；沒有時為 `None`。
+#[must_use]
+pub fn unsaved_edits_state(package: &str, data_dir: &Path) -> Option<(&'static str, String)> {
+    todo::pending_wire(package, data_dir).map(|wire| (deskkit_common::todo_wire::EDITS_KEY, wire))
 }
 
 /// 小工具載入時就要知道的帳號狀態（設定鍵、值）：本機已有連結的行事曆或待辦帳號。
@@ -622,25 +1019,11 @@ pub(crate) fn before_ai_dispatch(path: &str, data_dir: &Path) {
     reg.ai_seen.extend(linked);
 }
 
-/// 要排隊的 AI 動作（登入或更新）開始之後；登出見 [`begin_ai_sign_out`]。
-pub(crate) fn after_ai_dispatch(path: &str, package: &str, data_dir: &Path) {
-    let path = path.trim();
+/// AI 登入或更新開始之後；登入見 [`begin_ai_sign_in`]，登出見 [`begin_ai_sign_out`]。
+pub(crate) fn after_ai_dispatch() {
+    let busy = ai_login::busy();
     let mut reg = registry();
-    if let Some(account) =
-        Account::all().find(|a| a.is_ai() && a.connect_action().as_deref() == Some(path))
-    {
-        reg.notices.remove(&(account, package.to_string()));
-        reg.ai_login = Some(AiLogin {
-            account,
-            package: package.to_string(),
-            data_dir: data_dir.to_path_buf(),
-            had_credential: account.has_credential(package, data_dir),
-            cancelled: false,
-            refused: None,
-            code: None,
-        });
-    }
-    reg.ai_busy = true;
+    reg.track_ai(busy);
     reg.revision += 1;
 }
 

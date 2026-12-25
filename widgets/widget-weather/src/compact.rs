@@ -11,9 +11,9 @@ use deskkit_sdk::{
 use super::hourly::CurveLayout;
 use super::large::{FactKind, pair_row};
 use super::{
-    METRIC_ICON_SIZE, Metric, RowLayout, WeatherData, WeatherStyle, WeatherWidget, at_end,
-    at_start, card, centered, column, divided_rows, empty_icon, icon_text, note_text, percent_text,
-    rain_chip, spread,
+    METRIC_ICON_SIZE, MISSING, Metric, RowLayout, WeatherData, WeatherStyle, WeatherWidget, at_end,
+    at_start, card, centered, column, divided_rows, empty_icon, icon_text, missing_text, note_text,
+    percent_text, rain_chip, spread,
 };
 
 /// 2×4 主氣溫字級與天氣圖示邊長 (DIP)：華氏三位數與圖示仍在 128 DIP 以內。
@@ -87,7 +87,7 @@ impl WeatherWidget {
         let icon = |side| centered(vec![Self::icon_or_blank(data, side)]);
         let mut children = vec![UiNode::Spacer];
         match self.style {
-            WeatherStyle::Standard => {
+            WeatherStyle::Standard | WeatherStyle::SunArc | WeatherStyle::Moon => {
                 children.push(icon(36));
                 children.push(UiNode::Spacer);
                 children.push(centered(vec![self.slim_temp(data, 22.0)]));
@@ -133,7 +133,11 @@ impl WeatherWidget {
                     children.push(caption(label, SemanticColor::Secondary));
                 }
                 children.push(UiNode::Spacer);
-                children.push(caption(metric.value, SemanticColor::Primary));
+                children.push(if metric.value == MISSING {
+                    missing_text(FONT_SECONDARY_MIN_DIP, SemanticColor::Primary)
+                } else {
+                    caption(metric.value, SemanticColor::Primary)
+                });
                 row(3.0, children)
             })
             .collect()
@@ -156,7 +160,10 @@ impl WeatherWidget {
                     column(0.0, self.slim_metric_rows(data, true)).with_flex_share(1.0),
                 ]
             }
-            WeatherStyle::Standard | WeatherStyle::Minimal => {
+            WeatherStyle::Standard
+            | WeatherStyle::Minimal
+            | WeatherStyle::SunArc
+            | WeatherStyle::Moon => {
                 let minimal = self.style == WeatherStyle::Minimal;
                 let mut top = vec![self.slim_temp(data, 24.0)];
                 let mut bottom = if minimal {

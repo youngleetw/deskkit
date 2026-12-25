@@ -1,5 +1,6 @@
 //! 時鐘的 4×4 與 6×4：主時間只佔一角，其餘放其他時區、日期、農曆與日出日落。
 
+use deskkit_sdk::sky::sun_times;
 use deskkit_sdk::{CARD_GAP_COMPACT_DIP, FONT_BODY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
 use super::{
@@ -9,7 +10,6 @@ use crate::almanac::{
     DayStyle, current_term, fact, ganzhi_year, holidays_from, iso_week, moment_line, month,
     moon_phase, section, terms_from, tile, week,
 };
-use crate::astro::sun_times;
 use crate::lunar::{format_lunar_short, lunar_from_epoch_day};
 use crate::shared::{
     caption, card, card_row, flexible_text, hstack, text, title, vstack, weekday_text,
@@ -28,8 +28,6 @@ impl Face<'_> {
     pub(super) fn large(&self) -> UiNode {
         let wide = self.size == WidgetSize::XLarge6x4;
         match (self.clock.style, wide) {
-            (Style::Classic, false) => self.classic_large(),
-            (Style::Classic, true) => self.classic_wide(),
             (Style::WorldClock, false) => self.world_grid(2, 4),
             (Style::WorldClock, true) => self.world_grid(3, 3),
             (Style::MinimalGiant, false) => self.giant_large(),
@@ -42,17 +40,20 @@ impl Face<'_> {
             (Style::AnalogHands, true) => self.faces(3, 2),
             (Style::Digits, false) => self.figures_large(),
             (Style::Digits, true) => self.figures_wide(),
+            // 經典；其餘風格各有自己的大尺寸版面（見 `dials`），不會走到這裡
+            (_, false) => self.classic_large(),
+            (_, true) => self.classic_wide(),
         }
     }
 
     // ---- 資料 ----
 
-    fn now(&self) -> LocalDateTime {
+    pub(super) fn now(&self) -> LocalDateTime {
         LocalDateTime::from_unix_ms(self.env.now_ms, self.env.offset_minutes)
     }
 
     /// 今天已經推算過的就沿用，否則以 `make` 推算並記下。
-    fn once_a_day<T: Clone>(
+    pub(super) fn once_a_day<T: Clone>(
         &self,
         slot: impl FnOnce(&mut DayCache) -> &mut Option<T>,
         make: impl FnOnce() -> T,
@@ -76,14 +77,14 @@ impl Face<'_> {
     }
 
     /// 本機時區對應的城市；不在城市表內時為 `None`。
-    fn local_city(&self) -> Option<&'static City> {
+    pub(super) fn local_city(&self) -> Option<&'static City> {
         city_of_offset(self.env.now_ms, self.env.offset_minutes)
     }
 
     /// 本地時間以外的城市，依清單的順序。
     ///
     /// 清單沒動過時為原本的六座，空位再依序補上其他城市。
-    fn cities(&self, count: usize) -> Vec<&'static City> {
+    pub(super) fn cities(&self, count: usize) -> Vec<&'static City> {
         let mut cities = if self.clock.cities.is_some() {
             self.remote_cities()
         } else {
@@ -115,7 +116,7 @@ impl Face<'_> {
     }
 
     /// 某城市當地今天的日出與日落 `(UNIX 秒, UNIX 秒)`。
-    fn sun(&self, city: &City) -> Option<(i64, i64)> {
+    pub(super) fn sun(&self, city: &City) -> Option<(i64, i64)> {
         let local =
             LocalDateTime::from_unix_ms(self.env.now_ms, city_offset_at(city, self.env.now_ms));
         sun_times(local.epoch_day, city.place.0, city.place.1)
@@ -131,20 +132,15 @@ impl Face<'_> {
     }
 
     /// 城市當地的 `06:35`。
-    fn clock_at(&self, city: &City, unix_secs: i64) -> String {
+    pub(super) fn clock_at(&self, city: &City, unix_secs: i64) -> String {
         let ms = u64::try_from(unix_secs).unwrap_or(0) * 1_000;
-        let (time, suffix) =
-            self.clock
-                .format_time(ms, city_offset_at(city, self.env.now_ms), false);
-        match suffix {
-            Some(suffix) => format!("{time} {suffix}"),
-            None => time,
-        }
+        self.clock
+            .time_text(ms, city_offset_at(city, self.env.now_ms))
     }
 
     /// 日出、日落與白晝。只知道時區、不知道使用者的位置：算的是該時區代表城市，
     /// 標籤一律寫出城市名；時區沒有對應的城市時不顯示。
-    fn sun_facts(&self) -> Vec<(String, String)> {
+    pub(super) fn sun_facts(&self) -> Vec<(String, String)> {
         let Some(city) = self.local_city() else {
             return Vec::new();
         };
@@ -163,7 +159,7 @@ impl Face<'_> {
     }
 
     /// 日期旁的資訊；農曆依設定顯示。
-    fn day_facts(&self) -> Vec<(String, String)> {
+    pub(super) fn day_facts(&self) -> Vec<(String, String)> {
         let now = self.now();
         let mut facts = Vec::with_capacity(8);
         if let Some(lunar) = &self.lunar_short {
@@ -181,7 +177,7 @@ impl Face<'_> {
         facts
     }
 
-    fn fact_column(facts: Vec<(String, String)>) -> UiNode {
+    pub(super) fn fact_column(facts: Vec<(String, String)>) -> UiNode {
         vstack(
             5.0,
             facts
@@ -210,7 +206,7 @@ impl Face<'_> {
     }
 
     /// 一座城市一行：晝夜與名稱、時差、時間。
-    fn city_line(&self, city: &City) -> UiNode {
+    pub(super) fn city_line(&self, city: &City) -> UiNode {
         hstack(
             CARD_GAP_COMPACT_DIP,
             vec![
@@ -250,7 +246,7 @@ impl Face<'_> {
         children
     }
 
-    fn next_week(&self, notes: bool) -> UiNode {
+    pub(super) fn next_week(&self, notes: bool) -> UiNode {
         let today = self.now().epoch_day;
         let make = || {
             week(
@@ -258,12 +254,26 @@ impl Face<'_> {
                 DayStyle {
                     today,
                     notes,
+                    sparse: false,
                     min_weeks: 0,
                     marked: NO_MARKS,
                 },
             )
         };
         self.once_a_day(|c| &mut c.week[usize::from(notes)], make)
+    }
+
+    /// 這個月的月曆，沒有農曆小字。
+    pub(super) fn plain_month(&self) -> UiNode {
+        let now = self.now();
+        let style = DayStyle {
+            today: now.epoch_day,
+            notes: false,
+            sparse: false,
+            min_weeks: 0,
+            marked: NO_MARKS,
+        };
+        month(now.year, now.month, false, style)
     }
 
     // ---- 經典 ----
@@ -375,7 +385,7 @@ impl Face<'_> {
     // ---- 世界時鐘 ----
 
     /// 清單沒動過時本地在第一格，其餘依原本的順序；使用者排過的清單也是本地在前。
-    fn grid_cities(&self, count: usize) -> Vec<&'static City> {
+    pub(super) fn grid_cities(&self, count: usize) -> Vec<&'static City> {
         if self.clock.cities.is_some() {
             return self.world_cities(count);
         }
@@ -596,7 +606,7 @@ impl Face<'_> {
     }
 
     /// 接下來的節氣與節日，依日期排列，至多 [`MAX_OCCASIONS`] 個。
-    fn occasions(&self, count: usize) -> Vec<UiNode> {
+    pub(super) fn occasions(&self, count: usize) -> Vec<UiNode> {
         let mut lines = self.once_a_day(
             |c| &mut c.occasions,
             || self.compute_occasions(MAX_OCCASIONS),
@@ -668,6 +678,7 @@ impl Face<'_> {
                                 let style = DayStyle {
                                     today: now.epoch_day,
                                     notes: true,
+                                    sparse: false,
                                     min_weeks: 0,
                                     marked: NO_MARKS,
                                 };

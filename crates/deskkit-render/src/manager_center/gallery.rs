@@ -69,7 +69,7 @@ pub const ROW_PREVIEWS: usize = 3;
 const PREVIEW_SLOT: (f32, f32) = (84.0, 38.0);
 const PREVIEW_GAP: f32 = 8.0;
 /// 圖示、名稱與說明至少要有的寬度：小預覽放不下時減少張數。
-const ROW_TEXT_MIN_W: f32 = 220.0;
+pub const ROW_TEXT_MIN_W: f32 = 220.0;
 /// 展開的內容下緣多留的空間。
 const BODY_PAD: f32 = 4.0;
 /// 選了類別時，內容在這個數量以內就直接展開。
@@ -294,6 +294,9 @@ pub struct SidebarLayout {
     pub height: f32,
 }
 
+/// 「更多小工具」與上面的類別之間的距離（中間有一條分隔線）。
+pub const MORE_ROW_GAP: f32 = 14.0;
+
 impl SidebarLayout {
     /// 依視圖建立側邊欄版面（類別清單與比對規則由呼叫端傳入）。
     ///
@@ -343,6 +346,9 @@ impl SidebarLayout {
             }
             SidebarView::Library => {
                 for row in tree {
+                    if matches!(row, SidebarRow::Category(id) if id == super::ia::SHELF_MORE) {
+                        y += MORE_ROW_GAP;
+                    }
                     layout.rows.push((row.clone(), y));
                     y += super::SIDEBAR_ROW_PITCH;
                 }
@@ -436,7 +442,8 @@ impl Default for ShelfState {
     }
 }
 
-/// 一種內容在 `size` 看得出不同的每種樣子與名稱；沒有樣式可選時只有一個，名稱是空的。
+/// 一種內容在 `size` 看得出不同的每種樣子與名稱；只有一個時名稱是空的：沒有別的可以比較，
+/// 樣式名稱說的特徵在這個尺寸也未必看得到，由呼叫端改用內容的名稱。
 #[must_use]
 pub fn shelf_looks(
     manifest: &WidgetManifest,
@@ -447,9 +454,11 @@ pub fn shelf_looks(
     if styles.is_empty() {
         return vec![(WidgetLook::of_mode(mode), String::new())];
     }
+    let single = styles.len() == 1;
     styles
         .into_iter()
         .map(|(style, name)| {
+            let name = if single { String::new() } else { name };
             let look = WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style),
@@ -564,6 +573,8 @@ pub struct ShelfBlock {
     pub looks: usize,
     /// 展開的程度（0 收合、1 展開；動畫途中在兩者之間）
     pub open: f32,
+    /// 完全展開時，樣式下面的說明區塊的高度（社群小工具；其他為 0）
+    pub detail: f32,
 }
 
 /// 清單中一種內容的版面。
@@ -579,6 +590,8 @@ pub struct BlockLayout {
     pub preview_scale: f32,
     /// 每種樣式完全展開時的位置；完全收合時是空的
     pub tiles: Vec<ShelfTile>,
+    /// 樣式下面的說明區塊完全展開時的位置
+    pub detail: Option<FocusRect>,
 }
 
 /// 一類內容：同一張卡片裡的幾列。
@@ -682,16 +695,17 @@ fn layout_previews(size: WidgetSize, looks: usize, row: FocusRect) -> (Vec<Focus
     (rects, scale)
 }
 
-/// 展示架清單的版面：同一類的內容是同一張卡片裡的幾列，展開的列往下長出它的樣式。
+/// 展示架清單的版面：同一類的內容是同一張卡片裡的幾列，展開的列往下長出它的樣式。只有一類時沒有
+/// 標題，除非 `always_heading`。
 #[must_use]
-pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32) -> ShelfLayout {
+pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32, always_heading: bool) -> ShelfLayout {
     let mut layout = ShelfLayout::default();
     let mut y = 0.0_f32;
     for (g, contents) in groups.iter().enumerate() {
         if g > 0 {
             y += GROUP_GAP;
         }
-        let heading = (groups.len() > 1).then_some(y);
+        let heading = (always_heading || groups.len() > 1).then_some(y);
         if heading.is_some() {
             y += HEADING_H + HEADING_GAP;
         }
@@ -710,6 +724,7 @@ pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32) -> ShelfLayout {
                 previews: Vec::new(),
                 preview_scale: 1.0,
                 tiles: Vec::new(),
+                detail: None,
             };
             if let Some(size) = block.size {
                 (out.previews, out.preview_scale) = layout_previews(size, block.looks, row);
@@ -718,7 +733,13 @@ pub fn layout_shelf(groups: &[Vec<ShelfBlock>], width: f32) -> ShelfLayout {
                     let (tiles, bottom) =
                         layout_tiles(size, block.looks, (inset, row.bottom), width - 2.0 * inset);
                     out.tiles = tiles;
-                    out.frame.bottom += (bottom + BODY_PAD - row.bottom) * block.open.min(1.0);
+                    let mut bottom = bottom + BODY_PAD;
+                    if block.detail > 0.0 {
+                        let area = FocusRect::new(0.0, bottom, width, bottom + block.detail);
+                        out.detail = Some(area);
+                        bottom = area.bottom;
+                    }
+                    out.frame.bottom += (bottom - row.bottom) * block.open.min(1.0);
                 }
             }
             y = out.frame.bottom;
@@ -1122,9 +1143,12 @@ mod tests {
             include_str!("../../../../widgets/widget-alarm/manifest.toml"),
             include_str!("../../../../widgets/widget-focus/manifest.toml"),
             include_str!("../../../../widgets/widget-timer/manifest.toml"),
+            include_str!("../../../../widgets/widget-sticky/manifest.toml"),
+            include_str!("../../../../widgets/widget-controls/manifest.toml"),
             include_str!("../../../../widgets/widget-media/manifest.toml"),
             include_str!("../../../../widgets/widget-weather/manifest.toml"),
             include_str!("../../../../widgets/widget-album/manifest.toml"),
+            include_str!("../../../../widgets/widget-home/manifest.toml"),
             include_str!("../../../../widgets/widget-stocks/manifest.toml"),
             include_str!("../../../../widgets/widget-ai-usage/manifest.toml"),
             include_str!("../../../../widgets/widget-launcher/manifest.toml"),
@@ -1194,10 +1218,17 @@ mod tests {
             ("碼錶", vec![("timer", Some("stopwatch"))]),
             ("鬧鐘", vec![("alarm", None)]),
             ("照片", vec![("album", None)]),
+            ("智慧家庭", vec![("home", None)]),
+            ("便條紙", vec![("sticky", None)]),
+            ("控制中心", vec![("controls", None)]),
             ("記憶體", vec![("system-monitor", Some("memory"))]),
             ("處理器", vec![("system-monitor", Some("cpu"))]),
             ("GPU", vec![("system-monitor", Some("gpu"))]),
-            ("農曆", vec![("time", Some("clock"))]),
+            // 行事曆與時鐘都有農曆的樣式
+            (
+                "農曆",
+                vec![("time", Some("calendar")), ("time", Some("clock"))],
+            ),
             ("行事曆", vec![("time", Some("calendar"))]),
             // 改名前的名稱也找得到
             ("處理序排行", vec![("system-monitor", Some("processes"))]),
@@ -1293,7 +1324,8 @@ mod tests {
                 for size in SHELF_SIZES {
                     let looks = shelf_looks(&manifest, mode, Some(size));
                     let named = looks.iter().filter(|(_, name)| !name.is_empty()).count();
-                    assert!(named == looks.len() || looks.len() == 1, "{at} {size:?}");
+                    let expected = if looks.len() == 1 { 0 } else { looks.len() };
+                    assert_eq!(named, expected, "{at} {size:?}");
                 }
             }
         }
@@ -1464,6 +1496,7 @@ mod tests {
                     size,
                     looks: shelf_looks(manifest, mode, size).len(),
                     open,
+                    detail: 0.0,
                 };
                 if modes.is_empty() {
                     vec![block(None)]
@@ -1472,7 +1505,12 @@ mod tests {
                 }
             })
             .collect();
-        let other = |size, looks| ShelfBlock { size, looks, open };
+        let other = |size, looks| ShelfBlock {
+            size,
+            looks,
+            open,
+            detail: 0.0,
+        };
         groups.push(vec![
             other(Some(size), 14),
             other(None, 1),
@@ -1519,7 +1557,7 @@ mod tests {
             let groups = shelf_blocks(size, 1.0);
             for width in LIST_WIDTHS {
                 let at = format!("{size:?} 寬 {width}");
-                let layout = layout_shelf(&groups, width);
+                let layout = layout_shelf(&groups, width, false);
                 let mut end = 0.0_f32;
                 for (contents, group) in groups.iter().zip(&layout.groups) {
                     let heading = group.heading.expect("heading");
@@ -1558,7 +1596,7 @@ mod tests {
                 }
                 assert!((layout.height - end).abs() < 0.01, "{at}");
                 // 只有一類時不需要標題
-                let single = layout_shelf(&groups[..1], width);
+                let single = layout_shelf(&groups[..1], width, false);
                 assert_eq!(single.groups[0].heading, None);
                 assert!(single.groups[0].card.top.abs() < 0.01);
             }
@@ -1570,7 +1608,7 @@ mod tests {
         for size in SHELF_SIZES {
             for width in LIST_WIDTHS {
                 let groups = shelf_blocks(size, 0.0);
-                let layout = layout_shelf(&groups, width);
+                let layout = layout_shelf(&groups, width, false);
                 for (content, block) in groups
                     .iter()
                     .flatten()
@@ -1606,8 +1644,9 @@ mod tests {
                 size: Some(size),
                 looks: 12,
                 open: 1.0,
+                detail: 0.0,
             };
-            let layout = layout_shelf(&[vec![block]], window - 272.0);
+            let layout = layout_shelf(&[vec![block]], window - 272.0, false);
             let tiles = &layout.groups[0].blocks[0].tiles;
             tiles
                 .iter()
@@ -1625,10 +1664,10 @@ mod tests {
     #[test]
     fn unfolding_a_row_never_moves_what_is_above_it() {
         let mut groups = shelf_blocks(WidgetSize::Medium4x2, 0.0);
-        let before = layout_shelf(&groups, 928.0);
+        let before = layout_shelf(&groups, 928.0, false);
         for open in [0.2, 0.7, 1.0] {
             groups[3][1].open = open;
-            let after = layout_shelf(&groups, 928.0);
+            let after = layout_shelf(&groups, 928.0, false);
             assert_eq!(before.groups[..3], after.groups[..3]);
             assert_eq!(before.groups[3].blocks[0], after.groups[3].blocks[0]);
             assert_eq!(

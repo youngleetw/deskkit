@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
+use deskkit_common::package::{PackageRegistry, PackageSource, is_opt_in_bundled};
 use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::{
     CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, effective_category_id,
@@ -127,9 +128,18 @@ pub struct PersistedLayout {
     /// 已啟用的小工具套件 ID 清單（明確清單；首次啟動前為空，由宿主填入起始組合）
     #[serde(default)]
     pub enabled_widgets: Vec<String>,
-    /// 使用者移除的內建小工具套件 ID（套件檔案隨主程式發行無法刪除，改以此清單隱藏；可一鍵還原）
+    /// 使用者移除的內建小工具套件 ID（套件檔案隨主程式發行無法刪除，改以此清單隱藏；可在
+    /// 「更多小工具」重新安裝）。永遠優先於 [`Self::added_bundled`]
     #[serde(default)]
     pub removed_bundled: Vec<String>,
+    /// 使用者安裝的選用內建小工具（預設不安裝的那些，見
+    /// [`deskkit_common::package::OPT_IN_BUNDLED_IDS`]）。舊版寫的檔案沒有這個欄位
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_or_default"
+    )]
+    pub added_bundled: Vec<String>,
     /// 各小工具獨立選用的卡片尺寸（依 `widget.id` 索引）
     #[serde(flatten, with = "deskkit_common::size_wire::by_key")]
     pub widget_sizes: HashMap<String, WidgetSize>,
@@ -276,6 +286,7 @@ impl Default for PersistedLayout {
             welcome_pending: false,
             enabled_widgets: Vec::new(),
             removed_bundled: Vec::new(),
+            added_bundled: Vec::new(),
             widget_sizes: HashMap::new(),
             widget_prefs: WidgetPreferences::default(),
             monitor_layouts: HashMap::new(),
@@ -306,6 +317,43 @@ impl Default for PersistedLayout {
 }
 
 impl PersistedLayout {
+    /// 探索套件，沒有安裝的內建小工具只列為可安裝。
+    #[must_use]
+    pub fn discover_packages(&self, search_dirs: &[(PathBuf, PackageSource)]) -> PackageRegistry {
+        PackageRegistry::discover_installed(search_dirs, &self.removed_bundled, &self.added_bundled)
+    }
+
+    /// 還原成先前的版面時，安裝了哪些小工具仍以 `current` 為準：套用情境與匯入都不改它，
+    /// 期間安裝或移除的不可跟著被還原。
+    pub fn keep_package_choices(&mut self, current: &Self) {
+        self.removed_bundled.clone_from(&current.removed_bundled);
+        self.added_bundled.clone_from(&current.added_bundled);
+    }
+
+    /// 記下「使用者要這個內建小工具」。
+    pub fn mark_installed(&mut self, widget_id: &str) {
+        self.removed_bundled.retain(|id| id != widget_id);
+        if is_opt_in_bundled(widget_id) && !self.added_bundled.iter().any(|id| id == widget_id) {
+            self.added_bundled.push(widget_id.to_string());
+        }
+    }
+
+    /// 記下「使用者移除了這個小工具」：之後的更新都不會把它裝回來。
+    pub fn mark_removed(&mut self, widget_id: &str) {
+        self.added_bundled.retain(|id| id != widget_id);
+        if !self.removed_bundled.iter().any(|id| id == widget_id) {
+            self.removed_bundled.push(widget_id.to_string());
+        }
+    }
+
+    /// 從「更多小工具」安裝內建小工具：只回到小工具庫。沒有安裝時留在啟用清單裡的鍵（切換情境、
+    /// 回到舊版再升級）一併拿掉，否則會自己回到桌面上；設定與位置不動。
+    pub fn install_to_library(&mut self, widget_id: &str) {
+        self.mark_installed(widget_id);
+        self.enabled_widgets
+            .retain(|key| deskkit_common::package_of(key) != widget_id);
+    }
+
     /// 取得指定小工具實際生效的色調（有單獨覆寫時用覆寫，否則沿用全域色調）。
     #[must_use]
     pub fn effective_tone_for(&self, widget_id: &str) -> WidgetToneConfig {
@@ -982,5 +1030,68 @@ mod tests {
         assert!(kept.onboarding_completed);
         assert_eq!(kept.enabled_widgets, Vec::<String>::new());
         assert_eq!(kept.removed_bundled, vec!["com.deskkit.stocks"]);
+    }
+
+    /// 0.10／0.11 的版面檔沒有「裝過的選用小工具」清單：選用的不安裝，其他照舊；移除過的不會回來。
+    #[test]
+    fn layouts_from_older_versions_keep_every_choice() {
+        use deskkit_common::package::BundledState::{Installed, New, Removed};
+
+        let home = "com.deskkit.home";
+        let old = |removed: &str| {
+            let raw = format!(
+                r#"{{"schema_version": 3, "locked": false, "theme": "dark",
+                "enabled_widgets": ["com.deskkit.time"], "removed_bundled": [{removed}],
+                "onboarding_completed": true}}"#
+            );
+            parse_and_migrate_layout(&raw).expect("0.11 layout")
+        };
+        let state = |layout: &PersistedLayout, id: &str| {
+            deskkit_common::package::bundled_state(
+                id,
+                &layout.removed_bundled,
+                &layout.added_bundled,
+            )
+        };
+        let plain = old("");
+        assert_eq!(state(&plain, "com.deskkit.stocks"), Installed);
+        assert_eq!(state(&plain, home), New);
+        assert_eq!(plain.enabled_widgets, ["com.deskkit.time"]);
+        let without_stocks = old(r#""com.deskkit.stocks", "com.example.unknown""#);
+        assert_eq!(state(&without_stocks, "com.deskkit.stocks"), Removed);
+        assert_eq!(state(&without_stocks, "com.deskkit.time"), Installed);
+
+        // 裝了選用的小工具：新版讀回來還在；舊版存檔時不認得的欄位會消失，再升級就是沒裝過
+        let mut layout = without_stocks;
+        layout.install_to_library(home);
+        layout.install_to_library(home);
+        assert_eq!(layout.added_bundled, [home]);
+        let raw = serde_json::to_string(&layout).expect("json");
+        let again = parse_and_migrate_layout(&raw).expect("reload");
+        assert_eq!(again, layout);
+        let mut older: serde_json::Value = serde_json::from_str(&raw).expect("value");
+        assert!(
+            older
+                .as_object_mut()
+                .is_some_and(|o| o.remove("added_bundled").is_some())
+        );
+        let back = parse_and_migrate_layout(&older.to_string()).expect("downgraded");
+        assert_eq!(state(&back, home), New);
+        assert_eq!(state(&back, "com.deskkit.stocks"), Removed);
+        // 清單內容看不懂時當成沒有，不讓整份版面失敗
+        older["added_bundled"] = serde_json::json!({"x": 1});
+        let odd = parse_and_migrate_layout(&older.to_string()).expect("odd list");
+        assert_eq!(odd.added_bundled, Vec::<String>::new());
+
+        // 移除後再安裝：只回到小工具庫，留在啟用清單裡的鍵不會讓它自己上桌面
+        layout.mark_removed(home);
+        assert_eq!(state(&layout, home), Removed);
+        assert_eq!(layout.added_bundled, Vec::<String>::new());
+        layout
+            .enabled_widgets
+            .extend([home.into(), format!("{home}#2")]);
+        layout.install_to_library(home);
+        assert_eq!(state(&layout, home), Installed);
+        assert_eq!(layout.enabled_widgets, ["com.deskkit.time"]);
     }
 }

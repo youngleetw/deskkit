@@ -35,6 +35,7 @@ use deskkit_desktop::{
 use deskkit_render::{FrameDiffCache, LauncherSheet, TileImage, TileImages};
 
 use crate::ActiveWidget;
+use crate::launcher_posters::{self, PosterSource};
 
 /// 系統圖示的邊長（像素）：`4×2` 的 56 DIP 圖示在 171% 縮放下仍清晰。32 個約 1.2 MiB。
 const ICON_PX: u32 = 96;
@@ -82,6 +83,12 @@ struct Shared {
     notices: Vec<LauncherNotice>,
     /// 要在管理中心開啟設定的實例（「其他 N 個」）
     configure: Option<String>,
+    /// 使用者替項目挑好的海報：實例鍵、項目原始文字、圖片
+    picked: Option<(String, String, PathBuf)>,
+    /// 選擇圖片的視窗開著（一次一個）
+    picking: bool,
+    /// 要重新讀取海報的實例
+    reload: Option<String>,
 }
 
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(Mutex::default);
@@ -109,7 +116,13 @@ fn is_official_launcher(widget: &ActiveWidget) -> bool {
 pub fn handle(widget: &mut ActiveWidget, action_path: &str, configs_dir: &Path) -> bool {
     let action = action_path.trim();
     let slot = launcher::slot_of_open_action(action);
-    if slot.is_none() && action != launcher::ADD_ACTION && action != launcher::MORE_ACTION {
+    let poster = launcher::slot_of_poster_action(action);
+    let others = [
+        launcher::ADD_ACTION,
+        launcher::MORE_ACTION,
+        launcher::RELOAD_POSTERS_ACTION,
+    ];
+    if slot.is_none() && poster.is_none() && !others.contains(&action) {
         return false;
     }
     if !is_official_launcher(widget) {
@@ -121,12 +134,72 @@ pub fn handle(widget: &mut ActiveWidget, action_path: &str, configs_dir: &Path) 
     }
     if let Some(slot) = slot {
         open_slot(widget, slot, configs_dir);
+    } else if let Some(slot) = poster {
+        pick_poster(widget, slot);
+    } else if action == launcher::RELOAD_POSTERS_ACTION {
+        shared().reload = Some(widget.id().to_string());
+        wake_thread(current_thread_id());
     } else if action == launcher::ADD_ACTION {
         add_item(widget, configs_dir);
     } else {
         shared().configure = Some(widget.id().to_string());
     }
     true
+}
+
+/// 在自己的執行緒上開啟選擇圖片的視窗；選好後由 [`poll`] 寫進設定。
+fn pick_poster(widget: &ActiveWidget, slot: usize) {
+    let Some(raw) = widget.config_values.get(&item_key(slot)).cloned() else {
+        return;
+    };
+    let mut state = shared();
+    if state.picking {
+        return;
+    }
+    let id = widget.id().to_string();
+    let owner = widget.window.hwnd().0 as isize;
+    let ui_thread = current_thread_id();
+    let spawned = std::thread::Builder::new()
+        .name("deskkit-launcher-poster".to_string())
+        .spawn(move || {
+            let filter = deskkit_desktop::actions::FileTypeFilter {
+                label: ui_copy::LAUNCHER_PICK_POSTER_FILTER,
+                extension: launcher_posters::PICK_FILTER,
+            };
+            let path = deskkit_desktop::actions::pick_file_dialog(
+                owner,
+                ui_copy::LAUNCHER_PICK_POSTER_TITLE,
+                filter,
+            );
+            let mut state = shared();
+            state.picking = false;
+            state.picked = path.map(|path| (id, raw, path));
+            drop(state);
+            wake_thread(ui_thread);
+        });
+    match spawned {
+        Ok(_) => state.picking = true,
+        Err(err) => tracing::warn!(%err, "無法開啟選擇圖片的視窗"),
+    }
+}
+
+/// 把挑好的海報記進這張卡片的設定；卡片已經移除時不動。
+fn save_picked(
+    widgets: &mut [ActiveWidget],
+    configs_dir: &Path,
+    (id, raw, path): (String, String, PathBuf),
+) {
+    let Some(widget) = widgets
+        .iter_mut()
+        .find(|w| w.id() == id && is_official_launcher(w))
+    else {
+        return;
+    };
+    let picked = launcher_posters::with_picked(&widget.config_values, &raw, &path);
+    widget
+        .config_values
+        .insert(launcher_posters::PICKED_KEY.to_string(), picked);
+    save_and_push(widget, configs_dir);
 }
 
 /// 不能開啟其中項目的資料夾：DeskKit 的資料夾（設定、權杖、使用者安裝的套件）與內建套件資料夾。
@@ -227,6 +300,11 @@ pub fn add_vetted_item(widget: &mut ActiveWidget, text: String, configs_dir: &Pa
         return;
     };
     widget.config_values.insert(item_key(slot), text);
+    save_and_push(widget, configs_dir);
+}
+
+/// 寫入設定檔並推送給小工具。
+fn save_and_push(widget: &mut ActiveWidget, configs_dir: &Path) {
     let defaults = widget.pkg.manifest.default_config_map();
     crate::save_status::check_config(
         widget.id(),
@@ -257,10 +335,24 @@ pub fn configured_items(values: &BTreeMap<String, String>) -> Vec<(usize, &str)>
     items
 }
 
-fn fingerprint(items: &[(usize, &str)]) -> u64 {
+fn fingerprint(items: &[(usize, &str)], posters: Option<&PosterSource>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     items.hash(&mut hasher);
+    posters.hash(&mut hasher);
     hasher.finish()
+}
+
+/// 啟動器卡片的全部圖片：系統圖示，海報風格再換上找得到的海報。
+pub fn load_images<S: AsRef<str>>(
+    items: &[(usize, S)],
+    posters: Option<&PosterSource>,
+    policy: &LaunchPolicy,
+) -> TileImages {
+    let mut images = load_icons(items, policy);
+    if let Some(source) = posters {
+        source.load(items, policy, &mut images);
+    }
+    images
 }
 
 /// 通過檢查的項目的系統圖示；網址與郵件沒有。
@@ -287,10 +379,19 @@ pub fn poll(
     widgets: &mut [ActiveWidget],
     configs_dir: &Path,
 ) -> (Vec<LauncherNotice>, Option<String>) {
+    let picked = shared().picked.take();
+    if let Some(picked) = picked {
+        save_picked(widgets, configs_dir, picked);
+    }
     let mut state = shared();
     state
         .icons
         .retain(|id, _| widgets.iter().any(|w| w.id() == id));
+    if let Some(id) = state.reload.take() {
+        if let Some(icons) = state.icons.get_mut(&id) {
+            icons.ready = None;
+        }
+    }
     for widget in widgets.iter_mut().filter(|w| is_official_launcher(w)) {
         if !state.icons.contains_key(widget.id()) {
             state
@@ -304,7 +405,10 @@ pub fn poll(
         let generation = widget.sandbox.config_generation();
         if icons.generation != generation {
             icons.generation = generation;
-            icons.wanted = fingerprint(&configured_items(&widget.config_values));
+            icons.wanted = fingerprint(
+                &configured_items(&widget.config_values),
+                PosterSource::of(&widget.config_values).as_ref(),
+            );
         }
         if std::mem::take(&mut icons.fresh) {
             widget.diff_cache = FrameDiffCache::default();
@@ -336,12 +440,13 @@ fn spawn_icon_load(
     fp: u64,
 ) -> bool {
     let policy = launch_policy(widget, configs_dir);
+    let posters = PosterSource::of(&widget.config_values);
     let worker_id = widget.id().to_string();
     let ui_thread = current_thread_id();
     let spawned = std::thread::Builder::new()
         .name("deskkit-launcher-icons".to_string())
         .spawn(move || {
-            let images = Arc::new(load_icons(&items, &policy));
+            let images = Arc::new(load_images(&items, posters.as_ref(), &policy));
             let mut state = shared();
             if let Some(icons) = state.icons.get_mut(&worker_id) {
                 icons.loading = None;
@@ -420,6 +525,7 @@ mod tests {
         let items = configured_items(&config);
         assert_eq!(items, vec![(2, "https://a.com"), (10, "https://b.com")]);
         let same = values(&[("item_2", "https://a.com"), ("item_10", "https://b.com")]);
+        let fingerprint = |items: &[(usize, &str)]| fingerprint(items, None);
         assert_eq!(fingerprint(&items), fingerprint(&configured_items(&same)));
         let moved = values(&[("item_3", "https://a.com"), ("item_10", "https://b.com")]);
         assert_ne!(fingerprint(&items), fingerprint(&configured_items(&moved)));

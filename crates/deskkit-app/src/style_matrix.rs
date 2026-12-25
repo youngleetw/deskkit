@@ -37,6 +37,7 @@ fn affects_layout(key: &str) -> bool {
                 | "phase"
                 | "todo_layout"
                 | "layout"
+                | "style"
                 | "unit"
         )
 }

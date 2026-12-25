@@ -35,7 +35,9 @@
 hello-widget/
 ├── Cargo.toml        # crate-type = ["rlib", "cdylib"]，feature wasm-component
 ├── manifest.toml     # 套件資訊、權限、設定項目
-└── src/lib.rs        # 實作 Widget，最後一行 export_widget!
+├── README.md         # 給使用者看的說明
+├── LICENSE           # 預設 Apache-2.0
+└── src/lib.rs        # 實作 Widget 與測試，export_widget! 匯出
 ```
 
 ```toml
@@ -48,7 +50,7 @@ default = []
 wasm-component = ["deskkit-sdk/wasm-component"]
 
 [dependencies]
-deskkit-sdk = { path = "C:/src/deskkit/crates/deskkit-sdk" }
+deskkit-sdk = { git = "https://github.com/youngleetw/deskkit", tag = "sdk-0.6.0" }
 ```
 
 `wasm-component` feature 由 `wgt build` 自動開啟；沒開的時候 `export_widget!` 是空巨集，所以 `cargo test` 可以直接在本機跑。
@@ -248,6 +250,17 @@ UiNode::HStack {
 | `Slider` | `action_id`, `label`, `ratio`, `color` | 拖曳滑桿（填充槽＋圓形滑鈕）；搭配 `[[actions]].drag = true` 時成為卡片內拖曳區域，水平軸 `ratio` 為 0.0–1.0。高 28 DIP；扁平節點的 `style.padding` 為上下各讓出的高度，6 時與純進度條同高（16 DIP）、旋鈕較小，按得到的範圍仍至少 24 DIP |
 | `Image` | `asset_id`, `corner_radius` | 宿主提供的圖像資源 |
 
+宿主另外會畫幾種帶參數的圖形，寫成 `Image` 的 `asset_id`：`icon:<名稱>:<參數>@<寬>x<高>`（12–480 DIP）。
+小工具只給算好的數字，線寬與顏色由宿主依主題與玻璃決定；請自行設定 `accessible_label`。參數不對時不會畫出圖形。
+
+| 名稱 | 參數 | 例子 |
+| :--- | :--- | :--- |
+| `dial_digits`、`dial_square`、`dial_simple` | `時.分[.秒]`，之後可加 `:night`（深色錶面）、`:day`（淺色錶面）、`:am` 或 `:pm` | `icon:dial_square:19.56@128x128` |
+| `moon` | 月相（0 為朔、0.5 為望），之後可加傾角（度，南半球為 180） | `icon:moon:0.37@96x96` |
+| `sun_arc` | `日出,日落,現在`，皆為一天的比例 | `icon:sun_arc:0.275,0.716,0.48@304x76` |
+| `year_dots` | `欄.列.已過.總數`，之後可加 `:months`（一列一個月）與 `:labels`（列首月份） | `icon:year_dots:23.16.358.365@128x98` |
+| `day_bar` | `現在,起-迄[,起-迄]`，皆為一天的比例 | `icon:day_bar:0.5,0.33-0.71@160x14` |
+
 捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字。
 
 ```rust
@@ -438,7 +451,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
 | `calendar.open` | `calendar/open?https://…` | 點擊 | 用瀏覽器開啟行程的網頁；只接受這個小工具收到的行程所附的 `https` 連結 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
-| `devices.refresh` | `devices/refresh` | 點擊 | 立即重新讀取電池與已連接裝置的電量；下一批遙測就是結果 |
+| `devices.refresh` | `devices/refresh`、`devices/settings` | 點擊 | 立即重新讀取電池與已連接裝置的電量（下一批遙測就是結果）；開啟這個小工具自己的設定頁 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
@@ -446,6 +459,10 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `card.prompt` | `card/prompt?action=<動作 ID>&initial=<文字>` | 點擊 | 開啟文字輸入框：標題、提示字、按鈕與檢查方式取自該 `[[actions]]`（必須有 `prompt_text = true`），送出後以 `on_action_with_payload(id, 文字)` 送回。用 `deskkit_sdk::card_prompt_uri(id, initial)` 組出網址 |
 | `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 | `album.control` | `album/next`、`prev`、`toggle`、`pick-folder`、`rescan` | 點擊 | 換照片、暫停與選擇照片資料夾（目前只開放官方小工具） |
+| `home.control` | `home/set`、`power`、`run`、`scene`、`refresh`、`manage` | 點擊 | 操作使用者加入的家庭裝置與場景（實驗中，目前只開放官方小工具） |
+| `media.lyrics` | `lyrics/pick-folder` | 點擊 | 選擇放 `.lrc` 歌詞檔的資料夾（目前只開放官方小工具） |
+| `launcher.open` | `launcher/open?slot=N`、`add`、`more`、`poster?slot=N`、`reload-posters` | 點擊 | 開啟第 N 個項目、開啟設定；`poster` 只開啟選圖片的視窗，小工具拿不到路徑與圖片 |
+| `system.controls` | `controls/switch?wifi=on`、`controls/brightness?62`、`controls/settings?colors` | 點擊 | 切換 `wifi`、`bluetooth`、`hdr`（要寫明 `on` 或 `off`），設定內建螢幕亮度，開啟 `wifi`、`bluetooth`、`display`、`colors`、`sound` 設定頁（目前只開放官方小工具）。宿主以設定鍵 `controls_state` 送回 `wifi:on;bluetooth:off~;hdr:none;dark:on;light:62;screen:2560x1440@144`：`~` 是切換中，`!` 是上一次沒有成功，`locked` 是要到設定切換，`none` 是這台電腦沒有 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
@@ -619,6 +636,11 @@ card_only = false                     # true 時只在卡片上使用（例如�
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
 drag_end = false                      # 與 drag 一起使用，true 時放開才生效（見下方說明）
 visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只在設定符合時才有意義，見下方說明
+
+[preview.all]                         # 選填：預覽圖（`wgt preview`、社群倉庫）使用的設定，套用到全部樣式；
+city = "臺北"                         # 鍵必須是上面宣告過的 [[config]]。不影響使用者的預設值
+[preview.trend]                       # 只套用到這一種樣式，優先於 all。名稱是樣式選項的 value；
+city = "東京"                         # 有 mode 時是「<mode>-<樣式>」，沒有樣式選項時是 default
 ```
 
 `wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
@@ -645,14 +667,17 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 
 | 用途 | `picture` |
 | :--- | :--- |
-| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
-| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
-| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
+| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits`、`dial_ticks`、`dial_square`、`dial_simple`、`clock_big`、`dials_world`、`date_vertical` |
+| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`dots_year`、`timer_ring`、`timer_value` |
+| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`link_quality`、`top_list`、`list_bars` |
 | 待辦版面 | `todo_list`、`todo_grid`、`todo_focus` |
+| 啟動器 | `launcher_folder`、`launcher_posters` |
+| 便條紙 | `sticky_yellow`、`sticky_pink`、`sticky_green`、`sticky_blue` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
+| 家庭 | `home_overview`、`home_device`、`home_scenes` |
 | 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
-| 媒體 | `player`、`player_volume`、`player_cover` |
-| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
+| 媒體 | `player`、`player_volume`、`player_cover`、`vinyl`、`lyrics`、`spectrum` |
+| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`moon_disc`、`sun_curve`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
 
 **資料夾（`presentation = "folder"`）**：設定頁顯示路徑與「選擇資料夾…」。只能用在 `type = "text"`，而且必須同時寫
@@ -662,6 +687,14 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 **照片**：`photo:<格>:fill` 或 `photo:<格>:<左>,<上>,<寬>,<高>`（DIP，格為 0–2）的 `Image` 由宿主畫上目前的照片，後面加 `:shade`
 會依亮度壓暗上緣讓文字清楚，加 `:probe` 只告訴宿主格子大小。宿主以設定鍵 `album_state` 送回
 `v1;狀態;第幾張;總數;暫停;日期;略過數`。按鈕圖示加 `:hover`（例如 `next:hover`）時只在滑鼠移入卡片時出現。目前只有官方相簿會有照片。
+
+**色底**：`panel:<色調>[:solid]` 的 `Image` 鋪滿所在的容器、不占位置，畫在同一個容器的其他內容後面。色調為 `tray`（中性收納格）、
+`handle`（小把手）、`key`（與按鈕相同的底）、`accent`、`yellow`、`pink`、`green`、`blue`；濃淡由宿主依主題與玻璃透明度決定，
+`:solid` 是實色。四種顏色放在卡片最外層就是一張便條紙：淡色紙配深色字，深色主題稍深；全透明玻璃沒有紙，只在左緣留一小條顏色。
+`accent:solid` 上面的文字與圖示自動換成白色。
+
+**海報按鈕**：`Button` 的 `icon` 寫 `poster:<寬>x<高>:<圓角>:<0|1>:<sym|txt>:<內容>`（用 `deskkit_sdk::poster_tile::PosterTile` 組出）。
+宿主有直式圖片時裁切填滿，沒有時以程式圖示的顏色為底、畫上圖示或字符，第四欄為 `1` 就在格子裡寫名稱。目前只有官方啟動器會有海報圖片。
 
 **清單（`presentation = "list"`）**：讓使用者逐項新增、編輯、排序與移除，不必在一格文字裡自己打分隔符號。
 只能用在 `type = "text"`，細節寫在 `list`：
@@ -732,6 +765,10 @@ disk-space = ["disk.space"]                    # 鍵是 mode 的選項值
 [permissions.telemetry_hidden_at.all]          # 選填：mode = "all" 時，某些尺寸看不到的頻道
 "disk.io" = ["small_2x2"]
 
+[permissions.telemetry_when."disk.io"]         # 選填：設定符合時才採集
+key = "mode"
+any_of = ["disk-io", "all"]
+
 [[config]]
 key = "mode"
 label = "模式"
@@ -763,6 +800,8 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   其他小工具也在用的頻道照樣會採集，你的小工具仍可能在別的模式收到有權限的資料。
 - **`[permissions.telemetry_hidden_at.<mode>]`**：`頻道 = [尺寸]`，宿主在這些尺寸不為這張卡片採集該頻道
   （例如小卡片放不下程式排行）。只列出任何設定下都看不到的組合；同樣只影響採集，不改變權限。
+- **`[permissions.telemetry_when."頻道"]`**：選填，寫法與 `visible_when` 相同（`key` 加 `equals` 或 `any_of`）。設定符合時才採集這個頻道，
+  例如只有某一種顯示風格用得到的磁碟空間；同樣只影響採集，不改變權限。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫不列出標成 `legacy` 的 `mode` 選項；
   設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
 - **小工具庫的樣式**：小工具庫把每種顯示內容（`mode`）的每個樣式都列成一張可以直接加入的預覽，不必另外登記。
@@ -810,10 +849,11 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 | :--- | :--- | :--- |
 | 記憶體 | 8 MiB | 該次呼叫失敗 |
 | 單次呼叫的運算量 | 200 萬步（fuel） | 該次呼叫中止 |
-| 單次呼叫的時間：`on_render`、`on_telemetry`、`on_wakeup`、`on_suspend`／`on_resume` | 約 100–200 ms（牆鐘保底，時鐘每 100 ms 一跳、2 跳） | 該次呼叫中止 |
-| 單次呼叫的時間：`on_init`、`on_config_changed`、`on_action` | 約 1 秒（10 跳） | 該次呼叫中止 |
-| 成功但太慢的呼叫：`on_render` 等常態呼叫 | 50 ms | 回傳結果照用，但記一次失敗 |
-| 成功但太慢的呼叫：`on_init` 等偶發呼叫 | 500 ms | 回傳結果照用，但記一次失敗 |
+| 單次呼叫的時間：`on_render`、`on_telemetry`、`on_wakeup`、`on_suspend`／`on_resume` | 約 100–200 ms（時鐘每 100 ms 一跳、2 跳）；到時自己用掉的處理器時間還不到 50 ms 就延長，最久約 1 秒 | 該次呼叫中止；因延長到底而中止的不算失敗 |
+| 單次呼叫的時間：`on_init`、`on_config_changed`、`on_action` | 約 1 秒（10 跳）；到時處理器時間還不到 500 ms 就延長，最久約 1.8 秒 | 同上 |
+| 在回呼裡睡眠（`std::thread::sleep` 等） | 不允許 | 該次呼叫中止；要在之後醒來請用 `host_request_wakeup` |
+| 成功但太慢的呼叫：`on_render` 等常態呼叫 | 50 ms 處理器時間 | 回傳結果照用，但記一次失敗 |
+| 成功但太慢的呼叫：`on_init` 等偶發呼叫 | 500 ms 處理器時間 | 回傳結果照用，但記一次失敗 |
 | `on_render` 回傳的節點數 | 512 | 整次輸出作廢並記一次失敗（不會截斷） |
 | `on_render` 回傳的文字總量 | 64 KiB | 同上 |
 | `on_render` 單一字串（文字、圖示、顏色） | 4 KiB | 同上 |
@@ -877,7 +917,10 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # �
 
 | 指令 | 說明 |
 | :--- | :--- |
-| `wgt new <目錄> <widget-id> <顯示名稱> [--sdk <DeskKit 原始碼目錄>]` | 建立專案。省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄、`wgt.exe` 的上層目錄 |
+| `wgt new <目錄> <widget-id> <顯示名稱> [--template value\|list\|clock]` | 以範本建立專案。SDK 預設取自公開儲存庫的標籤；`--sdk <原始碼目錄>`（或環境變數 `DESKKIT_SDK_DIR`）改用本機原始碼，`--sdk-git`、`--sdk-tag` 指定其他來源 |
+| `wgt check [專案目錄] [--store] [--skip-tests] [--out <目錄>] [--app <deskkit-app.exe>]` | 清單、建置、大小、沙盒、排版、預覽圖與測試。`--store` 加上社群倉庫的規則；`--official` 只給官方小工具使用（允許保留的 ID 前綴） |
+| `wgt preview [專案目錄] [--out <目錄>] [--app <deskkit-app.exe>]` | 每個樣式 × 尺寸 × 深淺色各一張 PNG 與 `overview.html`；預設放在 `dist\previews` |
+| `wgt describe [專案目錄]` | 以 JSON 印出清單的內容（社群倉庫的索引產生器使用） |
 | `wgt build [專案目錄] [--install] [--force]` | 編譯、預編譯並輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`；`--install` 順便安裝；`--force` 允許裝回較舊的版本 |
 | `wgt verify <manifest.toml>` | 檢查 Manifest 與版本相容性 |
 | `wgt install <套件資料夾> [--force] [--yes] [--packages-root <目錄>] [--expect-manifest-sha256 <hex>] [--expect-wasm-sha256 <hex>]` | 從 `widget.wasm` 在本機預編譯，安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`；給了 `--expect-*` 時，檔案雜湊不符就中止。`com.deskkit.` 開頭的 ID 一律拒絕。顯示權限說明後需輸入 `y` 同意；非互動環境（腳本、CI）需加 `--yes`，或同時給兩個 `--expect-*`，否則不安裝也不寫入任何檔案 |
@@ -919,6 +962,6 @@ DeskKit 更新後若載入失敗，重新安裝或用新版的 `wgt` 重新 `bui
 - **多語系**：介面文字與 Manifest 標籤目前只有一種語言。
 - **Rust 以外的語言**：介面本身是標準的 WASM Component（WIT），理論上任何能產生 Component 的語言都可以，
   但目前只有 Rust SDK，其他語言沒有範本也沒有測試過。
-- **簽章與市集**：套件沒有數位簽章，也沒有集中的下載來源。
+- **簽章與市集**：套件沒有數位簽章，也沒有集中的下載來源。社群倉庫的設計見 [WIDGET_STORE_DESIGN.md](./WIDGET_STORE_DESIGN.md)，還沒有上線。
 
 這些項目的規劃見 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。

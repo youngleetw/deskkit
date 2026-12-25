@@ -9,7 +9,7 @@
 //! - 沒有公開資料佐證或標為未實測的查詢，必須由使用者開啟 [`Policy::try_unverified`] 才送出。
 //! - 讀不到就是讀不到，不以猜測的數值代替。
 //!
-//! 所有協定都依淨室規格撰寫，DeskKit 沒有在任何一部裝置上實機驗證過。
+//! 所有協定都依淨室規格撰寫；在實機上確認過讀數的產品列在 [`registry::VERIFIED`]，其餘都沒有實測過。
 
 #![forbid(unsafe_code)]
 // 對照表是逐列抄錄的資料，拆成多個函式只會更難與規格核對
@@ -55,4 +55,5 @@ mod testing;
 pub use engine::{Access, Engine, Host, Policy};
 pub use interface::{Bus, HidInterface, PlaceId};
 pub use link::{Link, LinkError, LinkResult};
+pub use note::{Unread, Why};
 pub use reading::{Reading, Sighting, Source, share};

@@ -27,6 +27,7 @@ use super::{
 use crate::device::SharedGpuDevice;
 use crate::glass::TextShadow;
 use crate::layout::{DrawPrimitive, PrimitiveKind};
+use crate::photo::PhotoImage;
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket, StackIndicator, TileImages};
 
@@ -94,6 +95,7 @@ impl Scene {
             font_family,
             tile_images: _,
             photos: _,
+            cover: _,
             card_hover,
         } = packet;
         Self {
@@ -159,6 +161,7 @@ pub(super) struct Frame {
     has_photos: bool,
     /// 每一格照片的樣子；宿主換了一份內容相同的清單不算改變
     pub(super) cells: album::Cells,
+    cover: Shared<PhotoImage>,
 }
 
 /// 宿主提供的一份圖片；同一份才算相同。只記得是哪一份，不讓換掉的圖片留在記憶體裡。
@@ -205,6 +208,7 @@ impl Frame {
             tiles: Shared::new(packet.tile_images.as_ref()),
             has_photos: packet.photos.is_some(),
             cells: album::Cells::new(packet.photos.as_ref()),
+            cover: Shared::new(packet.cover.as_ref()),
         }
     }
 
@@ -233,6 +237,7 @@ impl Frame {
             && self.wallpaper == before.wallpaper
             && self.indicator == before.indicator
             && self.tiles == before.tiles
+            && self.cover == before.cover
     }
 
     /// 除了桌布上的位置之外都相同，而且內容完整顯示（沒有在淡入或換堆疊成員）。
@@ -387,6 +392,8 @@ impl Painted {
         // 照片畫在內容底下，日期的字色也看照片：有任何不同就整張重畫
         if self.frame.has_photos != frame.has_photos
             || self.frame.cells != frame.cells
+            // 換了封面也很少發生，一併處理
+            || self.frame.cover != frame.cover
             || self.frame.scene != frame.scene
             || !self.look.same_surface(look, &self.frame, frame)
         {
@@ -413,6 +420,10 @@ impl Painted {
                     if let Some(rect) = look.cast(part, new, at, Cast::Whole) {
                         add(rect);
                     }
+                } else if let Some(hand) = second_hand(old, new).filter(|_| still) {
+                    // 透明卡片上與整面錶一樣留出陰影散開的距離
+                    let reach = (new.x - look.extent(ruler, new, at).left).max(PAD);
+                    add(grow(hand, reach));
                 } else {
                     add(self.look.extent(ruler, old, at));
                     add(look.extent(ruler, new, at));
@@ -671,6 +682,28 @@ fn nearly(a: &DrawPrimitive, b: &DrawPrimitive, scale: f32) -> bool {
     }
     *to = from;
     *a == moved
+}
+
+/// 錶面只有秒針走了：前後兩支秒針合起來的範圍；其餘情形為 `None`。
+fn second_hand(old: &DrawPrimitive, new: &DrawPrimitive) -> Option<D2D_RECT_F> {
+    let (PrimitiveKind::Image { asset_id: from, .. }, PrimitiveKind::Image { asset_id: to, .. }) =
+        (&old.kind, &new.kind)
+    else {
+        return None;
+    };
+    let place = |p: &DrawPrimitive| [p.x, p.y, p.width, p.height].map(f32::to_bits);
+    if place(old) != place(new) {
+        return None;
+    }
+    let (left, top, right, bottom) = crate::scene_art::second_hand_area(from, to)?;
+    let radius = new.width.min(new.height) * 0.5;
+    let (x, y) = (new.x + new.width * 0.5, new.y + new.height * 0.5);
+    Some(D2D_RECT_F {
+        left: radius.mul_add(left, x),
+        top: radius.mul_add(top, y),
+        right: radius.mul_add(right, x),
+        bottom: radius.mul_add(bottom, y),
+    })
 }
 
 /// 一個原語最多畫到的範圍（DIP，不含反鋸齒）。寧可大一點；各種原語的實際筆畫由測試逐一核對。
@@ -1567,6 +1600,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // 每種原語一筆
     fn kinds() -> Vec<PrimitiveKind> {
         let text = |content: &str, size| PrimitiveKind::Text {
             content: content.to_string(),
@@ -1589,6 +1623,10 @@ mod tests {
             label: label.to_string(),
             icon: icon.map(str::to_string),
             size_hint: None,
+        };
+        let scene = |id: &str| PrimitiveKind::Image {
+            asset_id: format!("icon:{id}"),
+            corner_radius: 0.0,
         };
         let chart = |secondary, auto_scale| PrimitiveKind::Sparkline {
             primary: vec![0.0, 1.0, 0.2, 0.9, 1.0],
@@ -1655,6 +1693,13 @@ mod tests {
                 asset_id: "icon:bell:warning".to_string(),
                 corner_radius: 8.0,
             },
+            scene("dial_digits:19.56:pm@96"),
+            scene("dial_square:10.09.37@96"),
+            scene("dial_simple:10.09:night@96"),
+            scene("moon:0.62@96"),
+            scene("sun_arc:0.27,0.71,0.9@120x60"),
+            scene("year_dots:31.12.358.365:months:labels@200x100"),
+            scene("day_bar:0.5,0-0.2,0.8-1@120x14"),
             PrimitiveKind::Slider {
                 action_id: "a".to_string(),
                 ratio: 1.0,

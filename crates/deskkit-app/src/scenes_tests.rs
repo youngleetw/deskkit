@@ -142,9 +142,12 @@ fn applying_content_rewrites_the_scene_parts_of_the_layout() {
     clock.tone = Some(WidgetToneConfig::default());
     let target = content(vec![clock]);
     let remap = layout_bundle::remap_content(&target, &[], &[]);
-    let restored = apply_content_to_layout(&mut persisted, "fp", &target, &remap);
-    assert!(restored, "情境中的內建小工具被還原");
-    assert_eq!(persisted.removed_bundled, vec!["com.deskkit.stocks"]);
+    apply_content_to_layout(&mut persisted, "fp", &target, &remap);
+    assert_eq!(
+        persisted.removed_bundled,
+        vec!["com.deskkit.clock", "com.deskkit.stocks"],
+        "切換情境不會把移除過的小工具裝回來"
+    );
     assert_eq!(persisted.enabled_widgets, vec!["com.deskkit.clock"]);
     assert_eq!(
         persisted
@@ -714,9 +717,14 @@ fn a_config_write_stuck_for_30_seconds_cancels_the_apply_cleanly() {
         rx,
         Instant::now(),
     );
-    let rediscover = host.abort_apply(pending, &mut persisted);
-    assert!(rediscover, "被移除的內建小工具清單改變時重新探索");
-    assert_eq!(persisted, before);
+    host.abort_apply(pending, &mut persisted);
+    // 等待期間移除的小工具不會因為取消套用而裝回來，其他都還原
+    assert_eq!(persisted.removed_bundled, ["com.deskkit.stocks"]);
+    let expected = PersistedLayout {
+        removed_bundled: persisted.removed_bundled.clone(),
+        ..before.clone()
+    };
+    assert_eq!(persisted, expected);
     assert_eq!(host.file.active.as_deref(), Some(a.as_str()));
     assert!(host.import_undo.is_none() && host.pending.is_none());
     let view = host.view(0).expect("view");
@@ -840,4 +848,25 @@ fn a_folder_from_someone_elses_layout_never_reaches_the_album() {
     let merged = merge_scene_config(&mine, &foreign.instances[0].config);
     assert_eq!(merged["folder"], r"D:\Photos");
     assert_eq!(merged["transition"], "zoom");
+}
+
+/// 家庭裝置：版面檔裡沒有裝置清單，寫了也不採用；隱藏清單只屬於這台電腦。
+#[test]
+fn someone_elses_layout_cannot_add_or_hide_home_devices() {
+    const HOME: &str = "com.deskkit.home";
+    let manifest =
+        WidgetManifest::from_toml_str(include_str!("../../../widgets/widget-home/manifest.toml"))
+            .expect("manifest");
+    let host_only = |id: &str| {
+        assert_eq!(id, HOME);
+        host_only_keys(&manifest)
+    };
+    let config = [("home_hidden", "00000000000000aa"), ("style", "device")];
+    let mut foreign = content(vec![inst(HOME, WidgetSize::Large4x4, 0, &config)]);
+    layout_bundle::strip_foreign_local_config(&mut foreign, &host_only);
+    let kept: Vec<&String> = foreign.instances[0].config.keys().collect();
+    assert_eq!(kept, ["style"]);
+    // 設定欄位只有樣式、選哪一台與隱藏清單：沒有任何欄位能帶位址、Token 或動作進來
+    let keys: Vec<&str> = manifest.config.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["style", "device", "home_hidden"]);
 }

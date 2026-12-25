@@ -61,6 +61,10 @@ pub mod widget_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod widget_look;
 
+/// 社群倉庫的上架資料：樣式、預覽圖檔名與預覽設定（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_listing;
+
 /// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic_file;
@@ -68,6 +72,14 @@ pub mod atomic_file;
 /// 強化的 zip 讀寫（`.dkwidget` 單檔套件與更新安裝包；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
+
+/// 社群小工具預覽圖的 PNG 解碼（純 Rust，只收固定的格式與大小；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod preview_png;
+
+/// 社群小工具清單：驗簽、解析、防重放與撤銷比對（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_index;
 
 /// 宿主對外連線的位址檢查（只允許公開位址的 https；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,6 +126,9 @@ pub mod config_list;
 /// 世界時鐘的城市表
 pub mod cities;
 
+/// 日出日落與月相的本機推算。
+pub mod sky;
+
 /// 由宿主提供的設定選項（`options_from`）：目前連線的裝置。
 pub mod host_options;
 
@@ -121,6 +136,7 @@ pub mod host_options;
 pub mod ai_providers;
 
 /// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
+pub mod poster_tile;
 pub mod tile_icon;
 
 /// Quiet Glass 共享設計系統常數、同心圓角幾何公式與硬體裝置名稱清洗工具。
@@ -140,8 +156,15 @@ pub mod media_timeline;
 
 /// 使用者打的時間文字（`25`、`3:30`、`7:30 起床`；輸入框與小工具共用）。
 pub mod time_text;
+
+/// 帳號待辦的線路文字編碼
+pub mod todo_wire;
 /// 無線裝置電量的細項（左右耳、充電盒、過時的讀數）。
 pub mod wireless_details;
+
+/// 官方小工具自己的資料：解除安裝時刪除什麼、確認文字怎麼說。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_data;
 
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
@@ -226,7 +249,7 @@ fn parse_wit_package_version(source: &str) -> Option<Version> {
 /// 規則（SemVer）：主版號必須相同；`0.x` 期間次版號也必須相同（`0.x` 的次版號變更視為破壞性變更）；
 /// 小工具要求的版本不得高於宿主。
 #[must_use]
-fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
+pub(crate) fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
     widget_wit.major == host_wit.major
         && (host_wit.major > 0 || widget_wit.minor == host_wit.minor)
         && widget_wit <= host_wit
@@ -3149,6 +3172,10 @@ pub struct ManifestPermissionsSection {
     /// `頻道 = [尺寸]`）：宿主在這些尺寸不為這張卡片採集它。只影響採集，不擴大也不縮小權限
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub telemetry_hidden_at: BTreeMap<String, BTreeMap<String, Vec<WidgetSize>>>,
+    /// 只有某個設定是指定的值時才需要的頻道（`[permissions.telemetry_when."<頻道>"]`，寫法與
+    /// `visible_when` 相同，例如只有某種顯示風格才畫的資料）。只影響採集，不擴大也不縮小權限
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub telemetry_when: BTreeMap<String, VisibleWhen>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -3224,6 +3251,10 @@ pub struct WidgetManifest {
     /// 通知的呈現方式（`[notifications]`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications: Option<ManifestNotificationsSection>,
+    /// 倉庫預覽圖用的設定值（`[preview.<樣式>]`，`[preview.all]` 套用到全部樣式）。
+    /// 只影響 `wgt preview` 產生的圖片，不影響安裝後的小工具（見 `store_listing`）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preview: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl ManifestPermissionsSection {
@@ -3385,6 +3416,8 @@ impl WidgetManifest {
         widget_config::check_config_visibility(&self.config)?;
         self.check_telemetry_by_mode()?;
         self.check_notifications()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        store_listing::check_preview(self)?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(
@@ -3480,10 +3513,21 @@ impl WidgetManifest {
     }
 
     /// 目前設定下「立即更新」的動作 ID（`[[actions]]` 中 `refresh = true` 且 `visible_when` 成立的
-    /// 第一個）；沒有時為 `None`。
+    /// 第一個）；沒有時為 `None`。雲端待辦還沒有連結帳號時也是 `None`：沒有東西可以更新。
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn refresh_action(&self, values: &BTreeMap<String, String>) -> Option<&str> {
+        let syncs_todo = self
+            .permissions
+            .host_actions
+            .iter()
+            .any(|name| name == host_actions::PERM_TODO_SYNC);
+        let linked = values
+            .get(todo_wire::ACCOUNTS_KEY)
+            .is_some_and(|wire| todo_wire::any_linked(wire));
+        if syncs_todo && !linked {
+            return None;
+        }
         self.actions
             .iter()
             .find(|action| {
@@ -3671,7 +3715,40 @@ impl WidgetManifest {
                 }
             }
         }
+        for (channel, when) in &self.permissions.telemetry_when {
+            if !self.permissions.telemetry.contains(channel) {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_when: '{channel}' is not declared in permissions.telemetry"
+                )));
+            }
+            let known = self.config.iter().find(|f| f.key == when.key);
+            let options = known.map_or(&[][..], |f| f.options.as_slice());
+            let mut wanted = when
+                .any_of
+                .iter()
+                .chain(Some(&when.equals))
+                .filter(|v| !v.is_empty())
+                .peekable();
+            if wanted.peek().is_none() || !wanted.all(|v| options.iter().any(|o| o.value == *v)) {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_when.\"{channel}\": '{}' has no such option",
+                    when.key
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// 頻道的設定條件（[`ManifestPermissionsSection::telemetry_when`]）現在是否成立；沒有條件時一律成立。
+    fn telemetry_wanted(&self, channel: &str, values: &BTreeMap<String, String>) -> bool {
+        let Some(when) = self.permissions.telemetry_when.get(channel) else {
+            return true;
+        };
+        let value = values.get(&when.key).map(String::as_str).or_else(|| {
+            let field = self.config.iter().find(|f| f.key == when.key)?;
+            Some(field.default.as_str())
+        });
+        value.is_some_and(|v| v == when.equals || when.any_of.iter().any(|o| o == v))
     }
 
     /// 以目前設定值實際需要採集的遙測頻道（見 [`ManifestPermissionsSection::telemetry_by_mode`]）。
@@ -3686,7 +3763,7 @@ impl WidgetManifest {
     /// （見 [`ManifestPermissionsSection::telemetry_hidden_at`]）。
     pub fn shown_telemetry<'a>(
         &'a self,
-        values: &BTreeMap<String, String>,
+        values: &'a BTreeMap<String, String>,
         size: WidgetSize,
     ) -> impl Iterator<Item = &'a String> + use<'a> {
         let hidden = self
@@ -3696,6 +3773,7 @@ impl WidgetManifest {
             !hidden
                 .and_then(|channels| channels.get(*channel))
                 .is_some_and(|sizes| sizes.contains(&size))
+                && self.telemetry_wanted(channel, values)
         })
     }
 
@@ -3733,11 +3811,11 @@ impl WidgetManifest {
 }
 
 /// `widget.name` 的長度上限（字元）。同意視窗是系統訊息框，過長的名稱會把權限清單擠出畫面。
-const MAX_WIDGET_NAME_CHARS: usize = 64;
+pub(crate) const MAX_WIDGET_NAME_CHARS: usize = 64;
 /// `widget.author` 的長度上限（字元）。
 const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
 /// `widget.description` 的長度上限（字元）。
-const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+pub(crate) const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
 /// `permissions.notifications_usage` 的長度上限（字元）：管理中心「通知」群組一列的說明。
 pub const MAX_NOTIFICATIONS_USAGE_CHARS: usize = 40;
 
@@ -3750,7 +3828,11 @@ pub(crate) fn is_bidi_control(c: char) -> bool {
 }
 
 /// 檢查顯示在同意視窗與管理中心的文字欄位：長度上限與不得含控制字元（含換行）。
-fn check_display_text(field: &str, value: &str, max_chars: usize) -> Result<(), ManifestError> {
+pub(crate) fn check_display_text(
+    field: &str,
+    value: &str,
+    max_chars: usize,
+) -> Result<(), ManifestError> {
     let count = value.chars().count();
     if count > max_chars {
         return Err(ManifestError::Validation(format!(
@@ -3942,7 +4024,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 13);
+        assert_eq!(checked, 16);
     }
 
     #[test]
@@ -3968,11 +4050,10 @@ mod tests {
             ))
         };
         let parsed = hidden("all]\n\"cpu.utility\" = [\"small_2x2\"]").expect("valid");
-        let shown = |mode: &str, size| -> Vec<&str> {
-            parsed
-                .shown_telemetry(&with(mode), size)
-                .map(String::as_str)
-                .collect()
+        let shown = |mode: &str, size| -> Vec<String> {
+            let values = with(mode);
+            let found = parsed.shown_telemetry(&values, size);
+            found.cloned().collect()
         };
         assert_eq!(shown("all", WidgetSize::Small2x2), ["disk.space"]);
         assert_eq!(shown("all", WidgetSize::Large4x4).len(), 2);
@@ -3984,6 +4065,31 @@ mod tests {
             "all]\n\"cpu.utility\" = [\"large_4x4\"]",
         ] {
             assert!(hidden(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_channel_can_depend_on_a_setting() {
+        let manifest = |when: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = [\"cpu.utility\", \"disk.space\"]\n\n[permissions.telemetry_when.{when}\n\n[refresh]\nmode = \"telemetry_push\"\npreferred_interval_ms = 1000\n\n[[config]]\nkey = \"look\"\nlabel = \"風格\"\ntype = \"choice\"\ndefault = \"a\"\noptions = [{{ value = \"a\", label = \"A\" }}, {{ value = \"b\", label = \"B\" }}]\n"
+            ))
+        };
+        let parsed = manifest("\"disk.space\"]\nkey = \"look\"\nequals = \"b\"").expect("valid");
+        let shown = |values: &BTreeMap<String, String>| {
+            parsed.shown_telemetry(values, WidgetSize::Small2x2).count()
+        };
+        let look = |value: &str| BTreeMap::from([("look".to_string(), value.to_string())]);
+        // 還沒存過設定時以預設值判斷
+        assert_eq!(shown(&BTreeMap::new()), 1);
+        assert_eq!(shown(&look("a")), 1);
+        assert_eq!(shown(&look("b")), 2);
+        for wrong in [
+            "\"disk.space\"]\nkey = \"look\"\nequals = \"c\"",
+            "\"disk.space\"]\nkey = \"other\"\nequals = \"b\"",
+            "\"cpu.cores\"]\nkey = \"look\"\nequals = \"b\"",
+        ] {
+            assert!(manifest(wrong).is_err(), "{wrong}");
         }
     }
 

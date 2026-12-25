@@ -1,42 +1,53 @@
 //! 待辦清單連結：Google 工作、Microsoft To Do 與 iCloud 提醒事項（CalDAV）的讀取與完成狀態回寫。
 //!
 //! 宿主動作（由待辦小工具以 `deskkit-action://` 發出）：
-//! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；
+//! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；`todo/sync?now` 為使用者按了
+//!   「立即更新」，沒存成功的修改不等重試間隔；
 //! - `todo/connect?google|microsoft`：以系統瀏覽器進行 `OAuth` 授權碼 + PKCE 連結；
 //! - iCloud 提醒事項沒有瀏覽器登入，不再接受新的連結；舊版以 DPAPI 保存的應用程式密碼繼續用於同步，
 //!   `todo/disconnect?apple` 刪除它；
 //! - `todo/disconnect?google|microsoft|apple`：刪除保存的憑證；
-//! - `todo/set_done?<src>~<handle>~<done>`：把單一項目的完成狀態回寫到帳號。
+//! - `todo/set_done?<src>~<handle>~<done>`：把單一項目的完成狀態回寫到帳號；
+//! - `todo/edit?<src>~<handle>~<done>~<原標題>~<原到期日>~<新標題>~<新到期日>`：修改 Google 或 Microsoft
+//!   項目的文字與到期日。先加密記下（[`outbox`]），再送出（[`write_back`]）；失敗的在之後的 `todo/sync` 重試；
+//! - `todo/resolve?<src>~<handle>~<retry|mine|drop>`：使用者對沒有存成功的修改的決定。
 //!
-//! 回寫給小工具的只有項目資料（[`build_state_wire`]）與帳號連結狀態（[`build_account_wire`]）；
+//! 回寫給小工具的只有項目資料（[`build_state_wire`]）、還沒存好的修改與帳號連結狀態（[`build_account_wire`]）；
 //! 權杖、授權碼、用戶端密鑰與 iCloud 密碼不會出現在任何回寫或記錄中。
 //!
 //! 身分與權限：`sync` 需 Manifest 宣告 `todo.sync`，`connect` / `disconnect` 需 `todo.accounts`，
-//! `set_done` 需 `todo.write`。帳號憑證依**送出動作的小工具 ID** 分開保存
+//! `set_done`、`edit`、`resolve` 需 `todo.write`。帳號憑證依**送出動作的小工具 ID** 分開保存
 //! （`secrets/calendar-todo-google--<編碼後 ID>.bin` 等），一個小工具無法讀取、使用或刪除
 //! 另一個小工具連結的帳號。iCloud 提醒事項走 CalDAV（無 `OAuth`）：帳密以 DPAPI 保存在
 //! `todo-apple--<編碼後 ID>`。
 #![forbid(unsafe_code)]
 
+mod outbox;
 mod todo_caldav;
+mod write_back;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use deskkit_common::refresh;
+use deskkit_common::todo_wire::{self, escape, unescape};
+
+use self::outbox::{Choice, Fields, Outbox, Outcome};
 use crate::accounts::{self, Account, ConnectTrack, Health};
 use crate::calendar::oauth::{self, Provider};
 use crate::calendar::time::{civil_from_days, parse_rfc3339};
 use crate::http::{self, HttpRequest, percent_encode};
+use crate::sync_gate::SyncGate;
 use crate::{ActionContext, LiveUpdate, secret_store, spawn_job};
 
 /// 回寫項目資料的設定鍵。
 const STATE_KEY: &str = "todo_state";
 /// 回寫帳號連結狀態的設定鍵。
-const ACCOUNT_KEY: &str = "todo_account_state";
+const ACCOUNT_KEY: &str = todo_wire::ACCOUNTS_KEY;
 /// iCloud 應用程式密碼的憑證名稱前綴（之後接 `--<編碼後的套件 ID>`）。
 pub(crate) const APPLE_SECRET_PREFIX: &str = "todo-apple";
 /// 卡面清單最多回寫的項目筆數。
@@ -45,6 +56,14 @@ const MAX_WIRE_TASKS: usize = 60;
 const MAX_FETCH_TASKS: usize = 100;
 /// 標題的字元上限。
 const MAX_TITLE_CHARS: usize = 80;
+/// 可以修改的標題最長幾個字；更長的在服務端修改（與輸入框的上限相同）。
+const MAX_EDIT_CHARS: usize = 500;
+/// 完整標題的字元上限（Google 工作允許的最大長度）。
+const MAX_FULL_TITLE_CHARS: usize = 1_024;
+/// 沒有標題的項目顯示的文字。
+const UNTITLED: &str = "（無標題）";
+/// 修改之後等多久才送出：連續按「加一天」時只送最後的日期。
+const SETTLE_DELAY: Duration = Duration::from_millis(1_200);
 /// 訊息的字元上限。
 const MAX_MESSAGE_CHARS: usize = 60;
 /// 單一 HTTP 回應的大小上限（位元組）。
@@ -129,6 +148,84 @@ fn parse_set_done(arg: &str) -> Option<SetDoneRequest> {
     })
 }
 
+/// 完成狀態在各服務的寫法。
+const fn status_value(provider: Provider, done: bool) -> &'static str {
+    match (done, provider) {
+        (true, _) => "completed",
+        (false, Provider::MicrosoftTodo) => "notStarted",
+        (false, _) => "needsAction",
+    }
+}
+
+/// 可以修改內容的帳號：iCloud 只能讀取。
+const fn editable_provider(src: &str) -> Option<Provider> {
+    match src.as_bytes() {
+        b"g" => Some(Provider::GoogleTasks),
+        b"m" => Some(Provider::MicrosoftTodo),
+        _ => None,
+    }
+}
+
+fn valid_handle(handle: &str) -> bool {
+    split_handle(handle).is_some_and(|(list, task)| valid_pct_part(list) && valid_pct_part(task))
+}
+
+/// `todo/edit` 的請求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditRequest {
+    provider: Provider,
+    handle: String,
+    done: bool,
+    /// 使用者修改前看到的內容
+    base: Fields,
+    /// 使用者要的內容
+    mine: Fields,
+}
+
+/// 解析 `todo/edit?…` 的參數；格式錯誤、空白或過長的標題、不存在的日期時回傳 `None`。
+fn parse_edit(arg: &str) -> Option<EditRequest> {
+    let parts: Vec<&str> = arg.split('~').collect();
+    let [src, handle, done, base_title, base_due, title, due] = parts[..] else {
+        return None;
+    };
+    let day = |text: &str| match text {
+        "" => Some(None),
+        text => write_back::parse_day(text).map(|_| Some(text.to_string())),
+    };
+    let base = Fields {
+        title: unescape(base_title),
+        due: day(base_due)?,
+    };
+    let mine = Fields {
+        title: clean_title(&unescape(title)),
+        due: day(due)?,
+    };
+    let fits = !mine.title.is_empty()
+        && (mine.title == base.title || mine.title.chars().count() <= MAX_EDIT_CHARS);
+    (fits && valid_handle(handle)).then_some(EditRequest {
+        provider: editable_provider(src)?,
+        handle: handle.to_string(),
+        done: done == "1",
+        base,
+        mine,
+    })
+}
+
+/// 解析 `todo/resolve?<src>~<handle>~<決定>` 的參數。
+fn parse_resolve(arg: &str) -> Option<(Provider, &str, Choice)> {
+    let parts: Vec<&str> = arg.split('~').collect();
+    let [src, handle, choice] = parts[..] else {
+        return None;
+    };
+    let choice = match choice {
+        "retry" => Choice::Retry,
+        "mine" => Choice::Mine,
+        "drop" => Choice::Drop,
+        _ => return None,
+    };
+    valid_handle(handle).then_some((editable_provider(src)?, handle, choice))
+}
+
 /// 一個待辦項目（同步結果）。
 struct TodoTask {
     /// 來源
@@ -141,6 +238,40 @@ struct TodoTask {
     title: String,
     /// 到期日（本機時區的 `YYYYMMDD`）
     due: Option<String>,
+    /// 重複的工作：不從這裡改日期
+    repeats: bool,
+}
+
+/// 一個項目的完整標題：換行與連續空白合成一個空白。
+fn full_title(item: &serde_json::Value) -> String {
+    let title = clean_title(item.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+    if title.is_empty() {
+        UNTITLED.to_string()
+    } else {
+        title
+    }
+}
+
+/// 換行、控制字元與連續空白合成一個空白，並限制長度。
+fn clean_title(raw: &str) -> String {
+    let mut title = String::new();
+    for word in raw.split(|c: char| c.is_whitespace() || c.is_control()) {
+        if !word.is_empty() {
+            if !title.is_empty() {
+                title.push(' ');
+            }
+            title.push_str(word);
+        }
+    }
+    if let Some((end, _)) = title.char_indices().nth(MAX_FULL_TITLE_CHARS) {
+        title.truncate(end);
+    }
+    title
+}
+
+/// Microsoft 項目有重複規則；Google 的 API 不提供這項資訊。
+fn repeats(item: &serde_json::Value) -> bool {
+    item.get("recurrence").is_some_and(|rule| !rule.is_null())
 }
 
 /// `2026-12-25…` 開頭的日期換成 `YYYYMMDD`。
@@ -213,6 +344,9 @@ fn sanitize(text: &str, max_chars: usize) -> String {
 
 /// 組出 `todo_state` 線路字串：
 /// `v1;st=<none|ok|partial|err>;at=<UNIX 秒>[;msg=<訊息>][;t=<src>~<handle>~<done>~<title>[~<到期日 YYYYMMDD>];…]`。
+///
+/// 可以修改的帳號另外附上 `;l=<src>~<handle>~<完整標題>`（清單上的標題被截短或改寫時）與
+/// `;r=<src>~<handle>`（重複的工作）；舊版小工具會略過。
 fn build_state_wire(tasks: &[TodoTask], status: &str, at: i64, message: Option<&str>) -> String {
     let mut wire = format!("v1;st={status};at={at}");
     if let Some(text) = message {
@@ -229,6 +363,16 @@ fn build_state_wire(tasks: &[TodoTask], status: &str, at: i64, message: Option<&
         );
         if let Some(due) = &task.due {
             let _ = write!(wire, "~{due}");
+        }
+        if task.src == Src::Apple {
+            continue;
+        }
+        let key = format!("{}~{}", task.src.wire_char(), task.handle);
+        if task.title != title {
+            let _ = write!(wire, ";l={key}~{}", escape(&task.title));
+        }
+        if task.repeats {
+            let _ = write!(wire, ";r={key}");
         }
     }
     wire
@@ -368,21 +512,130 @@ impl Job {
         self.send(ACCOUNT_KEY, wire);
     }
 
-    fn sync(&self) {
+    /// 兩個可以修改的帳號的待存修改。
+    fn outbox(&self, provider: Provider) -> Option<Outbox> {
+        Outbox::new(&self.data_dir, &self.widget_id, provider)
+    }
+
+    /// 告訴小工具還有哪些修改沒存好。
+    fn publish_edits(&self) {
+        let wire = pending_wire(&self.widget_id, &self.data_dir);
+        self.send(
+            todo_wire::EDITS_KEY,
+            wire.unwrap_or_else(|| "v1".to_string()),
+        );
+    }
+
+    /// 送出現在該送的修改；`token` 每次取得權杖，`transport` 送出請求。
+    fn save_edits(
+        &self,
+        provider: Provider,
+        token: &dyn Fn() -> Result<String, String>,
+        transport: write_back::Transport<'_>,
+        zone: write_back::Zone<'_>,
+    ) {
+        /// 一次一個：同一筆修改不會同時送出兩次。
+        static SAVING: Mutex<()> = Mutex::new(());
+        let Some(outbox) = self.outbox(provider) else {
+            return;
+        };
+        let _saving = SAVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while outbox.has_due(now_utc_secs()) {
+            // 先記下登入狀態再取權杖：兩者之間登出或換了帳號，`next` 就不會交出修改
+            let epoch = outbox.epoch();
+            let token = token();
+            let Some(ticket) = outbox.next(epoch, now_utc_secs()) else {
+                continue;
+            };
+            let outcome = token.map_or(Outcome::Failed { retry_after: None }, |token| {
+                write_back::save(provider, &ticket.edit, &token, transport, zone)
+            });
+            outbox.settle(&ticket, outcome, &self.target, now_utc_secs());
+        }
+        outbox.flush();
+    }
+
+    /// 以保存的登入送出修改。
+    fn save_edits_online(&self, provider: Provider) {
+        write_back::with_local_zone(|zone| {
+            self.save_edits(
+                provider,
+                &|| self.oauth_token(provider),
+                &write_back::over_https,
+                zone,
+            );
+        });
+    }
+
+    /// 依使用者按下的順序記下修改並立即回報，其餘在背景進行。
+    fn start_edit(self, provider: Provider, change: impl FnOnce(&Outbox) -> u64) {
+        let Some(outbox) = linked_outbox(&self.widget_id, provider, &self.data_dir) else {
+            return self.publish_edits();
+        };
+        let serial = change(&outbox);
+        self.publish_edits();
+        spawn_job("todo-edit", move || self.edited(provider, serial));
+    }
+
+    /// 使用者剛改了內容或做了決定：立即寫入磁碟，等他停手再送出。
+    fn edited(&self, provider: Provider, serial: u64) {
+        let Some(outbox) = self.outbox(provider) else {
+            return;
+        };
+        outbox.flush();
+        std::thread::sleep(SETTLE_DELAY);
+        if outbox.is_latest(serial) {
+            self.save_edits_online(provider);
+            self.publish_edits();
+        }
+    }
+
+    /// 使用者按了「立即更新」：每個帳號一輪，連同還沒存好的修改。
+    fn sync_by_user(&self) {
+        /// 比小工具的最短間隔（10 秒）略短；重新載入的小工具會忘記自己的間隔。
+        static PRESSED: SyncGate = SyncGate::new(Duration::from_secs(8));
+        if !PRESSED.admit(&self.target) {
+            return crate::report_refresh(&self.tx, &self.target, refresh::Outcome::TooSoon);
+        }
+        let linked = || {
+            [Provider::GoogleTasks, Provider::MicrosoftTodo]
+                .into_iter()
+                .filter_map(|p| Some((p, linked_outbox(&self.widget_id, p, &self.data_dir)?)))
+        };
+        for (_, outbox) in linked() {
+            outbox.retry_now(now_utc_secs());
+        }
+        if !self.sync() {
+            // 沒有成功：使用者可以馬上再試
+            PRESSED.release(&self.target);
+        }
+        // 按下時背景同步已經送過修改、正在抓取：剛排入的修改在這裡送出
+        for (provider, outbox) in linked() {
+            if outbox.has_due(now_utc_secs()) {
+                self.save_edits_online(provider);
+                self.publish_edits();
+            }
+        }
+    }
+
+    /// 同步一輪；全部帳號都失敗時為 `false`。已有一輪在進行時不重複，由那一輪回報結果。
+    fn sync(&self) -> bool {
         {
             let mut active = SYNCING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if active.contains(&self.target) {
-                return;
+                return true;
             }
             active.push(self.target.clone());
         }
         let _guard = SyncingGuard(self.target.clone());
-        self.sync_now();
+        self.sync_now()
     }
 
-    fn sync_now(&self) {
+    fn sync_now(&self) -> bool {
         let now = now_utc_secs();
         let mut tasks: Vec<TodoTask> = Vec::new();
         let mut attempted = 0_u32;
@@ -398,6 +651,9 @@ impl Job {
                 continue;
             }
             attempted += 1;
+            // 先送出還沒存好的修改，接著取回的內容就是最新的
+            self.save_edits_online(provider);
+            let mark = self.outbox(provider).map(|o| (o.mark(), o));
             let fetched = oauth::client_config(provider, &self.config)
                 .map_err(|_| (Health::NeedsSignIn, "需要重新連結".to_string()))
                 .and_then(|client| {
@@ -416,6 +672,9 @@ impl Job {
                 Ok(mut found) => {
                     tasks.append(&mut found);
                     health.push((account, Health::Ok));
+                    if let Some((mark, outbox)) = mark {
+                        outbox.forget_saved(&self.target, mark);
+                    }
                 }
                 Err((state, reason)) => {
                     health.push((account, state));
@@ -457,7 +716,18 @@ impl Job {
             _ => "partial",
         };
         self.send(STATE_KEY, build_state_wire(&tasks, status, now, message));
+        self.publish_edits();
         self.send_account(account_failed, None);
+        crate::report_refresh(
+            &self.tx,
+            &self.target,
+            if status == "err" {
+                refresh::Outcome::Failed
+            } else {
+                refresh::Outcome::Done
+            },
+        );
+        status != "err"
     }
 
     fn set_done(&self, request: &SetDoneRequest) {
@@ -485,11 +755,7 @@ impl Job {
             return Err("項目代碼格式錯誤".to_string());
         }
         let path = format!("{base}/{list}/tasks/{task}");
-        let status = if request.done {
-            "completed"
-        } else {
-            "needsAction"
-        };
+        let status = status_value(provider, request.done);
         let body = format!(r#"{{"status":"{status}"}}"#);
         let token = self.oauth_token(provider)?;
         authorized_patch(host, &path, &token, body.as_bytes())
@@ -545,6 +811,11 @@ impl Job {
             track.waiting();
             self.send_pending(provider, &waiting);
         };
+        // 重新登入的可能是另一個帳號：之前留下的修改要使用者確認才會送出
+        let outbox = self.outbox(provider);
+        if let Some(outbox) = &outbox {
+            outbox.begin_change();
+        }
         let result = oauth::run_connect(
             &self.widget_id,
             provider,
@@ -552,6 +823,9 @@ impl Job {
             &self.data_dir,
             &on_waiting,
         );
+        if let Some(outbox) = &outbox {
+            outbox.end_sign_in(result.is_ok());
+        }
         track.finish(result.as_ref().map_err(String::as_str));
         match result {
             Ok(()) => {
@@ -583,9 +857,18 @@ impl Job {
                 self.sync();
             }
             Target::Provider(provider) => {
+                let outbox = self.outbox(provider);
+                if let Some(outbox) = &outbox {
+                    outbox.begin_change();
+                }
                 let removed = oauth::disconnect(&self.widget_id, provider, &self.data_dir);
+                let dropped = outbox.map_or(0, |outbox| outbox.end_sign_out(removed.is_ok()));
                 accounts::end_disconnect(leaving, &removed);
                 let done = match removed {
+                    Ok(()) if dropped > 0 => format!(
+                        "{} 待辦帳號已中斷連結，捨棄 {dropped} 項沒存的修改",
+                        provider.label()
+                    ),
                     Ok(()) => format!("{} 待辦帳號已中斷連結", provider.label()),
                     Err(_) => accounts::DISCONNECT_FAILED.to_string(),
                 };
@@ -606,7 +889,65 @@ pub(crate) fn linked_wire(widget_id: &str, data_dir: &Path) -> Option<String> {
         .then(|| build_account_wire(label(google), label(microsoft), label(apple), None))
 }
 
-fn apple_secret_name(widget_id: &str) -> Option<String> {
+/// 還沒存回帳號的修改（[`todo_wire::EDITS_KEY`] 的值）；已連結的帳號都沒有時為 `None`。
+pub(crate) fn pending_wire(widget_id: &str, data_dir: &Path) -> Option<String> {
+    let mut wire = "v1".to_string();
+    for provider in [Provider::GoogleTasks, Provider::MicrosoftTodo] {
+        if let Some(outbox) = linked_outbox(widget_id, provider, data_dir) {
+            outbox.write_wire(&mut wire);
+        }
+    }
+    (wire != "v1").then_some(wire)
+}
+
+/// 已連結的帳號還有幾項修改沒存回去。
+pub(crate) fn unsaved_edits(widget_id: &str, provider: Provider, data_dir: &Path) -> usize {
+    linked_outbox(widget_id, provider, data_dir).map_or(0, |outbox| outbox.unsaved())
+}
+
+fn linked_outbox(widget_id: &str, provider: Provider, data_dir: &Path) -> Option<Outbox> {
+    let outbox = Outbox::new(data_dir, widget_id, provider)?;
+    oauth::is_connected(widget_id, provider, data_dir).then_some(outbox)
+}
+
+/// 這個套件每個能修改的帳號各一份待存修改；套件 ID 無效時沒有。
+fn outboxes(widget_id: &str, data_dir: &Path) -> impl Iterator<Item = Outbox> {
+    [Provider::GoogleTasks, Provider::MicrosoftTodo]
+        .into_iter()
+        .filter_map(|provider| Outbox::new(data_dir, widget_id, provider))
+}
+
+/// 刪除這個套件還沒存回帳號的修改；全部刪除後才恢復送出。
+///
+/// # Errors
+/// 有檔案刪不掉：維持暫停，可以再試一次。
+pub(crate) fn forget_edits(widget_id: &str, data_dir: &Path) -> Result<(), String> {
+    pause_edits(widget_id, data_dir, true);
+    let mut result = Ok(());
+    for outbox in outboxes(widget_id, data_dir) {
+        // 一個刪不掉時仍繼續刪另一個
+        result = result.and(outbox.discard());
+    }
+    if result.is_ok() {
+        pause_edits(widget_id, data_dir, false);
+    }
+    crate::accounts::touch();
+    result
+}
+
+/// 這個套件是否有還沒存回帳號的修改（所有帳號）。
+pub(crate) fn has_unsaved_edits(widget_id: &str, data_dir: &Path) -> bool {
+    outboxes(widget_id, data_dir).any(|outbox| outbox.has_unsaved())
+}
+
+/// 暫停或恢復送出這個套件還沒存回帳號的修改。
+pub(crate) fn pause_edits(widget_id: &str, data_dir: &Path, paused: bool) {
+    for outbox in outboxes(widget_id, data_dir) {
+        outbox.pause(paused);
+    }
+}
+
+pub(crate) fn apple_secret_name(widget_id: &str) -> Option<String> {
     Some(format!(
         "{APPLE_SECRET_PREFIX}--{}",
         oauth::encode_widget_id_suffix(widget_id)?
@@ -720,16 +1061,13 @@ fn fetch_google_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
                 continue;
             };
             let done = item.get("status").and_then(|v| v.as_str()) == Some("completed");
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("（無標題）");
             tasks.push(TodoTask {
                 src: Src::Google,
                 handle: format!("{}|{}", percent_encode(list_id), percent_encode(task_id)),
                 done,
-                title: title.to_string(),
+                title: full_title(item),
                 due: google_due(item),
+                repeats: false,
             });
         }
     }
@@ -772,16 +1110,13 @@ fn fetch_microsoft_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
                 continue;
             };
             let done = item.get("status").and_then(|v| v.as_str()) == Some("completed");
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("（無標題）");
             tasks.push(TodoTask {
                 src: Src::Microsoft,
                 handle: format!("{}|{}", percent_encode(list_id), percent_encode(task_id)),
                 done,
-                title: title.to_string(),
+                title: full_title(item),
                 due: microsoft_due(item, crate::local_time::offset_at),
+                repeats: repeats(item),
             });
         }
     }
@@ -800,12 +1135,15 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         return false;
     };
     let (verb, arg) = rest.split_once('?').unwrap_or((rest, ""));
-    if !matches!(verb, "sync" | "connect" | "disconnect" | "set_done") {
+    if !matches!(
+        verb,
+        "sync" | "connect" | "disconnect" | "set_done" | "edit" | "resolve"
+    ) {
         return false;
     }
     let required = match verb {
         "sync" => deskkit_common::host_actions::PERM_TODO_SYNC,
-        "set_done" => deskkit_common::host_actions::PERM_TODO_WRITE,
+        "set_done" | "edit" | "resolve" => deskkit_common::host_actions::PERM_TODO_WRITE,
         _ => deskkit_common::host_actions::PERM_TODO_ACCOUNTS,
     };
     if !ctx.permits(required) {
@@ -835,7 +1173,10 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         tx: tx.clone(),
     };
     match verb {
-        "sync" => spawn_job("todo-sync", move || job.sync()),
+        "sync" if arg == "now" => spawn_job("todo-sync", move || job.sync_by_user()),
+        "sync" => spawn_job("todo-sync", move || {
+            let _ = job.sync();
+        }),
         "connect" => {
             // iCloud 沒有瀏覽器登入：不再接受新的連結（已連結的照常同步）
             if let Some(Target::Provider(provider)) = target_for(arg) {
@@ -847,6 +1188,18 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
             if let Some(target) = target_for(arg) {
                 let leaving = ConnectTrack::leaving(target.account(), &job.widget_id);
                 spawn_job("todo-disconnect", move || job.disconnect(target, leaving));
+            }
+        }
+        "edit" => {
+            if let Some(request) = parse_edit(arg) {
+                job.start_edit(request.provider, |outbox| {
+                    outbox.put(&request.handle, request.done, request.base, request.mine)
+                });
+            }
+        }
+        "resolve" => {
+            if let Some((provider, handle, choice)) = parse_resolve(arg) {
+                job.start_edit(provider, |outbox| outbox.resolve(handle, choice));
             }
         }
         _ => {
@@ -912,6 +1265,7 @@ mod tests {
                 done: true,
                 title: "買牛奶;買麵包".to_string(),
                 due: Some("20261225".to_string()),
+                repeats: false,
             },
             TodoTask {
                 src: Src::Apple,
@@ -919,6 +1273,7 @@ mod tests {
                 done: false,
                 title: "約 doctor ~ tomorrow".to_string(),
                 due: None,
+                repeats: false,
             },
         ];
         let wire = build_state_wire(&tasks, "partial", 1_700_000_000, Some("部分失敗"));
@@ -996,6 +1351,15 @@ mod tests {
         assert_eq!(wire, "v1;g=none;m=connected;a=pending;at=42;msg=測試");
         let wire = build_account_wire("none", "none", "none", None);
         assert_eq!(wire, "v1;g=none;m=none;a=none");
+    }
+
+    #[test]
+    fn each_service_gets_its_own_open_status() {
+        assert_eq!(status_value(Provider::GoogleTasks, false), "needsAction");
+        assert_eq!(status_value(Provider::MicrosoftTodo, false), "notStarted");
+        for provider in [Provider::GoogleTasks, Provider::MicrosoftTodo] {
+            assert_eq!(status_value(provider, true), "completed");
+        }
     }
 
     #[test]

@@ -473,14 +473,22 @@ fn blank_focus_ring(size: WidgetSize) -> UiNode {
 }
 
 /// 每個項目一個空的圓環，等寬並排。
-fn blank_rings(names: &[&str]) -> UiNode {
-    row(
-        16.0,
-        names
-            .iter()
-            .map(|name| flex_column(0.0, vec![blank_ring(name)]))
-            .collect(),
-    )
+fn blank_rings(names: &[&str], size: WidgetSize) -> UiNode {
+    let line = |names: &[&str]| {
+        row(
+            16.0,
+            names
+                .iter()
+                .map(|name| flex_column(0.0, vec![blank_ring(name)]))
+                .collect(),
+        )
+    };
+    // 6×4 的右欄排不下四個並列的圓環
+    if size == WidgetSize::XLarge6x4 && names.len() > 3 {
+        stack(16.0, names.chunks(2).map(line).collect())
+    } else {
+        line(names)
+    }
 }
 
 /// 一條空的軌道；有名稱時在左側。
@@ -554,7 +562,7 @@ pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'
     let track = |name: &&str| blank_track(name);
     let (names, graphic) = match blank {
         Blank::Ring(names) => (names, blank_focus_ring(size)),
-        Blank::Rings(names) => (&[][..], blank_rings(names)),
+        Blank::Rings(names) => (&[][..], blank_rings(names, size)),
         Blank::Chart(names) => (names, blank_grid()),
         Blank::Tracks(names) => (
             &[][..],
@@ -661,12 +669,17 @@ pub fn header(heading: impl Into<String>, detail: Option<String>) -> UiNode {
 /// 「標籤 …… 數值」列。
 #[must_use]
 pub fn stat_row(label: &str, value: impl Into<String>, size: f32) -> UiNode {
+    let value = value.into();
     row(
         8.0,
         vec![
             text(label, size, 400, SemanticColor::Secondary),
             UiNode::Spacer,
-            number(value, size, 500, SemanticColor::Primary),
+            crate::ranking::fit_missing(
+                number(value.as_str(), size, 500, SemanticColor::Primary),
+                &value,
+                size,
+            ),
         ],
     )
 }
@@ -753,13 +766,18 @@ pub fn line_meter(
     color: SemanticColor,
     widths: (f32, f32),
 ) -> UiNode {
+    let value = value.into();
     row(
         8.0,
         vec![
             label.with_width(widths.0),
             bar(ratio, color).with_flex_share(1.0),
             right_number(
-                number(value, LABEL_SIZE, 500, SemanticColor::Primary),
+                crate::ranking::fit_missing(
+                    number(value.as_str(), LABEL_SIZE, 500, SemanticColor::Primary),
+                    &value,
+                    LABEL_SIZE,
+                ),
                 widths.1,
             ),
         ],

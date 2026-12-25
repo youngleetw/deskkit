@@ -1,0 +1,65 @@
+[widget]
+id = "com.deskkit.controls"
+name = "快速控制"
+version = "0.1.0"
+min_host_version = "0.10.0"
+wit_version = "0.6.0"
+sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "Wi-Fi、藍牙、深色模式、HDR、亮度與音量"
+author = "DeskKit Official"
+accent_color = "#0A84FF"
+category = "system"
+family = "controls"
+variant = "controls"
+
+[permissions]
+telemetry = ["audio.volume"]
+network_http = []
+filesystem = "none"
+host_actions = ["system.controls", "audio.control"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1500
+
+[[config]]
+key = "narrow_keys"
+label = "直條尺寸的兩顆鍵"
+description = "只影響最窄的 1×2 尺寸"
+type = "choice"
+default = "connect"
+
+[[config.options]]
+value = "connect"
+label = "Wi-Fi 與藍牙"
+
+[[config.options]]
+value = "screen"
+label = "深色模式與 HDR"
+
+[[config]]
+key = "audio_devices_state"
+label = "音訊輸出裝置清單"
+description = "由 DeskKit 自動偵測並更新，不需要填寫"
+type = "text"
+default = ""
+tier = "internal"
+
+[[actions]]
+id = "brightness_set"
+label = "調整亮度"
+card_only = true
+drag = true
+
+[[actions]]
+id = "volume_set"
+label = "調整音量"
+card_only = true
+drag = true
+
+[[actions]]
+id = "mute"
+label = "靜音／取消靜音"
+card_only = true
+menu = true

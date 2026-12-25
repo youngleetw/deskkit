@@ -73,10 +73,14 @@ mod album;
 mod bench_surface;
 mod control_paint;
 mod ink_looks;
+mod live_paint;
+mod moon_paint;
 mod motion;
 mod photo_paint;
+mod poster_paint;
 mod reach;
 mod repaint;
+mod scene_paint;
 mod text_layer;
 mod tile_paint;
 
@@ -108,7 +112,7 @@ impl TextFormatKey {
 
 /// 可繪製字級範圍（DIP）。
 const fn clamp_font_size(size: f32) -> f32 {
-    size.clamp(6.0, 96.0)
+    size.clamp(6.0, 160.0)
 }
 
 type FormatCache = std::cell::RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>;
@@ -189,6 +193,8 @@ pub struct PaintResourceCache {
     ink: Option<ID2D1DeviceContext>,
     /// 透明卡片繪製中：白字與深墨字各自的文字層
     inks: Option<[ID2D1DeviceContext; 2]>,
+    /// 目前這張卡片的專輯封面
+    cover: Option<std::sync::Arc<crate::photo::PhotoImage>>,
     /// 目前這張卡片上一次選的字色；桌面視窗畫每一幀前後換入換出，離屏繪製不保留
     held: InkMemory,
     /// 透明卡片上，目前這個圓環下方標籤的配色與字色（可與圓環不同）
@@ -211,6 +217,10 @@ pub struct PaintResourceCache {
     tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
     /// 相簿照片的 GPU 點陣圖快取（見 `photo_paint`）
     photo_bitmaps: std::cell::RefCell<photo_paint::PhotoBitmapCache>,
+    /// 打好光的月亮（見 `moon_paint`）
+    moons: std::cell::RefCell<moon_paint::MoonCache>,
+    /// 算好的唱片（見 `live_paint`）
+    discs: std::cell::RefCell<live_paint::DiscCache>,
 }
 
 /// 每次呼叫都不同，不同的繪圖資源之間也不會重複。
@@ -307,6 +317,7 @@ impl PaintResourceCache {
             heavier: std::cell::Cell::new(0),
             ink: None,
             inks: None,
+            cover: None,
             held: InkMemory::default(),
             caption: None,
             glyph: std::cell::Cell::new(None),
@@ -318,6 +329,8 @@ impl PaintResourceCache {
             inks_seen: reach::InkCache::default(),
             tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
             photo_bitmaps: std::cell::RefCell::new(photo_paint::PhotoBitmapCache::default()),
+            discs: std::cell::RefCell::new(live_paint::DiscCache::default()),
+            moons: std::cell::RefCell::default(),
         }
     }
 
@@ -333,6 +346,8 @@ impl PaintResourceCache {
         self.shadow_bitmaps.clear();
         self.tile_bitmaps = std::cell::RefCell::default();
         self.photo_bitmaps.borrow_mut().release_rebuildable();
+        self.discs = std::cell::RefCell::default();
+        self.moons = std::cell::RefCell::default();
     }
 
     /// 重新載入使用者免安裝字型檔並清空文字格式快取，使新匯入或刪除的字型立即於下一幀生效。
@@ -1238,6 +1253,58 @@ impl OffscreenRenderer {
         self.render_to_frame(gpu, packet, wallpaper)
     }
 
+    /// 這張透明卡片要用、還沒解碼的清楚桌布。先在背景執行緒 [`SharpSource::decode`] 再交給
+    /// [`Self::put_wallpaper`]，繪製時就不必停下來解碼。
+    ///
+    /// [`SharpSource::decode`]: crate::wallpaper::SharpSource::decode
+    #[must_use]
+    pub fn missing_wallpaper(
+        &self,
+        packet: &RenderPacket,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Option<crate::wallpaper::SharpSource> {
+        let here = wallpaper.map(|w| w.at(packet.screen_origin_px.0, packet.screen_origin_px.1));
+        here.filter(|_| card_palette(packet, here, None).blur < 0.999)
+            .and_then(|here| self.resources.under_glass.missing(here))
+    }
+
+    /// 放入背景解碼好的清楚桌布。
+    pub fn put_wallpaper(&mut self, gpu: &SharedGpuDevice, pixels: &crate::wallpaper::SharpPixels) {
+        self.resources.under_glass.put(gpu, pixels);
+    }
+
+    /// 先排好版面；接著繪製同一個 `packet` 時直接沿用。
+    ///
+    /// # Errors
+    /// 排版失敗時回傳 [`RenderError`]。
+    pub fn lay_out(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+    ) -> Result<(), RenderError> {
+        self.primitives_of(gpu, packet).map(drop)
+    }
+
+    fn primitives_of(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &RenderPacket,
+    ) -> Result<Vec<DrawPrimitive>, RenderError> {
+        let measurer = DirectWriteMeasurer {
+            dwrite: &gpu.dwrite_factory,
+            formats: &self.resources.formats,
+            fonts: &self.resources.fonts,
+            audit_family: None,
+            heavier: card_heavier(packet),
+        };
+        self.resources.layout_engine.compute_flat(
+            &packet.nodes,
+            packet.width_dip,
+            packet.height_dip,
+            &measurer,
+        )
+    }
+
     fn prepare_under_glass(
         &mut self,
         gpu: &SharedGpuDevice,
@@ -1321,19 +1388,7 @@ impl OffscreenRenderer {
             .max(1.0) as u32;
         let dpi = dpi_scale * 96.0;
 
-        let measurer = DirectWriteMeasurer {
-            dwrite: &gpu.dwrite_factory,
-            formats: &self.resources.formats,
-            fonts: &self.resources.fonts,
-            audit_family: None,
-            heavier: card_heavier(packet),
-        };
-        let primitives = self.resources.layout_engine.compute_flat(
-            &packet.nodes,
-            packet.width_dip,
-            packet.height_dip,
-            &measurer,
-        )?;
+        let primitives = self.primitives_of(gpu, packet)?;
 
         let resources = &mut self.resources;
         // 每張離屏圖互不相關，不沿用上一張的字色
@@ -1607,6 +1662,18 @@ fn card_palette(
     let average = wallpaper
         .zip(src_rect.as_ref())
         .and_then(|(wp, src)| wp.average_behind(src));
+    // 便條紙蓋住整張卡片：深色字，不看桌布。全透明玻璃與高對比沒有紙
+    if !toned.high_contrast && tone.clear_factor() < 0.5 && crate::panel::has_paper(&packet.nodes) {
+        let dark_theme = !toned.has_dark_ink();
+        return CardLook {
+            palette: ThemePalette::on_paper(dark_theme).apply_sonoma_fade(packet.sonoma_fade),
+            blur: 1.0 - tone.clear_factor(),
+            ink: None,
+            toned,
+            average,
+            src_rect,
+        };
+    }
     let ink = glass::card_ink(&toned, tone, average, held);
     let palette = ink.map_or(toned, |dark| {
         let choice = glass::Choice {
@@ -1983,6 +2050,7 @@ unsafe fn draw_part(
             }
             let photo_scene = photo_paint::PhotoScene::new(primitives);
             let photos = packet.photos.as_deref();
+            resources.cover.clone_from(&packet.cover);
             let cells = match part {
                 Part::Moving(_) | Part::Glass => None,
                 Part::Under(changing) => Some(photo_paint::Cells::Except(changing)),
@@ -2006,7 +2074,9 @@ unsafe fn draw_part(
             if matches!(part, Part::Under(_) | Part::Glass) {
                 return Ok(());
             }
+            let accents = crate::panel::accent_areas(primitives);
             let only_air = std::cell::Cell::new(false);
+            let lit = control_paint::LitPanels::new(primitives);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
                 for (at, primitive) in primitives.iter().enumerate() {
                     // 散開的陰影一次投完整張卡片的文字，會動的也算在內
@@ -2015,7 +2085,9 @@ unsafe fn draw_part(
                     } else {
                         part.draws(at)
                     };
-                    if !wanted {
+                    // 點亮的底板自己就是淺色底，上面的字不必、也不該再有陰影
+                    let on_lit = lit.holds(primitive);
+                    if !wanted || (on_lit && only_air.get()) {
                         continue;
                     }
                     let own = blocks.as_ref().and_then(|b| b.palette(at));
@@ -2027,6 +2099,18 @@ unsafe fn draw_part(
                         resources.ink = Some(inks[usize::from(*dark)].clone());
                     }
                     let mut palette = own.map_or(palette, |(palette, _)| *palette);
+                    if !accents.is_empty()
+                        && matches!(
+                            primitive.kind,
+                            PrimitiveKind::Text { .. } | PrimitiveKind::Image { .. }
+                        )
+                        && crate::panel::is_on(&accents, primitive)
+                    {
+                        palette = palette.on_accent_tile();
+                        if let Some(inks) = &resources.inks {
+                            resources.ink = Some(inks[0].clone());
+                        }
+                    }
                     if let Some(scene) = &photo_scene {
                         let y = scene.luma_behind(photos, primitive).unwrap_or(0.5);
                         match &primitive.kind {
@@ -2063,8 +2147,17 @@ unsafe fn draw_part(
                             palette = photo_paint::hover_palette(&palette, shown);
                         }
                     }
+                    if on_lit {
+                        palette = control_paint::lit_palette(&palette);
+                        resources.ink = None;
+                    }
                     if blocks.is_some() {
-                        resources.heavier.set(heavier_for(&palette, packet));
+                        let heavier = if on_lit {
+                            0
+                        } else {
+                            heavier_for(&palette, packet)
+                        };
+                        resources.heavier.set(heavier);
                     }
                     draw_primitive(
                         target,
@@ -2249,6 +2342,19 @@ unsafe fn draw_primitive(
             // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
             return unsafe { tile_paint::draw_tile(ctx, gpu, resources, palette, &draw) };
         }
+        if let Some(poster) = deskkit_common::poster_tile::PosterTile::parse(icon) {
+            let (hover, press) = button_visual_state(button_states, action_id);
+            let draw = poster_paint::PosterDraw {
+                primitive,
+                poster: &poster,
+                label,
+                hover,
+                press,
+                image: tile_images.and_then(|images| images.get(action_id)),
+            };
+            // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+            return unsafe { poster_paint::draw_poster(ctx, gpu, resources, palette, &draw) };
+        }
     }
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
@@ -2283,6 +2389,7 @@ unsafe fn draw_primitive(
                         radiusY: diameter * 0.5,
                     };
                     let badge_brush = make_brush(ctx, col)?;
+                    let ink = palette.solid_ink(*color);
                     ctx.FillEllipse(&raw const badge_el, &badge_brush);
                     draw_text(
                         ctx,
@@ -2299,7 +2406,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        ColorRgba::new(1.0, 1.0, 1.0, 0.98),
+                        ink.unwrap_or(ColorRgba::new(1.0, 1.0, 1.0, 0.98)),
                         1,
                     )?;
                 } else if content == "[bar]" {
@@ -2693,6 +2800,15 @@ unsafe fn draw_primitive(
                 } else {
                     button_visual_state(button_states, action_id)
                 };
+                if let Some(panel) = crate::icons::panel(icon.as_deref()) {
+                    let (hover, press) = if panel.clickable {
+                        (hover, press)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    control_paint::draw_panel(ctx, primitive, palette, panel.lit, hover, press)?;
+                    return Ok(());
+                }
                 if style == ButtonStyle::Cover {
                     control_paint::draw_cover(ctx, primitive, palette, hover, press)?;
                     return Ok(());
@@ -2711,6 +2827,14 @@ unsafe fn draw_primitive(
                 // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
                 let danger = style == ButtonStyle::Danger;
                 let primary = style == ButtonStyle::Primary || danger;
+                let solid = if danger {
+                    SemanticColor::Danger
+                } else {
+                    SemanticColor::Accent
+                };
+                let on_solid = palette
+                    .solid_ink(solid)
+                    .unwrap_or(ColorRgba::new(1.0, 1.0, 1.0, 1.0));
                 let quiet = matches!(
                     style,
                     ButtonStyle::Quiet | ButtonStyle::Busy | ButtonStyle::Done
@@ -2862,7 +2986,7 @@ unsafe fn draw_primitive(
                     control_paint::draw_switch(ctx, primitive, palette, on, disabled, press)?;
                 } else if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
-                        _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        _ if primary => on_solid,
                         "check" => palette.success,
                         "circle" => palette.text_secondary,
                         _ if disabled => ColorRgba::new(
@@ -2932,7 +3056,7 @@ unsafe fn draw_primitive(
                                 bottom: primitive.y + primitive.height,
                             },
                             if primary {
-                                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                                on_solid
                             } else {
                                 palette.text_primary
                             },
@@ -2951,7 +3075,7 @@ unsafe fn draw_primitive(
                         false,
                         pill.rect,
                         if primary {
-                            ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                            on_solid
                         } else if disabled {
                             palette.text_tertiary
                         } else {
@@ -2967,6 +3091,15 @@ unsafe fn draw_primitive(
                 asset_id,
                 corner_radius,
             } => {
+                if let Some((art, _)) = crate::scene_art::parse(asset_id) {
+                    return scene_paint::Scene {
+                        ctx: resources.ink.as_ref().unwrap_or(ctx),
+                        gpu,
+                        resources,
+                        palette,
+                    }
+                    .paint(&art, primitive);
+                }
                 let rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: primitive.x,
@@ -2977,6 +3110,19 @@ unsafe fn draw_primitive(
                     radiusX: *corner_radius,
                     radiusY: *corner_radius,
                 };
+                if let Some(art) = crate::live_art::LiveArt::parse(asset_id) {
+                    let stage = live_paint::Stage {
+                        ctx,
+                        gpu,
+                        resources,
+                        palette,
+                        surface: icon_surface,
+                    };
+                    return stage.draw(&art, resources.cover.as_deref(), primitive, *corner_radius);
+                }
+                if let Some(panel) = crate::panel::PanelAsset::parse(asset_id) {
+                    return draw_panel(ctx, gpu, resources, &rect, panel.look(palette));
+                }
                 let (asset_id, _) = crate::layout::split_asset_size(asset_id);
                 if let Some(rest) = asset_id.strip_prefix("icon:") {
                     // `icon:<名稱>[:<色調>][:plain]`：預設畫在淡色圓角色塊上（像 App 圖示）；
@@ -2994,6 +3140,8 @@ unsafe fn draw_primitive(
                             "primary" => sem_col = palette.text_primary,
                             "secondary" => sem_col = palette.text_secondary,
                             "tertiary" => sem_col = palette.text_tertiary,
+                            "water" => sem_col = palette.water,
+                            "coral" => sem_col = palette.coral,
                             _ => {}
                         }
                     }
@@ -3035,7 +3183,13 @@ unsafe fn draw_primitive(
                 let slim = primitive.height < 20.0;
                 let (track_h, knob) = if slim { (8.0_f32, 7.0) } else { (10.0, 10.0) };
                 let track_y = primitive.y + (primitive.height - track_h) * 0.5;
-                if palette.high_contrast {
+                // `warmth_…`：色溫沒有「多少」，軌道畫成由暖到冷，不填色
+                let warmth = action_id.starts_with("warmth_") && !palette.high_contrast;
+                if warmth {
+                    let track = track_shape(palette, primitive, track_y, track_h);
+                    let held = *color == SemanticColor::Tertiary;
+                    control_paint::draw_warmth(ctx, &track, held)?;
+                } else if palette.high_contrast {
                     // 高對比：軌道僅畫外框（與 ProgressBar 一致，避免飽和色黏在一起）
                     let outline = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -3063,7 +3217,7 @@ unsafe fn draw_primitive(
                 } else {
                     primitive.x + primitive.width * 0.5
                 };
-                if clamped > 0.005 {
+                if clamped > 0.005 && !warmth {
                     let fill_col = mix_color(
                         palette.resolve_semantic(*color),
                         ColorRgba::new(1.0, 1.0, 1.0, 1.0),
@@ -3102,7 +3256,13 @@ unsafe fn draw_primitive(
                     radiusX: knob_r,
                     radiusY: knob_r,
                 };
-                let knob_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+                // 高對比白的底色也是白色：旋鈕改用前景色
+                let knob_color = if palette.high_contrast {
+                    palette.text_primary
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                };
+                let knob_brush = make_brush(ctx, knob_color)?;
                 ctx.FillEllipse(&raw const knob, &knob_brush);
             }
         }
@@ -3165,6 +3325,71 @@ unsafe fn draw_plate(
                 radiusY: (rect.radiusY - 0.5).max(0.0),
             };
             ctx.DrawRoundedRectangle(&raw const inner, &make_brush(ctx, border)?, 1.0, None);
+        }
+    }
+    Ok(())
+}
+
+/// 色底：與卡片相同的連續曲率圓角，細邊畫在範圍內。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_panel(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    rect: &D2D1_ROUNDED_RECT,
+    look: crate::panel::PanelLook,
+) -> Result<(), RenderError> {
+    // SAFETY: 由呼叫端保證位於繪製區間內；幾何與筆刷由同一個工廠與 ctx 建立。
+    unsafe {
+        let side = (rect.rect.right - rect.rect.left).min(rect.rect.bottom - rect.rect.top);
+        if let Some(fill) = look.fill {
+            let brush = make_brush(ctx, fill)?;
+            // 圓點與膠囊要是真正的半圓；連續曲率的圓角會變成圓角方形
+            if rect.radiusX * 2.0 >= side - 0.1 {
+                ctx.FillRoundedRectangle(rect, &brush);
+            } else {
+                let shape = resources.squircle(&gpu.d2d_factory, rect.rect, rect.radiusX)?;
+                ctx.FillGeometry(&shape, &brush, None);
+            }
+        }
+        if let Some(mark) = look.mark {
+            // 全透明玻璃：紙不見了，只在左緣留一小條顏色
+            let top = rect.rect.top + (rect.radiusX * 0.75).max(14.0);
+            let strip = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.rect.left + 5.0,
+                    top,
+                    right: rect.rect.left + 8.0,
+                    bottom: top + 24.0,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            ctx.FillRoundedRectangle(&raw const strip, &make_brush(ctx, mark)?);
+        }
+        if let Some((color, width)) = look.line {
+            let half = width * 0.5;
+            let inner = D2D_RECT_F {
+                left: rect.rect.left + half,
+                top: rect.rect.top + half,
+                right: rect.rect.right - half,
+                bottom: rect.rect.bottom - half,
+            };
+            let radius = (rect.radiusX - half).max(0.0);
+            let brush = make_brush(ctx, color)?;
+            if rect.radiusX * 2.0 >= side - 0.1 {
+                let round = D2D1_ROUNDED_RECT {
+                    rect: inner,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                ctx.DrawRoundedRectangle(&raw const round, &brush, width, None);
+            } else {
+                let shape = resources.squircle(&gpu.d2d_factory, inner, radius)?;
+                ctx.DrawGeometry(&shape, &brush, width, None);
+            }
         }
     }
     Ok(())
@@ -6468,6 +6693,55 @@ mod tests {
         assert_eq!(alpha(0, false), 0, "桌面上由系統透出桌布");
         assert_eq!(alpha(0, true), 255, "預覽自己畫出桌布");
         assert_eq!(alpha(80, true), 255);
+    }
+
+    /// 高對比黑的選取色與警戒色都很亮：今日圓點與實心按鈕上的字要用深色，不能是白色。
+    #[test]
+    fn high_contrast_text_on_a_solid_fill_is_not_white() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let palette = crate::HighContrastPalette::high_contrast_black();
+        let button = |label: &str, icon: &str| UiNode::Button {
+            action_id: "a".to_string(),
+            label: label.to_string(),
+            icon: Some(icon.to_string()),
+        };
+        let today = UiNode::Text {
+            content: "[today] 10".to_string(),
+            size: 16.0,
+            weight: 600,
+            color: SemanticColor::Danger,
+            tabular_nums: true,
+            ellipsis: false,
+        };
+        for (what, node, fill) in [
+            ("今日", today, palette.hot_light),
+            ("文字按鈕", button("加入", ":primary"), palette.highlight),
+            ("圖示按鈕", button("", "pause:primary"), palette.highlight),
+        ] {
+            let card = UiNode::VStack {
+                gap: 0.0,
+                padding: 30.0,
+                children: vec![node],
+            };
+            let mut packet =
+                RenderPacket::from_tree(120.0, 120.0, 2.0, ThemeMode::HighContrast, (0, 0), &card);
+            packet.high_contrast = Some(palette);
+            let frame = renderer
+                .render_to_frame(&gpu, &packet, None)
+                .expect("render");
+            // 卡片外框也是白色：只看內距以內
+            let inside: Vec<[f32; 3]> = (40..200)
+                .flat_map(|y| (40..200).map(move |x| (x, y)))
+                .filter_map(|(x, y)| frame.pixel_bgra(x, y))
+                .map(|(b, g, r, _)| [r, g, b].map(|v| f32::from(v) / 255.0))
+                .collect();
+            let near =
+                |c: &[f32; 3], to: [f32; 3]| c.iter().zip(to).all(|(a, b)| (a - b).abs() < 0.12);
+            let count = |to: [f32; 3]| inside.iter().filter(|c| near(c, to)).count();
+            assert!(count([fill.r, fill.g, fill.b]) > 100, "{what} 沒有色塊");
+            assert_eq!(count([1.0; 3]), 0, "{what} 有白色的字");
+        }
     }
 
     #[test]

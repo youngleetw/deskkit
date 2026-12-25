@@ -23,7 +23,10 @@ mod card_check;
 mod card_dialogs;
 mod card_drag;
 mod card_menu;
+mod controls_host;
 // 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
+#[cfg(test)]
+mod busy_pc_tests;
 #[allow(
     clippy::too_many_lines,
     clippy::many_single_char_names,
@@ -32,6 +35,7 @@ mod card_menu;
     clippy::ptr_arg
 )]
 mod card_replay;
+mod content_fault;
 mod crash_recovery;
 mod desktop_toast;
 mod device_options;
@@ -41,20 +45,26 @@ mod first_run_network;
 mod gallery_drop;
 mod glass_preview;
 mod gpu_recovery;
+mod home_host;
+mod home_samples;
 mod host_lifecycle;
 mod instances;
 mod launcher_host;
+mod launcher_posters;
 mod launcher_preview;
 mod live_thumbs;
 mod logging;
 mod low_battery;
 mod manager_bench;
 mod manager_cover;
+mod media_host;
 #[cfg(test)]
 mod memory_bench;
+mod net_quality;
 mod notifications;
 mod number_watch;
 mod open_targets;
+mod own_data;
 mod package_file;
 mod package_migration;
 mod perf_report;
@@ -68,8 +78,12 @@ mod shared_settings;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
+mod store_desk;
+mod store_host;
+mod store_previews;
 mod style_matrix;
 mod thumb_bench;
+mod thumb_prepare;
 mod thumbnails;
 mod tray_commands;
 mod unplaced;
@@ -98,6 +112,7 @@ use deskkit_common::package::{
     WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
     load_package_source_dir, serialize_config_kv, stage_package_removal,
 };
+use deskkit_common::store_listing::{PREVIEW_ALL, listed_styles, preview_config};
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::update_rate::UpdateRate;
 use deskkit_common::widget_config::{
@@ -105,8 +120,8 @@ use deskkit_common::widget_config::{
 };
 use deskkit_common::widget_look::WidgetLook;
 use deskkit_common::{
-    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
-    RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
+    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, RefreshMode,
+    ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
     WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;
@@ -261,6 +276,8 @@ struct ActiveWidget {
     surface: Option<WidgetSurface>,
     /// 畫不出來時的重試（見 [`draw_fault`]）
     draw_fault: draw_fault::DrawFault,
+    /// 小工具沒有交出畫面時的重試（見 [`content_fault`]）
+    content_fault: content_fault::ContentFault,
     sandbox: SandboxedComponentWidget,
     diff_cache: FrameDiffCache,
     animator: WidgetAnimator,
@@ -320,19 +337,29 @@ fn load_widget_config_state_dpapi(
     let cipher = WindowsDpapiCipher;
     let mut loaded = load_instance_config_state(configs_dir, manifest, instance_key, Some(&cipher));
     // 舊版會把輸出裝置清單一起存進設定檔；那是當時的裝置，不是現在的
-    loaded.values.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        loaded.values.remove(key);
+    }
     loaded
 }
 
-/// 寫進設定檔的內容：不含目前的輸出裝置清單。
+/// 只在執行期有意義、不寫進設定檔的設定：目前的輸出裝置清單與等著開啟讀取的裝置數量。
+const LIVE_ONLY_KEYS: [&str; 2] = [
+    AUDIO_DEVICES_KEY,
+    deskkit_common::host_options::DEVICES_WAITING_KEY,
+];
+
+/// 寫進設定檔的內容：不含 [`LIVE_ONLY_KEYS`]。
 fn values_for_disk(
     values: &BTreeMap<String, String>,
 ) -> std::borrow::Cow<'_, BTreeMap<String, String>> {
-    if !values.contains_key(AUDIO_DEVICES_KEY) {
+    if !LIVE_ONLY_KEYS.iter().any(|key| values.contains_key(*key)) {
         return std::borrow::Cow::Borrowed(values);
     }
     let mut kept = values.clone();
-    kept.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        kept.remove(key);
+    }
     std::borrow::Cow::Owned(kept)
 }
 
@@ -561,6 +588,8 @@ impl ActiveWidget {
             })
             .with_context(|| format!("WASM on_render 失敗 ({})", self.id()))?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
+        let mut nodes = nodes;
+        media_host::dress(self, &mut nodes);
         Ok((nodes, elapsed_us))
     }
 }
@@ -590,6 +619,8 @@ struct CliOptions {
     audit_png_dir: Option<PathBuf>,
     /// `--render-glass <輸出資料夾> <桌布檔>`：把示意小工具以各種玻璃設定疊在桌布上，並量測文字對比
     render_glass: Option<(PathBuf, PathBuf)>,
+    /// `--render-store-previews <目錄> [100|150]`：社群倉庫用的預覽圖（見 [`store_previews`]）
+    store_previews: Option<store_previews::StorePreviewOptions>,
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
     quit: bool,
@@ -701,6 +732,7 @@ impl CliOptions {
             audit_strict: false,
             audit_png_dir: None,
             render_glass: None,
+            store_previews: None,
             open_manager: false,
             quit: false,
             install_file: None,
@@ -777,6 +809,14 @@ impl CliOptions {
                     if let (Some(dir), Some(file)) = (args.get(i + 1), args.get(i + 2)) {
                         opts.render_glass = Some((PathBuf::from(dir), PathBuf::from(file)));
                         i += 2;
+                    }
+                }
+                "--render-store-previews" => {
+                    if let Some((preview, used)) =
+                        store_previews::StorePreviewOptions::parse(&args[i + 1..])
+                    {
+                        opts.store_previews = Some(preview);
+                        i += used;
                     }
                 }
                 "--open-manager" => opts.open_manager = true,
@@ -922,6 +962,7 @@ fn new_wasm_host(opts: &CliOptions, data_root: Option<PathBuf>) -> Result<WasmCo
     let trusted = load_host_trust(opts);
     tracing::debug!(entries = trusted.len(), "已載入 .cwasm 信任集合");
     host.set_trusted_artifacts(trusted);
+    host.set_thread_cpu_clock(deskkit_desktop::thread_cpu_time);
     Ok(host)
 }
 
@@ -1180,11 +1221,72 @@ fn spawn_install_job(job: InstallJob, widget_name: &str) -> Result<HostTask, Str
         "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。".to_string()
     })
 }
+/// 開始安裝一個已下載並核對過的社群小工具：與使用者自選的套件走同一條路，在這台電腦上編譯，
+/// 安裝前再比對一次清單釘住的雜湊。
+fn start_store_install(
+    ready: store_host::ReadyPackage,
+    (opts, wasm_host): (&CliOptions, &WasmComponentHost),
+    user_packages_dir: &Path,
+    registry: &PackageRegistry,
+) -> Result<HostTask, String> {
+    let (mut job, _) = review_package_install(
+        opts,
+        wasm_host,
+        ready.staged.dir(),
+        user_packages_dir,
+        registry,
+    )?;
+    if job.widget_id != ready.id {
+        return Err(deskkit_common::ui_copy::STORE_FAIL_MISMATCH.to_string());
+    }
+    job.expected = ready.expected;
+    job.staging = Some(ready.staged);
+    let update = registry.get(&ready.id).is_some();
+    match spawn_install_job(job, &ready.name)? {
+        HostTask::Install(task) => Ok(HostTask::StoreInstall { task, update }),
+        other => Ok(other),
+    }
+}
+
+/// 沒有其他背景工作時，接著安裝下載好的社群小工具。
+fn pump_store_install(
+    store: &mut store_desk::StoreDesk,
+    host_task: &mut Option<HostTask>,
+    host: (&CliOptions, &WasmComponentHost),
+    user_packages_dir: &Path,
+    registry: &PackageRegistry,
+) {
+    if host_task.is_some() {
+        return;
+    }
+    let Some(ready) = store.take_ready() else {
+        return;
+    };
+    match start_store_install(ready, host, user_packages_dir, registry) {
+        Ok(task) => *host_task = Some(task),
+        Err(reason) => {
+            store.finish_install(Err(reason));
+        }
+    }
+}
+
+/// 社群小工具的安裝結束：把結果記到清單上。
+fn note_store_install(store: &mut store_desk::StoreDesk, done: &HostTaskDone) {
+    if let HostTaskDone::StoreInstall { result, .. } = done {
+        store.finish_install(result.as_ref().map(|_| ()).map_err(Clone::clone));
+    }
+}
+
 /// 背景工作結果要顯示給使用者的訊息，以及小工具清單是否改變。
 fn task_done_message(done: &HostTaskDone) -> (String, bool) {
     match done {
         HostTaskDone::Install(Ok(widget)) => (format!("已安裝並啟用「{}」", widget.name), true),
         HostTaskDone::Install(Err(err)) => (format!("安裝失敗：{err}"), false),
+        HostTaskDone::StoreInstall { result, update } => match result {
+            Ok(widget) => (store_desk::installed_message(&widget.name, *update), true),
+            // 原因顯示在社群清單的那一列上
+            Err(_) => (String::new(), false),
+        },
         HostTaskDone::ExportDiagnostics(Ok(path)) => {
             (format!("診斷包已匯出到 {}", path.display()), false)
         }
@@ -1247,8 +1349,14 @@ fn finalize_downloaded_font(
 fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> ManagerTaskStatus {
     let (message, packages_changed) = task_done_message(done);
     match done {
-        HostTaskDone::Install(Ok(widget)) => apply_install(&widget.id),
-        HostTaskDone::Install(Err(err)) => {
+        HostTaskDone::Install(Ok(widget))
+        | HostTaskDone::StoreInstall {
+            result: Ok(widget), ..
+        } => apply_install(&widget.id),
+        HostTaskDone::Install(Err(err))
+        | HostTaskDone::StoreInstall {
+            result: Err(err), ..
+        } => {
             tracing::warn!(error = %err, "安裝小工具套件失敗");
         }
         HostTaskDone::ExportDiagnostics(Ok(path)) => {
@@ -1279,6 +1387,9 @@ fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> Ma
             widget_id: widget.id.clone(),
         };
     }
+    if message.is_empty() {
+        return ManagerTaskStatus::Idle;
+    }
     ManagerTaskStatus::Finished {
         message,
         packages_changed,
@@ -1289,6 +1400,11 @@ fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> Ma
 enum HostTask {
     /// 安裝或升級小工具套件
     Install(BackgroundTask<InstallOutcome>),
+    /// 安裝或更新社群小工具；`update` 為已經安裝過
+    StoreInstall {
+        task: BackgroundTask<InstallOutcome>,
+        update: bool,
+    },
     /// 匯出診斷包（成功時為輸出資料夾）
     ExportDiagnostics(BackgroundTask<Result<PathBuf, String>>),
     /// 下載精選開源字型並校驗 SHA-256（對應 C8）
@@ -1298,7 +1414,7 @@ enum HostTask {
 impl HostTask {
     fn label(&self) -> &str {
         match self {
-            Self::Install(task) => &task.label,
+            Self::Install(task) | Self::StoreInstall { task, .. } => &task.label,
             Self::ExportDiagnostics(task) => &task.label,
             Self::DownloadFont(task) => &task.label,
         }
@@ -1308,8 +1424,26 @@ impl HostTask {
 /// 背景工作完成後要在 UI 執行緒處理的結果。
 enum HostTaskDone {
     Install(InstallOutcome),
+    StoreInstall {
+        result: InstallOutcome,
+        update: bool,
+    },
     ExportDiagnostics(Result<PathBuf, String>),
     DownloadFont(Result<deskkit_common::ImportedFontEntry, String>),
+}
+
+/// 安裝完成後套用到桌面與小工具庫的方式。
+type ApplyInstalled =
+    fn(SpawnContext<'_>, &str, &mut InstalledApplyState<'_>, &InstalledApplyEnv<'_>);
+
+impl HostTaskDone {
+    /// 社群小工具只放進小工具庫；使用者自選的套件直接啟用。
+    fn apply_with(&self) -> ApplyInstalled {
+        match self {
+            Self::StoreInstall { .. } => apply_store_package,
+            _ => apply_installed_package,
+        }
+    }
 }
 
 /// 非阻塞查詢背景工作；完成（或工作執行緒異常結束）時取出結果並清空 `slot`。
@@ -1320,6 +1454,17 @@ fn poll_host_task(slot: &mut Option<HostTask>) -> Option<HostTaskDone> {
             TaskPoll::Done(outcome) => HostTaskDone::Install(outcome),
             TaskPoll::Lost => HostTaskDone::Install(Err("安裝工作意外中止".to_string())),
         },
+        HostTask::StoreInstall { task, update } => {
+            let result = match task.poll() {
+                TaskPoll::Pending => return None,
+                TaskPoll::Done(outcome) => outcome,
+                TaskPoll::Lost => Err("安裝工作意外中止".to_string()),
+            };
+            HostTaskDone::StoreInstall {
+                result,
+                update: *update,
+            }
+        }
         HostTask::ExportDiagnostics(task) => match task.poll() {
             TaskPoll::Pending => return None,
             TaskPoll::Done(result) => HostTaskDone::ExportDiagnostics(result),
@@ -1575,7 +1720,7 @@ fn migrate_legacy_packages(
     failed.or_else(|| waiting_notice(&waiting, persisted))
 }
 
-/// 有小工具的檔案讀不到、這次沒有顯示時的系統匣訊息（使用者已移除的不提）。
+/// 有小工具的檔案讀不到、這次沒有顯示時的系統匣訊息（沒有安裝的不提）。
 fn waiting_notice(
     waiting: &[package_migration::HeldWidget],
     persisted: &PersistedLayout,
@@ -1585,7 +1730,11 @@ fn waiting_notice(
         .filter(|widget| {
             let package = deskkit_common::package_of(&widget.key);
             persisted.enabled_widgets.contains(&widget.key)
-                && !persisted.removed_bundled.iter().any(|id| id == package)
+                && deskkit_common::package::bundled_state(
+                    package,
+                    &persisted.removed_bundled,
+                    &persisted.added_bundled,
+                ) == deskkit_common::package::BundledState::Installed
         })
         .collect();
     let first = missing.first()?;
@@ -1699,10 +1848,26 @@ fn invalidate_all_widgets(widgets: &mut [ActiveWidget]) {
     }
 }
 
-/// 復原移除：恢復隱藏清單與桌面啟用狀態到移除前。
-fn undo_removal_in_layout(persisted: &mut PersistedLayout, item: &PendingRemoval) {
+/// 復原移除：恢復安裝清單、桌面上的卡片與它們所在的堆疊到移除前。
+fn undo_removal_in_layout(
+    persisted: &mut PersistedLayout,
+    item: &PendingRemoval,
+    monitor_fp: &str,
+) {
     if !item.was_hidden_bundled {
-        persisted.removed_bundled.retain(|id| *id != item.widget_id);
+        persisted.mark_installed(&item.widget_id);
+    }
+    for snapshot in &item.stacks {
+        let placements = persisted
+            .monitor_layouts
+            .entry(monitor_fp.to_string())
+            .or_default();
+        let _ = smart_stack::restore(
+            snapshot,
+            &mut persisted.smart_stacks,
+            &mut persisted.enabled_widgets,
+            placements,
+        );
     }
     if item.was_enabled && !persisted.enabled_widgets.contains(&item.widget_id) {
         persisted.enabled_widgets.push(item.widget_id.clone());
@@ -1715,25 +1880,76 @@ fn undo_removal_in_layout(persisted: &mut PersistedLayout, item: &PendingRemoval
     }
 }
 
+/// 把一個小工具記為已移除，並記下「復原」需要的東西（桌面上的每個實例、它們的位置與堆疊）。
+/// 外觀、選項與位置都留著：官方小工具重新安裝後樣子不變，第三方的在真正刪除時才清掉。
+fn record_removal(
+    persisted: &mut PersistedLayout,
+    widget_id: &str,
+    staged: bool,
+    monitor_fp: &str,
+) -> PendingRemoval {
+    let was_hidden = persisted.removed_bundled.iter().any(|id| id == widget_id);
+    let on_desktop: Vec<String> = persisted
+        .enabled_widgets
+        .iter()
+        .filter(|key| deskkit_common::package_of(key) == widget_id)
+        .cloned()
+        .collect();
+    let was_enabled = on_desktop.iter().any(|key| key == widget_id);
+    let mut item = PendingRemoval::new(widget_id, staged, was_hidden, was_enabled);
+    let placements = persisted.monitor_layouts.get(monitor_fp);
+    item.stacks = on_desktop
+        .iter()
+        .map(|key| {
+            smart_stack::snapshot_before(
+                &smart_stack::StackOp::Remove(key.clone()),
+                &persisted.smart_stacks,
+                &persisted.enabled_widgets,
+                &|k: &str| placements?.iter().find(|p| p.stem == k).cloned(),
+            )
+        })
+        .collect();
+    item.extra_instances = on_desktop;
+    item.extra_instances.retain(|key| key != widget_id);
+    persisted.mark_removed(widget_id);
+    item
+}
+
 /// 使用者安裝的套件真正刪除後，「已移除的內建套件」清單是否還要留著這個 ID：
-/// 只有仍有同 ID 的內建套件時才保留（讓內建版本維持隱藏）；否則移除。回傳清單是否改變。
+/// 只有仍有同 ID 的內建套件時才保留（讓內建版本維持隱藏）；否則連同它的外觀與類別一起忘掉。
+/// 回傳版面是否改變。
 fn forget_removed_id(persisted: &mut PersistedLayout, widget_id: &str, has_bundled: bool) -> bool {
     if has_bundled {
         return false;
     }
     let before = persisted.removed_bundled.len();
     persisted.removed_bundled.retain(|id| id != widget_id);
-    before != persisted.removed_bundled.len()
+    let mut changed = before != persisted.removed_bundled.len();
+    changed |= persisted.widget_tones.remove(widget_id).is_some();
+    changed |= persisted.widget_fonts.remove(widget_id).is_some();
+    changed |= persisted.widget_categories.remove(widget_id).is_some();
+    changed
+}
+
+/// 給使用者看的內建小工具名稱（找不到套件時用 ID）。
+fn bundled_name(search_dirs: &[(PathBuf, PackageSource)], widget_id: &str) -> String {
+    bundled_packages(search_dirs)
+        .get(widget_id)
+        .map_or_else(|| widget_id.to_string(), |p| p.manifest.widget.name.clone())
 }
 
 /// 內建套件目錄中是否有這個 ID 的套件。
 fn bundled_package_exists(search_dirs: &[(PathBuf, PackageSource)], widget_id: &str) -> bool {
+    bundled_packages(search_dirs).get(widget_id).is_some()
+}
+
+fn bundled_packages(search_dirs: &[(PathBuf, PackageSource)]) -> PackageRegistry {
     let bundled: Vec<(PathBuf, PackageSource)> = search_dirs
         .iter()
         .filter(|(_, source)| *source == PackageSource::Bundled)
         .cloned()
         .collect();
-    PackageRegistry::discover(&bundled).get(widget_id).is_some()
+    PackageRegistry::discover(&bundled)
 }
 
 /// 已刪除（套件資料夾已不存在）的第三方 ID 從「已移除的內建套件」清單移除並存檔。
@@ -1754,6 +1970,14 @@ fn forget_finalized_ids<'a>(
     }
 }
 
+/// 版面是否把這個官方小工具記為已解除安裝。
+fn is_removed(persisted: &PersistedLayout, id: &str) -> bool {
+    persisted
+        .removed_bundled
+        .iter()
+        .any(|removed| removed == id)
+}
+
 /// 「復原」時限已過：真正刪除套件與其本機資料，並清掉它在隱藏清單中的殘留 ID。
 fn finalize_removal_and_forget(
     item: &PendingRemoval,
@@ -1762,6 +1986,16 @@ fn finalize_removal_and_forget(
     persisted: &mut PersistedLayout,
     layout_path: &Path,
 ) {
+    if !item.staged_package {
+        let id = item.widget_id.as_str();
+        if let Some(data_dir) = paths.configs_dir.parent() {
+            let outcome = own_data::delete(data_dir, id, &|id| is_removed(persisted, id));
+            if outcome == own_data::Outcome::Failed {
+                save_status::record_message(own_data::failure_text(&bundled_name(search_dirs, id)));
+            }
+        }
+        return;
+    }
     if removal::finalize_removal(item, paths) {
         forget_finalized_ids(
             [item.widget_id.as_str()],
@@ -1772,9 +2006,25 @@ fn finalize_removal_and_forget(
     }
 }
 
+/// 從「更多小工具」安裝一個隨主程式提供的小工具：只回到小工具庫，不放到桌面上。只接受註冊表裡
+/// 確實可以安裝的內建套件；回傳是否需要重新探索套件。
+fn install_bundled(
+    persisted: &mut PersistedLayout,
+    registry: &PackageRegistry,
+    widget_id: &str,
+) -> bool {
+    if !registry.available().any(|(pkg, _)| pkg.id() == widget_id) {
+        tracing::warn!(id = %widget_id, "不是可以安裝的內建小工具，已略過");
+        return false;
+    }
+    persisted.install_to_library(widget_id);
+    tracing::info!(id = %widget_id, "已安裝內建小工具");
+    true
+}
+
 /// 把新安裝的套件 ID 從「已移除的內建套件」清單移除並加入啟用清單（剛安裝的小工具直接啟用）。
 fn enable_newly_installed(persisted: &mut PersistedLayout, widget_id: &str) {
-    persisted.removed_bundled.retain(|id| id != widget_id);
+    persisted.mark_installed(widget_id);
     // 安全模式中親自安裝（或重新安裝）的小工具：視同逐一允許載入
     if crash_recovery::safe_mode_blocks(widget_id) {
         crash_recovery::allow_in_safe_mode(widget_id);
@@ -2026,6 +2276,9 @@ fn print_usage() {
     println!(
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
     );
+    println!(
+        "      --render-store-previews <目錄> [100|150]  輸出社群倉庫用的預覽圖（每個樣式 × 尺寸 × 深淺色；由 wgt preview 呼叫）"
+    );
     println!("      --audit-strict          搭配 --audit-layout：字級過小與走勢圖抖動也視為失敗");
     println!(
         "      --text-scale <百分比>   搭配 --audit-layout：另外稽核管理中心在此 Windows 文字大小（100–225，預設 150）"
@@ -2205,6 +2458,7 @@ const fn is_resident_mode(opts: &CliOptions) -> bool {
         && opts.render_preview_dir.is_none()
         && !opts.audit_layout
         && opts.render_glass.is_none()
+        && opts.store_previews.is_none()
         && !opts.benchmark
         && !opts.bench_thumbnails
         && !opts.quit
@@ -2464,6 +2718,10 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(preview) = &opts.store_previews {
+        return store_previews::run(opts, &registry, preview);
+    }
+
     if let Some((dir, file)) = &opts.render_glass {
         return glass_preview::run(opts, &registry, dir, file);
     }
@@ -2637,7 +2895,7 @@ fn resolve_enabled_instances(
         // 安全模式：暫停載入使用者安裝的第三方小工具（`FP-18`）
         if skip_safe_mode_paused
             && pkg.source == PackageSource::UserInstalled
-            && crash_recovery::safe_mode_blocks(pkg.id())
+            && store_desk::loading_blocked(pkg.id())
         {
             continue;
         }
@@ -2958,10 +3216,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         },
         &mut persisted,
     );
+    // 上次在「復原」時限內結束、當機或更新：接著刪除已解除安裝的官方小工具的資料
+    for id in own_data::resume(&data_dir, &|id| is_removed(&persisted, id)) {
+        save_status::record_message(own_data::failure_text(&bundled_name(&search_dirs, &id)));
+    }
     // 小工具沒有顯示的原因比上次意外結束更要緊：兩者都有時先說這個
     pending_recovery_notification = migration_notice.or(pending_recovery_notification);
-    let mut registry =
-        PackageRegistry::discover_excluding_bundled(&search_dirs, &persisted.removed_bundled);
+    let mut registry = persisted.discover_packages(&search_dirs);
     // 舊版以 stem 記錄的啟用清單一次換成套件 ID（右鍵移除、再放一個等都以實例鍵比對）
     if normalize_legacy_enabled_keys(&registry, &mut persisted) {
         if let Err(err) = persist::save_layout_debounced(&layout_path, &persisted) {
@@ -3020,6 +3281,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
         persisted.enabled_widgets = place_starter_widgets(&registry, &mut persisted, &configs_dir);
     }
+    // 社群小工具：載入任何小工具之前先知道哪些已被倉庫停用。倉庫沒有設定時沒有作用
+    let mut store = store_desk::StoreDesk::new(
+        &default_data_dir(),
+        deskkit_common::store_index::shipped_store(),
+        Arc::new(deskkit_connect::store::GitHubStoreSource),
+    );
+    let _ = store.sync_blocked(&registry, &cached_file_sha256);
     let mut active_specs = resolve_active_packages(&registry, &mut persisted);
     let saved_placements = persisted
         .monitor_layouts
@@ -3361,7 +3629,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let paused = hidden_all || away.any() || last_suspended;
             let fullscreen_poll = (last_suspended && !(hidden_all || away.any()))
                 || (!paused && widgets.iter().any(|w| w.covered));
-            let [w0, w1, w2, w3, w4, w5, w6] = wake_plan::desktop_inputs(
+            let [w0, w1, w2, w3, w4, w5, w6, w7] = wake_plan::desktop_inputs(
                 now,
                 paused,
                 worker.paces_ui_thread(),
@@ -3376,6 +3644,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 w4,
                 w5,
                 w6,
+                w7,
                 WakeInput::always(removals.next_due(), WakeReason::Removal),
                 // 本輪最後才排定的堆疊延後寫入：下一輪交給寫入佇列（暫停中維護不執行，不列入）
                 WakeInput::active(stack_save_due.map(|_| now), WakeReason::Stack),
@@ -3431,6 +3700,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 ),
                 // 軟體更新：自動檢查到期（背景檢查與下載完成時自行喚醒）
                 WakeInput::always(updates.next_due(now, false), WakeReason::Update),
+                // 裝了社群小工具時每天檢查一次更新與停用通知
+                WakeInput::always(
+                    store
+                        .due_in(current_unix_ms() / 1000)
+                        .map(|wait| now + wait),
+                    WakeReason::Update,
+                ),
                 // 找不到桌面宿主後的重試在退避到期時進行（`SC-08`；隱藏、鎖定、睡眠時不檢查，不列入；
                 // 全螢幕暫停中照常檢查）
                 WakeInput::always(
@@ -3475,6 +3751,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
+        home_host::set_paused(icons_paused, away.any());
 
         let mut got_telemetry = false;
         if !pump_pending_messages(WM_APP_TELEMETRY, &mut got_telemetry) {
@@ -3490,6 +3767,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 &mut persisted,
                 &layout_path,
             );
+            store.forget(&item.widget_id, &registry);
+        }
+        if let Some(host) = tray.as_mut() {
+            if let Some(text) = save_status::take_message() {
+                let _ = host.show_notification("有資料沒有刪除", &text);
+            }
         }
         // 小工具在最小寫入間隔內的 KV 變更：間隔到期後寫入（暫停、移除與結束時另外立即寫入）
         for w in &mut widgets {
@@ -3499,6 +3782,49 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             parked.flush_storage_if_due();
         }
         persist::flush_due(Instant::now());
+
+        // 社群小工具：每天一次的檢查、管理中心關閉後還沒做完的安裝，以及剛收到的停用通知
+        store.tick(current_unix_ms() / 1000);
+        pump_store_install(
+            &mut store,
+            &mut host_task,
+            (opts, &wasm_host),
+            &user_packages_dir,
+            &registry,
+        );
+        if store.sync_blocked(&registry, &cached_file_sha256) {
+            if let Some(ref mut preview) = drop_preview {
+                preview.hide();
+            }
+            reload_and_rebuild(
+                SpawnContext {
+                    gpu: &gpu,
+                    wasm_host: &wasm_host,
+                    desktop_owner,
+                    opts,
+                    configs_dir: &configs_dir,
+                },
+                &mut InstalledApplyState {
+                    registry: &mut registry,
+                    persisted: &mut persisted,
+                    active_specs: &mut active_specs,
+                    widgets: &mut widgets,
+                    widget_notes: &mut widget_notes,
+                    worker: &mut worker,
+                    last_telemetry_ts: &mut last_telemetry_ts,
+                },
+                &InstalledApplyEnv {
+                    monitors: &monitors,
+                    desktop_icons: &desktop_icons,
+                    monitor_fp: &monitor_fp,
+                    layout_path: &layout_path,
+                    weather_tx: &weather_tx,
+                    locked,
+                    hidden_all,
+                    held: None,
+                },
+            );
+        }
 
         // 管理中心在背景工作完成前就被關閉時，結果在這裡於 UI 執行緒套用（最多延遲一個等待週期）
         if let Some(done) = poll_host_task(&mut host_task) {
@@ -3522,8 +3848,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 opts,
                 configs_dir: &configs_dir,
             };
+            note_store_install(&mut store, &done);
+            let apply = done.apply_with();
             let _ = finish_host_task(&done, |widget_id| {
-                apply_installed_package(
+                apply(
                     ctx,
                     widget_id,
                     &mut InstalledApplyState {
@@ -3713,6 +4041,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             if std::mem::take(&mut perf_hide_pending) {
                 commands.push(TrayCommand::ToggleHideAll);
             }
+            if commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    TrayCommand::SystemSettingsChanged
+                        | TrayCommand::DisplayTopologyChanged
+                        | TrayCommand::PowerResumed
+                )
+            }) {
+                controls_host::refresh();
+            }
             for cmd in commands {
                 match cmd {
                     TrayCommand::OpenManager => {
@@ -3734,6 +4072,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         );
                         center_input.initial_widget_id = manager_focus.take();
                         center_input.update = updates.view();
+                        center_input.community = store.view(&registry, current_unix_ms() / 1000);
                         center_input.notify = notifier.manager_view(&registry);
                         notifier.refresh_system_setting();
                         // 小工具庫的即時預覽：管理中心開啟期間與桌面共用引擎的暫時性沙盒（關閉時整組釋放）
@@ -3816,6 +4155,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut persisted,
                                             &layout_path,
                                         );
+                                        store.forget(&item.widget_id, &registry);
                                     }
                                     tray_commands::recheck_presence(&mut desk_targets!(
                                         gallery_drop.held()
@@ -3844,6 +4184,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         icon_watcher_paused = icons_paused;
                                         icon_watcher.set_paused(icons_paused);
                                     }
+                                    home_host::set_paused(icons_paused, away.any());
                                     backdrop_sync.recheck_if_due(
                                         opts,
                                         &gpu,
@@ -4171,6 +4512,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &worker.latest_snapshot(),
                                     );
                                     fresh.update = updates.view();
+                                    fresh.community =
+                                        store.view(&registry, current_unix_ms() / 1000);
                                     fresh.notify = notifier.manager_view(&registry);
                                     *slot = Some(fresh);
                                     manager_link.synced(widget_menu_host::DeskNow {
@@ -4365,6 +4708,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     false
                                 }
+                                ManagerHostEvent::AskUninstallFacts { widget_id, facts } => {
+                                    *facts =
+                                        own_data::uninstall_facts(&data_dir, widget_id, &|id| {
+                                            is_removed(&persisted, id)
+                                        });
+                                    false
+                                }
                                 ManagerHostEvent::IdleWait { wait_ms, paused } => {
                                     // 管理中心閒置時只等到桌面的下一個期限（`FP-11`）
                                     let now = Instant::now();
@@ -4414,6 +4764,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     // 情境、通知排程與合併寫檔（`DesktopTick` 與更新列每輪都會處理）
                                     inputs.push(WakeInput::always(
                                         updates.next_due(now, true),
+                                        WakeReason::Update,
+                                    ));
+                                    inputs.push(WakeInput::always(
+                                        store
+                                            .due_in(current_unix_ms() / 1000)
+                                            .map(|wait| now + wait),
                                         WakeReason::Update,
                                     ));
                                     inputs.push(WakeInput::always(scenes_due, WakeReason::Scenes));
@@ -4532,7 +4888,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         if !removal::restore_removal(&item, &removal_paths) {
                                             return false;
                                         }
-                                        undo_removal_in_layout(&mut persisted, &item);
+                                        undo_removal_in_layout(&mut persisted, &item, &monitor_fp);
+                                        if let Err(err) = own_data::keep(&data_dir, id) {
+                                            tracing::warn!(id = %id, error = %err, "取消刪除小工具資料的紀錄失敗");
+                                        }
+                                        // 復原立即落盤：之後當機也不會被當成仍要刪除
+                                        save_status::check_layout(persist::save_layout_now(
+                                            &layout_path,
+                                            &persisted,
+                                        ));
                                     }
                                     if let Some(ref mut preview) = drop_preview {
                                         preview.hide();
@@ -4602,8 +4966,23 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     *slot = account_desk.query(seen, &env);
                                     false
                                 }
+                                ManagerHostEvent::QueryHome(seen, slot) => {
+                                    let installed = registry.get(home_host::PACKAGE).is_some();
+                                    *slot = home_host::query(installed, seen, &configs_dir);
+                                    false
+                                }
+                                ManagerHostEvent::HomeCommand(command, problem) => {
+                                    *problem = home_host::command(command);
+                                    true
+                                }
                                 ManagerHostEvent::QueryHostOptions(seen, slot) => {
-                                    *slot = option_desk.query(seen, &worker.latest_snapshot());
+                                    let notes = deskkit_telemetry::wireless_notes();
+                                    *slot = option_desk.query(
+                                        seen,
+                                        &worker.latest_snapshot(),
+                                        notes,
+                                        home_host::options(),
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::AccountCommand(command) => {
@@ -4621,6 +5000,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     notes.clone_from(&widget_notes);
                                     for id in safe_mode_skipped_ids(&registry, &persisted) {
                                         notes.insert(id.to_string(), NOTE_SAFE_MODE.to_string());
+                                    }
+                                    for key in &persisted.enabled_widgets {
+                                        let package = deskkit_common::package_of(key);
+                                        if let Some(reason) = store_desk::blocked_reason(package) {
+                                            notes.insert(key.clone(), reason);
+                                        }
                                     }
                                     let now = Instant::now();
                                     for w in &widgets {
@@ -4672,13 +5057,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 ManagerTaskStatus::Running(task.label().to_string())
                                             }
                                             // 沒有背景工作時，順便提示一次儲存失敗
-                                            None => save_status::take_notice().map_or(
-                                                ManagerTaskStatus::Idle,
-                                                |notice| ManagerTaskStatus::Finished {
-                                                    message: notice.to_string(),
-                                                    packages_changed: false,
-                                                },
-                                            ),
+                                            None => save_status::take_message()
+                                                .or_else(|| {
+                                                    save_status::take_notice().map(str::to_string)
+                                                })
+                                                .map_or(ManagerTaskStatus::Idle, |message| {
+                                                    ManagerTaskStatus::Finished {
+                                                        message,
+                                                        packages_changed: false,
+                                                    }
+                                                }),
                                         };
                                         return false;
                                     };
@@ -4702,8 +5090,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut widgets,
                                         thumb_host.as_mut(),
                                     );
+                                    note_store_install(&mut store, &done);
+                                    let apply = done.apply_with();
                                     *status = finish_host_task(&done, |widget_id| {
-                                        apply_installed_package(
+                                        apply(
                                             ctx,
                                             widget_id,
                                             &mut InstalledApplyState {
@@ -4729,7 +5119,62 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     });
                                     false
                                 }
+                                ManagerHostEvent::CommunityCommand(command) => {
+                                    store.command(command, current_unix_ms() / 1000);
+                                    false
+                                }
+                                ManagerHostEvent::QueryCommunity {
+                                    known,
+                                    visible,
+                                    fresh,
+                                } => {
+                                    let now = current_unix_ms() / 1000;
+                                    store.tick(now);
+                                    pump_store_install(
+                                        &mut store,
+                                        &mut host_task,
+                                        (opts, &wasm_host),
+                                        &user_packages_dir,
+                                        &registry,
+                                    );
+                                    if store.sync_blocked(&registry, &cached_file_sha256) {
+                                        reload_and_rebuild(
+                                            SpawnContext {
+                                                gpu: &gpu,
+                                                wasm_host: &wasm_host,
+                                                desktop_owner,
+                                                opts,
+                                                configs_dir: &configs_dir,
+                                            },
+                                            &mut InstalledApplyState {
+                                                registry: &mut registry,
+                                                persisted: &mut persisted,
+                                                active_specs: &mut active_specs,
+                                                widgets: &mut widgets,
+                                                widget_notes: &mut widget_notes,
+                                                worker: &mut worker,
+                                                last_telemetry_ts: &mut last_telemetry_ts,
+                                            },
+                                            &InstalledApplyEnv {
+                                                monitors: &monitors,
+                                                desktop_icons: &desktop_icons,
+                                                monitor_fp: &monitor_fp,
+                                                layout_path: &layout_path,
+                                                weather_tx: &weather_tx,
+                                                locked,
+                                                hidden_all,
+                                                held: gallery_drop.held(),
+                                            },
+                                        );
+                                        manager_link.refresh();
+                                    }
+                                    *fresh = store.query(known, visible, &registry, now);
+                                    false
+                                }
                                 ManagerHostEvent::RenderThumbnail(request) => {
+                                    if store.render(request) {
+                                        return false;
+                                    }
                                     render_live_thumbnail(
                                         &mut thumb_host,
                                         (&gpu, &wasm_host, wallpaper.as_ref()),
@@ -5021,39 +5466,36 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     for edit in &res.stack_edits {
                                         stack_ops.push(QueuedStackOp::Manager(edit.clone()));
                                     }
-                                    // A. 移除或還原套件並重新探索註冊表（安裝改由同意面板的 ConfirmInstall 開始）
+                                    // A. 移除或安裝內建套件並重新探索註冊表（安裝改由同意面板的 ConfirmInstall 開始）
                                     let mut packages_reloaded = false;
                                     for un_id in &res.uninstall_widget_ids {
                                         // 使用者安裝的套件：先把套件目錄改名暫存（可復原，逾時才刪除）；
-                                        // 內建套件：檔案隨主程式發行，改記入隱藏清單（可還原）。
+                                        // 內建套件：檔案隨主程式發行，改記入隱藏清單（可重新安裝）。
                                         // 兩者都做，移除後才不會退回內建版本
                                         wasm_host.evict_widget(un_id);
-                                        let was_hidden_bundled =
-                                            persisted.removed_bundled.contains(un_id);
-                                        let was_enabled = persisted.enabled_widgets.contains(un_id);
                                         // 之後的「復原」是還原整個套件
                                         removed_instance = None;
                                         match stage_package_removal(un_id, &user_packages_dir) {
                                             Ok(staged) => {
-                                                if !was_hidden_bundled {
-                                                    persisted.removed_bundled.push(un_id.clone());
-                                                }
-                                                let mut item = PendingRemoval::new(
+                                                removals.push(record_removal(
+                                                    &mut persisted,
                                                     un_id,
                                                     staged,
-                                                    was_hidden_bundled,
-                                                    was_enabled,
-                                                );
-                                                item.extra_instances = persisted
-                                                    .enabled_widgets
-                                                    .iter()
-                                                    .filter(|k| {
-                                                        deskkit_common::package_of(k) == un_id
-                                                            && *k != un_id
-                                                    })
-                                                    .cloned()
-                                                    .collect();
-                                                removals.push(item);
+                                                    &monitor_fp,
+                                                ));
+                                                if !staged {
+                                                    if un_id == home_host::PACKAGE {
+                                                        home_host::uninstalled();
+                                                    }
+                                                    own_data::note_removed(&data_dir, un_id);
+                                                    // 立即落盤：之後當機仍照使用者確認過的刪除
+                                                    save_status::check_layout(
+                                                        persist::save_layout_now(
+                                                            &layout_path,
+                                                            &persisted,
+                                                        ),
+                                                    );
+                                                }
                                                 tracing::info!(
                                                     id = %un_id,
                                                     staged,
@@ -5070,18 +5512,31 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             }
                                         }
                                     }
-                                    if res.restore_bundled && !persisted.removed_bundled.is_empty()
-                                    {
-                                        persisted.removed_bundled.clear();
-                                        packages_reloaded = true;
+                                    for id in &res.install_bundled_ids {
+                                        // 還在復原時限內：資料留著，但不能再復原（否則會多放一次卡片）。
+                                        // 時限已過卻沒刪完的，趁現在刪完；仍刪不掉就先不安裝，
+                                        // 說好要刪的資料不能再出現或送出
+                                        if !removals.forget_unstaged(id)
+                                            && !own_data::ready_to_reinstall(&data_dir, id, &|id| {
+                                                is_removed(&persisted, id)
+                                            })
+                                        {
+                                            save_status::record_message(own_data::reinstall_text(
+                                                &bundled_name(&search_dirs, id),
+                                            ));
+                                            continue;
+                                        }
+                                        if let Err(err) = own_data::keep(&data_dir, id) {
+                                            tracing::warn!(id = %id, error = %err, "取消刪除小工具資料的紀錄失敗");
+                                        }
+                                        packages_reloaded |=
+                                            install_bundled(&mut persisted, &registry, id);
                                     }
                                     if packages_reloaded {
-                                        let dirs = resolve_package_search_dirs(
-                                            opts.packages_dir.as_deref(),
-                                        );
-                                        registry = PackageRegistry::discover_excluding_bundled(
-                                            &dirs,
-                                            &persisted.removed_bundled,
+                                        registry = persisted.discover_packages(
+                                            &resolve_package_search_dirs(
+                                                opts.packages_dir.as_deref(),
+                                            ),
                                         );
                                     }
 
@@ -5363,6 +5818,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     });
                                     false
                                 }
+                                ManagerHostEvent::CopyDeviceList(copied) => {
+                                    *copied = device_options::copy_unknown();
+                                    false
+                                }
                                 // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
                                 ManagerHostEvent::CopyToClipboard(text) => {
                                     let _ = write_clipboard_text(text.as_str());
@@ -5381,8 +5840,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_layout_file: &mut layout_file_cb,
                             on_event: &mut event_cb,
                         };
-                        if let Some(final_res) = show_manager_center(&gpu, &center_input, callbacks)
-                        {
+                        let final_res = show_manager_center(&gpu, &center_input, callbacks);
+                        home_host::manager_closed();
+                        if let Some(final_res) = final_res {
                             let window = final_res
                                 .window_size_dip
                                 .map_or(persisted.manager_window_dip, |(w, h)| Some([w, h]));
@@ -5438,6 +5898,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 "小工具庫即時預覽已釋放"
                             );
                         }
+                        store.manager_closed();
                         let _ = deskkit_desktop::health_monitor::compact_process_heap();
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
                         release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
@@ -5573,6 +6034,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher_paused = icons_paused;
             icon_watcher.set_paused(icons_paused);
         }
+        home_host::set_paused(icons_paused, away.any());
         if hidden_all || away.any() {
             // 暫停中情境的維護不執行：只銷毀淡出中的卡片、讓到期的「復原」失效（不需要喚醒）
             scenes.pause_upkeep(Instant::now());
@@ -5894,7 +6356,7 @@ fn save_state_for_exit(
             env.monitors,
         );
     }
-    for item in removals.take_all() {
+    for item in removals.take_for_exit() {
         finalize_removal_and_forget(
             &item,
             env.removal_paths,
@@ -6083,6 +6545,7 @@ fn step_desktop_widgets_frame(
         *last_telemetry_ts = snap.timestamp_ms;
         host_lifecycle::update_plain_motion(worker);
         device_options::settle(widgets, &snap, configs_dir, false);
+        device_options::sync_waiting(widgets);
         if fresh.contains(deskkit_telemetry::TelemetryChannel::AudioVolume)
             && snap.audio.is_some()
             && widgets.iter().any(|w| {
@@ -6478,6 +6941,10 @@ fn step_desktop_widgets_frame(
         worker.trigger_refresh();
     }
     album_host::step(widgets, configs_dir, paint_resources);
+    home_host::step(widgets, configs_dir);
+    media_host::step(widgets, configs_dir);
+    net_quality::step(widgets);
+    controls_host::step(widgets);
 
     dummy_w.clear();
     dummy_d.clear();
@@ -6525,12 +6992,8 @@ fn apply_widget_update(
     let package = deskkit_common::package_of(key);
     let primary = package == key;
     if uninstall_ids.iter().any(|id| id == package) {
-        // 其他實例的尺寸與外觀保留 7 天（復原時一併放回；之後由啟動時的清理忘掉）
-        if primary {
-            persisted.widget_tones.remove(key);
-            persisted.widget_fonts.remove(key);
-            persisted.widget_categories.remove(key);
-        }
+        // 外觀、尺寸與類別都留著：復原或重新安裝官方小工具後樣子不變。其他實例的保留 7 天，
+        // 之後由啟動時的清理忘掉；第三方的在真正刪除時忘掉（`forget_removed_id`）
         return;
     }
     if wu.enabled {
@@ -6642,10 +7105,16 @@ fn render_live_thumbnail(
         host.reload_custom_fonts(&imported_font_paths(&fonts_root_for(configs_dir)));
         host
     });
+    // 被倉庫停用的版本連預覽也不執行
+    if let Some(reason) = store_desk::blocked_reason(&request.widget_id) {
+        request.result = Some(Err(reason));
+        return;
+    }
     let now_ms = current_unix_ms();
     if host.wants_feed(now_ms) {
         host.observe(live_thumbs::LiveFeed::from_desktop(worker, widgets, now_ms));
     }
+    // 「更多小工具」的預覽畫的是還沒安裝的套件：同樣只用暫時的預覽沙盒，離開頁面就釋放
     host.render(gpu, wasm_host, registry, wallpaper, request);
     if host.take_channels_changed() {
         sync_telemetry_worker(worker, widgets);
@@ -6656,6 +7125,7 @@ fn render_live_thumbnail(
 fn safe_mode_paused(pkg: &InstalledWidgetPackage, enabled: bool) -> bool {
     enabled
         && pkg.source == PackageSource::UserInstalled
+        && store_desk::blocked_reason(pkg.id()).is_none()
         && crash_recovery::safe_mode_blocks(pkg.id())
 }
 
@@ -6668,9 +7138,8 @@ fn widget_status_note(
     widget_notes: &WidgetNotes,
 ) -> Option<String> {
     let safe_mode_skipped = safe_mode_paused(pkg, enabled);
-    widget_notes
-        .get(instance_key)
-        .cloned()
+    store_desk::blocked_reason(pkg.id())
+        .or_else(|| widget_notes.get(instance_key).cloned())
         .or_else(|| safe_mode_skipped.then(|| NOTE_SAFE_MODE.to_string()))
         .or_else(|| {
             active.and_then(|w| runtime_status_note(w.sandbox.circuit_breaker(), Instant::now()))
@@ -6740,6 +7209,29 @@ fn manager_entry_for(
     };
     shared_settings::add_to(&mut entry, env.persisted);
     entry
+}
+
+/// 「更多小工具」列出的項目：隨主程式提供、目前沒有安裝的小工具（保留的設定與外觀照樣用在預覽上）。
+fn available_entries(
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+    configs_dir: &Path,
+) -> Vec<deskkit_render::ManagerAvailableWidget> {
+    let env = ManagerEntryEnv {
+        active_widgets: &[],
+        active_specs: &[],
+        widget_notes: &WidgetNotes::new(),
+        persisted,
+        configs_dir,
+    };
+    registry
+        .available()
+        .map(|(pkg, state)| deskkit_render::ManagerAvailableWidget {
+            entry: manager_entry_for(pkg, pkg.id(), 1, &env),
+            removed: state == deskkit_common::package::BundledState::Removed,
+            community: None,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6834,7 +7326,9 @@ fn build_manager_input(
         health_summary,
         wireless_summary,
         widgets,
-        removed_bundled_count: persisted.removed_bundled.len(),
+        available: available_entries(registry, persisted, configs_dir),
+        // 由呼叫端填入（見 `store_desk`）
+        community: deskkit_render::ManagerCommunity::default(),
         autostart: current_autostart_view(),
         widget_tone: persisted.widget_tone,
         custom_categories: persisted.custom_categories.clone(),
@@ -7172,7 +7666,7 @@ fn dispatch_host_actions(
             key,
             queued.user_gesture,
             now_ms,
-            queued.request.clone(),
+            accounts::mark_user_fetch(&queued.request, queued.user_gesture),
         ) {
             GateDecision::Dispatch(req) => allowed.push(req),
             GateDecision::Deferred { due_ms } => tracing::debug!(
@@ -7331,6 +7825,7 @@ fn execute_host_actions(
                             data_dir,
                             host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
+                        accounts::update_quiet(action_path);
                         if deskkit_connect::dispatch(action_path, &ctx, tx) {
                             accounts::clear_for_action(
                                 configs_dir,
@@ -7344,6 +7839,10 @@ fn execute_host_actions(
                         || card_dialogs::handle_prompt(widget, action_path)
                         || open_targets::handle(widget, action_path)
                         || album_host::handle(widget, action_path)
+                        || home_host::handle(widget, action_path)
+                        || media_host::handle(widget, action_path)
+                        || controls_host::handle(widget, action_path)
+                        || device_options::handle(widget, action_path)
                     {
                         continue;
                     }
@@ -7737,7 +8236,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
         for (slot, (size, theme, glass)) in variants.into_iter().enumerate() {
             let (w_dip, h_dip) = size.dip_dimensions();
-            let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                 size,
                 width_dip: w_dip,
                 height_dip: h_dip,
@@ -7746,6 +8245,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 accent_rgba: 0x0A84_FFFF,
                 timestamp_ms: now_ms,
             })?;
+            media_host::dress_sample(&mut nodes);
             // 變體依序取樣桌布不同區域，檢驗玻璃材質在各種底圖上的可讀性
             let origin_x = 160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190;
             let origin_y = 120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170;
@@ -7756,6 +8256,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 theme,
                 screen_origin_px: (origin_x, origin_y),
                 photos: album_host::sample_photos(&nodes),
+                cover: media_host::sample_cover(&nodes),
                 card_hover: 0.0,
                 nodes: nodes.into(),
                 opacity: 1.0,
@@ -7906,7 +8407,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             );
             for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
                 let (w_dip, h_dip) = size.dip_dimensions();
-                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
                     size: *size,
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -7915,6 +8416,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     accent_rgba: 0x0A84_FFFF,
                     timestamp_ms: now_ms,
                 })?;
+                media_host::dress_sample(&mut nodes);
                 let packet = RenderPacket {
                     width_dip: w_dip,
                     height_dip: h_dip,
@@ -7925,6 +8427,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
                     ),
                     photos: album_host::sample_photos(&nodes),
+                    cover: media_host::sample_cover(&nodes),
                     card_hover: 0.0,
                     nodes: nodes.into(),
                     opacity: 1.0,
@@ -8084,7 +8587,8 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         ),
         wireless_summary: "無線週邊（2 部）：MX Master 3S 78% · AirPods Pro 12%".to_string(),
         widgets,
-        removed_bundled_count: 0,
+        available: Vec::new(),
+        community: deskkit_render::ManagerCommunity::default(),
         autostart: AutostartView {
             enabled: false,
             caption: AUTOSTART_CAPTION.to_string(),
@@ -8140,6 +8644,7 @@ fn preview_consent_view(registry: &PackageRegistry) -> Option<ManagerConsentView
     Some(ManagerConsentView {
         summary: build_consent_summary(&candidate, Some(&installed)),
         source_dir: r"C:\Users\使用者\Downloads\weather-plus".to_string(),
+        community: None,
     })
 }
 
@@ -8156,9 +8661,13 @@ fn render_manager_previews(
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
     shots.extend(shelf_preview_shots(&base));
+    shots.extend(store_preview_shots(&base));
+    shots.extend(community_preview_shots(&base));
     shots.extend(instances::preview_shots(&base));
     shots.extend(settings_preview_shots(&base));
     shots.extend(device_menu_shots(&base));
+    shots.extend(home_host::preview::shots(&base));
+    shots.extend(device_notes_shots(&base));
     shots.extend(list_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
@@ -8184,6 +8693,11 @@ fn render_manager_previews(
                 &input,
                 overlay.shelf_size,
                 name.contains("empty"),
+            );
+            store_desk::preview::borrow_pictures(
+                &mut overlay.thumbnails,
+                &input,
+                overlay.shelf_size,
             );
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
@@ -8968,6 +9482,62 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 overlay,
                 MANAGER_FIRST_WIDGET_TAB + idx,
                 format!("manager_settings_menu_device_{name}_{theme_name}"),
+            ));
+        }
+    }
+    shots
+}
+
+/// 裝置電量設定頁中沒有讀到的裝置：等著開啟讀取、剛打開，以及其他原因。
+fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    use deskkit_common::host_options::{power_unknown, power_unread};
+    use deskkit_telemetry::Why;
+    let found = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.power");
+    let Some(idx) = found else {
+        return Vec::new();
+    };
+    let waiting = [
+        ("HECATE G5 Wireless", Why::NeedsSwitch),
+        ("PMO Aurora80", Why::NeedsSwitch),
+    ];
+    let reasons = [
+        ("HECATE G5 Wireless", Why::Silent),
+        ("PMO Aurora80", Why::NoPlace),
+        ("雷柏 VT9 Pro", Why::Away),
+        ("ATK N9", Why::Closed),
+    ];
+    let mut shots = Vec::new();
+    for (name, rows, on, unknown, content_scroll) in [
+        ("waiting", waiting.as_slice(), false, 0, 0.0),
+        ("reading", waiting.as_slice(), true, 0, 100_000.0),
+        ("reasons", reasons.as_slice(), true, 1, 100_000.0),
+    ] {
+        let rows = rows.iter();
+        let rows = rows.map(|(name, why)| {
+            let waiting = *why == Why::NeedsSwitch;
+            ((*name).to_string(), why.text(), waiting)
+        });
+        let lists = vec![power_unread(rows), power_unknown(unknown)];
+        for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut input = base.clone();
+            input.theme = theme;
+            input.widgets[idx].config_values.insert(
+                deskkit_render::TRY_UNVERIFIED_KEY.to_string(),
+                on.to_string(),
+            );
+            let overlay = ManagerPreviewOverlay {
+                host_options: lists.clone(),
+                content_scroll,
+                ..ManagerPreviewOverlay::default()
+            };
+            shots.push((
+                input,
+                overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_settings_devices_{name}_{tag}"),
             ));
         }
     }
@@ -10064,6 +10634,41 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 category("ai-tools", in_window(1000.0, 1000.0)),
             ),
         ),
+        (
+            "playing_1200",
+            only(
+                "media",
+                "media",
+                Some("now-playing"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "network_1200",
+            only(
+                "storage",
+                "io-network",
+                Some("network"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "launcher_1200",
+            only("ai-tools", "launcher", None, in_window(1200.0, 1000.0)),
+        ),
+        (
+            "overview_1200",
+            only(
+                "system",
+                "system-monitor",
+                Some("overview"),
+                in_window(1200.0, 1000.0),
+            ),
+        ),
+        (
+            "sticky_1200",
+            only("focus", "sticky", None, in_window(1200.0, 1000.0)),
+        ),
         ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
         ("search_memory", searching("記憶體", (1000.0, 720.0))),
     ];
@@ -10102,7 +10707,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         // 載入失敗：整列說明原因
         shots.push((
             preview_failed_input(&input),
-            category("ai-tools", in_window(820.0, 580.0)),
+            category("all", in_window(820.0, 1200.0)),
             MANAGER_TAB_GALLERY,
             format!("manager_shelf_failed_{tag}"),
         ));
@@ -10116,6 +10721,188 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             MANAGER_TAB_GALLERY,
             format!("manager_shelf_paused_{tag}"),
         ));
+    }
+    shots
+}
+
+/// 「更多小工具」頁與解除安裝的確認工作表（深色、淺色與高對比）。
+fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let window = |width: f32, height: f32| ManagerPreviewOverlay {
+        window_size_dip: Some((width, height)),
+        sidebar_library: true,
+        ..ManagerPreviewOverlay::default()
+    };
+    let page = |overlay: ManagerPreviewOverlay| ManagerPreviewOverlay {
+        shelf_category: "@more".to_string(),
+        ..overlay
+    };
+    // 沒裝過的一個、解除安裝過的兩個
+    let mut some = base.clone();
+    for (id, removed) in [
+        ("com.deskkit.home", false),
+        ("com.deskkit.stocks", true),
+        ("com.deskkit.timer", true),
+    ] {
+        some.available
+            .retain(|more| more.entry.manifest.widget.id != id);
+        if let Some(idx) = some
+            .widgets
+            .iter()
+            .position(|w| w.manifest.widget.id == id && w.is_primary_instance())
+        {
+            let entry = some.widgets.remove(idx);
+            some.available.push(deskkit_render::ManagerAvailableWidget {
+                entry,
+                removed,
+                community: None,
+            });
+        }
+    }
+    let mut none = base.clone();
+    none.available.clear();
+    let query = |text: &str| ManagerPreviewOverlay {
+        gallery_query: text.to_string(),
+        ..page(window(1000.0, 720.0))
+    };
+    let confirm = |id: &str| {
+        let sign_ins: &[&str] = match id {
+            "focus" => &["Google 工作", "Microsoft To Do"],
+            "time" => &["Google 日曆"],
+            "ai-usage" => &["Google Antigravity"],
+            _ => &[],
+        };
+        let row = base
+            .widgets
+            .iter()
+            .position(|w| w.manifest.widget.id == format!("com.deskkit.{id}"));
+        let overlay = ManagerPreviewOverlay {
+            accounts: Some(deskkit_render::ManagerPreviewAccounts {
+                uninstall: true,
+                uninstall_facts: deskkit_common::widget_data::UninstallFacts {
+                    unsent: true,
+                    sign_ins: sign_ins.iter().map(ToString::to_string).collect(),
+                    local_programs: id == "ai-usage",
+                },
+                ..deskkit_render::ManagerPreviewAccounts::default()
+            }),
+            ..ManagerPreviewOverlay::default()
+        };
+        row.map(|row| (overlay, MANAGER_FIRST_WIDGET_TAB + row))
+    };
+    let mut shots = Vec::new();
+    for tag in ["dark", "light", "high_contrast"] {
+        let themed = |input: &ManagerCenterInput| {
+            let mut input = input.clone();
+            match tag {
+                "dark" => input.theme = ThemeMode::Dark,
+                "light" => input.theme = ThemeMode::Light,
+                _ => {
+                    input.system_high_contrast = true;
+                    input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+                }
+            }
+            input
+        };
+        for (name, input, overlay) in [
+            ("page_1200", &some, page(window(1200.0, 800.0))),
+            ("page_820", &some, page(window(820.0, 580.0))),
+            ("empty", &none, page(window(1000.0, 720.0))),
+            ("search", &some, query("股")),
+            ("search_none", &some, query("不存在")),
+        ] {
+            shots.push((
+                themed(input),
+                overlay,
+                MANAGER_TAB_GALLERY,
+                format!("manager_store_{name}_{tag}"),
+            ));
+        }
+        for id in ["focus", "launcher", "media", "time", "ai-usage"] {
+            if let Some((overlay, tab)) = confirm(id) {
+                let name = format!("manager_store_uninstall_{id}_{tag}");
+                shots.push((themed(base), overlay, tab, name));
+            }
+        }
+    }
+    shots
+}
+
+/// 「更多小工具」社群區塊的每一種狀態（深色、淺色與高對比）；內容是虛構的示意清單。
+fn community_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let window = |width: f32, height: f32| ManagerPreviewOverlay {
+        window_size_dip: Some((width, height)),
+        sidebar_library: true,
+        shelf_category: "@more".to_string(),
+        ..ManagerPreviewOverlay::default()
+    };
+    let detail = |overlay: ManagerPreviewOverlay| ManagerPreviewOverlay {
+        unfold_shelf: Some(store_desk::preview::detail_id()),
+        ..overlay
+    };
+    let mut official = base.clone();
+    official.available.clear();
+    if let Some(i) = official
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.stocks")
+    {
+        let entry = official.widgets.remove(i);
+        official
+            .available
+            .push(deskkit_render::ManagerAvailableWidget {
+                entry,
+                removed: true,
+                community: None,
+            });
+    }
+    let mut cases: Vec<(String, ManagerCenterInput, ManagerPreviewOverlay, usize)> = Vec::new();
+    for (name, view) in store_desk::preview::views() {
+        let mut input = official.clone();
+        input.community = view;
+        let mut add = |tag: &str, input: ManagerCenterInput, overlay| {
+            cases.push((format!("{name}{tag}"), input, overlay, MANAGER_TAB_GALLERY));
+        };
+        add("", input.clone(), window(1200.0, 800.0));
+        match name {
+            "list" => {
+                add("_detail", input.clone(), detail(window(1200.0, 1100.0)));
+                let mut narrow = detail(window(740.0, 1300.0));
+                narrow.content_scroll = 300.0;
+                add("_detail_narrow", input.clone(), narrow);
+                add("_narrow", input.clone(), window(740.0, 800.0));
+                for (tag, update) in [("_consent", false), ("_consent_update", true)] {
+                    let mut asked = input.clone();
+                    asked.pending_consent = store_desk::preview::consent(update);
+                    add(tag, asked, window(1200.0, 800.0));
+                }
+                let updates = ManagerPreviewOverlay {
+                    scroll_to_section: Some(deskkit_render::ManagerPreviewSection::Updates),
+                    ..ManagerPreviewOverlay::default()
+                };
+                let name = "auto_check".to_string();
+                cases.push((name, input, updates, MANAGER_TAB_PACKAGES));
+            }
+            "invite" | "states" | "disabled" => {
+                add("_narrow", input.clone(), window(740.0, 800.0));
+            }
+            _ => {}
+        }
+    }
+    let mut shots = Vec::new();
+    for tag in ["dark", "light", "high_contrast"] {
+        for (name, input, overlay, tab) in &cases {
+            let mut input = input.clone();
+            match tag {
+                "dark" => input.theme = ThemeMode::Dark,
+                "light" => input.theme = ThemeMode::Light,
+                _ => {
+                    input.system_high_contrast = true;
+                    input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+                }
+            }
+            let name = format!("manager_community_{name}_{tag}");
+            shots.push((input, overlay.clone(), *tab, name));
+        }
     }
     shots
 }
@@ -10195,9 +10982,19 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
             ));
         }
         for (input, target, tab, name) in cases {
+            // 「加入」只在展開的列上：選一個預設展開的類別
+            let overlay = if matches!(target, ManagerPreviewFocus::ShelfAdd(_)) {
+                ManagerPreviewOverlay {
+                    sidebar_library: true,
+                    shelf_category: "ai-tools".to_string(),
+                    ..focus(target)
+                }
+            } else {
+                focus(target)
+            };
             shots.push((
                 themed(input),
-                focus(target),
+                overlay,
                 tab,
                 format!("manager_focus_{name}_{tag}"),
             ));
@@ -10428,7 +11225,7 @@ fn render_all_sizes(
     let mut rendered = Vec::with_capacity(pkg.manifest.widget.sizes.len());
     for size in &pkg.manifest.widget.sizes {
         let (width_dip, height_dip) = size.dip_dimensions();
-        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+        let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
             size: *size,
             width_dip,
             height_dip,
@@ -10437,6 +11234,7 @@ fn render_all_sizes(
             accent_rgba: 0x0A84_FFFF,
             timestamp_ms: now_ms,
         })?;
+        media_host::dress_sample(&mut nodes);
         rendered.push(nodes);
     }
     Ok(rendered)
@@ -10542,6 +11340,10 @@ fn audit_look_alikes(
             if let Some((_, filled)) = launcher_preview::audit_styles(pkg.id(), &config).first() {
                 config.clone_from(filled);
             }
+            // 同理：預設是空白狀態的小工具，以作者在 [preview.all] 寫的內容比較
+            if let Some(content) = manifest.preview.get(PREVIEW_ALL) {
+                config.extend(content.clone());
+            }
             WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style.clone()),
@@ -10612,11 +11414,12 @@ impl LayoutAuditor<'_> {
         all_scales: bool,
     ) -> Result<()> {
         for (size, nodes) in pkg.manifest.widget.sizes.iter().zip(rendered) {
-            // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
-            let audit_fonts: &[Option<&str>] = if style.is_base {
-                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
-            } else {
+            // 每種樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）；
+            // 開關的相反值只用內建字型
+            let audit_fonts: &[Option<&str>] = if style.is_toggle {
                 &[None]
+            } else {
+                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
             };
             for &audit_font in audit_fonts {
                 self.check_nodes(pkg, style, *size, nodes, audit_font)?;
@@ -10705,6 +11508,7 @@ impl LayoutAuditor<'_> {
                 theme: self.theme,
                 screen_origin_px: (0, 0),
                 photos: album_host::sample_photos(nodes),
+                cover: media_host::sample_cover(nodes),
                 card_hover: 0.0,
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
@@ -10854,6 +11658,17 @@ fn run_layout_audit(
         let (mut sandbox, base_config) = load_preview_sandbox(&wasm_host, pkg, &configs_dir)?;
         // 每個模式的預設樣式 + 每個版面相關選項
         let mut styles = style_matrix::style_cases(&pkg.manifest, &base_config);
+        // 有 [preview] 的套件：預覽圖用的內容也要排得下
+        if !pkg.manifest.preview.is_empty() {
+            styles.extend(listed_styles(&pkg.manifest).iter().map(|style| {
+                style_matrix::StyleCase {
+                    name: format!("preview={}", style.value),
+                    config: preview_config(&pkg.manifest, style),
+                    is_base: false,
+                    is_toggle: false,
+                }
+            }));
+        }
         styles.extend(
             launcher_preview::audit_styles(pkg.id(), &base_config)
                 .into_iter()
@@ -11017,18 +11832,16 @@ fn feed_preview_samples(
         ]);
     }
     if pkg.id() == "com.deskkit.media" && sample_batch.media.is_none() {
-        sample_batch.media = Some(MediaSnapshot {
-            title: "Midnight City".to_string(),
-            artist: "M83".to_string(),
-            album: "Hurry Up, We're Dreaming".to_string(),
-            source_app: "Spotify".to_string(),
-            is_playing: true,
-            position_secs: 98,
-            duration_secs: 243,
-        });
+        sample_batch.media = Some(thumbnails::demo_song());
         sample_batch.media_timeline = Some(thumbnails::demo_timeline(98, 243, now_ms));
     }
     push_demo_states(sandbox, pkg, now_ms, live_devices);
+    // 示意的歌之前先「聽過」幾首，「最近播放」才有內容；使用者真的在播放時不加
+    if pkg.id() == "com.deskkit.media" && sample_batch.media == Some(thumbnails::demo_song()) {
+        for earlier in thumbnails::demo_earlier_songs(now_ms) {
+            let _ = sandbox.on_telemetry(&earlier);
+        }
+    }
     feed_telemetry_series(
         sandbox,
         &sample_batch,
@@ -11635,6 +12448,7 @@ fn mount_widget(
         window,
         surface: Some(surface),
         draw_fault: draw_fault::DrawFault::default(),
+        content_fault: content_fault::ContentFault::default(),
         sandbox,
         diff_cache: FrameDiffCache::default(),
         animator,
@@ -12213,7 +13027,9 @@ fn merge_runtime_config(
     mut fresh: BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    fresh.remove(AUDIO_DEVICES_KEY);
+    for key in LIVE_ONLY_KEYS {
+        fresh.remove(key);
+    }
     for (key, value) in current {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }
@@ -12309,6 +13125,22 @@ fn apply_installed_package(
     reload_and_rebuild(ctx, state, env_);
 }
 
+/// 社群小工具安裝或更新完成：新安裝的只放進小工具庫（與官方小工具相同），更新時桌面上的卡片照舊。
+fn apply_store_package(
+    ctx: SpawnContext<'_>,
+    widget_id: &str,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+) {
+    ctx.wasm_host
+        .set_trusted_artifacts(load_host_trust(ctx.opts));
+    ctx.wasm_host.evict_widget(widget_id);
+    if state.registry.get(widget_id).is_none() {
+        state.persisted.install_to_library(widget_id);
+    }
+    reload_and_rebuild(ctx, state, env_);
+}
+
 /// 套件或啟用清單改變後：重新探索註冊表、差異重建小工具、套用鎖定與顯示狀態並保存佈局。
 fn reload_and_rebuild(
     ctx: SpawnContext<'_>,
@@ -12316,8 +13148,7 @@ fn reload_and_rebuild(
     env_: &InstalledApplyEnv<'_>,
 ) {
     let dirs = resolve_package_search_dirs(ctx.opts.packages_dir.as_deref());
-    *state.registry =
-        PackageRegistry::discover_excluding_bundled(&dirs, &state.persisted.removed_bundled);
+    *state.registry = state.persisted.discover_packages(&dirs);
     *state.active_specs = resolve_active_packages(state.registry, state.persisted);
     for w in state.widgets.iter_mut() {
         w.stack.stale = true;
@@ -12928,6 +13759,7 @@ fn render_dirty_widgets(
             w.dirty = true;
             w.diff_cache = FrameDiffCache::default();
         }
+        w.dirty |= w.content_fault.take_retry(now);
         let step_due = w.animator.step_due(now);
         let rect = w.window.screen_rect();
         // 卡片位置改變（拖移／彈簧滑移）時重新裁切自模糊桌布，玻璃底圖隨卡片即時流動
@@ -12943,7 +13775,8 @@ fn render_dirty_widgets(
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        let gpu_only = step_due || glass_moved || tone_changed || font_changed;
+        let art_moved = media_host::take_moved(w);
+        let gpu_only = step_due || glass_moved || tone_changed || font_changed || art_moved;
         if !w.dirty && !gpu_only {
             continue;
         }
@@ -12962,11 +13795,20 @@ fn render_dirty_widgets(
             let (nodes, wasm_us) = match w.on_render(dpi_scale, theme, timestamp_ms) {
                 Ok(res) => {
                     w.isolated_shown = false;
+                    w.content_fault.recovered();
                     res
                 }
                 Err(err) => {
-                    tracing::warn!(id = w.id(), error = %err, "小工具 on_render 失敗，切換安全隔離卡片或略過本幀");
-                    if w.sandbox.circuit_breaker().is_open() {
+                    let open = w.sandbox.circuit_breaker().is_open();
+                    if w.content_fault.failed(open, now) {
+                        tracing::warn!(
+                            id = w.id(),
+                            error = format!("{err:#}"),
+                            paused = open,
+                            "小工具沒有交出畫面"
+                        );
+                    }
+                    if open {
                         w.isolated_shown = true;
                         (
                             w.sandbox
@@ -12976,6 +13818,7 @@ fn render_dirty_widgets(
                             0,
                         )
                     } else {
+                        // 保留上一次的畫面，稍後再試
                         continue;
                     }
                 }
@@ -13028,6 +13871,7 @@ fn render_dirty_widgets(
             font_family: w.font_family.clone(),
             tile_images: launcher_host::tile_images(w),
             photos: album_host::photos(w, show_outgoing),
+            cover: media_host::cover(w),
             card_hover: w.animator.card_hover(),
         };
 
@@ -13604,7 +14448,7 @@ label = "開始／暫停"
             ..PersistedLayout::default()
         };
         let item = PendingRemoval::new("com.example.a", true, false, true);
-        undo_removal_in_layout(&mut layout, &item);
+        undo_removal_in_layout(&mut layout, &item, "fp");
         assert_eq!(layout.removed_bundled, vec!["com.example.old".to_string()]);
         assert_eq!(
             layout.enabled_widgets,
@@ -13612,7 +14456,7 @@ label = "開始／暫停"
         );
         // 移除前就已隱藏、且未顯示在桌面的套件：復原後維持原狀
         let hidden = PendingRemoval::new("com.example.old", false, true, false);
-        undo_removal_in_layout(&mut layout, &hidden);
+        undo_removal_in_layout(&mut layout, &hidden, "fp");
         assert_eq!(layout.removed_bundled, vec!["com.example.old".to_string()]);
         assert!(
             !layout
@@ -13627,7 +14471,7 @@ label = "開始／暫停"
         let mut layout = PersistedLayout::default();
         let mut item = PendingRemoval::new("com.example.a", true, false, false);
         item.extra_instances = vec!["com.example.a#2".into(), "com.example.a#4".into()];
-        undo_removal_in_layout(&mut layout, &item);
+        undo_removal_in_layout(&mut layout, &item, "fp");
         assert_eq!(
             layout.enabled_widgets,
             vec!["com.example.a#2".to_string(), "com.example.a#4".to_string()]
@@ -13750,7 +14594,7 @@ label = "開始／暫停"
         );
         // 20 秒內復原：啟用清單回來
         let item = PendingRemoval::new("com.example.multi", false, false, true);
-        undo_removal_in_layout(&mut persisted, &item);
+        undo_removal_in_layout(&mut persisted, &item, "fp");
         assert_eq!(
             persisted.enabled_widgets,
             vec!["com.example.multi".to_string()]
@@ -14515,6 +15359,105 @@ preferred_interval_ms = 60000
                 ("com.example.multi#3", WidgetSize::Medium4x2),
             ]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 一個官方小工具（待辦）的完整過程：移除、復原、再移除、時限過後刪除、重新安裝。
+    #[test]
+    fn an_official_widget_comes_back_whole_or_goes_with_its_data() {
+        const FOCUS: &str = "com.deskkit.focus";
+        const SECOND: &str = "com.deskkit.focus#2";
+        let (root, _) = instance_test_registry("official-removal");
+        let dirs = [(root.join("bundled"), PackageSource::Bundled)];
+        let package = root.join("bundled").join(FOCUS);
+        fs::create_dir_all(&package).expect("package");
+        let widgets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        fs::copy(
+            widgets.join("widget-focus/manifest.toml"),
+            package.join("manifest.toml"),
+        )
+        .expect("manifest");
+        fs::write(package.join("widget.cwasm"), "cwasm").expect("cwasm");
+        let data = root.join("data");
+        let paths = RemovalPaths {
+            user_packages_dir: data.join("packages"),
+            configs_dir: data.join("configs"),
+            data_root: data.join("widget-data"),
+            trust_path: data.join("trust"),
+        };
+        let layout_path = data.join("layout.json");
+        let kv = |key: &str| paths.data_root.join(key).join("kv.json");
+        for key in [FOCUS, SECOND] {
+            fs::create_dir_all(paths.data_root.join(key)).expect("data");
+            fs::write(kv(key), "{}").expect("kv");
+        }
+        let place = |stem: &str, col: u16| WidgetPlacement {
+            stem: stem.to_string(),
+            size: WidgetSize::Small2x2,
+            monitor_device: "DISPLAY1".to_string(),
+            grid_col: col.into(),
+            grid_row: 1,
+        };
+        let mut layout = PersistedLayout {
+            enabled_widgets: vec!["com.example.multi".into(), FOCUS.into(), SECOND.into()],
+            smart_stacks: vec![deskkit_desktop::SmartStackGroup {
+                stack_id: "stack-1".into(),
+                widget_ids: vec!["com.example.multi".into(), SECOND.into()],
+                active_index: 0,
+                auto_rotate: false,
+            }],
+            ..PersistedLayout::default()
+        };
+        layout.monitor_layouts.insert(
+            "fp".to_string(),
+            vec![place("com.example.multi", 1), place(FOCUS, 4)],
+        );
+        let before = layout.clone();
+
+        let item = record_removal(&mut layout, FOCUS, false, "fp");
+        own_data::note_removed(&data, FOCUS);
+        let registry = layout.discover_packages(&dirs);
+        // 沒安裝：沒有實例可以建立，所以沒有沙盒、遙測與喚醒
+        assert!(registry.get(FOCUS).is_none());
+        let specs = resolve_active_packages(&registry, &mut layout);
+        assert!(specs.iter().all(|(pkg, _, _)| pkg.id() != FOCUS));
+        assert!(kv(FOCUS).exists(), "時限內不刪");
+
+        undo_removal_in_layout(&mut layout, &item, "fp");
+        own_data::keep(&data, FOCUS).expect("keep");
+        assert_eq!(layout.removed_bundled, Vec::<String>::new());
+        let sorted = |layout: &PersistedLayout| {
+            let mut keys = layout.enabled_widgets.clone();
+            keys.sort();
+            keys
+        };
+        assert_eq!(sorted(&layout), sorted(&before));
+        assert_eq!(
+            layout.smart_stacks[0].widget_ids, before.smart_stacks[0].widget_ids,
+            "堆疊回到原樣"
+        );
+        assert_eq!(own_data::resume(&data, &|_| true), Vec::<String>::new());
+        assert!(kv(FOCUS).exists() && kv(SECOND).exists());
+
+        // 結束程式時還在時限內：留給下次啟動，不提早刪
+        let item = record_removal(&mut layout, FOCUS, false, "fp");
+        own_data::note_removed(&data, FOCUS);
+        let mut queue = RemovalQueue::default();
+        queue.push(item);
+        assert_eq!(queue.take_for_exit(), []);
+        assert!(kv(FOCUS).exists());
+        let item = queue.take(FOCUS).expect("still undoable");
+        finalize_removal_and_forget(&item, &paths, &dirs, &mut layout, &layout_path);
+        assert!(!kv(FOCUS).exists() && !kv(SECOND).exists());
+        assert_eq!(layout.removed_bundled, [FOCUS]);
+        assert!(!own_data::is_pending(&data, FOCUS));
+
+        // 重新安裝：回到小工具庫，不會自己回到桌面
+        let registry = layout.discover_packages(&dirs);
+        assert!(install_bundled(&mut layout, &registry, FOCUS));
+        let registry = layout.discover_packages(&dirs);
+        assert!(registry.get(FOCUS).is_some());
+        assert_eq!(layout.enabled_widgets, ["com.example.multi"]);
         let _ = fs::remove_dir_all(root);
     }
 

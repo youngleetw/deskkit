@@ -299,7 +299,7 @@ fn the_manifest_knows_which_sizes_show_each_channel() {
         (
             "network",
             "network_display_style",
-            &["sparkline", "speed_gauges", "compact_cards"][..],
+            &["sparkline", "speed_gauges", "compact_cards", "quality"][..],
         ),
     ] {
         for style in styles {

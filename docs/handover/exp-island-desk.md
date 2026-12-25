@@ -1,9 +1,11 @@
 # 交接：桌面整理類小工具與風格
 
+> 合併後的現況與檢查結果見 [exp-island-media.md](exp-island-media.md)；以下是合併前的紀錄。
+
 ## 目標、分支、最後一個 commit
 - 目標：便條紙、啟動器「資料夾」、啟動器「海報」、快速控制，共四項。
 - 分支：`exp/island-desk`（由 `5423f6d` 開出，未推送、未合併）。
-- 最後一個 commit：`32bc5c2`（標題以 `wip:` 開頭，四項在同一個 commit，因為共用的檔案很多）。
+- 最後一個 commit：`1fc6889`（主要內容在前一個 `32bc5c2`，四項在同一個 commit，因為共用的檔案很多；兩個都是 `wip:`）。
 
 ## 已寫完的程式
 - 便條紙：`widgets/widget-sticky/`；紙的顏色在 `crates/deskkit-render/src/panel.rs`、`theme.rs`。

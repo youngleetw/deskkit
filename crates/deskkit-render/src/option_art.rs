@@ -17,6 +17,7 @@ use windows_numerics::Vector2;
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::icons::{IconSurface, draw_vector_icon_on};
+use crate::panel::PanelTone;
 use deskkit_common::ColorRgba;
 
 /// 示意圖畫布寬度（DIP）。
@@ -46,6 +47,14 @@ fn photo_frame(s: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32) {
     ];
     let points = ridge.map(|(u, v)| (x + w * u, y + h * v)).to_vec();
     s.push(Shape::Line(points, 2.4, Ink::Strong));
+}
+
+/// 一張便條紙：淡色底加幾行字。
+fn sticky_note(s: &mut Vec<Shape>, paper: Ink) {
+    s.push(Shape::Block(22.0, 6.0, 52.0, 52.0, paper));
+    for (y, w) in [(16.0, 34.0), (24.0, 28.0), (32.0, 32.0)] {
+        s.push(Shape::Block(31.0, y, w, 3.0, Ink::Strong));
+    }
 }
 
 /// `icon:` 可用的圖示。
@@ -91,6 +100,12 @@ pub(crate) enum Ink {
     Green,
     /// 紅色（今天、漲跌、低電量）
     Red,
+    /// 便條紙的底色
+    Paper(PanelTone),
+    /// 唱片的黑，深淺主題都一樣
+    Vinyl,
+    /// 唱片上的反光
+    VinylSheen,
 }
 
 /// 示意圖使用的顏色。
@@ -106,7 +121,7 @@ pub(crate) struct ArtColors {
 }
 
 impl ArtColors {
-    const fn ink(&self, ink: Ink) -> ColorRgba {
+    fn ink(&self, ink: Ink) -> ColorRgba {
         match ink {
             Ink::Strong => self.strong,
             Ink::Soft => self.soft,
@@ -114,6 +129,12 @@ impl ArtColors {
             Ink::Accent => self.accent,
             Ink::Green => self.green,
             Ink::Red => self.red,
+            Ink::Paper(tone) => ColorRgba {
+                a: 0.5,
+                ..tone.hue(self.track)
+            },
+            Ink::Vinyl => ColorRgba::new(0.09, 0.09, 0.10, 1.0),
+            Ink::VinylSheen => ColorRgba::new(1.0, 1.0, 1.0, 0.16),
         }
     }
 }
@@ -254,6 +275,26 @@ fn meter(out: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32, frac: f32, ink: I
     out.push(block(x, y, (w * frac).max(h), h, ink));
 }
 
+/// 由 12 點鐘方向順時針 `turn` 圈、距圓心 `reach` 的點。
+fn around((cx, cy): (f32, f32), turn: f32, reach: f32) -> (f32, f32) {
+    let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+    (cx + sin * reach, cy - cos * reach)
+}
+
+/// 由內往外的一條刻度。
+fn radial(center: (f32, f32), turn: f32, (from, to): (f32, f32), width: f32, ink: Ink) -> Shape {
+    let ends = vec![around(center, turn, from), around(center, turn, to)];
+    Shape::Line(ends, width, ink)
+}
+
+/// 指向 10:09 的時針與分針。
+fn hands(out: &mut Vec<Shape>, center: (f32, f32), reach: f32) {
+    for (turn, length, width) in [(10.15 / 12.0, 0.62, 3.0), (0.15, 0.95, 2.0)] {
+        let ends = vec![center, around(center, turn, reach * length)];
+        out.push(Shape::Line(ends, width, Ink::Strong));
+    }
+}
+
 /// 折線走勢與末端的圓點。
 fn trend(out: &mut Vec<Shape>, x: f32, y: f32, w: f32, h: f32, ink: Ink) {
     // 高度比例（0 = 頂端）：起伏明顯，縮小後仍看得出是走勢
@@ -350,6 +391,98 @@ fn art(name: &str) -> Option<Vec<Shape>> {
         }
         "dial" => dial(&mut s, 48.0, 32.0, 23.0, false),
         "digits" => s.push(centered(48.0, 32.0, "10:09", 29.0, 250)),
+        "dial_ticks" => {
+            for tick in 0..36_u8 {
+                let ink = match tick {
+                    0..=5 => Strong,
+                    6 => Accent,
+                    _ => Soft,
+                };
+                s.push(radial(
+                    (48.0, 32.0),
+                    f32::from(tick) / 36.0,
+                    (21.5, 25.0),
+                    1.2,
+                    ink,
+                ));
+            }
+            s.push(centered(48.0, 32.0, "10:09", 14.0, 600));
+        }
+        "dial_square" => {
+            for (turn, reach) in [
+                (1.0, 25.5),
+                (2.0, 25.5),
+                (4.0, 25.5),
+                (5.0, 25.5),
+                (7.0, 25.5),
+                (8.0, 25.5),
+                (10.0, 25.5),
+                (11.0, 25.5),
+            ] {
+                s.push(radial(
+                    (48.0, 32.0),
+                    turn / 12.0,
+                    (reach - 4.0, reach),
+                    1.6,
+                    Soft,
+                ));
+            }
+            for (x, y, text) in [
+                (48.0, 13.0, "12"),
+                (68.5, 32.0, "3"),
+                (48.0, 51.0, "6"),
+                (27.5, 32.0, "9"),
+            ] {
+                s.push(centered(x, y, text, 9.0, 600));
+            }
+            hands(&mut s, (48.0, 32.0), 17.0);
+        }
+        "dial_simple" => {
+            for hour in 0..12_u8 {
+                let ink = if hour % 3 == 0 { Strong } else { Soft };
+                let (x, y) = around((48.0, 32.0), f32::from(hour) / 12.0, 24.0);
+                s.push(Shape::Dot(x, y, 1.3, ink));
+            }
+            hands(&mut s, (48.0, 32.0), 23.0);
+        }
+        "clock_big" => s.push(centered(48.0, 32.0, "10:09", 32.0, 700)),
+        "dials_world" => {
+            for (cx, cy, hour) in [
+                (22.0, 17.0, 10.0_f32),
+                (48.0, 17.0, 11.0),
+                (74.0, 17.0, 3.0),
+                (22.0, 45.0, 2.0),
+                (48.0, 45.0, 5.0),
+                (74.0, 45.0, 8.0),
+            ] {
+                s.push(Shape::Ring(cx, cy, 10.0, 1.2, 1.0, Soft));
+                let tip = around((cx, cy), hour / 12.0, 5.0);
+                s.push(Shape::Line(vec![(cx, cy), tip], 1.8, Strong));
+                let tip = around((cx, cy), 0.15, 7.5);
+                s.push(Shape::Line(vec![(cx, cy), tip], 1.3, Strong));
+            }
+        }
+        "date_vertical" => {
+            s.push(block(20.0, 12.0, 13.0, 3.0, Red));
+            s.push(digits(19.0, 16.0, "22", 30.0, 600));
+            for (x, count, ink) in [(64.0, 4_u8, Strong), (74.0, 3, Soft)] {
+                for i in 0..count {
+                    s.push(block(x, 12.0 + f32::from(i) * 10.5, 6.5, 7.5, ink));
+                }
+            }
+        }
+        "dots_year" => {
+            for at in 0..84_u8 {
+                let (column, row) = (at % 12, at / 12);
+                let ink = match at {
+                    0..=51 => Strong,
+                    52 => Accent,
+                    _ => Track,
+                };
+                let (x, y) = (12.0 + f32::from(column) * 6.55, 12.0 + f32::from(row) * 6.7);
+                s.push(Shape::Dot(x, y, 2.1, ink));
+            }
+        }
         // ---- 倒數與進度 ----
         "countdown_bar" => {
             s.push(block(10.0, 11.0, 18.0, 3.0, Soft));
@@ -546,6 +679,45 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             }
             transport(&mut s, 48.0, 49.5);
         }
+        "vinyl" => {
+            s.push(Shape::Dot(34.0, 28.0, 22.0, Ink::Vinyl));
+            for radius in [20.5, 16.5, 13.0] {
+                s.push(Shape::Ring(34.0, 28.0, radius, 0.8, 1.0, Ink::VinylSheen));
+            }
+            s.push(Shape::Dot(34.0, 28.0, 10.0, Accent));
+            s.push(Shape::Dot(34.0, 28.0, 1.5, Ink::Vinyl));
+            s.push(block(64.0, 18.0, 22.0, 4.0, Strong));
+            s.push(block(64.0, 27.0, 15.0, 3.0, Soft));
+            meter(&mut s, 64.0, 37.0, 22.0, 3.0, 0.4, Accent);
+        }
+        "lyrics" => {
+            s.push(block(14.0, 8.0, 40.0, 3.0, Track));
+            s.push(block(14.0, 17.0, 50.0, 3.0, Soft));
+            s.push(block(14.0, 26.0, 66.0, 5.0, Accent));
+            s.push(block(14.0, 37.0, 46.0, 3.0, Soft));
+            s.push(block(14.0, 46.0, 56.0, 3.0, Track));
+        }
+        "spectrum" => {
+            for (x, h) in [
+                (13.0, 16.0),
+                (21.0, 30.0),
+                (29.0, 38.0),
+                (37.0, 24.0),
+                (45.0, 34.0),
+                (53.0, 18.0),
+                (61.0, 26.0),
+                (69.0, 12.0),
+                (77.0, 17.0),
+            ] {
+                s.push(block(x, 47.0 - h, 5.0, h, Accent));
+            }
+        }
+        "link_quality" => {
+            s.push(block(12.0, 10.0, 20.0, 9.0, Strong));
+            s.push(block(35.0, 15.0, 9.0, 4.0, Soft));
+            s.push(block(66.0, 12.0, 18.0, 5.0, Accent));
+            trend(&mut s, 12.0, 27.0, 70.0, 18.0, Soft);
+        }
         "player_cover" => {
             s.push(block(8.0, 9.0, 38.0, 46.0, Track));
             s.push(Shape::Icon("music", 17.0, 22.0, 20.0, Accent));
@@ -577,6 +749,32 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             for y in [23.0, 40.5] {
                 s.push(block(50.0, y, 36.0, 0.8, Track));
             }
+        }
+        "moon_disc" => {
+            s.push(Shape::Dot(48.0, 32.0, 22.0, Track));
+            let edge = |i: u8, wide: f32| {
+                let angle = (f32::from(i) / 24.0 - 0.5) * std::f32::consts::PI;
+                (48.0 + 22.0 * wide * angle.cos(), 32.0 + 22.0 * angle.sin())
+            };
+            // 亮面由直線填滿：盈凸月
+            for i in 1..24 {
+                s.push(Shape::Line(
+                    vec![edge(i, -0.35), edge(i, 0.94)],
+                    3.0,
+                    Strong,
+                ));
+            }
+        }
+        "sun_curve" => {
+            let curve = |i: u8| {
+                let at = f32::from(i) / 32.0;
+                let height = -(at * std::f32::consts::TAU).cos();
+                (10.0 + 76.0 * at, 37.0 - 18.0 * height)
+            };
+            s.push(block(8.0, 40.0, 80.0, 1.0, Soft));
+            s.push(Shape::Line((0..=32).map(curve).collect(), 1.8, Soft));
+            let sun = curve(19);
+            s.push(Shape::Dot(sun.0, sun.1, 5.0, Accent));
         }
         // ---- 股市 ----
         "quotes_list" => {
@@ -649,6 +847,27 @@ fn art(name: &str) -> Option<Vec<Shape>> {
                 s.push(block(52.0, y - 2.5, w, 5.0, Strong));
             }
         }
+        // ---- 資料夾 ----
+        "launcher_folder" => {
+            s.push(block(16.0, 6.0, 26.0, 4.0, Strong));
+            s.push(block(14.0, 14.0, 68.0, 44.0, Track));
+            for (x, ink) in [(21.0, Accent), (40.0, Green), (59.0, Soft)] {
+                s.push(block(x, 20.0, 14.0, 12.0, ink));
+                s.push(block(x, 36.0, 14.0, 12.0, Soft));
+            }
+            s.push(block(40.0, 52.0, 16.0, 2.5, Strong));
+        }
+        "launcher_posters" => {
+            for (x, ink) in [(10.0, Accent), (37.0, Track), (64.0, Green)] {
+                s.push(block(x, 14.0, 22.0, 33.0, ink));
+                s.push(block(x + 3.0, 52.0, 16.0, 3.0, Soft));
+            }
+        }
+        // ---- 便條紙 ----
+        "sticky_yellow" => sticky_note(&mut s, Ink::Paper(PanelTone::Yellow)),
+        "sticky_pink" => sticky_note(&mut s, Ink::Paper(PanelTone::Pink)),
+        "sticky_green" => sticky_note(&mut s, Ink::Paper(PanelTone::Green)),
+        "sticky_blue" => sticky_note(&mut s, Ink::Paper(PanelTone::Blue)),
         // ---- 相簿 ----
         "album_collage" => {
             photo_frame(&mut s, 8.0, 8.0, 48.0, 48.0);
@@ -690,6 +909,44 @@ fn art(name: &str) -> Option<Vec<Shape>> {
         "album_none" => {
             photo_frame(&mut s, 8.0, 14.0, 36.0, 36.0);
             s.push(block(52.0, 14.0, 36.0, 36.0, Track));
+        }
+        // ---- 家庭 ----
+        "home_overview" => {
+            // 四格裝置，兩格開著
+            for (x, y, icon, on) in [
+                (10.0, 8.0, "light", true),
+                (50.0, 8.0, "fan", false),
+                (10.0, 34.0, "plug", false),
+                (50.0, 34.0, "purifier", true),
+            ] {
+                s.push(block(x, y, 36.0, 22.0, Track));
+                let ink = if on { Accent } else { Soft };
+                s.push(Shape::Icon(icon, x + 4.0, y + 5.0, 12.0, ink));
+                s.push(block(
+                    x + 20.0,
+                    y + 9.0,
+                    12.0,
+                    4.0,
+                    if on { Strong } else { Soft },
+                ));
+            }
+        }
+        "home_device" => {
+            // 一盞燈與它的滑桿
+            s.push(Shape::Icon("light", 10.0, 8.0, 18.0, Accent));
+            s.push(block(34.0, 11.0, 26.0, 4.0, Strong));
+            s.push(block(34.0, 20.0, 18.0, 3.0, Soft));
+            for (y, w) in [(37.0, 48.0), (51.0, 30.0)] {
+                s.push(block(10.0, y, 76.0, 6.0, Track));
+                s.push(block(10.0, y, w, 6.0, Accent));
+            }
+        }
+        "home_scenes" => {
+            for (x, icon) in [(9.0, "night"), (36.0, "day"), (63.0, "film")] {
+                s.push(block(x, 14.0, 24.0, 36.0, Track));
+                s.push(Shape::Icon(icon, x + 5.0, 19.0, 14.0, Accent));
+                s.push(block(x + 5.0, 40.0, 14.0, 4.0, Strong));
+            }
         }
         // ---- 番茄鐘 ----
         "timer_ring" => {
@@ -947,6 +1204,13 @@ mod tests {
         "dial_details",
         "dial",
         "digits",
+        "dial_ticks",
+        "dial_square",
+        "dial_simple",
+        "clock_big",
+        "dials_world",
+        "date_vertical",
+        "dots_year",
         "countdown_bar",
         "countdown_ring",
         "countdown_precise",
@@ -975,9 +1239,15 @@ mod tests {
         "player",
         "player_volume",
         "player_cover",
+        "vinyl",
+        "lyrics",
+        "spectrum",
+        "link_quality",
         "weather_forecast",
         "weather_now",
         "weather_details",
+        "moon_disc",
+        "sun_curve",
         "quotes_list",
         "quote_chart",
         "up_red",
@@ -988,9 +1258,18 @@ mod tests {
         "album_slide",
         "album_zoom",
         "album_none",
+        "home_overview",
+        "home_device",
+        "home_scenes",
         "todo_list",
         "todo_grid",
         "todo_focus",
+        "launcher_folder",
+        "launcher_posters",
+        "sticky_yellow",
+        "sticky_pink",
+        "sticky_green",
+        "sticky_blue",
         "timer_ring",
         "timer_value",
     ];

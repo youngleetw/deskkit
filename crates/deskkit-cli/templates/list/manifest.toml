@@ -1,0 +1,48 @@
+[widget]
+id = "{{ID}}"
+name = "{{NAME}}"
+version = "0.1.0"
+min_host_version = "{{HOST}}"
+wit_version = "{{WIT}}"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "點一下打勾的清單，項目在設定裡填"
+author = "{{AUTHOR}}"
+accent_color = "#30D158"
+# 小工具庫的類別：system、storage、power、time、focus、media、life、finance、ai、tools
+category = "life"
+
+[permissions]
+# 記住打勾的項目用的是每個小工具自己的鍵值儲存，不需要宣告權限
+telemetry = []
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+# 鍵名以 style 結尾、presentation = "tiles" 的選項，會在小工具庫各列成一張卡片
+[[config]]
+key = "display_style"
+label = "顯示風格"
+type = "choice"
+default = "rows"
+presentation = "tiles"
+
+[[config.options]]
+value = "rows"
+label = "條列"
+
+[[config.options]]
+value = "progress"
+label = "進度"
+
+[[config]]
+key = "items"
+label = "項目"
+description = "用逗號分開，最多 8 項"
+type = "text"
+default = ""
+
+# 沒有項目時卡片是空白狀態；預覽圖改用這裡的內容
+[preview.all]
+items = "澆花,倒垃圾,運動,看書,寫日記"

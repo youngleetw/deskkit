@@ -16,6 +16,8 @@ use crate::shared::{
     side_and_main, title,
 };
 
+mod quality;
+
 /// 複製圓鍵的邊長 (DIP)：宿主純圖示鈕的高度，同寬即為圓形。
 const COPY_KEY_DIP: f32 = 30.0;
 
@@ -28,6 +30,8 @@ enum Style {
     Lanes,
     /// 數字為主
     Stats,
+    /// 到路由器的延遲與有沒有回應
+    Quality,
 }
 
 /// 卡面上會隨批次改變的數值。
@@ -57,6 +61,8 @@ pub struct Network {
     use_bits: bool,
     privacy_mask: bool,
     style: Style,
+    /// 宿主量到的連線品質
+    link: quality::Link,
     history: FlowHistory,
 }
 
@@ -77,10 +83,12 @@ impl Network {
         match key {
             "decimal_bits" => self.use_bits = on,
             "privacy_mask" => self.privacy_mask = on,
+            "net_quality_state" => self.link = quality::Link::parse(value),
             "network_display_style" => {
                 self.style = match value {
                     "speed_gauges" => Style::Lanes,
                     "compact_cards" => Style::Stats,
+                    "quality" => Style::Quality,
                     _ => Style::Merged,
                 };
             }
@@ -133,7 +141,7 @@ impl Network {
                 self.style = match self.style {
                     Style::Merged => Style::Lanes,
                     Style::Lanes => Style::Stats,
-                    Style::Stats => Style::Merged,
+                    Style::Stats | Style::Quality => Style::Merged,
                 };
                 true
             }
@@ -284,6 +292,9 @@ impl Network {
     /// 依尺寸與風格產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
         self.history.begin_frame(size);
+        if self.style == Style::Quality {
+            return self.render_quality(size);
+        }
         if size.is_slim() {
             return self.render_slim(size);
         }
@@ -325,7 +336,7 @@ impl Network {
         };
         let mut children = vec![heading];
         match self.style {
-            Style::Merged => {
+            Style::Merged | Style::Quality => {
                 let mut side = flow_hero(DOWNLOAD, &self.download(), 32.0);
                 side.push(flow_line(UPLOAD, &self.upload()));
                 side.push(UiNode::Spacer);
@@ -478,7 +489,7 @@ impl Network {
         let [down, up] = self.flows();
         let mut children = vec![title(self.name())];
         match self.style {
-            Style::Merged => {
+            Style::Merged | Style::Quality => {
                 for (lane, (flow, rate)) in [down, up].iter().enumerate() {
                     let [_, best, total] = self.session_rows(lane);
                     children.push(flow_panel(*flow, rate, 24.0, [best, total]));
@@ -526,7 +537,7 @@ impl Network {
     fn render_large(&self) -> Vec<UiNode> {
         let mut children = vec![self.session_header()];
         match self.style {
-            Style::Merged => {
+            Style::Merged | Style::Quality => {
                 children.push(halves(20.0, self.panels(HERO_DIP)));
                 children.push(self.live());
             }
@@ -591,7 +602,7 @@ impl Network {
 
     fn render_xlarge(&self) -> Vec<UiNode> {
         let body = match self.style {
-            Style::Merged => {
+            Style::Merged | Style::Quality => {
                 let [down, up] = self.panels(HERO_DIP);
                 let mut main = vec![self.live()];
                 main.extend(long_chart(&self.history, |bytes| self.rate(bytes)));

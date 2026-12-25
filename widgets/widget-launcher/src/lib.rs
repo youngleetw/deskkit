@@ -13,7 +13,12 @@
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+mod folder;
 mod large;
+mod posters;
+mod recent;
+#[cfg(test)]
+mod style_tests;
 
 use std::borrow::Cow;
 
@@ -22,6 +27,7 @@ use deskkit_sdk::launcher::{
     TargetKind,
 };
 use deskkit_sdk::tile_icon::{TileFill, TileGlyph, TileIcon, side_for_cell_height};
+use deskkit_sdk::time::{HOST_TZ_CONFIG_KEY, parse_host_tz};
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, FONT_BODY_MIN_DIP,
     FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget,
@@ -158,12 +164,31 @@ impl GridSpec {
 
 /// 啟動器小工具實例狀態。
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // 各自對應一個設定或狀態
 pub struct LauncherWidget {
     slots: Vec<Slot>,
     /// 顯示方式為清單（否則為圖示）
     list: bool,
     /// 清單依類型分組（否則維持使用者排的順序）
     group: bool,
+    /// 資料夾風格
+    folder: bool,
+    /// 資料夾風格的群組名稱；空白時用預設名稱
+    folder_name: String,
+    /// 資料夾已經展開
+    folder_open: bool,
+    /// 大卡片上打開的是第幾組
+    folder_group: usize,
+    /// 海報風格
+    posters: bool,
+    /// 正在選要換海報圖片的項目
+    poster_editing: bool,
+    page: folder::Page,
+    recent: Vec<recent::Recent>,
+    /// 本機時差（分鐘），用來寫上次開啟的日期
+    offset_min: i32,
+    /// 正在畫示意內容：不寫進 KV
+    preview: bool,
 }
 
 /// 保留開頭 `head` 與結尾 `tail` 個位元組，中間以 `…` 代替；本來就夠短時不變。
@@ -268,11 +293,29 @@ impl LauncherWidget {
     fn apply_config(&mut self, config: &str) {
         self.list = false;
         self.group = false;
+        self.folder = false;
+        self.posters = false;
+        self.folder_name.clear();
+        let mut opened = None;
         let mut raw: Vec<(usize, &str)> = Vec::new();
-        for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
+        for line in config.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
             let (key, value) = (key.trim(), value.trim());
             match key {
-                STYLE_KEY => self.list = value == "list",
+                STYLE_KEY => {
+                    self.list = value == "list";
+                    self.folder = value == "folder";
+                    self.posters = value == "posters";
+                }
+                "folder_name" => self.folder_name = launcher::truncate_label(value),
+                HOST_TZ_CONFIG_KEY => {
+                    self.offset_min = parse_host_tz(line).unwrap_or(self.offset_min);
+                }
+                recent::PREVIEW_KEY => opened = Some(value),
+                "folder_preview_open" => self.folder_open = value == "true",
+                "poster_preview_edit" => self.poster_editing = value == "true",
                 GROUP_KEY => self.group = value == "true",
                 _ => raw.extend(launcher::slot_of_key(key).map(|slot| (slot, value))),
             }
@@ -293,6 +336,37 @@ impl LauncherWidget {
                 })
             })
             .collect();
+        if let Some(wire) = opened {
+            self.sample_recent(wire);
+        }
+    }
+
+    /// 資料夾風格自己的動作；不是時回傳 `None`。
+    fn folder_action(&mut self, action_id: &str) -> Option<bool> {
+        if let Some(at) = action_id.strip_prefix(folder::GROUP_ACTION_PREFIX) {
+            self.folder_group = at.parse().ok()?;
+            self.folder_open = true;
+            self.page = folder::Page::default();
+            return Some(true);
+        }
+        match action_id {
+            folder::TOGGLE_ACTION_ID => {
+                self.folder_open = !self.folder_open;
+                self.page = folder::Page::default();
+            }
+            folder::NEXT_ACTION_ID => self.page.step(true),
+            folder::PREV_ACTION_ID => self.page.step(false),
+            posters::EDIT_ACTION_ID => {
+                self.poster_editing = !self.poster_editing && !self.slots.is_empty();
+                self.page = folder::Page::default();
+            }
+            posters::RELOAD_ACTION_ID => {
+                let _ = host_open_uri(&format!("{HOST_ACTION}{}", launcher::RELOAD_POSTERS_ACTION));
+                return Some(false);
+            }
+            _ => return None,
+        }
+        Some(true)
     }
 
     /// 一個項目的圖示磚；`monogram` 是同一張卡片上不會互相撞字的字母圖示（見 `launcher::monograms`）。
@@ -518,6 +592,7 @@ impl Widget for LauncherWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
+        self.load_recent();
         self.apply_config(config);
         Ok(())
     }
@@ -541,14 +616,31 @@ impl Widget for LauncherWidget {
             let _ = host_open_uri(&format!("{HOST_ACTION}{}", launcher::MORE_ACTION));
             return false;
         }
+        if let Some(changed) = self.folder_action(action_id) {
+            return changed;
+        }
         // 只送出序號：目標由宿主從使用者的設定檔讀取
         if let Some(slot) = launcher::slot_of_open_tile(action_id)
             .filter(|n| self.slots.iter().any(|s| s.slot == *n))
         {
+            if self.posters && self.poster_editing {
+                self.poster_editing = false;
+                let _ = host_open_uri(&format!(
+                    "{HOST_ACTION}{}{slot}",
+                    launcher::POSTER_ACTION_PREFIX
+                ));
+                return true;
+            }
             let _ = host_open_uri(&format!(
                 "{HOST_ACTION}{}",
                 launcher::open_action_path(slot)
             ));
+            if self.folder || self.posters {
+                // 開啟之後收合，並記下這一次
+                self.note_opened(slot);
+                self.folder_open = false;
+                return true;
+            }
         }
         false
     }
@@ -556,7 +648,12 @@ impl Widget for LauncherWidget {
     /// 空白卡片、大卡片與清單的內容只取自己的高度：空白卡片整組置中，其餘從頂端排起。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
-        if self.slots.is_empty() || self.list || Self::has_sections(ctx.size) {
+        if self.slots.is_empty()
+            || self.list
+            || self.folder
+            || self.posters
+            || Self::has_sections(ctx.size)
+        {
             // 橫列裡的文字欄照常伸展，才會緊接在圖示磚右邊
             let rows: Vec<u32> = flat
                 .iter()
@@ -570,8 +667,46 @@ impl Widget for LauncherWidget {
                 stack.style.flex_grow = 0.0;
             }
         }
+        // 資料夾沒有開啟紀錄時只有一欄，由上往下排
+        let two_columns = self.posters || (self.folder && !self.recents(1).is_empty());
+        if two_columns && ctx.size == WidgetSize::XLarge6x4 && !self.slots.is_empty() {
+            // 左右兩欄佔滿卡片的高度
+            let root = flat.first().map(|node| node.id);
+            for node in flat.iter_mut().filter(|node| node.parent == root) {
+                node.style.flex_grow = 1.0;
+            }
+        }
+        let groups: Vec<&str> = if self.folder {
+            self.folder_groups().iter().map(|g| g.title).collect()
+        } else {
+            Vec::new()
+        };
         // 名稱折成兩行時按鈕上只有第一行，朗讀仍用完整名稱
         for node in &mut flat {
+            if matches!(&node.kind, FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("panel:"))
+            {
+                node.accessible_label = None;
+            }
+            let name = match &node.kind {
+                FlatNodeKind::Button { action_id, .. } => match action_id.as_str() {
+                    folder::TOGGLE_ACTION_ID if self.folder_open => Some("收合"),
+                    folder::TOGGLE_ACTION_ID => Some("打開"),
+                    folder::PREV_ACTION_ID => Some("上一頁"),
+                    folder::NEXT_ACTION_ID => Some("下一頁"),
+                    posters::EDIT_ACTION_ID => Some("完成"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = name {
+                node.accessible_label = Some(name.to_string());
+            }
+            if let FlatNodeKind::Button { action_id, .. } = &node.kind
+                && let Some(at) = action_id.strip_prefix(folder::GROUP_ACTION_PREFIX)
+                && let Some(group) = at.parse().ok().and_then(|at: usize| groups.get(at))
+            {
+                node.accessible_label = Some(format!("打開{group}"));
+            }
             if let FlatNodeKind::Button {
                 action_id, label, ..
             } = &node.kind
@@ -591,6 +726,12 @@ impl Widget for LauncherWidget {
         }
         let content_height = ctx.height_dip - 2.0 * ctx.size.card_padding();
         let content_width = ctx.width_dip - 2.0 * ctx.size.card_padding();
+        if self.folder {
+            return self.render_folder(ctx.size);
+        }
+        if self.posters {
+            return self.render_posters(ctx.size);
+        }
         // 1×2 與 2×1 只有兩三格，清單也以圖示顯示
         if self.list && !ctx.size.is_slim() {
             return self.render_list(ctx.size, content_height);
@@ -970,7 +1111,10 @@ mod tests {
     #[test]
     fn manifest_keeps_every_item_key() {
         let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
-        let blocks: Vec<&str> = manifest.split("[[config]]\n").skip(3).collect();
+        let blocks: Vec<&str> = manifest
+            .split("[[config]]\n")
+            .filter(|block| block.starts_with("key = \"item_"))
+            .collect();
         assert_eq!(blocks.len(), MAX_LAUNCHER_ITEMS);
         for (i, block) in blocks.iter().enumerate() {
             let n = i + 1;
