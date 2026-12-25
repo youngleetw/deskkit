@@ -40,6 +40,8 @@ mod logging;
 mod low_battery;
 mod manager_bench;
 mod manager_cover;
+#[cfg(test)]
+mod memory_bench;
 mod notifications;
 mod open_targets;
 mod package_file;

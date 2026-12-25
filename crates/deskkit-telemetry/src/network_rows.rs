@@ -34,7 +34,7 @@ impl IfTable {
         let mut table = std::ptr::null_mut();
         // SAFETY: `GetIfTable2Ex` 配置系統 MIB 表，由 `Self::drop` 保證呼叫 `FreeMibTable`。
         let status = unsafe { GetIfTable2Ex(level, &raw mut table) };
-        (status.is_ok() && !table.is_null()).then_some(Self(table))
+        (status.is_ok() && !table.is_null()).then(|| Self(table))
     }
 
     fn rows(&self) -> &[MIB_IF_ROW2] {
@@ -106,8 +106,8 @@ impl Drop for ChangeNotice {
 /// 使用中的實體網卡。
 #[derive(Default)]
 pub(crate) struct NetworkRows {
-    /// `None` 為還沒登記，`Some(None)` 為登記失敗
-    notice: Option<Option<ChangeNotice>>,
+    /// 登記失敗時為 `None`，下一拍再試
+    notice: Option<ChangeNotice>,
     /// 找到的網卡與找的時間
     listed: Option<(Vec<u64>, Instant)>,
 }
@@ -116,8 +116,11 @@ impl NetworkRows {
     /// 讀取每一張使用中的實體網卡（含流量計數）；查詢失敗時為 `None`。
     pub(crate) fn read(&mut self, now: Instant) -> Option<Vec<MIB_IF_ROW2>> {
         // 先登記再讀清單，中間的變動才不會漏掉
-        let notice = self.notice.get_or_insert_with(ChangeNotice::register);
-        let changed = notice
+        if self.notice.is_none() {
+            self.notice = ChangeNotice::register();
+        }
+        let changed = self
+            .notice
             .as_ref()
             .is_none_or(|n| n.changed.swap(false, Ordering::AcqRel));
         if changed {
@@ -135,7 +138,10 @@ impl NetworkRows {
             }
         };
         if luids.len() <= MAX_SINGLE_READS
-            && let Some(rows) = luids.iter().map(|luid| read_one(*luid)).collect()
+            && let Some(rows) = luids
+                .iter()
+                .map(|luid| read_one(*luid))
+                .collect::<Option<Vec<_>>>()
         {
             self.listed = Some((luids, at));
             return Some(rows);
@@ -208,7 +214,7 @@ mod tests {
         let empty = (Vec::new(), now);
         rows.listed = Some(empty.clone());
         assert!(rows.read(now).expect("rows").is_empty());
-        if let Some(Some(notice)) = &rows.notice {
+        if let Some(notice) = &rows.notice {
             notice.changed.store(true, Ordering::Release);
         }
         assert_eq!(names(&rows.read(now).expect("rows")), names(&real));

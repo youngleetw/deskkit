@@ -592,13 +592,13 @@ impl TelemetryProvider for WindowsTelemetryProvider {
 
     #[allow(clippy::too_many_lines)]
     fn sample_network(&mut self, batch: &mut MaskedTelemetryBatch) {
-        let now = Instant::now();
-        let Some(rows) = self.net_rows.read(now) else {
+        let Some(rows) = self.net_rows.read(Instant::now()) else {
             // 查詢失敗不等於沒有連線：不發布快照
             batch.network = None;
             return;
         };
 
+        let now = Instant::now();
         if self.net_baseline.drop_if_old(now) {
             // 上一次的速率也是很久以前的：這一次只取基線，下一拍才有數字
             batch.network = None;

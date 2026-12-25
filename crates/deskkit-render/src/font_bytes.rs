@@ -18,32 +18,46 @@ use windows::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW,
 };
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
-    UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
 };
-use windows::core::{IUnknown, IUnknown_Vtbl, PCWSTR, implement, interface};
+use windows::core::{IUnknown, PCWSTR};
 
 /// `GetDriveTypeW` 的 `DRIVE_FIXED`。
 const DRIVE_FIXED: u32 = 3;
 
-/// DirectWrite 使用對映內容期間持有的物件；沒有自己的方法。
-#[interface("6f0c2f6e-6f0b-4c0e-9a53-0d1c6f3f5b21")]
-unsafe trait IFontView: IUnknown {}
+// `#[interface]` 與 `#[implement]` 展開的程式碼會觸發一些檢查，只在這個小模組放寬。
+#[allow(clippy::pedantic)]
+mod view {
+    use std::fs::File;
 
-/// 一個字型檔的唯讀對映，最後一個使用者放掉時解除。
-#[implement(IFontView)]
-struct FontView {
-    view: MEMORY_MAPPED_VIEW_ADDRESS,
-    /// 開著時別人不能改寫或截短檔案，仍可改名與刪除
-    _file: File,
-}
+    use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+    use windows::core::{IUnknown, IUnknown_Vtbl, implement, interface};
 
-impl IFontView_Impl for FontView_Impl {}
+    /// DirectWrite 使用對映內容期間持有的物件；沒有自己的方法。
+    #[interface("6f0c2f6e-6f0b-4c0e-9a53-0d1c6f3f5b21")]
+    unsafe trait IFontView: IUnknown {}
 
-impl Drop for FontView {
-    fn drop(&mut self) {
-        // SAFETY: `view` 由 `MapViewOfFile` 取得且只在這裡解除；可以在任何執行緒上呼叫。
-        let _ = unsafe { UnmapViewOfFile(self.view) };
+    /// 一個字型檔的唯讀對映，最後一個使用者放掉時解除。
+    #[implement(IFontView)]
+    struct FontView {
+        view: MEMORY_MAPPED_VIEW_ADDRESS,
+        /// 開著時別人不能改寫或截短檔案，仍可改名與刪除
+        _file: File,
+    }
+
+    impl IFontView_Impl for FontView_Impl {}
+
+    impl Drop for FontView {
+        fn drop(&mut self) {
+            // SAFETY: `view` 由 `MapViewOfFile` 取得且只在這裡解除；可以在任何執行緒上呼叫。
+            let _ = unsafe { UnmapViewOfFile(self.view) };
+        }
+    }
+
+    /// 接手 `view`，由回傳的物件解除；`file` 為它的來源。
+    pub(super) fn own(view: MEMORY_MAPPED_VIEW_ADDRESS, file: File) -> IUnknown {
+        let owner: IFontView = FontView { view, _file: file }.into();
+        owner.into()
     }
 }
 
@@ -117,9 +131,8 @@ fn map_local(path: &Path) -> Option<FontBytes> {
         return None;
     }
     let data = view.Value.cast_const().cast();
-    let owner: IFontView = FontView { view, _file: file }.into();
     Some(FontBytes::Mapped {
-        owner: owner.into(),
+        owner: view::own(view, file),
         data,
         len,
     })
