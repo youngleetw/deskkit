@@ -10001,6 +10001,20 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             "storage_1000",
             category("storage", in_window(1000.0, 720.0)),
         ),
+        (
+            "storage_small_1000",
+            sized(
+                WidgetSize::Small2x2,
+                category("storage", in_window(1000.0, 1000.0)),
+            ),
+        ),
+        (
+            "tools_small_1000",
+            sized(
+                WidgetSize::Small2x2,
+                category("ai-tools", in_window(1000.0, 1000.0)),
+            ),
+        ),
         ("search_mode", searching("番茄鐘", (1000.0, 720.0))),
         ("search_memory", searching("記憶體", (1000.0, 720.0))),
     ];
@@ -10475,6 +10489,10 @@ fn audit_look_alikes(
         let mut drawn: Vec<(String, Vec<Vec<FlatUiNode>>)> = Vec::new();
         for (style, name) in widget_look::styles(manifest, mode, None) {
             let mut config = manifest.default_config_map();
+            // 啟動器沒有項目時每種樣式都是同一個空白畫面：以示意項目比較
+            if let Some((_, filled)) = launcher_preview::audit_styles(pkg.id(), &config).first() {
+                config.clone_from(filled);
+            }
             WidgetLook {
                 mode: mode.map(str::to_string),
                 style: Some(style.clone()),

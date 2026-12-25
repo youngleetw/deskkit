@@ -1253,6 +1253,27 @@ mod tests {
     }
 
     #[test]
+    fn every_official_style_is_listed_at_some_size() {
+        for manifest in officials() {
+            let modes = shelf_modes(&manifest);
+            let modes: Vec<Option<&str>> = if modes.is_empty() {
+                vec![None]
+            } else {
+                modes.iter().map(|(mode, _)| Some(mode.as_str())).collect()
+            };
+            for mode in modes {
+                for (look, name) in shelf_looks(&manifest, mode, None) {
+                    let listed = manifest.widget.sizes.iter().any(|size| {
+                        let looks = shelf_looks(&manifest, mode, Some(*size));
+                        looks.iter().any(|(known, _)| *known == look)
+                    });
+                    assert!(listed, "{} {mode:?}「{name}」", manifest.widget.id);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_content_says_what_it_shows_and_names_its_styles() {
         for manifest in officials() {
             let modes = shelf_modes(&manifest);
