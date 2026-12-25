@@ -864,7 +864,7 @@ unsafe fn sample_dominant_tint(
     }
 }
 
-const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR5";
+const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR6";
 const DISK_CACHE_HEADER_LEN: usize = 8 + 8 + 4 + 4 + 16;
 
 /// 第 `index` 個螢幕的磁碟快取檔（主螢幕為 0）。
