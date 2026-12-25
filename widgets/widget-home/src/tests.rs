@@ -6,7 +6,7 @@ use deskkit_sdk::notify_stub::take_open_uri_calls;
 use deskkit_sdk::{FrameContext, ThemeMode, Widget, WidgetManifest, WidgetSize};
 
 use crate::HomeWidget;
-use crate::json::Json;
+use crate::json::{Reader, Scalar};
 use crate::model::{ControlKind, Home, Link, Status, number};
 
 /// 三台裝置與兩個場景；`$busy` 這類欄位以取代的方式改變。
@@ -65,19 +65,36 @@ fn icon_of(w: &HomeWidget, size: WidgetSize, action: &str) -> Option<String> {
     })
 }
 
+/// 把整份文字當成一個值讀完。
+fn whole(text: &str) -> Option<Scalar<'_>> {
+    let mut reader = Reader::new(text);
+    let value = reader.scalar()?;
+    reader.is_finished().then_some(value)
+}
+
 #[test]
 fn json_reads_values_escapes_and_nesting() {
-    let read =
-        Json::parse(r#" {"a":[1,-2.5e1,true,null],"b":"x\"\u4e2d\ud83d\udca1\n!","b":"second"} "#)
-            .expect("json");
-    assert_eq!(read.list("a").len(), 4);
-    assert_eq!(read.list("a")[1], Json::Number(-25.0));
-    assert_eq!(read.text("b"), "x\"中💡 !");
+    let text = |t: &'static str| Some(Scalar::Text(t.into()));
+    for (raw, value) in [
+        (" 12 ", Some(Scalar::Number(12.0))),
+        ("-2.5e1", Some(Scalar::Number(-25.0))),
+        ("0.5", Some(Scalar::Number(0.5))),
+        (
+            "1234567890123456789",
+            Some(Scalar::Number(1_234_567_890_123_456_789.0)),
+        ),
+        ("true", Some(Scalar::Bool(true))),
+        ("null", Some(Scalar::Null)),
+        (r#"[1,{"a":[]},"x"]"#, Some(Scalar::Null)),
+        (r#""x\"\u4e2d\ud83d\udca1\n!""#, text("x\"中💡 !")),
+        // 落單的代理對換成替代字元
+        ("\"\\ud83dx\"", text("\u{fffd}x")),
+    ] {
+        assert_eq!(whole(raw), value, "{raw}");
+    }
     // 型別不對的欄位當作沒有
-    assert_eq!(
-        (read.text("a"), read.number("b"), read.flag("a")),
-        ("", None, None)
-    );
+    let number = Scalar::Number(1.0);
+    assert_eq!((number.text(), number.flag()), ("", None));
 }
 
 #[test]
@@ -109,22 +126,17 @@ fn hostile_json_is_refused_without_stopping() {
         &wide,
     ] {
         assert_eq!(
-            Json::parse(bad),
+            whole(bad),
             None,
             "{}",
             bad.chars().take(12).collect::<String>()
         );
     }
     // 截斷在任何位置都不可以停住或恐慌
-    let whole = STATE.replace('\n', "");
-    for at in (0..whole.len()).filter(|at| whole.is_char_boundary(*at)) {
-        assert_eq!(Home::parse(&whole[..at]), None);
+    let all = STATE.replace('\n', "");
+    for at in (0..all.len()).filter(|at| all.is_char_boundary(*at)) {
+        assert_eq!(Home::parse(&all[..at]), None);
     }
-    // 落單的代理對換成替代字元
-    assert_eq!(
-        Json::parse("\"\\ud83dx\""),
-        Some(Json::Text("\u{fffd}x".into()))
-    );
 }
 
 #[test]
@@ -516,7 +528,7 @@ fn refresh_spins_until_the_next_state() {
         .expect("state");
     assert_eq!(
         icon_of(&w, size, "refresh").as_deref(),
-        Some("refresh:quiet")
+        Some("refresh:hover")
     );
 }
 
@@ -530,4 +542,21 @@ fn the_manifest_declares_what_the_card_uses() {
     assert!(manifest.permissions.telemetry.is_empty());
     let drags = manifest.actions.iter().filter(|a| a.drag).count();
     assert_eq!(drags, 8, "一台裝置最多 8 個控制項");
+}
+
+#[test]
+fn a_tile_lights_up_only_while_the_device_is_known_to_be_on() {
+    let tile = |changes: &[(&str, &str)], id: &str| {
+        icon_of(
+            &widget("overview", &state(changes)),
+            WidgetSize::Medium4x2,
+            id,
+        )
+    };
+    let lit = tile(&[], "power:a").expect("tile");
+    assert!(lit.starts_with("panel_on."), "{lit}");
+    let off = [("\"on\":true", "\"on\":false")];
+    assert_eq!(tile(&off, "power:a").as_deref(), Some("panel:cover"));
+    let gone = [("\"link\":\"online\"", "\"link\":\"offline\"")];
+    assert_eq!(tile(&gone, "power:a"), None);
 }

@@ -1654,7 +1654,7 @@ impl DrawPrimitive {
             PrimitiveKind::Button { icon, .. }
                 if crate::icons::button_style(icon.as_deref()).1
                     == ButtonStyle::Disabled
-                    || crate::icons::panel(icon.as_deref()) == Some(false)
+                    || crate::icons::panel(icon.as_deref()).is_some_and(|p| !p.clickable)
         )
     }
 }

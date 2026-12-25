@@ -1,6 +1,6 @@
 //! 宿主送來的裝置與場景，以及還沒確認的變更。
 
-use crate::json::Json;
+use crate::json::{Reader, Scalar};
 
 /// 宿主附加在設定最後一行的狀態。
 pub const STATE_KEY: &str = "home_state";
@@ -18,8 +18,12 @@ const MAX_ID: usize = 96;
 
 /// 給人看的文字：去掉控制字元，不讓開頭的中括號變成圖示語法，太長時截斷。
 fn shown(raw: &str) -> String {
-    raw.trim()
-        .chars()
+    let raw = raw.trim();
+    let odd = |b: &u8| *b < b' ' || matches!(b, b'[' | b']' | 0x7F | 0xC2);
+    if raw.len() <= MAX_TEXT && !raw.as_bytes().iter().any(odd) {
+        return raw.to_string();
+    }
+    raw.chars()
         .filter(|c| !c.is_control())
         .map(|c| match c {
             '[' => '［',
@@ -142,56 +146,103 @@ pub struct Control {
     pub kind: ControlKind,
 }
 
-impl Control {
-    fn read(raw: &Json) -> Option<Self> {
-        let value = raw.get("value");
-        let kind = match raw.text("type") {
-            "toggle" => ControlKind::Toggle(raw.flag("value")),
+/// 控制項的欄位，讀完才知道是哪一種。
+#[derive(Default)]
+struct ControlFields<'a> {
+    key: Scalar<'a>,
+    label: Scalar<'a>,
+    form: Scalar<'a>,
+    value: Scalar<'a>,
+    min: Scalar<'a>,
+    max: Scalar<'a>,
+    step: Scalar<'a>,
+    unit: Scalar<'a>,
+    options: Vec<(String, String)>,
+}
+
+impl<'a> ControlFields<'a> {
+    fn read(reader: &mut Reader<'a>) -> Option<Self> {
+        let mut out = Self::default();
+        reader.object(&mut |r, name| {
+            let slot = match name {
+                "key" => &mut out.key,
+                "label" => &mut out.label,
+                "type" => &mut out.form,
+                "value" => &mut out.value,
+                "min" => &mut out.min,
+                "max" => &mut out.max,
+                "step" => &mut out.step,
+                "unit" => &mut out.unit,
+                "options" => return r.list(&mut |r| out.option(r)),
+                _ => return r.scalar().map(|_| ()),
+            };
+            *slot = r.scalar()?;
+            Some(())
+        })?;
+        Some(out)
+    }
+
+    /// 讀一個選項；沒有名稱或值不能用的不採用。
+    fn option(&mut self, reader: &mut Reader<'a>) -> Option<()> {
+        let (mut value, mut label) = (Scalar::Null, Scalar::Null);
+        reader.object(&mut |r, name| {
+            let read = r.scalar()?;
+            match name {
+                "v" => value = read,
+                "label" => label = read,
+                _ => {}
+            }
+            Some(())
+        })?;
+        let label = shown(label.text());
+        if let Some(value) = sendable(&value).filter(|_| !label.is_empty()) {
+            if self.options.len() < MAX_OPTIONS {
+                self.options.push((value, label));
+            }
+        }
+        Some(())
+    }
+
+    /// 組成控制項；種類不認得或範圍不合理時為 `None`。
+    fn build(self) -> Option<Control> {
+        let kind = match self.form.text() {
+            "toggle" => ControlKind::Toggle(self.value.flag()),
             "range" => {
-                let (min, max) = (raw.number("min")?, raw.number("max")?);
-                let step = raw.number("step").filter(|step| *step > 0.0);
+                let (min, max) = (self.min.number()?, self.max.number()?);
+                let step = self.step.number().filter(|step| *step > 0.0);
                 if max <= min {
                     return None;
                 }
                 ControlKind::Range(Range {
-                    value: raw.number("value").map(|v| v.clamp(min, max)),
+                    value: self.value.number().map(|v| v.clamp(min, max)),
                     min,
                     max,
                     step: step.unwrap_or(1.0).min(max - min),
-                    unit: shown(raw.text("unit")),
+                    unit: shown(self.unit.text()),
                 })
             }
-            "choice" => {
-                let options: Vec<(String, String)> = raw
-                    .list("options")
-                    .iter()
-                    .filter_map(|o| Some((scalar(o.get("v")?)?, shown(o.text("label")))))
-                    .filter(|(_, label)| !label.is_empty())
-                    .take(MAX_OPTIONS)
-                    .collect();
-                if options.is_empty() {
-                    return None;
-                }
-                ControlKind::Choice {
-                    value: value.and_then(scalar),
-                    options,
-                }
-            }
+            "choice" if self.options.is_empty() => return None,
+            "choice" => ControlKind::Choice {
+                value: sendable(&self.value),
+                options: self.options,
+            },
             "action" => ControlKind::Action,
-            "value" => ControlKind::Reading(match value {
-                Some(Json::Number(n)) => with_unit(&number(*n), &shown(raw.text("unit"))),
-                Some(Json::Text(text)) => with_unit(&shown(text), &shown(raw.text("unit"))),
+            "value" => ControlKind::Reading(match &self.value {
+                Scalar::Number(n) => with_unit(&number(*n), &shown(self.unit.text())),
+                Scalar::Text(text) => with_unit(&shown(text), &shown(self.unit.text())),
                 _ => "--".to_string(),
             }),
             _ => return None,
         };
-        Some(Self {
-            key: identifier(raw.text("key"))?,
-            label: shown(raw.text("label")),
+        Some(Control {
+            key: identifier(self.key.text())?,
+            label: shown(self.label.text()),
             kind,
         })
     }
+}
 
+impl Control {
     /// 目前的值寫成文字；沒有值可寫時為 `None`。
     pub fn text(&self) -> Option<String> {
         match &self.kind {
@@ -209,12 +260,28 @@ impl Control {
 }
 
 /// 選項的值：宿主可能給文字、數字或是非。
-fn scalar(raw: &Json) -> Option<String> {
+fn sendable(raw: &Scalar) -> Option<String> {
     match raw {
-        Json::Text(text) => identifier(text),
-        Json::Number(value) => Some(format!("{value}")),
-        Json::Bool(value) => Some(value.to_string()),
-        _ => None,
+        Scalar::Text(text) => identifier(text),
+        Scalar::Number(value) => Some(format!("{value}")),
+        Scalar::Bool(value) => Some(value.to_string()),
+        Scalar::Null => None,
+    }
+}
+
+/// 裝置種類的圖示。
+fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "light" => "light",
+        "plug" => "plug",
+        "switch" => "switch",
+        "fan" => "fan",
+        "heater" => "heater",
+        "purifier" => "purifier",
+        "humidifier" => "humidifier",
+        "vacuum" => "vacuum",
+        "sensor" => "sensor",
+        _ => "device",
     }
 }
 
@@ -244,51 +311,62 @@ pub struct Device {
 }
 
 impl Device {
-    fn read(raw: &Json) -> Option<Self> {
-        let icon = match raw.text("kind") {
-            "light" => "light",
-            "plug" => "plug",
-            "switch" => "switch",
-            "fan" => "fan",
-            "heater" => "heater",
-            "purifier" => "purifier",
-            "humidifier" => "humidifier",
-            "vacuum" => "vacuum",
-            "sensor" => "sensor",
-            _ => "device",
+    /// 外層的 `None` 是語法錯誤，內層的是這台裝置不能用（沒有識別碼）。
+    #[allow(clippy::option_option)]
+    fn read(reader: &mut Reader) -> Option<Option<Self>> {
+        let mut id = None;
+        let mut device = Self {
+            id: String::new(),
+            name: String::new(),
+            room: String::new(),
+            icon: "device",
+            link: Link::Offline,
+            on: None,
+            busy: false,
+            error: String::new(),
+            seen_ms: None,
+            controls: Vec::new(),
         };
-        let name = shown(raw.text("name"));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let seen_ms = raw
-            .number("seen")
-            .filter(|at| *at > 0.0)
-            .map(|at| at as u64);
-        Some(Self {
-            id: identifier(raw.text("id"))?,
-            name: if name.is_empty() {
-                "裝置".to_string()
-            } else {
-                name
-            },
-            room: shown(raw.text("room")),
-            icon,
-            link: match raw.text("link") {
-                "online" => Link::Online,
-                "checking" => Link::Checking,
-                "token_invalid" => Link::TokenInvalid,
-                _ => Link::Offline,
-            },
-            on: raw.flag("on"),
-            busy: raw.flag("busy").unwrap_or(false),
-            error: shown(raw.text("error")),
-            seen_ms,
-            controls: raw
-                .list("controls")
-                .iter()
-                .filter_map(Control::read)
-                .take(MAX_CONTROLS)
-                .collect(),
-        })
+        reader.object(&mut |r, name| {
+            if name == "controls" {
+                return r.list(&mut |r| {
+                    let control = ControlFields::read(r)?.build();
+                    if device.controls.len() < MAX_CONTROLS {
+                        device.controls.extend(control);
+                    }
+                    Some(())
+                });
+            }
+            let value = r.scalar()?;
+            match name {
+                "id" => id = identifier(value.text()),
+                "name" => device.name = shown(value.text()),
+                "room" => device.room = shown(value.text()),
+                "kind" => device.icon = kind_icon(value.text()),
+                "link" => {
+                    device.link = match value.text() {
+                        "online" => Link::Online,
+                        "checking" => Link::Checking,
+                        "token_invalid" => Link::TokenInvalid,
+                        _ => Link::Offline,
+                    }
+                }
+                "on" => device.on = value.flag(),
+                "busy" => device.busy = value.flag() == Some(true),
+                "error" => device.error = shown(value.text()),
+                "seen" => {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let at = value.number().filter(|at| *at > 0.0).map(|at| at as u64);
+                    device.seen_ms = at;
+                }
+                _ => {}
+            }
+            Some(())
+        })?;
+        if device.name.is_empty() {
+            device.name = "裝置".to_string();
+        }
+        Some(id.map(|id| Self { id, ..device }))
     }
 
     /// 開著的程度：第一個範圍或選項的值（「60%」「睡眠」）。
@@ -328,23 +406,41 @@ pub struct Scene {
 }
 
 impl Scene {
-    fn read(raw: &Json) -> Option<Self> {
-        Some(Self {
-            id: identifier(raw.text("id"))?,
-            name: Some(shown(raw.text("name"))).filter(|name| !name.is_empty())?,
-            icon: match raw.text("icon") {
-                "moon" => "moon",
-                "sun" => "sun",
-                "home" => "home",
-                "leave" => "power",
-                "leaf" => "leaf",
-                "film" => "film",
-                "book" => "book",
-                "cup" => "cup",
-                "star" => "star",
-                _ => "scene",
-            },
-        })
+    /// 同 [`Device::read`]：內層的 `None` 是沒有識別碼或名稱的場景。
+    #[allow(clippy::option_option)]
+    fn read(reader: &mut Reader) -> Option<Option<Self>> {
+        let (mut id, mut title, mut icon) = (None, String::new(), "scene");
+        reader.object(&mut |r, name| {
+            let value = r.scalar()?;
+            match name {
+                "id" => id = identifier(value.text()),
+                "name" => title = shown(value.text()),
+                "icon" => icon = scene_icon(value.text()),
+                _ => {}
+            }
+            Some(())
+        })?;
+        Some(id.filter(|_| !title.is_empty()).map(|id| Self {
+            id,
+            name: title,
+            icon,
+        }))
+    }
+}
+
+/// 場景的圖示；早晚用與裝置同樣粗細的線條，不用天氣的彩色圖示。
+fn scene_icon(name: &str) -> &'static str {
+    match name {
+        "moon" => "night",
+        "sun" => "day",
+        "home" => "home",
+        "leave" => "power",
+        "leaf" => "leaf",
+        "film" => "film",
+        "book" => "book",
+        "cup" => "cup",
+        "star" => "star",
+        _ => "scene",
     }
 }
 
@@ -365,33 +461,50 @@ impl Home {
         if raw.len() > MAX_STATE_BYTES {
             return None;
         }
-        let root = Json::parse(raw)?;
-        if root.number("v") != Some(1.0) {
-            return None;
-        }
-        let mut devices: Vec<Device> = Vec::new();
-        for device in root.list("devices").iter().filter_map(Device::read) {
-            if devices.len() < MAX_DEVICES && devices.iter().all(|d| d.id != device.id) {
-                devices.push(device);
-            }
-        }
-        let mut scenes: Vec<Scene> = Vec::new();
-        for scene in root.list("scenes").iter().filter_map(Scene::read) {
-            if scenes.len() < MAX_SCENES && scenes.iter().all(|s| s.id != scene.id) {
-                scenes.push(scene);
-            }
-        }
-        let status = match root.text("status") {
-            "no_devices" => Status::NoDevices,
-            "scanning" => Status::Scanning,
-            "network_off" => Status::NetworkOff,
-            _ => Status::Ok,
+        let mut version = None;
+        let mut home = Self {
+            status: Status::Ok,
+            devices: Vec::new(),
+            scenes: Vec::new(),
         };
-        Some(Self {
-            status,
-            devices,
-            scenes,
-        })
+        let mut reader = Reader::new(raw);
+        reader.object(&mut |r, name| match name {
+            "devices" => r.list(&mut |r| {
+                let device = Device::read(r)?;
+                let fresh = |d: &Device| home.devices.iter().all(|o| o.id != d.id);
+                if let Some(device) = device.filter(fresh) {
+                    if home.devices.len() < MAX_DEVICES {
+                        home.devices.push(device);
+                    }
+                }
+                Some(())
+            }),
+            "scenes" => r.list(&mut |r| {
+                let scene = Scene::read(r)?;
+                let fresh = |s: &Scene| home.scenes.iter().all(|o| o.id != s.id);
+                if let Some(scene) = scene.filter(fresh) {
+                    if home.scenes.len() < MAX_SCENES {
+                        home.scenes.push(scene);
+                    }
+                }
+                Some(())
+            }),
+            "v" => {
+                version = r.scalar()?.number();
+                Some(())
+            }
+            "status" => {
+                home.status = match r.scalar()?.text() {
+                    "no_devices" => Status::NoDevices,
+                    "scanning" => Status::Scanning,
+                    "network_off" => Status::NetworkOff,
+                    _ => Status::Ok,
+                };
+                Some(())
+            }
+            _ => r.scalar().map(|_| ()),
+        })?;
+        (version == Some(1.0) && reader.is_finished()).then_some(home)
     }
 
     /// 以識別碼找裝置。

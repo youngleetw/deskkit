@@ -5,8 +5,8 @@ use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 use crate::model::Scene;
 use crate::overview::running;
 use crate::view::{
-    GAP, View, blank, button, caption, card, centered, column, device_line, icon, label, panel,
-    refresh_button, row,
+    GAP, View, blank, button, caption, card, cells, centered, column, device_line, halves, icon,
+    label, panel, refresh_button, row, scene_state,
 };
 
 /// 依尺寸排版；`view.home.scenes` 不是空的。
@@ -21,24 +21,12 @@ pub fn build(view: &View) -> UiNode {
     }
 }
 
-/// 場景現在的名稱、圖示濃淡與按下去要做的事；執行中與沒有網路時不能再按。
-fn state<'a>(view: &View, scene: &'a Scene) -> (&'a str, &'static str, Option<String>) {
-    if view.waiting.scene.as_deref() == Some(scene.id.as_str()) {
-        ("執行中…", "tertiary", None)
-    } else if view.is_offline() {
-        (&scene.name, "tertiary", None)
-    } else {
-        let action = Some(format!("scene:{}", scene.id));
-        (&scene.name, "primary", action)
-    }
-}
-
 /// 只有一個場景的小卡片。
 fn single(view: &View) -> UiNode {
     let Some(scene) = view.home.scenes.first() else {
         return card(view.size, 0.0, Vec::new());
     };
-    let (name, tone, action) = state(view, scene);
+    let (name, tone, action) = scene_state(view, scene);
     let disabled = action.is_none();
     let key = |side: f32| {
         let icon = if disabled { "play:disabled" } else { "play" };
@@ -78,7 +66,7 @@ fn single(view: &View) -> UiNode {
 
 /// 場景格：圖示在上、名稱在下。
 fn tile(view: &View, scene: &Scene, width: f32, height: f32) -> UiNode {
-    let (name, tone, action) = state(view, scene);
+    let (name, tone, action) = scene_state(view, scene);
     // 內容高 22 + 4 + 16
     let padding = ((height - 43.0) / 2.0).max(4.0);
     UiNode::VStack {
@@ -102,7 +90,7 @@ fn grid(view: &View, columns: usize, most: usize, width: f32, height: f32) -> Ve
             lines.push(blank(GAP));
         }
         let line = line.iter().map(|s| tile(view, s, width, height));
-        lines.push(row(GAP, line.collect()));
+        lines.push(cells(line.collect(), columns));
     }
     lines.push(UiNode::Spacer);
     lines
@@ -110,7 +98,7 @@ fn grid(view: &View, columns: usize, most: usize, width: f32, height: f32) -> Ve
 
 fn tall(view: &View) -> UiNode {
     let rows = view.home.scenes.iter().take(6).map(|scene| {
-        let (name, tone, action) = state(view, scene);
+        let (name, tone, action) = scene_state(view, scene);
         UiNode::HStack {
             gap: 10.0,
             padding: 12.0,
@@ -167,27 +155,20 @@ fn large(view: &View) -> UiNode {
 }
 
 fn wide(view: &View) -> UiNode {
-    const LEFT: f32 = 304.0;
-    const RIGHT: f32 = 151.0;
+    const LEFT: f32 = 292.0;
+    const RIGHT: f32 = 167.0;
     let rows = view.home.scenes.len().min(12).div_ceil(3);
     let height = if rows > 3 { 64.0 } else { 80.0 };
     let mut left = vec![caption("場景"), blank(8.0)];
-    let mut lines = grid(view, 3, 12, 98.0, height);
+    let mut lines = grid(view, 3, 12, 94.0, height);
     lines.remove(0);
     left.extend(lines);
     let mut right = open_now(view, 6, RIGHT);
     right.push(UiNode::Spacer);
     right.push(row(0.0, vec![UiNode::Spacer, refresh_button(view)]));
-    card(
+    halves(
         view.size,
-        0.0,
-        vec![row(
-            12.0,
-            vec![
-                column(0.0, left).with_width(LEFT),
-                UiNode::Divider { vertical: true },
-                column(8.0, right).with_width(RIGHT),
-            ],
-        )],
+        column(0.0, left).with_width(LEFT),
+        column(8.0, right).with_width(RIGHT),
     )
 }

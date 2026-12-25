@@ -1949,6 +1949,7 @@ unsafe fn draw_part(
                 }
             }
             let only_air = std::cell::Cell::new(false);
+            let lit = control_paint::LitPanels::new(primitives);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
                 for (at, primitive) in primitives.iter().enumerate() {
                     // 散開的陰影一次投完整張卡片的文字，會動的也算在內
@@ -1957,7 +1958,9 @@ unsafe fn draw_part(
                     } else {
                         part.draws(at)
                     };
-                    if !wanted {
+                    // 點亮的底板自己就是淺色底，上面的字不必、也不該再有陰影
+                    let on_lit = lit.holds(primitive);
+                    if !wanted || (on_lit && only_air.get()) {
                         continue;
                     }
                     let own = blocks.as_ref().and_then(|b| b.palette(at));
@@ -2005,8 +2008,17 @@ unsafe fn draw_part(
                             palette = photo_paint::hover_palette(&palette, shown);
                         }
                     }
+                    if on_lit {
+                        palette = control_paint::lit_palette(&palette);
+                        resources.ink = None;
+                    }
                     if blocks.is_some() {
-                        resources.heavier.set(heavier_for(&palette, packet));
+                        let heavier = if on_lit {
+                            0
+                        } else {
+                            heavier_for(&palette, packet)
+                        };
+                        resources.heavier.set(heavier);
                     }
                     draw_primitive(
                         target,
@@ -2682,13 +2694,13 @@ unsafe fn draw_primitive(
                 } else {
                     button_visual_state(button_states, action_id)
                 };
-                if let Some(clickable) = crate::icons::panel(icon.as_deref()) {
-                    let (hover, press) = if clickable {
+                if let Some(panel) = crate::icons::panel(icon.as_deref()) {
+                    let (hover, press) = if panel.clickable {
                         (hover, press)
                     } else {
                         (0.0, 0.0)
                     };
-                    control_paint::draw_panel(ctx, primitive, palette, hover, press)?;
+                    control_paint::draw_panel(ctx, primitive, palette, panel.lit, hover, press)?;
                     return Ok(());
                 }
                 if style == ButtonStyle::Cover {
@@ -2992,6 +3004,8 @@ unsafe fn draw_primitive(
                             "primary" => sem_col = palette.text_primary,
                             "secondary" => sem_col = palette.text_secondary,
                             "tertiary" => sem_col = palette.text_tertiary,
+                            "water" => sem_col = palette.water,
+                            "coral" => sem_col = palette.coral,
                             _ => {}
                         }
                     }

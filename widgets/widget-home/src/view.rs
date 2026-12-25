@@ -9,6 +9,8 @@ use crate::model::{Device, Home, Link, Scene, Status, Waiting};
 
 /// 格與格的間距。
 pub const GAP: f32 = 5.0;
+/// 裝置磚的內距。
+const TILE_PADDING: f32 = 6.0;
 /// 標題。
 const TITLE: &str = "家庭";
 
@@ -82,6 +84,20 @@ pub fn value(text: impl Into<String>, size: f32, weight: u16, color: SemanticCol
     }
 }
 
+/// 一排同寬的格子；不滿一排時靠左。
+pub fn cells(mut cells: Vec<UiNode>, columns: usize) -> UiNode {
+    if cells.len() < columns {
+        cells.push(UiNode::Spacer);
+    }
+    row(GAP, cells)
+}
+
+/// 左右兩欄與中間的細線，填滿卡片的高度。
+pub fn halves(size: WidgetSize, left: UiNode, right: UiNode) -> UiNode {
+    let columns = vec![left, UiNode::Divider { vertical: true }, right];
+    card(size, 0.0, vec![row(12.0, columns).with_flex_share(1.0)])
+}
+
 /// 橫列。
 pub fn row(gap: f32, children: Vec<UiNode>) -> UiNode {
     UiNode::HStack {
@@ -148,16 +164,34 @@ pub fn button(action: impl Into<String>, text: &str, icon: Option<&str>, height:
 
 /// 一格的底板；`action` 為 `None` 時不能點。
 pub fn panel(action: Option<String>) -> UiNode {
-    let icon = if action.is_some() {
-        "panel:cover"
-    } else {
-        "panel_off:cover"
+    backing(action, None)
+}
+
+/// 一格的底板；`lit` 是點亮時的色調，底板變成淺色、內容改用深色字。
+fn backing(action: Option<String>, lit: Option<&str>) -> UiNode {
+    let icon = match (lit, action.is_some()) {
+        (None, true) => "panel:cover".to_string(),
+        (None, false) => "panel_off:cover".to_string(),
+        (Some(tone), true) => format!("panel_on.{tone}:cover"),
+        (Some(tone), false) => format!("panel_hold.{tone}:cover"),
     };
     UiNode::Button {
         action_id: action.unwrap_or_default(),
         label: String::new(),
-        icon: Some(icon.to_string()),
+        icon: Some(icon),
     }
+}
+
+/// 裝置開著時的色調；關著、離線、感測器與沒有網路時為 `None`。
+fn lit(view: &View, device: &Device) -> Option<&'static str> {
+    let on = device.on == Some(true) && device.link == Link::Online && !view.is_offline();
+    on.then(|| match device.icon {
+        "light" => "warning",
+        "heater" => "coral",
+        "fan" | "purifier" => "accent",
+        "humidifier" => "water",
+        _ => "success",
+    })
 }
 
 /// 單行文字的估計寬度（DIP），略寬於實際。
@@ -229,19 +263,25 @@ pub fn status(view: &View, device: &Device, width: f32) -> (String, SemanticColo
             match all.as_slice() {
                 [] if level.is_empty() => (String::new(), calm),
                 [] => (level, calm),
-                [first, ..] => (pick(&[&all.join(" · "), first]), calm),
+                [first, ..] => {
+                    // 磚很窄時溫度只留度數
+                    let short = first.trim_end_matches('C');
+                    (pick(&[&all.join(" · "), first, short]), calm)
+                }
             }
         }
     }
 }
 
-/// 圖示的濃淡：開著或有讀數時清楚，關著、離線與等待時變淡。
+/// 圖示的顏色：開著時是那一種裝置的顏色，感測器維持文字色，關著、離線與等待時變淡。
 pub fn tone(view: &View, device: &Device) -> &'static str {
-    let lit = device.on != Some(false) && device.link == Link::Online && !view.is_offline();
-    if lit && !view.is_busy(device) {
-        "primary"
-    } else {
-        "tertiary"
+    if view.is_busy(device) || view.is_offline() || device.link != Link::Online {
+        return "tertiary";
+    }
+    match (lit(view, device), device.on) {
+        (Some(color), _) => color,
+        (None, None) => "primary",
+        (None, Some(_)) => "secondary",
     }
 }
 
@@ -258,24 +298,34 @@ fn tap(view: &View, device: &Device) -> Option<String> {
 
 /// 裝置磚：上排圖示與狀態，下排名稱。
 pub fn device_tile(view: &View, device: &Device, width: f32) -> UiNode {
-    let (text, color) = status(view, device, width - 14.0 - 18.0 - 4.0);
+    let (text, color) = status(view, device, width - 2.0 * TILE_PADDING - 17.0 - 4.0);
     UiNode::VStack {
         gap: 1.0,
-        padding: 7.0,
+        padding: TILE_PADDING,
         children: vec![
-            panel(tap(view, device)),
+            backing(tap(view, device), lit(view, device)),
             row(
-                4.0,
+                2.0,
                 vec![
                     icon(device.icon, 17, tone(view, device)),
                     UiNode::Spacer,
                     value(text, 12.0, 500, color),
                 ],
             ),
-            label(&device.name, 12.5, 500, name_color(view, device)),
+            label(
+                &device.name,
+                name_size(width),
+                500,
+                name_color(view, device),
+            ),
         ],
     }
     .with_width(width)
+}
+
+/// 名稱的字級：窄的磚用小一號，四個字（2×2）與五個字（4×2）都放得下。
+fn name_size(tile: f32) -> f32 {
+    if tile < 80.0 { 11.5 } else { 12.5 }
 }
 
 fn name_color(view: &View, device: &Device) -> SemanticColor {
@@ -293,7 +343,7 @@ pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
         gap: 8.0,
         padding: 6.0,
         children: vec![
-            panel(tap(view, device)),
+            backing(tap(view, device), lit(view, device)),
             icon(device.icon, 20, tone(view, device)),
             column(
                 0.0,
@@ -334,7 +384,7 @@ pub fn power_switch(view: &View, device: &Device) -> UiNode {
     };
     let state = if on { "switch_on" } else { "switch_off" };
     let ready = view.is_ready(device);
-    let icon = format!("{state}{}", if ready { "" } else { ":disabled" });
+    let icon = format!("{state}:plain{}", if ready { "" } else { ":disabled" });
     button(format!("power:{}", device.id), "", Some(&icon), 28.0).with_width(34.0)
 }
 
@@ -353,6 +403,10 @@ pub fn summary(view: &View, width: f32) -> (String, SemanticColor) {
     }
     let count =
         |wanted: fn(&Device) -> bool| view.home.devices.iter().filter(|d| wanted(d)).count();
+    if !view.home.devices.iter().any(|d| d.on.is_some()) {
+        let all = format!("{} 台裝置", view.home.devices.len());
+        return (all, SemanticColor::Secondary);
+    }
     let on = count(|d| d.on == Some(true) && d.link == Link::Online);
     let away = count(|d| d.link == Link::Offline);
     let opened = if on == 0 {
@@ -392,7 +446,7 @@ pub fn refresh_button(view: &View) -> UiNode {
     let icon = if view.refreshing {
         "refresh:busy"
     } else {
-        "refresh:quiet"
+        "refresh:hover"
     };
     button("refresh", "", Some(icon), 24.0)
 }
@@ -427,19 +481,36 @@ pub fn pager(page: usize, pages: usize) -> UiNode {
     )
 }
 
-/// 場景膠囊：圖示與名稱。
-pub fn scene_pill(view: &View, scene: &Scene, width: f32, height: f32) -> UiNode {
-    let (text, disabled) = if view.waiting.scene.as_deref() == Some(scene.id.as_str()) {
-        ("執行中…", true)
+/// 場景膠囊：圖示與名稱，高 30。
+pub fn scene_pill(view: &View, scene: &Scene, width: f32) -> UiNode {
+    let (text, tone, action) = scene_state(view, scene);
+    UiNode::HStack {
+        gap: 4.0,
+        padding: 6.0,
+        children: vec![
+            panel(action),
+            icon(scene.icon, 17, tone),
+            label(text, 12.0, 500, SemanticColor::Primary).with_flex_share(1.0),
+        ],
+    }
+    .with_width(width)
+}
+
+/// 場景現在的名稱、圖示濃淡與按下去要做的事；執行中與沒有網路時不能再按。
+pub fn scene_state<'a>(view: &View, scene: &'a Scene) -> (&'a str, &'static str, Option<String>) {
+    if view.waiting.scene.as_deref() == Some(scene.id.as_str()) {
+        ("執行中…", "tertiary", None)
+    } else if view.is_offline() {
+        (&scene.name, "tertiary", None)
     } else {
-        (scene.name.as_str(), view.is_offline())
-    };
-    let icon = format!("{}{}", scene.icon, if disabled { ":disabled" } else { "" });
-    button(format!("scene:{}", scene.id), text, Some(&icon), height).with_width(width)
+        let action = Some(format!("scene:{}", scene.id));
+        (&scene.name, "primary", action)
+    }
 }
 
 /// 沒有內容時的說明與一顆鍵。
 pub fn empty(size: WidgetSize, symbol: &str, text: &str, action: &str, words: &str) -> UiNode {
+    let tall = size.dip_dimensions().1 > 200.0;
     let add = |text: &str, height: f32| button(action, text, Some(":primary"), height);
     match size {
         WidgetSize::Narrow1x2 => card(
@@ -470,7 +541,7 @@ pub fn empty(size: WidgetSize, symbol: &str, text: &str, action: &str, words: &s
         ),
         _ => card(
             size,
-            8.0,
+            if tall { 8.0 } else { 6.0 },
             vec![
                 UiNode::Spacer,
                 centered(icon(symbol, 28, "secondary")),
@@ -480,8 +551,9 @@ pub fn empty(size: WidgetSize, symbol: &str, text: &str, action: &str, words: &s
                     500,
                     SemanticColor::Secondary,
                 ),
-                UiNode::Spacer,
+                if tall { blank(6.0) } else { UiNode::Spacer },
                 centered(add(words, 30.0)),
+                if tall { UiNode::Spacer } else { blank(0.0) },
             ],
         ),
     }

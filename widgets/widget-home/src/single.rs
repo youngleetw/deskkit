@@ -6,7 +6,7 @@ use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 use crate::model::{Control, ControlKind, Device, Link, Range};
 use crate::overview;
 use crate::view::{
-    View, blank, button, caption, card, column, device_line, icon, label, power_switch,
+    View, blank, button, caption, card, column, device_line, halves, icon, label, power_switch,
     refresh_button, row, status, text_width, tone, value,
 };
 
@@ -243,7 +243,7 @@ fn block(view: &View, device: &Device, (at, control): (usize, &Control), width: 
                 "switch_off"
             };
             let ready = can_adjust(view, device) && !waiting;
-            let icon = format!("{name}{}", if ready { "" } else { ":disabled" });
+            let icon = format!("{name}:plain{}", if ready { "" } else { ":disabled" });
             row(
                 8.0,
                 vec![
@@ -537,16 +537,9 @@ fn wide(view: &View, device: &Device) -> UiNode {
         right.push(label("沒有其他裝置", 12.0, 500, SemanticColor::Tertiary));
     }
     right.push(UiNode::Spacer);
-    card(
+    halves(
         view.size,
-        0.0,
-        vec![row(
-            12.0,
-            vec![
-                column(0.0, large(view, device, LEFT)).with_width(LEFT),
-                UiNode::Divider { vertical: true },
-                column(8.0, right).with_width(RIGHT),
-            ],
-        )],
+        column(0.0, large(view, device, LEFT)).with_width(LEFT),
+        column(8.0, right).with_width(RIGHT),
     )
 }

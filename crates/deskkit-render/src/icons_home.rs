@@ -7,7 +7,7 @@ use crate::icons_actions::IconPen;
 use crate::icons_time::{Curve, curve, line_to};
 
 /// 本模組支援的圖示名稱。
-pub(crate) const NAMES: [&str; 18] = [
+pub(crate) const NAMES: [&str; 20] = [
     "home",
     "light",
     "plug",
@@ -26,6 +26,8 @@ pub(crate) const NAMES: [&str; 18] = [
     "book",
     "cup",
     "star",
+    "day",
+    "night",
 ];
 
 /// 名稱是否屬於本模組。
@@ -234,6 +236,24 @@ pub(crate) unsafe fn draw_home_icon(pen: &IconPen<'_>, name: &str) -> Result<boo
                 let [first, rest @ ..] = star_points();
                 let edges = rest.map(|(x, y)| line_to(x, y));
                 curve(pen, first, &edges, true, false)?;
+            }
+            "day" => {
+                pen.arc(0.36, 0.0, 180.0)?;
+                pen.arc(0.36, 180.0, 360.0)?;
+                for turn in 0..8_u8 {
+                    let at = |y| turned((0.0, y), f32::from(turn) * 45.0);
+                    let (from, to) = (at(-0.64), at(-0.84));
+                    pen.line(from.0, from.1, to.0, to.1);
+                }
+            }
+            "night" => {
+                let moon = [
+                    [(-0.42, -0.62), (-0.78, -0.26), (-0.78, 0.16)],
+                    [(-0.78, 0.56), (-0.46, 0.82), (-0.08, 0.82)],
+                    [(0.34, 0.82), (0.66, 0.56), (0.78, 0.22)],
+                    [(0.26, 0.42), (-0.34, 0.06), (-0.08, -0.74)],
+                ];
+                curve(pen, (-0.08, -0.74), &moon, true, false)?;
             }
             _ => return Ok(false),
         }
