@@ -572,9 +572,9 @@ mod tests {
     }
 
     #[test]
-    fn 註冊表完整性_家族十三個且唯一() {
-        assert_eq!(official_family_count(), 13);
-        assert_eq!(FAMILIES.len(), 13);
+    fn 註冊表完整性_家族十四個且唯一() {
+        assert_eq!(official_family_count(), 14);
+        assert_eq!(FAMILIES.len(), 14);
         let mut ids: Vec<&str> = FAMILIES.iter().map(|family| family.id).collect();
         let total = ids.len();
         ids.sort_unstable();
@@ -588,8 +588,8 @@ mod tests {
     }
 
     #[test]
-    fn 註冊表完整性_模式二十六個且全域唯一() {
-        assert_eq!(VARIANTS.len(), 26);
+    fn 註冊表完整性_模式二十七個且全域唯一() {
+        assert_eq!(VARIANTS.len(), 27);
         for variant in VARIANTS {
             let family = family_by_id(variant.family_id).expect("款式的家族必存在");
             assert_eq!(variant.package_id, family.package_id, "{}", variant.id);
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(variant_ids.len(), total);
     }
 
-    /// 規格表：13 個套件的名稱、類別與模式清單（順序即展示順序，第一個為預設模式）。
+    /// 規格表：14 個套件的名稱、類別與模式清單（順序即展示順序，第一個為預設模式）。
     #[test]
     fn 官方套件的類別與模式符合規格() {
         let spec: &[(&str, &str, &[&str])] = &[
