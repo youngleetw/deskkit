@@ -1768,13 +1768,15 @@ unsafe fn paint_row(
                 }
             }
             let mut sample = false;
+            let theme = ui.theme;
             for ((look, _), place) in content.looks.iter().zip(&previews) {
                 let Some(key) = thumb_key(ui, w, size, look).filter(|_| closed > 0.001) else {
                     continue;
                 };
                 sample |= key_is_sample(ui, &key);
                 with_opacity(page, place.inflate(6.0), closed, || {
-                    draw_thumbnail(page, ui, &key, *place, block.preview_scale, None)
+                    draw_thumbnail(page, ui, &key, *place, block.preview_scale, None)?;
+                    lift_preview(page, theme, *place, block.preview_scale)
                 })?;
             }
             if sample && row.open < 0.5 {
@@ -1814,6 +1816,44 @@ unsafe fn paint_row(
 
 /// 滑過一列時底色的圓角。
 const ROW_HOVER_RADIUS: f32 = 8.0;
+
+/// 小預覽浮起的底色與邊線（文字色的不透明度）：深色的卡片底與清單底幾乎同色，縮小後也看不見原本的
+/// 邊線；淺色的卡片本來就分得出來，只補邊線。
+const fn preview_lift(theme: ThemeMode) -> (f32, f32) {
+    match theme {
+        ThemeMode::HighContrast => (0.0, 0.0),
+        ThemeMode::Light => (0.0, 0.10),
+        _ => (0.055, 0.14),
+    }
+}
+
+/// 讓列上的小預覽一眼就看得出是一張張的卡片。
+unsafe fn lift_preview(
+    page: &PageCtx<'_>,
+    theme: ThemeMode,
+    place: FocusRect,
+    scale: f32,
+) -> Result<(), RenderError> {
+    let (surface, edge) = preview_lift(theme);
+    if edge <= 0.0 {
+        return Ok(());
+    }
+    let radius = CARD_CORNER_RADIUS_DIP * scale;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if surface > 0.0 {
+            let shape = D2D1_ROUNDED_RECT {
+                rect: rect(place),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let fill = solid(page.ctx, neutral_fill(page.colors, surface))?;
+            page.ctx.FillRoundedRectangle(&raw const shape, &fill);
+        }
+        let line = neutral_fill(page.colors, edge);
+        stroke_inset_rounded(page.ctx, rect(place), radius, line, 1.0)
+    }
+}
 
 /// 收合箭頭：收合時朝右，展開時轉成朝下。
 unsafe fn draw_chevron(
@@ -2531,6 +2571,15 @@ mod tests {
         // 字比欄位高時不超出欄位
         let tall = search_text_rect(field, 40.0);
         assert!(tall.top >= field.top && tall.bottom <= field.bottom);
+    }
+
+    #[test]
+    fn small_previews_stand_out_from_the_row_except_in_high_contrast() {
+        let (surface, edge) = preview_lift(ThemeMode::Dark);
+        assert!(surface > 0.0 && surface < edge);
+        assert!(preview_lift(ThemeMode::Light).1 > 0.0);
+        // 高對比的卡片自己有實線邊框
+        assert_eq!(preview_lift(ThemeMode::HighContrast), (0.0, 0.0));
     }
 
     #[test]
