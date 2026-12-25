@@ -7124,6 +7124,10 @@ fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOve
             .widgets
             .iter()
             .enumerate()
+            .chain(
+                // 「更多小工具」裡還沒安裝的
+                (gallery_paint::MORE_BASE..).zip(ui.available.iter().map(|more| &more.entry)),
+            )
             .filter(|(_, w)| &w.manifest.widget.id == widget_id)
             .map(|(i, _)| i)
             .skip(*nth)

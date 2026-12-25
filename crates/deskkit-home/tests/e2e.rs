@@ -92,7 +92,8 @@ fn bench(name: &str) -> Bench {
 }
 
 fn wait(what: &str, done: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(25);
+    // 只是上限：判斷金鑰失效要等好幾次沒有回覆，電腦忙的時候更久
+    let end = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < end, "逾時：{what}");
         std::thread::sleep(Duration::from_millis(15));

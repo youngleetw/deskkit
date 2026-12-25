@@ -42,6 +42,7 @@ picture = "home_overview"
 value = "device"
 label = "單一裝置"
 picture = "home_device"
+same_at = ["narrow_1x2", "short_2x1"]
 
 [[config.options]]
 value = "scenes"

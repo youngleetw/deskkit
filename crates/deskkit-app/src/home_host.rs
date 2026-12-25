@@ -52,6 +52,7 @@ struct Line {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // 互不相關的狀態
 struct Host {
     engine: Option<Engine>,
     lines: HashMap<String, Line>,
@@ -269,6 +270,7 @@ fn device_options(snapshot: &Snapshot) -> HostOptionList {
 }
 
 /// 管理中心查詢家庭頁；`seen` 為 `None` 表示這一頁沒有顯示。沒有安裝家庭小工具時一律當作沒有顯示。
+#[allow(clippy::option_option)] // 外層：這一頁有沒有顯示；內層：看過的版本
 pub fn query(
     installed: bool,
     seen: Option<Option<u64>>,
@@ -616,7 +618,7 @@ mod tests {
             .expect("dir")
             .map(|e| e.expect("entry").path())
             .collect();
-        assert_eq!(files, [stored.clone()]);
+        assert_eq!(files, std::slice::from_ref(&stored));
         assert_eq!(
             std::fs::read(&stored).expect("read"),
             b"stored before the package was removed"
