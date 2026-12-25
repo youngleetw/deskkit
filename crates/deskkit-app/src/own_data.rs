@@ -3,6 +3,9 @@
 //! 「復原」時限真正過了才刪。等待期間記在 [`PENDING_FILE`]：DeskKit 在這段時間結束、當機或更新時，
 //! 下次啟動再接著刪；要**同時**符合「有紀錄」與「版面仍記為已移除」才會刪，所以復原過的一定留著。
 //!
+//! 不在小工具自己資料裡、但屬於它的內容（待辦還沒寫回帳號的修改）由 [`Extra`] 處理：等待期間暫停
+//! 送出，復原後恢復，時限過了刪除。暫停只在記憶體，所以 [`resume`] 必須在小工具載入、帳號同步之前執行。
+//!
 //! 刪除的範圍只有 [`deskkit_common::widget_data`] 列出的內容：隔離資料夾、設定檔裡的內容鍵（外觀與
 //! 選項留著）與專屬資料夾，以及 DeskKit 自己的備份裡的副本。每個位置都先確認真的在資料資料夾裡。
 
@@ -42,6 +45,73 @@ const fn yes() -> bool {
     true
 }
 
+/// 解除安裝時要一併處理的其他內容。只在整個小工具解除安裝時使用，從桌面移除一張卡片不會用到。
+struct Extra {
+    /// 套件 ID
+    package: &'static str,
+    /// 暫停（`true`）或恢復送出；內容都保留
+    pause: fn(&str, &Path, bool),
+    /// 刪除並恢復送出；失敗時內容留著，可以再試
+    discard: fn(&str, &Path) -> Result<(), String>,
+    /// 現在有沒有還沒送出的內容
+    unsent: fn(&str, &Path) -> bool,
+}
+
+const EXTRAS: &[Extra] = &[Extra {
+    package: "com.deskkit.focus",
+    pause: todo_edits::pause_todo_edits,
+    discard: todo_edits::discard_unsaved_todo_edits,
+    unsent: todo_edits::has_unsaved_todo_edits,
+}];
+
+impl Extra {
+    fn pause(&self, data_dir: &Path, paused: bool) {
+        (self.pause)(self.package, data_dir, paused);
+    }
+
+    /// 刪除；刪不掉時確定仍暫停送出（重新啟動後記憶體裡沒有暫停）。
+    fn discard(&self, data_dir: &Path) -> bool {
+        let result = (self.discard)(self.package, data_dir);
+        if let Err(err) = &result {
+            self.pause(data_dir, true);
+            tracing::warn!(id = %self.package, error = %err, "刪除還沒送出的修改失敗");
+        }
+        result.is_ok()
+    }
+}
+
+fn extra_of(id: &str) -> Option<&'static Extra> {
+    EXTRAS.iter().find(|extra| extra.package == id)
+}
+
+/// 待辦還沒寫回帳號的修改。這個版本的待辦不會把修改寫回帳號，所以沒有內容；
+/// 寫回功能併入後改用 `deskkit_connect::accounts` 的同名函式（形式相同）。
+#[cfg(not(test))]
+mod todo_edits {
+    use std::path::Path;
+
+    pub const fn pause_todo_edits(_package: &str, _data_dir: &Path, _paused: bool) {}
+
+    #[allow(clippy::unnecessary_wraps)] // 與寫回功能的形式相同
+    pub const fn discard_unsaved_todo_edits(
+        _package: &str,
+        _data_dir: &Path,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub const fn has_unsaved_todo_edits(_package: &str, _data_dir: &Path) -> bool {
+        false
+    }
+}
+#[cfg(test)]
+use tests::todo_edits;
+
+/// 這個小工具有沒有還沒寫回帳號的修改（解除安裝的確認文字要說明）。
+pub fn has_unsent(data_dir: &Path, id: &str) -> bool {
+    extra_of(id).is_some_and(|extra| (extra.unsent)(id, data_dir))
+}
+
 /// 一次刪除的結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -53,8 +123,12 @@ pub enum Outcome {
     Failed,
 }
 
-/// 開始「復原」時限：記下這個官方小工具等待刪除。沒有自己資料的不必記。
+/// 開始「復原」時限：暫停送出它還沒送出的內容，並記下這個官方小工具等待刪除。沒有自己資料的不必記。
+/// 要在卸下它的卡片之前呼叫。
 pub fn note_removed(data_dir: &Path, id: &str) {
+    if let Some(extra) = extra_of(id) {
+        extra.pause(data_dir, true);
+    }
     if data_of(id).is_none() {
         return;
     }
@@ -79,6 +153,9 @@ pub fn is_pending(data_dir: &Path, id: &str) -> bool {
 /// # Errors
 /// 紀錄改不掉。版面同時記為已安裝，所以下次啟動仍不會刪除。
 pub fn keep(data_dir: &Path, id: &str) -> io::Result<()> {
+    if let Some(extra) = extra_of(id) {
+        extra.pause(data_dir, false);
+    }
     let mut list = load(data_dir);
     let before = list.len();
     // 只剩備份副本的那一筆照舊：使用中的資料早已刪除，復原與它無關
@@ -97,8 +174,14 @@ pub fn delete(data_dir: &Path, id: &str, removed: bool) -> Outcome {
     let mut list = load(data_dir);
     // 沒有紀錄（寫入失敗過）時仍照使用者的決定刪除
     let live = list.iter().find(|p| p.id == id).is_none_or(|p| p.live);
+    let extra = extra_of(id);
     let (outcome, live_left) = if live && removed {
-        let first = delete_live(data_dir, data);
+        // 不等整併或更新收尾：說好要刪的修改不能留到之後又送出
+        let discarded = extra.is_none_or(|extra| extra.discard(data_dir));
+        let first = match delete_live(data_dir, data) {
+            Outcome::Done if !discarded => Outcome::Failed,
+            outcome => outcome,
+        };
         if first == Outcome::Done {
             (delete_copies(data_dir, data), false)
         } else {
@@ -106,6 +189,9 @@ pub fn delete(data_dir: &Path, id: &str, removed: bool) -> Outcome {
         }
     } else if live {
         // 復原過或已重新安裝
+        if let Some(extra) = extra {
+            extra.pause(data_dir, false);
+        }
         (Outcome::Done, false)
     } else {
         (delete_copies(data_dir, data), false)
@@ -124,7 +210,7 @@ pub fn delete(data_dir: &Path, id: &str, removed: bool) -> Outcome {
     outcome
 }
 
-/// 啟動時接著刪除上次還沒刪完的。回傳仍刪不掉的套件 ID。
+/// 啟動時接著刪除上次還沒刪完的；要在小工具載入與帳號同步之前呼叫。回傳仍刪不掉的套件 ID。
 pub fn resume(data_dir: &Path, is_removed: &dyn Fn(&str) -> bool) -> Vec<String> {
     load(data_dir)
         .into_iter()
@@ -137,6 +223,21 @@ pub fn resume(data_dir: &Path, is_removed: &dyn Fn(&str) -> bool) -> Vec<String>
 pub fn failure_text(name: &str) -> String {
     format!(
         "「{name}」已解除安裝，但有些資料刪不掉，可能正在使用中。下次啟動 DeskKit 時會再試一次。"
+    )
+}
+
+/// 時限已過、還沒刪完的資料趁重新安裝前刪完。回傳現在能不能安裝；只剩備份副本時可以。
+pub fn ready_to_reinstall(data_dir: &Path, id: &str) -> bool {
+    if is_pending(data_dir, id) {
+        let _ = delete(data_dir, id, true);
+    }
+    !is_pending(data_dir, id)
+}
+
+/// 刪不完而沒有重新安裝時告訴使用者的話。
+pub fn reinstall_text(name: &str) -> String {
+    format!(
+        "「{name}」沒有安裝：上次解除安裝的資料還沒刪完，可能正在使用中。請重新啟動 DeskKit 後再試。"
     )
 }
 
@@ -217,7 +318,7 @@ fn delete_in(
         let Some(key) = key_of(&folder) else { continue };
         let mode = stored_mode(&configs, &key);
         if owns(&key, mode.as_deref()) {
-            done &= report(&folder, delete_folder(data_dir, &folder));
+            done &= report(&folder, &delete_folder(data_dir, &folder));
         }
     }
     if !data.config_keys.is_empty() {
@@ -237,7 +338,7 @@ fn delete_in(
     for name in data.folders {
         let folder = base.join(name);
         if fs::symlink_metadata(&folder).is_ok() {
-            done &= report(&folder, delete_folder(data_dir, &folder));
+            done &= report(&folder, &delete_folder(data_dir, &folder));
         }
     }
     done
@@ -262,7 +363,7 @@ fn delete_leftover_files(data_dir: &Path, data: &WidgetData) -> bool {
         let own = config_key_of(&path)
             .is_some_and(|key| deskkit_common::package_of(&key) == data.package);
         if copy && own {
-            done &= report(&path, delete_file(data_dir, &path));
+            done &= report(&path, &delete_file(data_dir, &path));
         }
     }
     done
@@ -298,7 +399,7 @@ fn strip_config(data_dir: &Path, configs: &Path, key: &str, data: &WidgetData) -
             Result::is_ok,
         )
     });
-    report(&path, result)
+    report(&path, &result)
 }
 
 /// 備份或目前設定裡記錄的模式（讀不到時當成沒有）。
@@ -364,8 +465,8 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn report(path: &Path, result: io::Result<()>) -> bool {
-    if let Err(err) = &result {
+fn report(path: &Path, result: &io::Result<()>) -> bool {
+    if let Err(err) = result {
         tracing::warn!(path = %path.display(), error = %err, "刪除小工具資料失敗");
     }
     result.is_ok()
@@ -374,7 +475,7 @@ fn report(path: &Path, result: io::Result<()>) -> bool {
 /// 資料夾不存在，或讀得到內容；讀不到時不能當成裡面沒有東西。
 fn listable(dir: &Path) -> bool {
     match fs::read_dir(dir) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => report(dir, Err(err)),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => report(dir, &Err(err)),
         _ => true,
     }
 }

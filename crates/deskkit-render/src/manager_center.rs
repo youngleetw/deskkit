@@ -821,6 +821,13 @@ pub enum ManagerHostEvent<'a> {
     OpenNotificationSettings,
     /// 重試載入失敗的小工具
     RetryWidget(&'a str),
+    /// 打開解除安裝的確認前詢問：這個小工具有沒有還沒寫回帳號的修改（會一併刪除，要先說明）
+    HasUnsentEdits {
+        /// 小工具（套件）ID
+        widget_id: &'a str,
+        /// 宿主填入的答案
+        unsent: &'a mut bool,
+    },
     /// 復原剛剛的移除
     UndoRemoval(&'a str),
     /// 系統外觀（深淺色、高對比）改變：宿主重新讀取並套用到桌面小工具，回填目前狀態
@@ -5029,7 +5036,7 @@ impl WindowRuntime<'_, '_> {
                     }
                 }
             }
-            HitId::WidgetUninstall(w_idx) => self.ui.ask_uninstall(w_idx),
+            HitId::WidgetUninstall(w_idx) => self.ask_uninstall(w_idx),
             HitId::ToneSwatch(target, idx) => {
                 if self.ui.system_high_contrast {
                     return;
@@ -6215,6 +6222,24 @@ impl WindowRuntime<'_, '_> {
             HitId::ConsentCancel => self.close_consent(false),
             _ => {}
         }
+    }
+
+    /// 打開解除安裝的確認；先向宿主問有沒有會一併刪除的未送出修改。
+    fn ask_uninstall(&mut self, w_idx: usize) {
+        let Some(id) = self
+            .ui
+            .widgets
+            .get(w_idx)
+            .map(|entry| entry.manifest.widget.id.clone())
+        else {
+            return;
+        };
+        let mut unsent = false;
+        let _ = (self.on_event)(ManagerHostEvent::HasUnsentEdits {
+            widget_id: &id,
+            unsent: &mut unsent,
+        });
+        self.ui.ask_uninstall(w_idx, unsent);
     }
 
     /// 確認之後解除安裝：時限內可以復原，真正刪除由宿主在時限過後執行。
@@ -8909,20 +8934,7 @@ unsafe fn paint_sidebar_category_row(
                 ctx.FillRoundedRectangle(&raw const tile, &brush);
             }
         } else if category.id == ia::SHELF_MORE {
-            // 圓圈裡的加號
-            let ring = D2D1_ELLIPSE {
-                point: Vector2 { X: cx, Y: cy },
-                radiusX: 5.6,
-                radiusY: 5.6,
-            };
-            ctx.DrawEllipse(&raw const ring, &brush, 1.2, None);
-            let at = |dx: f32, dy: f32| Vector2 {
-                X: cx + dx,
-                Y: cy + dy,
-            };
-            for (dx, dy) in [(2.6, 0.0), (0.0, 2.6)] {
-                ctx.DrawLine(at(-dx, -dy), at(dx, dy), &brush, 1.2, stroke);
-            }
+            paint_more_mark(ctx, (cx, cy), &brush, stroke);
         } else {
             let dot = D2D1_ELLIPSE {
                 point: Vector2 { X: cx, Y: cy },
@@ -8967,6 +8979,31 @@ unsafe fn paint_sidebar_category_row(
             fg,
             0,
         )
+    }
+}
+
+/// 「更多小工具」的圖示：圓圈裡的加號。
+unsafe fn paint_more_mark(
+    ctx: &ID2D1DeviceContext,
+    (cx, cy): (f32, f32),
+    brush: &ID2D1SolidColorBrush,
+    stroke: Option<&ID2D1StrokeStyle>,
+) {
+    let ring = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: 5.6,
+        radiusY: 5.6,
+    };
+    let at = |dx: f32, dy: f32| Vector2 {
+        X: cx + dx,
+        Y: cy + dy,
+    };
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
+    unsafe {
+        ctx.DrawEllipse(&raw const ring, brush, 1.2, None);
+        for (dx, dy) in [(2.6, 0.0), (0.0, 2.6)] {
+            ctx.DrawLine(at(-dx, -dy), at(dx, dy), brush, 1.2, stroke);
+        }
     }
 }
 

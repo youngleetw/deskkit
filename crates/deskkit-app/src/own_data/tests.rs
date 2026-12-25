@@ -1,12 +1,57 @@
 use std::collections::BTreeMap;
 
-use deskkit_common::widget_config::StoredConfig;
+use deskkit_common::family::migration::StoredConfig;
 
 use super::*;
 
 const FOCUS: &str = "com.deskkit.focus";
 const LAUNCHER: &str = "com.deskkit.launcher";
 const HOME: &str = "com.deskkit.home";
+
+const EDITS: &str = "secrets/todo-edits-google--focus.bin";
+
+/// 代替帳號端的待送修改：一個檔案，加上暫停中的資料夾。
+pub(super) mod todo_edits {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local!(static PAUSED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) });
+
+    pub fn pause_todo_edits(_package: &str, data_dir: &Path, paused: bool) {
+        PAUSED.with_borrow_mut(|list| {
+            list.retain(|dir| dir != data_dir);
+            if paused {
+                list.push(data_dir.to_path_buf());
+            }
+        });
+    }
+
+    pub fn discard_unsaved_todo_edits(package: &str, data_dir: &Path) -> Result<(), String> {
+        // 與帳號端一致：刪不掉時不改變暫停
+        let file = data_dir.join(super::EDITS);
+        let _ = std::fs::remove_file(&file);
+        if file.exists() {
+            return Err("in use".to_string());
+        }
+        pause_todo_edits(package, data_dir, false);
+        Ok(())
+    }
+
+    pub fn has_unsaved_todo_edits(_package: &str, data_dir: &Path) -> bool {
+        data_dir.join(super::EDITS).exists()
+    }
+
+    /// 同步現在會不會送出東西。
+    pub fn would_send(data_dir: &Path) -> bool {
+        has_unsaved_todo_edits("", data_dir)
+            && PAUSED.with_borrow(|list| !list.iter().any(|dir| dir == data_dir))
+    }
+
+    /// 如同重新啟動：暫停只在記憶體。
+    pub fn restart() {
+        PAUSED.with_borrow_mut(Vec::clear);
+    }
+}
 
 struct Disk {
     root: PathBuf,
@@ -198,15 +243,15 @@ fn undone_or_unrecorded_removals_never_lose_data() {
     // 復原：紀錄消失，之後啟動什麼都不刪
     note_removed(&disk.data, FOCUS);
     keep(&disk.data, FOCUS).expect("keep");
-    assert!(resume(&disk.data, &|_| true).is_empty());
+    assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
     assert!(disk.has("widget-data/com.deskkit.focus/kv.json"));
     // 復原後紀錄沒改掉就當機：版面記為已安裝，仍然不刪
     note_removed(&disk.data, FOCUS);
-    assert!(resume(&disk.data, &|_| false).is_empty());
+    assert_eq!(resume(&disk.data, &|_| false), Vec::<String>::new());
     assert!(disk.has("widget-data/com.deskkit.focus/kv.json"));
     assert!(!disk.has(PENDING_FILE), "過時的紀錄要清掉");
     // 舊版就移除的小工具沒有紀錄：不刪
-    assert!(resume(&disk.data, &|_| true).is_empty());
+    assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
     assert!(disk.has("widget-data/com.deskkit.focus/kv.json"));
 }
 
@@ -219,8 +264,63 @@ fn a_crash_inside_the_undo_window_is_finished_at_the_next_start() {
         disk.has("widget-data/com.deskkit.focus/kv.json"),
         "時限內不刪"
     );
-    assert!(resume(&disk.data, &|id| id == FOCUS).is_empty());
+    assert_eq!(resume(&disk.data, &|id| id == FOCUS), Vec::<String>::new());
     assert!(!disk.has("widget-data/com.deskkit.focus"));
+    assert!(!disk.has(PENDING_FILE));
+}
+
+#[test]
+fn unsent_edits_wait_for_the_undo_window() {
+    let disk = Disk::new("unsent");
+    disk.write(EDITS, "edit");
+    disk.write("secrets/calendar-google-tasks.bin", "sign-in");
+    assert!(has_unsent(&disk.data, FOCUS) && !has_unsent(&disk.data, LAUNCHER));
+    note_removed(&disk.data, LAUNCHER);
+    assert!(todo_edits::would_send(&disk.data), "別的小工具不影響待辦");
+    note_removed(&disk.data, FOCUS);
+    assert!(disk.has(EDITS) && !todo_edits::would_send(&disk.data));
+    // 復原：留著，恢復送出
+    keep(&disk.data, FOCUS).expect("keep");
+    assert!(todo_edits::would_send(&disk.data));
+    // 時限過了：刪除修改，登入留著
+    note_removed(&disk.data, FOCUS);
+    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Done);
+    assert!(!disk.has(EDITS) && disk.has("secrets/calendar-google-tasks.bin"));
+}
+
+#[test]
+fn after_a_crash_unsent_edits_of_a_removed_widget_are_never_sent() {
+    let disk = Disk::new("unsent-crash");
+    disk.write(EDITS, "edit");
+    // 更新還沒收尾時自己的資料要之後再刪，但修改馬上刪除
+    disk.write("updates/data-snapshot/layout.json", "{}");
+    note_removed(&disk.data, FOCUS);
+    todo_edits::restart();
+    assert_eq!(resume(&disk.data, &|id| id == FOCUS), Vec::<String>::new());
+    assert!(!disk.has(EDITS) && !todo_edits::would_send(&disk.data));
+    // 已經復原、但紀錄沒改掉就當機：版面記為已安裝，修改照常送出
+    disk.write(EDITS, "edit");
+    note_removed(&disk.data, FOCUS);
+    todo_edits::restart();
+    assert_eq!(resume(&disk.data, &|_| false), Vec::<String>::new());
+    assert!(todo_edits::would_send(&disk.data));
+}
+
+#[test]
+fn edits_that_cannot_be_deleted_are_reported_and_tried_again() {
+    let disk = Disk::new("unsent-busy");
+    // 資料夾佔住檔名：刪不掉
+    disk.write(&format!("{EDITS}/x"), "edit");
+    note_removed(&disk.data, FOCUS);
+    assert_eq!(delete(&disk.data, FOCUS, true), Outcome::Failed);
+    assert!(!ready_to_reinstall(&disk.data, FOCUS), "刪不掉就先不安裝");
+    // 重新啟動後暫停不見了；還是刪不掉時要重新暫停，不能送出
+    todo_edits::restart();
+    assert!(todo_edits::would_send(&disk.data));
+    assert_eq!(resume(&disk.data, &|_| true), [FOCUS]);
+    assert!(!todo_edits::would_send(&disk.data));
+    fs::remove_dir_all(disk.data.join(EDITS)).expect("free");
+    assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
     assert!(!disk.has(PENDING_FILE));
 }
 
@@ -238,7 +338,7 @@ fn an_update_in_progress_keeps_its_snapshot_until_later() {
     keep(&disk.data, FOCUS).expect("keep");
     disk.write("widget-data/com.deskkit.focus/kv.json", "new");
     fs::remove_dir_all(disk.data.join("updates")).expect("update finished");
-    assert!(resume(&disk.data, &|_| false).is_empty());
+    assert_eq!(resume(&disk.data, &|_| false), Vec::<String>::new());
     assert!(disk.has("widget-data/com.deskkit.focus/kv.json"));
     assert!(!disk.has("backups/b/widget-data/com.deskkit.focus"));
     assert!(!disk.has(PENDING_FILE));
@@ -264,7 +364,7 @@ fn a_file_in_use_is_reported_and_tried_again() {
     assert!(is_pending(&disk.data, FOCUS));
     assert_eq!(resume(&disk.data, &|_| true), vec![FOCUS.to_string()]);
     drop(held);
-    assert!(resume(&disk.data, &|_| true).is_empty());
+    assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
     assert!(!disk.has("widget-data/com.deskkit.focus"));
     assert!(!is_pending(&disk.data, FOCUS));
 }
@@ -282,7 +382,7 @@ fn records_that_try_to_leave_the_folder_do_nothing() {
     );
     disk.write("widget-data/com.example.notes/kv.json", "{}");
     disk.write("widget-data/com.deskkit.focus#2/kv.json", "{}");
-    assert!(resume(&disk.data, &|_| true).is_empty());
+    assert_eq!(resume(&disk.data, &|_| true), Vec::<String>::new());
     assert!(outside.join("mine.txt").exists());
     assert!(disk.has("widget-data/com.example.notes/kv.json"));
     assert!(disk.has("widget-data/com.deskkit.focus#2/kv.json"));

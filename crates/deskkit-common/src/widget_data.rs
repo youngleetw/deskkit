@@ -20,6 +20,8 @@ pub struct WidgetData {
     pub folders: &'static [&'static str],
     /// 確認文字：會失去什麼
     pub lost: &'static str,
+    /// 確認文字：還有沒送出的內容時才加上（宿主在打開確認時查詢）
+    pub unsent: Option<&'static str>,
     /// 確認文字：容易誤會也會刪除、其實不受影響的東西
     pub untouched: Option<&'static str>,
 }
@@ -31,6 +33,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &[],
         lost: "這台電腦上的待辦事項與完成統計會全部刪除。",
+        unsent: Some("還沒寫回帳號的修改會一併刪除。"),
         untouched: Some("Google、Microsoft 或 iCloud 帳號裡的待辦不受影響。"),
     },
     WidgetData {
@@ -38,6 +41,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &[],
         lost: "設定好的鬧鐘會全部刪除。",
+        unsent: None,
         untouched: None,
     },
     WidgetData {
@@ -45,6 +49,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &[],
         lost: "進行中的計時與番茄鐘統計會全部刪除。",
+        unsent: None,
         untouched: None,
     },
     WidgetData {
@@ -52,6 +57,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &["title", "target_date", "more_dates", "ics_url"],
         folders: &[],
         lost: "倒數的日子與行事曆訂閱網址會刪除。",
+        unsent: None,
         untouched: Some("帳號裡的行程不受影響。"),
     },
     WidgetData {
@@ -59,6 +65,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &["item_*"],
         folders: &[],
         lost: "釘選的項目會全部移除。",
+        unsent: None,
         untouched: Some("程式、檔案與資料夾本身不會刪除。"),
     },
     WidgetData {
@@ -66,6 +73,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &["folder", "album_cursor", "album_scan"],
         folders: &[],
         lost: "選好的相簿資料夾與播放進度會清除。",
+        unsent: None,
         untouched: Some("照片本身不會刪除。"),
     },
     WidgetData {
@@ -73,6 +81,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &["symbols"],
         folders: &[],
         lost: "自選股票清單會刪除。",
+        unsent: None,
         untouched: None,
     },
     WidgetData {
@@ -80,6 +89,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &[],
         lost: "累積的用量紀錄會刪除。",
+        unsent: None,
         untouched: Some("帳號的登入不受影響。"),
     },
     WidgetData {
@@ -87,6 +97,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &[],
         lost: "累積的電量紀錄會刪除。",
+        unsent: None,
         untouched: None,
     },
     WidgetData {
@@ -94,6 +105,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &[],
         lost: "累積的磁碟空間紀錄會刪除。",
+        unsent: None,
         untouched: None,
     },
     WidgetData {
@@ -101,6 +113,7 @@ pub const WIDGET_DATA: &[WidgetData] = &[
         config_keys: &[],
         folders: &["home"],
         lost: "加入的裝置清單與它們的金鑰會刪除。",
+        unsent: None,
         untouched: Some("裝置本身與手機上的 App 不受影響。"),
     },
 ];
@@ -112,10 +125,11 @@ pub fn data_of(package: &str) -> Option<&'static WidgetData> {
 }
 
 impl WidgetData {
-    /// 確認文字的完整說明：會失去什麼、什麼不受影響。
+    /// 確認文字的完整說明：會失去什麼、什麼不受影響。`unsent` 是現在有沒有還沒送出的內容。
     #[must_use]
-    pub fn describe_loss(&self) -> String {
+    pub fn describe_loss(&self, unsent: bool) -> String {
         let mut text = self.lost.to_string();
+        text.push_str(self.unsent.filter(|_| unsent).unwrap_or_default());
         text.push_str(self.untouched.unwrap_or_default());
         if !self.config_keys.is_empty() {
             // 情境是使用者自己存的桌面，不是 DeskKit 的備份

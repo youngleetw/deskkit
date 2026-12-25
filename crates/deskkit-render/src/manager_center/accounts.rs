@@ -749,14 +749,15 @@ fn build_confirm(
 }
 
 /// 解除安裝前的確認：會失去什麼要說清楚，並說明只想收起卡片時該用哪個動作。
-fn uninstall_confirm(entry: &ManagerWidgetEntry) -> AccountConfirm {
+/// `unsent`：還有沒寫回帳號的修改。
+fn uninstall_confirm(entry: &ManagerWidgetEntry, unsent: bool) -> AccountConfirm {
     let widget = &entry.manifest.widget;
     let bundled = entry.source == deskkit_common::package::PackageSource::Bundled;
     let mut lines = Vec::new();
     if bundled {
         lines.push("它會離開小工具庫，桌面上的卡片也會收起。外觀與選項會留著，之後可以在「更多小工具」再安裝。".to_string());
         lines.extend(
-            deskkit_common::widget_data::data_of(&widget.id).map(|data| data.describe_loss()),
+            deskkit_common::widget_data::data_of(&widget.id).map(|data| data.describe_loss(unsent)),
         );
     } else {
         lines.push("桌面上的卡片會收起，它的設定與資料會一起刪除。".to_string());
@@ -778,9 +779,9 @@ fn uninstall_confirm(entry: &ManagerWidgetEntry) -> AccountConfirm {
 
 impl ManagerUiState {
     /// 打開解除安裝的確認工作表。
-    pub(super) fn ask_uninstall(&mut self, w_idx: usize) {
+    pub(super) fn ask_uninstall(&mut self, w_idx: usize, unsent: bool) {
         if let Some(entry) = self.widgets.get(w_idx) {
-            self.accounts.confirm = Some(uninstall_confirm(entry));
+            self.accounts.confirm = Some(uninstall_confirm(entry, unsent));
         }
     }
 }
@@ -2135,6 +2136,8 @@ pub struct ManagerPreviewAccounts {
     pub about: Option<String>,
     /// 顯示解除安裝這個小工具的確認工作表
     pub uninstall: bool,
+    /// 確認工作表：還有沒寫回帳號的修改
+    pub unsent: bool,
 }
 
 /// 預覽：套用帳號狀態與開啟中的步驟或工作表。
@@ -2144,7 +2147,7 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
         return;
     };
     if preview.uninstall {
-        ui.ask_uninstall(w_idx);
+        ui.ask_uninstall(w_idx, preview.unsent);
     }
     let Some(entry) = ui.widgets.get(w_idx).cloned() else {
         return;

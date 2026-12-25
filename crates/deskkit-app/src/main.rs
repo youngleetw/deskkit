@@ -3577,7 +3577,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 &layout_path,
             );
         }
-        if let Some(host) = tray.as_ref() {
+        if let Some(host) = tray.as_mut() {
             if let Some(text) = save_status::take_message() {
                 let _ = host.show_notification("有資料沒有刪除", &text);
             }
@@ -4436,6 +4436,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     false
                                 }
+                                ManagerHostEvent::HasUnsentEdits { widget_id, unsent } => {
+                                    *unsent = own_data::has_unsent(&data_dir, widget_id);
+                                    false
+                                }
                                 ManagerHostEvent::IdleWait { wait_ms, paused } => {
                                     // 管理中心閒置時只等到桌面的下一個期限（`FP-11`）
                                     let now = Instant::now();
@@ -5118,6 +5122,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 ));
                                                 if !staged {
                                                     own_data::note_removed(&data_dir, un_id);
+                                                    // 立即落盤：之後當機仍照使用者確認過的刪除
+                                                    save_status::check_layout(
+                                                        persist::save_layout_now(
+                                                            &layout_path,
+                                                            &persisted,
+                                                        ),
+                                                    );
                                                 }
                                                 tracing::info!(
                                                     id = %un_id,
@@ -5137,11 +5148,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     }
                                     for id in &res.install_bundled_ids {
                                         // 還在復原時限內：資料留著，但不能再復原（否則會多放一次卡片）。
-                                        // 時限已過卻沒刪完的，趁現在刪完，不讓說好要刪的資料再出現
+                                        // 時限已過卻沒刪完的，趁現在刪完；仍刪不掉就先不安裝，
+                                        // 說好要刪的資料不能再出現或送出
                                         if !removals.forget_unstaged(id)
-                                            && own_data::is_pending(&data_dir, id)
+                                            && !own_data::ready_to_reinstall(&data_dir, id)
                                         {
-                                            let _ = own_data::delete(&data_dir, id, true);
+                                            save_status::record_message(own_data::reinstall_text(
+                                                &bundled_name(&search_dirs, id),
+                                            ));
+                                            continue;
                                         }
                                         if let Err(err) = own_data::keep(&data_dir, id) {
                                             tracing::warn!(id = %id, error = %err, "取消刪除小工具資料的紀錄失敗");
@@ -10254,6 +10269,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         let overlay = ManagerPreviewOverlay {
             accounts: Some(deskkit_render::ManagerPreviewAccounts {
                 uninstall: true,
+                unsent: true,
                 ..deskkit_render::ManagerPreviewAccounts::default()
             }),
             ..ManagerPreviewOverlay::default()
@@ -14770,7 +14786,7 @@ preferred_interval_ms = 60000
             layout.smart_stacks[0].widget_ids, before.smart_stacks[0].widget_ids,
             "堆疊回到原樣"
         );
-        assert!(own_data::resume(&data, &|_| true).is_empty());
+        assert_eq!(own_data::resume(&data, &|_| true), Vec::<String>::new());
         assert!(kv(FOCUS).exists() && kv(SECOND).exists());
 
         // 結束程式時還在時限內：留給下次啟動，不提早刪
@@ -14778,7 +14794,7 @@ preferred_interval_ms = 60000
         own_data::note_removed(&data, FOCUS);
         let mut queue = RemovalQueue::default();
         queue.push(item);
-        assert!(queue.take_for_exit().is_empty());
+        assert_eq!(queue.take_for_exit(), []);
         assert!(kv(FOCUS).exists());
         let item = queue.take(FOCUS).expect("still undoable");
         finalize_removal_and_forget(&item, &paths, &dirs, &mut layout, &layout_path);

@@ -1025,6 +1025,8 @@ mod tests {
     /// 0.10／0.11 的版面檔沒有「裝過的選用小工具」清單：選用的不安裝，其他照舊；移除過的不會回來。
     #[test]
     fn layouts_from_older_versions_keep_every_choice() {
+        use deskkit_common::package::BundledState::{Installed, New, Removed};
+
         let home = "com.deskkit.home";
         let old = |removed: &str| {
             let raw = format!(
@@ -1041,7 +1043,6 @@ mod tests {
                 &layout.added_bundled,
             )
         };
-        use deskkit_common::package::BundledState::{Installed, New, Removed};
         let plain = old("");
         assert_eq!(state(&plain, "com.deskkit.stocks"), Installed);
         assert_eq!(state(&plain, home), New);
@@ -1070,12 +1071,12 @@ mod tests {
         // 清單內容看不懂時當成沒有，不讓整份版面失敗
         older["added_bundled"] = serde_json::json!({"x": 1});
         let odd = parse_and_migrate_layout(&older.to_string()).expect("odd list");
-        assert!(odd.added_bundled.is_empty());
+        assert_eq!(odd.added_bundled, Vec::<String>::new());
 
         // 移除後再安裝：只回到小工具庫，留在啟用清單裡的鍵不會讓它自己上桌面
         layout.mark_removed(home);
         assert_eq!(state(&layout, home), Removed);
-        assert!(layout.added_bundled.is_empty());
+        assert_eq!(layout.added_bundled, Vec::<String>::new());
         layout
             .enabled_widgets
             .extend([home.into(), format!("{home}#2")]);
