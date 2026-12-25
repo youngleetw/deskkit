@@ -23,6 +23,14 @@ mod card_check;
 mod card_dialogs;
 mod card_drag;
 mod card_menu;
+// 診斷用：重播一段讀數並逐格比對，只在指定參數時執行
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::float_cmp,
+    clippy::type_complexity,
+    clippy::ptr_arg
+)]
 mod card_replay;
 mod crash_recovery;
 mod desktop_toast;
@@ -10446,7 +10454,7 @@ fn audit_configs_dir() -> PathBuf {
 /// 回傳不一致的數量（小工具庫會重複列出，或漏掉看得出不同的樣式）。
 fn audit_look_alikes(
     pkg: &InstalledWidgetPackage,
-    render: &mut dyn FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
+    render: &mut impl FnMut(&BTreeMap<String, String>) -> Result<Vec<Vec<FlatUiNode>>>,
 ) -> Result<usize> {
     use deskkit_common::widget_look;
     let manifest = &pkg.manifest;
@@ -10486,7 +10494,7 @@ fn audit_look_alikes(
                 let at = format!("{} {cols}x{rows} {mode:?}「{name}」", pkg.id());
                 match twin {
                     Some((twin, _)) => {
-                        println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at")
+                        println!("[AUDIT] 樣式 {at} 與「{twin}」相同，沒有寫 same_at");
                     }
                     None => println!("[AUDIT] 樣式 {at} 看得出不同，不該寫 same_at"),
                 }

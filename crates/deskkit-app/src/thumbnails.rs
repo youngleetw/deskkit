@@ -413,11 +413,11 @@ impl PreviewThumbnails {
             .into_iter()
             .filter(|req| {
                 // 目前設定的樣子只出現在設定頁；其他樣子只出現在小工具庫
-                let (selected, shelf) = sizes(&req.widget_id);
+                let (selected, on_shelf) = sizes(&req.widget_id);
                 if req.shown == WidgetLook::default() {
-                    selected.contains(&req.size) || Some(req.size) == shelf
+                    selected.contains(&req.size) || Some(req.size) == on_shelf
                 } else {
-                    Some(req.size) == shelf
+                    Some(req.size) == on_shelf
                 }
             })
             .map(|req| {

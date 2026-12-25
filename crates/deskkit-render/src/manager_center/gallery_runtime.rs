@@ -1263,7 +1263,7 @@ impl WindowRuntime<'_, '_> {
                         .refresh
                         .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
                     changed.push(want.key.clone());
-                    self.store_new_thumbnail(want.key, state);
+                    self.store_new_thumbnail(&want.key, state);
                     produced += 1;
                 }
                 ThumbReply::Started => {
@@ -1289,16 +1289,16 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 放入剛產生的縮圖：原本只顯示骨架（沒有舊縮圖暫代）時淡入。
-    fn store_new_thumbnail(&mut self, key: super::ThumbKey, state: ThumbState) {
+    fn store_new_thumbnail(&mut self, key: &super::ThumbKey, state: ThumbState) {
         let now = Instant::now();
         if matches!(state, ThumbState::Ready(_)) {
             self.thumb_clock.thumbnail_ready_at(now);
-            if matches!(self.ui.thumbs.lookup(&key), ThumbLookup::Missing) {
+            if matches!(self.ui.thumbs.lookup(key), ThumbLookup::Missing) {
                 self.ui.thumb_progress.start_fade(key.clone(), now);
                 self.ui.animating = true;
             }
         }
-        self.ui.store_thumbnail(&key, state);
+        self.ui.store_thumbnail(key, state);
     }
 
     /// 這一輪要的縮圖全部完成：回報量測結果給宿主（記錄在日誌）。
