@@ -10,10 +10,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::PathBuf;
 
-use deskkit_common::{MAX_FONT_FILE_BYTES, parse_font_names, sanitize_font_family};
+use deskkit_common::{parse_font_names, sanitize_font_family};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE,
     DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
@@ -26,6 +25,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout1, IDWriteTypography,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
+
+use crate::font_bytes::FontBytes;
 
 /// 大於等於此字級 (DIP) 時改用 Display 光學尺寸字型。
 const DISPLAY_OPTICAL_MIN_SIZE: f32 = 20.0;
@@ -235,7 +236,7 @@ impl FontSystem {
             return;
         }
         // SAFETY: `IDWriteFactory5` 由有效 `self.dwrite` 轉換；`CreateInMemoryFontFileReference`
-        // 傳入 `ownerObject = None` 時由 DirectWrite 自行複製位元組緩衝區，不依賴呼叫端切片存活。
+        // 的內容由 `ownerObject` 持有（對映的檔案），沒有擁有者時由 DirectWrite 自行複製，都不依賴呼叫端切片存活。
         unsafe {
             let Ok(factory5) = self.dwrite.cast::<IDWriteFactory5>() else {
                 return;
@@ -255,10 +256,11 @@ impl FontSystem {
             };
             let mut added = 0usize;
             for path in font_files {
-                let Ok(bytes) = read_bounded_font_file(path) else {
+                let Ok(font) = FontBytes::open(path) else {
                     continue;
                 };
-                let Ok(names) = parse_font_names(&bytes) else {
+                let bytes = font.as_slice();
+                let Ok(names) = parse_font_names(bytes) else {
                     continue;
                 };
                 let Ok(len) = u32::try_from(bytes.len()) else {
@@ -268,7 +270,7 @@ impl FontSystem {
                     &self.dwrite,
                     bytes.as_ptr().cast(),
                     len,
-                    None,
+                    font.owner(),
                 ) {
                     if builder.AddFontFile(&font_file).is_ok() {
                         added += 1;
@@ -757,21 +759,6 @@ pub const fn resolve_custom_font_weight(
         return 400;
     }
     requested_weight
-}
-
-/// 有上限讀取字型檔位元組（`Read::take(MAX_FONT_FILE_BYTES + 1)`）。
-fn read_bounded_font_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
-    file.take(MAX_FONT_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_FONT_FILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "font file exceeds 32 MiB limit",
-        ));
-    }
-    Ok(buf)
 }
 
 /// 查詢指定字族名稱是否存在於 Windows 系統字型集合。

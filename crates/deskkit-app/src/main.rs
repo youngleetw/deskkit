@@ -368,7 +368,7 @@ fn imported_font_paths(fonts_root: &Path) -> Vec<PathBuf> {
 }
 
 /// 常駐桌面卡片實際用到的已匯入字型檔：只有啟用中小工具實際生效的字族才載入，
-/// 匯入但未使用的字型不佔常駐程序記憶體（DirectWrite 記憶體內載入會複製整個檔案）。
+/// 匯入但未使用的字型不必讀取與解析。
 fn referenced_font_paths(fonts_root: &Path, persisted: &PersistedLayout) -> Vec<PathBuf> {
     // 只看「顯示在桌面」的小工具實際生效的字型：停用小工具的覆寫與沒人跟隨的全域字型都不載入
     let mut families: Vec<String> = persisted
