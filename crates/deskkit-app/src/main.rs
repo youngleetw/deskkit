@@ -10351,7 +10351,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 format!("manager_store_{name}_{tag}"),
             ));
         }
-        for id in ["focus", "launcher", "media", "time"] {
+        for id in ["focus", "launcher", "media", "time", "ai-usage"] {
             if let Some((overlay, tab)) = confirm(id) {
                 let name = format!("manager_store_uninstall_{id}_{tag}");
                 shots.push((themed(base), overlay, tab, name));
