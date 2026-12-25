@@ -447,7 +447,7 @@ impl PreviewThumbnails {
                     RenderFailure::Message(reason) => reason,
                 }
             })?;
-        thumb.sample = empty && lacks_data(pkg, &req.config_values);
+        thumb.sample = lacks_data(pkg.id(), &req.config_values, empty);
         Ok(thumb)
     }
 
@@ -512,20 +512,23 @@ impl PreviewThumbnails {
     }
 }
 
-/// 剛安裝、什麼都還沒連結的桌機（沒有電池與無線裝置，也沒有在播放）上，這種內容是否沒有資料。
-fn lacks_data(pkg: &InstalledWidgetPackage, config: &BTreeMap<String, String>) -> bool {
-    let telemetry = MaskedTelemetryBatch {
-        battery: None,
-        wireless_devices: None,
-        media: None,
-        ..demo_telemetry_batch(DEMO_NOW_MS)
-    };
+/// 這種內容是否沒有真實資料，管理中心要在預覽旁標示「示意」；規則與實機相同。
+///
+/// 讀數視為這台電腦真的有的；待辦、鬧鐘、天氣、股市等內容是示範的。`empty` 為剛安裝、什麼都還沒連結的桌機
+/// （沒有電池與無線裝置，也沒有在播放）。
+fn lacks_data(id: &str, config: &BTreeMap<String, String>, empty: bool) -> bool {
+    let mut telemetry = demo_telemetry_batch(DEMO_NOW_MS);
+    if empty {
+        telemetry.battery = None;
+        telemetry.wireless_devices = None;
+        telemetry.media = None;
+    }
     let mode = config.get(MODE_CONFIG_KEY).map_or("", String::as_str);
     let readings = crate::sample_previews::Readings {
         telemetry: &telemetry,
         performance: &demo_performance_batch(),
     };
-    crate::sample_previews::needs_sample(pkg.id(), mode, config, readings)
+    crate::sample_previews::needs_sample(id, mode, config, readings)
 }
 
 fn feed_demo(
@@ -534,7 +537,7 @@ fn feed_demo(
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
-    if instance.empty && lacks_data(pkg, &instance.config) {
+    if instance.empty && lacks_data(pkg.id(), &instance.config, true) {
         let mode = instance
             .config
             .get(MODE_CONFIG_KEY)
@@ -572,6 +575,25 @@ fn feed_demo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 使用者的規則：管理中心的示意內容一定要標「示意」，預覽圖也一樣。
+    #[test]
+    fn previews_with_made_up_content_are_marked() {
+        let none = BTreeMap::new();
+        for empty in [false, true] {
+            for id in [
+                "focus", "timer", "alarm", "album", "weather", "stocks", "ai-usage", "launcher",
+            ] {
+                let id = format!("com.deskkit.{id}");
+                assert!(lacks_data(&id, &none, empty), "{id} {empty}");
+            }
+            let clock = BTreeMap::from([("mode".to_string(), "clock".to_string())]);
+            assert!(!lacks_data("com.deskkit.time", &clock, empty));
+        }
+        let playing = BTreeMap::from([("mode".to_string(), "now-playing".to_string())]);
+        assert!(!lacks_data("com.deskkit.media", &playing, false));
+        assert!(lacks_data("com.deskkit.media", &playing, true));
+    }
 
     #[test]
     fn demo_data_is_fixed_and_complete() {
