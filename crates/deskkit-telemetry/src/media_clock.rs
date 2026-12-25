@@ -574,7 +574,8 @@ mod tests {
         p.raw = raw(39, 243, Some(p.wall()));
         assert_eq!(p.after(0), 39);
         assert_eq!(p.read().jumps, 0);
-        // 同一條線改用較早的起點回報
+        // 三秒後繼續播放，再改用同一條線上較早的起點回報
+        assert_eq!(p.after(3_000), 39);
         p.playing = true;
         p.raw = raw(41, 243, Some(p.wall()));
         assert_eq!(p.after(5_000), 46);
