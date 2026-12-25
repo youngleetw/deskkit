@@ -19,6 +19,8 @@ const SLIM_PADDING_DIP: f32 = 6.0;
 const HOLD_MS: u64 = 2_000;
 /// 播放器回報的位置與選的差在此以內，就是已經跳過去了。
 const NEAR_MS: u64 = 3_000;
+/// 推算的位置比顯示的少不到這麼多時停著等它追上，不往回走。
+const STEP_BACK_MS: u64 = 2_000;
 
 /// 拖曳進度條的階段。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -76,6 +78,8 @@ impl NowPlayingMode {
         if !same {
             self.drop_scrub();
         }
+        let jumped = |timeline: &Option<MediaTimeline>| timeline.map(|t| t.jumps);
+        self.may_go_back |= !same || jumped(&self.timeline) != jumped(&next);
         self.timeline = next;
     }
 
@@ -96,11 +100,13 @@ impl NowPlayingMode {
                 .as_ref()
                 .map(|m| (m.title.clone(), m.artist.clone(), m.source_app.clone()))
         };
-        if !self.seekable() || track(&before) != track(&self.media) {
+        let another = track(&before) != track(&self.media);
+        if another || !self.seekable() {
             self.drop_scrub();
         }
-        self.place(now_ms);
+        self.may_go_back |= another;
         let shown = |media: &Option<MediaSnapshot>| media.as_ref().map(|m| m.position_secs);
+        self.place(now_ms, shown(&before));
         let moved = shown(&before) != shown(&self.media);
         let same_track = match (before, &self.media) {
             (Some(mut old), Some(new)) => {
@@ -116,25 +122,34 @@ impl NowPlayingMode {
 
     /// 時間到了：秒數往前走；回傳是否要重繪。
     pub(super) fn tick(&mut self, now_ms: u64) -> bool {
-        let moved = self.place(now_ms);
+        let moved = self.place(now_ms, self.media.as_ref().map(|m| m.position_secs));
         self.request_tick(now_ms);
         moved && self.timeline_drawn.get()
     }
 
-    /// 把顯示的秒數移到 `now_ms` 當時的位置；回傳秒數是否改變。
-    fn place(&mut self, now_ms: u64) -> bool {
+    /// 把顯示的秒數移到 `now_ms` 當時的位置，`shown` 是目前卡片上的秒數；回傳秒數是否改變。
+    ///
+    /// 遙測的時間可能比卡片上次醒來的時間早一點，播放器暫停時回報的位置也常比推算的少一點：
+    /// 這種小差距停在原來的秒數，不往回走。
+    fn place(&mut self, now_ms: u64, shown: Option<u32>) -> bool {
         if let Some(secs) = self.chosen_secs(now_ms) {
             return self.show_secs(secs);
         }
-        let (Some(media), Some(timeline)) = (&mut self.media, &self.timeline) else {
+        let (Some(media), Some(timeline)) = (&self.media, &self.timeline) else {
             return false;
         };
-        // 剛按下播放鍵、播放器還沒回報：停在原來的秒數
-        if media.is_playing != (timeline.rate_permille > 0) {
-            return false;
-        }
-        let secs = whole_secs(timeline.position_at(now_ms));
-        std::mem::replace(&mut media.position_secs, secs) != secs
+        let ms = if media.is_playing == (timeline.rate_permille > 0) {
+            timeline.position_at(now_ms)
+        } else {
+            // 剛按下播放鍵、播放器還沒回報：停在原來的秒數
+            u64::from(media.position_secs) * 1_000
+        };
+        let may_go_back = std::mem::take(&mut self.may_go_back);
+        let held = shown.filter(|secs| {
+            let behind = (u64::from(*secs) * 1_000).saturating_sub(ms);
+            !may_go_back && (1..STEP_BACK_MS).contains(&behind)
+        });
+        self.show_secs(held.unwrap_or_else(|| whole_secs(ms)))
     }
 
     fn show_secs(&mut self, secs: u32) -> bool {
@@ -161,6 +176,8 @@ impl NowPlayingMode {
                 let waiting = (1..=HOLD_MS).contains(&until.saturating_sub(now_ms));
                 if arrived || !waiting {
                     self.scrub = Scrub::Idle;
+                    // 跳過去的位置常比選的早一點：那是自己要求的，不算往回跳
+                    self.may_go_back &= !arrived;
                     return None;
                 }
                 self.scrub = Scrub::Released {

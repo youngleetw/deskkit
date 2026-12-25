@@ -14,6 +14,7 @@ fn line(position_ms: u64, at_ms: u64) -> MediaTimeline {
         length_ms: 243_000,
         can_seek: true,
         track: 7,
+        jumps: 0,
     }
 }
 
@@ -127,6 +128,67 @@ fn a_new_track_and_a_jump_are_shown_at_once() {
     let mut w = playing(size);
     assert!(w.on_config_changed(&format!("{STATE_KEY} = ")).is_ok());
     assert!(w.on_wakeup(AT + 2_000));
+}
+
+/// 同一段內容的小差距停著等，播放器真的往回跳才往回走。
+#[test]
+fn the_shown_second_never_steps_back_a_little() {
+    let size = WidgetSize::Medium4x2;
+    // 卡片剛跨到下一秒，接著收到時間早一點的遙測
+    let mut w = playing(size);
+    assert!(w.on_wakeup(AT + 600));
+    assert!(!feed(&mut w, "Midnight City", line(98_400, AT), AT + 590));
+    assert!(has(&w, size, "01:39"));
+
+    let at_105 = || {
+        let mut w = playing(size);
+        assert!(w.on_wakeup(AT + 6_600));
+        assert!(has(&w, size, "01:45"));
+        w
+    };
+    // 暫停與繼續時回報的位置慢了一秒多
+    let mut w = at_105();
+    let paused = MediaTimeline {
+        rate_permille: 0,
+        ..line(103_900, AT + 7_000)
+    };
+    let _ = feed(&mut w, "Midnight City", paused, AT + 7_000);
+    assert!(has(&w, size, "01:45"));
+    let _ = feed(
+        &mut w,
+        "Midnight City",
+        line(103_900, AT + 10_000),
+        AT + 10_000,
+    );
+    assert!(!w.on_wakeup(AT + 12_000));
+    assert!(has(&w, size, "01:45"));
+    assert!(w.on_wakeup(AT + 12_100));
+    assert!(has(&w, size, "01:46"));
+
+    // 播放器回報往回跳一秒，或差了兩秒以上：照實顯示
+    let jumped = MediaTimeline {
+        jumps: 1,
+        ..line(104_000, AT + 7_000)
+    };
+    for (next, wanted) in [(jumped, "01:44"), (line(102_000, AT + 7_000), "01:42")] {
+        let mut w = at_105();
+        assert!(feed(&mut w, "Midnight City", next, AT + 7_000));
+        assert!(has(&w, size, wanted), "{wanted}");
+    }
+
+    // 放開後播放器落在選的位置前面一點
+    let mut w = playing(size);
+    assert!(drag(&mut w, "pos:0.5000:0.5000"));
+    let _ = drag(&mut w, "end:0.5000:0.5000");
+    let landed = MediaTimeline {
+        jumps: 1,
+        ..line(121_200, AT + 500)
+    };
+    assert!(!feed(&mut w, "Midnight City", landed, AT + 500));
+    assert!(!w.on_wakeup(AT + 1_300));
+    assert!(has(&w, size, "02:02"));
+    assert!(w.on_wakeup(AT + 2_300));
+    assert!(has(&w, size, "02:03"));
 }
 
 fn seeks() -> Vec<String> {
