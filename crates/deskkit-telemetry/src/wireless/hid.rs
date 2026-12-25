@@ -235,8 +235,13 @@ struct Collection {
     power_flags: Vec<(ReportKind, u8, u16)>,
 }
 
-/// 讀取報告描述元；不向裝置送出要求。
-fn describe(path_text: &str, path: &[u16], place: Option<PlaceId>) -> Option<Collection> {
+/// 讀取報告描述元；不向裝置送出要求。`names_too` 為真時，對照表中所有廠商的裝置都讀取產品名稱。
+fn describe(
+    path_text: &str,
+    path: &[u16],
+    place: Option<PlaceId>,
+    names_too: bool,
+) -> Option<Collection> {
     let mut hid = HidInterface::from_path(path_text)?;
     hid.place = place;
     let data = Preparsed::read(path)?;
@@ -302,7 +307,8 @@ fn describe(path_text: &str, path: &[u16], place: Option<PlaceId>) -> Option<Col
             Some(ReportKind::Feature) => hid.feature_ids = ids,
         }
     }
-    if registry::needs_text(hid.vendor, hid.product) || !hid.battery.is_empty() {
+    let wanted = names_too && registry::is_listed_vendor(hid.vendor);
+    if wanted || registry::needs_text(hid.vendor, hid.product) || !hid.battery.is_empty() {
         if let Some(pipe) = Pipe::open(path, 0) {
             hid.product_text = pipe.text(IOCTL_GET_PRODUCT_STRING);
             hid.maker_text = pipe.text(IOCTL_GET_MANUFACTURER_STRING);
@@ -320,9 +326,19 @@ fn describe(path_text: &str, path: &[u16], place: Option<PlaceId>) -> Option<Col
 pub(super) struct HidList {
     known: HashMap<String, Arc<Collection>>,
     current: Vec<Arc<Collection>>,
+    /// 連同產品名稱一起讀取（只在使用者要複製清單時）
+    names_too: bool,
 }
 
 impl HidList {
+    /// 給使用者複製的清單：另外讀取對照表中廠商的產品名稱。
+    pub(super) fn with_names() -> Self {
+        Self {
+            names_too: true,
+            ..Self::default()
+        }
+    }
+
     /// 重新列舉。`serial_too` 為真時也尋找列出的耳機所用的虛擬序列埠（只看路徑，不開啟）。
     pub(super) fn refresh(&mut self, serial_too: bool) {
         let mut seen = HashMap::new();
@@ -334,7 +350,7 @@ impl HidList {
             let found = self
                 .known
                 .remove(text)
-                .or_else(|| describe(text, path, place()).map(Arc::new));
+                .or_else(|| describe(text, path, place(), self.names_too).map(Arc::new));
             if let Some(collection) = found {
                 self.current.push(Arc::clone(&collection));
                 seen.insert(text.to_string(), collection);
@@ -1036,6 +1052,7 @@ mod tests {
         let list = HidList {
             known: HashMap::new(),
             current: vec![Arc::new(collection)],
+            names_too: false,
         };
         (server, list)
     }

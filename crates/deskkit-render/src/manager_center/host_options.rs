@@ -22,6 +22,13 @@ pub(super) struct HostOptions {
     lists: Vec<HostOptionList>,
 }
 
+impl HostOptions {
+    /// 一個來源目前的清單；宿主還沒提供時為 `None`。
+    pub(super) fn list(&self, source: &str) -> Option<&HostOptionList> {
+        self.lists.iter().find(|list| list.source == source)
+    }
+}
+
 impl ManagerUiState {
     /// 換上新的清單並更新所有欄位。
     pub(super) fn set_host_options(&mut self, lists: Vec<HostOptionList>) {

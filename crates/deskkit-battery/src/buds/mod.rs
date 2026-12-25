@@ -39,6 +39,7 @@ use self::talk::{Talk, Trouble};
 use self::vendor::{Vendor, recognise};
 use crate::engine::Policy;
 use crate::interface::PlaceId;
+use crate::note::{Unread, Why};
 use crate::reading::{Reading, Sighting, Source};
 
 const MINUTE_MS: u64 = 60_000;
@@ -222,6 +223,8 @@ struct Record {
     heard: Option<(Reading, u64)>,
     /// 上次寫進記錄的狀態
     noted: Option<&'static str>,
+    /// 上次連線沒有讀到電量的原因
+    trouble: Option<Why>,
 }
 
 impl Record {
@@ -233,6 +236,7 @@ impl Record {
         self.le_address = None;
         self.queried = None;
         self.heard = None;
+        self.trouble = None;
     }
 
     /// 現在是否可以開啟連線。
@@ -339,6 +343,7 @@ impl Buds {
                 record.queried = None;
                 record.le_address = None;
                 record.held = false;
+                record.trouble = None;
             }
         }
         if policy.try_unverified {
@@ -354,6 +359,31 @@ impl Buds {
     /// 狀態改變時的說明，供寫入記錄；不含裝置名稱與位址。
     pub fn take_changes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.changes)
+    }
+
+    /// 認得、已連接，但現在沒有讀數的耳機與原因；沒有詢問過也不知道原因的不列。
+    /// `has_level` 為 Windows 或廣播已經提供電量的裝置。
+    pub fn unread(
+        &self,
+        devices: &[Headphones],
+        policy: Policy,
+        now: u64,
+        has_level: impl Fn(&Headphones) -> bool,
+    ) -> Vec<Unread> {
+        let known = |device: &&Headphones| device.has_fast_pair() || recognise(device).is_some();
+        let unread = devices.iter().filter(known).filter_map(|device| {
+            if has_level(device) || self.sighting(device, now).is_some() {
+                return None;
+            }
+            let why = if policy.try_unverified {
+                self.records.get(&device.address)?.trouble?
+            } else {
+                Why::NeedsSwitch
+            };
+            let name = device.name.clone();
+            Some(Unread { name, why })
+        });
+        unread.collect()
     }
 
     fn sessions(&mut self, devices: &[Headphones], radio: &mut dyn Radio) {
@@ -382,6 +412,12 @@ impl Buds {
             record.last_session = Some(now);
             let outcome = session(device, record, way, radio);
             let now = radio.now_ms();
+            record.trouble = match outcome {
+                Outcome::Cancelled | Outcome::Level(..) => None,
+                Outcome::NoBattery => Some(Why::NoLevel),
+                Outcome::Held => Some(Why::Closed),
+                Outcome::Failed => Some(Why::Silent),
+            };
             let status = match outcome {
                 Outcome::Cancelled => return,
                 Outcome::Level(reading, evidence) => {

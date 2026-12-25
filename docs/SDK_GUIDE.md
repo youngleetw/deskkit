@@ -437,7 +437,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `disk.open` | `disk/open?C` | 點擊 | 在檔案總管開啟一顆磁碟；只接受目前偵測到的磁碟機代號 |
 | `calendar.open` | `calendar/open?https://…` | 點擊 | 用瀏覽器開啟行程的網頁；只接受這個小工具收到的行程所附的 `https` 連結 |
 | `system.task_manager` | `system/taskmgr` | 點擊 | 開啟工作管理員 |
-| `devices.refresh` | `devices/refresh` | 點擊 | 立即重新讀取電池與已連接裝置的電量；下一批遙測就是結果 |
+| `devices.refresh` | `devices/refresh`、`devices/settings` | 點擊 | 立即重新讀取電池與已連接裝置的電量（下一批遙測就是結果）；開啟這個小工具自己的設定頁 |
 | `devices.copy_report` | `devices/copy-report` | 點擊 | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |

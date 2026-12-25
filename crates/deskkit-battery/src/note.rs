@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::interface::{HidInterface, PlaceId};
@@ -85,23 +85,101 @@ impl fmt::Display for Status {
     }
 }
 
-type Unit = (Option<PlaceId>, u16, u16);
+/// 認得的裝置現在沒有讀數的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// 還沒有人實測過，要先開啟「嘗試讀取未實測的裝置」
+    NeedsSwitch,
+    /// 沒有回應
+    Silent,
+    /// 接收器說裝置不在線上
+    Away,
+    /// 無法開啟：通常是原廠程式正在使用
+    Closed,
+    /// 報告長度或編號與預期不同，沒有可以使用的通道
+    NoPlace,
+    /// 收到的內容不能採用
+    Unclear,
+    /// 多次回答不符，停用到重新插拔
+    Stopped,
+    /// 裝置有回應，但沒有送出電量
+    NoLevel,
+}
+
+impl Why {
+    /// 給人看的說法。
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::NeedsSwitch => "認得，但還沒有人實測過",
+            Self::Silent => "沒有回應（關機或睡眠）",
+            Self::Away => "裝置不在線上",
+            Self::Closed => "被原廠程式占用，或無法開啟",
+            Self::NoPlace => "找不到符合的通道（報告長度或編號和預期不同）",
+            Self::Unclear => "收到回答，但內容不能採用，稍後再試",
+            Self::Stopped => "多次回答不符合預期，重新插拔後再試",
+            Self::NoLevel => "有回應，但沒有送出電量",
+        }
+    }
+}
+
+/// 認得、但現在沒有讀數的裝置。只給畫面顯示，不寫進記錄或報告。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// 產品名稱
+    pub name: String,
+    /// 原因
+    pub why: Why,
+}
+
+impl Status {
+    /// 沒有讀數的原因；讀得到時為 `None`。
+    const fn why(&self) -> Option<Why> {
+        Some(match self {
+            Self::Read { .. } => return None,
+            Self::Silent => Why::Silent,
+            Self::Discarded | Self::Muddled | Self::Wrong => Why::Unclear,
+            Self::Away => Why::Away,
+            Self::Stopped => Why::Stopped,
+            Self::Closed => Why::Closed,
+            Self::NoPlace(_) => Why::NoPlace,
+            Self::NeedsSwitch => Why::NeedsSwitch,
+        })
+    }
+
+    /// 這次沒有詢問這部裝置。
+    const fn is_unasked(&self) -> bool {
+        matches!(self, Self::NoPlace(_) | Self::NeedsSwitch)
+    }
+}
+
+/// 一部裝置：所在位置、廠商與產品。
+pub type Unit = (Option<PlaceId>, u16, u16);
+/// 品牌與產品名稱。
+type Product = (&'static str, &'static str);
 
 /// 記住每部裝置最近的狀態，只留下有改變的。
 #[derive(Default)]
 pub struct Notebook {
-    last: HashMap<(Unit, &'static str), Status>,
+    last: HashMap<(Unit, Product), Status>,
     changes: Vec<String>,
 }
 
 impl Notebook {
     /// 記下一部裝置的狀態。
     pub fn note(&mut self, unit: Unit, entry: &Entry, status: Status) {
-        let known = self.last.get(&(unit, entry.name));
+        // 開關或集合改變之後，另一個項目先前的「沒有詢問」不再成立
+        self.last.retain(|(other, product), last| {
+            *other != unit
+                || *product == (entry.brand, entry.name)
+                || !(last.is_unasked() || status.is_unasked())
+        });
+        let product = (entry.brand, entry.name);
+        let known = self.last.get(&(unit, product));
         if known.is_none_or(|last| !last.same_kind(&status)) {
             let name = format!("{} {}", entry.brand, entry.name);
             self.changes.push(format!("{}：{status}", name.trim()));
-            self.last.insert((unit, entry.name), status);
+            self.last.insert((unit, product), status);
         }
     }
 
@@ -112,6 +190,32 @@ impl Notebook {
                 .iter()
                 .any(|hid| (hid.place, hid.vendor, hid.product) == *unit)
         });
+    }
+
+    /// 目前沒有讀數的裝置；`shown` 為畫面上已經有電量的裝置。同名同原因的只列一次。
+    pub fn unread(&self, shown: impl Fn(&Unit) -> bool) -> Vec<Unread> {
+        let has_level = |unit: &Unit, status: &Status| shown(unit) || status.why().is_none();
+        let read: HashSet<Product> = self
+            .last
+            .iter()
+            .filter(|((unit, _), status)| has_level(unit, status))
+            .map(|((_, product), _)| *product)
+            .collect();
+        let mut list: Vec<Unread> = self
+            .last
+            .iter()
+            // 同一款產品以另一種方式（充電線、接收器）讀得到時也不列
+            .filter(|((unit, product), _)| !shown(unit) && !read.contains(product))
+            .filter_map(|((_, (brand, name)), status)| {
+                Some(Unread {
+                    name: format!("{brand} {name}").trim().to_string(),
+                    why: status.why()?,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| (&a.name, a.why.text()).cmp(&(&b.name, b.why.text())));
+        list.dedup();
+        list
     }
 
     /// 取走尚未寫出的改變。

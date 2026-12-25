@@ -6,7 +6,7 @@ use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 
 use crate::interface::{Bus, HidInterface, PlaceId};
 use crate::link::{Link, LinkError, LinkResult};
-use crate::note::{Notebook, Status, describe};
+use crate::note::{Notebook, Status, Unit, Unread, describe};
 use crate::reading::{Reading, Sighting, SlotState, Source, State};
 use crate::registry::{self, By, Entry, Protocol, Scene, Text};
 use crate::standard;
@@ -186,8 +186,6 @@ impl Track {
 }
 
 /// 同一部實體裝置、同一個 VID/PID 的集合。
-type Unit = (Option<PlaceId>, u16, u16);
-
 struct Job {
     key: Key,
     entry: &'static Entry,
@@ -211,6 +209,16 @@ impl Engine {
     /// 取走上次之後的狀態改變，每部裝置一行，供寫入日誌；不含路徑、序號或自訂名稱。
     pub fn take_changes(&mut self) -> Vec<String> {
         self.notes.take()
+    }
+
+    /// 認得、但現在沒有任何讀數的裝置與原因，以上一輪為準。
+    #[must_use]
+    pub fn unread(&self) -> Vec<Unread> {
+        let has_level = |(key, track): (&Key, &Track)| {
+            (!track.slots.is_empty()).then_some((key.place, key.vendor, key.product))
+        };
+        let shown: HashSet<Unit> = self.tracks.iter().filter_map(has_level).collect();
+        self.notes.unread(|unit| shown.contains(unit))
     }
 
     /// 執行一輪：詢問到期的裝置，回傳目前看得到的所有讀數。
@@ -639,6 +647,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::note::Why;
     use crate::testing::interface;
 
     /// 記錄所有動作的假主機；`replies` 為每次開啟後依序收到的報告。
@@ -1210,6 +1219,129 @@ mod tests {
         assert_eq!(plan(&[zen(1)], &known, Policy::default()).len(), 0);
         assert_eq!(plan(&[zen(1)], &known, on).len(), 1);
         assert_eq!(plan(&[zen(1), zen(2)], &known, on).len(), 0);
+    }
+
+    /// 使用者電腦上的兩部裝置，以 Windows 列出的介面組成；報告長度不在那份清單裡。
+    fn collections(
+        (vendor, product): (u16, u16),
+        text: &str,
+        list: &[(u8, u8, u16, u16)],
+    ) -> Vec<HidInterface> {
+        let make = |(number, collection, page, usage): &(u8, u8, u16, u16)| HidInterface {
+            number: Some(*number),
+            collection: (*collection > 0).then_some(*collection),
+            product_text: Some(text.to_string()),
+            place: Some([product.to_le_bytes()[0]; 16]),
+            ..interface(vendor, product, *page, *usage)
+        };
+        list.iter().map(make).collect()
+    }
+
+    fn hecate_g5() -> Vec<HidInterface> {
+        let list = [(3, 1, 0x000C, 1), (3, 2, 0xFF02, 2), (3, 3, 0x000C, 1)];
+        let mut hids = collections((0x35BB, 0xA008), "HECATE G5无线版", &list);
+        (hids[1].input_ids, hids[1].output_ids) = (vec![0xD0], vec![0xD0]);
+        (hids[1].input_len, hids[1].output_len) = (64, 64);
+        hids
+    }
+
+    fn aurora80(len: u16) -> Vec<HidInterface> {
+        let list = [
+            (0, 0, 0x0001, 6),
+            (1, 0, 0xFF60, 0x61),
+            (2, 1, 0x0001, 2),
+            (2, 2, 0x0001, 0x80),
+            (2, 3, 0x000C, 1),
+            (2, 4, 0x0001, 6),
+        ];
+        let mut hids = collections((0x36B0, 0x3004), "Aurora80 RGB", &list);
+        (hids[1].input_ids, hids[1].output_ids) = (vec![0], vec![0]);
+        (hids[1].input_len, hids[1].output_len) = (len, len);
+        hids
+    }
+
+    /// 開關關閉：不開啟任何東西，但說得出是哪一款與原因。打開之後同一刻就詢問，不必等下一次。
+    #[test]
+    fn recognised_devices_are_listed_until_the_switch_reads_them() {
+        let known = HashSet::new();
+        let on = Policy {
+            try_unverified: true,
+            phone_link: false,
+        };
+        let mut pmo_reply = vec![0, 0xAA, 0x30, 0, 0, 0, 0, 0, 0x55, 0x25, 1];
+        pmo_reply.resize(33, 0);
+        let mut hecate_reply = vec![0xD0, 0x35, 0xBB, 4, 0, 1, 70, 0];
+        hecate_reply.resize(64, 0);
+        for (hids, name, reply, percent) in [
+            (hecate_g5(), "HECATE G5 Wireless", hecate_reply, 70),
+            (aurora80(33), "PMO Aurora80", pmo_reply, 37),
+        ] {
+            let mut engine = Engine::new();
+            let mut host = Fake::default();
+            let waiting = |why| {
+                let name = name.to_string();
+                vec![Unread { name, why }]
+            };
+            assert_eq!(round(&mut engine, &hids, &mut host).len(), 0);
+            assert_eq!(host.opened.len(), 0, "{name}");
+            assert_eq!(engine.unread(), waiting(Why::NeedsSwitch));
+
+            // 關機：說沒有回應，不再說要開啟開關
+            engine.round(&hids, &known, on, &mut host);
+            assert_eq!(host.opened.len(), 1, "{name}：打開開關就要馬上詢問");
+            assert_eq!(engine.unread(), waiting(Why::Silent));
+
+            // 關閉再打開：同樣馬上詢問，不受先前的等待影響
+            round(&mut engine, &hids, &mut host);
+            assert_eq!(engine.unread(), waiting(Why::NeedsSwitch));
+            host.reply(&reply);
+            let seen = engine.round(&hids, &known, on, &mut host);
+            assert_eq!(host.opened.len(), 2, "{name}");
+            assert_eq!(seen.len(), 1, "{name}");
+            assert_eq!(seen[0].reading.percent, Some(percent), "{name}");
+            assert_eq!(seen[0].name, name);
+            assert_eq!(engine.unread(), []);
+
+            // 拔掉就不再提起
+            engine.round(&[], &known, on, &mut host);
+            assert_eq!(engine.unread(), []);
+        }
+    }
+
+    /// 報告長度或編號和預期不同：說得出原因，複製的清單有足夠的內容可以修正。
+    #[test]
+    fn a_length_we_do_not_expect_is_said_and_can_be_copied() {
+        let on = Policy {
+            try_unverified: true,
+            phone_link: false,
+        };
+        let mut other_id = hecate_g5();
+        other_id[1].output_ids = vec![0xE0];
+        for (hids, wanted) in [
+            (
+                aurora80(64),
+                "MI_01 FF60:0061 輸入 64（ID 00） 輸出 64（ID 00） feature 無",
+            ),
+            (
+                other_id,
+                "MI_03 COL02 FF02:0002 輸入 64（ID D0） 輸出 64（ID E0） feature 無",
+            ),
+        ] {
+            let mut engine = Engine::new();
+            let mut host = Fake::default();
+            engine.round(&hids, &HashSet::new(), on, &mut host);
+            assert_eq!(host.opened.len(), 0);
+            assert_eq!(engine.unread()[0].why, Why::NoPlace);
+            let list = registry::unknown_devices(&hids);
+            assert_eq!(list.len(), 1);
+            let text = list[0].to_string();
+            assert!(text.contains(wanted), "{text}");
+            assert!(text.starts_with(hids[0].product_text.as_deref().expect("名稱")));
+        }
+        // 兩種長度都認得；HECATE 不限長度
+        for hids in [aurora80(33), aurora80(65), hecate_g5()] {
+            assert_eq!(registry::unknown_devices(&hids), []);
+        }
     }
 
     /// 雷柏每 3 秒送出一次：保持開啟，安靜下來就是睡著了。

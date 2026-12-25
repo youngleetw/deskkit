@@ -33,7 +33,8 @@ pub const PERM_POWER_LOCK: &str = "power.lock";
 pub const PERM_SYSTEM_TASK_MANAGER: &str = "system.task_manager";
 /// 權限名稱：把無線裝置電量報告複製到剪貼簿（另需 `clipboard_write = true`）。
 pub const PERM_DEVICES_COPY_REPORT: &str = "devices.copy_report";
-/// 立即重新讀取電池與已連接裝置的電量（`devices/refresh`）。
+/// 立即重新讀取電池與已連接裝置的電量（`devices/refresh`），並開啟這個小工具的設定頁
+/// （`devices/settings`）。
 pub const PERM_DEVICES_REFRESH: &str = "devices.refresh";
 /// 權限名稱：保存便條內容並開啟文字輸入框。
 pub const PERM_NOTES_STORAGE: &str = "notes.storage";
@@ -217,8 +218,8 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     },
     HostActionPermission {
         name: PERM_DEVICES_REFRESH,
-        description_zh: "立即重新讀取電池與已連接裝置的電量",
-        verbs: &["devices/refresh"],
+        description_zh: "立即重新讀取電池與已連接裝置的電量，並在你點擊時開啟這個小工具的設定頁",
+        verbs: &["devices/refresh", "devices/settings"],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -809,6 +810,7 @@ preferred_interval_ms = 1000
             "ai/accounts",
             "devices/copy-report",
             "devices/refresh",
+            "devices/settings",
             "media/play-pause",
             "media/seek?98000&7&243000",
             "audio/set-default?{dev}",
