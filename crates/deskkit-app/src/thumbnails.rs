@@ -402,7 +402,13 @@ impl PreviewThumbnails {
     ) -> Vec<ManagerPreviewThumbnail> {
         let shelf_size = shelf_size.unwrap_or(WidgetSize::Medium4x2);
         let sizes = |id: &str| -> (Vec<WidgetSize>, Option<WidgetSize>) {
-            let of_package = input.widgets.iter().filter(|w| w.manifest.widget.id == id);
+            // 「更多小工具」的縮圖與已安裝的相同畫法
+            let more = input.available.iter().map(|more| &more.entry);
+            let of_package = input
+                .widgets
+                .iter()
+                .chain(more)
+                .filter(|w| w.manifest.widget.id == id);
             let nearest = of_package
                 .clone()
                 .next()

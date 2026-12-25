@@ -1678,7 +1678,7 @@ unsafe fn paint_no_results(
     } else if category.id == ia::SHELF_MORE {
         (
             "官方小工具都已經安裝".to_string(),
-            "移除過的小工具會出現在這裡，可以隨時裝回來。",
+            "解除安裝過的小工具會出現在這裡，可以隨時裝回來。",
         )
     } else if category.id != ia::SHELF_CATEGORY_ALL {
         (
