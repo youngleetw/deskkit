@@ -179,10 +179,11 @@ impl PanelAsset {
                 mark: None,
             };
         }
+        let firm = palette.place.and_then(|place| place.fill);
         if self.tone == PanelTone::Key {
             let border = palette.button_border;
             return PanelLook {
-                fill: Some(palette.button_bg),
+                fill: Some(firm.unwrap_or(palette.button_bg)),
                 line: (border.a > 0.001).then_some((border, 1.0)),
                 mark: None,
             };
@@ -210,7 +211,7 @@ impl PanelAsset {
         let frosted = if luma(ink) > 0.5 { alpha.0 } else { alpha.1 };
         let clear = palette.clear.clamp(0.0, 1.0);
         PanelLook {
-            fill: Some(with(frosted + (alpha.2 - frosted) * clear)),
+            fill: Some(firm.unwrap_or_else(|| with(frosted + (alpha.2 - frosted) * clear))),
             line: (clear > 0.001).then(|| (with(line_alpha * clear), thick)),
             mark: None,
         }

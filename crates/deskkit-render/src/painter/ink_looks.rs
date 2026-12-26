@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
 
+use super::tile_ink::{self, TileInk};
 use super::{CardLook, card_heavier, card_tone};
 use crate::RenderPacket;
 use crate::glass::{self, TextShadow};
@@ -40,6 +41,8 @@ pub(super) struct InkMemory {
     pub card: Option<bool>,
     /// 每一段內容
     inks: Vec<bool>,
+    /// 每一塊磚
+    tiles: Vec<Option<TileInk>>,
     ready: Option<(Key, Arc<BlockLooks>)>,
 }
 
@@ -199,6 +202,12 @@ fn is_cover(p: &DrawPrimitive) -> bool {
         if crate::icons::button_style(icon.as_deref()).1 == crate::icons::ButtonStyle::Cover)
 }
 
+/// 內容的底：色底（`panel:` 圖片）與底板。
+pub(super) fn is_plate(p: &DrawPrimitive) -> bool {
+    is_panel(p)
+        || matches!(&p.kind, PrimitiveKind::Image { asset_id, .. } if asset_id.starts_with("panel:"))
+}
+
 /// 內容的底板（`panel:cover`）。
 fn is_panel(p: &DrawPrimitive) -> bool {
     matches!(&p.kind, PrimitiveKind::Button { icon, .. }
@@ -300,6 +309,9 @@ fn fingerprint(primitives: &[DrawPrimitive]) -> u64 {
         hash = (hash ^ u64::from(v)).wrapping_mul(0x0100_0000_01b3);
     };
     let fills = crate::panel::accent_areas(primitives);
+    for tile in tile_ink::tiles(primitives) {
+        put(u32::try_from(tile.at).unwrap_or(u32::MAX));
+    }
     for p in primitives {
         put(u32::from(on_fill(&fills, p)));
         for v in inked(p).into_iter().chain(edges(p)) {
@@ -350,11 +362,12 @@ pub(super) fn block_looks(
             return Some(Arc::clone(ready));
         }
     }
-    let (looks, inks) = decide(packet, wallpaper, look, primitives, card, held);
+    let (looks, inks, tiles) = decide(packet, wallpaper, look, primitives, card, held);
     let looks = Arc::new(looks);
     *held = InkMemory {
         card: Some(card),
         inks,
+        tiles,
         ready: Some((key, Arc::clone(&looks))),
     };
     Some(looks)
@@ -376,7 +389,7 @@ fn decide(
     primitives: &[DrawPrimitive],
     card: bool,
     held: &InkMemory,
-) -> (BlockLooks, Vec<bool>) {
+) -> (BlockLooks, Vec<bool>, Vec<Option<TileInk>>) {
     let tone = card_tone(packet);
     // 卡片上的範圍（DIP）換算成桌布快取的範圍
     let place = |[left, top, right, bottom]: Box4| {
@@ -428,6 +441,13 @@ fn decide(
     // 圓環與它的說明是同一塊
     let columns = ring_columns(primitives, &drawn, &items, &captions);
     let (of, count) = ink_rows::merge(&items);
+    // 一塊磚裡的內容不和磚外的併成一段
+    let tiles = tile_ink::tiles(primitives);
+    let held_by: Vec<Option<usize>> = items
+        .iter()
+        .map(|(area, _)| tile_ink::holder(&tiles, *area))
+        .collect();
+    let (of, count) = apart_by_tile(of, count, &held_by);
     let columns: Vec<Vec<usize>> = columns
         .iter()
         .map(|column| column.iter().map(|item| of[*item]).collect())
@@ -450,6 +470,7 @@ fn decide(
     let mut weights = vec![0.0_f32; count];
     let mut joins = vec![false; count];
     let mut unders = Vec::with_capacity(items.len());
+    let mut marks = Vec::with_capacity(items.len());
     for (at, ((area, _), segment)) in items.iter().zip(&of).enumerate() {
         let (p, own) = (
             drawn.get(at).map(|&at| &primitives[at]),
@@ -484,7 +505,9 @@ fn decide(
             (Some(a), Some(b)) => Some(a.worse(b)),
             (a, b) => a.or(b),
         };
-        if let Some((p, status)) = p.and_then(|p| Some((p, status_of(p)?))) {
+        let status = p.and_then(|p| Some((p, status_of(p)?)));
+        let mut found = None;
+        if let Some((p, status)) = status {
             let mark = mark(p, *area).map(|area| {
                 glass::under(&look.toned, tone, |see| {
                     visit(area, &mut |cell, size| see(cell, size));
@@ -494,8 +517,10 @@ fn decide(
                 let slot = &mut own.statuses[status];
                 *slot = Some(slot.map_or(seen, |s| s.worse(seen)));
             }
+            found = Some((status, mark));
         }
         unders.push(under);
+        marks.push(found);
         joins[*segment] |= p.is_some_and(reads_with_its_row);
         let bounds = &mut segments[*segment].bounds;
         *bounds = [
@@ -532,6 +557,71 @@ fn decide(
             inks[*at] = *ink;
         }
     }
+    // 磚裡的內容改用同一種字色；下一次仍以各段自己的字色為準
+    let alone = inks.clone();
+    let lacks = |behind: &[Behind], inks: &[bool]| {
+        let white = behind.iter().zip(&weights).zip(inks);
+        white
+            .filter(|((_, weight), dark)| **weight >= 1.0 && !**dark)
+            .filter_map(|((own, _), _)| Some(own.seen?.lacks()))
+            .fold(0.0, f32::max)
+    };
+    // 陰影是整張卡片共用的：磚加濃之後，磚外的字仍維持原本的陰影
+    let lacks_alone = lacks(&behind, &alone);
+    let mut tile_inks: Vec<Option<TileInk>> = Vec::with_capacity(tiles.len());
+    let mut tile_fills: Vec<Option<ColorRgba>> = Vec::with_capacity(tiles.len());
+    for tile in 0..tiles.len() {
+        let inside: Vec<usize> = (0..items.len())
+            .filter(|item| held_by[*item] == Some(tile))
+            .collect();
+        let parts: Vec<tile_ink::Part<'_>> = inside
+            .iter()
+            .map(|&item| tile_ink::Part {
+                under: &unders[item],
+                alone: alone[of[item]],
+                text: drawn
+                    .get(item)
+                    .is_none_or(|at| weight_of(&primitives[*at]) >= 1.0),
+            })
+            .collect();
+        let before = held.tiles.get(tile).copied().flatten();
+        let before = before.filter(|_| held.card == Some(card) && held.tiles.len() == tiles.len());
+        let ink = tile_ink::choose(&parts, before, card, look.average);
+        let fill = ink.and_then(|ink| glass::tile_fill(ink.dark, ink.step, look.average));
+        tile_inks.push(ink);
+        tile_fills.push(fill);
+        let Some(ink) = ink else { continue };
+        for &item in &inside {
+            inks[of[item]] = ink.dark;
+            if let Some(fill) = fill {
+                unders[item] = unders[item].filled(fill);
+                behind[of[item]].seen = None;
+                behind[of[item]].statuses = [None; 3];
+            }
+        }
+        // 底加濃了：其餘的顏色與濃度依新的底決定
+        let Some(fill) = fill else { continue };
+        let mut lit = Vec::new();
+        for &item in &inside {
+            let own = &mut behind[of[item]];
+            if !lit.contains(&of[item]) {
+                lit.push(of[item]);
+                own.local = own.local.map(|local| glass::over(local, fill));
+            }
+            own.seen = match (own.seen, unders[item].seen()) {
+                (Some(a), Some(b)) => Some(a.worse(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some((status, mark)) = &marks[item] {
+                let mark = mark.as_ref().map(|mark| mark.filled(fill));
+                let mark = mark.as_ref().unwrap_or(&unders[item]);
+                if let Some(seen) = unders[item].status_seen(*status, mark) {
+                    let slot = &mut own.statuses[*status];
+                    *slot = Some(slot.map_or(seen, |s| s.worse(seen)));
+                }
+            }
+        }
+    }
     // 同一片的字一樣濃
     let patches = ink_rows::patches(&segments, &walls, &inks);
     let mut firm = vec![0.0_f32; count];
@@ -552,12 +642,7 @@ fn decide(
     }
 
     // 白字也有一小塊看不清楚：陰影貼近字緣的那一層加深一點。深墨字的托光不加強，白邊一濃就成了光暈
-    let lacks = behind
-        .iter()
-        .enumerate()
-        .filter(|(at, _)| weights[*at] >= 1.0 && !inks[*at])
-        .filter_map(|(_, own)| Some(own.seen?.lacks()))
-        .fold(0.0, f32::max);
+    let lacks = lacks_alone.max(lacks(&behind, &inks));
     let mut shadows = [None, None];
     let mut looks: Vec<(ThemePalette, bool)> = behind
         .iter()
@@ -644,6 +729,21 @@ fn decide(
             }
         }
     }
+    // 磚的底與上面的內容用同一套配色
+    for (index, (tile, fill)) in tiles.iter().zip(&tile_fills).enumerate() {
+        let first = held_by.iter().position(|by| *by == Some(index));
+        if let Some(first) = first {
+            by_primitive[tile.at] = of[first];
+            if fill.is_some() {
+                let (mut palette, dark) = looks[of[first]];
+                if let Some(place) = &mut palette.place {
+                    place.fill = *fill;
+                }
+                by_primitive[tile.at] = looks.len();
+                looks.push((palette, dark));
+            }
+        }
+    }
     if !fills.is_empty() {
         let fill = look.toned.accent_fill();
         for (slot, p) in by_primitive.iter_mut().zip(primitives) {
@@ -659,7 +759,27 @@ fn decide(
         captions,
         shadows,
     };
-    (looks, inks)
+    (looks, alone, tile_inks)
+}
+
+/// 把跨過磚邊的一段拆開；沒有磚時原樣傳回。
+fn apart_by_tile(of: Vec<usize>, count: usize, held_by: &[Option<usize>]) -> (Vec<usize>, usize) {
+    if held_by.iter().all(Option::is_none) {
+        return (of, count);
+    }
+    let mut found: Vec<(usize, Option<usize>)> = Vec::with_capacity(count);
+    let apart = of
+        .iter()
+        .zip(held_by)
+        .map(|(segment, tile)| {
+            let key = (*segment, *tile);
+            found.iter().position(|k| *k == key).unwrap_or_else(|| {
+                found.push(key);
+                found.len() - 1
+            })
+        })
+        .collect();
+    (apart, found.len())
 }
 
 /// 主要文字的顏色，不透明；整張卡片淡化時仍照比例淡化。
@@ -926,6 +1046,7 @@ mod tests {
             accent: palette.accent,
             raised: 2,
             thin: true,
+            fill: None,
         });
         assert_eq!(quiet_type(&palette, "六", 500, false), (400, false));
         assert_eq!(quiet_type(&palette, "09:00", 500, false), (400, true));
@@ -982,6 +1103,131 @@ mod tests {
             }
             let behind = crate::theme::relative_luminance(first.accent);
             assert!(crate::theme::contrast_of(1.0, behind) >= 4.5);
+        }
+    }
+
+    /// 左半邊上深下淺（交界在 y = 52）、右半邊整片深色的桌布。
+    fn split_wallpaper(gpu: &SharedGpuDevice) -> WallpaperBlurCache {
+        let dir = std::env::temp_dir().join(format!("deskkit-tile-ink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        // 24 位元 BMP：由下往上
+        let (width, height) = (240_u32, 120_u32);
+        let mut file = b"BM".to_vec();
+        for v in [
+            54 + width * 3 * height,
+            0,
+            54,
+            40,
+            width,
+            height,
+            0x18_0001,
+            0,
+        ] {
+            file.extend(v.to_le_bytes());
+        }
+        file.extend([0_u8; 20]);
+        for y in (0..height).rev() {
+            for x in 0..width {
+                let light = y >= 52 && x < 110;
+                file.extend([if light { 235_u8 } else { 28 }; 3]);
+            }
+        }
+        let path = dir.join("split.bmp");
+        std::fs::write(&path, file).expect("picture");
+        let wallpaper =
+            WallpaperBlurCache::build_from_file(gpu, path, width, height, 1.0).expect("wallpaper");
+        let _ = std::fs::remove_dir_all(dir);
+        wallpaper
+    }
+
+    /// 關著的磚：底、圖示、名稱與狀態。
+    fn outlined_tile(x: f32, base: PrimitiveKind) -> [DrawPrimitive; 4] {
+        let at = |[left, top, width, height]: Box4, kind: PrimitiveKind| DrawPrimitive {
+            x: x + left,
+            y: top,
+            width,
+            height,
+            kind,
+        };
+        let text = |color: SemanticColor| PrimitiveKind::Text {
+            content: "關閉".to_owned(),
+            size: 12.0,
+            weight: 500,
+            color,
+            tabular_nums: false,
+            ellipsis: false,
+        };
+        [
+            at([0.0, 10.0, 80.0, 80.0], base),
+            at(
+                [8.0, 16.0, 18.0, 18.0],
+                PrimitiveKind::Image {
+                    asset_id: "icon:wifi:secondary:plain@18".to_owned(),
+                    corner_radius: 0.0,
+                },
+            ),
+            at([8.0, 38.0, 50.0, 12.0], text(SemanticColor::Primary)),
+            at([8.0, 64.0, 50.0, 12.0], text(SemanticColor::Secondary)),
+        ]
+    }
+
+    /// 關著的磚跨過桌布的明暗交界：圖示、名稱與狀態同一種字色，每一項都看得清楚，
+    /// 看不清楚時只把那塊磚的底加濃；磚外的內容不受影響。
+    #[test]
+    fn everything_on_an_outlined_tile_shares_one_ink() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let wallpaper = split_wallpaper(&gpu);
+        let key = || PrimitiveKind::Image {
+            asset_id: "panel:key".to_owned(),
+            corner_radius: 10.0,
+        };
+        let cover = |icon: &str| PrimitiveKind::Button {
+            action_id: "a".to_owned(),
+            label: String::new(),
+            size_hint: None,
+            icon: Some(icon.to_owned()),
+        };
+        let empty = UiNode::text("", 12.0, false);
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            for base in [key(), cover("panel:cover"), cover("panel_off:cover")] {
+                let primitives: Vec<_> = outlined_tile(10.0, base.clone())
+                    .into_iter()
+                    .chain(outlined_tile(130.0, base))
+                    .collect();
+                let mut packet = RenderPacket::from_tree(240.0, 120.0, 1.0, theme, (0, 0), &empty);
+                packet.tone.glass_pct = 0;
+                let look = super::super::card_palette(&packet, Some(&wallpaper), None);
+                let mut held = InkMemory::default();
+                let looks = block_looks(&packet, Some(&wallpaper), &look, &primitives, &mut held)
+                    .expect("clear");
+                let (base, dark) = looks.palette(0).expect("tile");
+                let stronger = base
+                    .place
+                    .and_then(|place| place.fill)
+                    .expect("stronger fill");
+                assert!(stronger.a < 0.5);
+                for at in 1..4 {
+                    let (own, ink) = looks.palette(at).expect("palette");
+                    assert_eq!(ink, dark, "{theme:?} {at}");
+                    let behind = if at == 3 { 235.0 } else { 28.0 } / 255.0;
+                    let behind = glass::over(ColorRgba::new(behind, behind, behind, 1.0), stronger);
+                    let ink = if at == 2 {
+                        own.text_primary
+                    } else {
+                        own.text_secondary
+                    };
+                    let shown = crate::theme::mix_rgb(behind, ink, ink.a);
+                    let contrast = crate::theme::wcag_contrast_ratio(shown, behind);
+                    assert!(contrast >= 3.0, "{theme:?} {at} {contrast}");
+                }
+                // 後方整片同色的磚：白字，底維持平常的淡色
+                for at in 4..8 {
+                    let (own, dark) = looks.palette(at).expect("palette");
+                    assert!(!dark && own.place.is_none_or(|place| place.fill.is_none()));
+                }
+                let again = block_looks(&packet, Some(&wallpaper), &look, &primitives, &mut held);
+                assert!(Arc::ptr_eq(&looks, &again.expect("clear")));
+            }
         }
     }
 

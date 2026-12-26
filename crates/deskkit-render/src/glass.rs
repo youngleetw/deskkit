@@ -152,6 +152,19 @@ const ON_LIGHT: Tokens = Tokens {
     button_border: 0.14,
 };
 
+/// 只有細線的磚把底加濃的幾階不透明度：深墨字墊的白色、白字墊的桌布深色。
+const TILE_FILL: [[f32; 2]; 6] = [
+    [0.14, 0.12],
+    [0.20, 0.17],
+    [0.26, 0.22],
+    [0.32, 0.27],
+    [0.38, 0.33],
+    [0.45, 0.40],
+];
+/// [`tile_fill`] 最濃的一階。
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) const TILE_STEPS: u8 = TILE_FILL.len() as u8;
+
 /// 主要文字最淡時的不透明度。
 pub(crate) const PRIMARY_LEAST: f32 = ON_LIGHT.text_primary.0;
 
@@ -271,6 +284,35 @@ fn legible(color: ColorRgba, ink: ColorRgba, under: ColorRgba) -> ColorRgba {
     first(0.0, most, MIN_COLOUR_CONTRAST)
         .or_else(|| first(most, MAX_TOWARD_DARK, LEAST_COLOUR_CONTRAST))
         .unwrap_or_else(|| at(MAX_TOWARD_DARK))
+}
+
+/// 磚的底加濃到第 `step` 階的顏色；`0` 為不加濃。
+pub(crate) fn tile_fill(dark_ink: bool, step: u8, average: Option<ColorRgba>) -> Option<ColorRgba> {
+    let [light, shade] = *TILE_FILL.get(usize::from(step.checked_sub(1)?))?;
+    Some(if dark_ink {
+        with_alpha(WHITE, light)
+    } else {
+        with_alpha(shade_of(average.unwrap_or(UNKNOWN)), shade)
+    })
+}
+
+/// 這種字色看起來比對比公式算的清楚多少倍（見 [`LIGHT_LOOKS`]）。
+pub(crate) const fn looks(dark_ink: bool) -> f32 {
+    if dark_ink { 1.0 } else { LIGHT_LOOKS }
+}
+
+/// 這種字色最難讀的一小塊至少要有的對比。
+pub(crate) const fn least_readable(dark_ink: bool) -> f32 {
+    if dark_ink {
+        LEAST_TEXT_CONTRAST
+    } else {
+        LEAST_TEXT_CONTRAST / LIGHT_PART
+    }
+}
+
+/// `under` 上面再疊一層 `fill`。
+pub(crate) fn over(under: ColorRgba, fill: ColorRgba) -> ColorRgba {
+    mix_rgb(under, fill, fill.a)
 }
 
 /// 卡片底色在這種濃度下的不透明度。
@@ -499,6 +541,28 @@ impl Under {
             worst: [firm[0].worst, firm[1].worst],
             lost: [firm[0].lost, firm[1].lost],
             area: self.area,
+        })
+    }
+
+    /// 上面再疊一層底色。
+    pub(crate) fn filled(&self, fill: ColorRgba) -> Self {
+        let table = &*LINEAR;
+        let cells = self.cells.iter().map(|(under, _, area)| {
+            let under = over(*under, fill);
+            (under, light_of(table, under), *area)
+        });
+        Self {
+            cells: cells.collect(),
+            area: self.area,
+        }
+    }
+
+    /// 一種字色加到最濃時的整體對比與最難讀的一小塊；後方沒有桌布時為 `None`。
+    pub(crate) fn reads(&self, dark_ink: bool) -> Option<[f32; 2]> {
+        let tokens = if dark_ink { &ON_LIGHT } else { &ON_DARK };
+        (self.area > 0.0).then(|| {
+            let found = self.contrast(with_alpha(tokens.ink, tokens.text_primary.1), 1.0);
+            [found.overall, found.worst]
         })
     }
 

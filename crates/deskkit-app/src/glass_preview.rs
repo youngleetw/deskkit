@@ -298,14 +298,16 @@ struct Shot {
 }
 
 /// 輸出資料夾裡的 `cards.txt`：改為只畫這些卡片，每行 `套件|欄x列|x|y|鍵=值,鍵=值`（值裡的 `|` 與 `,` 寫成 `¦` 與 `；`）；第一行可以是
-/// `glass|透明度,透明度`。沒有這個檔案時畫 [`CARDS`] 的全部透明度。
-fn listed(dir: &Path) -> Option<(Vec<Shot>, Vec<u8>)> {
+/// `glass|透明度,透明度`，有一行 `measure` 時也輸出量對比用的資料。沒有這個檔案時畫 [`CARDS`] 的全部透明度。
+fn listed(dir: &Path) -> Option<(Vec<Shot>, Vec<u8>, bool)> {
     let text = fs::read_to_string(dir.join("cards.txt")).ok()?;
     let mut levels = vec![0, 100];
     let mut shots = Vec::new();
+    let mut measure = false;
     for line in text.lines() {
         let fields: Vec<&str> = line.trim().split('|').collect();
         match fields[..] {
+            ["measure"] => measure = true,
             ["glass", list] => {
                 levels = list.split(',').filter_map(|v| v.parse().ok()).collect();
             }
@@ -328,7 +330,7 @@ fn listed(dir: &Path) -> Option<(Vec<Shot>, Vec<u8>)> {
             _ => {}
         }
     }
-    Some((shots, levels))
+    Some((shots, levels, measure))
 }
 
 fn shot((id, config, size, at): &Placed) -> Shot {
@@ -371,17 +373,21 @@ pub fn run(
     let mut index = String::new();
     let faces = opts.bench_scenario.as_deref() == Some("faces");
     let listed = listed(dir);
-    // 自訂清單只要畫面：不量對比，也不畫染色主題
-    let only_pictures = listed.is_some();
-    let (shots, levels) = listed.unwrap_or_else(|| {
-        if faces {
-            (face_cards().iter().map(shot).collect(), vec![0, 80])
-        } else {
-            let levels = vec![0, 7, 13, 20, 40, 60, 70, 80, 100];
-            (CARDS.iter().map(shot).collect(), levels)
-        }
-    });
-    let faces = faces && !only_pictures;
+    // 自訂清單只要畫面：不量對比（除非有寫 `measure`），也不畫染色主題
+    let custom = listed.is_some();
+    let only_pictures = listed.as_ref().is_some_and(|(_, _, measure)| !measure);
+    let (shots, levels) = listed.map_or_else(
+        || {
+            if faces {
+                (face_cards().iter().map(shot).collect(), vec![0, 80])
+            } else {
+                let levels = vec![0, 7, 13, 20, 40, 60, 70, 80, 100];
+                (CARDS.iter().map(shot).collect(), levels)
+            }
+        },
+        |(shots, levels, _)| (shots, levels),
+    );
+    let faces = faces && !custom;
     for (n, shot) in shots.iter().enumerate() {
         let Shot {
             id,
@@ -435,7 +441,7 @@ pub fn run(
         });
         let (width_dip, height_dip) = size.dip_dimensions();
         for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
-            if only_pictures && theme == ThemeMode::Tinted {
+            if custom && theme == ThemeMode::Tinted {
                 continue;
             }
             let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
