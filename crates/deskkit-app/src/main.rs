@@ -77,9 +77,7 @@ mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
 mod store_desk;
-// 社群小工具從清單到刪除的整條路，要在本機編譯，正式版（無 JIT）交給 `wgt.exe`
 #[cfg(test)]
-#[cfg(feature = "jit")]
 mod store_e2e_tests;
 mod store_host;
 mod store_previews;
@@ -91,6 +89,7 @@ mod tray_commands;
 mod updater;
 mod virtual_desktops;
 mod wake_plan;
+mod wgt_install;
 mod widget_menu_host;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -969,10 +968,35 @@ struct InstallJob {
     expected: ExpectedSourceDigests,
     /// `.dkwidget` 解開的暫存資料夾（`FP-33`）：工作結束或取消時隨之刪除
     staging: Option<package_file::StagedPackage>,
+    compiler: LocalCompiler,
+}
+
+/// 由誰在這台電腦上編譯。
+enum LocalCompiler {
+    /// 本程序的編譯器（開發版）
     #[cfg(feature = "jit")]
-    precompiler: deskkit_runtime::ComponentPrecompiler,
-    #[cfg(not(feature = "jit"))]
-    wgt_exe: PathBuf,
+    InProcess(deskkit_runtime::ComponentPrecompiler),
+    /// 同目錄的 `wgt.exe`（正式版）
+    #[cfg_attr(feature = "jit", allow(dead_code))]
+    Wgt(wgt_install::WgtTool),
+}
+
+impl LocalCompiler {
+    // 開發版一定有編譯器；正式版可能找不到 `wgt.exe`
+    #[cfg_attr(feature = "jit", allow(clippy::unnecessary_wraps))]
+    fn find(wasm_host: &WasmComponentHost) -> Result<Self> {
+        #[cfg(test)]
+        if let Some(tool) = wgt_install::for_tests::tool() {
+            return Ok(Self::Wgt(tool.present()?));
+        }
+        #[cfg(feature = "jit")]
+        return Ok(Self::InProcess(wasm_host.precompiler()));
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = wasm_host;
+            Ok(Self::Wgt(wgt_install::WgtTool::beside_app()?))
+        }
+    }
 }
 
 /// 安裝完成的小工具。
@@ -988,7 +1012,6 @@ struct InstalledWidget {
 type InstallOutcome = Result<InstalledWidget, String>;
 
 /// 正式版（無 JIT）交給 `wgt.exe install` 時的參數；同意當下的雜湊一併傳入，由 `wgt` 在安裝前比對。
-#[cfg_attr(feature = "jit", allow(dead_code))]
 fn wgt_install_args(
     pkg_dir: &Path,
     user_packages_dir: &Path,
@@ -1019,64 +1042,42 @@ fn wgt_install_args(
 /// 含 JIT 的建置以本程序的編譯器處理；正式版（無 JIT）交給同目錄的 `wgt.exe`，由它在本機編譯並寫入
 /// 信任紀錄。兩者都不使用來源資料夾內的 `.cwasm`，並且都在安裝前比對使用者同意時看到的雜湊。
 fn run_install_job(job: InstallJob) -> Result<String, String> {
-    #[cfg(feature = "jit")]
-    {
-        let precompiler = job.precompiler;
-        let outcome = install_or_upgrade_package(
-            &job.pkg_dir,
-            &job.user_packages_dir,
-            &job.trust_path,
-            false,
-            &job.expected,
-            &|wasm: &[u8]| precompiler.precompile(wasm).map_err(|e| e.to_string()),
-        )
-        .map_err(|e| {
-            tracing::warn!(error = %e, "獨立小工具套件安裝/升級失敗");
-            deskkit_common::user_messages::package_error_zh(&e)
-        })?;
-        tracing::info!(
-            id = %outcome.widget_id,
-            reviewed_id = %job.widget_id,
-            version = %outcome.new_version,
-            prev = ?outcome.previous_version,
-            sha256 = %outcome.cwasm_sha256,
-            "獨立小工具套件已在本機預編譯並安裝/升級"
-        );
-        Ok(outcome.widget_id)
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // 不為子行程建立主控台視窗
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = std::process::Command::new(&job.wgt_exe)
-            .args(wgt_install_args(
+    match job.compiler {
+        #[cfg(feature = "jit")]
+        LocalCompiler::InProcess(precompiler) => {
+            let outcome = install_or_upgrade_package(
+                &job.pkg_dir,
+                &job.user_packages_dir,
+                &job.trust_path,
+                false,
+                &job.expected,
+                &|wasm: &[u8]| precompiler.precompile(wasm).map_err(|e| e.to_string()),
+            )
+            .map_err(|e| {
+                tracing::warn!(error = %e, "獨立小工具套件安裝/升級失敗");
+                deskkit_common::user_messages::package_error_zh(&e)
+            })?;
+            tracing::info!(
+                id = %outcome.widget_id,
+                reviewed_id = %job.widget_id,
+                version = %outcome.new_version,
+                prev = ?outcome.previous_version,
+                sha256 = %outcome.cwasm_sha256,
+                "獨立小工具套件已在本機預編譯並安裝/升級"
+            );
+            Ok(outcome.widget_id)
+        }
+        LocalCompiler::Wgt(tool) => {
+            let args = wgt_install_args(
                 &job.pkg_dir,
                 &job.user_packages_dir,
                 &job.trust_path,
                 &job.expected,
-            ))
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| {
-                tracing::warn!(exe = %job.wgt_exe.display(), error = %e, "無法啟動 wgt.exe");
-                "找不到或無法執行安裝工具 wgt.exe。請重新安裝 DeskKit 後再試一次。".to_string()
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!(stderr = %stderr.trim(), "wgt install 失敗");
-            return Err(
-                deskkit_common::user_messages::find_user_message(&stderr).map_or_else(
-                    || {
-                        "安裝工具回報失敗，未變更任何小工具。請到「系統」開啟日誌資料夾查看細節。"
-                            .to_string()
-                    },
-                    str::to_string,
-                ),
             );
+            tool.install(&args, &job.user_packages_dir)?;
+            tracing::info!(id = %job.widget_id, "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
+            Ok(job.widget_id)
         }
-        tracing::info!(id = %job.widget_id, "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
-        Ok(job.widget_id)
     }
 }
 
@@ -1089,16 +1090,7 @@ fn prepare_install_job(
 ) -> Result<InstallJob> {
     check_installable(candidate)?;
     let expected = ExpectedSourceDigests::of_source(candidate)?;
-    #[cfg(not(feature = "jit"))]
-    let wgt_exe = env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("wgt.exe")))
-        .filter(|path| path.is_file())
-        .context("找不到與主程式同目錄的 wgt.exe，無法在本機預編譯小工具套件")?;
-    #[cfg(feature = "jit")]
-    let precompiler = wasm_host.precompiler();
-    #[cfg(not(feature = "jit"))]
-    let _ = wasm_host;
+    let compiler = LocalCompiler::find(wasm_host)?;
     Ok(InstallJob {
         widget_id: candidate.id().to_string(),
         pkg_dir: candidate.package_dir.clone(),
@@ -1106,15 +1098,15 @@ fn prepare_install_job(
         trust_path: local_trust_path(opts),
         expected,
         staging: None,
-        #[cfg(feature = "jit")]
-        precompiler,
-        #[cfg(not(feature = "jit"))]
-        wgt_exe,
+        compiler,
     })
 }
 
 /// 安裝失敗時給使用者看的中文說明（英文細節只寫入日誌）。
 fn install_error_zh(err: &anyhow::Error) -> String {
+    if err.is::<wgt_install::WgtMissing>() {
+        return deskkit_common::ui_copy::WGT_MISSING.to_string();
+    }
     deskkit_common::user_messages::user_message_for_chain(err.chain()).unwrap_or_else(|| {
         "無法安裝這個小工具。請確認資料夾內有 manifest.toml 與 widget.wasm，或到「系統」開啟日誌資料夾查看細節。"
             .to_string()
