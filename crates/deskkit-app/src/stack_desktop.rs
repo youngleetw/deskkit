@@ -619,7 +619,7 @@ pub(super) fn deliver_to_parked(widgets: &mut [ActiveWidget], update: &LiveUpdat
     for p in widgets
         .iter_mut()
         .flat_map(|w| w.stack.parked.iter_mut())
-        .filter(|p| p.instance_key == update.widget_id)
+        .filter(|p| update.reaches(p.pkg.id(), &p.instance_key))
     {
         p.config_values
             .insert(update.key.clone(), update.value.clone());

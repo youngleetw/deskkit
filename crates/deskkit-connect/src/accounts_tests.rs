@@ -565,3 +565,22 @@ fn official_programs_run_only_after_the_user_chooses_them() {
     assert_eq!(state(account, package, &dir), AccountState::NotLinked);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// AI 用量送給桌面上每一張 AI 卡片；更新按鈕的結果與其他小工具的資料只給要求的那一張。
+#[test]
+fn usage_reaches_every_ai_card_and_nothing_else_is_shared() {
+    const AI: &str = crate::ai_login::WIDGET_ID;
+    let update = |key: &str| crate::LiveUpdate {
+        widget_id: AI.to_string(),
+        key: key.to_string(),
+        value: String::new(),
+    };
+    let usage = update("ai_live_state");
+    assert!(usage.reaches(AI, AI));
+    assert!(usage.reaches(AI, "com.deskkit.ai-usage#2"));
+    assert!(!usage.reaches("com.deskkit.time", "com.deskkit.time"));
+    let told = update(deskkit_common::refresh::RESULT_KEY);
+    assert!(told.reaches(AI, AI));
+    assert!(!told.reaches(AI, "com.deskkit.ai-usage#2"));
+    assert!(!update("stocks_live_state").reaches("com.deskkit.stocks", "com.deskkit.stocks#2"));
+}

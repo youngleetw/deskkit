@@ -6524,7 +6524,10 @@ fn step_desktop_widgets_frame(
     while let Ok(update) = weather_rx.try_recv() {
         // 堆疊中暫存的成員也收到（換回來時直接是最新資料，不必重新連網）
         let _ = deliver_to_parked(widgets, &update);
-        for w in widgets.iter_mut().filter(|w| w.id() == update.widget_id) {
+        for w in widgets
+            .iter_mut()
+            .filter(|w| update.reaches(w.pkg.id(), w.id()))
+        {
             w.config_values
                 .insert(update.key.clone(), update.value.clone());
             let kv = serialize_config_kv(&w.config_values);

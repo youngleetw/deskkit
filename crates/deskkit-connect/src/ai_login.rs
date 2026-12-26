@@ -63,7 +63,7 @@ mod ai;
 /// 小工具識別鍵。
 pub(crate) const WIDGET_ID: &str = "com.deskkit.ai-usage";
 /// 推送給小工具的即時狀態鍵。
-const LIVE_KEY: &str = "ai_live_state";
+pub(crate) const LIVE_KEY: &str = "ai_live_state";
 /// 同步快取檔（與即時推送同一份內容）。
 const CACHE_FILE: &str = "ai-usage.json";
 /// AI 用量自己在資料資料夾最上層的檔案：解除安裝時刪除。新增這類檔案時要加在這裡；官方程式
@@ -2028,11 +2028,14 @@ pub(crate) fn handle(
     let fetching = matches!(job, Job::Fetch(_));
     let Some(guard) = BusyGuard::acquire() else {
         if fetching {
+            publish(tx, ctx.instance_key, ctx.data_dir, "ok");
             report_refresh(tx, ctx.instance_key, Outcome::Busy);
         }
         return Handled::Busy;
     };
     if fetching && !fetch_allowed_now() {
+        // 剛加到桌面的卡片還沒有資料：不再連線，但要給它已經讀到的用量
+        publish(tx, ctx.instance_key, ctx.data_dir, "ok");
         report_refresh(tx, ctx.instance_key, Outcome::TooSoon);
         return Handled::Skipped;
     }
@@ -3525,6 +3528,9 @@ mod tests {
         assert_eq!(super::handle(path, &ctx, &tx, true), Handled::Busy);
         assert_eq!(super::handle("ai/fetch", &ctx, &tx, false), Handled::Busy);
         // 按了「立即更新」的小工具知道這次沒有連線
+        let known = rx.try_recv().unwrap();
+        assert_eq!(known.key, LIVE_KEY, "仍然給它已經讀到的用量");
+        assert!(known.value.starts_with("v2|ok|"));
         let told = rx.try_recv().unwrap();
         assert_eq!(told.key, deskkit_common::refresh::RESULT_KEY);
         assert_eq!(Outcome::from_wire(&told.value), Some(Outcome::Busy));
@@ -3538,6 +3544,20 @@ mod tests {
         record(&dir, "openrouter", &FetchOutcome::Ok(late.unwrap()));
         assert_eq!(LastFetch::of("openrouter", &dir).status, "signed_out");
         drop(busy);
+
+        // 接著加到桌面的第二張卡片：一分鐘內不再抓取，但立刻拿到已經讀到的用量
+        while rx.try_recv().is_ok() {}
+        let second = ActionContext {
+            instance_key: "com.deskkit.ai-usage#2",
+            ..ctx
+        };
+        assert!(handle("ai/fetch", &second, &tx));
+        let known = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            (known.widget_id.as_str(), known.key.as_str()),
+            ("com.deskkit.ai-usage#2", LIVE_KEY)
+        );
+        assert!(known.value.contains("|codex;signed_out;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
