@@ -198,8 +198,16 @@ pub fn copy_unknown() -> Option<usize> {
             let _ = sender.send(deskkit_telemetry::read_unknown_devices());
         })
         .ok()?;
-    let list = receiver.recv_timeout(LIST_WAIT).ok()?;
+    let (list, found) = receiver.recv_timeout(LIST_WAIT).ok()?;
     let mut text = unknown_text(&list);
+    let version = env!("CARGO_PKG_VERSION");
+    text.push_str("\n這台電腦上偵測到的同廠牌裝置（DeskKit ");
+    text.push_str(version);
+    text.push_str("）：");
+    for line in &found {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
     text.push_str(&unread_text(&deskkit_telemetry::wireless_notes()));
     deskkit_desktop::write_clipboard_text(&text).then_some(list.len())
 }
