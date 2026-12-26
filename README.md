@@ -21,7 +21,9 @@
 
 <div align="center">
 
-<sub>這一頁的圖片都是 DeskKit 自己畫出來的卡片與視窗，排在示意的背景上；內容是示意資料。</sub>
+[![DeskKit 介紹影片](./docs/images/intro.webp)](https://github.com/youngleetw/deskkit/releases/download/v0.11.0/deskkit-0.11.0-intro.mp4)
+
+<sub>點圖片看完整影片（MP4，無聲）。這一頁的圖片都是 DeskKit 自己畫出來的卡片與視窗，排在示意的背景上；內容是示意資料。</sub>
 
 </div>
 
