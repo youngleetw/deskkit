@@ -23,10 +23,10 @@ use serde_json::Value;
 use super::{
     CALLBACK_TIMEOUT, CallbackOutcome, FIVE_HOURS, FetchOutcome, LOGIN_CANCEL, LOGIN_CANCELLED,
     LOGIN_DENIED, LOGIN_NOT_SAVED, LOGIN_TIMED_OUT, MAX_GROUP_CHARS, ONE_MONTH, ONE_WEEK, Quota,
-    REFUSED, TOKEN_MARGIN_SECS, USAGE_MAX_BODY_BYTES, UsageSnapshot, Window, base64url_decode,
-    bind_loopback, clean_label, code_challenge_s256, days_from_civil, delete_credential,
-    form_encode, now_unix, parse_hms, parse_iso8601_unix, percent, random_base64url,
-    wait_for_sign_in,
+    REFUSED, TOKEN_MARGIN_SECS, USAGE_MAX_BODY_BYTES, Unit, UsageSnapshot, Window,
+    base64url_decode, bind_loopback, clean_label, code_challenge_s256, days_from_civil,
+    delete_credential, form_encode, now_unix, parse_hms, parse_iso8601_unix, percent,
+    random_base64url, wait_for_sign_in,
 };
 use crate::http::{self, HttpRequest};
 use crate::secret_store::{Claim, CommitError, Missing};
@@ -37,6 +37,8 @@ pub(super) mod codex;
 mod codex_talk;
 pub(super) mod diagnostics;
 mod huggingface;
+pub(super) mod key_check;
+pub(super) mod keys;
 mod kilo;
 mod kimi;
 pub(super) mod local;
@@ -44,12 +46,13 @@ mod minimax;
 mod mistral;
 mod opencode;
 pub(super) mod openrouter;
+mod parallel;
 mod poe;
 mod programs;
 mod reports;
 
 /// 使用 [`Session`] 的連結；是否開放由 [`deskkit_common::ai_providers`] 的 `offered` 決定。
-const CONNECTORS: [&dyn Connector; 7] = [
+const CONNECTORS: [&dyn Connector; 8] = [
     &kimi::Kimi,
     &opencode::OpenCode,
     &mistral::Mistral,
@@ -57,18 +60,28 @@ const CONNECTORS: [&dyn Connector; 7] = [
     &huggingface::HuggingFace,
     &kilo::Kilo,
     &poe::Poe,
+    &parallel::Parallel,
 ];
+
+/// 全部的連結：各自一個檔案的服務，加上 [`keys`] 表中以金鑰讀取的服務。
+fn connectors() -> impl Iterator<Item = &'static dyn Connector> {
+    let keyed = keys::SERVICES.iter().map(|s| s as &dyn Connector);
+    CONNECTORS.into_iter().chain(keyed)
+}
+
+/// 以使用者貼上的金鑰連結的服務。
+pub(super) fn takes_key(id: &str) -> bool {
+    keys::find(id).is_some()
+}
 
 /// 以識別碼找連結。
 pub(super) fn find(id: &str) -> Option<&'static dyn Connector> {
-    CONNECTORS.into_iter().find(|c| c.id() == id)
+    connectors().find(|c| c.id() == id)
 }
 
 /// 登出的對象：一個識別碼，或 `all`。
 pub(super) fn matching(target: &str) -> impl Iterator<Item = &'static dyn Connector> {
-    CONNECTORS
-        .into_iter()
-        .filter(move |c| target == "all" || c.id() == target)
+    connectors().filter(move |c| target == "all" || c.id() == target)
 }
 
 /// 一次登入取得的內容（DPAPI 加密後保存）。刻意不實作 `Debug`，避免權杖進入記錄。
@@ -91,6 +104,9 @@ pub(super) struct Session {
     /// 登入時註冊的用戶端識別碼；使用固定識別碼的服務為空字串
     #[serde(default)]
     client_id: String,
+    /// 服務拒絕了這把金鑰：不再送出，直到使用者更換
+    #[serde(default)]
+    stopped: bool,
 }
 
 /// 連線失敗的種類。
@@ -100,6 +116,8 @@ pub(super) enum Fault {
     Expired,
     /// 請求期間使用者登出，或換成了另一次登入
     Gone,
+    /// 服務不接受使用者的 API 金鑰：停止更新，保留金鑰等使用者更換
+    KeyRefused,
     /// 服務拒絕這項要求（403）：權杖可能仍然有效
     Refused,
     /// 暫時不要再試；文字不含回應內容，`wait` 是服務要求的等待時間
@@ -127,6 +145,7 @@ impl Fault {
             Self::Expired => "登入已失效".to_string(),
             Self::Gone => "登入途中已登出，請重新登入".to_string(),
             Self::Refused => REFUSED.to_string(),
+            Self::KeyRefused => "服務不接受這個金鑰".to_string(),
             Self::Failed(text) | Self::Later { text, .. } | Self::Lost(text) => text,
         }
     }
@@ -662,16 +681,13 @@ fn time_of(value: Option<&Value>) -> Option<u64> {
 
 /// 只有餘額、沒有上限的用量；負數與不合理的數量視為沒有資料。
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn balance(amount: Option<f64>, dollars: bool) -> Result<UsageSnapshot, Fault> {
+fn balance(amount: Option<f64>, unit: Unit) -> Result<UsageSnapshot, Fault> {
     let hundredths = amount
         .filter(|a| (0.0..1e9).contains(a))
         // 無條件捨去到分；先補上浮點誤差，19.99 才不會變成 19.98
         .map(|a| (a * 100.0 + 1e-4).floor() as u64)
         .ok_or_else(unreadable)?;
-    let window = Window::Balance {
-        hundredths,
-        dollars,
-    };
+    let window = Window::Balance { hundredths, unit };
     UsageSnapshot::new(None, vec![Quota::plain(window, 0, None)]).ok_or_else(unreadable)
 }
 
@@ -973,6 +989,11 @@ fn fetch_as<S: Service + ?Sized>(
         }
         // 現有的憑證屬於另一次登入：不能刪，下次再用它取得
         Err(Fault::Gone) => FetchOutcome::Later,
+        // 不刪除使用者的金鑰：畫面請他更換或移除，在那之前不再連線
+        Err(Fault::KeyRefused) => {
+            backoff.clear(id);
+            FetchOutcome::SignedOut
+        }
         // 需要重新登入：不留下沒有用的權杖
         Err(Fault::Expired) => {
             if let Err(err) = delete_credential(data_dir, &name) {

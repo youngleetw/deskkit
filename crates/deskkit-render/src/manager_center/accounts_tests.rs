@@ -420,7 +420,9 @@ fn sign_in(notice_accepted: bool) -> ManagerAccountAction {
 fn no_service_ever_opens_a_form() {
     for package in [AI, TIME, FOCUS] {
         let listed = group_of(&entry(package, &[])).expect("group").services;
-        for service in listed.iter().filter(|s| s.sign_in).map(|s| &s.id) {
+        let browser = listed.iter().filter(|s| s.sign_in && s.key.is_none());
+        for AccountService { id, untested, .. } in browser {
+            let service = id;
             // 上一次失敗過也一樣
             let mut v = nothing_linked();
             v.notice = Some(ManagerAccountNotice {
@@ -432,7 +434,8 @@ fn no_service_ever_opens_a_form() {
             drive(ui_with(entry(package, &[]), v), |rt, host| {
                 pick(rt, &AccountMenu::Add, service);
                 let risky = rt.ui.accounts.sheet_open();
-                assert_eq!(risky, account_services::notice_for(service).is_some());
+                let notice = account_services::notice_for(service).is_some();
+                assert_eq!(risky, notice || *untested);
                 assert!(rt.ui.accounts.step.is_none() && rt.ui.inline_edit.is_none());
                 if risky {
                     assert_eq!(host.borrow().commands.len(), 0);
@@ -893,6 +896,7 @@ fn a_long_service_menu_scrolls_to_the_last_item() {
     ui.window_height_dip = 480.0;
     paint_offscreen(&gpu, &mut ui);
     let mut menu = build_menu(&ui, 0, &AccountMenu::Add).expect("menu");
+    menu.entries.truncate(12);
     for n in menu.entries.len()..16 {
         menu.entries.push(MenuEntry::Item(MenuItem {
             icon: Some("spark"),
@@ -1348,6 +1352,165 @@ fn other_services_are_added_from_a_searchable_list() {
             }
         ));
     });
+}
+
+/// 清單依加入的方式分段；金鑰服務最多人用的在前，其他依名稱；別名也找得到。
+#[test]
+fn the_list_is_grouped_and_ordered() {
+    let v = ManagerAccountsView {
+        local: vec![ManagerLocalSource {
+            service: "doubao".to_string(),
+            program: "arkcli".to_string(),
+            found: false,
+        }],
+        ..nothing_linked()
+    };
+    let e = entry(AI, &[]);
+    let group = group_of(&e).expect("group");
+    let found = find_groups(&v, group, &e, "");
+    let titles: Vec<&str> = found.iter().map(|(title, _)| *title).collect();
+    assert_eq!(titles, ["用瀏覽器登入", "用官方程式讀取", "用 API 金鑰"]);
+    let keys: Vec<&str> = found[2].1.iter().map(|s| s.id).collect();
+    assert_eq!(keys[..KNOWN.len()], *KNOWN);
+    let names: Vec<String> = found[2].1[KNOWN.len()..]
+        .iter()
+        .map(|s| s.name.to_lowercase())
+        .collect();
+    assert!(names.is_sorted() && names.len() > 10, "{names:?}");
+    let ids = |text: &str| -> Vec<&str> {
+        let groups = find_groups(&v, group, &e, text);
+        groups.into_iter().flat_map(|g| g.1).map(|s| s.id).collect()
+    };
+    assert_eq!(ids("深度求索"), ["deepseek"]);
+    assert_eq!(ids("豆包"), ["doubao"]);
+}
+
+const KEY: &str = "sk-KEYSECRET-0123456789";
+
+fn key_check(id: u64, state: ManagerKeyState) -> (u64, ManagerAccountsView) {
+    let mut v = nothing_linked();
+    v.key_check = Some(ManagerKeyCheck {
+        id,
+        service: "deepseek".to_string(),
+        state,
+    });
+    (id, v)
+}
+
+/// 貼上金鑰：先問、檢查、被拒絕可以再改、成功後關閉；金鑰只出現在送給宿主的那一次。
+#[test]
+fn a_key_is_pasted_checked_and_never_shown() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    drive(ui_with(entry(AI, &[]), nothing_linked()), |rt, host| {
+        rt.handle_account_click(w(), 0, AccountHit::Add);
+        rt.handle_account_click(w(), 0, AccountHit::Pick("deepseek".to_string()));
+        assert!(rt.ui.accounts.sheet_open());
+        assert_eq!(host.borrow().commands.len(), 0);
+        let edit = rt.ui.inline_edit.as_ref().expect("field");
+        assert!(edit.sensitive && edit.draft.is_empty());
+        paint_offscreen(&gpu, &mut rt.ui);
+        let hit = |rt: &WindowRuntime<'_, '_>, hit: AccountHit| {
+            let id = HitId::Account(0, hit);
+            rt.ui.hits.iter().any(|z| z.id == id)
+        };
+        // 只有工作表自己的按鈕；還沒貼上時不能加入
+        assert!(!hit(rt, AccountHit::Confirm(true)) && hit(rt, AccountHit::Confirm(false)));
+        assert!(hit(rt, AccountHit::KeyField) && !hit(rt, AccountHit::Add));
+        let spoken = names(&rt.ui).join("\n");
+        for wanted in [
+            "加入 DeepSeek",
+            "依官方文件製作，尚未實測",
+            "在瀏覽器建立金鑰",
+        ] {
+            assert!(spoken.contains(wanted), "{wanted}\n{spoken}");
+        }
+        rt.handle_account_click(w(), 0, AccountHit::KeyPage);
+        assert_eq!(
+            host.borrow().commands[0].action,
+            ManagerAccountAction::OpenKeyPage
+        );
+        // 空白不送出
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+        assert_eq!(host.borrow().commands.len(), 1);
+        type_step(rt, KEY);
+        host.borrow_mut().answer = Some(key_check(1, ManagerKeyState::Checking));
+        paint_offscreen(&gpu, &mut rt.ui);
+        assert!(!names(&rt.ui).join("\n").contains("KEYSECRET"));
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+        {
+            let host = host.borrow();
+            let sent = host.commands.last().expect("sent");
+            assert_eq!(sent.action, ManagerAccountAction::AddKey);
+            assert_eq!(sent.service.as_deref(), Some("deepseek"));
+            assert_eq!(sent.secret.as_ref().map(SecretText::expose), Some(KEY));
+            assert!(!format!("{sent:?}").contains("KEYSECRET"));
+            let saved = |values: &std::collections::BTreeMap<String, String>| {
+                values.values().any(|v| v.contains("KEYSECRET"))
+            };
+            assert!(!host.live.iter().any(saved), "不會進入設定值");
+        }
+        // 檢查中不能再送一次
+        let count = host.borrow().commands.len();
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+        assert_eq!(host.borrow().commands.len(), count);
+        // 被拒絕：留在工作表並朗讀原因
+        let refusal = "DeepSeek 不接受這個金鑰".to_string();
+        host.borrow_mut().answer = Some(key_check(2, ManagerKeyState::Refused(refusal.clone())));
+        assert!(rt.poll_accounts(w()));
+        paint_offscreen(&gpu, &mut rt.ui);
+        assert!(rt.ui.accounts.sheet_open());
+        let live = rt.ui.info_zones.iter().find(|z| z.live).expect("reason");
+        assert_eq!(live.name, refusal);
+        // 再試一次成功：關閉，什麼都不留
+        type_step(rt, KEY);
+        host.borrow_mut().answer = Some(key_check(3, ManagerKeyState::Checking));
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+        host.borrow_mut().answer = Some(key_check(4, ManagerKeyState::Added));
+        assert!(rt.poll_accounts(w()));
+        assert!(!rt.ui.accounts.sheet_open() && rt.ui.inline_edit.is_none());
+        assert!(!format!("{:?}", rt.ui.accounts).contains("KEYSECRET"));
+    });
+}
+
+/// 取消：關閉工作表；檢查還在進行時請宿主放棄。
+#[test]
+fn cancelling_a_key_check_tells_the_host() {
+    drive(ui_with(entry(AI, &[]), nothing_linked()), |rt, host| {
+        for (submit, sent) in [(false, 0), (true, 2)] {
+            host.borrow_mut().commands.clear();
+            rt.handle_account_click(w(), 0, AccountHit::Add);
+            rt.handle_account_click(w(), 0, AccountHit::Pick("deepseek".to_string()));
+            type_step(rt, KEY);
+            if submit {
+                rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+            }
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            assert!(!rt.ui.accounts.sheet_open() && rt.ui.inline_edit.is_none());
+            let host = host.borrow();
+            assert_eq!(host.commands.len(), sent);
+            if let Some(last) = host.commands.last() {
+                assert_eq!(last.action, ManagerAccountAction::CancelKey);
+            }
+        }
+    });
+}
+
+/// 已加入的金鑰服務：可以更換或移除，沒有「重新登入」。
+#[test]
+fn a_saved_key_can_be_replaced_or_removed() {
+    drive(
+        ui_with(entry(AI, &[]), view(AI, &[("deepseek", S::Linked)])),
+        |rt, host| {
+            let menu = build_menu(&rt.ui, 0, &service_row("deepseek")).expect("menu");
+            let listed = labels(&menu.entries).join("\n");
+            assert!(
+                listed.contains("更換金鑰") && listed.contains("移除"),
+                "{listed}"
+            );
+            assert!(!listed.contains("登入"), "{listed}");
+            assert_eq!(host.borrow().commands.len(), 0);
+        },
+    );
 }
 
 /// 瀏覽器登入成功之後：先寫正在取得用量，服務不給時仍寫已登入。

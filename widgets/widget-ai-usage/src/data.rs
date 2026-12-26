@@ -1,10 +1,14 @@
 //! 官方用量的資料模型與 `ai_live_state` 線路格式（v2，並相容舊版 v1）。
 
+use deskkit_sdk::SemanticColor;
 pub use deskkit_sdk::ai_providers::{
     AI_PROVIDERS as PROVIDERS, AiProvider as Provider, AiQuotaKind, ai_provider_index,
 };
 
 pub const PROVIDER_COUNT: usize = PROVIDERS.len();
+
+/// 前面幾個服務各有專屬的顏色。
+const OWN_COLORS: usize = 13;
 
 /// 宿主回報的單一服務狀態。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,15 +98,44 @@ pub struct Quota {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Balance {
     hundredths: u64,
-    dollars: bool,
+    unit: Unit,
+}
+
+/// 餘額的單位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Points,
+    /// 美元
+    Usd,
+    /// 人民幣
+    Cny,
+}
+
+impl Unit {
+    const fn sign(self) -> &'static str {
+        match self {
+            Self::Points => "",
+            Self::Usd => "$",
+            Self::Cny => "¥",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Points => "點",
+            Self::Usd => "美元",
+            Self::Cny => "人民幣",
+        }
+    }
 }
 
 impl Balance {
     /// `1250`、`12.5`；負數、過大或不是數字的內容視為沒有。
     fn parse(amount: &str, unit: &str) -> Option<Self> {
-        let dollars = match unit {
-            "usd" => true,
-            "points" => false,
+        let unit = match unit {
+            "usd" => Unit::Usd,
+            "cny" => Unit::Cny,
+            "points" => Unit::Points,
             _ => return None,
         };
         let (whole, cents) = amount.split_once('.').unwrap_or((amount, "0"));
@@ -115,14 +148,14 @@ impl Balance {
         let scale = if cents.len() == 1 { 10 } else { 1 };
         Some(Self {
             hundredths: whole.parse::<u64>().ok()? * 100 + cents.parse::<u64>().ok()? * scale,
-            dollars,
+            unit,
         })
     }
 
     /// 1×2 用的短寫與單位（無條件捨去，不多報）：`1,250` 點、`3.4 萬` 點、`$12.50`。
     pub fn brief(self) -> (String, &'static str) {
         let whole = self.hundredths / 100;
-        let sign = if self.dollars { "$" } else { "" };
+        let sign = self.unit.sign();
         let scaled = |unit: u64, name: &str| {
             let (int, tenth) = (whole / unit, whole % unit * 10 / unit);
             if int >= 100 || tenth == 0 {
@@ -139,7 +172,7 @@ impl Balance {
             let cents = 100 * whole;
             let text = Self {
                 hundredths: cents,
-                dollars: false,
+                unit: Unit::Points,
             }
             .text();
             format!("{sign}{}", text.trim_end_matches(" 點"))
@@ -147,7 +180,7 @@ impl Balance {
             let text = self.text();
             text.trim_end_matches(" 點").to_string()
         };
-        (amount, if self.dollars { "美元" } else { "點" })
+        (amount, self.unit.name())
     }
 
     /// `1,250 點`、`$12.50`。
@@ -161,8 +194,8 @@ impl Balance {
             out.push(digit);
         }
         let cents = self.hundredths % 100;
-        if self.dollars {
-            format!("${out}.{cents:02}")
+        if self.unit != Unit::Points {
+            format!("{}{out}.{cents:02}", self.unit.sign())
         } else if cents == 0 {
             format!("{out} 點")
         } else {
@@ -180,6 +213,8 @@ pub struct ProviderUsage {
     pub quotas: Vec<Quota>,
     /// 沒有上限的餘額：只寫數量，不畫進度條也不換算百分比
     pub balance: Option<Balance>,
+    /// 餘額的組成（例：儲值、贈送）；服務有回報時才有
+    pub parts: Vec<(String, Balance)>,
 }
 
 impl ProviderUsage {
@@ -219,7 +254,7 @@ pub enum Shown<'a> {
 }
 
 /// 宿主回報的全部用量。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveUsage {
     /// 宿主回報最近一次登入 / 同步程序失敗
     host_failed: bool,
@@ -228,10 +263,26 @@ pub struct LiveUsage {
     /// 最近一次成功取得用量的時間（Unix 秒）
     pub updated_s: Option<u64>,
     pub providers: [ProviderUsage; PROVIDER_COUNT],
+    /// 改用其他顏色的服務（見 [`Self::provider`]）
+    colors: Vec<(usize, SemanticColor)>,
+}
+
+impl Default for LiveUsage {
+    fn default() -> Self {
+        Self {
+            host_failed: false,
+            syncing: false,
+            updated_s: None,
+            providers: std::array::from_fn(|_| ProviderUsage::default()),
+            colors: Vec::new(),
+        }
+    }
 }
 
 /// 單一服務最多接受的額度數。
 const MAX_QUOTAS: usize = 8;
+/// 餘額最多列出的組成數。
+const MAX_PARTS: usize = 2;
 /// 名稱的長度上限（字元）。
 const MAX_LABEL_CHARS: usize = 32;
 
@@ -240,7 +291,8 @@ impl LiveUsage {
     ///
     /// - v2：`v2|<宿主狀態>|<更新時間>|<服務>;<狀態>;<方案>;<群組>,<時段>,<已用>,<重置>;…|…`，
     ///   時段是秒數、`credits`、`rolling` 或空字串。沒有上限的餘額寫成
-    ///   `,balance,,,<數量>,<points 或 usd>`（已用百分比留空，舊版讀取端會略過）。
+    ///   `,balance,,,<數量>,<points、usd 或 cny>`（已用百分比留空，舊版讀取端會略過）；
+    ///   它的組成寫成 `<名稱>,part,,,<數量>,<單位>`。
     /// - v1：`v1|<宿主狀態>|<更新時間>|<服務>,<狀態>,<5h 已用>,<每週已用>,<5h 重置>,<每週重置>|…`。
     ///
     /// 宿主狀態是 `ok`、`failed` 或 `syncing`；不認得的狀態視為 `failed` 而且不採用其中的數值，
@@ -274,6 +326,42 @@ impl LiveUsage {
                     slot.status = incoming.status;
                 }
                 _ => *slot = incoming,
+            }
+        }
+        self.pick_colors();
+    }
+
+    /// 服務與它在卡片上的顏色。
+    ///
+    /// 服務比顏色多：最早的服務固定用自己的顏色；之後的服務與前面已連結的服務同色時，
+    /// 改用下一個沒有人用的顏色，同一張卡片上才分得出來。
+    pub fn provider(&self, idx: usize) -> Provider {
+        let provider = PROVIDERS[idx];
+        let picked = self.colors.iter().find(|(at, _)| *at == idx);
+        Provider {
+            color: picked.map_or(provider.color, |(_, color)| *color),
+            ..provider
+        }
+    }
+
+    /// 替後來加入、顏色重複的服務挑選顏色。
+    fn pick_colors(&mut self) {
+        self.colors.clear();
+        let own: Vec<SemanticColor> = PROVIDERS[..OWN_COLORS].iter().map(|p| p.color).collect();
+        let mut used = Vec::new();
+        for (at, usage) in self.providers.iter().enumerate() {
+            if matches!(usage.status, LiveStatus::Absent | LiveStatus::SignedOut) {
+                continue;
+            }
+            let mut color = PROVIDERS[at].color;
+            if at >= OWN_COLORS && used.contains(&color) {
+                let free = own.iter().find(|free| !used.contains(*free));
+                color = free.copied().unwrap_or(color);
+                self.colors.push((at, color));
+            }
+            // 全部顏色都用過就不必再找
+            if used.len() < OWN_COLORS {
+                used.push(color);
             }
         }
     }
@@ -358,8 +446,13 @@ fn parse_v2_entry(entry: &str) -> Option<(usize, ProviderUsage)> {
     if status != LiveStatus::SignedOut {
         usage.plan = label(fields.next().unwrap_or(""));
         for item in fields {
-            if let Some(balance) = parse_balance(item) {
+            if let Some(balance) = parse_amount(item, "balance") {
                 usage.balance = Some(balance);
+            } else if let Some(part) = parse_amount(item, "part") {
+                let name = label(item.split(',').next().unwrap_or(""));
+                if !name.is_empty() && usage.parts.len() < MAX_PARTS {
+                    usage.parts.push((name, part));
+                }
             } else if let Some(quota) = parse_quota(item)
                 && usage.quotas.len() < MAX_QUOTAS
             {
@@ -370,9 +463,9 @@ fn parse_v2_entry(entry: &str) -> Option<(usize, ProviderUsage)> {
     Some((idx, usage))
 }
 
-fn parse_balance(text: &str) -> Option<Balance> {
+fn parse_amount(text: &str, kind: &str) -> Option<Balance> {
     let mut fields = text.split(',').skip(1);
-    if fields.next()? != "balance" {
+    if fields.next()? != kind {
         return None;
     }
     let mut fields = fields.skip(2);

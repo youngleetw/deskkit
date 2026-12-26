@@ -314,7 +314,12 @@ mod tests {
             .filter(|p| {
                 let listed = crate::accounts::Account::from_service(p.id).is_some();
                 assert!(listed || !p.offered, "{}", p.id);
-                listed
+                // 只從官方程式讀取的服務沒有憑證檔
+                let local = deskkit_common::account_services::groups()
+                    .iter()
+                    .flat_map(|g| g.services)
+                    .any(|s| s.id == p.id && !s.sign_in && s.key.is_none());
+                listed && !local
             })
             .map(|p| p.id)
             .collect();

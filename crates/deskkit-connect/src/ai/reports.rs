@@ -7,8 +7,8 @@
 use serde_json::Value;
 
 use super::super::{
-    FIVE_HOURS, ONE_WEEK, Quota, UsageSnapshot, Window, antigravity_group, chatgpt_plan_name,
-    parse_claude_usage, parse_iso8601_unix, percent,
+    FIVE_HOURS, ONE_MONTH, ONE_WEEK, Quota, UsageSnapshot, Window, antigravity_group,
+    chatgpt_plan_name, parse_claude_usage, parse_iso8601_unix, percent,
 };
 
 /// 程式輸出的內容。
@@ -267,6 +267,96 @@ pub(super) fn codex(result: &Value) -> Report {
         .and_then(chatgpt_plan_name)
         .map(str::to_string);
     Report::from_quotas(UsageSnapshot::new(plan, quotas.collect()))
+}
+
+/// `arkcli usage plan`：每個訂閱一段，各有 5 小時、每週與每月。身分資料（`viewer`）只看有沒有登入。
+pub(super) fn arkcli(text: &str) -> Report {
+    let parsed = serde_json::from_str::<Value>(text).unwrap_or_default();
+    if parsed
+        .pointer("/viewer/auth_method")
+        .and_then(Value::as_str)
+        == Some("none")
+    {
+        return Report::SignedOut;
+    }
+    let Some(items) = parsed.get("items").and_then(Value::as_array) else {
+        return Report::Unreadable;
+    };
+    let mut quotas: Vec<Quota> = Vec::new();
+    let mut plan = None;
+    for item in items {
+        let periods = item.get("periods").and_then(Value::as_array);
+        let on = item.get("subscribed").and_then(Value::as_bool) == Some(true);
+        let Some(periods) = periods.filter(|_| on && item.get("error").is_none()) else {
+            continue;
+        };
+        let group = match item.get("product").and_then(Value::as_str) {
+            Some(name) if name.starts_with("agent-plan") => "Agent",
+            Some(name) if name.starts_with("coding-plan") => "Coding",
+            _ => continue,
+        };
+        let tier = item.get("tier").and_then(Value::as_str);
+        plan = plan.or_else(|| tier.map(str::to_string));
+        for period in periods {
+            let seconds = match period.get("label").and_then(Value::as_str) {
+                Some("5h" | "session") => FIVE_HOURS,
+                Some("weekly") => ONE_WEEK,
+                Some("monthly") => ONE_MONTH,
+                _ => continue,
+            };
+            let used = period.get("percent").and_then(Value::as_f64);
+            let Some(used) = used.filter(|p| *p >= 0.0).and_then(percent) else {
+                continue;
+            };
+            let window = Window::Seconds(seconds);
+            if quotas
+                .iter()
+                .any(|q| q.group == group && q.window == window)
+            {
+                continue;
+            }
+            quotas.push(Quota {
+                group: group.to_string(),
+                window,
+                used,
+                reset: period
+                    .get("reset_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_iso8601_unix),
+            });
+        }
+    }
+    // 只有一種方案：不必寫是哪一種
+    if quotas.windows(2).all(|pair| pair[0].group == pair[1].group) {
+        for quota in &mut quotas {
+            quota.group.clear();
+        }
+    }
+    let snapshot = UsageSnapshot::new(None, quotas);
+    Report::from_quotas(snapshot.map(|s| s.with_plan(plan.as_deref().unwrap_or_default())))
+}
+
+/// `muse usage --json`：`allowance` 的 `window`（5 小時）與 `weekly`。
+pub(super) fn muse(text: &str) -> Report {
+    let parsed = serde_json::from_str::<Value>(text).unwrap_or_default();
+    if parsed.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
+        return Report::Unreadable;
+    }
+    let quotas = [("window", FIVE_HOURS), ("weekly", ONE_WEEK)];
+    let quotas = quotas.iter().filter_map(|(name, seconds)| {
+        let part = parsed.pointer(&format!("/allowance/{name}"))?;
+        let used = part.get("usedPercent")?.as_f64()?;
+        let used = (0.0..=100.0).contains(&used).then_some(used)?;
+        let reset = part.get("resetsAtMs").and_then(Value::as_u64);
+        Some(Quota::plain(
+            Window::Seconds(*seconds),
+            percent(used)?,
+            reset.map(|ms| ms / 1000).filter(|at| *at > 0),
+        ))
+    });
+    let tier = parsed.pointer("/allowance/tier").and_then(Value::as_str);
+    let snapshot = UsageSnapshot::new(None, quotas.collect());
+    Report::from_quotas(snapshot.map(|s| s.with_plan(tier.unwrap_or_default())))
 }
 
 #[cfg(test)]

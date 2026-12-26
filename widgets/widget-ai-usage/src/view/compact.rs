@@ -612,9 +612,10 @@ impl<'a> View<'a> {
 
     /// 已登入但沒有資料的服務：圖示一行，狀態一行。
     fn tall_quiet(&self, rest: &[usize]) -> UiNode {
-        const MAX_ICONS: usize = 5;
+        // 兩位數的「+n」需要多一點寬度
+        let max_icons = if rest.len() > 14 { 4 } else { 5 };
         let icon = |idx: &usize| service_icon(PROVIDERS[*idx], Scale::NORMAL.icon);
-        let mut icons: Vec<UiNode> = rest.iter().take(MAX_ICONS).map(icon).collect();
+        let mut icons: Vec<UiNode> = rest.iter().take(max_icons).map(icon).collect();
         if let [only] = rest {
             icons.push(text(
                 PROVIDERS[*only].short,
@@ -625,9 +626,9 @@ impl<'a> View<'a> {
             ));
         }
         icons.push(UiNode::Spacer);
-        if rest.len() > MAX_ICONS {
+        if rest.len() > max_icons {
             icons.push(note(
-                format!("+{}", rest.len() - MAX_ICONS),
+                format!("+{}", rest.len() - max_icons),
                 FONT_CAPTION_MIN_DIP,
             ));
         }
@@ -677,6 +678,9 @@ impl<'a> View<'a> {
                         text(amount, size, 700, SemanticColor::Primary, true),
                     ],
                 ));
+                if let Some(parts) = Self::balance_parts(usage, FONT_SECONDARY_MIN_DIP) {
+                    children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer, parts]);
+                }
             } else {
                 children.extend(Self::balance(section, Scale::MEDIUM));
             }

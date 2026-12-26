@@ -997,9 +997,12 @@ impl<'a> View<'a> {
     fn sections(&self, data: &[usize]) -> Vec<Section<'a>> {
         data.iter()
             .filter_map(|&idx| match self.usage.shown(idx) {
-                Shown::Data { usage, stale, .. } => {
-                    Some(Section::new(PROVIDERS[idx], usage, stale, self.mode))
-                }
+                Shown::Data { usage, stale, .. } => Some(Section::new(
+                    self.usage.provider(idx),
+                    usage,
+                    stale,
+                    self.mode,
+                )),
                 _ => None,
             })
             .collect()
@@ -1218,8 +1221,12 @@ impl<'a> View<'a> {
     /// 已登入但沒有資料的服務合併為一列：圖示與狀態，只有一個服務時寫出名稱。
     fn quiet_row(&self, rest: &[usize]) -> UiNode {
         let state = self.effective(self.common_state(rest));
-        // 圖示太多時只列前幾個並寫明數量，狀態文字才放得下
-        let icons = if rest.len() > 5 { 3 } else { rest.len() };
+        // 圖示太多時只列前幾個並寫明數量，狀態文字才放得下；兩位數的數量再少一個圖示
+        let icons = match rest.len() {
+            all @ ..=5 => all,
+            6..=12 => 3,
+            _ => 2,
+        };
         let mut children: Vec<UiNode> = rest
             .iter()
             .take(icons)
@@ -1364,6 +1371,72 @@ impl<'a> View<'a> {
             .unwrap_or_else(|| Column::new(sections, quiet, width, Scale::NORMAL).shrink_to(budget))
     }
 
+    /// 4×2 只有一筆餘額：大字的金額，底部是服務回報的組成與更新時間。
+    fn medium_balance(&self, section: &Section<'_>, balance: Balance, width: f32) -> UiNode {
+        let amount = vstack(
+            0.0,
+            vec![
+                note(BALANCE_LABEL, FONT_SECONDARY_MIN_DIP),
+                text(balance.text(), 32.0, 700, SemanticColor::Primary, true),
+            ],
+        );
+        let mut foot = Vec::new();
+        for (name, part) in &section.usage.parts {
+            foot.push(note(name.clone(), FONT_CAPTION_MIN_DIP));
+            let amount = part.text();
+            foot.push(text(
+                amount,
+                FONT_CAPTION_MIN_DIP,
+                600,
+                SemanticColor::Primary,
+                false,
+            ));
+        }
+        foot.push(UiNode::Spacer);
+        // 金額很大時組成優先，更新時間放得下才寫
+        let used: f32 = section
+            .usage
+            .parts
+            .iter()
+            .map(|(name, part)| text_ems(name) + text_ems(&part.text()))
+            .sum::<f32>()
+            * FONT_CAPTION_MIN_DIP
+            * 1.05
+            + 14.0 * 5.0;
+        let updated = self
+            .updated_text()
+            .filter(|line| used + text_ems(line) * FONT_CAPTION_MIN_DIP * 1.05 <= width);
+        foot.extend(updated.map(|line| note(line, FONT_CAPTION_MIN_DIP)));
+        let head = self.head(section, Scale::LARGE, width, true, true);
+        card(
+            0.0,
+            vec![
+                head,
+                UiNode::Spacer,
+                amount,
+                UiNode::Spacer,
+                UiNode::divider(),
+                UiNode::Spacer,
+                hstack(8.0, foot),
+            ],
+        )
+    }
+
+    /// 餘額的組成：一列一項。
+    fn balance_parts(usage: &ProviderUsage, size: f32) -> Option<UiNode> {
+        let rows = usage.parts.iter().map(|(name, part)| {
+            hstack(
+                4.0,
+                vec![
+                    note(name.clone(), size),
+                    UiNode::Spacer,
+                    text(part.text(), size, 600, SemanticColor::Primary, false),
+                ],
+            )
+        });
+        (!usage.parts.is_empty()).then(|| vstack(6.0, rows.collect()))
+    }
+
     /// 4×2：兩個服務以內與大卡片相同的區塊；更多服務時每個服務精簡為一列。
     pub fn medium(&self, page: &Page, rest: &[usize]) -> UiNode {
         const WIDTH: f32 = 336.0 - 2.0 * PADDING;
@@ -1372,6 +1445,11 @@ impl<'a> View<'a> {
         let (data, paged) = (page.data.as_slice(), page.others > 0);
         if !paged && data.len() + usize::from(quiet) <= 2 {
             let sections = self.sections(data);
+            if let ([only], false) = (sections.as_slice(), quiet)
+                && let (true, Some(balance)) = (only.balance_row(), only.usage.balance)
+            {
+                return self.medium_balance(only, balance, WIDTH);
+            }
             let mut column = Self::fit(&sections, quiet, WIDTH, HEIGHT);
             if column.hidden > 0 {
                 // 收起的項數也要有位置寫
@@ -1501,7 +1579,7 @@ impl<'a> View<'a> {
 
     /// 2×2：單一服務；最多兩項額度，其餘寫明收起的項數。`total` 是可以切換的服務數。
     pub fn small(&self, idx: usize, total: usize) -> UiNode {
-        let provider = PROVIDERS[idx];
+        let provider = self.usage.provider(idx);
         let shown = self.effective(self.usage.shown(idx));
         let has_data = matches!(shown, Shown::Data { .. });
         let icon = if has_data { service_icon } else { muted_icon };

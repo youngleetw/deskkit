@@ -616,11 +616,41 @@ enum Window {
     Credits,
     /// 官方只說會滾動重置，沒有說明長度
     Rolling,
-    /// 沒有上限的餘額（單位的百分之一；美元或點數）：沒有時段，也沒有已用百分比
-    Balance { hundredths: u64, dollars: bool },
+    /// 沒有上限的餘額（單位的百分之一）：沒有時段，也沒有已用百分比
+    Balance { hundredths: u64, unit: Unit },
+    /// 餘額的其中一部分（例：贈送、儲值），名稱寫在群組；不是另一筆餘額
+    Part { hundredths: u64, unit: Unit },
     /// 官方沒有說明長度
     Unknown,
 }
+
+/// 餘額的單位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Points,
+    Usd,
+    Cny,
+}
+
+impl Unit {
+    /// 線路格式與快取檔中的寫法。
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Points => "points",
+            Self::Usd => "usd",
+            Self::Cny => "cny",
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        [Self::Points, Self::Usd, Self::Cny]
+            .into_iter()
+            .find(|unit| unit.token() == token)
+    }
+}
+
+/// `OpenRouter` 的金鑰讀不到帳戶點數，自己也沒有設定上限。
+const OPENROUTER_NO_CREDITS: &str = "OpenRouter 不讓這把金鑰讀取帳戶點數";
 
 const FIVE_HOURS: u64 = 18_000;
 const ONE_DAY: u64 = 86_400;
@@ -636,6 +666,7 @@ impl Window {
             Self::Credits => "credits".to_string(),
             Self::Rolling => "rolling".to_string(),
             Self::Balance { .. } => "balance".to_string(),
+            Self::Part { .. } => "part".to_string(),
             Self::Unknown => String::new(),
         }
     }
@@ -999,7 +1030,13 @@ fn parse_openrouter_credits(body: &str) -> Option<UsageSnapshot> {
 fn parse_openrouter_key(body: &str) -> Option<UsageSnapshot> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let data = parsed.get("data").unwrap_or(&parsed);
-    let budget = data.get("effective_budget")?;
+    let Some(budget) = data.get("effective_budget").filter(|b| b.is_object()) else {
+        // 沒有預算時看金鑰自己的上限；兩者都沒有就是不限
+        let limit = data.get("limit")?.as_f64().filter(|l| *l > 0.0)?;
+        let left = data.get("limit_remaining")?.as_f64()?;
+        let used = percent((limit - left) / limit * 100.0)?;
+        return UsageSnapshot::new(None, vec![Quota::plain(Window::Credits, used, None)]);
+    };
     let limit = budget.get("limit_usd").and_then(Value::as_f64)?;
     let spend = budget.get("spend_usd").and_then(Value::as_f64)?;
     if limit <= 0.0 || !limit.is_finite() {
@@ -1345,7 +1382,11 @@ fn parse_job(action_path: &str, ctx: &ActionContext<'_>) -> Parsed {
     let (name, arg) = path.split_once('?').unwrap_or((path, ""));
     let arg = arg.trim();
     let job = match name {
-        "ai/login" => known_provider(arg).map(Job::Login),
+        // 金鑰只能在設定頁貼上，只有官方程式的服務也沒有登入
+        "ai/login" => known_provider(arg)
+            .filter(|id| Provider::from_arg(id).is_some() || ai::find(id).is_some())
+            .filter(|id| !ai::takes_key(id))
+            .map(Job::Login),
         "ai/local" => known_provider(arg)
             .filter(|id| ai::local::program(id).is_some())
             .map(Job::Local),
@@ -1389,7 +1430,7 @@ fn number_field(obj: Option<&serde_json::Map<String, Value>>, key: &str, max: u6
 ///
 /// 格式：`v2|<宿主狀態>|<更新時間>|<供應商>;<狀態>;<方案>;<額度>;<額度>…|<供應商>…`，
 /// 每項額度是 `<群組>,<時段>,<已用百分比>,<重置時間>`；沒有上限的餘額是
-/// `,balance,,,<數量>,<usd 或 points>`：
+/// `,balance,,,<數量>,<usd、cny 或 points>`：
 /// - 更新時間與重置時間是 Unix 秒；更新時間是最近一次**成功**取得用量的時間。
 /// - 時段是秒數、`credits`（帳戶點數）、`rolling`（滾動時段）或空字串（官方沒有說明）。
 /// - 狀態僅可能是 `ok` / `signed_out` / `error` / `refused` / `unknown`；缺少的欄位留空。
@@ -1411,7 +1452,7 @@ pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
                 .and_then(Value::as_str)
         };
         // 後來才加入的服務在舊快取中沒有紀錄：不提，卡片就不會列出使用者沒有連結的服務
-        if text("status").is_none() && ai::find(provider).is_some() {
+        if text("status").is_none() && Provider::from_arg(provider).is_none() {
             continue;
         }
         let status = text("status")
@@ -1427,14 +1468,17 @@ pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
             continue;
         }
         for quota in obj.map_or_else(Vec::new, |o| cached_quotas(o, provider)) {
-            if let Window::Balance {
-                hundredths,
-                dollars,
-            } = quota.window
+            // 舊版的小工具不認得 `part`，會略過它
+            if let Window::Balance { hundredths, unit } | Window::Part { hundredths, unit } =
+                quota.window
             {
-                let unit = if dollars { "usd" } else { "points" };
+                let (group, kind) = (
+                    clean_label(&quota.group, MAX_GROUP_CHARS),
+                    quota.window.token(),
+                );
+                let unit = unit.token();
                 let (whole, cents) = (hundredths / 100, hundredths % 100);
-                let _ = write!(out, ";,balance,,,{whole}.{cents:02},{unit}");
+                let _ = write!(out, ";{group},{kind},,,{whole}.{cents:02},{unit}");
                 continue;
             }
             let reset = quota.reset.map_or_else(String::new, |at| at.to_string());
@@ -1472,12 +1516,24 @@ fn cached_quotas(cache: &serde_json::Map<String, Value>, provider: &str) -> Vec<
         return list
             .iter()
             .filter_map(|entry| {
-                if text(entry, "window") == "balance" {
-                    let window = Window::Balance {
-                        hundredths: entry.get("hundredths").and_then(Value::as_u64)?,
-                        dollars: entry.get("dollars").and_then(Value::as_bool)?,
+                let kind = text(entry, "window");
+                if kind == "balance" || kind == "part" {
+                    // 0.11.0 之前只有美元與點數，寫成 `dollars`
+                    let unit = match entry.get("unit").and_then(Value::as_str) {
+                        Some(token) => Unit::from_token(token)?,
+                        None if entry.get("dollars").and_then(Value::as_bool)? => Unit::Usd,
+                        None => Unit::Points,
                     };
-                    return Some(Quota::plain(window, 0, None));
+                    let hundredths = entry.get("hundredths").and_then(Value::as_u64)?;
+                    let window = if kind == "part" {
+                        Window::Part { hundredths, unit }
+                    } else {
+                        Window::Balance { hundredths, unit }
+                    };
+                    return Some(Quota {
+                        group: text(entry, "group"),
+                        ..Quota::plain(window, 0, None)
+                    });
                 }
                 Some(Quota {
                     group: text(entry, "group"),
@@ -1612,6 +1668,50 @@ pub(crate) fn forget_local(data_dir: &Path) -> Result<(), String> {
     result.and(local)
 }
 
+pub use ai::key_check::{KeyCheck, KeyState};
+
+/// 最近一次檢查 API 金鑰的結果。
+pub(crate) fn key_check() -> Option<KeyCheck> {
+    ai::key_check::current()
+}
+
+/// 放棄還在檢查的金鑰。
+pub(crate) fn cancel_key(service: &str) {
+    ai::key_check::cancel(service);
+}
+
+/// 檢查使用者貼上的 API 金鑰，可以使用才保存，並立刻顯示用量。
+///
+/// 只有帳號清單能呼叫：小工具沒有對應的動作。
+pub(crate) fn add_key(
+    service: &'static str,
+    secret: deskkit_common::SecretText,
+    ctx: &ActionContext<'_>,
+    tx: &Sender<LiveUpdate>,
+) {
+    if ctx.widget_id != WIDGET_ID || !ai::takes_key(service) {
+        return;
+    }
+    let id = ai::key_check::start(service);
+    let (widget_id, data_dir) = (ctx.instance_key.to_string(), ctx.data_dir.to_path_buf());
+    let tx = tx.clone();
+    spawn_job("ai-key", move || {
+        let Some(_guard) = ai::key_check::wait_turn(id, BusyGuard::acquire) else {
+            return;
+        };
+        let found = {
+            let _mine = ai::diagnostics::working_on(service);
+            ai::key_check::check(id, service, &secret, &data_dir)
+        };
+        drop(secret);
+        let Some(snapshot) = found else { return };
+        tracing::info!(service, "已加入 API 金鑰");
+        record(&data_dir, service, &FetchOutcome::Ok(snapshot));
+        ai::key_check::finish(id, KeyState::Added);
+        publish(&tx, &widget_id, &data_dir, "ok");
+    });
+}
+
 /// 測試：選擇從官方程式讀取。
 #[cfg(test)]
 pub(crate) fn choose_local_for_test(provider: &str, data_dir: &Path) -> Result<(), String> {
@@ -1646,6 +1746,13 @@ fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
 
 /// 抓取一個服務並記錄結果；回傳是否失敗。原因留在快取，由帳號清單顯示（見 [`trouble`]）。
 fn refresh_usage(provider: &'static str, data_dir: &Path, ask: &Ask) -> bool {
+    // 服務很多：從來沒有連結過的不必讀寫檔案
+    if Provider::from_arg(provider).is_none()
+        && !has_credential(provider, data_dir)
+        && LastFetch::of(provider, data_dir).is_signed_out()
+    {
+        return false;
+    }
     let outcome = fetch_by_id(provider, data_dir, ask);
     record(data_dir, provider, &outcome);
     match &outcome {
@@ -1712,16 +1819,20 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std:
                 .iter()
                 .map(|quota| {
                     // 餘額沒有 `used`：舊版讀取端會略過這一項，不會當成百分比
-                    if let Window::Balance {
-                        hundredths,
-                        dollars,
-                    } = quota.window
+                    if let Window::Balance { hundredths, unit }
+                    | Window::Part { hundredths, unit } = quota.window
                     {
-                        return serde_json::json!({
+                        let mut entry = serde_json::json!({
+                            "group": quota.group,
                             "window": quota.window.token(),
                             "hundredths": hundredths,
-                            "dollars": dollars,
+                            "unit": unit.token(),
                         });
+                        // 舊版只認得這個欄位；人民幣沒有對應的寫法，舊版會略過
+                        if unit != Unit::Cny {
+                            entry["dollars"] = Value::from(unit == Unit::Usd);
+                        }
+                        return entry;
                     }
                     serde_json::json!({
                         "group": quota.group,
@@ -2412,6 +2523,12 @@ fn bind_loopback_with(
 }
 
 /// 以預設瀏覽器開啟登入頁，並讓帳號清單知道可以重新開啟它。
+/// 以預設瀏覽器開啟說明或建立金鑰的頁面（不是登入）。
+pub(crate) fn open_page(url: &str) -> Result<(), String> {
+    calendar_sys::open_in_browser(url)
+}
+
+/// 開啟登入頁。
 fn open_login_page(url: &str) -> Result<(), String> {
     // 準備期間使用者已經改登入別的服務：不再開啟這一頁
     if LOGIN_CANCEL.load(Ordering::SeqCst) {
@@ -2658,6 +2775,11 @@ pub(crate) struct LastFetch {
 }
 
 impl LastFetch {
+    /// 沒有連結，或沒有任何紀錄。
+    fn is_signed_out(&self) -> bool {
+        matches!(self.status.as_str(), "" | "signed_out")
+    }
+
     pub(crate) fn of(provider: &str, data_dir: &Path) -> Self {
         let cache = std::fs::read_to_string(data_dir.join(CACHE_FILE))
             .ok()
@@ -2684,6 +2806,8 @@ impl LastFetch {
             Some("服務拒絕了 DeskKit 的連線")
         } else if self.error.starts_with(RATE_LIMITED) {
             Some("服務說要求太頻繁，稍後會再試")
+        } else if self.error == OPENROUTER_NO_CREDITS {
+            Some(OPENROUTER_NO_CREDITS)
         } else {
             None
         }
@@ -2726,6 +2850,7 @@ pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
     quotas.retain(|q| q.group == group);
     let name = |window: Window| {
         Some(match window {
+            Window::Credits => "額度",
             Window::Seconds(FIVE_HOURS) => "5 小時",
             Window::Seconds(ONE_WEEK) => "每週",
             Window::Seconds(ONE_DAY) => "每天",
@@ -2736,6 +2861,9 @@ pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
     let parts: Vec<String> = quotas
         .iter()
         .filter_map(|q| {
+            if let Window::Balance { hundredths, unit } = q.window {
+                return Some(format!("餘額 {}", amount_text(hundredths, unit)));
+            }
             Some(format!(
                 "{}剩 {}%",
                 name(q.window)?,
@@ -2746,6 +2874,29 @@ pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
         .collect();
     let space = if group.is_empty() { "" } else { " " };
     (!parts.is_empty()).then(|| format!("{group}{space}{}", parts.join("，")))
+}
+
+/// `$12.50`、`¥1,250.00`、`1,250 點`。
+fn amount_text(hundredths: u64, unit: Unit) -> String {
+    let digits = (hundredths / 100).to_string();
+    let mut whole = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at) % 3 == 0 {
+            whole.push(',');
+        }
+        whole.push(digit);
+    }
+    match (unit, hundredths % 100) {
+        (Unit::Usd, cents) => format!("${whole}.{cents:02}"),
+        (Unit::Cny, cents) => format!("¥{whole}.{cents:02}"),
+        (Unit::Points, 0) => format!("{whole} 點"),
+        (Unit::Points, cents) => format!("{whole}.{cents:02} 點"),
+    }
+}
+
+/// 以使用者貼上的金鑰連結。
+pub(crate) fn takes_key(provider: &str) -> bool {
+    ai::takes_key(provider)
 }
 
 /// 可以改用的官方程式與使用者的選擇。
@@ -2842,14 +2993,12 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("deskkit-ai-login-balance-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let balance = |hundredths, dollars| Window::Balance {
-            hundredths,
-            dollars,
-        };
+        let balance = |hundredths, unit| Window::Balance { hundredths, unit };
         let quotas = vec![
             Quota::plain(Window::Rolling, 42, Some(9)),
-            Quota::plain(balance(1_425, true), 0, None),
-            Quota::plain(balance(125_000, false), 0, None),
+            Quota::plain(balance(1_425, Unit::Usd), 0, None),
+            Quota::plain(balance(125_000, Unit::Points), 0, None),
+            Quota::plain(balance(11_000, Unit::Cny), 0, None),
         ];
         let snapshot = UsageSnapshot::new(None, quotas).expect("snapshot");
         update_cache(&dir, "kilo", &FetchOutcome::Ok(snapshot)).unwrap();
@@ -2857,11 +3006,19 @@ mod tests {
         let wire = build_live_state(&read(), "ok");
         assert!(
             wire.ends_with(
-                "|kilo;ok;;,rolling,42,9;,balance,,,14.25,usd;,balance,,,1250.00,points"
+                "|kilo;ok;;,rolling,42,9;,balance,,,14.25,usd;,balance,,,1250.00,points;,balance,,,110.00,cny"
             ),
             "{wire}"
         );
         assert!(!wire.contains("kimi"));
+        assert_eq!(amount_text(123_456, Unit::Cny), "¥1,234.56");
+        assert_eq!(amount_text(125_000, Unit::Points), "1,250 點");
+        // 0.11.0 之前寫入的格式
+        let old = r#"{"kilo_status":"ok","kilo_quotas":[
+            {"window":"balance","hundredths":1425,"dollars":true},
+            {"window":"balance","hundredths":100,"dollars":false}]}"#;
+        let wire = build_live_state(old, "ok");
+        assert!(wire.ends_with(";,balance,,,14.25,usd;,balance,,,1.00,points"));
         // 限流等待中：快取完全不動
         let before = read();
         update_cache(&dir, "kilo", &FetchOutcome::Later).unwrap();

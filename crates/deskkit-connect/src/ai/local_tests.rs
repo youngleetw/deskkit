@@ -83,6 +83,9 @@ impl Chat for Lines<'_> {
 /// 結果與沒有用到的回覆數。
 fn play(service: &str, exe: &Path, turns: &[Turn]) -> (Result<UsageSnapshot, Trouble>, usize) {
     let script = Script(RefCell::new(turns.to_vec()));
+    let _turn = super::super::diagnostics::tests::TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let result = read(program(service).expect("program"), exe, &script);
     let unused = script.0.borrow().len();
     (result, unused)

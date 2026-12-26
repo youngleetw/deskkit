@@ -1,5 +1,8 @@
 use super::*;
 
+/// 紀錄全程式共用一份：會寫入紀錄的測試輪流執行。
+pub(in crate::ai_login) static TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const SECRETS: [&str; 7] = [
     "sk-ant-oat01-secret",
     "person@example.com",
@@ -13,6 +16,9 @@ const SECRETS: [&str; 7] = [
 /// 帳號、權杖、路徑與程式輸出都不會出現在診斷資料裡，即使服務把它們放進網址或錯誤裡。
 #[test]
 fn nothing_private_can_appear() {
+    let _turn = TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = std::process::id();
     let dir = std::env::temp_dir().join(format!("deskkit-diagnostics-{id}-person@example.com"));
     std::fs::create_dir_all(&dir).expect("dir");

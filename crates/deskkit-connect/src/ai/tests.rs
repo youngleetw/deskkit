@@ -16,6 +16,9 @@ use crate::ai_login::{
     save_credential,
 };
 
+#[path = "keys_tests.rs"]
+mod keys_tests;
+
 const NOW: i64 = 1_797_000_000;
 /// 測試用的假權杖；任何訊息都不應出現它們。
 const ACCESS: &str = "access-SECRET";
@@ -226,6 +229,7 @@ fn session() -> Session {
         client_id: "https://uts.kiloapps.io/oauth/dcr/abc".to_string(),
         org: "org_1".to_string(),
         workspace: "ws_1".to_string(),
+        stopped: false,
     }
 }
 
@@ -340,7 +344,7 @@ fn balances_have_an_amount_and_no_percentage() {
     let dollars = |hundredths| {
         Ok(Window::Balance {
             hundredths,
-            dollars: true,
+            unit: Unit::Usd,
         })
     };
     let credits = r#"{"balanceUsd":1.999,"billingMode":"prepaid","balances":[]}"#;
@@ -356,7 +360,7 @@ fn balances_have_an_amount_and_no_percentage() {
         amount("poe", r#"{"current_point_balance":1500}"#),
         Ok(Window::Balance {
             hundredths: 150_000,
-            dollars: false,
+            unit: Unit::Points,
         })
     );
 }
@@ -1117,7 +1121,7 @@ fn signing_out_deletes_the_token_first_and_revokes_when_possible() {
 /// 每個連結都在對照表裡，主機都是完整名稱。
 #[test]
 fn every_connector_is_in_the_provider_table() {
-    for connector in CONNECTORS {
+    for connector in connectors() {
         let id = connector.id();
         assert!(deskkit_common::ai_providers::ai_provider_index(id).is_some());
         for host in connector.hosts() {

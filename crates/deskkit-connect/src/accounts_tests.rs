@@ -299,6 +299,9 @@ fn a_device_code_is_shown_only_during_its_own_sign_in() {
 
 #[test]
 fn every_account_uses_an_action_path_its_module_accepts() {
+    let _serial = AI_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = temp("paths");
     let config = BTreeMap::new();
     let (tx, _rx) = mpsc::channel();
@@ -322,6 +325,10 @@ fn every_account_uses_an_action_path_its_module_accepts() {
         {
             assert!(crate::dispatch(&path, &ctx, &tx), "{path}");
         }
+    }
+    // 背景工作結束前不讓下一個測試開始
+    while ai_busy() {
+        std::thread::sleep(Duration::from_millis(5));
     }
     // iCloud 沒有瀏覽器登入：不再提供連結
     assert_eq!(Account::TodoApple.connect_action(), None);

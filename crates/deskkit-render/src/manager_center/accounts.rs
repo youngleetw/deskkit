@@ -5,13 +5,16 @@
 //! - 操作以 [`ManagerAccountCommand`] 送回宿主，由宿主執行既有的登入、同步與登出流程。
 //! - 行事曆訂閱網址是秘密：畫面、朗讀與選單都只出現主機名稱，輸入時一律遮罩。
 //! - 登入一律在預設瀏覽器完成，這裡沒有任何帳號或密碼的輸入欄；有風險的服務先顯示一段說明。
+//!   只提供 API 金鑰的服務以 [`super::key_sheet`] 貼上金鑰。
 //! - 登出與移除用視窗內的工作表確認一次（與匯入版面相同的做法）。
 
 #![allow(unsafe_code)] // Direct2D 繪圖邊界
 
 use deskkit_common::account_services::{self, AccountGroup, AccountService, DeviceCode};
 use deskkit_common::widget_data::UninstallFacts;
-use deskkit_common::{ColorRgba, ThemeMode, WidgetConfigField, WidgetManifest, ics_sources};
+use deskkit_common::{
+    ColorRgba, SecretText, ThemeMode, WidgetConfigField, WidgetManifest, ics_sources,
+};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext};
@@ -19,6 +22,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_numerics::Vector2;
 
+use super::key_sheet::{KeySheet, ManagerPreviewKey, is_key_edit};
 use super::{
     ButtonKind, CAPTION_LINE_H, CARD_PAD, CONTROL_H, GROUP_GAP, HitId, HitZone, InlineEditState,
     MANAGER_FIRST_WIDGET_TAB, MANAGER_RADIUS_DIP, ManagerColors, ManagerHostEvent, ManagerUiState,
@@ -166,6 +170,28 @@ pub struct ManagerAccountNotice {
     pub text: String,
 }
 
+/// 檢查一把 API 金鑰的結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerKeyState {
+    /// 正在向服務讀取一次用量
+    Checking,
+    /// 可以使用，已經保存
+    Added,
+    /// 沒有保存的原因
+    Refused(String),
+}
+
+/// 最近一次檢查 API 金鑰。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerKeyCheck {
+    /// 識別碼（新的檢查一定比較大）
+    pub id: u64,
+    /// 服務識別碼
+    pub service: String,
+    /// 結果
+    pub state: ManagerKeyState,
+}
+
 /// 全部帳號的狀態（宿主提供；沒有列出的服務視為沒有連結）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagerAccountsView {
@@ -189,6 +215,8 @@ pub struct ManagerAccountsView {
     pub page: Option<ManagerAccountPage>,
     /// 剛剛複製了診斷資料
     pub diagnostics_copied: bool,
+    /// 最近一次檢查 API 金鑰
+    pub key_check: Option<ManagerKeyCheck>,
 }
 
 /// 使用者對帳號的操作。
@@ -221,6 +249,12 @@ pub enum ManagerAccountAction {
     Sync,
     /// 登出或中斷連結（已確認）
     SignOut,
+    /// 檢查並保存使用者貼上的 API 金鑰
+    AddKey,
+    /// 放棄還在檢查的金鑰
+    CancelKey,
+    /// 開啟服務建立金鑰的頁面
+    OpenKeyPage,
 }
 
 /// 送給宿主的操作。
@@ -236,6 +270,8 @@ pub struct ManagerAccountCommand {
     pub action: ManagerAccountAction,
     /// 選到的程式檔案（只有 [`ManagerAccountAction::PickProgram`]）
     pub path: Option<std::path::PathBuf>,
+    /// 使用者貼上的金鑰（只有 [`ManagerAccountAction::AddKey`]）
+    pub secret: Option<SecretText>,
 }
 
 /// 帳號清單的控制項。
@@ -271,8 +307,12 @@ pub enum AccountHit {
     FeedAdd,
     /// 取消新增訂閱網址
     FeedDismiss,
-    /// 確認工作表的按鈕（`true` = 執行）
+    /// 確認或金鑰工作表的按鈕（`true` = 執行）
     Confirm(bool),
+    /// 貼上 API 金鑰的輸入框
+    KeyField,
+    /// 「在瀏覽器建立金鑰」
+    KeyPage,
 }
 
 /// 清單中的一列。
@@ -346,6 +386,8 @@ enum ConfirmKind {
     About(&'static str),
     /// 解除安裝一個小工具
     Uninstall,
+    /// 要先安裝的官方程式；確認後選擇它的位置
+    Install(&'static str),
     /// 家庭頁的確認（見 `home_ui`）
     Home(HomeAsk),
 }
@@ -404,6 +446,8 @@ pub(super) struct AccountUi {
     view: ManagerAccountsView,
     step: Option<AddStep>,
     confirm: Option<AccountConfirm>,
+    /// 貼上 API 金鑰的工作表
+    pub(super) key: Option<KeySheet>,
     /// 換頁後不再顯示到這個識別碼為止的訊息
     seen_notice: u64,
     /// 處理過的 [`ManagerAccountPage`]
@@ -432,12 +476,26 @@ impl AccountUi {
 
     /// 確認工作表開啟中（蓋在整個視窗上）。
     pub(super) fn sheet_open(&self) -> bool {
-        self.confirm.is_some()
+        self.confirm.is_some() || self.key.is_some()
+    }
+
+    /// 金鑰工作表的輸入欄可以使用。
+    pub(super) fn key_accepts_input(&self) -> bool {
+        self.key.as_ref().is_some_and(KeySheet::accepts_input)
+    }
+
+    pub(super) const fn key_check(&self) -> Option<&ManagerKeyCheck> {
+        self.view.key_check.as_ref()
+    }
+
+    pub(super) fn is_linked(&self, package: &str, service: &str) -> bool {
+        self.view.status(package, service) != ManagerAccountState::NotLinked
     }
 
     /// 需要定期檢查狀態：登入或更新正在進行。
     pub(super) fn busy(&self) -> bool {
         !self.view.signing_in.is_empty()
+            || self.key.as_ref().is_some_and(KeySheet::is_checking)
             || !self.view.syncing.is_empty()
             || self
                 .view
@@ -450,6 +508,7 @@ impl AccountUi {
     pub(super) fn leave_page(&mut self) {
         self.step = None;
         self.confirm = None;
+        self.key = None;
         if let Some(notice) = &self.view.notice {
             self.seen_notice = self.seen_notice.max(notice.id);
         }
@@ -511,6 +570,8 @@ struct RowModel {
     step: Option<(u8, u8)>,
     /// 列上唯一的按鈕
     button: Option<(AccountHit, String)>,
+    /// 以 API 金鑰連結
+    keyed: bool,
 }
 
 impl RowModel {
@@ -561,6 +622,7 @@ impl RowModel {
                 (Some(ManagerLocalNeed::Locate), ..) => "找不到程式",
                 (_, Some((step, _)), _) => step_text(step),
                 (.., ManagerAccountState::Failed) => self.failed_text,
+                (.., ManagerAccountState::NeedsSignIn) if self.keyed => "金鑰無法使用",
                 (.., state) => state_text(state),
             }
             .to_string(),
@@ -771,6 +833,7 @@ fn local_row(
         need: status.and_then(|s| s.need),
         step: status.and_then(|s| s.step),
         button,
+        keyed: false,
     })
 }
 
@@ -791,10 +854,12 @@ fn missing_programs<'a>(view: &'a ManagerAccountsView, group: &AccountGroup) -> 
         return Vec::new();
     }
     let listed = |id: &str| view.source(group.package, id).1;
+    // 只提最早的三個程式；其他的在「加入其他服務」裡才列出來
+    let main = |id: &str| group.service(id).is_some_and(|s| s.sign_in);
     let missing = view
         .local
         .iter()
-        .filter(|l| !l.found && !listed(&l.service));
+        .filter(|l| !l.found && main(&l.service) && !listed(&l.service));
     missing.map(|l| l.program.as_str()).collect()
 }
 
@@ -851,8 +916,14 @@ fn rows(
                 },
                 button: view.is_expired(group, entry, s.id).then(|| {
                     let hit = AccountHit::SignIn(s.id.to_string());
-                    (hit, SIGN_IN_AGAIN.to_string())
+                    let label = if s.key.is_some() {
+                        REPLACE_KEY
+                    } else {
+                        SIGN_IN_AGAIN
+                    };
+                    (hit, label.to_string())
                 }),
+                keyed: s.key.is_some(),
             })
         })
         .collect();
@@ -877,6 +948,7 @@ fn rows(
                     need: None,
                     step: None,
                     button: None,
+                    keyed: false,
                 }
             }),
     );
@@ -985,6 +1057,7 @@ const ITEM_ABOUT: &str = "about";
 const ITEM_SIGN_OUT: &str = "sign-out";
 /// 登入過期時列上的按鈕與選單第一項。
 const SIGN_IN_AGAIN: &str = "重新登入";
+const REPLACE_KEY: &str = "更換金鑰";
 
 /// 布林設定目前是否開啟。
 fn is_on(entry: &ManagerWidgetEntry, key: &str) -> bool {
@@ -1033,15 +1106,23 @@ fn row_entries(
                 return Vec::new();
             };
             let shown = service.show_key.is_none_or(|key| is_on(entry, key));
-            let first = if view.is_expired(group, entry, id) {
-                MenuEntry::Item(MenuItem {
+            let keyed = service.key.is_some();
+            let change_key = || {
+                let label = format!("{REPLACE_KEY}…");
+                MenuEntry::Item(MenuItem::new(ITEM_SIGN_IN, label))
+            };
+            let mut out = if keyed && view.is_expired(group, entry, id) {
+                vec![change_key()]
+            } else if keyed {
+                vec![sync(!shown), change_key()]
+            } else if view.is_expired(group, entry, id) {
+                vec![MenuEntry::Item(MenuItem {
                     disabled: view.is_signing_in(group.package),
                     ..MenuItem::new(ITEM_SIGN_IN, SIGN_IN_AGAIN)
-                })
+                })]
             } else {
-                sync(!shown)
+                vec![sync(!shown)]
             };
-            let mut out = vec![first];
             if service.show_key.is_some() {
                 out.push(MenuEntry::Item(MenuItem {
                     checked: shown,
@@ -1129,7 +1210,11 @@ pub(super) fn service_options(
     let listed = field.options.iter().enumerate();
     Some(
         listed
-            .filter(|(_, o)| linked(&o.value) || view.offers_sign_in(entry, &o.value))
+            .filter(|(_, o)| {
+                // 用金鑰的服務很多：連結之後才列出
+                let keyed = group.service(&o.value).is_some_and(|s| s.untested);
+                linked(&o.value) || !keyed && view.offers_sign_in(entry, &o.value)
+            })
             .map(|(i, _)| i)
             .collect(),
     )
@@ -1203,6 +1288,19 @@ fn build_confirm(
                         source.program
                     ),
                     button: Some(verb),
+                    origin: AccountHit::More(row.clone()),
+                });
+            }
+            if service.key.is_some() {
+                return Some(AccountConfirm {
+                    instance_key: entry.instance_key.clone(),
+                    kind: ConfirmKind::Remove(row.clone()),
+                    title: format!("要移除 {} 嗎？", service.name),
+                    body: format!(
+                        "這會刪除這台電腦上保存的金鑰，桌面上所有「{}」卡片都不再顯示它。金鑰在 {} 的網站上仍然有效，不再使用時請到那裡刪除。",
+                        entry.manifest.widget.name, service.name
+                    ),
+                    button: Some("移除"),
                     origin: AccountHit::More(row.clone()),
                 });
             }
@@ -1306,6 +1404,28 @@ impl ManagerUiState {
     }
 }
 
+/// 要先安裝官方程式才能加入的服務。
+fn build_install(
+    view: &ManagerAccountsView,
+    entry: &ManagerWidgetEntry,
+    service: &AccountService,
+) -> Option<AccountConfirm> {
+    let program = &view.local_source(service.id)?.program;
+    Some(AccountConfirm {
+        instance_key: entry.instance_key.clone(),
+        kind: ConfirmKind::Install(service.id),
+        title: format!("{} 要先安裝 {program}", service.name),
+        body: format!(
+            "安裝並登入 {program} 之後，它會自動出現在「在這台電腦找到」。\n\
+             DeskKit 只執行它查詢用量的指令，不會另外登入，也不會送出任何對話。\n\
+             {}。",
+            account_services::UNTESTED
+        ),
+        button: Some(PICK_PROGRAM),
+        origin: AccountHit::Add,
+    })
+}
+
 /// 登入前的說明（`about` 時只看說明）；不需要說明的服務為 `None`。
 fn build_notice(
     entry: &ManagerWidgetEntry,
@@ -1313,6 +1433,21 @@ fn build_notice(
     about: bool,
     origin: AccountHit,
 ) -> Option<AccountConfirm> {
+    // 沒有風險說明、只是還沒實測的服務：登入前說明一次
+    if service.notice.is_none() && service.untested && !about {
+        return Some(AccountConfirm {
+            instance_key: entry.instance_key.clone(),
+            kind: ConfirmKind::SignIn(service.id),
+            title: format!("加入 {}", service.name),
+            body: format!(
+                "接著會開啟瀏覽器，由你在 {} 的網站登入。DeskKit 只要求讀取餘額的權限。\n{}。",
+                service.name,
+                account_services::UNTESTED
+            ),
+            button: Some("繼續"),
+            origin,
+        });
+    }
     Some(AccountConfirm {
         instance_key: entry.instance_key.clone(),
         kind: if about {
@@ -1354,6 +1489,7 @@ impl WindowRuntime<'_, '_> {
         if changed {
             self.refresh_account_menu();
         }
+        let changed = self.follow_key_check(hwnd) || changed;
         self.show_requested_page(hwnd) || changed
     }
 
@@ -1379,6 +1515,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.close_menu();
         self.cancel_inline_edit(hwnd);
         self.ui.accounts.confirm = None;
+        self.close_key_sheet(hwnd, None);
         self.switch_tab(MANAGER_FIRST_WIDGET_TAB + w_idx);
         // 先畫出新的頁面，清單的位置才正確
         self.redraw(hwnd);
@@ -1402,7 +1539,7 @@ impl WindowRuntime<'_, '_> {
         if ready && self.lists_services(w_idx) {
             self.after_input(hwnd);
         } else if page.service.is_some() {
-            self.sign_in(w_idx, service, AccountHit::Add);
+            self.sign_in(hwnd, w_idx, service, AccountHit::Add);
             self.after_input(hwnd);
         } else if self.lists_services(w_idx) {
             self.open_step(hwnd, w_idx, StepKind::Find);
@@ -1456,8 +1593,20 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    fn send_account(&mut self, w_idx: usize, service: Option<&str>, action: ManagerAccountAction) {
-        self.send_account_file(w_idx, service, action, None);
+    pub(super) fn send_account(
+        &mut self,
+        w_idx: usize,
+        service: Option<&str>,
+        action: ManagerAccountAction,
+    ) {
+        self.send_account_with(w_idx, service, action, (None, None));
+    }
+
+    /// 把使用者貼上的金鑰交給宿主；加入後一定顯示在卡片上。
+    pub(super) fn send_key(&mut self, w_idx: usize, service: &'static str, secret: SecretText) {
+        self.show_on_card(w_idx, service);
+        let action = ManagerAccountAction::AddKey;
+        self.send_account_with(w_idx, Some(service), action, (None, Some(secret)));
     }
 
     /// 使用者選了官方程式的檔案；取消時不做任何事。
@@ -1470,17 +1619,17 @@ impl WindowRuntime<'_, '_> {
     ) {
         if picked.is_some() {
             let action = ManagerAccountAction::PickProgram;
-            self.send_account_file(w_idx, service, action, picked);
+            self.send_account_with(w_idx, service, action, (picked, None));
             let _ = self.poll_accounts(hwnd);
         }
     }
 
-    fn send_account_file(
+    fn send_account_with(
         &mut self,
         w_idx: usize,
         service: Option<&str>,
         action: ManagerAccountAction,
-        path: Option<std::path::PathBuf>,
+        (path, secret): (Option<std::path::PathBuf>, Option<SecretText>),
     ) {
         let Some(entry) = self.ui.widgets.get(w_idx) else {
             return;
@@ -1491,6 +1640,7 @@ impl WindowRuntime<'_, '_> {
             service: service.map(str::to_string),
             action,
             path,
+            secret,
         };
         let _ = (self.on_event)(ManagerHostEvent::AccountCommand(command));
     }
@@ -1517,7 +1667,15 @@ impl WindowRuntime<'_, '_> {
                     .widgets
                     .get(w_idx)
                     .and_then(|entry| group_of(entry)?.service(&service));
-                self.sign_in(w_idx, known, AccountHit::Add);
+                let install = known
+                    .filter(|s| !s.sign_in)
+                    .zip(self.ui.widgets.get(w_idx))
+                    .and_then(|(s, e)| build_install(&self.ui.accounts.view, e, s));
+                if install.is_some() {
+                    self.ui.accounts.confirm = install;
+                    return;
+                }
+                self.sign_in(hwnd, w_idx, known, AccountHit::Add);
                 let _ = self.poll_accounts(hwnd);
             }
             AccountHit::More(_) | AccountHit::Add => {
@@ -1547,7 +1705,7 @@ impl WindowRuntime<'_, '_> {
                     .get(w_idx)
                     .is_none_or(|e| self.ui.accounts.view.is_signing_in(&e.manifest.widget.id));
                 if !busy {
-                    self.sign_in(w_idx, known, AccountHit::SignIn(service));
+                    self.sign_in(hwnd, w_idx, known, AccountHit::SignIn(service));
                     let _ = self.poll_accounts(hwnd);
                 }
             }
@@ -1588,6 +1746,12 @@ impl WindowRuntime<'_, '_> {
             AccountHit::FeedField => self.open_step_field(hwnd),
             AccountHit::FeedAdd => self.submit_step_field(hwnd),
             AccountHit::FeedDismiss => self.close_account_step(hwnd),
+            AccountHit::KeyField => self.open_key_field(hwnd),
+            AccountHit::KeyPage => self.open_key_page(),
+            AccountHit::Confirm(true) if self.ui.accounts.key.is_some() => self.submit_key(hwnd),
+            AccountHit::Confirm(false) if self.ui.accounts.key.is_some() => {
+                self.close_key_sheet(hwnd, None);
+            }
             AccountHit::Confirm(accept) => self.close_account_confirm(hwnd, accept),
         }
     }
@@ -1609,7 +1773,7 @@ impl WindowRuntime<'_, '_> {
         match (target, id) {
             (AccountMenu::Add, FEED_ITEM) => self.open_step(hwnd, w_idx, StepKind::Feed),
             (AccountMenu::Add, picked) => {
-                self.sign_in(w_idx, group.service(picked), AccountHit::Add);
+                self.sign_in(hwnd, w_idx, group.service(picked), AccountHit::Add);
             }
             (AccountMenu::Row(AccountRow::Service(service)), ITEM_USE_LOCAL) => {
                 self.use_local(w_idx, group.service(service));
@@ -1626,7 +1790,7 @@ impl WindowRuntime<'_, '_> {
             }
             (AccountMenu::Row(AccountRow::Service(service)), ITEM_SIGN_IN) => {
                 let origin = AccountHit::More(AccountRow::Service(service.clone()));
-                self.sign_in(w_idx, group.service(service), origin);
+                self.sign_in(hwnd, w_idx, group.service(service), origin);
             }
             (AccountMenu::Row(AccountRow::Service(service)), ITEM_ABOUT) => {
                 let origin = AccountHit::More(AccountRow::Service(service.clone()));
@@ -1653,6 +1817,7 @@ impl WindowRuntime<'_, '_> {
     /// 開始登入：有風險的服務先顯示說明，其他的直接開啟瀏覽器。
     fn sign_in(
         &mut self,
+        hwnd: HWND,
         w_idx: usize,
         service: Option<&'static AccountService>,
         origin: AccountHit,
@@ -1660,7 +1825,9 @@ impl WindowRuntime<'_, '_> {
         let Some((entry, service)) = self.ui.widgets.get(w_idx).zip(service) else {
             return;
         };
-        if let Some(notice) = build_notice(entry, service, false, origin) {
+        if service.key.is_some() {
+            self.open_key_sheet(hwnd, w_idx, service, origin);
+        } else if let Some(notice) = build_notice(entry, service, false, origin) {
             self.ui.accounts.confirm = Some(notice);
         } else {
             self.start_sign_in(w_idx, service, false);
@@ -1688,21 +1855,22 @@ impl WindowRuntime<'_, '_> {
         service: &AccountService,
         action: ManagerAccountAction,
     ) {
-        // 剛新增的帳號一定要看得到：之前隱藏過的服務重新顯示在卡片上
-        if let Some(key) = service.show_key {
-            let hidden = self
-                .ui
-                .widgets
-                .get(w_idx)
-                .is_some_and(|entry| !is_on(entry, key));
-            if hidden {
-                self.set_account_config(w_idx, key, "true".to_string());
-            }
+        self.show_on_card(w_idx, service.id);
+        self.send_account(w_idx, Some(service.id), action);
+    }
+
+    /// 剛新增的帳號一定要看得到：之前隱藏過的服務重新顯示在卡片上。
+    fn show_on_card(&mut self, w_idx: usize, service: &str) {
+        let hidden = self.ui.widgets.get(w_idx).and_then(|entry| {
+            let key = group_of(entry)?.service(service)?.show_key?;
+            (!is_on(entry, key)).then_some(key)
+        });
+        if let Some(key) = hidden {
+            self.set_account_config(w_idx, key, "true".to_string());
         }
         if !self.ui.config_dirty_widgets.is_empty() {
             self.emit_live_change();
         }
-        self.send_account(w_idx, Some(service.id), action);
     }
 
     fn open_step(&mut self, hwnd: HWND, w_idx: usize, kind: StepKind) {
@@ -1723,7 +1891,9 @@ impl WindowRuntime<'_, '_> {
 
     /// Esc：先關閉確認工作表，再收起輸入步驟；都沒有開啟時回傳 `false`。
     pub(super) fn escape_accounts(&mut self, hwnd: HWND) -> bool {
-        if self.ui.accounts.sheet_open() {
+        if self.ui.accounts.key.is_some() {
+            self.close_key_sheet(hwnd, None);
+        } else if self.ui.accounts.sheet_open() {
             self.close_account_confirm(hwnd, false);
         } else if self.ui.accounts.step.is_some() {
             self.close_account_step(hwnd);
@@ -1897,6 +2067,10 @@ impl WindowRuntime<'_, '_> {
         };
         match &confirm.kind {
             ConfirmKind::About(_) | ConfirmKind::Home(_) | ConfirmKind::Uninstall => {}
+            ConfirmKind::Install(id) => {
+                let service = Some((*id).to_string());
+                self.pending_modal = Some(super::PendingModal::PickProgram { w_idx, service });
+            }
             ConfirmKind::SignIn(id) => {
                 let service = self
                     .ui
@@ -1984,7 +2158,7 @@ const ICON: f32 = 16.0;
 const MORE_W: f32 = 30.0;
 /// 輸入步驟：一個欄位的高度、輸入框高度、標題欄寬度。
 const FIELD_H: f32 = 38.0;
-const FIELD_BOX_H: f32 = 30.0;
+pub(super) const FIELD_BOX_H: f32 = 30.0;
 const FIELD_LABEL_W: f32 = 96.0;
 
 /// 「帳號」群組：標題、已連結的帳號、輸入步驟與「新增帳號」。回傳下一個群組的起點。
@@ -2037,7 +2211,7 @@ pub(super) unsafe fn paint_accounts(
             y = paint_local(page, ui, w_idx, group, &local, (missing, above), y)?;
         }
         let title = if has_programs {
-            "其他登入方式"
+            "其他服務"
         } else {
             "帳號"
         };
@@ -2045,7 +2219,7 @@ pub(super) unsafe fn paint_accounts(
         let foot = FootLayout::new(
             page,
             match (models.is_empty(), sign_in) {
-                (_, true) if has_programs => "用瀏覽器登入，或連結其他服務",
+                (_, true) if has_programs => "用瀏覽器登入，或用 API 金鑰連結",
                 (false, _) => "",
                 (true, true) => "請登入帳號",
                 (true, false) => "未連結行事曆",
@@ -2065,14 +2239,14 @@ pub(super) unsafe fn paint_accounts(
             button: Some((AccountHit::CopyDiagnostics, "複製診斷資料")),
         });
         let diagnostics_h = diagnostics.as_ref().map_or(0.0, |n| n.height(page));
-        let find: Option<Vec<&AccountService>> =
+        let find: Option<Vec<FindGroup>> =
             step.as_ref().filter(|s| s.kind == StepKind::Find).map(|s| {
                 let typed = ui.inline_edit.as_ref().filter(|e| is_find_edit(e));
                 let text = typed.map_or(s.text.as_str(), |e| e.draft.as_str());
-                find_matches(&ui.accounts.view, group, entry, text)
+                find_groups(&ui.accounts.view, group, entry, text)
             });
         let foot_h = match (&step, &find) {
-            (_, Some(found)) => find_height(found.len()),
+            (_, Some(found)) => find_height(page, found),
             (Some(step), None) => step_height(page, step),
             (None, None) => foot.height(),
         };
@@ -2252,7 +2426,7 @@ impl NoteRow {
 /// 說明列標題的行高（13 DIP 的段落）。
 const NOTE_LINE_H: f32 = 18.0;
 
-fn to_focus(r: D2D_RECT_F) -> FocusRect {
+pub(super) fn to_focus(r: D2D_RECT_F) -> FocusRect {
     FocusRect::new(r.left, r.top, r.right, r.bottom)
 }
 
@@ -2910,33 +3084,106 @@ fn find_matches(
     entry: &ManagerWidgetEntry,
     text: &str,
 ) -> Vec<&'static AccountService> {
+    let groups = find_groups(view, group, entry, text);
+    groups.into_iter().flat_map(|(_, found)| found).collect()
+}
+
+/// 清單中的一段：標題與服務。
+type FindGroup = (&'static str, Vec<&'static AccountService>);
+
+/// 清單中排在前面的金鑰服務。
+const KNOWN: &[&str] = &[
+    "deepseek",
+    "moonshot",
+    "moonshotcn",
+    "zai",
+    "zhipu",
+    "ollama",
+    "elevenlabs",
+    "mimo",
+    "mimosg",
+    "stepfun",
+    "vercel",
+    "siliconflow",
+];
+
+/// 可以加入的服務，依加入的方式分段；沒有符合的段落不列出。
+fn find_groups(
+    view: &ManagerAccountsView,
+    group: &AccountGroup,
+    entry: &ManagerWidgetEntry,
+    text: &str,
+) -> Vec<FindGroup> {
     let wanted = text.trim().to_lowercase();
-    let services = group.services.iter();
-    services
-        .filter(|s| {
-            view.status(group.package, s.id) == ManagerAccountState::NotLinked
-                && view.offers_sign_in(entry, s.id)
-        })
-        .filter(|s| s.name.to_lowercase().contains(&wanted) || s.id.contains(&wanted))
+    let matches = |s: &&'static AccountService| {
+        let aliases = s.key.map_or("", |key| key.aliases);
+        s.name.to_lowercase().contains(&wanted)
+            || s.id.contains(&wanted)
+            || aliases.contains(&wanted)
+    };
+    let free = |s: &&'static AccountService| {
+        view.status(group.package, s.id) == ManagerAccountState::NotLinked
+    };
+    let services = || group.services.iter().filter(free).filter(matches);
+    let offered = |s: &&'static AccountService| view.offers_sign_in(entry, s.id);
+    // 已經找得到的程式在上面就有一列
+    let missing = |s: &&'static AccountService| view.local_source(s.id).is_some_and(|l| !l.found);
+    let mut keys: Vec<_> = services()
+        .filter(|s| s.key.is_some())
+        .filter(offered)
+        .collect();
+    // 最多人用的在前，其他依名稱
+    let known = |s: &AccountService| KNOWN.iter().position(|id| *id == s.id);
+    keys.sort_by_key(|s| (known(s).unwrap_or(KNOWN.len()), s.name.to_lowercase()));
+    let out = [
+        (
+            "用瀏覽器登入",
+            services()
+                .filter(|s| s.key.is_none())
+                .filter(offered)
+                .collect(),
+        ),
+        (
+            "用官方程式讀取",
+            services().filter(|s| !s.sign_in).filter(missing).collect(),
+        ),
+        ("用 API 金鑰", keys),
+    ];
+    out.into_iter()
+        .filter(|(_, found): &FindGroup| !found.is_empty())
         .collect()
 }
+
+/// 夠寬時排成兩欄。
+fn find_columns(page: &PageCtx<'_>) -> usize {
+    if page.x1 - page.x0 >= 420.0 { 2 } else { 1 }
+}
+
+/// 一段標題的高度。
+const FIND_TITLE_H: f32 = 26.0;
 
 /// 標題列與搜尋欄的高度。
 const FIND_HEAD_H: f32 = 38.0 + FIELD_H + 4.0;
 /// 清單中一個服務的高度。
-const FIND_ROW_H: f32 = 36.0;
+const FIND_ROW_H: f32 = 34.0;
 
 #[allow(clippy::cast_precision_loss)]
-fn find_height(count: usize) -> f32 {
-    FIND_HEAD_H + count.max(1) as f32 * FIND_ROW_H + 6.0
+fn find_height(page: &PageCtx<'_>, found: &[FindGroup]) -> f32 {
+    let columns = find_columns(page);
+    let groups: f32 = found
+        .iter()
+        .map(|(_, list)| FIND_TITLE_H + list.len().div_ceil(columns) as f32 * FIND_ROW_H)
+        .sum();
+    FIND_HEAD_H + if found.is_empty() { FIND_ROW_H } else { groups } + 8.0
 }
 
 /// 「加入其他服務」：搜尋欄與可以加入的服務，一列一個。
+#[allow(clippy::too_many_lines)] // 依序畫標題、搜尋欄與各段清單
 unsafe fn paint_find(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     w_idx: usize,
-    (typed, found): (&str, &[&AccountService]),
+    (typed, found): (&str, &[FindGroup]),
     y: f32,
 ) -> Result<(), RenderError> {
     let colors = page.colors;
@@ -2973,7 +3220,9 @@ unsafe fn paint_find(
             right,
             bottom: y + 38.0 + FIELD_BOX_H,
         };
-        paint_field_box(page, ui, w_idx, (typed, FIND_LABEL), field)?;
+        let id = HitId::Account(w_idx, AccountHit::FeedField);
+        let on = (page.ctx, page.dwrite(), colors);
+        paint_field_box(on, ui, id, (typed, FIND_LABEL), field)?;
         let mut top = y + FIND_HEAD_H;
         if found.is_empty() {
             let text = "沒有符合的服務";
@@ -2988,51 +3237,74 @@ unsafe fn paint_find(
                 live: true,
             });
         }
-        for service in found {
-            let id = HitId::Account(w_idx, AccountHit::Pick(service.id.to_string()));
+        let columns = find_columns(page);
+        #[allow(clippy::cast_precision_loss)]
+        let cell_w = (page.x1 - page.x0 - 12.0) / columns as f32;
+        for (title, services) in found {
             let rect = D2D_RECT_F {
-                left: page.x0 + 6.0,
-                top,
-                right: page.x1 - 6.0,
-                bottom: top + FIND_ROW_H,
+                top: top + 8.0,
+                ..line(top, FIND_TITLE_H, left)
             };
-            if ui.hovered.as_ref() == Some(&id) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect,
-                    radiusX: dropdown::BUTTON_RADIUS,
-                    radiusY: dropdown::BUTTON_RADIUS,
+            let color = colors.text_secondary;
+            draw_ui_text(page.ctx, page.dwrite(), title, 11.0, 500, rect, color, 0)?;
+            top += FIND_TITLE_H;
+            for (at, service) in services.iter().enumerate() {
+                let id = HitId::Account(w_idx, AccountHit::Pick(service.id.to_string()));
+                #[allow(clippy::cast_precision_loss)]
+                let cell_l = page.x0 + 6.0 + cell_w * (at % columns) as f32;
+                let rect = D2D_RECT_F {
+                    left: cell_l,
+                    top,
+                    right: cell_l + cell_w,
+                    bottom: top + FIND_ROW_H,
                 };
-                page.ctx
-                    .FillRoundedRectangle(&raw const rr, &solid(page.ctx, colors.control_hover)?);
+                let left = cell_l + CARD_PAD - 6.0;
+                if ui.hovered.as_ref() == Some(&id) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect,
+                        radiusX: dropdown::BUTTON_RADIUS,
+                        radiusY: dropdown::BUTTON_RADIUS,
+                    };
+                    page.ctx.FillRoundedRectangle(
+                        &raw const rr,
+                        &solid(page.ctx, colors.control_hover)?,
+                    );
+                }
+                let mid = top + FIND_ROW_H * 0.5;
+                let icon = D2D_RECT_F {
+                    left,
+                    top: mid - ICON * 0.5,
+                    right: left + ICON,
+                    bottom: mid + ICON * 0.5,
+                };
+                let _ = draw_vector_icon_on(
+                    page.ctx,
+                    page.gpu,
+                    page.stroke,
+                    service_icon(service),
+                    icon,
+                    colors.text_secondary,
+                    surface,
+                );
+                draw_ui_text(
+                    page.ctx,
+                    page.dwrite(),
+                    service.name,
+                    13.0,
+                    400,
+                    D2D_RECT_F {
+                        left: left + ICON + 10.0,
+                        right: rect.right - 6.0,
+                        ..rect
+                    },
+                    colors.text_primary,
+                    0,
+                )?;
+                ui.hits.push(HitZone { id, rect });
+                if at % columns + 1 == columns || at + 1 == services.len() {
+                    top += FIND_ROW_H;
+                }
             }
-            let mid = top + FIND_ROW_H * 0.5;
-            let icon = D2D_RECT_F {
-                left,
-                top: mid - ICON * 0.5,
-                right: left + ICON,
-                bottom: mid + ICON * 0.5,
-            };
-            let _ = draw_vector_icon_on(
-                page.ctx,
-                page.gpu,
-                page.stroke,
-                service_icon(service),
-                icon,
-                colors.text_secondary,
-                surface,
-            );
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                service.name,
-                13.0,
-                400,
-                line(top, FIND_ROW_H, left + ICON + 10.0),
-                colors.text_primary,
-                0,
-            )?;
-            ui.hits.push(HitZone { id, rect });
-            top += FIND_ROW_H;
         }
     }
     Ok(())
@@ -3069,19 +3341,20 @@ unsafe fn paint_step_field(
             colors.text_primary,
             0,
         )?;
-        paint_field_box(page, ui, w_idx, (&step.text, ""), rect)
+        let id = HitId::Account(w_idx, AccountHit::FeedField);
+        let on = (page.ctx, page.dwrite(), colors);
+        paint_field_box(on, ui, id, (&step.text, ""), rect)
     }
 }
 
-/// 步驟的輸入框；訂閱網址遮罩，搜尋文字照樣顯示。
-unsafe fn paint_field_box(
-    page: &PageCtx<'_>,
+/// 步驟與金鑰工作表的輸入框；訂閱網址遮罩，搜尋文字照樣顯示（金鑰的草稿本來就只有圓點）。
+pub(super) unsafe fn paint_field_box(
+    (ctx, dwrite, colors): (&ID2D1DeviceContext, &IDWriteFactory, &ManagerColors),
     ui: &mut ManagerUiState,
-    w_idx: usize,
+    id: HitId,
     (text, hint): (&str, &str),
     rect: D2D_RECT_F,
 ) -> Result<(), RenderError> {
-    let colors = page.colors;
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let rr = D2D1_ROUNDED_RECT {
@@ -3090,15 +3363,17 @@ unsafe fn paint_field_box(
             radiusY: 7.0,
         };
         let fill = gallery_paint::search_fill(colors);
-        page.ctx
-            .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
-        let edit = ui.inline_edit.as_mut().filter(|e| is_step_edit(e));
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, fill)?);
+        let edit = ui
+            .inline_edit
+            .as_mut()
+            .filter(|e| is_step_edit(e) || is_key_edit(e));
         let (stroke, width) = if edit.is_some() {
             (colors.accent_ui, 1.5)
         } else {
             (colors.control_border, 1.0)
         };
-        stroke_inset_rounded(page.ctx, rect, 7.0, stroke, width)?;
+        stroke_inset_rounded(ctx, rect, 7.0, stroke, width)?;
         let value = match edit {
             Some(edit) => {
                 edit.field_rect = Some(to_focus(rect));
@@ -3116,8 +3391,8 @@ unsafe fn paint_field_box(
                 (false, false) => value,
             };
             draw_ui_text(
-                page.ctx,
-                page.dwrite(),
+                ctx,
+                dwrite,
                 &shown,
                 13.0,
                 400,
@@ -3134,16 +3409,13 @@ unsafe fn paint_field_box(
                 0,
             )?;
         }
-        ui.hits.push(HitZone {
-            id: HitId::Account(w_idx, AccountHit::FeedField),
-            rect,
-        });
+        ui.hits.push(HitZone { id, rect });
     }
     Ok(())
 }
 
 /// 確認工作表的寬度。
-const CONFIRM_W: f32 = 400.0;
+pub(super) const CONFIRM_W: f32 = 400.0;
 /// 條列說明的文字縮排與兩點之間的距離。
 const BULLET_INDENT: f32 = 15.0;
 const BULLET_GAP: f32 = 8.0;
@@ -3285,11 +3557,11 @@ pub(super) unsafe fn paint_confirm_sheet(
 // ── 無障礙 ───────────────────────────────────────────────────────────────────
 
 /// 確認工作表的標題與說明。
-pub(super) fn sheet_text(ui: &ManagerUiState) -> Option<(&str, &str)> {
-    ui.accounts
-        .confirm
-        .as_ref()
-        .map(|c| (c.title.as_str(), c.body.as_str()))
+pub(super) fn sheet_text(ui: &ManagerUiState) -> Option<(String, String)> {
+    let confirm = ui.accounts.confirm.as_ref();
+    let key = ui.accounts.key.as_ref();
+    key.map(KeySheet::spoken)
+        .or_else(|| confirm.map(|c| (c.title.clone(), c.body.clone())))
 }
 
 /// 控制項識別碼。
@@ -3307,6 +3579,8 @@ pub(super) fn hit_key(w_idx: usize, hit: &AccountHit) -> String {
         AccountHit::PickProgram(id) => format!("{}:pick", id.as_deref().unwrap_or("local")),
         AccountHit::CopyDiagnostics => "diagnostics".to_string(),
         AccountHit::CopyCode(id) => format!("{id}:copy"),
+        AccountHit::KeyField => return "account-sheet:key".to_string(),
+        AccountHit::KeyPage => return "account-sheet:key-page".to_string(),
         AccountHit::FeedField => "feed:field".to_string(),
         AccountHit::FeedAdd => "feed:add".to_string(),
         AccountHit::FeedDismiss => "feed:dismiss".to_string(),
@@ -3325,6 +3599,7 @@ pub(super) const fn confirm_key(accept: bool) -> &'static str {
 }
 
 /// 朗讀用的 `(名稱, 說明, 是否為開啟選單的按鈕)`。
+#[allow(clippy::too_many_lines)] // 每種按鈕一段
 pub(super) fn describe(
     ui: &ManagerUiState,
     w_idx: usize,
@@ -3416,6 +3691,20 @@ pub(super) fn describe(
         }
         AccountHit::FeedAdd => button("加入".to_string(), "加入這個訂閱網址"),
         AccountHit::FeedDismiss => button("取消".to_string(), "不加入，回到帳號清單"),
+        AccountHit::KeyField => {
+            // 內容不朗讀，只說有沒有填
+            let edit = ui.inline_edit.as_ref();
+            let empty = edit.is_none_or(|e| e.draft.is_empty());
+            button(
+                "API 金鑰：編輯".to_string(),
+                if empty { "未填" } else { "已填" },
+            )
+        }
+        AccountHit::KeyPage => button("在瀏覽器建立金鑰".to_string(), "開啟服務的網站"),
+        AccountHit::Confirm(accept) if ui.accounts.key.is_some() => button(
+            if *accept { "加入" } else { "取消" }.to_string(),
+            if *accept { "檢查並保存金鑰" } else { "" },
+        ),
         AccountHit::Confirm(false) => button(
             ui.accounts.confirm.as_ref()?.dismiss_label().to_string(),
             "",
@@ -3450,6 +3739,8 @@ pub struct ManagerPreviewAccounts {
     pub notice: Option<String>,
     /// 顯示「關於這個登入」
     pub about: Option<String>,
+    /// 開啟貼上金鑰的工作表
+    pub key: Option<ManagerPreviewKey>,
     /// 顯示解除安裝這個小工具的確認工作表
     pub uninstall: bool,
     /// 確認工作表：會一併刪除的帳號內容
@@ -3484,6 +3775,9 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
             ui.accounts.confirm = build_notice(&entry, service, about, AccountHit::Add);
         }
     }
+    if let Some(key) = &preview.key {
+        super::key_sheet::apply_preview(ui, w_idx, key);
+    }
     if let Some(id) = &preview.confirm {
         ui.accounts.confirm = build_confirm(
             &ui.accounts.view,
@@ -3507,7 +3801,15 @@ pub(super) fn open_preview_menu(ui: &mut ManagerUiState, preview: &ManagerPrevie
         .fold(0.0, f32::max);
     // 清單下方留出選單的空間，看得到整個開啟的樣子
     let room = if preview.menu.is_some() { 170.0 } else { 40.0 };
-    let below = bottom + room - ui.window_height_dip;
+    let mut below = bottom + room - ui.window_height_dip;
+    // 尋找服務的清單比視窗高：從輸入框開始看
+    let field = ui
+        .hits
+        .iter()
+        .find(|z| matches!(z.id, HitId::Account(_, AccountHit::FeedField)));
+    if let Some(field) = field.filter(|_| preview.find.is_some()) {
+        below = below.min(field.rect.top - 150.0);
+    }
     if below > 0.0 {
         let max = super::compute_max_content_scroll(ui);
         let next = (ui.content_scroll.current + below).clamp(0.0, max);

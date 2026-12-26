@@ -115,6 +115,7 @@ mod host_options;
 mod ia;
 mod inline_field;
 mod instances;
+mod key_sheet;
 mod keyboard;
 mod list_field;
 mod modal_ticks;
@@ -137,7 +138,8 @@ mod update_ui;
 pub use accounts::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts, ManagerSignInWait,
+    ManagerKeyCheck, ManagerKeyState, ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts,
+    ManagerSignInWait,
 };
 pub use colors::HighContrastPalette;
 pub use community::{
@@ -157,6 +159,7 @@ pub use ia::{
 pub use instances::{
     instance_labels as manager_instance_labels, instance_name as manager_instance_name,
 };
+pub use key_sheet::ManagerPreviewKey;
 pub use list_field::ManagerPreviewList;
 pub use sheet::{
     LauncherSheet, OpenSheet, SheetCheck, SheetPoll, SheetRequest, TargetInspect, TargetPicker,
@@ -5433,6 +5436,10 @@ impl WindowRuntime<'_, '_> {
             self.submit_step_field(hwnd);
             return false;
         }
+        if editing.is_some_and(key_sheet::is_key_edit) {
+            self.submit_key(hwnd);
+            return false;
+        }
         if editing.and_then(home_ui::step_field).is_some() {
             self.submit_home_step(hwnd);
             return false;
@@ -5480,6 +5487,8 @@ impl WindowRuntime<'_, '_> {
         if accounts::is_step_edit(&edit) {
             // 帳號的輸入步驟：取消輸入就是收起整個步驟
             self.close_account_step(hwnd);
+        } else if key_sheet::is_key_edit(&edit) {
+            self.close_key_sheet(hwnd, None);
         } else if home_ui::step_field(&edit).is_some() {
             self.close_home_step(hwnd);
         } else if list_field::edit_input(&edit).is_some() {
@@ -5509,7 +5518,8 @@ impl WindowRuntime<'_, '_> {
         let visible_rect = edit.field_rect.filter(|r| {
             self.ui.active_tab == expected_tab
                 && self.ui.consent.is_none()
-                && !self.ui.accounts.sheet_open()
+                && (!self.ui.accounts.sheet_open()
+                    || key_sheet::is_key_edit(edit) && self.ui.accounts.key_accepts_input())
                 // 原生輸入欄會蓋在自繪的選單上：選單開啟期間改由自繪文字顯示草稿
                 && self.ui.menu.is_none()
                 // 捲到標題列底下時收起（原生輸入欄會蓋在標題列上）
@@ -5581,7 +5591,15 @@ impl WindowRuntime<'_, '_> {
                     let latest = field.text();
                     let mut finding = false;
                     if let Some(edit) = self.ui.inline_edit.as_mut() {
-                        finding = accounts::is_find_edit(edit) && edit.draft != latest;
+                        let latest = if key_sheet::is_key_edit(edit) {
+                            // 金鑰只留在輸入欄：畫面狀態只知道有幾個字
+                            let secret = deskkit_common::SecretText::new(latest);
+                            finding = secret.is_blank() != edit.draft.is_empty();
+                            key_sheet::dots(secret.expose())
+                        } else {
+                            finding = accounts::is_find_edit(edit) && edit.draft != latest;
+                            latest
+                        };
                         edit.draft = latest;
                     }
                     if finding {
@@ -5607,6 +5625,11 @@ impl WindowRuntime<'_, '_> {
                     let editing = self.ui.inline_edit.as_ref();
                     if editing.is_some_and(accounts::is_step_edit) {
                         self.tab_step_field(hwnd, shift);
+                        self.redraw(hwnd);
+                        return Some(LRESULT(0));
+                    }
+                    if editing.is_some_and(key_sheet::is_key_edit) {
+                        self.tab_key_field(hwnd, shift);
                         self.redraw(hwnd);
                         return Some(LRESULT(0));
                     }
@@ -9013,6 +9036,8 @@ unsafe fn paint_manager_window(
         } else if ui.scenes.sheet.is_some() {
             // 匯入版面的工作表（`R-27`）：同樣蓋在整個視窗上
             scene_ui::paint_import_sheet(ctx, dwrite, colors, ui)?;
+        } else if ui.accounts.key.is_some() {
+            key_sheet::paint(ctx, dwrite, colors, ui)?;
         } else if ui.accounts.sheet_open() {
             accounts::paint_confirm_sheet(ctx, dwrite, colors, ui)?;
         }
@@ -12928,6 +12953,9 @@ fn inline_edit_hidden(ui: &ManagerUiState) -> bool {
     };
     if accounts::is_step_edit(edit) {
         return accounts::step_hidden(ui);
+    }
+    if key_sheet::is_key_edit(edit) {
+        return ui.accounts.key.is_none();
     }
     if home_ui::step_field(edit).is_some() {
         return home_ui::step_hidden(ui);

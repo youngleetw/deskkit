@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use super::{
-    Call, Connector, DEVICE_GRANT, Fault, Link, Session, UsageSnapshot, balance, number,
+    Call, Connector, DEVICE_GRANT, Fault, Link, Session, Unit, UsageSnapshot, balance, number,
     read_device, read_tokens,
 };
 
@@ -88,5 +88,5 @@ pub(super) fn sign_in(link: &Link<'_>, client_id: &str) -> Result<Session, Strin
 
 /// `balanceUsd` 是目前可用的點數總額（美元）。
 fn parse(value: &Value) -> Result<UsageSnapshot, Fault> {
-    balance(number(value.get("balanceUsd")), true)
+    balance(number(value.get("balanceUsd")), Unit::Usd)
 }
