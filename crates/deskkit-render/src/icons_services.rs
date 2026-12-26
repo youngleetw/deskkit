@@ -3,10 +3,10 @@
 //!
 //! 本檔是自行繪製的向量近似圖形；[`brands`] 由外部的向量圖轉成（來源見
 //! `docs/THIRD_PARTY_ASSETS.md`）。14–20 DIP 時以輪廓與配色辨識。
-//! 品牌本身是多色或有固定色的圖示使用自己的顏色；標誌是黑白的（`OpenAI`、`OpenRouter`、Grok、
-//! GitHub Copilot、Kilo Code）沿用呼叫端的文字色。Mistral 與 `OpenCode` 要求不得改色：除了沒有資料的
-//! 狀態與高對比，一律使用原本的顏色。Poe 不使用其標誌，只畫字母 P；其他沒有可用標誌的服務用字母標誌（[`letter_mark`]）。名稱加上 `-mono`（例：`claude-mono`）時以呼叫端的顏色單色繪製，用於
-//! 沒有資料的狀態；高對比模式一律以呼叫端的系統色單色繪製。
+//! 品牌本身是多色或有固定色的圖示使用自己的顏色；標誌是黑白的（`OpenAI`、Grok、GitHub Copilot、
+//! Kilo Code）沿用呼叫端的文字色。不得改色的標誌見 [`fixed_shapes`]；要先取得同意才能使用的標誌不收錄，
+//! 用字母標誌（[`letter_mark`]）。名稱加上 `-mono`（例：`claude-mono`）是沒有資料時的單色版；
+//! 高對比模式一律以呼叫端的系統色單色繪製。
 
 #![allow(unsafe_code)]
 
@@ -43,7 +43,7 @@ const CLAY: ColorRgba = ColorRgba::new(0.851, 0.467, 0.341, 1.0);
 pub(crate) fn is_service_icon(name: &str) -> bool {
     matches!(
         name.strip_suffix("-mono").unwrap_or(name),
-        "claude" | "openai" | "gemini" | "antigravity" | "openrouter"
+        "claude" | "openai" | "gemini" | "antigravity"
     ) || shapes_of(name.strip_suffix("-mono").unwrap_or(name), false).is_some()
         || letter_mark(name.strip_suffix("-mono").unwrap_or(name)).is_some()
 }
@@ -55,6 +55,16 @@ pub(crate) unsafe fn draw_service_icon(
     color: ColorRgba,
     surface: IconSurface,
 ) -> Result<bool, RenderError> {
+    let base = name.strip_suffix("-mono").unwrap_or(name);
+    if !surface.high_contrast
+        && let Some(shapes) = fixed_shapes(base, base != name)
+    {
+        // 不透明，而且不用呼叫端的顏色；字母標誌（不是標誌）仍跟著文字色
+        let opaque = ColorRgba { a: 1.0, ..color };
+        // SAFETY: 呼叫端位於有效 Direct2D 繪製階段。
+        unsafe { draw_shapes(pen, &shapes, opaque, surface)? };
+        return Ok(true);
+    }
     let (name, surface) = match name.strip_suffix("-mono") {
         // 單色與高對比是同一種畫法
         Some(base) => (
@@ -73,7 +83,6 @@ pub(crate) unsafe fn draw_service_icon(
             "openai" => draw_openai(pen)?,
             "gemini" => draw_gemini(pen, color, surface)?,
             "antigravity" => draw_antigravity(pen, color, surface)?,
-            "openrouter" => draw_openrouter(pen)?,
             _ => match shapes_of(name, surface.high_contrast) {
                 Some(shapes) => draw_shapes(pen, shapes, color, surface)?,
                 None => match letter_mark(name) {
@@ -145,12 +154,11 @@ const fn stroke(tint: Tint, width: f32, steps: &'static [Step]) -> Shape {
 /// 以圖形資料描述的圖示；`mono` 為單色版（色塊互相重疊的標誌另外畫線稿）。
 fn shapes_of(name: &str, mono: bool) -> Option<&'static [Shape]> {
     Some(match name {
+        "openrouter" => OPENROUTER,
         "grok" => GROK,
         "copilot" => COPILOT,
         "opencode" if mono => OPENCODE_MONO,
         "opencode" => OPENCODE,
-        "kimi" => KIMI,
-        "minimax" => MINIMAX,
         "mistral" => MISTRAL,
         "huggingface" if mono => HUGGINGFACE_MONO,
         "huggingface" => HUGGINGFACE,
@@ -159,49 +167,86 @@ fn shapes_of(name: &str, mono: bool) -> Option<&'static [Shape]> {
         "google" => GOOGLE,
         "microsoft" => MICROSOFT,
         "icloud" => ICLOUD,
-        "deepseek" => brands::DEEPSEEK,
-        "moonshot" | "moonshotcn" => brands::MOONSHOT,
-        "zai" => brands::ZAI,
-        "zhipu" => brands::ZHIPU,
-        "ollama" => brands::OLLAMA,
         "elevenlabs" => brands::ELEVENLABS,
-        "doubao" => brands::DOUBAO,
-        "mimo" | "mimosg" => brands::MIMO,
-        "stepfun" => brands::STEPFUN,
-        "siliconflow" => brands::SILICONFLOW,
         "venice" => brands::VENICE,
         "manus" => brands::MANUS,
         "factory" => brands::FACTORY,
         "tavily" => brands::TAVILY,
-        "fal" => brands::FAL,
         "meshy" => brands::MESHY,
         "tripo" => brands::TRIPO,
         "parallel" => brands::PARALLEL,
         "soniox" => brands::SONIOX,
         "trustedrouter" => brands::TRUSTEDROUTER,
-        "morse" => brands::MORSE,
         _ => return None,
     })
 }
 
 use Step::{C, L, M, Z};
 
-/// 沒有可用標誌的服務：圓角色塊加上名稱的第一個字母（自行繪製，不模仿任何商標）。
+/// 不使用自己標誌的服務：圓角色塊加上名稱的第一個字母（自行繪製，不模仿任何商標）。
+///
+/// 標誌要先取得同意、品牌規範不允許，或找不到來源時都用它；底色是中性色，不是品牌色。
+/// 同一個字母的服務底色不同。
 fn letter_mark(name: &str) -> Option<(&'static [Step], ColorRgba)> {
     Some(match name {
         "muse" => (LETTER_M, rgb(0x0a, 0x66, 0xc2)),
+        "moonshot" => (LETTER_M, rgb(0x5f, 0x6b, 0x7a)),
+        "moonshotcn" => (LETTER_M, rgb(0x8a, 0x6f, 0x4e)),
+        "mimo" => (LETTER_M, rgb(0x3f, 0x8a, 0x5f)),
+        "mimosg" => (LETTER_M, rgb(0x2b, 0x8c, 0x99)),
+        "minimax" => (LETTER_M, rgb(0x7a, 0x5b, 0xb0)),
+        "morse" => (LETTER_M, rgb(0xad, 0x52, 0x74)),
         "synthetic" => (LETTER_S, rgb(0x5a, 0x6b, 0x2e)),
+        "sofya" => (LETTER_S, rgb(0xa6, 0x5a, 0x9a)),
+        "stepfun" => (LETTER_S, rgb(0x2f, 0x85, 0x83)),
+        "siliconflow" => (LETTER_S, rgb(0xb0, 0x64, 0x3c)),
+        "devpass" => (LETTER_D, rgb(0x2f, 0x8f, 0x5b)),
+        "deepseek" => (LETTER_D, rgb(0x7a, 0x62, 0x99)),
+        "doubao" => (LETTER_D, rgb(0xa8, 0x70, 0x3a)),
+        "zai" => (LETTER_Z, rgb(0x4a, 0x7f, 0xa8)),
+        "zhipu" => (LETTER_Z, rgb(0x8f, 0x6a, 0x3c)),
+        "kimi" => (LETTER_K, rgb(0x54, 0x79, 0x8c)),
+        "ollama" => (LETTER_O, rgb(0x76, 0x76, 0x7c)),
+        "fal" => (LETTER_F, rgb(0x5b, 0x72, 0xa0)),
+        "tavily" => (LETTER_T, rgb(0x6b, 0x7f, 0x52)),
         "vercel" => (LETTER_V, rgb(0x44, 0x44, 0x4a)),
         "linkup" => (LETTER_L, rgb(0x2c, 0x7b, 0xb8)),
-        "devpass" => (LETTER_D, rgb(0x2f, 0x8f, 0x5b)),
         "neuralwatt" => (LETTER_N, rgb(0x5e, 0x9a, 0x2b)),
         "hyper" => (LETTER_H, rgb(0xb1, 0x4a, 0xa8)),
         "aiand" => (LETTER_A, rgb(0x3b, 0x73, 0xc8)),
-        "sofya" => (LETTER_S, rgb(0xa6, 0x5a, 0x9a)),
         "xkiro" => (LETTER_X, rgb(0x6b, 0x57, 0xb8)),
         _ => return None,
     })
 }
+
+/// 可以使用但不能改色的標誌：不跟著文字色，也不變淡。單色版改用品牌自己的黑白版本，
+/// 沒有的用字母標誌。Windows 高對比仍然一律使用系統色。
+fn fixed_shapes(name: &str, mono: bool) -> Option<Vec<Shape>> {
+    let recoloured = |shapes: &[Shape]| {
+        let tint = BLACK_WHITE;
+        shapes.iter().map(|s| Shape { tint, ..*s }).collect()
+    };
+    Some(match (name, mono) {
+        ("mistral", true) => recoloured(MISTRAL),
+        ("opencode", true) => OPENCODE_MONO.to_vec(),
+        ("tavily", true) => {
+            let (steps, tile) = letter_mark(name)?;
+            letter_shapes(steps, tile, true).to_vec()
+        }
+        (
+            "mistral" | "opencode" | "tavily" | "venice" | "manus" | "openrouter" | "elevenlabs"
+            | "parallel",
+            _,
+        ) => shapes_of(name, false)?.to_vec(),
+        _ => return None,
+    })
+}
+
+/// 品牌提供的單色版本：深色底用白色，淺色底用黑色。
+const BLACK_WHITE: Tint = Tint::Paired {
+    on_dark: rgb(255, 255, 255),
+    on_light: rgb(0, 0, 0),
+};
 
 /// 字母標誌的底：圓角方塊。
 const TILE: &[Step] = &[
@@ -240,6 +285,31 @@ const LETTER_H: &[Step] = &[
     M(8.2, 12.0),
     L(15.8, 12.0),
 ];
+const LETTER_F: &[Step] = &[
+    M(9.0, 17.0),
+    L(9.0, 7.0),
+    L(15.8, 7.0),
+    M(9.0, 12.0),
+    L(14.6, 12.0),
+];
+const LETTER_K: &[Step] = &[
+    M(8.6, 7.0),
+    L(8.6, 17.0),
+    M(15.8, 7.0),
+    L(8.6, 13.0),
+    M(11.2, 10.8),
+    L(16.2, 17.0),
+];
+const LETTER_O: &[Step] = &[
+    M(12.0, 6.8),
+    C(15.0, 6.8, 17.0, 9.0, 17.0, 12.0),
+    C(17.0, 15.0, 15.0, 17.2, 12.0, 17.2),
+    C(9.0, 17.2, 7.0, 15.0, 7.0, 12.0),
+    C(7.0, 9.0, 9.0, 6.8, 12.0, 6.8),
+    Z,
+];
+const LETTER_T: &[Step] = &[M(7.4, 7.0), L(16.6, 7.0), M(12.0, 7.0), L(12.0, 17.0)];
+const LETTER_Z: &[Step] = &[M(8.0, 7.0), L(16.0, 7.0), L(8.0, 17.0), L(16.0, 17.0)];
 const LETTER_L: &[Step] = &[M(9.4, 7.0), L(9.4, 17.0), L(15.6, 17.0)];
 const LETTER_M: &[Step] = &[
     M(7.2, 17.0),
@@ -273,6 +343,31 @@ fn letter_shapes(steps: &'static [Step], tile: ColorRgba, mono: bool) -> [Shape;
         ]
     }
 }
+
+/// 官方的 Glyph（Ink 與 Cloud 兩種顏色）。
+const OPENROUTER: &[Shape] = &[fill(
+    Tint::Paired {
+        on_dark: rgb(0xfc, 0xfc, 0xfe),
+        on_light: rgb(0x03, 0x08, 0x0a),
+    },
+    &[
+        M(18.34, 4.00),
+        C(20.97, 4.00, 23.10, 6.15, 23.10, 8.80),
+        C(23.10, 11.45, 20.97, 13.60, 18.34, 13.60),
+        L(23.06, 18.36),
+        C(23.66, 18.96, 23.24, 20.00, 22.39, 20.00),
+        L(8.83, 20.00),
+        C(4.45, 20.00, 0.90, 16.42, 0.90, 12.00),
+        C(0.90, 7.58, 4.45, 4.00, 8.83, 4.00),
+        Z,
+        M(8.83, 7.20),
+        C(6.20, 7.20, 4.07, 9.35, 4.07, 12.00),
+        C(4.07, 14.65, 6.20, 16.80, 8.83, 16.80),
+        C(11.46, 16.80, 13.59, 14.65, 13.59, 12.00),
+        C(13.59, 9.35, 11.46, 7.20, 8.83, 7.20),
+        Z,
+    ],
+)];
 
 /// 被斜線劃開的圓環：左上弧連到左下的尾巴，右下弧往右上收尖。
 const GROK: &[Shape] = &[
@@ -349,15 +444,15 @@ const COPILOT: &[Shape] = &[
 const OPENCODE: &[Shape] = &[
     fill(
         Tint::Paired {
-            on_dark: rgb(90, 88, 88),
-            on_light: rgb(230, 229, 230),
+            on_dark: rgb(0x4b, 0x4b, 0x4b),
+            on_light: rgb(0xd2, 0xd2, 0xd2),
         },
         &[M(7.9, 10.4), L(16.1, 10.4), L(16.1, 18.1), L(7.9, 18.1), Z],
     ),
     fill(
         Tint::Paired {
-            on_dark: rgb(255, 255, 255),
-            on_light: rgb(23, 24, 28),
+            on_dark: rgb(0xee, 0xee, 0xee),
+            on_light: rgb(0x1f, 0x1f, 0x1f),
         },
         &[
             M(4.0, 2.0),
@@ -620,65 +715,6 @@ const ICLOUD: &[Shape] = &[fill(
         C(20.9, 9.9, 23.0, 12.0, 23.0, 14.6),
         C(23.0, 17.3, 20.8, 19.4, 18.0, 19.4),
         Z,
-    ],
-)];
-
-/// 字母 K，右上角一點藍。
-const KIMI: &[Shape] = &[
-    fill(
-        Tint::Ink,
-        &[
-            M(2.6, 4.2),
-            L(5.9, 4.2),
-            L(5.9, 12.4),
-            L(14.0, 4.2),
-            L(18.6, 4.2),
-            L(11.0, 11.9),
-            L(17.0, 16.4),
-            C(18.0, 17.2, 19.0, 17.5, 20.2, 17.6),
-            L(20.2, 21.0),
-            C(18.2, 20.9, 16.6, 20.3, 15.0, 19.2),
-            L(8.6, 14.4),
-            L(5.9, 17.0),
-            L(5.9, 20.8),
-            L(2.6, 20.8),
-            Z,
-        ],
-    ),
-    fill(
-        Tint::Solid(rgb(23, 131, 255)),
-        &[
-            M(19.6, 4.6),
-            L(19.6, 2.6),
-            C(19.6, 1.2, 20.5, 0.4, 21.7, 0.4),
-            C(23.0, 0.4, 23.9, 1.3, 23.9, 2.5),
-            C(23.9, 3.7, 23.0, 4.6, 21.7, 4.6),
-            Z,
-        ],
-    ),
-];
-
-const MINIMAX_TINT: Tint = Tint::Across(rgb(226, 22, 126), rgb(254, 96, 60));
-
-/// 高低起伏的聲波：一筆連續的圓角線條。
-const MINIMAX: &[Shape] = &[stroke(
-    MINIMAX_TINT,
-    1.9,
-    &[
-        M(1.2, 11.6),
-        L(1.2, 13.2),
-        C(1.2, 15.6, 4.8, 15.6, 4.8, 13.2),
-        L(4.8, 9.6),
-        C(4.8, 7.2, 8.4, 7.2, 8.4, 9.6),
-        L(8.4, 17.6),
-        C(8.4, 20.0, 12.0, 20.0, 12.0, 17.6),
-        L(12.0, 5.0),
-        C(12.0, 2.4, 15.6, 2.4, 15.6, 5.0),
-        L(15.6, 17.6),
-        C(15.6, 20.0, 19.2, 20.0, 19.2, 17.6),
-        L(19.2, 9.6),
-        C(19.2, 7.2, 22.8, 7.2, 22.8, 9.6),
-        L(22.8, 14.4),
     ],
 )];
 
@@ -1071,51 +1107,9 @@ unsafe fn draw_antigravity(
     Ok(())
 }
 
-/// 一條線分岔成上下兩個向右的箭頭。
-unsafe fn draw_openrouter(pen: &IconPen<'_>) -> Result<(), RenderError> {
-    // SAFETY: 路徑於本區塊建立、關閉並立即描線與填色。
-    unsafe {
-        let path = pen
-            .gpu
-            .d2d_factory
-            .CreatePathGeometry()
-            .map_err(|e| classify_dx_error("openrouter icon", &e))?;
-        let sink = path
-            .Open()
-            .map_err(|e| classify_dx_error("openrouter icon open", &e))?;
-        for side in [-1.0_f32, 1.0] {
-            sink.BeginFigure(at(pen, (-0.92, 0.0)), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: at(pen, (-0.28, 0.0)),
-                point2: at(pen, (-0.22, 0.50 * side)),
-                point3: at(pen, (0.46, 0.50 * side)),
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-        }
-        sink.Close()
-            .map_err(|e| classify_dx_error("openrouter icon close", &e))?;
-        pen.ctx
-            .DrawGeometry(&path, pen.brush, (pen.r * 0.24).max(1.2), pen.stroke);
-        for side in [-1.0_f32, 1.0] {
-            let y = 0.50 * side;
-            crate::icons::draw_filled_polygon(
-                pen.ctx,
-                pen.gpu,
-                &[
-                    at(pen, (0.36, y - 0.40)),
-                    at(pen, (1.0, y)),
-                    at(pen, (0.36, y + 0.40)),
-                ],
-                pen.brush,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Tint, is_service_icon, shapes_of};
+    use super::{Tint, fixed_shapes, is_service_icon, letter_mark, shapes_of};
     use crate::theme::{contrast_of, relative_luminance};
     use deskkit_common::ColorRgba;
 
@@ -1165,5 +1159,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 要先取得同意才能使用的標誌：只畫字母；同一個字母的底色分得出來。
+    #[test]
+    fn marks_that_need_permission_are_letters() {
+        for name in [
+            "deepseek",
+            "moonshot",
+            "moonshotcn",
+            "kimi",
+            "zai",
+            "zhipu",
+            "ollama",
+            "doubao",
+            "mimo",
+            "mimosg",
+            "stepfun",
+            "siliconflow",
+            "fal",
+            "morse",
+            "minimax",
+            "vercel",
+            "muse",
+        ] {
+            assert!(shapes_of(name, false).is_none(), "{name}");
+            assert!(letter_mark(name).is_some(), "{name}");
+        }
+        let tiles: Vec<_> = deskkit_common::ai_providers::AI_PROVIDERS
+            .iter()
+            .filter_map(|p| Some((p.icon, letter_mark(p.icon)?)))
+            .collect();
+        for (at, (a, (letter, x))) in tiles.iter().enumerate() {
+            for (b, (other, y)) in &tiles[at + 1..] {
+                let apart = (x.r - y.r).abs() + (x.g - y.g).abs() + (x.b - y.b).abs();
+                assert!(
+                    !std::ptr::eq(*letter, *other) || apart > 0.15,
+                    "{a} {b}: {apart:.2}"
+                );
+            }
+        }
+    }
+
+    /// 不能改色的標誌：除了 Windows 高對比，任何狀態都不使用呼叫端的顏色。
+    #[test]
+    fn marks_that_must_not_be_recoloured_never_follow_the_text() {
+        for name in ["mistral", "opencode", "venice", "manus", "openrouter"] {
+            for mono in [false, true] {
+                let shapes = fixed_shapes(name, mono).expect(name);
+                assert!(!shapes.is_empty());
+                assert!(
+                    shapes.iter().all(|s| !matches!(s.tint, Tint::Ink)),
+                    "{name}"
+                );
+            }
+        }
+        // 沒有確認過單色版本：改用字母
+        assert_eq!(fixed_shapes("tavily", true).map(|s| s.len()), Some(2));
     }
 }

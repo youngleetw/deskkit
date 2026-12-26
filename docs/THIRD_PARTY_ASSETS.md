@@ -11,16 +11,42 @@
 - **修改**：換成由地球看去的正射投影、轉為灰階並縮小；高度只取相對起伏
 - **聲明**：沒有使用 NASA 的標誌，NASA 與上述單位沒有認可或贊助 DeskKit
 
-## AI 服務的標誌
+## 服務的標誌
 
-- **檔案**：`crates/deskkit-render/src/icons_brands.rs`（由下列 SVG 轉成路徑，2026-12-26 下載；只改了大小與位置，另有註明的除外）
-- **用途**：在 AI 使用量小工具與設定頁指出是哪一個服務。標誌與商標屬於各服務，它們沒有認可或贊助 DeskKit
-- **`@lobehub/icons-static-svg` 1.107.0**，Copyright (c) 2023 LobeHub，MIT 授權，<https://github.com/lobehub/lobe-icons>：DeepSeek、Moonshot AI、Z.ai、智譜、Ollama、ElevenLabs、豆包、StepFun、SiliconFlow、Venice、Manus、Tavily、fal、Meshy、Tripo。StepFun 的漸層改為左右方向；SiliconFlow、智譜與豆包的藍（紫）色在深色主題稍微調亮
-- **Simple Icons 16.41.0**，CC0 1.0，<https://simpleicons.org>：小米（用於小米 MiMo）
-- **CodexBar**，Copyright (c) 2026 Peter Steinberger，MIT 授權，<https://github.com/steipete/CodexBar>；它的 `docs/provider-brand-icons.md` 記載取自各服務的官方網站：Parallel（<https://parallel.ai/>）、Soniox（<https://soniox.com/>）、TrustedRouter（<https://trustedrouter.com/>）、Morse（<https://trymorse.ai/>）。一律用文字色繪製
-- **Factory**：<https://factory.ai/favicon.svg>，去掉黑色底，用文字色繪製
-- **看過的品牌規範**：ElevenLabs（<https://elevenlabs.io/brand>）與 Manus（<https://manus.im/brand>）沒有禁止這種用法，標誌只用黑、白、灰。Vercel（<https://vercel.com/geist/brands>）與 Meta（<https://www.meta.com/brand/resources/meta/company-brand/>）要求事先取得同意，因此 Vercel AI Gateway 與 Muse Code 使用字母。其他服務沒有找到公開的規範
-- **使用字母的其他服務**：Linkup、Synthetic、DevPass、Neuralwatt、Charm Hyper、ai&、Sofya、xKiro（沒有找到適合小尺寸而且來源清楚的標誌）
+標誌與商標屬於各服務的擁有者，DeskKit 只用它們指出是哪一個服務；這些公司沒有認可、贊助 DeskKit，也沒有合作關係。圖檔的授權（MIT、CC0）只涵蓋圖檔本身，不包含商標的使用權。
+
+**規則**：規範要求事先取得同意的標誌不收錄，程式碼裡也不放路徑資料，一律使用字母標誌（自己畫的圓角色塊加上第一個字母，底色不用品牌色）。不能改色的標誌只用品牌提供的顏色；沒有資料時改用品牌的黑白版本，沒有的用字母。Windows 高對比為了看得清楚，一律使用系統色。
+
+目前畫出的標誌（`crates/deskkit-render/src/icons_services.rs` 與 `icons_brands.rs`；規範的頁面在 2026-12-27 查看）：
+
+| 服務 | 圖形來源 | 規範 | 用法 |
+|---|---|---|---|
+| ChatGPT／Codex（OpenAI） | 自行描繪的近似圖形 | <https://openai.com/brand/> | 文字色 |
+| Claude（Anthropic） | 自行描繪的近似圖形 | <https://www.anthropic.com/legal/trademark-guidelines>（要求使用前取得核可；依維護者的決定保留） | 陶土色；沒有資料時為灰色 |
+| Google Antigravity、Gemini | 自行描繪的近似圖形 | <https://about.google/brand-resource-center/> | 原色；沒有資料時為灰色 |
+| OpenRouter | 官方 Glyph，<https://openrouter.ai/brand> | 同左：不可變形、改色或改造 | 只用官方的 Ink 與 Cloud |
+| Mistral | 自行描繪的近似圖形 | <https://mistral.ai/brand> | 原色；沒有資料時為黑或白 |
+| OpenCode | 依官方標誌的比例描繪 | <https://opencode.ai/brand> | 官方的深、淺兩種配色；沒有資料時只有外框 |
+| Venice | `@lobehub/icons-static-svg` | <https://venice.ai/brand> | 只用 Deep Blue 與 Off White |
+| Manus | `@lobehub/icons-static-svg` | <https://manus.im/brand> | 只用品牌的黑與白 |
+| Tavily | `@lobehub/icons-static-svg` | <https://www.tavily.com/brand>（一般使用要書面同意；為了指出服務的引用是例外，但不可修改） | 原色；沒有資料時為字母 |
+| ElevenLabs | `@lobehub/icons-static-svg` | <https://elevenlabs.io/brand> | 黑與白 |
+| Parallel | CodexBar | <https://parallel.ai/brand> | 黑與白 |
+| Soniox | CodexBar | <https://soniox.com/brand>（建議單色） | 文字色 |
+| Hugging Face | 自行描繪的近似圖形 | <https://huggingface.co/brand> | 原色；沒有資料時為單色 |
+| Kilo Code | 自行描繪的近似圖形 | 沒有找到公開的規範 | 文字色 |
+| Factory Droid | <https://factory.ai/favicon.svg>，去掉黑色底 | 沒有找到公開的規範 | 文字色 |
+| Meshy、Tripo | `@lobehub/icons-static-svg` | 沒有找到公開的規範 | 原色；沒有資料時為單色 |
+| TrustedRouter | CodexBar | 沒有找到公開的規範 | 文字色 |
+| Google、Microsoft（行事曆與待辦） | 自行描繪的近似圖形 | <https://about.google/brand-resource-center/>、<https://www.microsoft.com/legal/intellectualproperty/trademarks> | 原色 |
+| Grok、GitHub Copilot（目前沒有開放，畫面上不會出現） | 自行描繪的近似圖形 | <https://x.ai/legal/brand-guidelines>、<https://brand.github.com/> | 文字色 |
+
+- **`@lobehub/icons-static-svg` 1.107.0**，Copyright (c) 2023 LobeHub，MIT 授權，<https://github.com/lobehub/lobe-icons>（2026-12-26 下載）
+- **CodexBar**，Copyright (c) 2026 Peter Steinberger，MIT 授權，<https://github.com/steipete/CodexBar>；它的 `docs/provider-brand-icons.md` 記載圖形取自各服務的官方網站
+- **使用字母**：
+  - 需要事先同意：DeepSeek、Moonshot AI（兩區）、Kimi Code、Z.ai、智譜、Ollama、豆包、小米 MiMo（兩區）、StepFun、SiliconFlow、fal、Morse、MiniMax、Vercel AI Gateway（<https://vercel.com/geist/brands>）、Muse Code（<https://www.meta.com/brand/resources/meta/company-brand/>）
+  - 沒有找到適合小尺寸而且來源清楚的標誌：Linkup、Synthetic、DevPass、Neuralwatt、Charm Hyper、ai&、Sofya、xKiro
+  - Poe 的授權只限宣傳自己的機器人，使用字母 P。iCloud 用一般的雲朵圖形，不是 Apple 的標誌
 
 上述 MIT 授權的內容依下列條款使用：
 
