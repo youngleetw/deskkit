@@ -8,8 +8,8 @@ use deskkit_common::package::PackageRegistry;
 use deskkit_render::{
     HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountState, ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput,
-    ManagerLocalSource, ManagerPreviewAccounts, ManagerPreviewOverlay, ManagerSignInWait,
-    SharedGpuDevice, render_manager_preview_png_with,
+    ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts, ManagerPreviewOverlay,
+    ManagerSignInWait, SharedGpuDevice, render_manager_preview_png_with,
 };
 
 use super::{account_services, group};
@@ -46,12 +46,7 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                 package: package.to_string(),
                 service: (*service).to_string(),
                 state: *state,
-                code: None,
-                wait: None,
-                detail: None,
-                local: false,
-                signed_in: false,
-                unsaved: 0,
+                ..ManagerAccountStatus::default()
             })
             .collect(),
         // 示範有內建用戶端的版本
@@ -67,7 +62,7 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                     .collect(),
             })
             .collect(),
-        local: [("gemini", "agy"), ("claude", "Claude Code")]
+        local: PROGRAMS
             .map(|(service, program)| ManagerLocalSource {
                 service: service.to_string(),
                 program: program.to_string(),
@@ -80,6 +75,91 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
         )],
         ..ManagerAccountsView::default()
     }
+}
+
+/// 可以直接讀取用量的官方程式。
+const PROGRAMS: [(&str, &str); 3] = [
+    ("codex", "Codex"),
+    ("claude", "Claude Code"),
+    ("gemini", "agy"),
+];
+
+/// 預覽中一個官方程式的情況。
+#[derive(Clone, Copy)]
+enum ProgramState {
+    Shown(&'static str),
+    Step(u8),
+    Need(ManagerLocalNeed),
+}
+
+/// 從官方程式讀取的服務各自的狀態；沒有提到的還沒使用。
+fn programs(states: &[(&str, ManagerAccountState, ProgramState)]) -> ManagerAccountsView {
+    let mut v = view(AI, &[]);
+    for (service, state, how) in states {
+        let mut shown = ManagerAccountStatus {
+            package: AI.to_string(),
+            service: (*service).to_string(),
+            state: *state,
+            local: true,
+            ..ManagerAccountStatus::default()
+        };
+        match how {
+            ProgramState::Shown(text) => shown.detail = Some((*text).to_string()),
+            ProgramState::Step(step) => shown.step = Some((*step, 3)),
+            ProgramState::Need(need) => shown.need = Some(*need),
+        }
+        v.statuses.push(shown);
+    }
+    v
+}
+
+/// 只找得到這幾個服務的官方程式。
+fn only_found(mut v: ManagerAccountsView, found: &[&str]) -> ManagerAccountsView {
+    for source in &mut v.local {
+        source.found = found.contains(&source.service.as_str());
+    }
+    v
+}
+
+/// 官方程式各種狀態的預覽。
+fn program_shots() -> Vec<(&'static str, ManagerAccountsView)> {
+    use ManagerAccountState::{Failed, Linked, NoUsage, ReadingUsage};
+    use ProgramState::{Need, Shown, Step};
+    let codex = Shown("來自 Codex：5 小時剩 82%，每週剩 58%");
+    let claude = Shown("來自 Claude Code：5 小時剩 63%，每週剩 92%");
+    let agy = Shown("來自 agy：Gemini 5 小時剩 88%，每週剩 97%");
+    let shown = [
+        ("codex", Linked, codex),
+        ("claude", Linked, claude),
+        ("gemini", Linked, agy),
+    ];
+    let signed_out = [
+        ("claude", Failed, Need(ManagerLocalNeed::SignIn)),
+        ("gemini", Failed, Need(ManagerLocalNeed::Return)),
+    ];
+    let lost = programs(&[("claude", Failed, Need(ManagerLocalNeed::Locate))]);
+    let mut refused = view(AI, &[("claude", NoUsage)]);
+    refused.notice = Some(notice(
+        AI,
+        "gemini",
+        "Google Antigravity：授權被拒絕或已取消",
+    ));
+    let mut copied = programs(&shown[1..2]);
+    copied.diagnostics_copied = true;
+    vec![
+        ("ai_p_found", view(AI, &[])),
+        (
+            "ai_p_reading",
+            programs(&[("claude", ReadingUsage, Step(2))]),
+        ),
+        ("ai_p_shown", programs(&shown)),
+        ("ai_p_signed_out", programs(&signed_out)),
+        ("ai_p_not_found", only_found(view(AI, &[]), &[])),
+        ("ai_p_some_found", only_found(view(AI, &[]), &["claude"])),
+        ("ai_p_lost", only_found(lost, &["codex"])),
+        ("ai_p_refused", refused),
+        ("ai_p_copied", copied),
+    ]
 }
 
 /// 等待瀏覽器的帳號目前的情況。
@@ -115,7 +195,11 @@ fn shots() -> Vec<AccountShot> {
     let time_some = view(TIME, &[("calendar_google", Linked)]);
     let focus_some = view(FOCUS, &[("todo_google", Linked), ("todo_apple", Linked)]);
     let ai_many = ["codex", "claude", "gemini", "openrouter", "kimi", "mistral"];
-    let mut out = vec![
+    let mut out: Vec<AccountShot> = program_shots()
+        .into_iter()
+        .map(|(name, v)| shot(AI, name, v))
+        .collect();
+    out.extend([
         shot(AI, "ai_six", view(AI, &ai_many.map(|id| (id, Linked)))),
         shot(AI, "ai_none", view("", &[])),
         shot(AI, "ai_one", view(AI, &[("codex", Linked)])),
@@ -127,7 +211,7 @@ fn shots() -> Vec<AccountShot> {
             config: FEEDS,
             ..shot(TIME, "time_some", time_some.clone())
         },
-    ];
+    ]);
     // 等待瀏覽器
     for (package, name, states) in [
         (
@@ -228,25 +312,19 @@ fn shots() -> Vec<AccountShot> {
     let mut no_program = no_usage.clone();
     no_program.local.clear();
     out.push(shot(AI, "ai_no_usage_no_program", no_program));
-    // 從官方程式讀取：正常、還沒登入、第一次讀取
-    let agy = "使用這台電腦上的 agy";
-    let mut local = view(AI, &[("claude", Failed), ("gemini", Linked)]);
-    set_detail(&mut local, "gemini", agy, true);
-    let sign_in = "Claude Code 還沒登入，請在終端機執行 claude 登入";
-    set_detail(&mut local, "claude", sign_in, true);
-    out.push(shot(AI, "ai_local", local.clone()));
-    let mut local_first = view(AI, &[("gemini", ReadingUsage)]);
-    set_detail(&mut local_first, "gemini", agy, true);
-    out.push(shot(AI, "ai_local_reading", local_first));
-    let mut missing = view("", &[]);
-    for source in &mut missing.local {
-        source.found = source.service != "gemini";
-    }
+    // 從官方程式讀取的選單
+    let mut local = view(AI, &[("gemini", Linked)]);
+    set_detail(&mut local, "gemini", "來自 agy：每週剩 97%", true);
     out.push(AccountShot {
         config: FEEDS,
         ..shot(TIME, "time_failed", time_failed)
     });
     out.push(shot(FOCUS, "focus_failed", focus_failed));
+    for (name, text) in [("ai_p_find", ""), ("ai_p_find_typed", "open")] {
+        let mut find = shot(AI, name, ai_some.clone());
+        find.accounts.find = Some(text.to_string());
+        out.push(find);
+    }
     let mut feed = shot(TIME, "time_step_feed", view("", &[]));
     feed.accounts.feed = true;
     out.push(feed);
@@ -279,9 +357,6 @@ fn shots() -> Vec<AccountShot> {
     for (package, name, v, menu) in [
         (AI, "ai_menu", ai_some.clone(), "claude"),
         (AI, "ai_menu_expired", ai_failed, "claude"),
-        (AI, "ai_add", ai_some.clone(), "add"),
-        (AI, "ai_add_none", view("", &[]), "add"),
-        (AI, "ai_add_missing", missing, "add"),
         (AI, "ai_menu_local", local, "gemini"),
         (AI, "ai_menu_switch", no_usage, "gemini"),
         (TIME, "time_menu", time_some, "calendar_google"),
@@ -320,7 +395,7 @@ pub fn render_previews(
     registry: &PackageRegistry,
     base: &ManagerCenterInput,
     thumbs: &mut PreviewThumbnails,
-    out_dir: &Path,
+    (out_dir, wanted): (&Path, &dyn Fn(&str) -> bool),
 ) -> Result<()> {
     // (標籤, 主題, 視窗大小, 倍率)
     let variants = [
@@ -341,6 +416,10 @@ pub fn render_previews(
         };
         debug_assert!(group(shot.package).is_some());
         for (tag, theme, window_size_dip, scale) in variants {
+            let name = format!("manager_accounts_{}_{tag}", shot.name);
+            if !wanted(&name) {
+                continue;
+            }
             let mut input = base.clone();
             input.theme = theme;
             if theme == ThemeMode::HighContrast {
@@ -396,7 +475,7 @@ pub fn render_previews(
                 accounts: Some(shot.accounts.clone()),
                 ..ManagerPreviewOverlay::default()
             };
-            let path = out_dir.join(format!("manager_accounts_{}_{tag}.png", shot.name));
+            let path = out_dir.join(format!("{name}.png"));
             render_manager_preview_png_with(
                 gpu,
                 &input,

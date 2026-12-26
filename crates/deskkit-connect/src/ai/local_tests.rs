@@ -1,215 +1,290 @@
 use std::cell::RefCell;
 
 use super::*;
-use crate::ai_login::{MAX_QUOTAS, has_credential, save_credential};
+use crate::ai_login::{has_credential, save_credential};
 
-/// `agy usage --json`（1.6.4）的實際格式；帳號與對話的內容已換掉。
-const AGY: &str = r#"{
-  "conversation_id": "SECRET", "status": "SUCCESS", "response": "SECRET", "num_turns": 0,
-  "usage": {"input_tokens": 99, "output_tokens": 98, "total_tokens": 97},
-  "command": {"name": "usage", "data": {"description": "SECRET", "groups": [
-    {"name": "Gemini Models", "description": "Models within this group: …", "buckets": [
-      {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
-       "remaining_fraction": 0.9894004464149475, "reset_time": "2027-01-01T10:11:46Z"},
-      {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
-       "remaining_fraction": 0.25, "reset_time": "2026-12-25T15:11:46Z"}]},
-    {"name": "Claude and GPT models", "buckets": [
-      {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1},
-      {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h"}]}
-  ]}}
-}"#;
+const AGY: &str = include_str!("fixtures/agy_usage.json");
+const CLAUDE: &str = include_str!("fixtures/claude_usage.jsonl");
 
-/// Agent SDK 參考文件的 `SDKUsageReport`，附在 `assistant` 訊息上。
-const CLAUDE: &str = concat!(
-    r#"{"type":"system","subtype":"init","session_id":"SECRET"}"#,
-    "\n",
-    r#"{"type":"assistant","message":{"content":[{"type":"text","text":"SECRET"}]},"usage_report":{"session":{"total_cost_usd":0},"rate_limits":{"limits":[{"kind":"session","group":"session","percent":37.4,"resets_at":"2026-12-25T15:00:00+00:00","severity":"normal","is_active":true},{"kind":"weekly_all","group":"weekly","percent":8,"resets_at":null,"severity":"normal","is_active":false},{"kind":"weekly_scoped","group":"weekly","percent":90,"resets_at":null,"severity":"warning","is_active":false}],"extra_usage":null}}}"#,
-    "\n",
-    r#"{"type":"result","subtype":"success","is_error":false,"result":"SECRET"}"#,
-    "\n",
-);
+/// 一次執行：參數與回覆。交談時每一則送出的訊息也是一次，參數是方法名稱。
+type Reply = Result<(bool, &'static str), RunFault>;
+type Turn = (&'static str, Reply);
 
-fn quota(group: &str, seconds: u64, used: u8, reset: Option<u64>) -> Quota {
-    Quota {
-        group: group.to_string(),
-        window: Window::Seconds(seconds),
-        used,
-        reset,
+/// 依序以固定的結果代替官方程式。
+pub(super) struct Script(RefCell<Vec<Turn>>);
+
+impl Script {
+    fn answer(&self, asked: &str) -> Reply {
+        let mut left = self.0.borrow_mut();
+        assert!(!left.is_empty(), "不該再執行 {asked}");
+        let (expected, reply) = left.remove(0);
+        assert!(asked.starts_with(expected), "{asked} / {expected}");
+        reply
     }
 }
 
-fn usage(quotas: Vec<Quota>) -> Report {
-    Report::Usage(UsageSnapshot::new(None, quotas).expect("quotas"))
-}
-
-/// `agy` 回報的是剩餘；沒有寫剩餘量的那一項是不知道，不是用完。
-#[test]
-fn agy_reports_what_is_left_and_missing_is_unknown() {
-    assert_eq!(
-        parse_agy(AGY),
-        usage(vec![
-            quota("Gemini", ONE_WEEK, 1, Some(1_798_798_306)),
-            quota("Gemini", FIVE_HOURS, 75, Some(1_798_211_506)),
-            quota("Claude/GPT", ONE_WEEK, 0, None),
-        ])
-    );
-    let with = |bucket: &str| {
-        parse_agy(&format!(
-            r#"{{"command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{bucket}]}}]}}}}}}"#
-        ))
-    };
-    for bucket in [
-        r#"{"window":"5h","remaining_fraction":1.5}"#,
-        r#"{"window":"5h","remaining_fraction":-0.1}"#,
-        r#"{"window":"5h","remaining_fraction":"0.5"}"#,
-        r#"{"window":"5h","remaining_amount":0}"#,
-        r#"{"window":"yearly","remaining_fraction":0.5}"#,
-        r#"{"remaining_fraction":0.5}"#,
-        "",
-    ] {
-        assert_eq!(with(bucket), Report::Nothing, "{bucket}");
-    }
-    let odd_reset = r#"{"window":"5h","remaining_fraction":0,"reset_time":"soon"}"#;
-    assert_eq!(
-        with(odd_reset),
-        usage(vec![quota("Gemini", FIVE_HOURS, 100, None)])
-    );
-    for text in [
-        "",
-        "not json",
-        "[]",
-        r#"{"command":{"name":"models","data":{"groups":[]}}}"#,
-        r#"{"command":{"name":"usage","data":{}}}"#,
-    ] {
-        assert_eq!(parse_agy(text), Report::Unreadable, "{text}");
-    }
-    // 群組再多也只留前幾項
-    let many = (0..20)
-        .map(|i| {
-            format!(r#"{{"name":"G{i}","buckets":[{{"window":"5h","remaining_fraction":1}}]}}"#)
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    let many = format!(r#"{{"command":{{"name":"usage","data":{{"groups":[{many}]}}}}}}"#);
-    let count = match parse_agy(&many) {
-        Report::Usage(snapshot) => snapshot.quotas.len(),
-        _ => 0,
-    };
-    assert_eq!(count, MAX_QUOTAS);
-}
-
-/// Claude Code 回報的是已用；單一模型的額度不是整體額度。
-#[test]
-fn claude_code_usage_comes_from_the_structured_report() {
-    assert_eq!(
-        parse_claude_code(CLAUDE),
-        usage(vec![
-            quota("", FIVE_HOURS, 37, Some(1_798_210_800)),
-            quota("", ONE_WEEK, 8, None),
-        ])
-    );
-    let answer = |assistant: &str| {
-        parse_claude_code(&format!(
-            "{{\"type\":\"assistant\",{assistant}}}\n{{\"type\":\"result\"}}\n"
-        ))
-    };
-    // 只有文字（API 金鑰、舊版）、沒有額度
-    for text in [
-        r#""message":{"content":[]}"#,
-        r#""usage_report":{"rate_limits":null}"#,
-        r#""usage_report":{"rate_limits":{"limits":null}}"#,
-        r#""usage_report":{"rate_limits":{"limits":[]}}"#,
-    ] {
-        assert_eq!(answer(text), Report::Nothing, "{text}");
-    }
-    assert_eq!(
-        answer(r#""error":"authentication_failed","message":{}"#),
-        Report::SignedOut
-    );
-    for text in ["", "Not json\n", "{\"type\":\"system\"}\n"] {
-        assert_eq!(parse_claude_code(text), Report::Unreadable, "{text}");
-    }
-}
-
-/// 一次執行：參數與回覆。
-type Step = (&'static str, Result<(bool, &'static str), RunFault>);
-
-/// 依序以固定的結果代替官方程式；回傳結果與實際執行的參數。
-fn play(service: &str, exe: &Path, steps: &[Step]) -> (Result<UsageSnapshot, &'static str>, usize) {
-    let left = RefCell::new(steps.iter());
-    let result = read(program(service).expect("program"), exe, &|args, limit| {
+impl Runner for Script {
+    fn run(&self, args: &[&str], limit: Duration) -> Result<Finished, RunFault> {
         assert!(limit <= TIME_LIMIT);
-        let (expected, reply) = left.borrow_mut().next().expect("no more runs");
-        assert!(args.join(" ").starts_with(expected), "{args:?}");
-        reply.map(|(success, text)| Finished {
-            success,
-            stdout: text.as_bytes().to_vec(),
+        self.answer(&args.join(" "))
+            .map(|(success, text)| Finished {
+                success,
+                code: Some(i32::from(!success)),
+                stdout: text.as_bytes().to_vec(),
+            })
+    }
+
+    fn converse(
+        &self,
+        args: &[&str],
+        limit: Duration,
+        talk: &mut dyn FnMut(&mut dyn Chat) -> Result<(), RunFault>,
+    ) -> Result<(), RunFault> {
+        assert!(limit <= TIME_LIMIT);
+        self.answer(&args.join(" "))?;
+        talk(&mut Lines {
+            script: self,
+            waiting: Vec::new(),
         })
-    });
-    let unused = left.borrow().len();
-    let result = result.map_err(|trouble| match trouble {
-        Trouble::Text(text) => text,
-        Trouble::Stopped => "stopped",
-    });
+    }
+}
+
+/// 一行一則的回覆：送出要求時由腳本決定回答；第一則之前先夾帶通知與對方的要求。
+struct Lines<'a> {
+    script: &'a Script,
+    waiting: Vec<Option<String>>,
+}
+
+impl Chat for Lines<'_> {
+    fn send(&mut self, line: &str) -> Result<(), RunFault> {
+        let sent: serde_json::Value = serde_json::from_str(line).expect("json");
+        let method = sent["method"].as_str().expect("method").to_string();
+        let Some(id) = sent["id"].as_u64() else {
+            assert_eq!(method, "initialized");
+            return Ok(());
+        };
+        let (answered, text) = self.script.answer(&method)?;
+        self.waiting = vec![
+            Some(r#"{"method":"account/updated","params":{"id":"SECRET"}}"#.to_string()),
+            Some("not json".to_string()),
+            Some(format!(
+                r#"{{"id":{id},"method":"item/approve","params":{{}}}}"#
+            )),
+            answered.then(|| format!(r#"{{"id":{id},{text}}}"#)),
+        ];
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<String>, RunFault> {
+        Ok(self.waiting.remove(0))
+    }
+}
+
+/// 結果與沒有用到的回覆數。
+fn play(service: &str, exe: &Path, turns: &[Turn]) -> (Result<UsageSnapshot, Trouble>, usize) {
+    let script = Script(RefCell::new(turns.to_vec()));
+    let result = read(program(service).expect("program"), exe, &script);
+    let unused = script.0.borrow().len();
     (result, unused)
+}
+
+/// 每次都是新的檔案：版本會重新檢查。
+fn fake_exe(name: &str) -> PathBuf {
+    let exe = std::env::temp_dir().join(format!("deskkit-{name}-{}.exe", std::process::id()));
+    std::fs::write(&exe, "MZ").expect("exe");
+    exe
 }
 
 #[test]
 fn sign_in_is_checked_before_asking_for_usage() {
-    let exe = std::env::temp_dir().join(format!("deskkit-local-{}.exe", std::process::id()));
-    std::fs::write(&exe, "MZ").expect("exe");
-    let (agy, claude) = (program("gemini").unwrap(), program("claude").unwrap());
-    let old: Step = ("--version", Ok((true, "1.5.27\r\n")));
-    let new: Step = ("--version", Ok((true, "1.6.4\n")));
-    let fault = |steps: &[Step]| play("gemini", &exe, steps);
+    let exe = fake_exe("local");
+    let old: Turn = ("--version", Ok((true, "1.5.27\r\n")));
+    let new: Turn = ("--version", Ok((true, "1.6.4\n")));
+    let fault = |turns: &[Turn]| {
+        let (result, unused) = play("gemini", &exe, turns);
+        (result.err(), unused)
+    };
     // 太舊或看不懂版本：不再執行別的指令
-    assert_eq!(fault(&[old]), (Err(agy.too_old), 0));
-    let odd: Step = ("--version", Ok((true, "agy dev")));
-    assert_eq!(fault(&[odd]), (Err(agy.unreadable), 0));
+    assert_eq!(fault(&[old]), (Some(Trouble::TooOld), 0));
+    std::fs::write(&exe, "MZ odd").expect("exe");
+    let odd: Turn = ("--version", Ok((true, "agy dev")));
+    assert_eq!(fault(&[odd]), (Some(Trouble::Unreadable), 0));
     // 沒登入：不問用量，也不會打開瀏覽器
-    let out: Step = ("login --status", Ok((false, "")));
-    assert_eq!(fault(&[new, out]), (Err(agy.signed_out), 0));
+    let out: Turn = ("login --status", Ok((false, "")));
+    assert_eq!(fault(&[new, out]), (Some(Trouble::SignedOut), 0));
     // 同一個檔案的版本只問一次
-    let signed: Step = ("login --status", Ok((true, "SECRET")));
-    let (result, unused) = fault(&[signed, ("usage --json", Ok((true, AGY)))]);
+    let signed: Turn = ("login --status", Ok((true, "SECRET")));
+    let turns = [signed, ("usage --json", Ok((true, AGY)))];
+    let (result, unused) = play("gemini", &exe, &turns);
     assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(3), 0));
-    for (reply, text) in [
-        (Err(RunFault::TimedOut), agy.slow),
-        (Err(RunFault::TooMuchOutput), agy.unreadable),
-        (Err(RunFault::CannotStart), agy.failed),
-        (Err(RunFault::Stopped), "stopped"),
-        (Ok((true, "?")), agy.unreadable),
-        (Ok((false, "?")), agy.failed),
+    for (reply, trouble) in [
+        (Err(RunFault::TimedOut), Trouble::Slow),
+        (Err(RunFault::TooMuchOutput), Trouble::Unreadable),
+        (Err(RunFault::CannotStart), Trouble::Failed),
+        (Err(RunFault::Stopped), Trouble::Stopped),
+        (Ok((true, "?")), Trouble::Unreadable),
+        (Ok((false, "?")), Trouble::Failed),
     ] {
-        assert_eq!(fault(&[signed, ("usage", reply)]), (Err(text), 0));
+        assert_eq!(fault(&[signed, ("usage", reply)]), (Some(trouble), 0));
     }
     // 檔案更新後重新檢查
     std::fs::write(&exe, "MZ newer").expect("exe");
-    assert_eq!(fault(&[old]), (Err(agy.too_old), 0));
-
-    let (result, unused) = play(
-        "claude",
-        &exe,
-        &[
-            ("auth status", Ok((true, "SECRET"))),
-            ("-p /usage --output-format stream-json", Ok((true, CLAUDE))),
-        ],
-    );
-    assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(2), 0));
-    assert_eq!(
-        play("claude", &exe, &[("auth status", Ok((false, "")))]),
-        (Err(claude.signed_out), 0)
-    );
+    assert_eq!(fault(&[old]), (Some(Trouble::TooOld), 0));
     let _ = std::fs::remove_file(&exe);
 }
 
 #[test]
-fn versions_are_three_numbers() {
-    assert_eq!(parse_version(" 1.5.28\r\n"), Some([1, 5, 28]));
-    for text in ["", "1.6", "1.6.4.1", "v1.6.4", "1.6.4-beta"] {
-        assert_eq!(parse_version(text), None, "{text}");
+fn claude_code_is_asked_after_its_sign_in() {
+    let exe = fake_exe("claude");
+    // 沒有最低版本：看不懂版本也繼續
+    let version: Turn = ("--version", Ok((true, "dev")));
+    let signed: Turn = ("auth status", Ok((true, "SECRET")));
+    let ask = "-p /usage --output-format stream-json";
+    let turns = [version, signed, (ask, Ok((true, CLAUDE)))];
+    let (result, unused) = play("claude", &exe, &turns);
+    assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(2), 0));
+    let version: Turn = ("--version", Ok((true, "2.1.358 (Claude Code)")));
+    let out: Turn = ("auth status", Ok((false, "")));
+    let result = play("claude", &exe, &[version, out]);
+    assert_eq!(result, (Err(Trouble::SignedOut), 0));
+    // 有登入，但方案不提供數字
+    let plan = r#"{"type":"result","result":"You are currently using your subscription to power your Claude Code usage"}"#;
+    let result = play("claude", &exe, &[signed, (ask, Ok((true, plan)))]);
+    assert_eq!(result, (Err(Trouble::Hidden), 0));
+    let _ = std::fs::remove_file(&exe);
+}
+
+/// Codex：只問帳號與額度；通知與對方的要求都不理會，也不開始對話。
+#[test]
+fn codex_is_only_asked_for_the_account_and_limits() {
+    const START: Turn = ("-s read-only -a never app-server", Ok((true, "")));
+    const HELLO: Turn = (
+        "initialize",
+        Ok((true, r#""result":{"userAgent":"deskkit/0.55.0 (SECRET)"}"#)),
+    );
+    const PLAN: Turn = (
+        "account/read",
+        Ok((
+            true,
+            r#""result":{"account":{"type":"chatgpt","email":"SECRET","planType":"plus"},"requiresOpenaiAuth":true}"#,
+        )),
+    );
+    let exe = fake_exe("codex");
+    let version: Turn = ("--version", Ok((true, "codex-cli 0.55.0-alpha.1")));
+    let limits =
+        r#""result":{"rateLimits":{"primary":{"usedPercent":18,"windowDurationMins":300}}}"#;
+    let limits: Turn = ("account/rateLimits/read", Ok((true, limits)));
+    let (result, unused) = play("codex", &exe, &[version, START, HELLO, PLAN, limits]);
+    assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(1), 0));
+    let account = |text: &'static str| ("account/read", Ok((true, text)));
+    let refused = |text: &'static str| ("account/rateLimits/read", Ok((true, text)));
+    for (turns, trouble) in [
+        (vec![("-s", Err(RunFault::TimedOut))], Trouble::Slow),
+        // 舊版不認得 app-server：沒有回答就結束
+        (
+            vec![START, ("initialize", Ok((false, "")))],
+            Trouble::TooOld,
+        ),
+        (
+            vec![
+                START,
+                HELLO,
+                account(r#""result":{"account":null,"requiresOpenaiAuth":true}"#),
+            ],
+            Trouble::SignedOut,
+        ),
+        (
+            vec![
+                START,
+                HELLO,
+                account(r#""result":{"account":{"type":"apiKey"}}"#),
+            ],
+            Trouble::NoPlan,
+        ),
+        (
+            vec![
+                START,
+                HELLO,
+                account(r#""result":{"account":null,"requiresOpenaiAuth":false}"#),
+            ],
+            Trouble::NoPlan,
+        ),
+        (
+            vec![
+                START,
+                HELLO,
+                PLAN,
+                refused(
+                    r#""error":{"code":-32600,"message":"SECRET","data":{"reason":"usageUnavailable"}}"#,
+                ),
+            ],
+            Trouble::NoUsage,
+        ),
+        (
+            vec![
+                START,
+                HELLO,
+                PLAN,
+                refused(r#""error":{"message":"HTTP 401"}"#),
+            ],
+            Trouble::SignedOut,
+        ),
+        (
+            vec![
+                START,
+                HELLO,
+                PLAN,
+                ("account/rateLimits/read", Ok((false, ""))),
+            ],
+            Trouble::Failed,
+        ),
+    ] {
+        assert_eq!(play("codex", &exe, &turns), (Err(trouble), 0));
     }
-    assert!([1, 10, 0] > MIN_AGY && [1, 5, 9] < MIN_AGY);
+    let _ = std::fs::remove_file(&exe);
+}
+
+/// 真的啟動一個假的 app-server：訊息、回答與結束都經過標準輸入輸出。
+#[test]
+fn a_fake_app_server_is_read_through_its_pipes() {
+    let _turn = local_program::TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = std::env::temp_dir().join(format!("deskkit-codex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    // `set /p` 會一次讀掉管線裡的好幾行，所以收到第一個要求後就把三個回答都寫出來
+    let script = "@set /p a=\r\n@echo {\"id\":1,\"result\":{}}\r\n\
+        @echo {\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\"}}}\r\n\
+        @echo {\"id\":3,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":7}}}}\r\n";
+    std::fs::write(dir.join("fake.cmd"), script).expect("script");
+    let root = std::env::var_os("SystemRoot").expect("windows");
+    let cmd = Path::new(&root).join("System32\\cmd.exe");
+    let mut report = None;
+    let args = ["/d", "/c", r".\fake.cmd"];
+    let limit = Duration::from_secs(20);
+    local_program::converse(&cmd, &args, &dir, limit, Permit::now(), &mut |chat| {
+        report = Some(codex_talk::ask("codex", chat)?);
+        Ok(())
+    })
+    .expect("conversation");
+    assert!(matches!(report, Some(Ok(Report::Usage(_)))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn versions_are_three_numbers() {
+    for (text, version) in [
+        (" 1.5.28\r\n", Some([1, 5, 28])),
+        ("codex-cli 0.55.0-alpha.1", Some([0, 55, 0])),
+        ("2.1.358 (Claude Code)", Some([2, 1, 358])),
+        ("\nagy 1.6.4\n9.9.9", Some([1, 6, 4])),
+        ("", None),
+        ("1.6", None),
+        ("version unknown\n1.2.3", None),
+    ] {
+        assert_eq!(parse_version(text), version, "{text}");
+    }
 }
 
 /// 背景每 15 分鐘最多一次，使用者要求時至少隔 60 秒。
@@ -241,7 +316,7 @@ fn the_choice_is_kept_per_service_and_shown_texts_are_fixed() {
     std::fs::create_dir_all(&dir).expect("dir");
     assert!(!enabled("gemini", &dir) && !has_credential("gemini", &dir));
     choose("gemini", true, &dir).expect("save");
-    choose("codex", true, &dir).expect("ignored");
+    choose("openrouter", true, &dir).expect("ignored");
     assert!(enabled("gemini", &dir) && has_credential("gemini", &dir));
     assert!(!enabled("claude", &dir) && !enabled("codex", &dir));
     choose("gemini", false, &dir).expect("save");
@@ -259,10 +334,14 @@ fn the_choice_is_kept_per_service_and_shown_texts_are_fixed() {
     let agy = program("gemini").unwrap();
     assert!(matches!(fetch(agy, &dir, &ask), FetchOutcome::Later));
     assert!(has_credential("gemini", &dir));
-    assert_eq!(known_text("gemini", agy.signed_out), Some(agy.signed_out));
-    assert_eq!(known_text("claude", agy.signed_out), None);
-    assert_eq!(known_text("gemini", "SECRET"), None);
-    assert!(is_quiet_text(agy.in_game) && !is_quiet_text(agy.missing));
+    for trouble in Trouble::SHOWN {
+        let text = trouble.text(agy);
+        assert_eq!(known_trouble("gemini", &text), Some(trouble));
+        assert_eq!(known_trouble("claude", &text), None);
+        assert!(!is_quiet_text(&text));
+    }
+    assert_eq!(known_trouble("gemini", "SECRET"), None);
+    assert!(is_quiet_text(&Quiet::Game.text(agy)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -292,8 +371,15 @@ fn forgetting_removes_only_our_own_files() {
     };
     link(&data.join(WORK_DIR).join("inner"));
     choose("gemini", true, &data).expect("save");
+    let exe = dir.join("agy.exe");
+    std::fs::write(&exe, "MZ").expect("exe");
+    assert_eq!(set_place(&exe, &data), Ok("gemini"));
+    let (found, install) = locate(program("gemini").unwrap(), &data).expect("found");
+    assert_eq!((found, install), (exe.clone(), Install::Chosen));
+    assert!(set_place(&outside.join("keep.txt"), &data).is_err());
     forget(&data).expect("forget");
     assert!(!enabled("gemini", &data) && !data.join(WORK_DIR).exists());
+    assert!(!data.join(PLACES_FILE).exists() && exe.exists());
     // 工作資料夾本身是連結
     link(&data.join(WORK_DIR));
     forget(&data).expect("forget");
@@ -309,13 +395,16 @@ fn forgetting_removes_only_our_own_files() {
 #[ignore = "會執行使用者安裝的 agy"]
 fn real_agy_answers_the_parser() {
     let agy = program("gemini").unwrap();
-    let exe = agy.locate().expect("installed");
     let dir = std::env::temp_dir().join(format!("deskkit-local-real-{}", std::process::id()));
+    let (exe, install) = locate(agy, &dir).expect("installed");
     let started = Instant::now();
-    let snapshot = read(agy, &exe, &|args, left| {
-        local_program::run(&exe, args, &dir, left, local_program::Permit::now())
-    });
-    println!("{:?} {snapshot:?}", started.elapsed());
+    let runner = RealRunner {
+        exe: &exe,
+        work_dir: &dir,
+        permit: Permit::now(),
+    };
+    let snapshot = read(agy, &exe, &runner);
+    println!("{install:?} {:?} {snapshot:?}", started.elapsed());
     assert!(snapshot.is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -48,6 +48,7 @@ fn command(
         package: package.to_string(),
         service: service.map(str::to_string),
         action,
+        path: None,
     }
 }
 

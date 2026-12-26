@@ -274,6 +274,7 @@ fn a_device_code_is_shown_only_during_its_own_sign_in() {
         stage: Stage::Preparing,
         cancelled: false,
         code: None,
+        local: false,
     };
     let account = Account::Ai("codex");
     registry().ai_login = Some(login(account));
@@ -336,7 +337,7 @@ fn waiting_shows_a_hint_and_failures_keep_their_reason() {
     let dir = temp("wait");
     let (package, account) = (ai_login::WIDGET_ID, Account::Ai("claude"));
     let job = ai_login::hold_job();
-    begin_ai_sign_in("claude", package, &dir);
+    begin_ai_sign_in("claude", package, &dir, false);
     assert_eq!(state(account, package, &dir), AccountState::Connecting);
     assert_eq!(sign_in_wait(account), None);
     assert!(!reopen(account), "登入頁還沒開啟");
@@ -403,7 +404,7 @@ fn a_new_sign_in_replaces_the_abandoned_one_at_once() {
     );
     for next in [old, other] {
         let job = ai_login::hold_job();
-        begin_ai_sign_in("claude", package, &dir);
+        begin_ai_sign_in("claude", package, &dir, false);
         ai_page_opened("https://example.com/");
         let queue = |account: Account| {
             let path = account.connect_action().expect("path");
@@ -448,7 +449,7 @@ fn a_finished_sign_in_is_never_shown_as_a_failure() {
     let (package, account) = (ai_login::WIDGET_ID, Account::Ai("gemini"));
     let cache = |text: &str| std::fs::write(dir.join("ai-usage.json"), text).expect("cache");
     let job = ai_login::hold_job();
-    begin_ai_sign_in("gemini", package, &dir);
+    begin_ai_sign_in("gemini", package, &dir, false);
     ai_page_opened("https://example.com/");
     ai_finishing();
     assert_eq!(state(account, package, &dir), AccountState::Connecting);
@@ -501,7 +502,7 @@ fn official_programs_run_only_after_the_user_chooses_them() {
     assert!(!ai_busy() && !sign_in_active(true));
     assert_eq!(state(account, package, &dir), AccountState::NotLinked);
     assert!(rx.try_recv().is_err());
-    assert_eq!(local_source(Account::Ai("codex"), &dir), None);
+    assert_eq!(local_source(Account::Ai("openrouter"), &dir), None);
     assert_eq!(local_source(Account::CalendarGoogle, &dir), None);
     // 省電模式：不執行，但選擇已經記下來
     set_quiet(Some(Quiet::BatterySaver));
@@ -521,15 +522,25 @@ fn official_programs_run_only_after_the_user_chooses_them() {
         detail(account, &dir).as_deref(),
         Some("使用這台電腦上的 agy")
     );
-    // 失敗的原因寫在帳號下方；沒有「重新登入」
-    let text = "agy 還沒登入，請在終端機執行 agy login";
-    std::fs::write(
-        dir.join("ai-usage.json"),
-        format!("{{\"gemini_status\":\"error\",\"gemini_error\":\"{text}\"}}"),
-    )
-    .expect("cache");
-    assert_eq!(state(account, package, &dir), AccountState::Failed);
-    assert_eq!(detail(account, &dir).as_deref(), Some(text));
+    // 失敗的原因寫在帳號下方，並說明要使用者做什麼；沒有「重新登入」
+    for (text, need) in [
+        ("找不到 agy", Some(LocalNeed::Locate)),
+        ("agy 太久沒有回應，稍後會再試", None),
+        ("agy 還沒登入", Some(LocalNeed::SignIn)),
+    ] {
+        let cache = format!("{{\"gemini_status\":\"error\",\"gemini_error\":\"{text}\"}}");
+        std::fs::write(dir.join("ai-usage.json"), cache).expect("cache");
+        assert_eq!(state(account, package, &dir), AccountState::Failed);
+        assert_eq!(detail(account, &dir).as_deref(), Some(text));
+        assert_eq!(local_need(account, &dir), need);
+    }
+    // 已經開了終端機：等使用者回來；讀到用量之後就不再提
+    registry().ai_terminals.insert(account);
+    assert_eq!(local_need(account, &dir), Some(LocalNeed::Return));
+    ai_signed_in("gemini");
+    assert_eq!(local_need(account, &dir), Some(LocalNeed::SignIn));
+    assert_eq!(local_need(Account::Ai("claude"), &dir), None);
+    assert!(!open_local_sign_in(Account::Ai("openrouter"), &dir));
     // 改回瀏覽器登入：登入資料一直都在；兩種來源都由帳號介面切換
     secret_store::save(&dir, "ai-gemini", "damaged").expect("save");
     assert!(reads_locally(account, &dir) && sign_in_saved(account, &dir));

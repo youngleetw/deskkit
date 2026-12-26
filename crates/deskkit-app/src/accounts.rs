@@ -13,13 +13,13 @@ use deskkit_common::WidgetManifest;
 use deskkit_common::account_services::{self, AccountGroup};
 use deskkit_common::package::{PackageRegistry, PackageSource};
 use deskkit_connect::accounts::{
-    self as link, Account, AccountState, AiRequest, Quiet, SignInWait,
+    self as link, Account, AccountState, AiRequest, LocalNeed, Quiet, SignInWait,
 };
 use deskkit_connect::{ActionContext, LiveUpdate};
 use deskkit_render::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerLocalSource, ManagerSignInWait,
+    ManagerLocalNeed, ManagerLocalSource, ManagerSignInWait,
 };
 use deskkit_runtime::HostActionRequest;
 
@@ -28,7 +28,7 @@ use super::{ActiveWidget, load_widget_config_dpapi};
 /// 多久看一次用量快取檔有沒有改變（卡片自己的定時更新）。
 const CACHE_CHECK_GAP: Duration = Duration::from_secs(1);
 /// 多久看一次官方程式裝好了沒（只查看磁碟，不執行）。
-const PROGRAM_CHECK_GAP: Duration = Duration::from_secs(5);
+const PROGRAM_CHECK_GAP: Duration = Duration::from_secs(30);
 /// 「立即更新」最多顯示多久的「連線中」。
 const SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 /// 等待登入或登出完成、再更新其他卡片的上限。
@@ -162,6 +162,14 @@ const fn view_wait(wait: SignInWait) -> ManagerSignInWait {
         SignInWait::Fresh => ManagerSignInWait::Fresh,
         SignInWait::Slow => ManagerSignInWait::Slow,
         SignInWait::PageError => ManagerSignInWait::PageError,
+    }
+}
+
+const fn view_need(need: LocalNeed) -> ManagerLocalNeed {
+    match need {
+        LocalNeed::SignIn => ManagerLocalNeed::SignIn,
+        LocalNeed::Return => ManagerLocalNeed::Return,
+        LocalNeed::Locate => ManagerLocalNeed::Locate,
     }
 }
 
@@ -476,6 +484,9 @@ impl AccountDesk {
                         local: link::reads_locally(account, data_dir),
                         signed_in: link::sign_in_saved(account, data_dir),
                         unsaved: link::unsaved_edits(account, group.package, data_dir),
+                        need: link::local_need(account, data_dir).map(view_need),
+                        step: link::local_step(account),
+                        failing: link::keeps_failing(account),
                     });
                 }
                 let latest = link::notice(account, group.package);
@@ -517,6 +528,7 @@ impl AccountDesk {
             offers: env.offers(),
             local: self.local.clone(),
             page: self.view.page.clone(),
+            diagnostics_copied: self.view.diagnostics_copied,
         };
         self.set_view(view);
     }
@@ -581,6 +593,7 @@ impl AccountDesk {
         };
         let account = command.service.as_deref().and_then(account_of);
         // 新的操作：上一則說明已經看過了
+        self.view.diagnostics_copied = false;
         self.show_notice(None);
         match (command.action, account) {
             (ManagerAccountAction::Sync, _) => self.sync(command, env, data_dir),
@@ -605,11 +618,32 @@ impl AccountDesk {
                     self.sign(account, request, command, env, data_dir);
                 }
             }
-            (ManagerAccountAction::UseLocal, Some(account)) => {
+            (ManagerAccountAction::UseLocal | ManagerAccountAction::Recheck, Some(account)) => {
                 self.sign(account, AiRequest::UseLocal, command, env, data_dir);
             }
             (ManagerAccountAction::UseBrowser, Some(account)) => {
                 self.sign(account, AiRequest::UseBrowser, command, env, data_dir);
+            }
+            (ManagerAccountAction::OpenTerminal, Some(account)) => {
+                if !link::open_local_sign_in(account, data_dir) {
+                    let service = command.service.as_deref();
+                    let text = "終端機沒有開啟，請自己打開終端機執行官方的登入。";
+                    let notice = self.new_notice(&command.package, service, text.to_string());
+                    self.show_notice(Some(notice));
+                }
+            }
+            (ManagerAccountAction::PickProgram, _) => {
+                if let Some(picked) = &command.path {
+                    self.use_program(picked, command, env, data_dir);
+                }
+            }
+            (ManagerAccountAction::CopyDiagnostics, _) => {
+                let copied = super::write_clipboard_text(&link::ai_diagnostics(data_dir));
+                let view = ManagerAccountsView {
+                    diagnostics_copied: copied,
+                    ..self.view.clone()
+                };
+                self.set_view(view);
             }
             (ManagerAccountAction::CopyCode, Some(account)) => {
                 if let Some(code) = link::device_code(account) {
@@ -619,11 +653,30 @@ impl AccountDesk {
             (ManagerAccountAction::SignOut, Some(account)) => {
                 self.sign(account, AiRequest::SignOut, command, env, data_dir);
             }
-            (_, None) => {}
+            (_, _) => {}
         }
         // 立刻反映結果，不等下一次檢查
         self.source = None;
         self.refresh(env, Instant::now());
+    }
+
+    /// 使用者選了程式檔案：認得的就直接讀取用量。
+    fn use_program(
+        &mut self,
+        picked: &Path,
+        command: &ManagerAccountCommand,
+        env: &AccountEnv<'_>,
+        data_dir: &Path,
+    ) {
+        self.local_checked = None;
+        match link::set_local_program(picked, data_dir) {
+            Ok(account) => self.sign(account, AiRequest::UseLocal, command, env, data_dir),
+            Err(text) => {
+                let service = command.service.as_deref();
+                let notice = self.new_notice(&command.package, service, text);
+                self.show_notice(Some(notice));
+            }
+        }
     }
 
     fn sign(

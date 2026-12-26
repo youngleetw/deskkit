@@ -34,6 +34,8 @@ use crate::secret_store::{Claim, CommitError, Missing};
 pub(super) mod antigravity;
 pub(super) mod claude;
 pub(super) mod codex;
+mod codex_talk;
+pub(super) mod diagnostics;
 mod huggingface;
 mod kilo;
 mod kimi;
@@ -43,6 +45,8 @@ mod mistral;
 mod opencode;
 pub(super) mod openrouter;
 mod poe;
+mod programs;
+mod reports;
 
 /// 使用 [`Session`] 的連結；是否開放由 [`deskkit_common::ai_providers`] 的 `offered` 決定。
 const CONNECTORS: [&dyn Connector; 7] = [
@@ -573,6 +577,7 @@ impl<'a> Link<'a> {
 fn log_reply(call: &Call<'_>, reply: Option<&Reply>) {
     let endpoint = call.path.split('?').next().unwrap_or_default();
     let host = call.host;
+    diagnostics::request(host, endpoint, reply.map(|r| (r.status, r.wait)));
     let Some(reply) = reply else {
         tracing::info!(host, endpoint, "請求沒有收到回應");
         return;
