@@ -21,9 +21,9 @@
 
 | 服務 | 圖形來源 | 規範 | 用法 |
 |---|---|---|---|
-| ChatGPT／Codex（OpenAI） | 自行描繪的近似圖形 | <https://openai.com/brand/> | 文字色 |
-| Claude（Anthropic） | 自行描繪的近似圖形 | <https://www.anthropic.com/legal/trademark-guidelines>（要求使用前取得核可；依維護者的決定保留） | 陶土色；沒有資料時為灰色 |
-| Google Antigravity、Gemini | 自行描繪的近似圖形 | <https://about.google/brand-resource-center/> | 原色；沒有資料時為灰色 |
+| ChatGPT／Codex（OpenAI） | 自行描繪的近似圖形 | <https://openai.com/brand/>（要求依使用條款或取得同意；尚未取得） | 文字色 |
+| Claude（Anthropic） | 自行描繪的近似圖形 | <https://www.anthropic.com/legal/trademark-guidelines>（要求使用前取得核可；尚未取得） | 陶土色；沒有資料時為灰色 |
+| Google Antigravity、Gemini | 自行描繪的近似圖形 | <https://about.google/brand-resource-center/>（產品圖示要提出申請；尚未申請） | 原色；沒有資料時為灰色 |
 | OpenRouter | 官方 Glyph，<https://openrouter.ai/brand> | 同左：不可變形、改色或改造 | 只用官方的 Ink 與 Cloud |
 | Mistral | 自行描繪的近似圖形 | <https://mistral.ai/brand> | 原色；沒有資料時為黑或白 |
 | OpenCode | 依官方標誌的比例描繪 | <https://opencode.ai/brand> | 官方的深、淺兩種配色；沒有資料時只有外框 |
