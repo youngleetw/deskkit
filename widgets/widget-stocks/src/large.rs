@@ -34,7 +34,7 @@ const LIVE_QUOTE_S: u64 = 20 * 60;
 const DIVIDER: UiNode = UiNode::Divider { vertical: false };
 
 fn change_pct(from: f64, to: f64) -> Option<f64> {
-    (from > 0.0).then(|| (to - from) / from * 100.0)
+    (from > 0.0).then_some((to - from) / from * 100.0)
 }
 
 impl Quote {

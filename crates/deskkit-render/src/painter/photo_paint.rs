@@ -187,7 +187,7 @@ impl PhotoScene {
                 weight += area;
             }
         }
-        (weight > 0.0).then(|| sum / weight)
+        (weight > 0.0).then_some(sum / weight)
     }
 
     /// 畫出所有格子與卡片邊緣的細線。

@@ -140,7 +140,7 @@ pub fn is_remote_session() -> bool {
 }
 
 thread_local! {
-    /// 讀取系統偏好用的 `UISettings`（每個執行緒建立一次重複使用，不在每次通知時重建 WinRT 物件）
+    /// 讀取系統偏好用的 `UISettings`（每個執行緒建立一次重複使用，不在每次通知時重建 `WinRT` 物件）
     static UI_SETTINGS: Option<windows::UI::ViewManagement::UISettings> =
         windows::UI::ViewManagement::UISettings::new().ok();
 }

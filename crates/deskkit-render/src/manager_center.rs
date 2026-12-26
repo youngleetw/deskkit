@@ -18760,7 +18760,7 @@ label = "重新整理"
         let sent = Cell::new(false);
         let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
             if let ManagerHostEvent::QueryScenes(_, slot) = event {
-                *slot = (!sent.replace(true)).then(&scenes_view);
+                *slot = (!sent.replace(true)).then(scenes_view);
             }
             false
         };
@@ -18775,7 +18775,7 @@ label = "重新整理"
         let mut on_event = |event: ManagerHostEvent<'_>| -> bool {
             match event {
                 ManagerHostEvent::QueryScenes(_, slot) => {
-                    *slot = (!sent.replace(true)).then(&scenes_view);
+                    *slot = (!sent.replace(true)).then(scenes_view);
                 }
                 ManagerHostEvent::PollDesktopRequest { request, .. } if !asked.replace(true) => {
                     request.focus = Some(MANAGER_FOCUS_SCENES.to_string());

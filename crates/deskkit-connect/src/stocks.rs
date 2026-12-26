@@ -326,7 +326,7 @@ fn parse_yahoo_chart(body: &str) -> Result<YahooChart, String> {
         .or_else(|| {
             let pct = meta["regularMarketChangePercent"].as_f64()?;
             let base = 1.0 + pct / 100.0;
-            (base.is_finite() && base > 0.0).then(|| price / base)
+            (base.is_finite() && base > 0.0).then_some(price / base)
         });
     let name = meta["shortName"]
         .as_str()
