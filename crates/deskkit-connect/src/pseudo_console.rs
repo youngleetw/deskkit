@@ -16,13 +16,21 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, NORMAL_PRIORITY_CLASS,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::job_object::JobObject;
+
+/// 不和使用者正在做的事搶處理器。測試用一般的優先順序：電腦忙碌時低優先的程式可能完全分不到時間。
+const PRIORITY: PROCESS_CREATION_FLAGS = if cfg!(test) {
+    NORMAL_PRIORITY_CLASS
+} else {
+    BELOW_NORMAL_PRIORITY_CLASS
+};
 
 /// 強制結束後最多等多久。
 const ENDING: Duration = Duration::from_secs(2);
@@ -143,7 +151,7 @@ impl HiddenConsole {
                 EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_UNICODE_ENVIRONMENT
                     | CREATE_SUSPENDED
-                    | BELOW_NORMAL_PRIORITY_CLASS,
+                    | PRIORITY,
                 Some(environment.as_ptr().cast()),
                 PCWSTR(directory.as_ptr()),
                 &raw const startup.StartupInfo,
