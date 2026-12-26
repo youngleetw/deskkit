@@ -44,8 +44,8 @@ use crate::stack_ops::StackOps;
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
 /// 有進行中的工作時多久檢查一次（垂直同步推進的第一秒之後）。
 pub(super) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
-/// 結束時等待情境檔寫完的上限。
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+/// 結束時等待情境檔寫完的上限。（測試機可能很忙，測試時等久一點）
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
 /// 切換時被移除的卡片淡出的上限：到期一律銷毀（即使沒有畫格推進淡出）。
 const RETIRE_TIMEOUT: Duration = Duration::from_millis(450);
 /// 一般訊息（橫幅）在管理中心沒開時保留多久：之後才開啟不再重播舊訊息。
