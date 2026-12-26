@@ -862,7 +862,7 @@ Wave 8（Smart Stack）、Wave 7（同一小工具放多個）與 Wave 6（穩�
 
 [未發佈]: https://github.com/youngleetw/deskkit/compare/v0.11.0...HEAD
 [0.11.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.11.0
-[0.10.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.10.0
+[0.10.0]: https://github.com/youngleetw/deskkit/tree/v0.10.0
 [0.7.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.6.0
 [0.5.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.5.0
