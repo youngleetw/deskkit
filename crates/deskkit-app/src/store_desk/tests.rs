@@ -7,6 +7,13 @@ use deskkit_common::widget_look::WidgetLook;
 use super::*;
 use crate::store_host::tests::{Bench, ID, NOW, WASM, manifest};
 
+/// 停用清單是整個行程共用的：會改到它的測試一次只能有一個。
+static BLOCKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn blocking() -> std::sync::MutexGuard<'static, ()> {
+    BLOCKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn desk(bench: &Bench) -> StoreDesk {
     let source: Arc<dyn StoreSource> = Arc::clone(&bench.store) as Arc<dyn StoreSource>;
     StoreDesk::new(&bench.data, Some(bench.config.clone()), source)
@@ -52,7 +59,7 @@ fn only(view: &ManagerCommunity) -> Arc<CommunityWidget> {
     view.widgets[0].community.clone().unwrap()
 }
 
-fn request(widget_id: &str) -> ManagerThumbnailRequest {
+pub fn request(widget_id: &str) -> ManagerThumbnailRequest {
     ManagerThumbnailRequest {
         widget_id: widget_id.to_string(),
         size: WidgetSize::Small2x2,
@@ -171,6 +178,7 @@ fn an_update_asks_only_when_it_wants_more() {
 
 #[test]
 fn a_disabled_version_is_not_loaded_and_can_only_be_removed() {
+    let _blocking = blocking();
     let bench = Bench::new("desk-disabled");
     bench.publish_package(5, &manifest(""), &[&sha256_hex(WASM)]);
     let registry = installed(&bench, &manifest(""));

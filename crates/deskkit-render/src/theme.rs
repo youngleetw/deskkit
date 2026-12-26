@@ -89,6 +89,8 @@ pub(crate) struct AccentPlace {
     pub raised: u8,
     /// 換過濃度的是第三層文字：改用較細的字分出主次
     pub thin: bool,
+    /// 只有細線的磚加濃後的底色；`None` 為平常的淡色底
+    pub fill: Option<ColorRgba>,
 }
 
 impl AccentPlace {
@@ -98,6 +100,7 @@ impl AccentPlace {
             accent,
             raised: 0,
             thin: false,
+            fill: None,
         }
     }
 }

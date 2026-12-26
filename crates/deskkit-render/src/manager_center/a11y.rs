@@ -1161,8 +1161,19 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         ),
         HitId::InlineEditCommit => Description::button("儲存設定", "儲存目前輸入的內容（Enter）"),
         HitId::InlineEditCancel => Description::button("取消編輯", "放棄修改並關閉輸入欄（Esc）"),
-        HitId::ConsentInstall => Description::button("安裝", "只安裝你信任的來源"),
-        HitId::ConsentCancel => Description::button("取消", "不安裝，關閉此面板"),
+        HitId::ConsentInstall => {
+            let label = ui.consent.as_ref().map(|c| c.summary.confirm_label());
+            Description::button(label.unwrap_or("安裝"), "只安裝你信任的來源")
+        }
+        HitId::ConsentCancel => {
+            let update = ui.consent.as_ref().is_some_and(|c| c.summary.is_update());
+            let help = if update {
+                "不更新，保留目前的版本"
+            } else {
+                "不安裝，關閉此面板"
+            };
+            Description::button("取消", help)
+        }
         HitId::CloseButton => Description::button("關閉", "關閉管理中心（Esc）"),
         HitId::MinimizeButton => Description::button("最小化", "將管理中心縮至工作列"),
         HitId::MaximizeButton => Description::button(
@@ -2278,7 +2289,7 @@ pub fn consent_detail_lines(view: &ManagerConsentView) -> Vec<String> {
 
 /// 同意面板的標題。
 pub fn consent_title(view: &ManagerConsentView) -> String {
-    format!("要安裝「{}」嗎？", view.summary.name)
+    view.summary.question()
 }
 
 /// 匯入工作表的標題與說明（螢幕閱讀器朗讀）。
@@ -2342,15 +2353,18 @@ pub fn consent_info_zones(
         if item.high_risk {
             help = format!("{}；{help}", deskkit_common::consent::HIGH_RISK_MARK);
         }
-        if item.newly_added {
-            help = format!("新增；{help}");
-        }
+        // 名稱一定會朗讀，說明不一定
+        let name = if item.newly_added {
+            format!("新增：{}", item.title)
+        } else {
+            item.title.clone()
+        };
         let rect = FocusRect::new(sheet.left + 14.0, top, sheet.right - 14.0, top + h);
         // 捲出清單範圍的列仍提供（螢幕閱讀器可逐項朗讀），範圍裁到清單內
         let visible = FocusRect::new(rect.left, list_top, rect.right, list_top + list_view);
         zones.push(InfoZone {
             key: format!("consent:permission:{i}"),
-            name: item.title.clone(),
+            name,
             help: help.trim_end_matches('；').to_string(),
             rect: rect
                 .intersect(&visible)
@@ -3492,6 +3506,25 @@ default = ""
             ]
         );
         assert!(tree.find("sidebar").is_none());
+
+        // 更新：標題與按鈕說的是更新，新增的權限連名稱都標出來
+        let mut old = manifest();
+        old.widget.version = deskkit_common::semver::Version::new(0, 0, 1);
+        old.permissions = deskkit_common::ManifestPermissionsSection::default();
+        let view = ManagerConsentView {
+            summary: build_consent_summary(&manifest(), Some(&old)),
+            source_dir: String::new(),
+            community: None,
+        };
+        ui.info_zones = consent_info_zones(&view, sheet, &[42.0], 250.0, 42.0, 0.0);
+        let title = view.summary.items[0].title.clone();
+        ui.consent = Some(view);
+        refresh(&mut ui);
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        let name = |key: &str| tree.nodes[tree.find(key).expect("node")].name.clone();
+        assert_eq!(name("consent:title"), "要更新「天氣」嗎？");
+        assert_eq!(name("consent:install"), "更新");
+        assert_eq!(name("consent:permission:0"), format!("新增：{title}"));
 
         // 面板關閉：焦點回到開啟前的控制項
         ui.consent = None;

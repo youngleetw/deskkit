@@ -96,6 +96,26 @@ impl ConsentSummary {
             .map(|old| format!("取代 v{old} → v{}", self.version))
     }
 
+    /// 安裝之後會換成較新的版本（重裝同一版或換回舊版不算）。
+    #[must_use]
+    pub fn is_update(&self) -> bool {
+        self.replaces_version
+            .as_ref()
+            .is_some_and(|old| *old < self.version)
+    }
+
+    /// 同意面板的標題。
+    #[must_use]
+    pub fn question(&self) -> String {
+        format!("要{}「{}」嗎？", self.confirm_label(), self.name)
+    }
+
+    /// 同意面板上確認按鈕的文字。
+    #[must_use]
+    pub fn confirm_label(&self) -> &'static str {
+        if self.is_update() { "更新" } else { "安裝" }
+    }
+
     /// 升級時新增的權限數量。
     #[must_use]
     pub fn added_count(&self) -> usize {
@@ -246,7 +266,7 @@ pub fn permission_items_of(perms: &ManifestPermissionsSection) -> Vec<Permission
     items
 }
 
-/// 新版本的權限清單（標出已安裝版本沒有的項目）與不再需要的項目標題。
+/// 新版本的權限清單（標出已安裝版本沒有的項目，排在最前面）與不再需要的項目標題。
 pub(crate) fn compare_permissions(
     candidate: &ManifestPermissionsSection,
     installed: Option<&ManifestPermissionsSection>,
@@ -259,6 +279,8 @@ pub(crate) fn compare_permissions(
     for item in &mut items {
         item.newly_added = !old_items.iter().any(|o| o.key == item.key);
     }
+    // 清單很長時要捲動才看得完：新增的不能藏在下面
+    items.sort_by_key(|item| !item.newly_added);
     let removed = old_items
         .into_iter()
         .filter(|o| !items.iter().any(|i| i.key == o.key))
@@ -507,6 +529,9 @@ network_http = ["example.com"]"#,
             .map(|i| i.key.as_str())
             .collect();
         assert_eq!(added, ["network:example.com"]);
+        assert!(summary.items[0].newly_added, "新增的排在最前面");
+        assert_eq!(summary.question(), "要更新「天氣預報」嗎？");
+        assert_eq!(summary.confirm_label(), "更新");
         assert_eq!(summary.removed_titles, ["讀取磁碟空間"]);
         let text = format_consent_summary_text(&summary);
         assert!(text.contains("取代 v1.0.0 → v1.2.0"));
@@ -515,6 +540,10 @@ network_http = ["example.com"]"#,
 
         let same = build_consent_summary(&old, Some(&old));
         assert_eq!(same.added_count(), 0);
+        // 重裝同一版與換回舊版都不是更新
+        assert_eq!(same.confirm_label(), "安裝");
+        assert!(!build_consent_summary(&old, Some(&new)).is_update());
+        assert!(!build_consent_summary(&new, None).is_update());
         assert!(format_consent_summary_text(&same).contains("沒有新增權限"));
     }
 }
