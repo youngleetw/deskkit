@@ -668,6 +668,18 @@ pub const PACKAGE_FILE_MISSING: &str =
 pub const PACKAGE_FILE_NOT_FOUND: &str =
     "找不到 .dkwidget 套件檔：{path}。請確認檔案仍在原處後再試。";
 
+// ── 正式版的安裝工具（`wgt.exe`） ──
+
+/// 找不到或無法執行安裝工具。
+pub const WGT_MISSING: &str =
+    "找不到或無法執行安裝工具 wgt.exe，沒有變更任何小工具。請重新安裝 DeskKit 後再試一次。";
+/// 安裝工具沒有說明原因就失敗。
+pub const WGT_FAILED: &str =
+    "安裝工具回報失敗，沒有變更任何小工具。請到「系統」開啟日誌資料夾查看細節。";
+/// 安裝工具太久沒有結束，已停止它。
+pub const WGT_TOO_SLOW: &str =
+    "在這台電腦上準備小工具花了太久，已經停止，沒有變更任何小工具。請稍後再試一次。";
+
 // ── 社群小工具 ──
 
 /// 安裝失敗：連不上。

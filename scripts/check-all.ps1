@@ -43,7 +43,9 @@ if (-not $LayoutAuditOnly) {
     }
 
     Invoke-Checked "[3/5] 執行單元與整合測試 (cargo test)..." {
-        cargo test --workspace
+        # 正式版把安裝交給 wgt.exe：先建置它，社群小工具的測試才會連那條路一起走
+        cargo build -p deskkit-cli
+        if ($LASTEXITCODE -eq 0) { cargo test --workspace }
     }
 
     Invoke-Checked "[4/5] 檢查 SDK 與全部 15 個官方小工具之 WASM 目標相容性..." {

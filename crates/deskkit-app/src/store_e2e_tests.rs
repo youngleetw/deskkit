@@ -23,6 +23,8 @@ use crate::live_thumbs::{LiveFeed, ThumbnailHost};
 use crate::store_desk::tests::{blocking, request};
 use crate::store_desk::{StoreDesk, blocked_reason};
 use crate::store_host::tests::{Bench, ID, NOW, Release, manifest, package_url};
+use crate::wgt_install::WgtTool;
+use crate::wgt_install::for_tests::use_tool;
 
 const HOUR: u64 = 60 * 60;
 const INSTALLED: &str = "已安裝「喝水紀錄」，可以從小工具庫加到桌面";
@@ -173,6 +175,12 @@ impl<'a> Machine<'a> {
 
     /// 使用者在同意面板按下確認（或不需要再同意的「更新」）：一直到裝好或失敗。
     fn install(&mut self) -> Result<String, String> {
+        let task = self.begin_install()?;
+        self.finish_install(task)
+    }
+
+    /// 下載並核對，到開始在這台電腦上編譯為止。
+    fn begin_install(&mut self) -> Result<HostTask, String> {
         self.store
             .command(CommunityCommand::Install(ID.to_string()), self.now);
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -187,10 +195,23 @@ impl<'a> Machine<'a> {
                 &self.paths.user_packages_dir,
                 &self.registry,
             );
+            if let Some(task) = task.take() {
+                return Ok(task);
+            }
+            if let CommunityState::Failed { reason, .. } = &self.row().state {
+                return Err(reason.clone());
+            }
+        }
+    }
+
+    /// 等編譯與安裝結束，套用結果。
+    fn finish_install(&mut self, task: HostTask) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut task = Some(task);
+        loop {
+            assert!(Instant::now() < deadline, "timed out");
+            self.turn();
             let Some(done) = poll_host_task(&mut task) else {
-                if let CommunityState::Failed { reason, .. } = &self.row().state {
-                    return Err(reason.clone());
-                }
                 continue;
             };
             note_store_install(&mut self.store, &done);
@@ -315,11 +336,152 @@ fn exists(path: &Path) -> bool {
     path.exists()
 }
 
+/// 剛建置的 `wgt.exe`。沒有建置時說明並略過；CI 上一定要有。
+fn built_wgt() -> Option<WgtTool> {
+    let exe = env::current_exe().unwrap();
+    let dirs = exe.ancestors().skip(1).take(6);
+    let found = dirs
+        .map(|dir| dir.join("wgt.exe"))
+        .find(|path| path.is_file());
+    if found.is_none() {
+        let note = "找不到 wgt.exe：先執行 cargo build -p deskkit-cli，才會測試正式版的安裝方式";
+        assert!(env::var_os("CI").is_none(), "{note}");
+        eprintln!("略過：{note}");
+    }
+    let limit = Duration::from_secs(60);
+    found.map(|exe| WgtTool { exe, limit })
+}
+
+/// 以正式版的方式安裝；沒有 `wgt.exe` 時回傳 `false`。
+fn through_wgt() -> bool {
+    let tool = built_wgt();
+    let found = tool.is_some();
+    use_tool(tool);
+    found
+}
+
+#[cfg(feature = "jit")]
 #[test]
-#[allow(clippy::too_many_lines)] // 一個小工具從頭到尾的順序，拆開就要重做前面的步驟
 fn a_community_widget_lives_from_the_signed_list_to_its_final_deletion() {
+    whole_life("e2e");
+}
+
+#[test]
+fn a_community_widget_lives_the_same_life_when_wgt_compiles_it() {
+    if through_wgt() {
+        whole_life("e2e-wgt");
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn changed_packages_forged_lists_and_older_lists_install_nothing() {
+    refusals("e2e-refused");
+}
+
+#[test]
+fn wgt_checks_the_hashes_itself_and_refuses_the_same_things() {
+    if through_wgt() {
+        refusals("e2e-wgt-refused");
+    }
+}
+
+/// 假的 `wgt`：一個批次檔。
+fn stand_in(dir: &Path, name: &str, script: &str, limit: Duration) -> WgtTool {
+    fs::create_dir_all(dir).unwrap();
+    let exe = dir.join(name);
+    fs::write(&exe, script.replace('\n', "\r\n")).unwrap();
+    WgtTool { exe, limit }
+}
+
+#[test]
+fn a_missing_failing_or_stuck_wgt_leaves_the_old_version_working() {
+    use deskkit_common::ui_copy::{WGT_FAILED, WGT_MISSING, WGT_TOO_SLOW};
+    let built = built_wgt();
+    if built.is_none() && cfg!(not(feature = "jit")) {
+        return;
+    }
     let _blocking = blocking();
-    let bench = Bench::new("e2e");
+    let bench = Bench::new("e2e-broken-wgt");
+    let (text, wasm) = first_version();
+    bench.publish_release(1, &Release::new("1.2.0", &text, &wasm), &[]);
+    let mut app = Machine::start(&bench, NOW);
+    app.refresh_list();
+    use_tool(built.clone());
+    assert!(app.install().is_ok());
+    app.persisted.enabled_widgets.push(ID.to_string());
+    app.reload();
+    let old = (app.desktop_text(), app.frame());
+    let (new_text, new_wasm) = second_version();
+    bench.publish_release(2, &Release::new("1.3.0", &new_text, &new_wasm), &[]);
+    app.refresh_list();
+
+    let minute = Duration::from_secs(60);
+    let tools = bench.data.join("tools");
+    let missing = WgtTool {
+        exe: tools.join("wgt.exe"),
+        limit: minute,
+    };
+    let silent = "@echo off\nexit /b 3\n";
+    // 說明在很多行輸出之後，而且管線放不下全部
+    let talking = "@echo off\n(for /l %%i in (1,1,3000) do @echo a long line that means nothing to people) 1>&2\necho deskkit-user-message: because 1>&2\nexit /b 1\n";
+    let not_a_program = stand_in(&tools, "broken.exe", "not a program", minute);
+    let cases = [
+        (missing, WGT_MISSING),
+        (not_a_program, WGT_MISSING),
+        (stand_in(&tools, "silent.bat", silent, minute), WGT_FAILED),
+        (stand_in(&tools, "talking.bat", talking, minute), "because"),
+    ];
+    let unchanged = |app: &mut Machine<'_>| {
+        app.reload();
+        assert_eq!((app.desktop_text(), app.frame()), old);
+        assert_eq!(app.registry.get(ID).unwrap().version().to_string(), "1.2.0");
+        assert_eq!(app.trusted(), 1);
+        assert!(bench.staging_is_empty());
+    };
+    for (tool, reason) in cases {
+        use_tool(Some(tool));
+        assert_eq!(app.install().as_deref(), Err(&reason.to_string()));
+        unchanged(&mut app);
+    }
+
+    // 一直不結束：期間卡片照常，時限到了就停止它
+    let forever = "@echo off\n:again\ngoto again\n";
+    let limit = Duration::from_secs(3);
+    use_tool(Some(stand_in(&tools, "stuck.bat", forever, limit)));
+    let started = Instant::now();
+    let task = app.begin_install().unwrap();
+    assert_eq!(app.row().state, CommunityState::Processing);
+    app.reload();
+    assert_eq!(app.desktop_text(), old.0);
+    let result = app.finish_install(task);
+    assert_eq!(result.as_deref(), Err(&WGT_TOO_SLOW.to_string()));
+    assert!(started.elapsed() >= limit);
+    unchanged(&mut app);
+
+    // 真的 `wgt` 編譯不了的內容：說得出原因
+    if built.is_some() {
+        use_tool(built.clone());
+        let junk = Release::new("1.3.0", &new_text, b"\0asm-not-a-component");
+        bench.publish_release(3, &junk, &[]);
+        app.refresh_list();
+        let reason = app.install().unwrap_err();
+        assert!(reason.contains("widget.wasm 可能已損毀"), "{reason}");
+        unchanged(&mut app);
+        bench.publish_release(4, &Release::new("1.3.0", &new_text, &new_wasm), &[]);
+        app.refresh_list();
+    }
+
+    // 修好之後，同一個更新裝得起來
+    use_tool(built);
+    assert_eq!(app.install().as_deref(), Ok("已更新「喝水紀錄」"));
+    assert_eq!(app.desktop_text().0, "TWO");
+}
+
+#[allow(clippy::too_many_lines)] // 一個小工具從頭到尾的順序，拆開就要重做前面的步驟
+fn whole_life(tag: &str) {
+    let _blocking = blocking();
+    let bench = Bench::new(tag);
     let (text, wasm) = first_version();
     bench.publish_release(1, &Release::new("1.2.0", &text, &wasm), &[]);
     let mut app = Machine::start(&bench, NOW);
@@ -449,10 +611,9 @@ fn a_community_widget_lives_from_the_signed_list_to_its_final_deletion() {
     assert_eq!(app.desktop_text().0, "FIX");
 }
 
-#[test]
-fn changed_packages_forged_lists_and_older_lists_install_nothing() {
+fn refusals(tag: &str) {
     let _blocking = blocking();
-    let bench = Bench::new("e2e-refused");
+    let bench = Bench::new(tag);
     let (text, wasm) = first_version();
     let first = Release::new("1.2.0", &text, &wasm);
     bench.publish_release(5, &first, &[]);
@@ -496,10 +657,14 @@ fn changed_packages_forged_lists_and_older_lists_install_nothing() {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    assert!(matches!(
-        &done,
-        HostTaskDone::StoreInstall { result: Err(_), .. }
-    ));
+    let HostTaskDone::StoreInstall { result, .. } = &done else {
+        unreachable!("a store install ends as one");
+    };
+    let reason = result.as_ref().unwrap_err();
+    assert!(
+        reason.contains("widget.wasm 在你同意安裝後被更動"),
+        "{reason}"
+    );
     note_store_install(&mut app.store, &done);
     assert!(app.nothing_installed());
 
