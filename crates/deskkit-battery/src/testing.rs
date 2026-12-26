@@ -192,6 +192,7 @@ pub fn read_entry(
         fresh: true,
         last: None,
         try_unverified: true,
+        full: false,
     };
     let states = entry.read(link, &scene).expect("收發失敗");
     crate::frames::check(entry, &link.actions);

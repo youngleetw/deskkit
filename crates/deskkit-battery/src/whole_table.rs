@@ -7,6 +7,7 @@ use crate::testing::interface;
 const ON: Policy = Policy {
     try_unverified: true,
     phone_link: false,
+    receiver: Receiver::Read,
 };
 
 fn text_for(text: Text) -> (Option<String>, Option<String>) {

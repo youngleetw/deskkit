@@ -50,6 +50,8 @@ const IOCTL_SET_INPUT_BUFFERS: u32 = 0x000B_0194;
 
 /// 單一次寫入或控制要求的時限。
 const REQUEST_MS: u64 = 1_000;
+/// 收尾的報告最多等多久。
+const CLOSE_MS: u64 = 300;
 /// 讀取字串與標準電量欄位的時限。
 const STANDARD_MS: u64 = 300;
 /// 只聽不問的裝置每秒可送出上千份報告，佇列要大一點。
@@ -307,8 +309,11 @@ fn describe(
             Some(ReportKind::Feature) => hid.feature_ids = ids,
         }
     }
-    let wanted = names_too && registry::is_listed_vendor(hid.vendor);
-    if wanted || registry::needs_text(hid.vendor, hid.product) || !hid.battery.is_empty() {
+    let wanted = (names_too && registry::is_listed_vendor(hid.vendor))
+        || registry::needs_text(hid.vendor, hid.product)
+        || !hid.battery.is_empty();
+    // 不提供電量的裝置連名稱都不問
+    if wanted && registry::no_level(hid.vendor, hid.product).is_none() {
         if let Some(pipe) = Pipe::open(path, 0) {
             hid.product_text = pipe.text(IOCTL_GET_PRODUCT_STRING);
             hid.maker_text = pipe.text(IOCTL_GET_MANUFACTURER_STRING);
@@ -650,11 +655,10 @@ impl Pipe {
         Ok(operation.buffer)
     }
 
-    fn write(&self, buffer: Vec<u8>, cancel: &Cancel, wait_ms: u64) -> LinkResult<()> {
+    fn write(&self, buffer: Vec<u8>, cancel: Option<&Cancel>, wait_ms: u64) -> LinkResult<()> {
         let mut operation = Operation::new(buffer).ok_or(LinkError::Failed)?;
         self.start_write(&mut operation)?;
-        self.complete(&mut operation, Some(cancel), wait_ms)
-            .map(|_| ())
+        self.complete(&mut operation, cancel, wait_ms).map(|_| ())
     }
 
     /// 讀取 USB 字串；裝置沒有提供時為 `None`。
@@ -822,7 +826,13 @@ impl Link for HidLink {
     fn send(&mut self, report: &[u8]) -> LinkResult<()> {
         let wait = self.allowance(REQUEST_MS)?;
         let (pipe, buffer) = self.route(report, outputs)?;
-        pipe.write(buffer, &self.cancel, wait)
+        pipe.write(buffer, Some(&self.cancel), wait)
+    }
+
+    /// 不受程式結束的訊號影響；最多等 [`CLOSE_MS`]，結束時不會拖太久。
+    fn send_last(&mut self, report: &[u8]) -> LinkResult<()> {
+        let (pipe, buffer) = self.route(report, outputs)?;
+        pipe.write(buffer, None, CLOSE_MS)
     }
 
     fn send_control(&mut self, report: &[u8]) -> LinkResult<()> {

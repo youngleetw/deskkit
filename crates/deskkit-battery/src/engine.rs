@@ -6,7 +6,7 @@ use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 
 use crate::interface::{Bus, HidInterface, PlaceId};
 use crate::link::{Link, LinkError, LinkResult};
-use crate::note::{Notebook, Status, Unit, Unread, describe};
+use crate::note::{Notebook, Refusal, Status, Unit, Unread, Why, describe};
 use crate::reading::{Reading, Sighting, SlotState, Source, State};
 use crate::registry::{self, By, Entry, Protocol, Scene, Text};
 use crate::standard;
@@ -26,6 +26,49 @@ pub enum Access {
     Converse,
 }
 
+/// 36B0:3002「Wireless 2.4G Dongle」的讀取方式：多個品牌共用，只有使用者知道是不是 PMO 鍵盤。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Receiver {
+    /// 完全不碰
+    #[default]
+    Off,
+    /// 是 PMO 鍵盤：只送出讀取電量的要求
+    Read,
+    /// 完整方式：先送開始、再送結束。結束時鍵盤可能寫入自己的記憶體，因此很少讀取
+    Full,
+}
+
+impl Receiver {
+    /// 設定檔使用的字。
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "read",
+            Self::Full => "full",
+        }
+    }
+
+    /// 看不懂的內容一律為 [`Receiver::Off`]。
+    #[must_use]
+    pub fn parse(code: &str) -> Self {
+        match code {
+            "read" => Self::Read,
+            "full" => Self::Full,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// 那個接收器目前的情形，供設定頁說明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiverNote {
+    /// 得到這個結果時的讀取方式
+    pub mode: Receiver,
+    /// 沒有讀數的原因；讀得到時為 `None`
+    pub why: Option<Why>,
+}
+
 /// 使用者的選擇。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Policy {
@@ -34,6 +77,8 @@ pub struct Policy {
     /// 讀取「手機連結」留在這台電腦上的檔案，取得手機名稱與電量。預設關閉，與上一項無關；
     /// 引擎本身不使用，由收發端處理。
     pub phone_link: bool,
+    /// PMO 鍵盤的 2.4G 接收器。預設不碰，與前兩項無關。
+    pub receiver: Receiver,
 }
 
 /// 引擎需要的作業系統功能。
@@ -66,6 +111,8 @@ const STANDARD_SLOW_AFTER: u32 = 3;
 const SILENT_MS: u64 = 30 * MINUTE_MS;
 /// 醒著卻答錯或不回答這麼多次後停用，直到重新插拔。
 const STRIKES: u32 = 3;
+/// 完整方式最多這麼久一次，重新插拔、睡眠喚醒與失敗都一樣；只有使用者剛選擇完整方式時例外。
+const SESSION_GAP_MS: u64 = 30 * MINUTE_MS;
 const NEVER: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,10 +150,14 @@ enum Outcome {
     Silent,
     /// 收到的報告都不能採用
     Discarded,
+    /// 有回答，但不肯提供電量
+    Refused,
     /// 醒著卻答錯或不回答
     Strike,
     Away,
     Muddled,
+    /// 接的是另一款裝置
+    Foreign,
     Read {
         charging: bool,
     },
@@ -129,6 +180,8 @@ impl Track {
                 State::Discarded => Outcome::Discarded,
                 State::Away => Outcome::Away,
                 State::Muddled => Outcome::Muddled,
+                State::Refused(_) => Outcome::Refused,
+                State::Foreign => Outcome::Foreign,
                 State::Unfit | State::Mute => Outcome::Strike,
                 State::Level(reading) => {
                     let charging = reading.charging == Some(true);
@@ -178,7 +231,13 @@ impl Track {
             Outcome::Read { charging: true } => MINUTE_MS,
             Outcome::Read { charging: false } => DISCHARGING_MS,
             Outcome::Away => doubled(MINUTE_MS, 5 * MINUTE_MS),
-            Outcome::Silent | Outcome::Discarded => doubled(MINUTE_MS, SILENT_MS),
+            Outcome::Silent | Outcome::Discarded | Outcome::Refused => {
+                doubled(MINUTE_MS, SILENT_MS)
+            }
+            Outcome::Foreign => {
+                self.next_ms = NEVER;
+                return;
+            }
             Outcome::Strike | Outcome::Muddled => doubled(10 * MINUTE_MS, 60 * MINUTE_MS),
         };
         self.next_ms = now.saturating_add(wait);
@@ -197,6 +256,10 @@ struct Job {
 pub struct Engine {
     tracks: HashMap<Key, Track>,
     notes: Notebook,
+    /// 上一輪的接收器讀取方式
+    receiver: Receiver,
+    /// 上一次以完整方式讀取的時間；接收器拔除後仍然記得
+    session_at: Option<u64>,
 }
 
 impl Engine {
@@ -218,7 +281,26 @@ impl Engine {
             (!track.slots.is_empty()).then_some((key.place, key.vendor, key.product))
         };
         let shown: HashSet<Unit> = self.tracks.iter().filter_map(has_level).collect();
-        self.notes.unread(|unit| shown.contains(unit))
+        let mut list = self.notes.unread(|unit| shown.contains(unit));
+        // 這個接收器在設定頁有自己的一列
+        list.retain(|item| item.name != receiver_name());
+        list
+    }
+
+    /// PMO 接收器目前的情形；沒有插著時為 `None`。
+    #[must_use]
+    pub fn receiver(&self) -> Option<ReceiverNote> {
+        let status = self.notes.status(receiver_name())?;
+        Some(ReceiverNote {
+            mode: self.receiver,
+            why: status.why(),
+        })
+    }
+
+    /// 拒絕提供電量的裝置與它們的回答；只在使用者複製清單時列出。
+    #[must_use]
+    pub fn refusals(&self) -> Vec<Refusal> {
+        self.notes.refusals()
     }
 
     /// 執行一輪：詢問到期的裝置，回傳目前看得到的所有讀數。
@@ -231,6 +313,7 @@ impl Engine {
         policy: Policy,
         host: &mut dyn Host,
     ) -> Vec<Sighting> {
+        self.choose_receiver(policy.receiver);
         let mut jobs = plan(interfaces, system_known, policy);
         let standard = plan_standard(interfaces, system_known, &jobs);
         let present: HashSet<Key> = jobs
@@ -259,12 +342,24 @@ impl Engine {
             if left < MIN_BUDGET_MS {
                 break;
             }
+            let unit = (job.key.place, job.key.vendor, job.key.product);
             let track = self.tracks.entry(job.key).or_default();
-            if track.is_due(host.now_ms()) {
+            let now = host.now_ms();
+            let in_session = job.entry.asks_model && policy.receiver == Receiver::Full;
+            let too_soon = |at: u64| now < at.saturating_add(SESSION_GAP_MS);
+            if in_session && self.session_at.is_some_and(too_soon) {
+                if self.notes.status(receiver_name()).is_none() {
+                    self.notes.note(unit, receiver_name(), Status::Paused);
+                }
+                continue;
+            }
+            if track.is_due(now) {
+                if in_session {
+                    self.session_at = Some(now);
+                }
                 let status = ask_one(track, job, interfaces, policy, left, host);
                 if let Some(status) = status {
-                    let unit = (job.key.place, job.key.vendor, job.key.product);
-                    self.notes.note(unit, job.entry, status);
+                    self.notes.note(unit, &listed_name(job.entry), status);
                 }
             }
         }
@@ -282,6 +377,24 @@ impl Engine {
             }
         }
         seen
+    }
+
+    /// 使用者改變選擇後重新開始；剛選擇完整方式時不受間隔限制，讀取一次。
+    fn choose_receiver(&mut self, now: Receiver) {
+        if now == self.receiver {
+            return;
+        }
+        if now == Receiver::Full {
+            self.session_at = None;
+        }
+        self.receiver = now;
+        let entries = registry::entries();
+        self.tracks.retain(|key, _| {
+            !key.entry
+                .and_then(|index| entries.get(index))
+                .is_some_and(|entry| entry.asks_model)
+        });
+        self.notes.forget(receiver_name());
     }
 
     fn read_standard(&mut self, key: Key, members: &[usize], host: &mut dyn Host) {
@@ -318,7 +431,7 @@ fn plan(interfaces: &[HidInterface], system_known: &HashSet<PlaceId>, policy: Po
     }
     let mut jobs = Vec::new();
     for (index, entry) in registry::entries().iter().enumerate() {
-        if entry.needs_opt_in() && !policy.try_unverified {
+        if !entry.is_allowed(policy) || (entry.asks_model && pmo_on_cable(interfaces)) {
             continue;
         }
         for ((place, vendor, product), group) in &groups {
@@ -401,6 +514,24 @@ fn plan_standard(
         .collect()
 }
 
+/// PMO 接收器在使用者說明之後顯示的名稱。
+fn receiver_name() -> &'static str {
+    let mut entries = registry::entries().iter();
+    entries.find(|e| e.asks_model).map_or("", |e| e.name)
+}
+
+/// 是否有 PMO 鍵盤接著充電線：同一把鍵盤此時不會經由接收器回答。
+fn pmo_on_cable(interfaces: &[HidInterface]) -> bool {
+    let cables = crate::odm::qmk::PMO_CABLES;
+    let is_cable = |hid: &HidInterface| hid.vendor == 0x36B0 && cables.contains(&hid.product);
+    interfaces.iter().any(is_cable)
+}
+
+/// 對照表中的品牌與名稱。
+fn listed_name(entry: &Entry) -> String {
+    format!("{} {}", entry.brand, entry.name).trim().to_string()
+}
+
 /// 認得的產品沒有詢問時說明原因。
 fn note_unasked(
     notes: &mut Notebook,
@@ -418,28 +549,60 @@ fn note_unasked(
         .map(|hid| (hid.place, hid.vendor, hid.product))
         .collect();
     for unit in units {
+        if let Some(item) = registry::no_level(unit.1, unit.2) {
+            let name = format!("{} {}", item.brand, item.name);
+            notes.note(unit, &name, Status::Unavailable(item.hint));
+            continue;
+        }
         let asked = jobs
             .iter()
             .any(|job| (job.key.place, job.key.vendor, job.key.product) == unit);
+        let own: Vec<(usize, &HidInterface)> = interfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, hid)| (hid.place, hid.vendor, hid.product) == unit)
+            .collect();
         let listed: Vec<&Entry> = registry::entries()
             .iter()
             .filter(|entry| (entry.vendor, entry.product) == (unit.1, unit.2))
-            // 共用識別碼的產品要靠名稱分辨：不能說它就是哪一款
-            .filter(|entry| entry.text == Text::Any)
+            // 共用識別碼的產品要靠名稱分辨：名稱不符就不能說它是哪一款
+            .filter(|entry| {
+                entry.text == Text::Any || own.iter().any(|(_, hid)| entry.text.matches(hid))
+            })
             .collect();
-        let Some(first) = listed.first().filter(|_| !asked) else {
+        if asked {
+            continue;
+        }
+        let Some(first) = listed.first() else {
+            if registry::is_shared_receiver(unit.1, unit.2) {
+                let name = registry::own_text(&own).unwrap_or_else(|| "2.4G 接收器".to_string());
+                notes.note(unit, &name, Status::Unsupported);
+            }
             continue;
         };
-        let allowed = |entry: &&Entry| policy.try_unverified || !entry.needs_opt_in();
-        let status = if listed.iter().any(allowed) {
-            let own = interfaces
-                .iter()
-                .filter(|hid| (hid.place, hid.vendor, hid.product) == unit);
-            Status::NoPlace(describe(own))
+        let allowed = |entry: &&Entry| entry.is_allowed(policy);
+        // 打開開關也讀不到的，不說「可以開啟讀取」
+        let fits = listed.iter().any(|entry| entry.locate(&own).is_some());
+        if first.asks_model && fits {
+            let status = match policy.receiver {
+                Receiver::Off => Status::AsksModel,
+                _ if pmo_on_cable(interfaces) => Status::OnCable,
+                _ => Status::NoPlace(describe(own.into_iter().map(|(_, hid)| hid))),
+            };
+            notes.note(unit, first.name, status);
+            continue;
+        }
+        let status = if listed.iter().any(allowed) || !fits {
+            Status::NoPlace(describe(own.iter().map(|(_, hid)| *hid)))
         } else {
             Status::NeedsSwitch
         };
-        notes.note(unit, first, status);
+        // 還不知道是不是 PMO 鍵盤時，用接收器自己的名稱
+        let name = Some(first)
+            .filter(|entry| entry.asks_model && policy.receiver == Receiver::Off)
+            .and_then(|_| registry::own_text(&own))
+            .unwrap_or_else(|| listed_name(first));
+        notes.note(unit, &name, status);
     }
 }
 
@@ -482,6 +645,10 @@ fn ask_one(
         State::Level(reading) => Some((reading.percent, reading.charging)),
         _ => None,
     });
+    let refusal = states.iter().find_map(|s| match s.state {
+        State::Refused(reply) => Some(reply),
+        _ => None,
+    });
     // 保持開啟的通道沒有新報告，代表電量沒有改變，不是裝置沒有回應
     let nothing_new = stays_open
         && entry.quiet_means_unchanged()
@@ -502,9 +669,11 @@ fn ask_one(
     }
     Some(match outcome {
         _ if failed => Status::Closed,
+        Outcome::Foreign => Status::Foreign,
         _ if track.next_ms == NEVER => Status::Stopped,
         Outcome::Silent => Status::Silent,
         Outcome::Discarded => Status::Discarded,
+        Outcome::Refused => Status::Refused(refusal.unwrap_or_default()),
         Outcome::Strike => Status::Wrong,
         Outcome::Away => Status::Away,
         Outcome::Muddled => Status::Muddled,
@@ -531,6 +700,7 @@ fn converse(
         fresh,
         last,
         try_unverified: policy.try_unverified,
+        full: policy.receiver == Receiver::Full,
     };
     job.entry.read(link, &scene)
 }
@@ -647,7 +817,6 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::note::Why;
     use crate::testing::interface;
 
     /// 記錄所有動作的假主機；`replies` 為每次開啟後依序收到的報告。
@@ -877,6 +1046,7 @@ mod tests {
         let policy = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
         for opened in [1, 1, 2] {
             engine.round(
@@ -916,7 +1086,12 @@ mod tests {
         for entry in registry::entries() {
             let active = !entry.is_passive();
             let weak = entry.untested || entry.evidence == BatteryEvidence::Observed;
-            assert_eq!(entry.needs_opt_in(), entry.held || (active && weak));
+            // 唯一的例外是逐一登記過、在實機看過電量的產品
+            let confirmed = registry::VERIFIED
+                .iter()
+                .any(|v| v.id == (entry.vendor, entry.product) && v.name == entry.name);
+            let held_back = (entry.held || (active && weak)) && !confirmed;
+            assert_eq!(entry.needs_opt_in(), held_back, "{}", entry.name);
         }
         // DAREU A3 只有單一來源
         let mut hid = HidInterface {
@@ -934,6 +1109,7 @@ mod tests {
         let policy = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
         let known = HashSet::new();
         Engine::new().round(std::slice::from_ref(&hid), &known, policy, &mut host);
@@ -1121,6 +1297,7 @@ mod tests {
         let policy = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
         let known = HashSet::new();
         // 一整天沒有回應：間隔拉長到 30 分鐘，但一直再試；醒來後照常讀到
@@ -1188,6 +1365,7 @@ mod tests {
         let all = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
         assert_eq!(
             plan(std::slice::from_ref(&either), &HashSet::new(), all).len(),
@@ -1215,6 +1393,7 @@ mod tests {
         let on = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
         assert_eq!(plan(&[zen(1)], &known, Policy::default()).len(), 0);
         assert_eq!(plan(&[zen(1)], &known, on).len(), 1);
@@ -1237,12 +1416,83 @@ mod tests {
         list.iter().map(make).collect()
     }
 
-    fn hecate_g5() -> Vec<HidInterface> {
+    /// 使用者實際的接收器：廠商集合只有報告 ID 02，沒有 D0。
+    fn hecate_receiver(product: u16) -> Vec<HidInterface> {
         let list = [(3, 1, 0x000C, 1), (3, 2, 0xFF02, 2), (3, 3, 0x000C, 1)];
-        let mut hids = collections((0x35BB, 0xA008), "HECATE G5无线版", &list);
-        (hids[1].input_ids, hids[1].output_ids) = (vec![0xD0], vec![0xD0]);
+        let mut hids = collections((0x35BB, product), "HECATE G5无线版", &list);
+        (hids[0].input_ids, hids[0].input_len) = (vec![0x01], 3);
+        (hids[1].input_ids, hids[1].output_ids) = (vec![0x02], vec![0x02]);
         (hids[1].input_len, hids[1].output_len) = (64, 64);
+        (hids[2].input_ids, hids[2].output_ids) = (vec![0xED], vec![0xED]);
+        hids[2].feature_ids = vec![0xED];
+        (hids[2].input_len, hids[2].output_len, hids[2].feature_len) = (2, 2, 16);
         hids
+    }
+
+    /// 同系列中有電量通道 D0 的接收器。
+    fn hecate_air3() -> Vec<HidInterface> {
+        let mut hids = hecate_receiver(0xA213);
+        (hids[1].input_ids, hids[1].output_ids) = (vec![0xD0], vec![0xD0]);
+        hids
+    }
+
+    /// 接收器不提供電量：開關開或關都不開啟、不讀取、不送出，只說明改用藍牙。
+    #[test]
+    fn the_hecate_g5_receiver_is_never_opened() {
+        let mut hids = hecate_receiver(0xA008);
+        // 就算宣告了標準電量欄位也不讀
+        hids[2].battery = vec![standard::Field {
+            kind: standard::ReportKind::Feature,
+            report: 0xED,
+            page: 0x06,
+            usage: 0x20,
+            min: 0,
+            max: 100,
+        }];
+        let mut engine = Engine::new();
+        let mut host = Fake::default();
+        host.reply(&[0xD0, 0x35, 0xBB, 4, 0, 1, 0x55, 0]);
+        for try_unverified in [false, true, false] {
+            let policy = Policy {
+                try_unverified,
+                phone_link: false,
+                ..Policy::default()
+            };
+            let seen = engine.round(&hids, &HashSet::new(), policy, &mut host);
+            assert_eq!(seen.len(), 0);
+            assert_eq!(host.opened.len(), 0);
+            assert_eq!(host.sent.borrow().len(), 0);
+            assert_eq!(host.standard_reads, 0);
+            let unread = engine.unread();
+            assert_eq!(unread.len(), 1);
+            assert_eq!(unread[0].name, "HECATE G5 Wireless");
+            assert_eq!(
+                unread[0].why.text(),
+                "2.4G 接收器不提供電量；改用藍牙連線就能顯示"
+            );
+            host.advance(MINUTE_MS);
+        }
+        assert_eq!(registry::unknown_devices(&hids, &[]), []);
+    }
+
+    /// 只有報告 ID 02 的接收器：開關打開也不碰，也不說「可以開啟讀取」。
+    #[test]
+    fn hecate_receivers_without_the_battery_report_are_not_opened() {
+        for product in [0xA213, 0xA250] {
+            let hids = hecate_receiver(product);
+            for try_unverified in [false, true] {
+                let policy = Policy {
+                    try_unverified,
+                    phone_link: false,
+                    ..Policy::default()
+                };
+                let (mut engine, mut host) = (Engine::new(), Fake::default());
+                engine.round(&hids, &HashSet::new(), policy, &mut host);
+                assert_eq!(host.opened.len(), 0, "{product:04X}");
+                assert_eq!(host.sent.borrow().len(), 0, "{product:04X}");
+                assert_eq!(engine.unread()[0].why, Why::NoPlace, "{product:04X}");
+            }
+        }
     }
 
     fn aurora80(len: u16) -> Vec<HidInterface> {
@@ -1260,6 +1510,265 @@ mod tests {
         hids
     }
 
+    const DONGLE: &str = "Wireless 2.4G Dongle";
+
+    /// 使用者的 36B0:3002 接收器；同一個產品 ID 還有其他品牌，只有名稱不同。
+    fn dongle(text: &str, len: u16) -> Vec<HidInterface> {
+        let list = [
+            (0, 0, 0x0001, 6),
+            (1, 0, 0xFF60, 0x61),
+            (2, 1, 0x0001, 2),
+            (2, 2, 0x0001, 0x80),
+            (2, 3, 0x000C, 1),
+            (2, 4, 0x0001, 6),
+            (2, 5, 0xFF00, 1),
+        ];
+        let mut hids = collections((0x36B0, 0x3002), text, &list);
+        (hids[1].input_ids, hids[1].output_ids) = (vec![0], vec![0]);
+        (hids[1].input_len, hids[1].output_len) = (len, len);
+        hids
+    }
+
+    const TRY: Policy = Policy {
+        try_unverified: true,
+        phone_link: false,
+        receiver: Receiver::Off,
+    };
+    const PMO_ASK: [u8; 6] = [0, 0xAA, 0x30, 0, 0, 0x18];
+
+    fn with(receiver: Receiver) -> Policy {
+        Policy {
+            receiver,
+            ..Policy::default()
+        }
+    }
+
+    fn answer(bytes: &[u8]) -> Vec<u8> {
+        let mut report = vec![0];
+        report.extend_from_slice(bytes);
+        report.resize(65, 0);
+        report
+    }
+
+    const OPENED: [u8; 8] = [0xAA, 0x10, 0, 0, 0x18, 0, 0, 0x55];
+    const LEVEL: [u8; 9] = [0xAA, 0x30, 0, 0, 0x18, 0, 0, 0x55, 78];
+    const REFUSED: [u8; 12] = [0xAA, 0x30, 0, 0, 0x18, 0, 0, 0x0F, 1, 2, 3, 4];
+
+    fn count(host: &Fake, command: u8) -> usize {
+        host.sent
+            .borrow()
+            .iter()
+            .filter(|s| s[2] == command)
+            .count()
+    }
+
+    /// 一般的開關不包含這個接收器：使用者說明之前完全不碰，只在設定頁問一句。
+    #[test]
+    fn the_shared_receiver_waits_for_its_own_choice() {
+        let hids = dongle(DONGLE, 65);
+        let known = HashSet::new();
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        for policy in [Policy::default(), TRY] {
+            engine.round(&hids, &known, policy, &mut host);
+            assert_eq!((host.opened.len(), host.standard_reads), (0, 0));
+            assert_eq!(engine.unread(), [], "不算「可以開啟讀取」");
+            let note = engine.receiver().expect("插著");
+            assert_eq!((note.mode, note.why), (Receiver::Off, Some(Why::AsksModel)));
+        }
+        host.reply(&answer(&LEVEL));
+        let seen = engine.round(&hids, &known, with(Receiver::Read), &mut host);
+        assert_eq!(seen[0].name, "PMO 鍵盤（2.4G）");
+        assert_eq!(seen[0].kind, WirelessDeviceKind::Keyboard);
+        assert_eq!(
+            (seen[0].reading.percent, seen[0].reading.charging),
+            (Some(78), None)
+        );
+        assert_eq!(*host.sent.borrow(), [PMO_ASK.to_vec()]);
+        assert_eq!(engine.receiver().expect("插著").why, None);
+        // 關閉後馬上不再顯示，也不再開啟
+        assert_eq!(engine.round(&hids, &known, TRY, &mut host).len(), 0);
+        assert_eq!(host.opened.len(), 1);
+        engine.round(&[], &known, TRY, &mut host);
+        assert_eq!(engine.receiver(), None);
+
+        // 長度不符：不問使用者，直接說找不到通道並列進清單
+        let odd = dongle(DONGLE, 64);
+        engine.round(&odd, &known, TRY, &mut host);
+        assert_eq!((engine.receiver(), host.opened.len()), (None, 1));
+        assert_eq!(engine.unread()[0].name, DONGLE);
+        assert_eq!(engine.unread()[0].why, Why::NoPlace);
+        assert_eq!(registry::unknown_devices(&odd, &[]).len(), 1);
+    }
+
+    /// 被拒絕與沒有回應是兩回事：拒絕時只問一次，回答列進複製的清單；之後慢慢重試，不會停用。
+    #[test]
+    fn a_receiver_that_refuses_is_told_apart_from_silence() {
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let hids = dongle(DONGLE, 65);
+        let known = HashSet::new();
+        let policy = with(Receiver::Read);
+        for _ in 0..5 {
+            host.reply(&answer(&REFUSED));
+            engine.round(&hids, &known, policy, &mut host);
+            assert_eq!(engine.receiver().expect("插著").why, Some(Why::Refused));
+            host.advance(30 * MINUTE_MS);
+        }
+        assert_eq!(*host.sent.borrow(), vec![PMO_ASK.to_vec(); 5]);
+        assert_eq!(engine.take_changes().len(), 1, "同一個狀態只記一次");
+        let list = registry::unknown_devices(&hids, &engine.refusals());
+        let text = list[0].to_string();
+        assert!(text.starts_with("Wireless 2.4G Dongle 36B0:3002\n"));
+        assert!(text.ends_with("\n  回答 AA 30 00 00 18 00 00 0F 01 02 03 04"));
+
+        engine.round(&hids, &known, policy, &mut host);
+        assert_eq!(engine.receiver().expect("插著").why, Some(Why::Silent));
+        assert_eq!(engine.refusals(), []);
+        assert_eq!(registry::unknown_devices(&hids, &[]), []);
+        assert!(host.sent.borrow().iter().all(|sent| *sent == PMO_ASK));
+    }
+
+    /// 完整方式：剛選擇時讀一次，之後最多每 30 分鐘一次；重新插拔與失敗都不會提早。
+    #[test]
+    fn full_sessions_are_rare_and_survive_reconnects() {
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let hids = dongle(DONGLE, 65);
+        let known = HashSet::new();
+        let full = with(Receiver::Full);
+        // 先被拒絕，再由使用者選擇完整方式：馬上讀取
+        host.reply(&answer(&REFUSED));
+        engine.round(&hids, &known, with(Receiver::Read), &mut host);
+        host.reply(&answer(&OPENED));
+        host.reply(&answer(&LEVEL));
+        let seen = engine.round(&hids, &known, full, &mut host);
+        assert_eq!(seen[0].reading.percent, Some(78));
+        assert_eq!((count(&host, 0x10), count(&host, 0x11)), (1, 1));
+        for minute in 1..30 {
+            host.advance(MINUTE_MS);
+            // 中途拔掉再插上
+            if minute == 10 {
+                engine.round(&[], &known, full, &mut host);
+            }
+            engine.round(&hids, &known, full, &mut host);
+            assert_eq!(count(&host, 0x10), 1, "{minute}");
+        }
+        assert_eq!(engine.receiver().expect("插著").why, Some(Why::Paused));
+        // 滿 30 分鐘再讀；沒有回答也要結束，而且一樣等 30 分鐘
+        for _ in 0..3 {
+            host.advance(MINUTE_MS);
+            engine.round(&hids, &known, full, &mut host);
+        }
+        assert_eq!((count(&host, 0x10), count(&host, 0x11)), (2, 2));
+        assert_eq!(engine.receiver().expect("插著").why, Some(Why::Silent));
+        for _ in 0..29 {
+            host.advance(MINUTE_MS);
+            engine.round(&hids, &known, full, &mut host);
+        }
+        assert_eq!(count(&host, 0x10), 3);
+        let sent = host.sent.borrow();
+        assert!(
+            sent.iter()
+                .all(|s| matches!(s[..], [0, 0xAA, 0x10 | 0x11 | 0x30, 0, 0, 0x18]))
+        );
+    }
+
+    /// 接收器說接的是另一款鍵盤：結束之後不再詢問。兩個同樣的接收器分不出來，也不問。
+    #[test]
+    fn another_keyboard_or_a_second_receiver_is_left_alone() {
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let hids = dongle(DONGLE, 65);
+        let known = HashSet::new();
+        let full = with(Receiver::Full);
+        let other = [&OPENED[..], &[0, 0xB0, 0x36, 0x77, 0x30]].concat();
+        host.reply(&answer(&other));
+        for _ in 0..100 {
+            engine.round(&hids, &known, full, &mut host);
+            host.advance(MINUTE_MS);
+        }
+        assert_eq!(
+            (count(&host, 0x10), count(&host, 0x30), count(&host, 0x11)),
+            (1, 0, 1)
+        );
+        assert_eq!(engine.receiver().expect("插著").why, Some(Why::Foreign));
+
+        let mut second = dongle(DONGLE, 65);
+        for hid in &mut second {
+            hid.place = Some([77; 16]);
+        }
+        let mut host = Fake::default();
+        let two = [hids, second].concat();
+        Engine::new().round(&two, &known, full, &mut host);
+        assert_eq!(host.opened.len(), 0);
+    }
+
+    #[test]
+    fn odd_receiver_settings_mean_off() {
+        for mode in [Receiver::Off, Receiver::Read, Receiver::Full] {
+            assert_eq!(Receiver::parse(mode.code()), mode);
+        }
+        assert_eq!(Receiver::parse("true"), Receiver::Off);
+    }
+
+    /// 共用 36B0:3002 的三款各問各的，靠名稱分辨；其他名稱完全不碰，只說認得但不能讀取。
+    #[test]
+    fn receivers_sharing_an_id_are_never_mixed_up() {
+        let custom = vec![0, 8, 0, 7];
+        for (text, request) in [
+            ("URX Core75 Wireless", Some(custom.clone())),
+            ("EVO80 2.4G", Some(custom)),
+            ("Another 2.4G Receiver", None),
+            ("Wireless 2.4G Dongle 2", None),
+        ] {
+            let (mut engine, mut host) = (Engine::new(), Fake::default());
+            let hids = dongle(text, 33);
+            let off = Policy::default();
+            engine.round(&hids, &HashSet::new(), off, &mut host);
+            assert_eq!(host.opened.len(), 0, "{text}");
+            let why = match request {
+                Some(_) => Why::NeedsSwitch,
+                None => Why::Unsupported,
+            };
+            assert_eq!(engine.unread()[0].why, why, "{text}");
+            engine.round(&hids, &HashSet::new(), TRY, &mut host);
+            let sent = host.sent.borrow().clone();
+            if let Some(request) = request {
+                assert!(
+                    !sent.is_empty() && sent.iter().all(|s| *s == request),
+                    "{text}"
+                );
+                assert_eq!(registry::unknown_devices(&hids, &[]), []);
+            } else {
+                assert_eq!((host.opened.len(), sent.len()), (0, 0), "{text}");
+                assert_eq!(engine.unread()[0].name, text);
+                let copied = registry::unknown_devices(&hids, &[])[0].to_string();
+                assert!(copied.starts_with(&format!("{text} 36B0:3002\n")));
+                assert!(copied.contains("MI_01 FF60:0061 輸入 33（ID 00） 輸出 33（ID 00）"));
+            }
+        }
+    }
+
+    /// 接線的 Aurora80 已在實機確認：預設就讀取。同時插著接收器時各列一行。
+    #[test]
+    fn the_confirmed_keyboard_is_read_by_default_next_to_its_receiver() {
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let mut reply = vec![0, 0xAA, 0x30, 0, 0, 0, 0, 0, 0x55, 0x25, 1];
+        reply.resize(65, 0);
+        host.reply(&reply);
+        let seen = round(&mut engine, &aurora80(65), &mut host);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "PMO Aurora80");
+        assert_eq!(seen[0].reading.percent, Some(37));
+
+        assert_eq!(seen[0].reading.charging, None, "充電狀態不可靠");
+
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let both = [aurora80(65), dongle(DONGLE, 65)].concat();
+        host.reply(&reply);
+        let seen = engine.round(&both, &HashSet::new(), with(Receiver::Full), &mut host);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(*host.sent.borrow(), [PMO_ASK.to_vec()], "接收器不必再問");
+        assert_eq!(engine.receiver().and_then(|r| r.why), Some(Why::OnCable));
+    }
+
     /// 開關關閉：不開啟任何東西，但說得出是哪一款與原因。打開之後同一刻就詢問，不必等下一次。
     #[test]
     fn recognised_devices_are_listed_until_the_switch_reads_them() {
@@ -1267,45 +1776,40 @@ mod tests {
         let on = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
-        let mut pmo_reply = vec![0, 0xAA, 0x30, 0, 0, 0, 0, 0, 0x55, 0x25, 1];
-        pmo_reply.resize(33, 0);
         let mut hecate_reply = vec![0xD0, 0x35, 0xBB, 4, 0, 1, 70, 0];
         hecate_reply.resize(64, 0);
-        for (hids, name, reply, percent) in [
-            (hecate_g5(), "HECATE G5 Wireless", hecate_reply, 70),
-            (aurora80(33), "PMO Aurora80", pmo_reply, 37),
-        ] {
-            let mut engine = Engine::new();
-            let mut host = Fake::default();
-            let waiting = |why| {
-                let name = name.to_string();
-                vec![Unread { name, why }]
-            };
-            assert_eq!(round(&mut engine, &hids, &mut host).len(), 0);
-            assert_eq!(host.opened.len(), 0, "{name}");
-            assert_eq!(engine.unread(), waiting(Why::NeedsSwitch));
+        let (hids, name, reply, percent) = (hecate_air3(), "HECATE AIR 3", hecate_reply, 70);
+        let mut engine = Engine::new();
+        let mut host = Fake::default();
+        let waiting = |why| {
+            let name = name.to_string();
+            vec![Unread { name, why }]
+        };
+        assert_eq!(round(&mut engine, &hids, &mut host).len(), 0);
+        assert_eq!(host.opened.len(), 0, "{name}");
+        assert_eq!(engine.unread(), waiting(Why::NeedsSwitch));
 
-            // 關機：說沒有回應，不再說要開啟開關
-            engine.round(&hids, &known, on, &mut host);
-            assert_eq!(host.opened.len(), 1, "{name}：打開開關就要馬上詢問");
-            assert_eq!(engine.unread(), waiting(Why::Silent));
+        // 關機：說沒有回應，不再說要開啟開關
+        engine.round(&hids, &known, on, &mut host);
+        assert_eq!(host.opened.len(), 1, "{name}：打開開關就要馬上詢問");
+        assert_eq!(engine.unread(), waiting(Why::Silent));
 
-            // 關閉再打開：同樣馬上詢問，不受先前的等待影響
-            round(&mut engine, &hids, &mut host);
-            assert_eq!(engine.unread(), waiting(Why::NeedsSwitch));
-            host.reply(&reply);
-            let seen = engine.round(&hids, &known, on, &mut host);
-            assert_eq!(host.opened.len(), 2, "{name}");
-            assert_eq!(seen.len(), 1, "{name}");
-            assert_eq!(seen[0].reading.percent, Some(percent), "{name}");
-            assert_eq!(seen[0].name, name);
-            assert_eq!(engine.unread(), []);
+        // 關閉再打開：同樣馬上詢問，不受先前的等待影響
+        round(&mut engine, &hids, &mut host);
+        assert_eq!(engine.unread(), waiting(Why::NeedsSwitch));
+        host.reply(&reply);
+        let seen = engine.round(&hids, &known, on, &mut host);
+        assert_eq!(host.opened.len(), 2, "{name}");
+        assert_eq!(seen.len(), 1, "{name}");
+        assert_eq!(seen[0].reading.percent, Some(percent), "{name}");
+        assert_eq!(seen[0].name, name);
+        assert_eq!(engine.unread(), []);
 
-            // 拔掉就不再提起
-            engine.round(&[], &known, on, &mut host);
-            assert_eq!(engine.unread(), []);
-        }
+        // 拔掉就不再提起
+        engine.round(&[], &known, on, &mut host);
+        assert_eq!(engine.unread(), []);
     }
 
     /// 報告長度或編號和預期不同：說得出原因，複製的清單有足夠的內容可以修正。
@@ -1314,8 +1818,9 @@ mod tests {
         let on = Policy {
             try_unverified: true,
             phone_link: false,
+            ..Policy::default()
         };
-        let mut other_id = hecate_g5();
+        let mut other_id = hecate_air3();
         other_id[1].output_ids = vec![0xE0];
         for (hids, wanted) in [
             (
@@ -1332,15 +1837,15 @@ mod tests {
             engine.round(&hids, &HashSet::new(), on, &mut host);
             assert_eq!(host.opened.len(), 0);
             assert_eq!(engine.unread()[0].why, Why::NoPlace);
-            let list = registry::unknown_devices(&hids);
+            let list = registry::unknown_devices(&hids, &[]);
             assert_eq!(list.len(), 1);
             let text = list[0].to_string();
             assert!(text.contains(wanted), "{text}");
             assert!(text.starts_with(hids[0].product_text.as_deref().expect("名稱")));
         }
         // 兩種長度都認得；HECATE 不限長度
-        for hids in [aurora80(33), aurora80(65), hecate_g5()] {
-            assert_eq!(registry::unknown_devices(&hids), []);
+        for hids in [aurora80(33), aurora80(65), hecate_air3()] {
+            assert_eq!(registry::unknown_devices(&hids, &[]), []);
         }
     }
 

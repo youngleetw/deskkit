@@ -25,6 +25,10 @@ pub const HOME_DEVICES: &str = "home.devices";
 pub const POWER_UNREAD: &str = "power.unread";
 /// 來源：同廠牌、但不認得或沒有可用通道的裝置（[`power_unknown`]），一部一項。
 pub const POWER_UNKNOWN: &str = "power.unknown";
+/// 來源：要使用者說明是不是 PMO 鍵盤的接收器（[`power_receiver`]）；沒有插著時沒有項目。
+pub const POWER_RECEIVER: &str = "power.receiver";
+/// [`power_receiver`] 的項目的值：接收器拒絕提供電量。
+pub const RECEIVER_REFUSED: &str = "refused";
 /// [`power_unread`] 中等著使用者開啟「嘗試讀取未實測的裝置」的項目的值。
 pub const UNREAD_WAITING: &str = "waiting";
 /// 宿主傳給裝置電量小工具的設定鍵：有幾個裝置等著使用者開啟讀取。
@@ -290,6 +294,26 @@ pub fn power_unread(items: impl Iterator<Item = (String, &'static str, bool)>) -
     HostOptionList {
         source: POWER_UNREAD.to_string(),
         options: items.map(row).collect(),
+        names: Vec::new(),
+    }
+}
+
+/// [`POWER_RECEIVER`] 的清單：`(得到結果時的讀取方式, 原因, 是否拒絕)`；讀得到時原因為空字串。
+#[must_use]
+pub fn power_receiver(found: Option<(&'static str, &'static str, bool)>) -> HostOptionList {
+    let row = |(mode, why, refused): (&str, &str, bool)| {
+        let value = if refused { RECEIVER_REFUSED } else { "" };
+        let extra = OptionExtra {
+            origin: OptionOrigin::Host,
+            detail: why.to_string(),
+            disabled: true,
+            ..OptionExtra::default()
+        };
+        option(value.to_string(), mode.to_string(), extra)
+    };
+    HostOptionList {
+        source: POWER_RECEIVER.to_string(),
+        options: found.into_iter().map(row).collect(),
         names: Vec::new(),
     }
 }

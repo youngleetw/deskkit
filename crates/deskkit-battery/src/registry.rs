@@ -8,9 +8,10 @@ use std::sync::LazyLock;
 
 use deskkit_common::{BatteryEvidence, WirelessDeviceKind};
 
-use crate::engine::Access;
+use crate::engine::{Access, Policy, Receiver};
 use crate::interface::{Bus, HidInterface, PlaceId};
 use crate::link::{Link, LinkResult};
+use crate::note::Refusal;
 use crate::reading::SlotState;
 use crate::{
     astro, asus, centurion, controllers, controllers_more, corsair, headsets, headsets_more, hidpp,
@@ -50,7 +51,7 @@ pub enum Text {
 
 impl Text {
     /// USB 字串是否相符。
-    fn matches(self, hid: &HidInterface) -> bool {
+    pub(crate) fn matches(self, hid: &HidInterface) -> bool {
         let product = hid.product_text.as_deref();
         let maker = hid.maker_text.as_deref();
         let same = |have: Option<&str>, want: &str| {
@@ -353,6 +354,10 @@ pub enum Protocol {
 
 /// 對照表的一項。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "各自獨立的規格條件，逐項對照"
+)]
 pub struct Entry {
     /// 廠商 ID
     pub vendor: u16,
@@ -382,6 +387,9 @@ pub struct Entry {
     pub held: bool,
     /// 以充電線連接，但充電狀態以裝置的回答為準；沒有回答就是未知
     pub asks_power: bool,
+    /// 名稱與產品 ID 都分不出品牌：要使用者說明是哪一種裝置才詢問（[`crate::Policy::receiver`]），
+    /// 「嘗試讀取未實測的裝置」不包含它
+    pub asks_model: bool,
     /// 同一款產品接上充電線時另外出現的產品 ID；出現時接收器不再送出電量，
     /// 沿用最後的讀數並顯示充電中
     pub plug: Option<u16>,
@@ -416,6 +424,7 @@ impl Entry {
             untested: false,
             held: false,
             asks_power: false,
+            asks_model: false,
             plug: None,
             rest_mins: 0,
             protocol,
@@ -499,6 +508,15 @@ impl Entry {
         unproven && !verified.iter().any(|seen| seen.is(self))
     }
 
+    /// 使用者的選擇是否允許詢問這個產品。
+    pub(crate) fn is_allowed(&self, policy: Policy) -> bool {
+        if self.asks_model {
+            policy.receiver != Receiver::Off
+        } else {
+            policy.try_unverified || !self.needs_opt_in()
+        }
+    }
+
     /// 是否只聽不問。
     #[must_use]
     pub const fn is_passive(&self) -> bool {
@@ -561,6 +579,8 @@ impl Entry {
                 2 * 60 * 60_000
             }
             // 鍵盤查詢會重設睡眠計時，平時只聽事件
+            // 完整方式最多每 30 分鐘讀一次：留到下下一次
+            Protocol::Odm(odm::Style::Qmk(odm::qmk::Style::PmoReceiver)) => 95 * 60_000,
             Protocol::Odm(style) if style.waits_for_events() => 12 * 60 * 60_000,
             _ => 30 * 60_000,
         }
@@ -664,16 +684,27 @@ pub struct Scene<'a> {
     pub last: Option<u8>,
     /// 使用者是否允許未實測的查詢
     pub try_unverified: bool,
+    /// 使用者是否另外同意完整方式（見 [`crate::Receiver::Full`]）
+    pub full: bool,
 }
 
 /// 在實機上確認過讀數的產品：預設就會讀取，不必開啟「嘗試讀取未實測的裝置」。
 ///
-/// 只在看過 DeskKit 顯示的電量與原廠程式或裝置本身相符之後才加一行，例如：
-///
-/// ```text
-/// Verified { id: (0x1234, 0x5678), name: "型號", date: "2026-01-31", source: "誰、怎麼確認" },
-/// ```
-pub const VERIFIED: &[Verified] = &[];
+/// 只在真正的裝置上看過 DeskKit 顯示電量之後才加一行；`source` 寫明確認了什麼、還沒有確認什麼。
+pub const VERIFIED: &[Verified] = &[Verified {
+    id: (0x36B0, 0x3004),
+    name: "Aurora80",
+    date: "2026-12-26",
+    source: "使用者自己的裝置，接線使用：有顯示電量；數值還沒有與鍵盤本身的指示比對",
+}];
+
+/// 多個品牌共用的接收器：名稱不是列出的那幾款時，說明認得但還不能讀取。
+const SHARED_RECEIVERS: &[(u16, u16)] = &[(0x36B0, 0x3002)];
+
+/// 這個接收器是否由多個品牌共用。
+pub(crate) fn is_shared_receiver(vendor: u16, product: u16) -> bool {
+    SHARED_RECEIVERS.contains(&(vendor, product))
+}
 
 /// 一項實機確認的紀錄。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,6 +723,46 @@ impl Verified {
     fn is(&self, entry: &Entry) -> bool {
         (entry.vendor, entry.product) == self.id && entry.name == self.name
     }
+}
+
+/// 認得、但這種連線方式不提供電量的產品：永遠不開啟、不讀取，也不送出任何東西。
+pub const NO_LEVEL: &[NoLevel] = &[NoLevel {
+    // 集合 FF02:0002 只有報告 ID 02，同系列的接收器用它配對與重設：絕不寫入
+    id: (0x35BB, 0xA008),
+    brand: "HECATE",
+    name: "G5 Wireless",
+    hint: "2.4G 接收器不提供電量；改用藍牙連線就能顯示",
+    bluetooth: &["HECATE", "G5"],
+}];
+
+/// [`NO_LEVEL`] 的一項。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoLevel {
+    /// 廠商 ID 與產品 ID
+    pub id: (u16, u16),
+    /// 品牌
+    pub brand: &'static str,
+    /// 產品名稱
+    pub name: &'static str,
+    /// 告訴使用者的說明
+    pub hint: &'static str,
+    /// 藍牙名稱中一定有的字；Windows 已經提供這部裝置的電量時，說明不再出現
+    pub bluetooth: &'static [&'static str],
+}
+
+impl NoLevel {
+    /// 這個藍牙名稱是不是同一款產品。使用者改過名稱時認不出來，說明會留著。
+    #[must_use]
+    pub fn is_named(&self, bluetooth_name: &str) -> bool {
+        let name = bluetooth_name.to_uppercase();
+        self.bluetooth.iter().all(|word| name.contains(word))
+    }
+}
+
+/// 這個產品是否不提供電量。
+#[must_use]
+pub fn no_level(vendor: u16, product: u16) -> Option<&'static NoLevel> {
+    NO_LEVEL.iter().find(|item| item.id == (vendor, product))
 }
 
 static ENTRIES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
@@ -736,7 +807,7 @@ pub fn is_listed_vendor(vendor: u16) -> bool {
     entries().iter().any(|e| e.vendor == vendor)
 }
 
-/// 對照表中有這個廠商，但不認得產品，或認得產品而沒有可以使用的集合。
+/// 對照表中有這個廠商，但不認得產品、沒有可以使用的集合，或裝置拒絕提供電量。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unknown {
     /// 廠商 ID 與產品 ID
@@ -745,6 +816,8 @@ pub struct Unknown {
     pub product_text: Option<String>,
     /// 各集合的 usage、報告長度與報告 ID
     pub collections: Vec<String>,
+    /// 拒絕提供電量時的回答
+    pub reply: Option<[u8; 12]>,
 }
 
 impl fmt::Display for Unknown {
@@ -753,6 +826,12 @@ impl fmt::Display for Unknown {
         write!(f, "{text} {:04X}:{:04X}", self.id.0, self.id.1)?;
         for collection in &self.collections {
             write!(f, "\n  {collection}")?;
+        }
+        if let Some(reply) = &self.reply {
+            f.write_str("\n  回答")?;
+            for byte in reply {
+                write!(f, " {byte:02X}")?;
+            }
         }
         Ok(())
     }
@@ -763,7 +842,7 @@ type Group<'a> = Vec<(usize, &'a HidInterface)>;
 
 /// 找出 [`Unknown`] 裝置。只整理已經列舉到的內容，不詢問裝置；不含路徑、序號與位址。
 #[must_use]
-pub fn unknown_devices(interfaces: &[HidInterface]) -> Vec<Unknown> {
+pub fn unknown_devices(interfaces: &[HidInterface], refusals: &[Refusal]) -> Vec<Unknown> {
     let mut devices: BTreeMap<(u16, u16, Option<PlaceId>), Group<'_>> = BTreeMap::new();
     for (index, hid) in interfaces.iter().enumerate() {
         if hid.bus != Bus::Serial {
@@ -777,28 +856,34 @@ pub fn unknown_devices(interfaces: &[HidInterface]) -> Vec<Unknown> {
             (e.vendor, e.product) == (vendor, product)
                 && (e.uses_serial_port() || e.locate(&group).is_some())
         };
-        if !is_listed_vendor(vendor) || entries().iter().any(usable) {
+        let known = no_level(vendor, product).is_some() || entries().iter().any(usable);
+        let refusal = refusals.iter().find(|r| r.id == (vendor, product));
+        if !is_listed_vendor(vendor) || (known && refusal.is_none()) {
             continue;
         }
-        let texts = group
-            .iter()
-            .filter(|(_, hid)| hid.bus == Bus::Usb)
-            .find_map(|(_, hid)| hid.product_text.as_deref());
-        let clean = |text: &str| -> String { text.chars().filter(|c| !c.is_control()).collect() };
         let mut collections: Vec<String> = group.iter().map(|(_, hid)| outline(hid)).collect();
         collections.sort();
         let device = Unknown {
             id: (vendor, product),
-            product_text: texts
-                .map(|text| clean(text).trim().to_string())
-                .filter(|text| !text.is_empty()),
+            product_text: own_text(&group),
             collections,
+            reply: refusal.map(|r| r.reply),
         };
         if !list.contains(&device) {
             list.push(device);
         }
     }
     list
+}
+
+/// 裝置自己的產品名稱；藍牙裝置的名稱可能由使用者自訂，不採用。
+pub(crate) fn own_text(group: &[(usize, &HidInterface)]) -> Option<String> {
+    let text = group
+        .iter()
+        .filter(|(_, hid)| hid.bus == Bus::Usb)
+        .find_map(|(_, hid)| hid.product_text.as_deref())?;
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    Some(clean.trim().to_string()).filter(|text| !text.is_empty())
 }
 
 /// 一個集合的位置、usage、報告長度與報告 ID。
@@ -848,6 +933,9 @@ pub fn serial_port(path: &str) -> Option<HidInterface> {
 /// 除了對照表列出的動作之外什麼都不能做的產品，也不讀取系統的標準電量欄位。
 #[must_use]
 pub fn must_not_be_asked(vendor: u16, product: u16) -> bool {
+    if no_level(vendor, product).is_some() || is_shared_receiver(vendor, product) {
+        return true;
+    }
     let only_listed_actions =
         |e: &Entry| matches!(e.protocol, Protocol::Odm(style) if style.allows_nothing_else());
     if entries()
@@ -929,7 +1017,7 @@ mod tests {
             .filter(|e| (e.vendor, e.product) == (0x1532, 0x1014));
         assert!(sharks.all(Entry::is_passive));
         for product in [
-            0xA100, 0xA215, 0xA21B, 0xA227, 0xA22E, 0xA231, 0xA236, 0xB001, 0xB0C9,
+            0xA008, 0xA100, 0xA215, 0xA21B, 0xA227, 0xA22E, 0xA231, 0xA236, 0xB001, 0xB0C9,
         ] {
             assert!(!is_listed(0x35BB, product), "35BB:{product:04X}");
         }
@@ -965,6 +1053,22 @@ mod tests {
         }
     }
 
+    /// 不提供電量的產品不能同時列為可以讀取。
+    #[test]
+    fn products_without_a_level_are_never_read() {
+        for item in NO_LEVEL {
+            let (vendor, product) = item.id;
+            assert!(!is_listed(vendor, product), "{}", item.name);
+            assert!(must_not_be_asked(vendor, product), "{}", item.name);
+            assert!(!needs_text(vendor, product), "{}", item.name);
+        }
+        let headset = no_level(0x35BB, 0xA008).expect("HECATE G5 Wireless");
+        assert!(headset.is_named("HECATE G5无线版"));
+        assert!(headset.is_named("Hecate G5 BT"));
+        assert!(!headset.is_named("HECATE AIR 3"));
+        assert!(!headset.is_named("Pixel Buds"));
+    }
+
     #[test]
     fn only_unlisted_products_of_listed_vendors_are_reported() {
         let make = |vendor, product, bus, text: &str| HidInterface {
@@ -972,13 +1076,16 @@ mod tests {
             product_text: Some(text.to_string()),
             ..interface(vendor, product, 0xFF60, 0x61)
         };
-        let list = unknown_devices(&[
-            make(0x36B0, 0x0001, Bus::Usb, "2.4G Receiver\r\n"),
-            make(0x36B0, 0x0001, Bus::Usb, "2.4G Receiver"),
-            // 藍牙名稱可能是本人取的
-            make(0x36B0, 0x0002, Bus::Bluetooth, "someone's keyboard"),
-            make(0xFFF1, 0x0001, Bus::Usb, "other vendor"),
-        ]);
+        let list = unknown_devices(
+            &[
+                make(0x36B0, 0x0001, Bus::Usb, "2.4G Receiver\r\n"),
+                make(0x36B0, 0x0001, Bus::Usb, "2.4G Receiver"),
+                // 藍牙名稱可能是本人取的
+                make(0x36B0, 0x0002, Bus::Bluetooth, "someone's keyboard"),
+                make(0xFFF1, 0x0001, Bus::Usb, "other vendor"),
+            ],
+            &[],
+        );
         let text: Vec<String> = list.iter().map(ToString::to_string).collect();
         assert_eq!(text.len(), 2, "{text:?}");
         assert!(text[0].starts_with("2.4G Receiver 36B0:0001\n  FF60:0061 "));

@@ -8,18 +8,29 @@ use std::collections::BTreeMap;
 use deskkit_common::{ConfigFieldType, ConfigTier, WidgetConfigField};
 use deskkit_desktop::PersistedLayout;
 use deskkit_render::ManagerWidgetEntry;
-use deskkit_telemetry::{TelemetryWorker, WirelessPolicy};
+use deskkit_telemetry::{Receiver, TelemetryWorker, WirelessPolicy};
 
 const POWER_PACKAGE: &str = "com.deskkit.power";
 /// 前綴必須是 `SHARED_FIELD_PREFIX`。
 const TRY_UNVERIFIED: &str = deskkit_render::TRY_UNVERIFIED_KEY;
 const PHONE_LINK: &str = "host:phone_link_battery";
 
+/// PMO 接收器的讀取方式；設定頁有自己的一列，不是一般的開關。
+const RECEIVER: &str = deskkit_render::RECEIVER_KEY;
+/// 這項選擇只對這個產品 ID 與名稱有效。
+const RECEIVER_ID: &str = "36B0:3002 Wireless 2.4G Dongle";
+
+fn receiver(persisted: &PersistedLayout) -> Receiver {
+    let saved = persisted.battery_receivers.get(RECEIVER_ID);
+    saved.map_or(Receiver::Off, |code| Receiver::parse(code))
+}
+
 /// 目前設定對應的讀取方式。
-pub const fn policy(persisted: &PersistedLayout) -> WirelessPolicy {
+pub fn policy(persisted: &PersistedLayout) -> WirelessPolicy {
     WirelessPolicy {
         try_unverified: persisted.try_unverified_batteries,
         phone_link: persisted.phone_link_battery,
+        receiver: receiver(persisted),
     }
 }
 
@@ -74,6 +85,9 @@ pub fn add_to(entry: &mut ManagerWidgetEntry, persisted: &PersistedLayout) {
         PHONE_LINK.to_string(),
         persisted.phone_link_battery.to_string(),
     );
+    entry
+        .config_values
+        .insert(RECEIVER.to_string(), receiver(persisted).code().to_string());
     entry.config_values.insert(
         TRY_UNVERIFIED.to_string(),
         persisted.try_unverified_batteries.to_string(),
@@ -102,6 +116,18 @@ fn take_change(shared: &BTreeMap<String, String>, persisted: &mut PersistedLayou
         if let Some(value) = shared.get(key) {
             let on = value == "true";
             changed |= std::mem::replace(setting, on) != on;
+        }
+    }
+    if let Some(value) = shared.get(RECEIVER) {
+        let mode = Receiver::parse(value);
+        if mode != receiver(persisted) {
+            changed = true;
+            let saved = &mut persisted.battery_receivers;
+            if mode == Receiver::Off {
+                saved.remove(RECEIVER_ID);
+            } else {
+                saved.insert(RECEIVER_ID.to_string(), mode.code().to_string());
+            }
         }
     }
     changed
@@ -134,6 +160,31 @@ mod tests {
         assert!(layout.try_unverified_batteries);
         assert!(take_change(&shared("odd"), &mut layout));
         assert!(!layout.try_unverified_batteries);
+    }
+
+    /// 接收器的選擇自成一格：一般的開關打開時仍然不碰它；關閉後設定檔不留下東西。
+    #[test]
+    fn the_receiver_has_its_own_choice() {
+        assert!(RECEIVER.starts_with(deskkit_render::SHARED_FIELD_PREFIX));
+        let mut layout = PersistedLayout {
+            try_unverified_batteries: true,
+            ..PersistedLayout::default()
+        };
+        assert_eq!(policy(&layout).receiver, Receiver::Off);
+        let mut choose = |code: &str| {
+            let shared = [(RECEIVER.to_string(), code.to_string())].into();
+            let changed = take_change(&shared, &mut layout);
+            (
+                changed,
+                policy(&layout).receiver,
+                layout.battery_receivers.len(),
+            )
+        };
+        assert_eq!(choose("off"), (false, Receiver::Off, 0));
+        assert_eq!(choose("read"), (true, Receiver::Read, 1));
+        assert_eq!(choose("read"), (false, Receiver::Read, 1));
+        assert_eq!(choose("full"), (true, Receiver::Full, 1));
+        assert_eq!(choose("odd"), (true, Receiver::Off, 0));
     }
 
     /// 兩個開關互不影響。

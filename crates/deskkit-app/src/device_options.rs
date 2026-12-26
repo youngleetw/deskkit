@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use deskkit_common::MaskedTelemetryBatch;
 use deskkit_common::WidgetManifest;
 use deskkit_common::host_options::{
-    DEVICES_WAITING_KEY, DeviceChoice, HostOptionList, POWER_DEVICES, power_devices, power_unknown,
-    power_unread,
+    DEVICES_WAITING_KEY, DeviceChoice, HostOptionList, POWER_DEVICES, power_devices,
+    power_receiver, power_unknown, power_unread,
 };
 use deskkit_telemetry::{Unknown, Why, WirelessNotes};
 
@@ -48,10 +48,15 @@ impl OptionDesk {
         if let Some(wireless) = snap.wireless_devices.as_deref() {
             let unread = notes.unread.into_iter();
             let unread = unread.map(|u| (u.name, u.why.text(), u.why == Why::NeedsSwitch));
+            let receiver = notes.receiver.map(|r| {
+                let why = r.why.map_or("", Why::text);
+                (r.mode.code(), why, r.why == Some(Why::Refused))
+            });
             lists = vec![
                 power_devices(snap.battery.as_ref(), wireless, snap.timestamp_ms),
                 power_unread(unread),
                 power_unknown(notes.unknown),
+                power_receiver(receiver),
             ];
         }
         lists.extend(home);
@@ -210,8 +215,10 @@ fn unknown_text(list: &[Unknown]) -> String {
 #[cfg(test)]
 mod tests {
     use deskkit_common::WirelessDeviceBattery;
-    use deskkit_common::host_options::{HOME_DEVICES, POWER_UNKNOWN, POWER_UNREAD, home_devices};
-    use deskkit_telemetry::Unread;
+    use deskkit_common::host_options::{
+        HOME_DEVICES, POWER_RECEIVER, POWER_UNKNOWN, POWER_UNREAD, home_devices,
+    };
+    use deskkit_telemetry::{Receiver, ReceiverNote, Unread};
 
     use super::*;
 
@@ -250,10 +257,15 @@ mod tests {
         };
         let notes = WirelessNotes {
             unread: vec![
-                unread("HECATE G5 Wireless", Why::NeedsSwitch),
-                unread("PMO Aurora80", Why::Silent),
+                unread("HECATE G5 Wireless", Why::Unavailable("改用藍牙")),
+                unread("PMO Aurora80", Why::NeedsSwitch),
             ],
             unknown: 1,
+            receiver: Some(ReceiverNote {
+                mode: Receiver::Read,
+                why: Some(Why::Refused),
+            }),
+            ..WirelessNotes::default()
         };
         let (third, lists) = ask(second, Some(&["A"]), &notes).expect("新清單");
         assert_eq!(ask(third, Some(&["A"]), &notes), None);
@@ -265,11 +277,16 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("waiting", "HECATE G5 Wireless", "認得，但還沒有人實測過"),
-                ("", "PMO Aurora80", "沒有回應（關機或睡眠）")
+                ("", "HECATE G5 Wireless", "改用藍牙"),
+                ("waiting", "PMO Aurora80", "認得，但還沒有人實測過")
             ]
         );
         assert_eq!(lists[2].options.len(), 1);
+        let receiver = &lists[3].options[0];
+        assert_eq!(
+            (receiver.value.as_str(), receiver.label.as_str()),
+            ("refused", "read")
+        );
     }
 
     /// 家庭與電量的清單各走各的：少了一邊，另一邊照常。
@@ -288,9 +305,15 @@ mod tests {
         assert_eq!(sources(&none, home()), [HOME_DEVICES]);
         assert_eq!(
             sources(&snap(&["A"]), home()),
-            [POWER_DEVICES, POWER_UNREAD, POWER_UNKNOWN, HOME_DEVICES]
+            [
+                POWER_DEVICES,
+                POWER_UNREAD,
+                POWER_UNKNOWN,
+                POWER_RECEIVER,
+                HOME_DEVICES
+            ]
         );
-        assert_eq!(sources(&snap(&["A"]), None).len(), 3);
+        assert_eq!(sources(&snap(&["A"]), None).len(), 4);
     }
 
     #[test]

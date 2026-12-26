@@ -25,7 +25,7 @@ mod nearlink;
 mod nordic;
 mod pixart;
 mod pulsar;
-mod qmk;
+pub(crate) mod qmk;
 mod rapoo;
 mod rongyuan;
 mod scyrox;
@@ -182,7 +182,7 @@ pub fn read(style: Style, link: &mut dyn Link, scene: &Scene) -> LinkResult<Vec<
         Style::Nordic(style) => nordic::read(style, link, scene),
         Style::PixArt(style) => pixart::read(style, link, scene),
         Style::Pulsar(style) => pulsar::read(style, link, scene),
-        Style::Qmk(style) => qmk::read(style, link),
+        Style::Qmk(style) => qmk::read(style, link, scene.full),
         Style::Rapoo(style) => rapoo::read(style, link, scene),
         Style::Scyrox => scyrox::read(link, scene),
         Style::Semico(style) => semico::read(style, link, scene),

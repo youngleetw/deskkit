@@ -22,13 +22,16 @@ mod usb_battery;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{self, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskkit_battery::buds::{Buds, Headphones};
 use deskkit_battery::registry::{self, Unknown};
-use deskkit_battery::{Engine, Policy, Reading, Sighting, Source, Unread, airpods, merge};
+use deskkit_battery::{
+    Engine, Policy, Reading, Receiver, ReceiverNote, Refusal, Sighting, Source, Unread, Why,
+    airpods, merge,
+};
 use deskkit_common::{BatteryEvidence, WirelessDeviceBattery, WirelessDeviceKind};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::WaitForSingleObject;
@@ -103,6 +106,7 @@ struct Shared {
     cancel: Arc<Cancel>,
     try_unverified: AtomicBool,
     phone_link: AtomicBool,
+    receiver: Mutex<Receiver>,
     published: Mutex<Published>,
 }
 
@@ -138,11 +142,17 @@ pub struct WirelessNotes {
     pub unread: Vec<Unread>,
     /// 同廠牌、但不認得或沒有可用通道的裝置有幾部
     pub unknown: usize,
+    /// 拒絕提供電量的裝置與它們的回答；只在使用者複製清單時列出
+    pub refusals: Vec<Refusal>,
+    /// 要使用者說明是不是 PMO 鍵盤的接收器；沒有插著時為 `None`
+    pub receiver: Option<ReceiverNote>,
 }
 
 static NOTES: Mutex<WirelessNotes> = Mutex::new(WirelessNotes {
     unread: Vec::new(),
     unknown: 0,
+    refusals: Vec::new(),
+    receiver: None,
 });
 
 /// 最近一輪的 [`WirelessNotes`]；不詢問裝置，立即返回。不可寫進記錄或報告（可能含自訂名稱）。
@@ -151,13 +161,13 @@ pub fn wireless_notes() -> WirelessNotes {
     NOTES.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// 列舉同廠牌、但不認得或沒有可用通道的裝置，並讀取它們的產品名稱；不送出任何報告。
+/// 列舉同廠牌、但不認得、沒有可用通道或拒絕提供電量的裝置，並讀取它們的產品名稱；不送出任何報告。
 /// 每個沒有回應的裝置最多等 0.3 秒，不要在畫面執行緒上呼叫。
 #[must_use]
 pub fn read_unknown_devices() -> Vec<Unknown> {
     let mut hids = hid::HidList::with_names();
     hids.refresh(false);
-    registry::unknown_devices(&hids.interfaces())
+    registry::unknown_devices(&hids.interfaces(), &wireless_notes().refusals)
 }
 
 /// 無線裝置電量的採集器。複製品共用同一條背景執行緒與結果，最後一個釋放時停止。
@@ -178,6 +188,7 @@ impl WirelessCollector {
                     cancel: Arc::new(cancel),
                     try_unverified: AtomicBool::new(policy.try_unverified),
                     phone_link: AtomicBool::new(policy.phone_link),
+                    receiver: Mutex::new(policy.receiver),
                     published: Mutex::default(),
                 }),
                 bell: Mutex::new(None),
@@ -190,10 +201,17 @@ impl WirelessCollector {
     pub fn set_policy(&self, policy: Policy) {
         let Some(inner) = &self.inner else { return };
         let replace = |flag: &AtomicBool, on: bool| flag.swap(on, Ordering::AcqRel) != on;
+        let mut receiver = inner
+            .shared
+            .receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let changed = [
+            std::mem::replace(&mut *receiver, policy.receiver) != policy.receiver,
             replace(&inner.shared.try_unverified, policy.try_unverified),
             replace(&inner.shared.phone_link, policy.phone_link),
         ];
+        drop(receiver);
         if changed.contains(&true) {
             // 下一個要求立即開始新的一輪，不受最短間隔限制
             let mut bell = inner.bell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -259,7 +277,7 @@ fn spawn(shared: &Arc<Shared>) -> Option<SyncSender<()>> {
         .map(|_| sender)
 }
 
-fn work(shared: &Shared, bell: &Receiver<()>) {
+fn work(shared: &Shared, bell: &mpsc::Receiver<()>) {
     let _apartment = Apartment::enter();
     let mut round = Round {
         clock: Instant::now(),
@@ -275,6 +293,10 @@ fn work(shared: &Shared, bell: &Receiver<()>) {
         let policy = Policy {
             try_unverified: shared.try_unverified.load(Ordering::Acquire),
             phone_link: shared.phone_link.load(Ordering::Acquire),
+            receiver: *shared
+                .receiver
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
         };
         let (devices, notes) = round.run(policy, &shared.cancel);
         if shared.cancel.is_set() {
@@ -363,10 +385,18 @@ impl Round {
             };
             unread.extend(self.buds.unread(connected, policy, now, has_level));
         }
+        drop_shown_over_bluetooth(&mut unread, &seen);
         let devices = merge::combine(seen, unix_ms());
         unread.retain(|item| devices.iter().all(|dev| dev.name != item.name));
-        let unknown = registry::unknown_devices(&interfaces).len();
-        (devices, WirelessNotes { unread, unknown })
+        let refusals = self.engine.refusals();
+        let unknown = registry::unknown_devices(&interfaces, &refusals).len();
+        let notes = WirelessNotes {
+            unread,
+            unknown,
+            refusals,
+            receiver: self.engine.receiver(),
+        };
+        (devices, notes)
     }
 
     /// 被動收聽廣播；沒有連接會送出電量的耳機時完全不掃描。
@@ -429,6 +459,22 @@ fn sighting(
     }
 }
 
+/// Windows 已經提供同一款裝置的藍牙電量時，不再說接收器沒有電量。
+fn drop_shown_over_bluetooth(unread: &mut Vec<Unread>, seen: &[Sighting]) {
+    unread.retain(|item| {
+        let Why::Unavailable(_) = item.why else {
+            return true;
+        };
+        let own =
+            |known: &&registry::NoLevel| item.name == format!("{} {}", known.brand, known.name);
+        let known = registry::NO_LEVEL.iter().find(own);
+        !known.is_some_and(|known| {
+            seen.iter()
+                .any(|s| s.source == Source::Bluetooth && known.is_named(&s.name))
+        })
+    });
+}
+
 fn bluetooth_sightings(devices: &BluetoothDevices) -> Vec<Sighting> {
     devices
         .batteries
@@ -478,6 +524,40 @@ mod tests {
         assert_eq!(list[0].source(), "XInput");
     }
 
+    /// 接收器插著時耳機改用藍牙連線：卡片顯示 Windows 提供的電量，「不提供電量」的說明消失；
+    /// 斷線之後說明回來。
+    #[test]
+    fn the_receiver_hint_disappears_while_bluetooth_shows_the_level() {
+        let hint = || {
+            vec![Unread {
+                name: "HECATE G5 Wireless".to_string(),
+                why: Why::Unavailable("說明"),
+            }]
+        };
+        let shown = |name: &str| {
+            bluetooth_sightings(&BluetoothDevices {
+                batteries: vec![bluetooth::BluetoothBattery {
+                    place: Some([1; 16]),
+                    name: name.to_string(),
+                    percent: 80,
+                }],
+                ..BluetoothDevices::default()
+            })
+        };
+        for (seen, left) in [
+            (shown("HECATE G5无线版"), 0),
+            (shown("WH-1000XM4"), 1),
+            (Vec::new(), 1),
+        ] {
+            let mut unread = hint();
+            drop_shown_over_bluetooth(&mut unread, &seen);
+            assert_eq!(unread.len(), left);
+        }
+        let devices = merge::combine(shown("HECATE G5无线版"), 0);
+        assert_eq!(devices[0].name, "HECATE G5无线版");
+        assert_eq!(devices[0].level_text(), "80%");
+    }
+
     #[test]
     fn an_idle_collector_has_no_result_and_starts_nothing() {
         let collector = WirelessCollector::default();
@@ -501,6 +581,7 @@ mod tests {
         collector.set_policy(Policy {
             try_unverified: true,
             phone_link: false,
+            receiver: Receiver::Off,
         });
         collector.request();
         assert!(rings.try_recv().is_ok());

@@ -33,7 +33,8 @@ pub use collectors::{
 /// 使用者對無線電量採集的選擇。
 pub use deskkit_battery::Policy as WirelessPolicy;
 /// 認得的裝置沒有讀數的原因，以及不認得的裝置。
-pub use deskkit_battery::{Unread, Why, registry::Unknown};
+pub use deskkit_battery::registry::{NO_LEVEL, Unknown};
+pub use deskkit_battery::{Receiver, ReceiverNote, Unread, Why};
 pub use deskkit_common::RingBuffer;
 pub use hub::{ChannelSet, SECOND_SAMPLE_MS, TelemetryChannel, TelemetryHub, TelemetryProvider};
 pub use media_smtc::{MediaControlCommand, control_media_playback};

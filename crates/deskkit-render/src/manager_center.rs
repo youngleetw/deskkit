@@ -986,7 +986,7 @@ pub struct ManagerHostCallbacks<'a> {
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
 
-pub use device_notes::TRY_UNVERIFIED_KEY;
+pub use device_notes::{RECEIVER_KEY, TRY_UNVERIFIED_KEY};
 pub use notify_ui::{ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView};
 pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
@@ -12449,6 +12449,7 @@ unsafe fn paint_tab_widget_detail(
 
         // 有裝置等著使用者開啟讀取：放在最上面，從卡片點進來一眼就看到
         y = device_notes::paint_waiting(page, ui, w_idx, y)?;
+        y = device_notes::paint_receiver(page, ui, w_idx, y)?;
 
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;

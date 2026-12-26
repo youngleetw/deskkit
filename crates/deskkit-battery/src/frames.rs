@@ -238,6 +238,8 @@ fn probe(
     try_unverified: bool,
 ) -> (Vec<Action>, Vec<SlotState>, u64) {
     let mut link = Probe::new(answers);
+    // 需要使用者另外同意的完整方式也一併核對
+    let full = matches!(answers, Answers::Echo(seed) if seed % 2 == 0);
     let scene = Scene {
         entry,
         bus: Bus::Usb,
@@ -246,6 +248,7 @@ fn probe(
         fresh: true,
         last: None,
         try_unverified,
+        full,
     };
     let states = entry.read(&mut link, &scene).unwrap_or_default();
     (link.actions, states, link.now)

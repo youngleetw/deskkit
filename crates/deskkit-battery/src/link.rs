@@ -34,6 +34,14 @@ pub trait Link {
     /// 裝置沒有宣告這個報告、拒絕或逾時。
     fn send(&mut self, report: &[u8]) -> LinkResult<()>;
 
+    /// 送出一份收尾的報告：先前已經要裝置進入某個狀態，就算程式正在結束也要送完。
+    ///
+    /// # Errors
+    /// 同 [`Link::send`]。
+    fn send_last(&mut self, report: &[u8]) -> LinkResult<()> {
+        self.send(report)
+    }
+
     /// 以控制管道送出同一種輸出報告。
     ///
     /// # Errors
@@ -82,6 +90,10 @@ impl Link for ListenOnly<'_> {
     }
 
     fn send(&mut self, _report: &[u8]) -> LinkResult<()> {
+        Err(LinkError::Failed)
+    }
+
+    fn send_last(&mut self, _report: &[u8]) -> LinkResult<()> {
         Err(LinkError::Failed)
     }
 

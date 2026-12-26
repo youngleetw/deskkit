@@ -52,8 +52,8 @@ mod steelseries;
 #[cfg(test)]
 mod testing;
 
-pub use engine::{Access, Engine, Host, Policy};
+pub use engine::{Access, Engine, Host, Policy, Receiver, ReceiverNote};
 pub use interface::{Bus, HidInterface, PlaceId};
 pub use link::{Link, LinkError, LinkResult};
-pub use note::{Unread, Why};
+pub use note::{Refusal, Unread, Why};
 pub use reading::{Reading, Sighting, Source, share};

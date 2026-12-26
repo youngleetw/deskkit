@@ -227,6 +227,14 @@ pub struct PersistedLayout {
     /// 沒有這個欄位或內容看不懂時一律為 `false`。
     #[serde(default, deserialize_with = "only_true")]
     pub phone_link_battery: bool,
+    /// 多個品牌共用的接收器：使用者說明之後的讀取方式，以「VID:PID 名稱」為鍵。
+    /// 沒有這一項或內容看不懂時完全不碰那個接收器。
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "lenient_or_default"
+    )]
+    pub battery_receivers: BTreeMap<String, String>,
     /// 「更新速度」：系統數字多久採集一次。沒有這個欄位或內容看不懂時為「標準」。
     #[serde(default, deserialize_with = "known_rate")]
     pub update_rate: UpdateRate,
@@ -311,6 +319,7 @@ impl Default for PersistedLayout {
             try_unverified_batteries: false,
             rest_behind_windows: true,
             phone_link_battery: false,
+            battery_receivers: BTreeMap::new(),
             update_rate: UpdateRate::default(),
         }
     }

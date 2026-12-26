@@ -702,6 +702,7 @@ mod tests {
                             fresh,
                             last: None,
                             try_unverified,
+                            full: false,
                         };
                         assert!(entry.read(&mut link, &scene).is_ok());
                     }

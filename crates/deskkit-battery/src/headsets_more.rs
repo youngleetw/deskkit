@@ -436,7 +436,9 @@ fn plain_55() -> Vec<Entry> {
         id: 0xD0,
         form: headsets::Hecate::Single,
     };
-    for (product, name) in [(0xA008, "G5 Wireless"), (0xA213, "AIR 3"), (0xA250, "SX50")] {
+    // A008（G5 Wireless）的接收器不提供電量，見 `registry::NO_LEVEL`。這兩款來自同一份不可靠的清單：
+    // 真的宣告了報告 ID D0 才問，絕不改用其他 ID
+    for (product, name) in [(0xA213, "AIR 3"), (0xA250, "SX50")] {
         let spot = Spot::exact(0xFF02, 0x0002).both(0xD0, None);
         all.push(same((0x35BB, product), "HECATE", name, hecate, spot));
     }

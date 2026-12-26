@@ -268,6 +268,7 @@ mod tests {
             fresh,
             last,
             try_unverified: false,
+            full: false,
         };
         state(entry.read(link, &scene).expect("讀取"))
     }

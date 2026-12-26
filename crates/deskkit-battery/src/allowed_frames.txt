@@ -238,6 +238,7 @@ Odm(Pulsar(Sonix)) Radio: F 00 00 08 81 01 00*58 8A | F 00 00 08 83 01 00*58 8C 
 Odm(Qmk(CustomValue)) Radio: O 00 08 00 07
 Odm(Qmk(Pmo)) Cable: O 00 AA 30 00 00 18
 Odm(Qmk(Pmo)) Radio: O 00 AA 30 00 00 18
+Odm(Qmk(PmoReceiver)) Radio: O 00 AA 10 00 00 18 | O 00 AA 30 00 00 18 | O 00 AA 11 00 00 18
 Odm(Qmk(Rainy75V2)) Cable: O 00 BE BB 04 ED
 Odm(Qmk(Rainy75V2)) Radio: O 00 BE BB 04 ED
 Odm(Rapoo(NearLink)) Radio: O A0 02

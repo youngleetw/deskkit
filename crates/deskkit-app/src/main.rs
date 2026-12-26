@@ -9486,8 +9486,8 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
 
 /// 裝置電量設定頁中沒有讀到的裝置：等著開啟讀取、剛打開，以及其他原因。
 fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
-    use deskkit_common::host_options::{power_unknown, power_unread};
-    use deskkit_telemetry::Why;
+    use deskkit_common::host_options::{power_receiver, power_unknown, power_unread};
+    use deskkit_telemetry::{Receiver, Why};
     let found = base
         .widgets
         .iter()
@@ -9495,19 +9495,20 @@ fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     let Some(idx) = found else {
         return Vec::new();
     };
-    let waiting = [
-        ("HECATE G5 Wireless", Why::NeedsSwitch),
-        ("PMO Aurora80", Why::NeedsSwitch),
-    ];
+    let no_level = &deskkit_telemetry::NO_LEVEL[0];
+    let hecate = format!("{} {}", no_level.brand, no_level.name);
+    let hecate = (hecate.as_str(), Why::Unavailable(no_level.hint));
+    let waiting = [("PMO P75", Why::NeedsSwitch), hecate];
     let reasons = [
-        ("HECATE G5 Wireless", Why::Silent),
-        ("PMO Aurora80", Why::NoPlace),
+        hecate,
+        ("PMO P75", Why::NoPlace),
         ("雷柏 VT9 Pro", Why::Away),
         ("ATK N9", Why::Closed),
     ];
     let mut shots = Vec::new();
     for (name, rows, on, unknown, content_scroll) in [
         ("waiting", waiting.as_slice(), false, 0, 0.0),
+        ("off", waiting.as_slice(), false, 0, 100_000.0),
         ("reading", waiting.as_slice(), true, 0, 100_000.0),
         ("reasons", reasons.as_slice(), true, 1, 100_000.0),
     ] {
@@ -9534,6 +9535,40 @@ fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                 overlay,
                 MANAGER_FIRST_WIDGET_TAB + idx,
                 format!("manager_settings_devices_{name}_{tag}"),
+            ));
+        }
+    }
+    // PMO 接收器的那一列，依序為每一種情形
+    for (name, mode, found) in [
+        ("ask", Receiver::Off, Some(Why::AsksModel)),
+        ("read", Receiver::Read, None),
+        ("refused", Receiver::Read, Some(Why::Refused)),
+        ("full", Receiver::Full, None),
+        ("paused", Receiver::Full, Some(Why::Paused)),
+    ] {
+        let why = found.map_or("", Why::text);
+        let row = (mode.code(), why, found == Some(Why::Refused));
+        let none = std::iter::empty();
+        let lists = vec![
+            power_unread(none),
+            power_unknown(0),
+            power_receiver(Some(row)),
+        ];
+        for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut input = base.clone();
+            input.theme = theme;
+            let values = &mut input.widgets[idx].config_values;
+            let code = mode.code().to_string();
+            values.insert(deskkit_render::RECEIVER_KEY.to_string(), code);
+            let overlay = ManagerPreviewOverlay {
+                host_options: lists.clone(),
+                ..ManagerPreviewOverlay::default()
+            };
+            shots.push((
+                input,
+                overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                format!("manager_settings_receiver_{name}_{tag}"),
             ));
         }
     }

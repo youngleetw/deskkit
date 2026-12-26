@@ -977,6 +977,7 @@ mod tests {
             fresh: true,
             last: None,
             try_unverified: true,
+            full: false,
         };
         assert!(entry.read(link, &scene).is_err());
         link.finished();
