@@ -19,7 +19,7 @@ use deskkit_connect::{ActionContext, LiveUpdate};
 use deskkit_render::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerLocalNeed, ManagerLocalSource, ManagerSignInWait,
+    ManagerKeyCheck, ManagerKeyState, ManagerLocalNeed, ManagerLocalSource, ManagerSignInWait,
 };
 use deskkit_runtime::HostActionRequest;
 
@@ -310,6 +310,18 @@ impl AccountEnv<'_> {
     }
 }
 
+fn view_key_check(check: link::KeyCheck) -> ManagerKeyCheck {
+    ManagerKeyCheck {
+        id: check.id,
+        service: check.service.to_string(),
+        state: match check.state {
+            link::KeyState::Checking => ManagerKeyState::Checking,
+            link::KeyState::Added => ManagerKeyState::Added,
+            link::KeyState::Refused(text) => ManagerKeyState::Refused(text),
+        },
+    }
+}
+
 /// 可以改從官方程式讀取的服務。
 fn local_sources(data_dir: &Path) -> Vec<ManagerLocalSource> {
     let services = account_services::groups().iter().flat_map(|g| g.services);
@@ -529,6 +541,7 @@ impl AccountDesk {
             local: self.local.clone(),
             page: self.view.page.clone(),
             diagnostics_copied: self.view.diagnostics_copied,
+            key_check: link::key_check().map(view_key_check),
         };
         self.set_view(view);
     }
@@ -570,7 +583,9 @@ impl AccountDesk {
                 link::state(f.account, &f.package, data_dir),
                 AccountState::Connecting | AccountState::WaitingBrowser | AccountState::SigningOut
             );
-            if busy {
+            let checking = link::key_check()
+                .is_some_and(|c| c.state == link::KeyState::Checking && f.account.is_ai());
+            if busy || checking {
                 return now < f.until;
             }
             for key in env.siblings(&f.package, &f.origin) {
@@ -652,6 +667,30 @@ impl AccountDesk {
             }
             (ManagerAccountAction::SignOut, Some(account)) => {
                 self.sign(account, AiRequest::SignOut, command, env, data_dir);
+            }
+            (ManagerAccountAction::AddKey, Some(account)) => {
+                let instance = env.instance(&command.package, &command.instance_key);
+                if let (Some(secret), Some(instance)) = (command.secret.clone(), instance) {
+                    update_quiet("ai/");
+                    instance.with_context(data_dir, |ctx| {
+                        link::add_key(account, secret, ctx, env.tx);
+                    });
+                    self.follow_ups.push(FollowUp {
+                        account,
+                        package: command.package.clone(),
+                        origin: command.instance_key.clone(),
+                        until: Instant::now() + FOLLOW_UP_TIMEOUT,
+                    });
+                }
+            }
+            (ManagerAccountAction::CancelKey, Some(account)) => link::cancel_key(account),
+            (ManagerAccountAction::OpenKeyPage, Some(account)) => {
+                if !link::open_key_page(account) {
+                    let service = command.service.as_deref();
+                    let text = "瀏覽器沒有開啟，請自己到服務的網站建立金鑰。";
+                    let notice = self.new_notice(&command.package, service, text.to_string());
+                    self.show_notice(Some(notice));
+                }
             }
             (_, _) => {}
         }

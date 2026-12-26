@@ -2824,8 +2824,8 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
             })
             .or_else(|| {
                 super::accounts::sheet_text(ui).map(|(name, help)| DialogInfo {
-                    name: name.to_string(),
-                    help: help.to_string(),
+                    name,
+                    help,
                     scroll: None,
                 })
             }),

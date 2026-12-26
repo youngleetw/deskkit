@@ -734,7 +734,51 @@ pub fn detail(account: Account, data_dir: &Path) -> Option<String> {
             |line| format!("來自 {program}：{line}"),
         ));
     }
+    if ai_login::takes_key(id) && ai_login::sign_in_saved(id, data_dir) {
+        let line = ai_login::usage_line(id, data_dir);
+        return line
+            .map(|line| format!("已儲存金鑰・{line}"))
+            .or_else(|| last.usage_denied().map(str::to_string));
+    }
     last.usage_denied().map(str::to_string)
+}
+
+pub use ai_login::{KeyCheck, KeyState};
+
+/// 檢查使用者貼上的 API 金鑰，可以使用才保存。
+pub fn add_key(
+    account: Account,
+    secret: deskkit_common::SecretText,
+    ctx: &crate::ActionContext<'_>,
+    tx: &Sender<LiveUpdate>,
+) {
+    if let Account::Ai(id) = account {
+        ai_login::add_key(id, secret, ctx, tx);
+    }
+}
+
+/// 放棄還在檢查的金鑰。
+pub fn cancel_key(account: Account) {
+    if let Account::Ai(id) = account {
+        ai_login::cancel_key(id);
+    }
+}
+
+/// 最近一次檢查 API 金鑰的結果。
+#[must_use]
+pub fn key_check() -> Option<KeyCheck> {
+    ai_login::key_check()
+}
+
+/// 開啟服務建立金鑰的頁面；網址只來自服務目錄。
+#[must_use]
+pub fn open_key_page(account: Account) -> bool {
+    let Account::Ai(id) = account else {
+        return false;
+    };
+    let mut services = account_services::groups().iter().flat_map(|g| g.services);
+    let page = services.find(|s| s.id == id).and_then(|s| s.key);
+    page.is_some_and(|key| ai_login::open_page(key.page).is_ok())
 }
 
 /// 使用者是否選擇從官方程式讀取這個帳號的用量（包含正要開始的第一次讀取）。

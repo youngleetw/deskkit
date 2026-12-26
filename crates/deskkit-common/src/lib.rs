@@ -93,6 +93,12 @@ pub mod ics_sources;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod account_services;
 
+/// 使用者剛輸入的秘密（API 金鑰）。
+#[cfg(not(target_arch = "wasm32"))]
+mod secret_text;
+#[cfg(not(target_arch = "wasm32"))]
+pub use secret_text::SecretText;
+
 /// 小工具 ID 格式規則（擋 Win32 尾點別名與保留裝置名）。
 pub mod widget_id;
 

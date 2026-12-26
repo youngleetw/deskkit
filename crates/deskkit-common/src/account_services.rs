@@ -27,7 +27,28 @@ pub struct AccountService {
     /// 中斷連結時一併清空的設定（舊版存在設定裡的帳號與密碼），複製出來的每一份都清空。
     /// 使用者自己的 Google 用戶端不列在這裡：它不是帳號，而且沒有地方可以重新輸入
     pub clear_keys: &'static [&'static str],
+    /// 以使用者自己的 API 金鑰讀取用量；其他服務為 `None`
+    pub key: Option<KeyAccess>,
+    /// 依官方文件製作，還沒有用真實帳號測試過（只在加入時說明）
+    pub untested: bool,
 }
+
+/// 以 API 金鑰連結的服務要讓使用者知道的事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyAccess {
+    /// 服務自己建立金鑰的頁面（`https`）
+    pub page: &'static str,
+    /// 需要的最小權限；只有一般金鑰的服務說明它也能花費
+    pub advice: &'static str,
+    /// 搜尋服務時也認得的名稱
+    pub aliases: &'static str,
+}
+
+/// 沒有唯讀金鑰的服務。
+const ORDINARY_KEY: &str = "這個服務只有一般金鑰：同一把也能付費使用模型。建議另外建一把只給 DeskKit 用，不再使用時到網站刪除。";
+
+/// 加入尚未以真實帳號測試的服務時的說明。
+pub const UNTESTED: &str = "依官方文件製作，尚未實測";
 
 /// 一個套件的帳號清單。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +116,39 @@ const fn ai(
         sign_in: true,
         notice,
         clear_keys: &[],
+        key: None,
+        untested: false,
+    }
+}
+
+/// 貼上 API 金鑰連結的服務。
+const fn keyed(
+    id: &'static str,
+    name: &'static str,
+    icons: &'static [&'static str],
+    show_key: &'static str,
+    key: KeyAccess,
+) -> AccountService {
+    AccountService {
+        sign_out: "移除",
+        key: Some(key),
+        untested: true,
+        ..ai(id, name, icons, show_key, None)
+    }
+}
+
+/// 只能從官方程式讀取的服務：沒有瀏覽器登入。
+const fn local(
+    id: &'static str,
+    name: &'static str,
+    icons: &'static [&'static str],
+    show_key: &'static str,
+) -> AccountService {
+    AccountService {
+        sign_out: "移除",
+        sign_in: false,
+        untested: true,
+        ..ai(id, name, icons, show_key, None)
     }
 }
 
@@ -113,6 +167,8 @@ const fn oauth(
         sign_in: true,
         notice: None,
         clear_keys: &[],
+        key: None,
+        untested: false,
     }
 }
 
@@ -191,6 +247,365 @@ const GROUPS: &[AccountGroup] = &[
                 &["poe", "spark"],
                 "show_poe",
                 Some(POE_NOTICE),
+            ),
+            // 只能從這台電腦上的官方程式讀取
+            local(
+                "doubao",
+                "豆包（火山方舟）",
+                &["doubao", "spark"],
+                "show_doubao",
+            ),
+            local("muse", "Muse Code", &["muse", "spark"], "show_muse"),
+            AccountService {
+                untested: true,
+                ..ai(
+                    "parallel",
+                    "Parallel",
+                    &["parallel", "spark"],
+                    "show_parallel",
+                    None,
+                )
+            },
+            keyed(
+                "deepseek",
+                "DeepSeek",
+                &["deepseek", "spark"],
+                "show_deepseek",
+                KeyAccess {
+                    page: "https://platform.deepseek.com/api_keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "深度求索",
+                },
+            ),
+            keyed(
+                "moonshot",
+                "Moonshot AI",
+                &["moonshot", "spark"],
+                "show_moonshot",
+                KeyAccess {
+                    page: "https://platform.kimi.ai/console/api-keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "kimi 月之暗面 國際 platform",
+                },
+            ),
+            keyed(
+                "moonshotcn",
+                "Moonshot AI（中國）",
+                &["moonshotcn", "spark"],
+                "show_moonshotcn",
+                KeyAccess {
+                    page: "https://platform.kimi.com/console/api-keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "kimi 月之暗面 china",
+                },
+            ),
+            keyed(
+                "zai",
+                "Z.ai Coding Plan",
+                &["zai", "spark"],
+                "show_zai",
+                KeyAccess {
+                    page: "https://z.ai/manage-apikey/apikey-list",
+                    advice: ORDINARY_KEY,
+                    aliases: "glm 智譜 國際",
+                },
+            ),
+            keyed(
+                "zhipu",
+                "智譜 GLM Coding Plan",
+                &["zhipu", "spark"],
+                "show_zhipu",
+                KeyAccess {
+                    page: "https://open.bigmodel.cn/usercenter/apikeys",
+                    advice: ORDINARY_KEY,
+                    aliases: "zhipu bigmodel glm 智谱 中國",
+                },
+            ),
+            keyed(
+                "ollama",
+                "Ollama Cloud",
+                &["ollama", "spark"],
+                "show_ollama",
+                KeyAccess {
+                    page: "https://ollama.com/settings/keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "elevenlabs",
+                "ElevenLabs",
+                &["elevenlabs", "spark"],
+                "show_elevenlabs",
+                KeyAccess {
+                    page: "https://elevenlabs.io/app/settings/api-keys",
+                    advice: "建立金鑰時開啟權限限制，只給「User」的讀取權限就夠了。",
+                    aliases: "語音",
+                },
+            ),
+            keyed(
+                "stepfun",
+                "StepFun 階躍星辰",
+                &["stepfun", "spark"],
+                "show_stepfun",
+                KeyAccess {
+                    page: "https://platform.stepfun.com/interface-key",
+                    advice: ORDINARY_KEY,
+                    aliases: "阶跃星辰",
+                },
+            ),
+            keyed(
+                "mimo",
+                "小米 MiMo",
+                &["mimo", "spark"],
+                "show_mimo",
+                KeyAccess {
+                    page: "https://mimo.mi.com/platform/console/plan-manage",
+                    advice: "這裡要用 Token Plan 專用的金鑰（tp- 開頭），同一把也能使用方案的額度。",
+                    aliases: "xiaomi 小米 中國",
+                },
+            ),
+            keyed(
+                "mimosg",
+                "小米 MiMo（新加坡）",
+                &["mimosg", "spark"],
+                "show_mimosg",
+                KeyAccess {
+                    page: "https://mimo.mi.com/platform/console/plan-manage",
+                    advice: "這裡要用 Token Plan 專用的金鑰（tp- 開頭），同一把也能使用方案的額度。",
+                    aliases: "xiaomi 小米 singapore",
+                },
+            ),
+            keyed(
+                "factory",
+                "Factory Droid",
+                &["factory", "spark"],
+                "show_factory",
+                KeyAccess {
+                    page: "https://app.factory.ai/settings/api-keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "droid",
+                },
+            ),
+            keyed(
+                "manus",
+                "Manus",
+                &["manus", "spark"],
+                "show_manus",
+                KeyAccess {
+                    page: "https://manus.im/app#settings/developers",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "venice",
+                "Venice",
+                &["venice", "spark"],
+                "show_venice",
+                KeyAccess {
+                    page: "https://venice.ai/settings/api",
+                    advice: "建立金鑰時選「Inference Only」。這種金鑰仍能付費使用模型，但不能管理帳號。",
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "siliconflow",
+                "SiliconFlow 硅基流動",
+                &["siliconflow", "spark"],
+                "show_siliconflow",
+                KeyAccess {
+                    page: "https://cloud.siliconflow.com/account/ak",
+                    advice: ORDINARY_KEY,
+                    aliases: "硅基流动 矽基流動 國際",
+                },
+            ),
+            keyed(
+                "vercel",
+                "Vercel AI Gateway",
+                &["vercel", "spark"],
+                "show_vercel",
+                KeyAccess {
+                    page: "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "tavily",
+                "Tavily",
+                &["tavily", "spark"],
+                "show_tavily",
+                KeyAccess {
+                    page: "https://app.tavily.com",
+                    advice: ORDINARY_KEY,
+                    aliases: "搜尋",
+                },
+            ),
+            keyed(
+                "synthetic",
+                "Synthetic",
+                &["synthetic", "spark"],
+                "show_synthetic",
+                KeyAccess {
+                    page: "https://synthetic.new/user-settings/api",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "fal",
+                "fal",
+                &["fal", "spark"],
+                "show_fal",
+                KeyAccess {
+                    page: "https://fal.ai/dashboard/keys",
+                    advice: "建立金鑰時選「READONLY」：只能查看，不能花費點數。",
+                    aliases: "圖片",
+                },
+            ),
+            keyed(
+                "deepinfra",
+                "DeepInfra",
+                &["deepinfra", "spark"],
+                "show_deepinfra",
+                KeyAccess {
+                    page: "https://deepinfra.com/dash/keys",
+                    advice: "建立金鑰時只給「billing:read」權限就夠了。",
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "linkup",
+                "Linkup",
+                &["linkup", "spark"],
+                "show_linkup",
+                KeyAccess {
+                    page: "https://app.linkup.so",
+                    advice: ORDINARY_KEY,
+                    aliases: "搜尋",
+                },
+            ),
+            keyed(
+                "meshy",
+                "Meshy",
+                &["meshy", "spark"],
+                "show_meshy",
+                KeyAccess {
+                    page: "https://www.meshy.ai/developers/keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "3d",
+                },
+            ),
+            keyed(
+                "tripo",
+                "Tripo",
+                &["tripo", "spark"],
+                "show_tripo",
+                KeyAccess {
+                    page: "https://developers.tripo3d.ai/en/keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "3d",
+                },
+            ),
+            keyed(
+                "soniox",
+                "Soniox",
+                &["soniox", "spark"],
+                "show_soniox",
+                KeyAccess {
+                    page: "https://console.soniox.com",
+                    advice: "請建立「Organization API key」，只勾選「Balance and spend」：只能查看，不能花費。",
+                    aliases: "語音",
+                },
+            ),
+            keyed(
+                "trustedrouter",
+                "TrustedRouter",
+                &["trustedrouter", "spark"],
+                "show_trustedrouter",
+                KeyAccess {
+                    page: "https://trustedrouter.com/console/api-keys",
+                    advice: "建立金鑰時只給「balance:read」：只能查看餘額，不能花費。",
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "devpass",
+                "DevPass（LLM Gateway）",
+                &["devpass", "spark"],
+                "show_devpass",
+                KeyAccess {
+                    page: "https://llmgateway.io/dashboard",
+                    advice: ORDINARY_KEY,
+                    aliases: "llmgateway",
+                },
+            ),
+            keyed(
+                "neuralwatt",
+                "Neuralwatt",
+                &["neuralwatt", "spark"],
+                "show_neuralwatt",
+                KeyAccess {
+                    page: "https://portal.neuralwatt.com/dashboard",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "hyper",
+                "Charm Hyper",
+                &["hyper", "spark"],
+                "show_hyper",
+                KeyAccess {
+                    page: "https://hyper.charm.land/app",
+                    advice: ORDINARY_KEY,
+                    aliases: "charm",
+                },
+            ),
+            keyed(
+                "aiand",
+                "ai&",
+                &["aiand", "spark"],
+                "show_aiand",
+                KeyAccess {
+                    page: "https://console.aiand.com",
+                    advice: "建立受限制的金鑰，只給「Balance API」。要由 Owner 或 Admin 建立才讀得到。",
+                    aliases: "aiand",
+                },
+            ),
+            keyed(
+                "sofya",
+                "Sofya",
+                &["sofya", "spark"],
+                "show_sofya",
+                KeyAccess {
+                    page: "https://sofya.co/dashboard#keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "搜尋",
+                },
+            ),
+            keyed(
+                "morse",
+                "Morse",
+                &["morse", "spark"],
+                "show_morse",
+                KeyAccess {
+                    page: "https://console.trymorse.ai/keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
+            ),
+            keyed(
+                "xkiro",
+                "xKiro",
+                &["xkiro", "spark"],
+                "show_xkiro",
+                KeyAccess {
+                    page: "https://xkiro.com/dashboard/api/keys",
+                    advice: ORDINARY_KEY,
+                    aliases: "",
+                },
             ),
         ],
         feeds_key: None,
@@ -347,8 +762,27 @@ mod tests {
             assert!(ai_provider_index(service.id).is_some(), "{}", service.id);
             let show = format!("show_{}", service.id);
             assert_eq!(service.show_key, Some(show.as_str()));
+            // 卡片上的登入動作只給瀏覽器登入的服務；金鑰與官方程式一律在設定頁加入
             let login = format!("login_{}", service.id);
-            assert!(group.actions.contains(&login.as_str()), "{login}");
+            let browser = service.sign_in && service.key.is_none() && service.id != "parallel";
+            assert_eq!(group.actions.contains(&login.as_str()), browser, "{login}");
+        }
+    }
+
+    #[test]
+    fn key_services_say_where_to_get_a_key_and_what_it_can_do() {
+        let services = GROUPS.iter().flat_map(|g| g.services);
+        let keyed: Vec<_> = services.filter_map(|s| Some((s, s.key?))).collect();
+        assert!(keyed.len() > 25);
+        for (service, key) in keyed {
+            let page = crate::net_guard::parse_outbound_url(key.page);
+            assert!(
+                page.is_ok() && key.page.starts_with("https://"),
+                "{}",
+                service.id
+            );
+            assert!(key.advice.ends_with('。'), "{}", service.id);
+            assert!(service.sign_in && service.untested && service.notice.is_none());
         }
     }
 

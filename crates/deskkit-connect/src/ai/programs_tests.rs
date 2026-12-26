@@ -145,7 +145,9 @@ fn the_table_is_consistent() {
         assert!(crate::accounts::Account::from_service(p.service).is_some());
         let extension = Path::new(p.exe).extension();
         assert!(extension.is_some_and(|e| e == "exe") && !p.login.is_empty());
-        assert!(p.npm.iter().all(|file| file.ends_with(p.exe)));
+        // 套件裡的執行檔可能依處理器命名，但一定是原生程式
+        let native = |file: &&str| Path::new(file).extension().is_some_and(|e| e == "exe");
+        assert!(p.npm.iter().all(native));
         assert!(p.places.iter().all(|place| !place.folder.starts_with('\\')));
     }
 }

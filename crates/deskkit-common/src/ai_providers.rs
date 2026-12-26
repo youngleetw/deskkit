@@ -35,7 +35,7 @@ pub struct AiProvider {
     pub short: &'static str,
     /// 圖示名稱；加上 `-mono` 為單色版
     pub icon: &'static str,
-    /// 額度充足時進度條的顏色
+    /// 額度充足時進度條的顏色。服務比顏色多，後來加入的服務會重複；同一張卡片上由小工具避開
     pub color: SemanticColor,
     /// 額度種類
     pub quota: AiQuotaKind,
@@ -79,7 +79,7 @@ const fn service(
 }
 
 /// 全部服務，依卡面上的固定順序。
-pub const AI_PROVIDERS: [AiProvider; 13] = {
+pub const AI_PROVIDERS: [AiProvider; 47] = {
     use AiQuotaKind::{Balance, Credits, Windows};
     [
         AiProvider {
@@ -195,6 +195,267 @@ pub const AI_PROVIDERS: [AiProvider; 13] = {
             Balance,
             POE_CLIENT_ID.is_some(),
         ),
+        // 從這台電腦上的官方程式讀取（依官方文件製作，尚未以真實帳號實測）
+        service(
+            "doubao",
+            "豆包（火山方舟）",
+            "豆包",
+            "doubao",
+            Hue::Sky,
+            Windows,
+            true,
+        ),
+        service(
+            "muse",
+            "Muse Code",
+            "Muse Code",
+            "muse",
+            Hue::Indigo,
+            Windows,
+            true,
+        ),
+        // 官方 OAuth（依官方文件製作，尚未以真實帳號實測）
+        service(
+            "parallel",
+            "Parallel",
+            "Parallel",
+            "parallel",
+            Hue::Bronze,
+            Balance,
+            true,
+        ),
+        // 使用者自己的 API 金鑰（依官方文件製作，尚未以真實帳號實測）
+        service(
+            "deepseek",
+            "DeepSeek",
+            "DeepSeek",
+            "deepseek",
+            Hue::Indigo,
+            Balance,
+            true,
+        ),
+        service(
+            "moonshot",
+            "Moonshot AI",
+            "Moonshot",
+            "moonshot",
+            Hue::Graphite,
+            Balance,
+            true,
+        ),
+        service(
+            "moonshotcn",
+            "Moonshot AI（中國）",
+            "月之暗面",
+            "moonshotcn",
+            Hue::Bronze,
+            Balance,
+            true,
+        ),
+        service(
+            "zai",
+            "Z.ai Coding Plan",
+            "Z.ai",
+            "zai",
+            Hue::Sky,
+            Windows,
+            true,
+        ),
+        service(
+            "zhipu",
+            "智譜 GLM Coding Plan",
+            "智譜",
+            "zhipu",
+            Hue::Cyan,
+            Windows,
+            true,
+        ),
+        service(
+            "ollama",
+            "Ollama Cloud",
+            "Ollama",
+            "ollama",
+            Hue::Graphite,
+            Credits,
+            true,
+        ),
+        service(
+            "elevenlabs",
+            "ElevenLabs",
+            "ElevenLabs",
+            "elevenlabs",
+            Hue::Violet,
+            Credits,
+            true,
+        ),
+        service(
+            "stepfun",
+            "StepFun 階躍星辰",
+            "StepFun",
+            "stepfun",
+            Hue::Sky,
+            Credits,
+            true,
+        ),
+        service(
+            "mimo",
+            "小米 MiMo",
+            "MiMo",
+            "mimo",
+            Hue::Bronze,
+            Credits,
+            true,
+        ),
+        service(
+            "mimosg",
+            "小米 MiMo（新加坡）",
+            "MiMo SG",
+            "mimosg",
+            Hue::Pink,
+            Credits,
+            true,
+        ),
+        service(
+            "factory",
+            "Factory Droid",
+            "Factory",
+            "factory",
+            Hue::Bronze,
+            Windows,
+            true,
+        ),
+        service("manus", "Manus", "Manus", "manus", Hue::Leaf, Balance, true),
+        service(
+            "venice",
+            "Venice",
+            "Venice",
+            "venice",
+            Hue::Pink,
+            Balance,
+            true,
+        ),
+        service(
+            "siliconflow",
+            "SiliconFlow 硅基流動",
+            "SiliconFlow",
+            "siliconflow",
+            Hue::Violet,
+            Balance,
+            true,
+        ),
+        service(
+            "vercel",
+            "Vercel AI Gateway",
+            "Vercel AI",
+            "vercel",
+            Hue::Graphite,
+            Balance,
+            true,
+        ),
+        service(
+            "tavily",
+            "Tavily",
+            "Tavily",
+            "tavily",
+            Hue::Cyan,
+            Credits,
+            true,
+        ),
+        service(
+            "synthetic",
+            "Synthetic",
+            "Synthetic",
+            "synthetic",
+            Hue::Lime,
+            Windows,
+            true,
+        ),
+        service("fal", "fal", "fal", "fal", Hue::Violet, Balance, true),
+        service(
+            "deepinfra",
+            "DeepInfra",
+            "DeepInfra",
+            "deepinfra",
+            Hue::Indigo,
+            Balance,
+            true,
+        ),
+        service(
+            "linkup",
+            "Linkup",
+            "Linkup",
+            "linkup",
+            Hue::Sky,
+            Balance,
+            true,
+        ),
+        service("meshy", "Meshy", "Meshy", "meshy", Hue::Lime, Balance, true),
+        service("tripo", "Tripo", "Tripo", "tripo", Hue::Lime, Balance, true),
+        service(
+            "soniox",
+            "Soniox",
+            "Soniox",
+            "soniox",
+            Hue::Leaf,
+            Balance,
+            true,
+        ),
+        service(
+            "trustedrouter",
+            "TrustedRouter",
+            "TrustedRouter",
+            "trustedrouter",
+            Hue::Cyan,
+            Balance,
+            true,
+        ),
+        service(
+            "devpass",
+            "DevPass（LLM Gateway）",
+            "DevPass",
+            "devpass",
+            Hue::Leaf,
+            Windows,
+            true,
+        ),
+        service(
+            "neuralwatt",
+            "Neuralwatt",
+            "Neuralwatt",
+            "neuralwatt",
+            Hue::Leaf,
+            Credits,
+            true,
+        ),
+        service(
+            "hyper",
+            "Charm Hyper",
+            "Hyper",
+            "hyper",
+            Hue::Pink,
+            Balance,
+            true,
+        ),
+        service("aiand", "ai&", "ai&", "aiand", Hue::Sky, Balance, true),
+        service("sofya", "Sofya", "Sofya", "sofya", Hue::Pink, Balance, true),
+        service(
+            "morse",
+            "Morse",
+            "Morse",
+            "morse",
+            Hue::Indigo,
+            Balance,
+            true,
+        ),
+        service(
+            "xkiro",
+            "xKiro",
+            "xKiro",
+            "xkiro",
+            Hue::Violet,
+            Windows,
+            true,
+        ),
     ]
 };
 
@@ -219,13 +480,15 @@ mod tests {
     fn every_provider_has_its_own_id_icon_and_colour() {
         let ids: BTreeSet<&str> = AI_PROVIDERS.iter().map(|p| p.id).collect();
         let icons: BTreeSet<&str> = AI_PROVIDERS.iter().map(|p| p.icon).collect();
-        let colors: BTreeSet<String> = AI_PROVIDERS
+        for unique in [ids.len(), icons.len()] {
+            assert_eq!(unique, AI_PROVIDERS.len());
+        }
+        // 最早的服務各有一色；之後的服務沿用這些顏色
+        let colors: BTreeSet<String> = AI_PROVIDERS[..13]
             .iter()
             .map(|p| format!("{:?}", p.color))
             .collect();
-        for unique in [ids.len(), icons.len(), colors.len()] {
-            assert_eq!(unique, AI_PROVIDERS.len());
-        }
+        assert_eq!(colors.len(), 13);
         for provider in &AI_PROVIDERS {
             // 識別碼直接寫進線路格式、設定鍵與檔名
             assert!(provider.id.chars().all(|c| c.is_ascii_lowercase()));
@@ -240,7 +503,9 @@ mod tests {
     /// 已發行的識別碼不得更改；沒有登入流程或沒有用戶端識別碼的服務不開放。
     #[test]
     fn only_services_that_can_sign_in_are_offered() {
-        let ids: Vec<&str> = offered_ai_providers()
+        let ids: Vec<&str> = AI_PROVIDERS[..13]
+            .iter()
+            .filter(|p| p.offered)
             .map(|p| p.id)
             .filter(|id| !matches!(*id, "huggingface" | "poe"))
             .collect();

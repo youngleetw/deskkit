@@ -49,6 +49,7 @@ fn command(
         service: service.map(str::to_string),
         action,
         path: None,
+        secret: None,
     }
 }
 
@@ -61,7 +62,8 @@ fn every_catalogued_service_maps_to_its_own_account() {
             let account = account_of(service.id).expect(service.id);
             assert!(seen.insert(account), "{}", service.id);
             assert_eq!(account.is_ai(), ai);
-            assert_eq!(account.connect_action().is_some(), service.sign_in);
+            // AI 服務一律有路徑；貼上金鑰與只有官方程式的服務由連結層拒絕
+            assert_eq!(account.connect_action().is_some(), ai || service.sign_in);
             // 說明的表格與連結層的關卡看的是同一份資料
             let required = account
                 .connect_action()

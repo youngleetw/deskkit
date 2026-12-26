@@ -647,6 +647,7 @@ impl<'a> View<'a> {
                         text(balance.text(), 30.0, 700, SemanticColor::Primary, true),
                     ],
                 ));
+                parts.extend(Self::balance_parts(section.usage, FACT));
             }
             // 名稱與額度屬於同一段，中間不畫分隔線
             let mut rest = parts.split_off(1);

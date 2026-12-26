@@ -1,13 +1,18 @@
 //! 帳號服務的圖示：AI 服務（清單見 [`deskkit_common::ai_providers`]，另有 Gemini），以及行事曆與待辦的
 //! Google、Microsoft 與 iCloud。
 //!
-//! 全部是自行繪製的向量近似圖形，不含任何外部圖檔；14–20 DIP 時以輪廓與配色辨識。
+//! 本檔是自行繪製的向量近似圖形；[`brands`] 由外部的向量圖轉成（來源見
+//! `docs/THIRD_PARTY_ASSETS.md`）。14–20 DIP 時以輪廓與配色辨識。
 //! 品牌本身是多色或有固定色的圖示使用自己的顏色；標誌是黑白的（`OpenAI`、`OpenRouter`、Grok、
 //! GitHub Copilot、Kilo Code）沿用呼叫端的文字色。Mistral 與 `OpenCode` 要求不得改色：除了沒有資料的
-//! 狀態與高對比，一律使用原本的顏色。Poe 不使用其標誌，只畫字母 P。名稱加上 `-mono`（例：`claude-mono`）時以呼叫端的顏色單色繪製，用於
+//! 狀態與高對比，一律使用原本的顏色。Poe 不使用其標誌，只畫字母 P；其他沒有可用標誌的服務用字母標誌（[`letter_mark`]）。名稱加上 `-mono`（例：`claude-mono`）時以呼叫端的顏色單色繪製，用於
 //! 沒有資料的狀態；高對比模式一律以呼叫端的系統色單色繪製。
 
 #![allow(unsafe_code)]
+
+#[allow(clippy::approx_constant)] // 座標剛好接近常數
+#[path = "icons_brands.rs"]
+mod brands;
 
 use deskkit_common::ColorRgba;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -40,6 +45,7 @@ pub(crate) fn is_service_icon(name: &str) -> bool {
         name.strip_suffix("-mono").unwrap_or(name),
         "claude" | "openai" | "gemini" | "antigravity" | "openrouter"
     ) || shapes_of(name.strip_suffix("-mono").unwrap_or(name), false).is_some()
+        || letter_mark(name.strip_suffix("-mono").unwrap_or(name)).is_some()
 }
 
 /// 繪製服務圖示；名稱不屬於本模組時回傳 `false`。
@@ -70,7 +76,13 @@ pub(crate) unsafe fn draw_service_icon(
             "openrouter" => draw_openrouter(pen)?,
             _ => match shapes_of(name, surface.high_contrast) {
                 Some(shapes) => draw_shapes(pen, shapes, color, surface)?,
-                None => return Ok(false),
+                None => match letter_mark(name) {
+                    Some((steps, tile)) => {
+                        let shapes = letter_shapes(steps, tile, surface.high_contrast);
+                        draw_shapes(pen, &shapes, color, surface)?;
+                    }
+                    None => return Ok(false),
+                },
             },
         }
     }
@@ -147,11 +159,121 @@ fn shapes_of(name: &str, mono: bool) -> Option<&'static [Shape]> {
         "google" => GOOGLE,
         "microsoft" => MICROSOFT,
         "icloud" => ICLOUD,
+        "deepseek" => brands::DEEPSEEK,
+        "moonshot" | "moonshotcn" => brands::MOONSHOT,
+        "zai" => brands::ZAI,
+        "zhipu" => brands::ZHIPU,
+        "ollama" => brands::OLLAMA,
+        "elevenlabs" => brands::ELEVENLABS,
+        "doubao" => brands::DOUBAO,
+        "mimo" | "mimosg" => brands::MIMO,
+        "stepfun" => brands::STEPFUN,
+        "siliconflow" => brands::SILICONFLOW,
+        "venice" => brands::VENICE,
+        "manus" => brands::MANUS,
+        "factory" => brands::FACTORY,
+        "tavily" => brands::TAVILY,
+        "fal" => brands::FAL,
+        "deepinfra" => brands::DEEPINFRA,
+        "meshy" => brands::MESHY,
+        "tripo" => brands::TRIPO,
+        "parallel" => brands::PARALLEL,
+        "soniox" => brands::SONIOX,
+        "trustedrouter" => brands::TRUSTEDROUTER,
+        "morse" => brands::MORSE,
         _ => return None,
     })
 }
 
 use Step::{C, L, M, Z};
+
+/// 沒有可用標誌的服務：圓角色塊加上名稱的第一個字母（自行繪製，不模仿任何商標）。
+fn letter_mark(name: &str) -> Option<(&'static [Step], ColorRgba)> {
+    Some(match name {
+        "muse" => (LETTER_M, rgb(0x0a, 0x66, 0xc2)),
+        "synthetic" => (LETTER_S, rgb(0x5a, 0x6b, 0x2e)),
+        "vercel" => (LETTER_V, rgb(0x44, 0x44, 0x4a)),
+        "linkup" => (LETTER_L, rgb(0x2c, 0x7b, 0xb8)),
+        "devpass" => (LETTER_D, rgb(0x2f, 0x8f, 0x5b)),
+        "neuralwatt" => (LETTER_N, rgb(0x5e, 0x9a, 0x2b)),
+        "hyper" => (LETTER_H, rgb(0xb1, 0x4a, 0xa8)),
+        "aiand" => (LETTER_A, rgb(0x3b, 0x73, 0xc8)),
+        "sofya" => (LETTER_S, rgb(0xa6, 0x5a, 0x9a)),
+        "xkiro" => (LETTER_X, rgb(0x6b, 0x57, 0xb8)),
+        _ => return None,
+    })
+}
+
+/// 字母標誌的底：圓角方塊。
+const TILE: &[Step] = &[
+    M(6.4, 1.4),
+    L(17.6, 1.4),
+    C(20.8, 1.4, 22.6, 3.2, 22.6, 6.4),
+    L(22.6, 17.6),
+    C(22.6, 20.8, 20.8, 22.6, 17.6, 22.6),
+    L(6.4, 22.6),
+    C(3.2, 22.6, 1.4, 20.8, 1.4, 17.6),
+    L(1.4, 6.4),
+    C(1.4, 3.2, 3.2, 1.4, 6.4, 1.4),
+    Z,
+];
+
+const LETTER_A: &[Step] = &[
+    M(7.4, 17.0),
+    L(12.0, 7.0),
+    L(16.6, 17.0),
+    M(9.2, 13.6),
+    L(14.8, 13.6),
+];
+const LETTER_D: &[Step] = &[
+    M(8.6, 7.0),
+    L(8.6, 17.0),
+    L(11.4, 17.0),
+    C(15.0, 17.0, 16.6, 15.0, 16.6, 12.0),
+    C(16.6, 9.0, 15.0, 7.0, 11.4, 7.0),
+    Z,
+];
+const LETTER_H: &[Step] = &[
+    M(8.2, 7.0),
+    L(8.2, 17.0),
+    M(15.8, 7.0),
+    L(15.8, 17.0),
+    M(8.2, 12.0),
+    L(15.8, 12.0),
+];
+const LETTER_L: &[Step] = &[M(9.4, 7.0), L(9.4, 17.0), L(15.6, 17.0)];
+const LETTER_M: &[Step] = &[
+    M(7.2, 17.0),
+    L(7.2, 7.2),
+    L(12.0, 13.6),
+    L(16.8, 7.2),
+    L(16.8, 17.0),
+];
+const LETTER_N: &[Step] = &[M(8.2, 17.0), L(8.2, 7.0), L(15.8, 17.0), L(15.8, 7.0)];
+const LETTER_S: &[Step] = &[
+    M(15.6, 8.6),
+    C(14.8, 7.4, 13.6, 6.8, 12.0, 6.8),
+    C(10.0, 6.8, 8.6, 7.8, 8.6, 9.4),
+    C(8.6, 11.0, 9.8, 11.6, 12.0, 12.0),
+    C(14.4, 12.4, 15.6, 13.2, 15.6, 14.7),
+    C(15.6, 16.3, 14.0, 17.2, 12.0, 17.2),
+    C(10.2, 17.2, 8.9, 16.6, 8.2, 15.3),
+];
+const LETTER_V: &[Step] = &[M(7.4, 7.0), L(12.0, 17.0), L(16.6, 7.0)];
+const LETTER_X: &[Step] = &[M(8.0, 7.0), L(16.0, 17.0), M(16.0, 7.0), L(8.0, 17.0)];
+
+/// 畫字母標誌；單色與高對比時改為線框。
+fn letter_shapes(steps: &'static [Step], tile: ColorRgba, mono: bool) -> [Shape; 2] {
+    if mono {
+        [stroke(Tint::Ink, 1.7, TILE), stroke(Tint::Ink, 2.1, steps)]
+    } else {
+        let white = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
+        [
+            fill(Tint::Solid(tile), TILE),
+            stroke(Tint::Solid(white), 2.3, steps),
+        ]
+    }
+}
 
 /// 被斜線劃開的圓環：左上弧連到左下的尾巴，右下弧往右上收尖。
 const GROK: &[Shape] = &[

@@ -532,7 +532,17 @@ pub fn account_state_wires(
                         return format!("{};signed_out;", p.id);
                     };
                     let status = if *fresh { "ok" } else { "error" };
-                    let quotas = ai_windows(18 + at * 9, 62 - at * 5);
+                    // 示意：以金鑰讀取的服務多半只有餘額
+                    let balance = match p.id {
+                        "deepseek" => Some("110,cny"),
+                        "moonshot" => Some("49.58,usd"),
+                        "ollama" => Some("12.3,usd"),
+                        _ => None,
+                    };
+                    if let Some(balance) = balance {
+                        return format!("{};{status};;,balance,,,{balance}", p.id);
+                    }
+                    let quotas = ai_windows(18 + at % 8 * 9, 62 - at % 12 * 5);
                     ai_entry(p.id, status, "", &quotas, now_ms)
                 })
                 .collect();
@@ -596,6 +606,9 @@ fn ai_usage() -> Vec<AuditSample> {
     let entry = |provider: &str, plan: &str, quotas: &[AiQuota]| {
         ai_entry(provider, "ok", plan, quotas, now)
     };
+    let with_balance = |provider: &str, quotas: &[AiQuota], balance: &str| {
+        format!("{};,balance,,,{balance}", entry(provider, "", quotas))
+    };
     let codex = entry("codex", "ChatGPT Plus", &ai_windows(42, 29));
     let claude = entry("claude", "", &ai_windows(0, 100));
     // 四項額度都有重置時間
@@ -634,7 +647,7 @@ fn ai_usage() -> Vec<AuditSample> {
             .map(|(p, at)| match p.id {
                 "gemini" => antigravity.clone(),
                 "openrouter" => openrouter.clone(),
-                id => entry(id, "Pro", &ai_windows(at * 6, 100 - at * 5)),
+                id => entry(id, "Pro", &ai_windows(at % 16 * 6, 100 - at % 20 * 5)),
             })
             .collect();
         wire(&entries.iter().map(String::as_str).collect::<Vec<_>>())
@@ -714,6 +727,25 @@ fn ai_usage() -> Vec<AuditSample> {
         sample("stale", &[four.clone(), all_bare("error")]),
         // 服務拒絕連線：有、沒有上一次的數值
         sample("refused", &[four, all_bare("refused")]),
+        // 以金鑰讀取的服務：餘額（美元、人民幣、點數）與額度並列，顏色不重複
+        sample(
+            "key-services",
+            &[wire(&[
+                &codex,
+                &with_balance("deepseek", &[], "110.00,cny"),
+                &entry("zai", "", &ai_windows(18, 42)),
+                &with_balance("ollama", &[("", AI_MONTH, 27, Some(19 * day))], "25.00,usd"),
+            ])],
+        ),
+        sample(
+            "key-balance",
+            &[wire(&[&with_balance(
+                "deepseek",
+                &[],
+                "1234.56,cny;儲值,part,,,1134.56,cny;贈送,part,,,100.00,cny",
+            )])],
+        )
+        .with_config("active_provider", "deepseek"),
         sample("all-refused", &[all_bare("refused")]),
         sample(
             "one-refused",

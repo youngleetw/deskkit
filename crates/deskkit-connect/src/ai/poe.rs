@@ -9,7 +9,7 @@
 use serde_json::Value;
 
 use super::{
-    Call, Connector, Fault, Link, Session, UsageSnapshot, balance, expiry, https_url, number,
+    Call, Connector, Fault, Link, Session, Unit, UsageSnapshot, balance, expiry, https_url, number,
     unreadable,
 };
 
@@ -87,5 +87,5 @@ pub(super) fn sign_in(link: &Link<'_>, client_id: &str) -> Result<Session, Strin
 }
 
 fn parse(value: &Value) -> Result<UsageSnapshot, Fault> {
-    balance(number(value.get("current_point_balance")), false)
+    balance(number(value.get("current_point_balance")), Unit::Points)
 }

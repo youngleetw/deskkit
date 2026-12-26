@@ -5,6 +5,10 @@
 //!   原生執行檔）；桌面應用程式附帶的位置來自該儲存庫的問題回報，不是正式文件。
 //! - Claude Code：官方安裝說明（`%USERPROFILE%\.local\bin`、`WinGet`）與 npm 套件的 `bin` 欄位。
 //! - Antigravity CLI：官方安裝程式的預設路徑。
+//! - arkcli（火山方舟）：npm 套件 `@volcengine/ark-cli` 1.0.106 的 `scripts/run.js`；用量指令與欄位見官方儲存庫
+//!   `volcengine/ark-cli` 的 `arkcli-usage-plan.md`。
+//! - Muse Code：官方文件只說明 `muse usage` 不會執行模型，沒有寫 Windows 的安裝路徑，所以只看 `PATH` 與
+//!   使用者選的位置；`--json` 的欄位來自 `CodexBar` 的文件，格式不符時不顯示任何數字。
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -62,7 +66,7 @@ const fn place(install: Install, base: &'static str, folder: &'static str) -> Pl
 
 /// 怎麼取得用量。
 pub(super) enum Reading {
-    /// 執行兩個指令：檢查登入（已登入時結束代碼為 0），再輸出用量
+    /// 執行兩個指令：檢查登入（已登入時結束代碼為 0；空的表示由輸出判斷），再輸出用量
     Commands {
         status: &'static [&'static str],
         usage: &'static [&'static str],
@@ -95,7 +99,7 @@ impl std::fmt::Debug for Program {
     }
 }
 
-static PROGRAMS: [Program; 3] = [
+static PROGRAMS: [Program; 5] = [
     Program {
         service: "codex",
         name: "Codex",
@@ -178,6 +182,41 @@ static PROGRAMS: [Program; 3] = [
             status: &["login", "--status"],
             usage: &["usage", "--json"],
             parse: reports::agy,
+        },
+        login: &["login"],
+    },
+    // 以下依官方文件製作，還沒有用真實帳號測試過
+    Program {
+        service: "doubao",
+        name: "arkcli",
+        exe: "arkcli.exe",
+        places: &[],
+        npm: &[
+            r"@volcengine\ark-cli\node_modules\@volcengine\ark-cli-win32-x64\bin\arkcli-windows-amd64.exe",
+            r"@volcengine\ark-cli\node_modules\@volcengine\ark-cli-win32-arm64\bin\arkcli-windows-arm64.exe",
+            r"@volcengine\ark-cli\bin\arkcli-windows-amd64.exe",
+            r"@volcengine\ark-cli\bin\arkcli-windows-arm64.exe",
+        ],
+        min_version: None,
+        reading: Reading::Commands {
+            status: &[],
+            usage: &["usage", "plan", "--format", "json"],
+            parse: reports::arkcli,
+        },
+        login: &["auth", "login"],
+    },
+    Program {
+        service: "muse",
+        name: "Muse Code",
+        exe: "muse.exe",
+        places: &[],
+        npm: &[],
+        // 更早的版本不認得 `usage`，可能把它當成要送給模型的問題
+        min_version: Some([1, 4, 13]),
+        reading: Reading::Commands {
+            status: &[],
+            usage: &["usage", "--json"],
+            parse: reports::muse,
         },
         login: &["login"],
     },

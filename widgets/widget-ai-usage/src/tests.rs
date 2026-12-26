@@ -764,6 +764,51 @@ fn order_is_stable_and_unknown_services_are_skipped() {
     }
 }
 
+/// 後來加入的服務會與前面的同色：同一張卡片上改用沒有人用的顏色，最早的服務不變。
+#[test]
+fn services_on_one_card_have_their_own_colors() {
+    let ids: Vec<&str> = PROVIDERS.iter().skip(13).map(|p| p.id).take(6).collect();
+    let mut wire = String::from("ai_live_state = v2|ok|5|codex;ok;;,18000,1,|claude;ok;;,18000,1,");
+    for id in &ids {
+        wire += &["|", id, ";ok;;,18000,1,"].concat();
+    }
+    let w = widget(&wire);
+    let mut seen = Vec::new();
+    for id in ["codex", "claude"].iter().chain(&ids) {
+        let idx = data::ai_provider_index(id).expect("known");
+        let color = w.usage.provider(idx).color;
+        assert!(!seen.contains(&color), "{id}");
+        seen.push(color);
+    }
+    let codex = data::ai_provider_index("codex").expect("known");
+    assert_eq!(seen[0], PROVIDERS[codex].color);
+}
+
+/// 4×2 只有一筆餘額：寫出服務回報的組成與更新時間；沒有回報就只有金額，不補內容。
+#[test]
+fn a_single_balance_fills_the_wide_card_with_reported_facts() {
+    let parts =
+        "deepseek;ok;;,balance,,,1234.56,cny;儲值,part,,,1134.56,cny;贈送,part,,,100.00,cny";
+    let full = widget(&format!("ai_live_state = v2|ok|5|{parts}"));
+    let flat = flat_for(&full, WidgetSize::Medium4x2);
+    for wanted in ["餘額", "¥1,234.56", "儲值", "¥1,134.56", "贈送", "¥100.00"] {
+        assert!(has_text(&flat, wanted), "{wanted}: {:?}", texts(&flat));
+    }
+    for size in [
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        assert!(has_text(&flat_for(&full, size), "¥1,134.56"), "{size:?}");
+    }
+    let plain = widget("ai_live_state = v2|ok|5|deepseek;ok;;,balance,,,1234.56,cny");
+    let flat = flat_for(&plain, WidgetSize::Medium4x2);
+    assert!(has_text(&flat, "¥1,234.56") && !has_text(&flat, "儲值"));
+    // 不是餘額的組成不會單獨變成內容
+    let alone = widget("ai_live_state = v2|ok|5|deepseek;ok;;儲值,part,,,1.00,cny");
+    assert_eq!(shown(&alone, "deepseek"), Shown::NoData);
+}
+
 /// 沒有上限的餘額只寫數量：沒有進度條與百分比；與其他額度並存時也看得到或計入收起的項數。
 #[test]
 fn balances_have_no_bar_and_no_percentage() {
@@ -797,6 +842,7 @@ fn balances_have_no_bar_and_no_percentage() {
         ("999999999,points", Some("999,999,999 點")),
         ("1000.25,points", Some("1,000.25 點")),
         ("12.5,usd", Some("$12.50")),
+        ("8.8,cny", Some("¥8.80")),
         ("-1,points", None),
         ("1e9,points", None),
         ("12.345,usd", None),
@@ -818,8 +864,11 @@ fn only_offered_services_have_a_login_action() {
     for provider in &PROVIDERS {
         // Hugging Face 與 Poe 要看編譯時有沒有用戶端識別碼；欄位固定宣告，開放與否由宿主決定
         let declared = provider.offered || matches!(provider.id, "huggingface" | "poe");
+        // 用金鑰、官方程式或較晚加入的服務只在設定頁加入，沒有卡片上的登入動作
+        let first = data::ai_provider_index(provider.id).is_some_and(|at| at < 13);
         let action = format!("id = \"login_{}\"", provider.id);
-        assert_eq!(manifest.contains(&action), declared, "{}", provider.id);
+        let login = declared && first;
+        assert_eq!(manifest.contains(&action), login, "{}", provider.id);
         let key = format!("key = \"show_{}\"", provider.id);
         assert_eq!(manifest.contains(&key), declared, "{}", provider.id);
     }
@@ -957,6 +1006,22 @@ fn sample_data_is_never_shown() {
 /// 舊的數值欄位存得出來的每個值（10–120、每 5 分鐘）仍是合法選項。
 #[test]
 fn manifest_keeps_every_saved_key_and_value() {
+    /// 最早的服務，順序不變。
+    const FIRST: [&str; 11] = [
+        "codex",
+        "claude",
+        "gemini",
+        "openrouter",
+        "kimi",
+        "opencode",
+        "mistral",
+        "minimax",
+        "huggingface",
+        "kilo",
+        "poe",
+    ];
+    // 之後加入的服務依對照表的順序
+    let later: Vec<&str> = PROVIDERS.iter().skip(13).map(|p| p.id).collect();
     let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
     let blocks: Vec<&str> = manifest
         .split("[[actions]]")
@@ -979,19 +1044,7 @@ fn manifest_keeps_every_saved_key_and_value() {
             "active_provider",
             "choice",
             "codex",
-            owned(&[
-                "codex",
-                "claude",
-                "gemini",
-                "openrouter",
-                "kimi",
-                "opencode",
-                "mistral",
-                "minimax",
-                "huggingface",
-                "kilo",
-                "poe",
-            ]),
+            owned(&[&FIRST[..], &later[..]].concat()),
         ),
         ("show_codex", "bool", "true", Vec::new()),
         ("show_claude", "bool", "true", Vec::new()),
@@ -1006,6 +1059,13 @@ fn manifest_keeps_every_saved_key_and_value() {
         ("show_poe", "bool", "true", Vec::new()),
         ("sync_interval_min", "choice", "15", intervals.clone()),
     ];
+    let shown: Vec<String> = later.iter().map(|id| format!("show_{id}")).collect();
+    let mut expected = expected.to_vec();
+    expected.extend(
+        shown
+            .iter()
+            .map(|key| (key.as_str(), "bool", "true", Vec::new())),
+    );
     assert_eq!(blocks.len(), expected.len());
     for (key, kind, default, options) in expected {
         let block = blocks

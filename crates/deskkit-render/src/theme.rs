@@ -1261,7 +1261,8 @@ mod tests {
                 .sqrt()
         }
         assert!(Hue::ALL.iter().enumerate().all(|(at, h)| *h as usize == at));
-        let vendors = deskkit_common::ai_providers::AI_PROVIDERS;
+        // 之後的服務沿用這些顏色，同一張卡片上由小工具避開
+        let vendors = &deskkit_common::ai_providers::AI_PROVIDERS[..13];
         let light = ThemePalette::for_mode(ThemeMode::Light);
         let dark_ink = ThemePalette {
             hues: HUES_DARK_INK,

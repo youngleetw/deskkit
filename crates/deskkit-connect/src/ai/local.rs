@@ -390,10 +390,12 @@ fn read(program: &Program, exe: &Path, runner: &dyn Runner) -> Result<UsageSnaps
             usage,
             parse,
         } => {
-            let signed_in = run(Step::SignIn, status)?.success;
-            diagnostics::signed_in(program.service, signed_in);
-            if !signed_in {
-                return Err(Trouble::SignedOut);
+            if !status.is_empty() {
+                let signed_in = run(Step::SignIn, status)?.success;
+                diagnostics::signed_in(program.service, signed_in);
+                if !signed_in {
+                    return Err(Trouble::SignedOut);
+                }
             }
             let done = run(Step::Usage, usage)?;
             match parse(&String::from_utf8_lossy(&done.stdout)) {

@@ -9,8 +9,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    Call, Connector, Fault, Link, Session, UsageSnapshot, balance, https_url, number, read_tokens,
-    unreadable,
+    Call, Connector, Fault, Link, Session, Unit, UsageSnapshot, balance, https_url, number,
+    read_tokens, unreadable,
 };
 
 const LOGIN: &str = "uts.kiloapps.io";
@@ -128,5 +128,5 @@ fn tokens(value: &Value, previous: &Session, now: i64) -> Result<Session, Fault>
 
 /// 點數以美元計價（1 美元點數可用 1 美元）；帳號名稱與信箱不讀取。
 fn parse(value: &Value) -> Result<UsageSnapshot, Fault> {
-    balance(number(value.pointer("/balance/credits")), true)
+    balance(number(value.pointer("/balance/credits")), Unit::Usd)
 }

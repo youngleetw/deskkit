@@ -1,7 +1,7 @@
 [widget]
 id = "com.deskkit.ai-usage"
 name = "AI 使用量"
-version = "0.6.0"
+version = "0.7.0"
 min_host_version = "0.10.0"
 wit_version = "0.6.0"
 sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
@@ -93,6 +93,142 @@ label = "Kilo Code"
 [[config.options]]
 value = "poe"
 label = "Poe"
+
+[[config.options]]
+value = "doubao"
+label = "豆包（火山方舟）"
+
+[[config.options]]
+value = "muse"
+label = "Muse Code"
+
+[[config.options]]
+value = "parallel"
+label = "Parallel"
+
+[[config.options]]
+value = "deepseek"
+label = "DeepSeek"
+
+[[config.options]]
+value = "moonshot"
+label = "Moonshot AI"
+
+[[config.options]]
+value = "moonshotcn"
+label = "Moonshot AI（中國）"
+
+[[config.options]]
+value = "zai"
+label = "Z.ai Coding Plan"
+
+[[config.options]]
+value = "zhipu"
+label = "智譜 GLM Coding Plan"
+
+[[config.options]]
+value = "ollama"
+label = "Ollama Cloud"
+
+[[config.options]]
+value = "elevenlabs"
+label = "ElevenLabs"
+
+[[config.options]]
+value = "stepfun"
+label = "StepFun 階躍星辰"
+
+[[config.options]]
+value = "mimo"
+label = "小米 MiMo"
+
+[[config.options]]
+value = "mimosg"
+label = "小米 MiMo（新加坡）"
+
+[[config.options]]
+value = "factory"
+label = "Factory Droid"
+
+[[config.options]]
+value = "manus"
+label = "Manus"
+
+[[config.options]]
+value = "venice"
+label = "Venice"
+
+[[config.options]]
+value = "siliconflow"
+label = "SiliconFlow 硅基流動"
+
+[[config.options]]
+value = "vercel"
+label = "Vercel AI Gateway"
+
+[[config.options]]
+value = "tavily"
+label = "Tavily"
+
+[[config.options]]
+value = "synthetic"
+label = "Synthetic"
+
+[[config.options]]
+value = "fal"
+label = "fal"
+
+[[config.options]]
+value = "deepinfra"
+label = "DeepInfra"
+
+[[config.options]]
+value = "linkup"
+label = "Linkup"
+
+[[config.options]]
+value = "meshy"
+label = "Meshy"
+
+[[config.options]]
+value = "tripo"
+label = "Tripo"
+
+[[config.options]]
+value = "soniox"
+label = "Soniox"
+
+[[config.options]]
+value = "trustedrouter"
+label = "TrustedRouter"
+
+[[config.options]]
+value = "devpass"
+label = "DevPass（LLM Gateway）"
+
+[[config.options]]
+value = "neuralwatt"
+label = "Neuralwatt"
+
+[[config.options]]
+value = "hyper"
+label = "Charm Hyper"
+
+[[config.options]]
+value = "aiand"
+label = "ai&"
+
+[[config.options]]
+value = "sofya"
+label = "Sofya"
+
+[[config.options]]
+value = "morse"
+label = "Morse"
+
+[[config.options]]
+value = "xkiro"
+label = "xKiro"
 
 [[config]]
 key = "show_codex"
@@ -187,6 +323,312 @@ presentation = "account_source"
 [[config]]
 key = "show_poe"
 label = "顯示 Poe"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_doubao"
+label = "顯示 豆包（火山方舟）"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_muse"
+label = "顯示 Muse Code"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_parallel"
+label = "顯示 Parallel"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_deepseek"
+label = "顯示 DeepSeek"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_moonshot"
+label = "顯示 Moonshot AI"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_moonshotcn"
+label = "顯示 Moonshot AI（中國）"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_zai"
+label = "顯示 Z.ai Coding Plan"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_zhipu"
+label = "顯示 智譜 GLM Coding Plan"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_ollama"
+label = "顯示 Ollama Cloud"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_elevenlabs"
+label = "顯示 ElevenLabs"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_stepfun"
+label = "顯示 StepFun 階躍星辰"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_mimo"
+label = "顯示 小米 MiMo"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_mimosg"
+label = "顯示 小米 MiMo（新加坡）"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_factory"
+label = "顯示 Factory Droid"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_manus"
+label = "顯示 Manus"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_venice"
+label = "顯示 Venice"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_siliconflow"
+label = "顯示 SiliconFlow 硅基流動"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_vercel"
+label = "顯示 Vercel AI Gateway"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_tavily"
+label = "顯示 Tavily"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_synthetic"
+label = "顯示 Synthetic"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_fal"
+label = "顯示 fal"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_deepinfra"
+label = "顯示 DeepInfra"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_linkup"
+label = "顯示 Linkup"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_meshy"
+label = "顯示 Meshy"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_tripo"
+label = "顯示 Tripo"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_soniox"
+label = "顯示 Soniox"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_trustedrouter"
+label = "顯示 TrustedRouter"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_devpass"
+label = "顯示 DevPass（LLM Gateway）"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_neuralwatt"
+label = "顯示 Neuralwatt"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_hyper"
+label = "顯示 Charm Hyper"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_aiand"
+label = "顯示 ai&"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_sofya"
+label = "顯示 Sofya"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_morse"
+label = "顯示 Morse"
+description = ""
+type = "bool"
+default = "true"
+group = "account"
+presentation = "account_source"
+
+[[config]]
+key = "show_xkiro"
+label = "顯示 xKiro"
 description = ""
 type = "bool"
 default = "true"

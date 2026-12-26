@@ -278,4 +278,4 @@ fn write_run(out: &mut String, run: &ProgramRun) {
 
 #[cfg(test)]
 #[path = "diagnostics_tests.rs"]
-mod tests;
+pub(super) mod tests;

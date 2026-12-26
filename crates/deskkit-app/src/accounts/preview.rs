@@ -8,8 +8,9 @@ use deskkit_common::package::PackageRegistry;
 use deskkit_render::{
     HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountState, ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput,
-    ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts, ManagerPreviewOverlay,
-    ManagerSignInWait, SharedGpuDevice, render_manager_preview_png_with,
+    ManagerKeyState, ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts,
+    ManagerPreviewKey, ManagerPreviewOverlay, ManagerSignInWait, SharedGpuDevice,
+    render_manager_preview_png_with,
 };
 
 use super::{account_services, group};
@@ -63,12 +64,13 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
             })
             .collect(),
         local: PROGRAMS
-            .map(|(service, program)| ManagerLocalSource {
+            .into_iter()
+            .map(|(service, program, found)| ManagerLocalSource {
                 service: service.to_string(),
                 program: program.to_string(),
-                found: true,
+                found,
             })
-            .to_vec(),
+            .collect(),
         feed_names: vec![(
             deskkit_common::ics_sources::fingerprint(NAMED_FEED),
             "家庭行事曆".to_string(),
@@ -77,11 +79,13 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
     }
 }
 
-/// 可以直接讀取用量的官方程式。
-const PROGRAMS: [(&str, &str); 3] = [
-    ("codex", "Codex"),
-    ("claude", "Claude Code"),
-    ("gemini", "agy"),
+/// 可以直接讀取用量的官方程式，以及示範的電腦上有沒有。
+const PROGRAMS: [(&str, &str, bool); 5] = [
+    ("codex", "Codex", true),
+    ("claude", "Claude Code", true),
+    ("gemini", "agy", true),
+    ("doubao", "arkcli", false),
+    ("muse", "Muse Code", false),
 ];
 
 /// 預覽中一個官方程式的情況。
@@ -320,7 +324,15 @@ fn shots() -> Vec<AccountShot> {
         ..shot(TIME, "time_failed", time_failed)
     });
     out.push(shot(FOCUS, "focus_failed", focus_failed));
-    for (name, text) in [("ai_p_find", ""), ("ai_p_find_typed", "open")] {
+    out.extend(key_shots().into_iter().map(|(name, accounts)| AccountShot {
+        accounts,
+        ..shot(AI, name, view("", &[]))
+    }));
+    for (name, text) in [
+        ("ai_p_find", ""),
+        ("ai_p_find_typed", "open"),
+        ("ai_k_find_typed", "月之"),
+    ] {
         let mut find = shot(AI, name, ai_some.clone());
         find.accounts.find = Some(text.to_string());
         out.push(find);
@@ -378,6 +390,73 @@ fn shots() -> Vec<AccountShot> {
         out.push(s);
     }
     out
+}
+
+/// 以 API 金鑰連結的服務：貼上金鑰的工作表、加入後的清單、更換與移除。
+fn key_shots() -> Vec<(&'static str, ManagerPreviewAccounts)> {
+    use ManagerAccountState::{Linked, NeedsSignIn};
+    let some = || view(AI, &[("codex", Linked)]);
+    let with = |view: ManagerAccountsView| ManagerPreviewAccounts {
+        view,
+        ..ManagerPreviewAccounts::default()
+    };
+    let sheet = |view, service: &str, typed, state| ManagerPreviewAccounts {
+        key: Some(ManagerPreviewKey {
+            service: service.to_string(),
+            typed,
+            state,
+        }),
+        ..with(view)
+    };
+    let refused = "DeepSeek 不接受這個金鑰。請確認複製完整，而且沒有停用。";
+    let mut added = view(
+        AI,
+        &[
+            ("codex", Linked),
+            ("zai", Linked),
+            ("deepseek", Linked),
+            ("ollama", Linked),
+        ],
+    );
+    for (service, text) in [
+        ("zai", "已儲存金鑰・5 小時剩 82%，每週剩 58%"),
+        ("deepseek", "已儲存金鑰・餘額 ¥110.00"),
+        ("ollama", "已儲存金鑰・餘額 $12.30"),
+    ] {
+        set_detail(&mut added, service, text, false);
+    }
+    let menu = ManagerPreviewAccounts {
+        menu: Some("deepseek".to_string()),
+        ..with(added.clone())
+    };
+    let remove = ManagerPreviewAccounts {
+        confirm: Some("deepseek".to_string()),
+        ..with(added.clone())
+    };
+    let stopped = view(AI, &[("codex", Linked), ("deepseek", NeedsSignIn)]);
+    vec![
+        ("ai_k_empty", sheet(some(), "deepseek", 0, None)),
+        ("ai_k_pasted", sheet(some(), "deepseek", 35, None)),
+        (
+            "ai_k_checking",
+            sheet(some(), "deepseek", 35, Some(ManagerKeyState::Checking)),
+        ),
+        (
+            "ai_k_refused",
+            sheet(
+                some(),
+                "deepseek",
+                35,
+                Some(ManagerKeyState::Refused(refused.to_string())),
+            ),
+        ),
+        ("ai_k_scoped", sheet(some(), "elevenlabs", 0, None)),
+        ("ai_k_added", with(added.clone())),
+        ("ai_k_menu", menu),
+        ("ai_k_replace", sheet(added, "deepseek", 0, None)),
+        ("ai_k_remove", remove),
+        ("ai_k_stopped", with(stopped)),
+    ]
 }
 
 fn notice(package: &str, service: &str, text: &str) -> ManagerAccountNotice {

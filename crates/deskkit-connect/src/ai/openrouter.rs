@@ -5,11 +5,14 @@ use serde_json::{Value, json};
 use super::{Call, Fault, Link, Service, unreadable};
 use crate::ai_login::{
     OPENROUTER_CREDITS_PATH, OPENROUTER_HOST, OPENROUTER_KEY_PATH, OPENROUTER_KEYS_URL,
-    OpenRouterCredential, UsageSnapshot, parse_openrouter_credits, parse_openrouter_key,
-    split_https_url,
+    OPENROUTER_NO_CREDITS, OpenRouterCredential, UsageSnapshot, parse_openrouter_credits,
+    parse_openrouter_key, split_https_url,
 };
 
 pub(in crate::ai_login) const HOSTS: &[&str] = &[OPENROUTER_HOST];
+
+/// 只讀得到這把金鑰自己的預算時顯示的名稱。
+const KEY_BUDGET: &str = "金鑰預算";
 
 pub(in crate::ai_login) struct OpenRouter;
 
@@ -52,7 +55,19 @@ impl Service for OpenRouter {
             Ok(body) => parse_openrouter_credits(&body),
             // 服務要求等待：不再送第二個請求
             Err(fault @ Fault::Later { wait: Some(_), .. }) => return Err(fault),
-            Err(_) => parse_openrouter_key(&get(OPENROUTER_KEY_PATH)?),
+            // 官方說明：不是管理用的金鑰讀取帳戶點數會收到 403
+            Err(denied) => {
+                let own = parse_openrouter_key(&get(OPENROUTER_KEY_PATH)?);
+                // 卡片上寫明這是金鑰自己的預算，不是帳戶點數
+                return own.map(|usage| usage.with_plan(KEY_BUDGET)).ok_or_else(|| {
+                    if denied == Fault::Refused {
+                        // 讀得到，但這把金鑰沒有設定上限：說明原因，不當成格式錯誤
+                        Fault::Failed(OPENROUTER_NO_CREDITS.to_string())
+                    } else {
+                        unreadable()
+                    }
+                });
+            }
         }
         .ok_or_else(unreadable)
     }

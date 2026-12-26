@@ -140,6 +140,12 @@ fn start(
         .stdout(Stdio::piped())
         // 錯誤訊息用不到，也不保留
         .stderr(Stdio::null())
+        // 官方文件列出的開關：查詢用量時不檢查更新，也不開始登入（其他程式不認得，沒有影響）
+        .envs([
+            ("ARKCLI_NO_UPDATE_NOTIFIER", "1"),
+            ("MUSE_NO_AUTO_UPDATE", "1"),
+            ("MUSE_LOGIN", "0"),
+        ])
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .spawn()
         .map_err(|_| RunFault::CannotStart)?;

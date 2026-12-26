@@ -388,7 +388,11 @@ impl InlineTextField {
             let len = usize::try_from(GetWindowTextLengthW(self.hwnd)).unwrap_or(0);
             let mut buf = vec![0u16; len + 1];
             let copied = usize::try_from(GetWindowTextW(self.hwnd, &mut buf)).unwrap_or(0);
-            String::from_utf16_lossy(buf.get(..copied).unwrap_or_default())
+            let text = String::from_utf16_lossy(buf.get(..copied).unwrap_or_default());
+            // 內容可能是金鑰或密碼：不在用過的緩衝區留下副本
+            buf.fill(0);
+            std::hint::black_box(&buf);
+            text
         }
     }
 
