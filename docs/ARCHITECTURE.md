@@ -15,7 +15,7 @@ flowchart TD
     WIT["wit/widget.wit (0.6，唯一契約真相)"]
     COMMON["deskkit-common\n(#![forbid(unsafe_code)])\nDIP 網格 / RingBuffer / FlatUiNode\n強型別 Manifest / PackageRegistry"]
     SDK["deskkit-sdk\n(#![forbid(unsafe_code)])\nWidget trait + export_widget!"]
-    WIDGETS["widgets/* (15 個官方套件)\n編譯為 wasm32-wasip2 -> .cwasm AOT"]
+    WIDGETS["widgets/* (16 個官方套件)\n編譯為 wasm32-wasip2 -> .cwasm AOT"]
 
     DESKTOP["deskkit-desktop\nWin32 宿主 / Shell COM IFolderView\nUIA Provider / 系統事件自癒\nEDID 拓撲 / 佈局持久化 / Minidump"]
     RENDER["deskkit-render\nDirect2D / DirectWrite / DComp\nIDCompositionSurface / Taffy\n自模糊桌布快取 / 彈簧微動畫"]

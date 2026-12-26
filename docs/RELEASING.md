@@ -67,7 +67,7 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 1. 檢查標籤與 `Cargo.toml` 版本一致。
 2. `cargo test --workspace`。
 3. `scripts/package-release.ps1`：
-   - `build-widgets-aot.ps1` 建置全部官方小工具套件（目前 10 個），並清掉 `target\packages` 裡已不再發行的官方套件；
+   - `build-widgets-aot.ps1` 建置全部官方小工具套件（目前 16 個），並清掉 `target\packages` 裡已不再發行的官方套件；
    - 只打包 `widgets/` 裡還有的官方小工具，缺少任何一個就中止；`target\packages` 裡的其他套件不會進入發行包；
    - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
      以及 `wgt`；
@@ -158,7 +158,7 @@ Hugging Face 與 Poe 的識別碼（AI 用量）由 `crates/deskkit-common/src/a
 - 使用者以前在設定裡填過的值優先於內建值，已連結的帳號會繼續更新。
 - 由 GitHub Actions 發佈時，把值存成 repository secrets（ID 也可以存成 variables；密鑰只能用 secrets），`release.yml` 的打包步驟
   會傳給編譯器。沒有設定時傳入空字串，程式視同沒有提供。帶著真實用戶端 ID 的發佈流程尚未實測。
-- `release.yml` 也會傳入 `DESKKIT_HF_CLIENT_ID` 與 `DESKKIT_POE_CLIENT_ID`，留給之後的 AI 服務使用；目前的程式還沒有讀取這兩個值。
+- `release.yml` 也會傳入 `DESKKIT_HF_CLIENT_ID` 與 `DESKKIT_POE_CLIENT_ID`，供 AI 使用量的 Hugging Face 與 Poe 登入使用。
 - 這些值會編進執行檔，任何人都能從執行檔取出；桌面程式的用戶端密鑰不能當成真正的秘密，濫用時請在主控台重新核發。
 
 ## 安裝腳本做了什麼
