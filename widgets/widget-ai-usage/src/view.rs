@@ -844,6 +844,28 @@ const fn stale_note(refused: bool) -> &'static str {
 
 /// 沒有上限的餘額的名稱。
 const BALANCE_LABEL: &str = "餘額";
+/// 還有另一種幣別的餘額，但這裡只放得下一項。
+const BALANCE_LABEL_MORE: &str = "餘額 · 另有 1 項";
+/// 同上，窄的卡片。
+const BALANCE_LABEL_MORE_SHORT: &str = "餘額 +1";
+
+/// 餘額的名稱：朗讀時接在金額後面的內容；其他文字為 `None`。
+fn balance_suffix(label: &str) -> Option<&'static str> {
+    match label {
+        BALANCE_LABEL => Some(""),
+        BALANCE_LABEL_MORE | BALANCE_LABEL_MORE_SHORT => Some("，另有 1 項"),
+        _ => None,
+    }
+}
+
+/// 沒有列出其他幣別的地方，餘額的名稱。
+fn balance_label(usage: &ProviderUsage, short: bool) -> &'static str {
+    match (usage.has_other_balance(), short) {
+        (false, _) => BALANCE_LABEL,
+        (true, false) => BALANCE_LABEL_MORE,
+        (true, true) => BALANCE_LABEL_MORE_SHORT,
+    }
+}
 /// 沒有啟用任何服務時的標題。
 const OVERVIEW_TITLE: &str = "AI 使用量";
 
@@ -1118,12 +1140,12 @@ impl<'a> View<'a> {
     }
 
     /// 沒有上限的餘額：名稱與數量，沒有進度條也沒有百分比。
-    fn balance(section: &Section<'_>, scale: Scale) -> Option<UiNode> {
+    fn balance(section: &Section<'_>, scale: Scale, short: bool) -> Option<UiNode> {
         let amount = section.usage.balance?.text();
         Some(hstack(
             1.0,
             vec![
-                note(BALANCE_LABEL, scale.label),
+                note(balance_label(section.usage, short), scale.label),
                 UiNode::Spacer,
                 text(amount, scale.value, 700, SemanticColor::Primary, false),
             ],
@@ -1185,7 +1207,7 @@ impl<'a> View<'a> {
             if spacing == Spacing::Spread {
                 children.push(UiNode::Spacer);
             }
-            children.extend(Self::balance(&block.section, scale));
+            children.extend(Self::balance(&block.section, scale, false));
         }
         // 每個彈性間隔都多一段間距：減半後總高度與沒有間隔時相同
         match spacing {
@@ -1528,7 +1550,7 @@ impl<'a> View<'a> {
             vec![service_icon(provider, 16.0), name, UiNode::Spacer],
         );
         if section.balance_row() {
-            let amount = Self::balance(section, scale).map(|b| b.with_flex_share(1.0));
+            let amount = Self::balance(section, scale, false).map(|b| b.with_flex_share(1.0));
             let mut children = vec![title.with_width(COMPACT_NAME_WIDTH)];
             children.extend(amount);
             return hstack(CARD_GAP_COMPACT_DIP, children);
@@ -1650,7 +1672,7 @@ impl<'a> View<'a> {
                 match balance {
                     // 只有餘額：與單一額度相同的大字
                     Some(amount) if usage.quotas.is_empty() => children.extend([
-                        note(BALANCE_LABEL, Scale::NORMAL.label),
+                        note(balance_label(usage, false), Scale::NORMAL.label),
                         text(amount, 24.0, 700, SemanticColor::Primary, true),
                         UiNode::Spacer,
                     ]),
@@ -1851,7 +1873,7 @@ pub fn describe(flat: &mut [FlatUiNode]) {
                 spoken.push((i, Some(name)));
             }
             // 「餘額」與數量合成一句
-            FlatNodeKind::Text { content, .. } if content == BALANCE_LABEL => {
+            FlatNodeKind::Text { content, .. } if balance_suffix(content).is_some() => {
                 let amount = flat.iter().enumerate().skip(i + 1).find_map(|(j, n)| {
                     let FlatNodeKind::Text { content, .. } = &n.kind else {
                         return None;
@@ -1860,7 +1882,8 @@ pub fn describe(flat: &mut [FlatUiNode]) {
                 });
                 if let Some((j, amount)) = amount {
                     spoken.push((i, None));
-                    let line = format!("{service} {BALANCE_LABEL} {amount}");
+                    let more = balance_suffix(content).unwrap_or_default();
+                    let line = format!("{service} {BALANCE_LABEL} {amount}{more}");
                     spoken.push((j, Some(line.trim().to_string())));
                 }
             }

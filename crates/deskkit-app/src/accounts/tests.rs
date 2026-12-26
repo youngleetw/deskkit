@@ -461,3 +461,84 @@ fn only_a_click_counts_as_an_update_now() {
     assert_eq!(sync_path(AI), Some(("ai/fetch?now", true)));
     assert_eq!(sync_path(TIME), Some(("calendar/sync", false)));
 }
+
+/// 卡片在輸入金鑰的途中被移除：說明原因，不會停在「正在檢查」。
+#[test]
+fn a_key_for_a_card_that_is_gone_is_refused() {
+    let _turn = LINK_STATE.lock();
+    let dir = temp("key-gone");
+    let configs = dir.join("configs");
+    let registry = official_registry(&dir);
+    let (tx, _rx) = mpsc::channel();
+    let env = AccountEnv {
+        widgets: &[],
+        registry: &registry,
+        configs_dir: &configs,
+        tx: &tx,
+    };
+    let mut desk = AccountDesk::default();
+    let before = link::key_check().map_or(0, |c| c.id);
+    let mut add = command(AI, Some("deepseek"), ManagerAccountAction::AddKey);
+    add.secret = Some(deskkit_common::SecretText::new("sk-KEYSECRET".to_string()));
+    desk.command(&add, &env);
+    let (_, view) = desk.query(0, &env).expect("view");
+    let check = view.key_check.expect("answer");
+    assert!(check.id > before && check.service == "deepseek");
+    assert!(matches!(check.state, ManagerKeyState::Refused(text) if !text.contains("KEYSECRET")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 情境與匯出的版面檔都不含金鑰：它只在憑證資料夾裡；就算有人把它寫進設定檔，也不會被帶走。
+#[test]
+fn scenes_and_exported_layouts_never_contain_a_key() {
+    use crate::scenes::{CaptureEnv, capture_desktop};
+    use deskkit_desktop::layout_bundle::{self, BundleAppearance};
+    const KEY: &str = "sk-KEYSECRET0123456789";
+    let dir = temp("key-export");
+    let configs = dir.join("configs");
+    let package = dir.join("bundled").join(AI);
+    std::fs::create_dir_all(&package).expect("dir");
+    let widget = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets/widget-ai-usage");
+    let manifest = package.join("manifest.toml");
+    std::fs::copy(widget.join("manifest.toml"), manifest).expect("manifest");
+    std::fs::write(package.join("widget.cwasm"), "cwasm").expect("cwasm");
+    let registry = PackageRegistry::discover(&[(dir.join("bundled"), PackageSource::Bundled)]);
+    assert!(registry.get(AI).is_some());
+    std::fs::create_dir_all(dir.join("secrets")).expect("dir");
+    std::fs::write(dir.join("secrets/ai-deepseek.bin"), KEY).expect("secret");
+    // 不該出現的內容：每一種寫法都放進設定檔
+    let values = [
+        ("show_deepseek", "false"),
+        ("api_key", KEY),
+        ("deepseek_key", KEY),
+    ];
+    let values = values.map(|(k, v)| (k.to_string(), v.to_string())).into();
+    deskkit_common::widget_config::save_widget_config(&configs, AI, &values).expect("config");
+    let persisted = deskkit_desktop::PersistedLayout {
+        enabled_widgets: vec![AI.to_string()],
+        ..deskkit_desktop::PersistedLayout::default()
+    };
+    let env = CaptureEnv {
+        persisted: &persisted,
+        monitor_fp: "one",
+        monitors: &[],
+        widgets: &[],
+        registry: &registry,
+        configs_dir: &configs,
+    };
+    let scene = capture_desktop(&env, None);
+    // 一般的設定有帶走，所以確實讀過設定檔
+    let kept = scene.instances[0].config.get("show_deepseek");
+    assert_eq!(kept.map(String::as_str), Some("false"));
+    let saved = serde_json::to_string(&scene).expect("scene");
+    let look = BundleAppearance::from_layout(&persisted);
+    let bundle = layout_bundle::build_bundle("x", "1.0.0", scene, look);
+    let exported = serde_json::to_string(&bundle).expect("bundle");
+    for text in [saved, exported] {
+        assert!(
+            !text.contains("KEYSECRET") && !text.contains("secrets"),
+            "{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

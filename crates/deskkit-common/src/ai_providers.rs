@@ -79,7 +79,7 @@ const fn service(
 }
 
 /// 全部服務，依卡面上的固定順序。
-pub const AI_PROVIDERS: [AiProvider; 47] = {
+pub const AI_PROVIDERS: [AiProvider; 46] = {
     use AiQuotaKind::{Balance, Credits, Windows};
     [
         AiProvider {
@@ -371,15 +371,6 @@ pub const AI_PROVIDERS: [AiProvider; 47] = {
             true,
         ),
         service("fal", "fal", "fal", "fal", Hue::Violet, Balance, true),
-        service(
-            "deepinfra",
-            "DeepInfra",
-            "DeepInfra",
-            "deepinfra",
-            Hue::Indigo,
-            Balance,
-            true,
-        ),
         service(
             "linkup",
             "Linkup",

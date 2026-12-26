@@ -809,6 +809,31 @@ fn a_single_balance_fills_the_wide_card_with_reported_facts() {
     assert_eq!(shown(&alone, "deepseek"), Shown::NoData);
 }
 
+/// 兩種幣別都有餘額：放得下時各寫一項，放不下時寫明還有一項；每種尺寸都不會只看到一種。
+#[test]
+fn a_second_currency_is_shown_or_counted() {
+    const TWO: &str = "deepseek;ok;;,balance,,,1234.56,cny;美元餘額,part,,,5.00,usd";
+    let alone = widget(&format!("ai_live_state = v2|ok|5|{TWO}"));
+    let several = widget(&format!(
+        "active_provider = deepseek\nai_live_state = v2|ok|5|{TWO}|poe;ok;;,balance,,,1250,points|kilo;ok;;,balance,,,3,usd"
+    ));
+    for size in CARDS {
+        for w in [&alone, &several] {
+            let flat = flat_for(w, size);
+            let told = texts(&flat)
+                .iter()
+                .any(|t| t.contains("$5.00") || t.contains("另有 1 項") || t.contains("餘額 +1"));
+            assert!(told, "{size:?}: {:?}", texts(&flat));
+        }
+    }
+    assert!(has_text(&flat_for(&alone, WidgetSize::Medium4x2), "$5.00"));
+    let flat = flat_for(&alone, WidgetSize::Small2x2);
+    let spoken = |n: &FlatUiNode| {
+        n.accessible_label.as_deref() == Some("DeepSeek 餘額 ¥1,234.56，另有 1 項")
+    };
+    assert!(flat.iter().any(spoken));
+}
+
 /// 沒有上限的餘額只寫數量：沒有進度條與百分比；與其他額度並存時也看得到或計入收起的項數。
 #[test]
 fn balances_have_no_bar_and_no_percentage() {

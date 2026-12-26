@@ -15,7 +15,7 @@
 
 - **檔案**：`crates/deskkit-render/src/icons_brands.rs`（由下列 SVG 轉成路徑，2026-12-26 下載；只改了大小與位置，另有註明的除外）
 - **用途**：在 AI 使用量小工具與設定頁指出是哪一個服務。標誌與商標屬於各服務，它們沒有認可或贊助 DeskKit
-- **`@lobehub/icons-static-svg` 1.107.0**，Copyright (c) 2023 LobeHub，MIT 授權，<https://github.com/lobehub/lobe-icons>：DeepSeek、Moonshot AI、Z.ai、智譜、Ollama、ElevenLabs、豆包、StepFun、SiliconFlow、Venice、Manus、Tavily、fal、DeepInfra、Meshy、Tripo。StepFun 的漸層改為左右方向；DeepInfra 只用它兩種顏色中在背景上看得清楚的一種
+- **`@lobehub/icons-static-svg` 1.107.0**，Copyright (c) 2023 LobeHub，MIT 授權，<https://github.com/lobehub/lobe-icons>：DeepSeek、Moonshot AI、Z.ai、智譜、Ollama、ElevenLabs、豆包、StepFun、SiliconFlow、Venice、Manus、Tavily、fal、Meshy、Tripo。StepFun 的漸層改為左右方向；SiliconFlow、智譜與豆包的藍（紫）色在深色主題稍微調亮
 - **Simple Icons 16.41.0**，CC0 1.0，<https://simpleicons.org>：小米（用於小米 MiMo）
 - **CodexBar**，Copyright (c) 2026 Peter Steinberger，MIT 授權，<https://github.com/steipete/CodexBar>；它的 `docs/provider-brand-icons.md` 記載取自各服務的官方網站：Parallel（<https://parallel.ai/>）、Soniox（<https://soniox.com/>）、TrustedRouter（<https://trustedrouter.com/>）、Morse（<https://trymorse.ai/>）。一律用文字色繪製
 - **Factory**：<https://factory.ai/favicon.svg>，去掉黑色底，用文字色繪製

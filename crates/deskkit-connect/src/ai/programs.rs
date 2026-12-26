@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use super::reports::{self, Report};
+use crate::drives::on_fixed_drive;
 use crate::{local_program, user_path};
 
 /// 程式是怎麼裝的；診斷資料只寫種類，不寫路徑。
@@ -131,7 +132,8 @@ static PROGRAMS: [Program; 5] = [
             r"@openai\codex\vendor\x86_64-pc-windows-msvc\codex\codex.exe",
             r"@openai\codex\vendor\aarch64-pc-windows-msvc\codex\codex.exe",
         ],
-        min_version: None,
+        // 之前的版本沒有 `account/read` 與 `account/rateLimits/read`；更早的沒有 `app-server`，會把它當成問題
+        min_version: Some([0, 48, 0]),
         reading: Reading::Talk {
             args: &["-s", "read-only", "-a", "never", "app-server"],
         },
@@ -152,7 +154,9 @@ static PROGRAMS: [Program; 5] = [
             r"@anthropic-ai\claude-code-win32-x64\claude.exe",
             r"@anthropic-ai\claude-code-win32-arm64\claude.exe",
         ],
-        min_version: None,
+        // `auth status` 從 2.1.41 開始；更早的版本會把它當成要送給模型的問題。
+        // `/usage` 從 2.1.118 開始包含原本的 `/cost` 與 `/stats`（官方更新紀錄）
+        min_version: Some([2, 1, 118]),
         reading: Reading::Commands {
             status: &["auth", "status"],
             usage: &[
@@ -197,6 +201,7 @@ static PROGRAMS: [Program; 5] = [
             r"@volcengine\ark-cli\bin\arkcli-windows-amd64.exe",
             r"@volcengine\ark-cli\bin\arkcli-windows-arm64.exe",
         ],
+        // 對話要明確寫 `+chat`：不認得的指令只會出錯，不會送給模型
         min_version: None,
         reading: Reading::Commands {
             status: &[],
@@ -237,6 +242,8 @@ pub(super) struct Surroundings<'a> {
     pub(super) var: &'a dyn Fn(&str) -> Option<PathBuf>,
     /// `PATH` 的資料夾
     pub(super) path: Vec<PathBuf>,
+    /// 可以去看的位置；其他位置（離線的網路磁碟機）連檔案在不在都不問
+    pub(super) reachable: fn(&Path) -> bool,
 }
 
 impl Surroundings<'_> {
@@ -245,6 +252,7 @@ impl Surroundings<'_> {
         Surroundings {
             var: &|name| std::env::var_os(name).map(PathBuf::from),
             path: user_path::folders(),
+            reachable: on_fixed_drive,
         }
     }
 }
@@ -260,6 +268,7 @@ impl Program {
             let folder = (around.var)(p.base).map(|base| base.join(p.folder));
             let files = match folder {
                 None => Vec::new(),
+                Some(folder) if !(around.reachable)(&folder) => Vec::new(),
                 Some(folder) if p.versions => newest_first(&folder, self.exe),
                 Some(folder) => vec![folder.join(self.exe)],
             };
@@ -279,6 +288,7 @@ impl Program {
             .chain(known)
             .chain(npm)
             .chain(on_path)
+            .filter(|(file, _)| (around.reachable)(file))
             .find(|(file, _)| local_program::runnable(file))
     }
 
@@ -289,7 +299,8 @@ impl Program {
         }
         let under = |base: &str, rest: &str| (around.var)(base).map(|dir| dir.join(rest));
         let shim = Path::new(self.exe).with_extension("cmd");
-        let beside = around.path.iter().filter(|dir| dir.join(&shim).is_file());
+        let local = around.path.iter().filter(|dir| (around.reachable)(dir));
+        let beside = local.filter(|dir| dir.join(&shim).is_file());
         [
             under("APPDATA", r"npm\node_modules"),
             under("LOCALAPPDATA", r"pnpm\global\5\node_modules"),

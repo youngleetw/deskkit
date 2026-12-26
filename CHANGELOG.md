@@ -9,13 +9,14 @@
 ### 新增
 
 - **AI 使用量支援更多服務**：設定頁的「加入其他服務」可以搜尋，依加入的方式分成三段。
-  - **貼上 API 金鑰（31 個）**：DeepSeek、Moonshot AI（國際與中國）、Z.ai、智譜 GLM、Ollama Cloud、ElevenLabs、小米 MiMo（兩區）、StepFun、Vercel AI Gateway、SiliconFlow、Factory Droid、Manus、Venice、Tavily、Synthetic、fal、DeepInfra、Linkup、Meshy、Tripo、Soniox、TrustedRouter、DevPass、Neuralwatt、Charm Hyper、ai&、Sofya、Morse、xKiro。
+  - **貼上 API 金鑰（30 個）**：DeepSeek、Moonshot AI（國際與中國）、Z.ai、智譜 GLM、Ollama Cloud、ElevenLabs、小米 MiMo（兩區）、StepFun、Vercel AI Gateway、SiliconFlow、Factory Droid、Manus、Venice、Tavily、Synthetic、fal、Linkup、Meshy、Tripo、Soniox、TrustedRouter、DevPass、Neuralwatt、Charm Hyper、ai&、Sofya、Morse、xKiro。
     「加入」時用同一個唯讀的用量查詢檢查金鑰，通過才加密保存在這台電腦；之後不再顯示，只能更換或移除，移除服務、「移除時一併刪除資料」與完整解除安裝都會刪掉。金鑰不會出現在設定、匯出、記錄、診斷資料與小工具裡，只送到該服務自己的主機。服務拒絕金鑰後就不再連線，直到更換為止。
     許多服務只有一般的 API 金鑰，同一把也能用來花錢；加入的畫面會寫明。
   - **瀏覽器登入**：Parallel（只要求讀取餘額）。
   - **官方程式**：豆包（火山方舟）的 `arkcli` 與 Muse Code。Muse Code 的官方文件只寫了 `muse usage`，`--json` 的欄位參考自 CodexBar。
   - **以上每一個服務都是依官方文件製作，還沒有用真實帳號驗證過**，加入的畫面寫有「依官方文件製作，尚未實測」。
-  - 餘額可以是美元、人民幣或點數；DeepSeek 與 Moonshot 另外列出儲值與贈送（抵用金）。同一張卡片上的服務顏色不重複。
+  - 餘額可以是美元、人民幣或點數；DeepSeek 與 Moonshot 另外列出儲值與贈送（抵用金）。DeepSeek 同時有人民幣與美元餘額時各列一項，不相加也不換算。同一張卡片上的服務顏色不重複。
+  - 從官方程式讀取時，Claude Code 需要 2.1.118 以上、Codex 需要 0.48.0 以上：更早的版本可能把查詢當成要送給模型的問題，所以不執行，並請你先更新。只在本機硬碟上尋找官方程式，離線的網路磁碟機不會讓桌面停住。
   - 多數服務使用自己的標誌（來源見 `docs/THIRD_PARTY_ASSETS.md`）；品牌規範不允許或找不到來源的用字母。
 - **OpenRouter 讀不到帳戶點數時改看金鑰自己的預算**：一般金鑰查詢帳戶點數會收到 403，這時顯示這把金鑰的上限並標示「金鑰預算」；金鑰沒有上限時說明原因。（以本機替身驗證）
 - **時間、日期與天空的新風格**：在小工具的設定用圖片選擇，七種尺寸都支援；原有的預設與已儲存的設定不變。

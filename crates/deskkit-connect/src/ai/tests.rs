@@ -17,7 +17,7 @@ use crate::ai_login::{
 };
 
 #[path = "keys_tests.rs"]
-mod keys_tests;
+pub(super) mod keys_tests;
 
 const NOW: i64 = 1_797_000_000;
 /// 測試用的假權杖；任何訊息都不應出現它們。

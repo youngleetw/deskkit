@@ -1675,6 +1675,12 @@ pub(crate) fn key_check() -> Option<KeyCheck> {
     ai::key_check::current()
 }
 
+/// 沒有辦法檢查：直接說明原因。
+pub(crate) fn refuse_key(service: &'static str, text: &str) {
+    let id = ai::key_check::start(service);
+    ai::key_check::finish(id, KeyState::Refused(text.to_string()));
+}
+
 /// 放棄還在檢查的金鑰。
 pub(crate) fn cancel_key(service: &str) {
     ai::key_check::cancel(service);
@@ -1689,13 +1695,16 @@ pub(crate) fn add_key(
     ctx: &ActionContext<'_>,
     tx: &Sender<LiveUpdate>,
 ) {
+    let id = ai::key_check::start(service);
+    // 不論怎麼結束（包含執行緒沒有建立），畫面都不會停在「正在檢查」
+    let ending = ai::key_check::Ending::of(id);
     if ctx.widget_id != WIDGET_ID || !ai::takes_key(service) {
         return;
     }
-    let id = ai::key_check::start(service);
     let (widget_id, data_dir) = (ctx.instance_key.to_string(), ctx.data_dir.to_path_buf());
     let tx = tx.clone();
     spawn_job("ai-key", move || {
+        let _ending = ending;
         let Some(_guard) = ai::key_check::wait_turn(id, BusyGuard::acquire) else {
             return;
         };
@@ -1704,10 +1713,11 @@ pub(crate) fn add_key(
             ai::key_check::check(id, service, &secret, &data_dir)
         };
         drop(secret);
-        let Some(snapshot) = found else { return };
+        if !found {
+            return;
+        }
         tracing::info!(service, "已加入 API 金鑰");
-        record(&data_dir, service, &FetchOutcome::Ok(snapshot));
-        ai::key_check::finish(id, KeyState::Added);
+        crate::accounts::touch();
         publish(&tx, &widget_id, &data_dir, "ok");
     });
 }
@@ -2830,7 +2840,9 @@ pub(crate) fn uses_local_programs(data_dir: &Path) -> bool {
 }
 
 pub(crate) use ai::diagnostics::{keeps_failing, report as diagnostics_report};
-pub(crate) use ai::local::{Trouble as LocalFault, set_place as set_local_program};
+pub(crate) use ai::local::{
+    Trouble as LocalFault, search as find_local_programs, set_place as set_local_program,
+};
 
 /// 在終端機執行官方程式自己的登入；回傳是否已開啟。
 pub(crate) fn open_local_sign_in(provider: &str, data_dir: &Path) -> bool {
@@ -2846,6 +2858,17 @@ pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
         return None;
     }
     let mut quotas = cached_quotas(cache, provider);
+    // 另一種幣別的餘額：和總額並列
+    let main = quotas.iter().find_map(|q| match q.window {
+        Window::Balance { unit, .. } => Some(unit),
+        _ => None,
+    });
+    let other = quotas.iter().find_map(|q| match q.window {
+        Window::Part { hundredths, unit } if main.is_some_and(|m| m != unit) => {
+            Some(format!("{} {}", q.group, amount_text(hundredths, unit)))
+        }
+        _ => None,
+    });
     let group = quotas.first()?.group.clone();
     quotas.retain(|q| q.group == group);
     let name = |window: Window| {
@@ -2871,6 +2894,7 @@ pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
             ))
         })
         .take(2)
+        .chain(other)
         .collect();
     let space = if group.is_empty() { "" } else { " " };
     (!parts.is_empty()).then(|| format!("{group}{space}{}", parts.join("，")))
@@ -2914,7 +2938,7 @@ pub(crate) fn local_source(provider: &str, data_dir: &Path) -> Option<LocalSourc
     let program = ai::local::program(provider)?;
     Some(LocalSource {
         name: program.name,
-        found: ai::local::locate(program, data_dir).is_some(),
+        found: ai::local::last_found(program, data_dir).is_some(),
         enabled: ai::local::enabled(provider, data_dir),
     })
 }

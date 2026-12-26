@@ -27,7 +27,7 @@ use super::{ActiveWidget, load_widget_config_dpapi};
 
 /// 多久看一次用量快取檔有沒有改變（卡片自己的定時更新）。
 const CACHE_CHECK_GAP: Duration = Duration::from_secs(1);
-/// 多久看一次官方程式裝好了沒（只查看磁碟，不執行）。
+/// 多久看一次官方程式裝好了沒（只查看磁碟，不執行；在背景執行緒）。
 const PROGRAM_CHECK_GAP: Duration = Duration::from_secs(30);
 /// 「立即更新」最多顯示多久的「連線中」。
 const SYNC_TIMEOUT: Duration = Duration::from_secs(45);
@@ -453,8 +453,11 @@ impl AccountDesk {
             .is_none_or(|at| now.saturating_duration_since(at) >= PROGRAM_CHECK_GAP)
         {
             self.local_checked = Some(now);
+            // 在背景執行緒尋找；結果不同時連結層的版本號會改變
+            link::find_local_programs(data_dir);
+        }
+        if stale {
             let local = local_sources(data_dir);
-            stale |= local != self.local;
             self.local = local;
         }
         let instances: Vec<String> = env.widgets.iter().map(|w| w.id().to_string()).collect();
@@ -670,6 +673,12 @@ impl AccountDesk {
             }
             (ManagerAccountAction::AddKey, Some(account)) => {
                 let instance = env.instance(&command.package, &command.instance_key);
+                if instance.is_none() || command.secret.is_none() {
+                    link::refuse_key(
+                        account,
+                        "沒有開始檢查：這個小工具已經移除，請關閉後再試一次。",
+                    );
+                }
                 if let (Some(secret), Some(instance)) = (command.secret.clone(), instance) {
                     update_quiet("ai/");
                     instance.with_context(data_dir, |ctx| {

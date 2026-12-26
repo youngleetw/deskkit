@@ -221,7 +221,7 @@ pub(crate) fn report(data_dir: &Path) -> String {
         };
         let _ = writeln!(out, "來源：{source}");
         if let Some(program) = program {
-            let found = local::locate(program, data_dir);
+            let found = local::last_found(program, data_dir);
             let found = found.map_or("找不到", |(_, install)| install.text());
             let _ = writeln!(out, "{}：{found}", program.name);
             if let Some(run) = &entry.program {

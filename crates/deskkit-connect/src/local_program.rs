@@ -10,12 +10,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, Prefix};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::drives::on_fixed_drive;
 use crate::job_object::JobObject;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -92,11 +93,7 @@ pub(crate) struct Finished {
 
 /// 可以執行的檔案：本機磁碟上的絕對路徑，內容是 Windows 執行檔。
 pub(crate) fn runnable(path: &Path) -> bool {
-    let local = matches!(
-        path.components().next(),
-        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))
-    );
-    if !(local && path.is_absolute() && path.is_file()) {
+    if !(on_fixed_drive(path) && path.is_file()) {
         return false;
     }
     let mut head = [0_u8; 2];
@@ -112,7 +109,10 @@ pub(crate) fn open_terminal(exe: &Path, args: &[&str]) -> Result<(), RunFault> {
     }
     let mut command = Command::new(exe);
     // 從使用者自己的資料夾開始，和自己打開終端機一樣
-    if let Some(home) = std::env::var_os("USERPROFILE").filter(|dir| Path::new(dir).is_dir()) {
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|dir| {
+        let dir = Path::new(dir);
+        on_fixed_drive(dir) && dir.is_dir()
+    }) {
         command.current_dir(home);
     }
     command

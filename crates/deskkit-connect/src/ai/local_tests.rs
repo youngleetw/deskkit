@@ -139,16 +139,22 @@ fn sign_in_is_checked_before_asking_for_usage() {
 #[test]
 fn claude_code_is_asked_after_its_sign_in() {
     let exe = fake_exe("claude");
-    // 沒有最低版本：看不懂版本也繼續
-    let version: Turn = ("--version", Ok((true, "dev")));
+    // 太舊或看不懂版本：不執行別的指令，它可能會被當成要送給模型的問題
+    let odd: Turn = ("--version", Ok((true, "dev")));
+    let result = play("claude", &exe, &[odd]);
+    assert_eq!(result, (Err(Trouble::Unreadable), 0));
+    let old: Turn = ("--version", Ok((true, "2.1.40 (Claude Code)")));
+    let result = play("claude", &exe, &[old]);
+    assert_eq!(result, (Err(Trouble::TooOld), 0));
+    std::fs::write(&exe, "MZ newer").expect("exe");
+    let version: Turn = ("--version", Ok((true, "2.1.358 (Claude Code)")));
     let signed: Turn = ("auth status", Ok((true, "SECRET")));
     let ask = "-p /usage --output-format stream-json";
     let turns = [version, signed, (ask, Ok((true, CLAUDE)))];
     let (result, unused) = play("claude", &exe, &turns);
     assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(2), 0));
-    let version: Turn = ("--version", Ok((true, "2.1.358 (Claude Code)")));
     let out: Turn = ("auth status", Ok((false, "")));
-    let result = play("claude", &exe, &[version, out]);
+    let result = play("claude", &exe, &[out]);
     assert_eq!(result, (Err(Trouble::SignedOut), 0));
     // 有登入，但方案不提供數字
     let plan = r#"{"type":"result","result":"You are currently using your subscription to power your Claude Code usage"}"#;
@@ -379,6 +385,16 @@ fn forgetting_removes_only_our_own_files() {
     assert_eq!(set_place(&exe, &data), Ok("gemini"));
     let (found, install) = locate(program("gemini").unwrap(), &data).expect("found");
     assert_eq!((found, install), (exe.clone(), Install::Chosen));
+    // 介面只看背景尋找的結果，不自己查看磁碟
+    search_now(&data);
+    let shown = |data: &Path| last_found(program("gemini").unwrap(), data).map(|(p, _)| p);
+    assert_eq!(shown(&data), Some(exe.clone()));
+    assert_eq!(shown(&outside), None, "別的資料夾");
+    std::fs::rename(&exe, dir.join("moved.exe")).expect("rename");
+    assert_eq!(shown(&data), Some(exe.clone()));
+    assert!(search_now(&data));
+    assert_ne!(shown(&data), Some(exe.clone()));
+    std::fs::rename(dir.join("moved.exe"), &exe).expect("rename");
     assert!(set_place(&outside.join("keep.txt"), &data).is_err());
     forget(&data).expect("forget");
     assert!(!enabled("gemini", &data) && !data.join(WORK_DIR).exists());

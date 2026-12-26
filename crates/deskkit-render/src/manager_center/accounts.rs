@@ -644,6 +644,11 @@ const fn step_text(step: u8) -> &'static str {
     }
 }
 
+/// 標誌的顏色：和次要文字看起來相同，但不透明。彩色標誌只取透明度，才不會變暗。
+fn mark_ink(colors: &ManagerColors) -> ColorRgba {
+    crate::toast::over(colors.text_secondary, colors.card_bg_opaque())
+}
+
 fn service_icon(service: &AccountService) -> &'static str {
     service
         .icons
@@ -2466,7 +2471,7 @@ unsafe fn paint_row(
             page.stroke,
             model.icon,
             icon_rect,
-            colors.text_secondary,
+            mark_ink(colors),
             surface,
         );
         // 右側：「⋯」或「取消」
@@ -3283,7 +3288,7 @@ unsafe fn paint_find(
                     page.stroke,
                     service_icon(service),
                     icon,
-                    colors.text_secondary,
+                    mark_ink(colors),
                     surface,
                 );
                 draw_ui_text(

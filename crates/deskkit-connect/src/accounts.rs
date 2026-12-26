@@ -709,7 +709,8 @@ pub enum AiRequest {
     SignOut,
 }
 
-/// 這個帳號可以改用的官方程式；沒有時為 `None`。會查看磁碟，不要每次重繪都呼叫。
+/// 這個帳號可以改用的官方程式；沒有時為 `None`。
+/// 有沒有安裝以最近一次 [`find_local_programs`] 的結果為準，不查看其他磁碟。
 #[must_use]
 pub fn local_source(account: Account, data_dir: &Path) -> Option<LocalSource> {
     match account {
@@ -755,6 +756,18 @@ pub fn add_key(
     if let Account::Ai(id) = account {
         ai_login::add_key(id, secret, ctx, tx);
     }
+}
+
+/// 沒有辦法檢查金鑰（例如卡片已經移除）：在輸入金鑰的畫面說明原因。
+pub fn refuse_key(account: Account, text: &str) {
+    if let Account::Ai(id) = account {
+        ai_login::refuse_key(id, text);
+    }
+}
+
+/// 在背景重新尋找這台電腦上的官方程式；結果不同時版本號會改變（見 [`revision`]）。
+pub fn find_local_programs(data_dir: &Path) {
+    ai_login::find_local_programs(data_dir);
 }
 
 /// 放棄還在檢查的金鑰。

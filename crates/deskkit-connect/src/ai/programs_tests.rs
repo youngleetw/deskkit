@@ -32,6 +32,7 @@ impl Home {
         let around = Surroundings {
             var: &var,
             path: self.path.clone(),
+            reachable: |path| !path.to_string_lossy().contains("offline"),
         };
         program(service).expect("program").find(chosen, &around)
     }
@@ -121,6 +122,32 @@ fn a_shim_on_the_path_leads_to_the_native_program() {
     let plain = home.put(r"node\codex.exe", "MZ");
     let expected = Some((plain, Install::Path));
     assert_eq!(home.find("codex", None), expected);
+}
+
+/// 離線的網路磁碟機：指令檔、執行檔與選過的位置都不去看，也不會被採用。
+#[test]
+fn unreachable_places_are_skipped() {
+    let mut home = Home::new("far");
+    home.path = vec![home.dir.join("offline")];
+    home.put(
+        r"offline\node_modules\@anthropic-ai\claude-code\bin\claude.exe",
+        "MZ",
+    );
+    home.put(r"offline\claude.cmd", "@echo off");
+    let far = home.put(r"offline\codex.exe", "MZ");
+    assert_eq!(home.find("claude", None), None);
+    assert_eq!(home.find("codex", Some(&far)), None);
+    home.put(r"offline\bin\0a\codex.exe", "MZ");
+    assert_eq!(home.find("codex", None), None);
+}
+
+/// 會把不認得的指令當成問題的程式，一定有最低版本。
+#[test]
+fn programs_that_take_a_prompt_have_a_minimum_version() {
+    for (service, least) in [("codex", [0, 48, 0]), ("claude", [2, 1, 41])] {
+        let min = program(service).expect("program").min_version;
+        assert!(min.is_some_and(|min| min >= least), "{service}");
+    }
 }
 
 /// 使用者選的位置優先；檔案不見了就照一般的方式找。
