@@ -48,7 +48,7 @@ if (-not $LayoutAuditOnly) {
         if ($LASTEXITCODE -eq 0) { cargo test --workspace }
     }
 
-    Invoke-Checked "[4/5] 檢查 SDK 與全部 15 個官方小工具之 WASM 目標相容性..." {
+    Invoke-Checked "[4/5] 檢查 SDK 與全部 16 個官方小工具之 WASM 目標相容性..." {
         cargo check `
             -p deskkit-common `
             -p deskkit-sdk `
