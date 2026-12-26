@@ -137,7 +137,7 @@ mod update_ui;
 pub use accounts::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
-    ManagerLocalSource, ManagerPreviewAccounts, ManagerSignInWait,
+    ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts, ManagerSignInWait,
 };
 pub use colors::HighContrastPalette;
 pub use community::{
@@ -1653,6 +1653,11 @@ enum PendingModal {
     /// 清單設定：選擇檔案或資料夾填入「目標」
     PickListTarget {
         folder: bool,
+    },
+    /// 帳號清單：選擇官方程式的檔案
+    PickProgram {
+        w_idx: usize,
+        service: Option<String>,
     },
     /// 資料夾設定（`presentation = "folder"`）：選好後直接寫入
     PickConfigFolder {
@@ -5574,8 +5579,13 @@ impl WindowRuntime<'_, '_> {
                 let code = u32::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
                 if code == search_field::EN_CHANGE {
                     let latest = field.text();
+                    let mut finding = false;
                     if let Some(edit) = self.ui.inline_edit.as_mut() {
+                        finding = accounts::is_find_edit(edit) && edit.draft != latest;
                         edit.draft = latest;
+                    }
+                    if finding {
+                        self.redraw(hwnd);
                     }
                 }
                 Some(LRESULT(0))
@@ -6739,6 +6749,15 @@ pub fn show_manager_center(
                             break;
                         };
                         rt.list_target_picked(hwnd, picked.as_deref());
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::PickProgram { w_idx, service } => {
+                        let picked = pick_link_target(hwnd.0 as isize, false);
+                        let Some(mut rt) = slot.after_dialog(hwnd) else {
+                            break;
+                        };
+                        rt.program_picked(hwnd, w_idx, service.as_deref(), picked);
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
                     }
@@ -8346,6 +8365,9 @@ unsafe extern "system" fn manager_wndproc(
                     if active != rt.ui.window_active {
                         rt.ui.window_active = active;
                         rt.ui.close_menu();
+                        if active {
+                            rt.recheck_local_programs(hwnd);
+                        }
                         rt.redraw(hwnd);
                     }
                     // 回到前景（例如切回這個虛擬桌面）：重畫看不到時錯過的畫面，恢復動畫

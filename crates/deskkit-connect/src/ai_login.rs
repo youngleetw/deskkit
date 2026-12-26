@@ -1297,10 +1297,24 @@ enum FetchOutcome {
 }
 
 /// 以識別碼抓取用量；使用者選擇了官方程式的服務不連網。
-fn fetch_by_id(id: &str, data_dir: &Path, ask: &Ask) -> FetchOutcome {
+fn fetch_by_id(id: &'static str, data_dir: &Path, ask: &Ask) -> FetchOutcome {
     if let Some(program) = ai::local::program(id).filter(|_| ai::local::enabled(id, data_dir)) {
         return ai::local::fetch(program, data_dir, ask);
     }
+    let outcome = {
+        let _mine = ai::diagnostics::working_on(id);
+        fetch_online(id, data_dir, ask)
+    };
+    match &outcome {
+        FetchOutcome::Ok(_) => ai::diagnostics::browser_result(id, true),
+        FetchOutcome::Err(_) => ai::diagnostics::browser_result(id, false),
+        FetchOutcome::SignedOut | FetchOutcome::Later => {}
+    }
+    outcome
+}
+
+/// 用保存的登入向服務讀取用量。
+fn fetch_online(id: &str, data_dir: &Path, ask: &Ask) -> FetchOutcome {
     let fresh = ask.fresh;
     if let Some(connector) = ai::find(id) {
         return ai::fetch(connector, data_dir, fresh);
@@ -1631,7 +1645,7 @@ fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
 }
 
 /// 抓取一個服務並記錄結果；回傳是否失敗。原因留在快取，由帳號清單顯示（見 [`trouble`]）。
-fn refresh_usage(provider: &str, data_dir: &Path, ask: &Ask) -> bool {
+fn refresh_usage(provider: &'static str, data_dir: &Path, ask: &Ask) -> bool {
     let outcome = fetch_by_id(provider, data_dir, ask);
     record(data_dir, provider, &outcome);
     match &outcome {
@@ -1750,7 +1764,7 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std:
 }
 
 /// 登入成功後：先抓取剛登入的服務，再抓取其他服務並更新快取。
-fn record_fetch(signed_in: &str, data_dir: &Path, ask: &Ask) {
+fn record_fetch(signed_in: &'static str, data_dir: &Path, ask: &Ask) {
     // 卡片的定時更新不會緊接著又送一次同樣的請求
     if let Ok(mut last) = LAST_FETCH.lock() {
         *last = Some(Instant::now());
@@ -1762,7 +1776,7 @@ fn record_fetch(signed_in: &str, data_dir: &Path, ask: &Ask) {
 }
 
 /// 剛登入（或剛選擇官方程式）的服務：第一次讀取用量，並立刻讓帳號清單看到結果。
-fn read_new_account(provider: &str, data_dir: &Path, ask: &Ask) -> bool {
+fn read_new_account(provider: &'static str, data_dir: &Path, ask: &Ask) -> bool {
     crate::accounts::ai_reading();
     let first = Ask {
         by_user: true,
@@ -1780,7 +1794,10 @@ fn run_job(job: &Job, data_dir: &Path, ask: &Ask) -> &'static str {
     match job {
         Job::Login(provider) => {
             let started = Instant::now();
-            let result = login_by_id(provider, data_dir);
+            let result = {
+                let _mine = ai::diagnostics::working_on(provider);
+                login_by_id(provider, data_dir)
+            };
             let seconds = started.elapsed().as_secs();
             match result {
                 Ok(()) => {
@@ -1798,7 +1815,9 @@ fn run_job(job: &Job, data_dir: &Path, ask: &Ask) -> &'static str {
                 }
                 Err(error) => {
                     tracing::warn!(provider, seconds, %error, "登入未完成");
-                    crate::accounts::ai_sign_in_failed(shown_reason(&error));
+                    let reason = shown_reason(&error);
+                    ai::diagnostics::sign_in_failed(provider, reason);
+                    crate::accounts::ai_sign_in_failed(reason);
                     "failed"
                 }
             }
@@ -1901,7 +1920,8 @@ pub(crate) fn handle(
     LOGIN_REOPENED.store(false, Ordering::SeqCst);
     // 工作執行緒會回報進度：登錄表要先知道是哪個帳號
     if let Job::Login(provider) | Job::Local(provider) | Job::Browser(provider) = job {
-        crate::accounts::begin_ai_sign_in(provider, ctx.widget_id, ctx.data_dir);
+        let local = matches!(job, Job::Local(_));
+        crate::accounts::begin_ai_sign_in(provider, ctx.widget_id, ctx.data_dir, local);
     }
     let ask = Ask {
         by_user: action_path.trim() == FETCH_NOW,
@@ -2670,14 +2690,62 @@ impl LastFetch {
     }
 
     /// 官方程式沒有順利讀到用量的原因。
-    pub(crate) fn local_fault(&self, provider: &str) -> Option<&'static str> {
-        ai::local::known_text(provider, &self.error).filter(|_| self.status == "error")
+    pub(crate) fn local_fault(&self, provider: &str) -> Option<LocalFault> {
+        ai::local::known_trouble(provider, &self.error).filter(|_| self.status == "error")
+    }
+
+    /// 上一次結果的說明文字（呼叫端先以 [`Self::local_fault`] 確認是認得的文字）。
+    pub(crate) fn text(&self) -> &str {
+        &self.error
     }
 }
 
 /// 有沒有任何服務從這台電腦上的官方程式讀取。
 pub(crate) fn uses_local_programs(data_dir: &Path) -> bool {
     ai::local::any_enabled(data_dir)
+}
+
+pub(crate) use ai::diagnostics::{keeps_failing, report as diagnostics_report};
+pub(crate) use ai::local::{Trouble as LocalFault, set_place as set_local_program};
+
+/// 在終端機執行官方程式自己的登入；回傳是否已開啟。
+pub(crate) fn open_local_sign_in(provider: &str, data_dir: &Path) -> bool {
+    ai::local::program(provider).is_some_and(|p| ai::local::open_sign_in(p, data_dir))
+}
+
+/// 快取中這個服務的用量，寫成一行（最多兩個時段，取第一個模型群組）；沒有時為 `None`。
+pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
+    let cache: Value = serde_json::from_str(&raw).ok()?;
+    let cache = cache.as_object()?;
+    if cache.get(&format!("{provider}_status"))?.as_str() != Some("ok") {
+        return None;
+    }
+    let mut quotas = cached_quotas(cache, provider);
+    let group = quotas.first()?.group.clone();
+    quotas.retain(|q| q.group == group);
+    let name = |window: Window| {
+        Some(match window {
+            Window::Seconds(FIVE_HOURS) => "5 小時",
+            Window::Seconds(ONE_WEEK) => "每週",
+            Window::Seconds(ONE_DAY) => "每天",
+            Window::Seconds(seconds) if seconds >= 28 * ONE_DAY => "每月",
+            _ => return None,
+        })
+    };
+    let parts: Vec<String> = quotas
+        .iter()
+        .filter_map(|q| {
+            Some(format!(
+                "{}剩 {}%",
+                name(q.window)?,
+                100_u8.saturating_sub(q.used)
+            ))
+        })
+        .take(2)
+        .collect();
+    let space = if group.is_empty() { "" } else { " " };
+    (!parts.is_empty()).then(|| format!("{group}{space}{}", parts.join("，")))
 }
 
 /// 可以改用的官方程式與使用者的選擇。
@@ -2695,7 +2763,7 @@ pub(crate) fn local_source(provider: &str, data_dir: &Path) -> Option<LocalSourc
     let program = ai::local::program(provider)?;
     Some(LocalSource {
         name: program.name,
-        found: program.locate().is_some(),
+        found: ai::local::locate(program, data_dir).is_some(),
         enabled: ai::local::enabled(provider, data_dir),
     })
 }

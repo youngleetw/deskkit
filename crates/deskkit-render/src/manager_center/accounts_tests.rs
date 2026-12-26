@@ -76,12 +76,7 @@ fn view(package: &str, states: &[(&str, S)]) -> ManagerAccountsView {
                 package: package.to_string(),
                 service: (*service).to_string(),
                 state: *state,
-                code: None,
-                wait: None,
-                detail: None,
-                local: false,
-                signed_in: false,
-                unsaved: 0,
+                ..ManagerAccountStatus::default()
             })
             .collect(),
         offers: account_services::groups()
@@ -396,7 +391,7 @@ fn picking_a_service_signs_in_at_once_and_shows_it_on_the_card() {
     let ui = ui_with(entry(AI, &[("show_openrouter", "false")]), nothing_linked());
     drive(ui, |rt, host| {
         rt.handle_account_click(w(), 0, AccountHit::Add);
-        assert!(rt.ui.menu.is_some());
+        assert!(rt.ui.accounts.step.is_some());
         // 指令選單從第一項開始：打開後直接按 Enter 不會動到有勾選的開關
         rt.ui.accounts.view = view(AI, &[("codex", S::Linked)]);
         rt.handle_account_click(
@@ -405,7 +400,7 @@ fn picking_a_service_signs_in_at_once_and_shows_it_on_the_card() {
             AccountHit::More(AccountRow::Service("codex".into())),
         );
         assert_eq!(rt.ui.menu.as_ref().expect("menu").highlighted, Some(0));
-        pick(rt, &AccountMenu::Add, "openrouter");
+        rt.handle_account_click(w(), 0, AccountHit::Pick("openrouter".to_string()));
         let host = host.borrow();
         assert_eq!(host.commands.len(), 1);
         assert_eq!(host.commands[0].action, sign_in(false));
@@ -602,12 +597,8 @@ fn a_request_from_the_card_shows_the_notice_or_the_menu_once() {
         assert!(!rt.ui.accounts.sheet_open());
         host.borrow_mut().answer = page(2, None);
         assert!(rt.poll_accounts(w()));
-        let menu = rt.ui.menu.as_ref().expect("add menu");
-        let services = account_services::group_for(&rt.ui.widgets[0].manifest);
-        assert_eq!(
-            labels(&menu.entries).len(),
-            services.expect("AI").services.len()
-        );
+        let step = rt.ui.accounts.step.as_ref().expect("list");
+        assert_eq!(step.kind, StepKind::Find);
         assert!(!rt.ui.accounts.sheet_open());
         assert_eq!(host.borrow().commands.len(), 0);
     });
@@ -935,14 +926,11 @@ fn status_changes_arrive_while_the_page_is_open() {
         assert!(rt.ui.accounts.busy());
         // 版本沒變：不重繪
         assert!(!rt.poll_accounts(w()));
-        // 選單開著時改變：內容跟著更新
+        // 清單開著時改變：內容跟著更新，清單不會收起
         rt.handle_account_click(w(), 0, AccountHit::Add);
-        let add = &rt.ui.menu.as_ref().expect("menu").entries;
-        assert!(item(add, "codex").disabled);
         host.borrow_mut().answer = Some((2, view(AI, &[("claude", S::Linked)])));
         assert!(rt.poll_accounts(w()));
-        let add = &rt.ui.menu.as_ref().expect("menu").entries;
-        assert!(!item(add, "codex").disabled);
+        assert!(rt.ui.accounts.step.is_some());
         assert!(!rt.ui.accounts.busy());
         // 換頁重建輸入後仍保留狀態
         rt.ui.accounts.leave_page();
@@ -1109,71 +1097,256 @@ fn an_ai_account_without_usage_says_so() {
     assert_eq!(failed[0].status_text(), "更新失敗");
 }
 
-/// 有官方程式可用的服務：不另外登入的方式排在瀏覽器登入前面；找不到程式時寫明要先安裝。
-#[test]
-fn official_programs_are_offered_without_a_sign_in() {
-    let e = entry(AI, &[("show_gemini", "false")]);
-    let group = group_of(&e).expect("group");
-    let mut v = nothing_linked();
-    v.local = [("gemini", "agy", true), ("claude", "Claude Code", false)]
-        .map(|(service, program, found)| ManagerLocalSource {
-            service: service.to_string(),
-            program: program.to_string(),
-            found,
-        })
-        .to_vec();
-    let add = add_entries(&v, group, &e);
-    let found = item(&add, "local:gemini");
-    assert!(!found.disabled);
-    assert_eq!(found.description, "使用這台電腦上的 agy");
-    let missing = item(&add, "local:claude");
-    assert!(missing.disabled && missing.description.contains("請先安裝"));
-    assert_eq!(item(&add, "gemini").description, "用瀏覽器登入");
-    assert_eq!(item(&add, "codex").description, "");
-    // 已用瀏覽器登入：可以改用官方程式；找不到程式時不提
-    let mut linked = ManagerAccountsView {
-        local: v.local.clone(),
-        ..view(AI, &[("gemini", S::NoUsage), ("claude", S::Linked)])
-    };
-    let menu = |v: &ManagerAccountsView, id: &str| {
-        labels(&row_entries(v, group, &e, &AccountRow::Service(id.into())))
-    };
-    assert!(menu(&linked, "gemini").contains(&"改用這台電腦上的 agy".to_string()));
-    assert!(
-        !menu(&linked, "claude")
-            .iter()
-            .any(|l| l.starts_with("改用"))
-    );
-    // 正在使用官方程式：沒有登入說明，也不是登出
-    let status = &mut linked.statuses[0];
-    status.local = true;
-    status.detail = Some("使用這台電腦上的 agy".to_string());
-    assert_eq!(
-        menu(&linked, "gemini"),
-        ["立即更新", "顯示在卡片上", "—", "移除"]
-    );
-    linked.statuses[0].signed_in = true;
-    let both = menu(&linked, "gemini");
-    assert!(both.contains(&"改回瀏覽器登入".to_string()) && both.contains(&"登出".to_string()));
-    linked.statuses[0].signed_in = false;
-    let row = AccountRow::Service("gemini".into());
-    let confirm = build_confirm(&linked, &e, group, &row).expect("confirm");
-    assert!(confirm.body.contains("本身的登入不受影響"));
-    linked.statuses[0].state = S::ReadingUsage;
-    let models = rows(&linked, group, &e);
-    let model = models.iter().find(|m| m.row == row).expect("row");
-    assert_eq!(model.status_text(), "正在取得用量…");
-    assert_eq!(model.detail.as_deref(), Some("使用這台電腦上的 agy"));
-    assert!(!has_menu(model, &linked, AI));
+/// 三個官方程式，只找得到其中幾個。
+fn programs(found: &[&str]) -> Vec<ManagerLocalSource> {
+    [
+        ("codex", "Codex"),
+        ("claude", "Claude Code"),
+        ("gemini", "agy"),
+    ]
+    .map(|(service, program)| ManagerLocalSource {
+        service: service.to_string(),
+        program: program.to_string(),
+        found: found.contains(&service),
+    })
+    .to_vec()
+}
 
-    // 選了就直接開始，沒有風險說明；隱藏的服務重新顯示
+fn local_status(service: &str, state: S, need: Option<ManagerLocalNeed>) -> ManagerAccountStatus {
+    ManagerAccountStatus {
+        package: AI.to_string(),
+        service: service.to_string(),
+        state,
+        local: true,
+        need,
+        ..ManagerAccountStatus::default()
+    }
+}
+
+/// 「在這台電腦找到」：每一列最多一個按鈕，狀態不同按鈕就不同；找不到的合成一句。
+#[test]
+fn official_programs_come_first_with_one_button_each() {
+    let e = entry(AI, &[]);
+    let group = group_of(&e).expect("group");
+    let mut v = ManagerAccountsView {
+        local: programs(&["codex", "gemini"]),
+        ..nothing_linked()
+    };
+    let shown = |v: &ManagerAccountsView| {
+        let rows = local_rows(v, group);
+        rows.iter()
+            .map(|m| {
+                let label = m.button.as_ref().map(|(_, label)| label.clone());
+                (row_key(&m.row), label.unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+    let row = |id: &str, label: &str| (id.to_string(), label.to_string());
+    let found = [row("codex", "顯示用量"), row("gemini", "顯示用量")];
+    assert_eq!(shown(&v), found);
+    assert_eq!(rows(&v, group, &e).len(), 0);
+    assert_eq!(missing_programs(&v, group), ["Claude Code"]);
+    let models = local_rows(&v, group);
+    assert!(!models[0].has_status() && !has_menu(&models[0], &v, AI));
+    // 瀏覽器登入沒有完成：同一列說明可以改用
+    v.notice = Some(ManagerAccountNotice {
+        id: 1,
+        package: AI.to_string(),
+        failed_service: Some("gemini".to_string()),
+        text: "授權被拒絕或已取消".to_string(),
+    });
+    let detail = local_rows(&v, group)[1].detail.clone().expect("detail");
+    assert!(detail.starts_with("瀏覽器登入沒有完成"));
+    for (need, label, status) in [
+        (ManagerLocalNeed::SignIn, "在終端機登入", "還沒登入"),
+        (ManagerLocalNeed::Return, "我登入好了", "等你登入"),
+        (ManagerLocalNeed::Locate, "選擇程式位置…", "找不到程式"),
+    ] {
+        v.statuses = vec![local_status("claude", S::Failed, Some(need))];
+        assert_eq!(shown(&v)[1], row("claude", label));
+        let model = &local_rows(&v, group)[1];
+        assert_eq!(model.status_text(), status);
+        assert!(has_menu(model, &v, AI));
+    }
+    // 讀取中：說明進行到哪裡，沒有按鈕
+    let mut reading = local_status("claude", S::ReadingUsage, None);
+    reading.step = Some((2, 3));
+    v.statuses = vec![reading];
+    assert_eq!(shown(&v)[1], row("claude", ""));
+    assert_eq!(local_rows(&v, group)[1].status_text(), "正在確認登入…");
+    // 讀到了：數字在第二行；選單沒有登入說明，也不是登出
+    let mut done = local_status("claude", S::Linked, None);
+    done.detail = Some("來自 Claude Code：每週剩 92%".to_string());
+    v.statuses = vec![done];
+    let model = local_rows(&v, group)[1].clone();
+    assert_eq!(
+        model.detail.as_deref(),
+        Some("來自 Claude Code：每週剩 92%")
+    );
+    let row = AccountRow::Service("claude".into());
+    let menu = |v: &ManagerAccountsView| labels(&row_entries(v, group, &e, &row));
+    assert_eq!(menu(&v), ["立即更新", "顯示在卡片上", "—", "移除"]);
+    v.statuses[0].signed_in = true;
+    let both = menu(&v);
+    assert!(both.contains(&"改回瀏覽器登入".to_string()) && both.contains(&"登出".to_string()));
+    v.statuses[0].signed_in = false;
+    let confirm = build_confirm(&v, &e, group, &row).expect("confirm");
+    assert!(confirm.body.contains("本身的登入不受影響"));
+    // 其他小工具沒有這一段
+    let time = entry(TIME, &[]);
+    assert_eq!(local_rows(&v, group_of(&time).expect("group")).len(), 0);
+}
+
+/// 「顯示用量」按一下就開始，沒有風險說明；隱藏的服務重新顯示。
+#[test]
+fn showing_usage_takes_one_press() {
+    let v = ManagerAccountsView {
+        local: programs(&["gemini"]),
+        ..nothing_linked()
+    };
+    let e = entry(AI, &[("show_gemini", "false")]);
     drive(ui_with(e, v), |rt, host| {
-        pick(rt, &AccountMenu::Add, "local:gemini");
+        let press = |rt: &mut WindowRuntime<'_, '_>, hit| rt.handle_account_click(w(), 0, hit);
+        press(rt, AccountHit::UseLocal("gemini".to_string()));
         assert!(rt.ui.accounts.confirm.is_none());
+        press(rt, AccountHit::OpenTerminal("gemini".to_string()));
+        press(rt, AccountHit::Recheck("gemini".to_string()));
+        press(rt, AccountHit::CopyDiagnostics);
+        press(rt, AccountHit::PickProgram(None));
+        assert!(rt.pending_modal.is_some());
+        rt.program_picked(w(), 0, None, None);
+        rt.program_picked(w(), 0, None, Some("C:\\x\\agy.exe".into()));
         let host = host.borrow();
-        assert_eq!(host.commands[0].action, ManagerAccountAction::UseLocal);
-        assert_eq!(host.commands[0].service.as_deref(), Some("gemini"));
+        let sent: Vec<_> = host
+            .commands
+            .iter()
+            .map(|c| (c.action, c.service.is_some()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (ManagerAccountAction::UseLocal, true),
+                (ManagerAccountAction::OpenTerminal, true),
+                (ManagerAccountAction::Recheck, true),
+                (ManagerAccountAction::CopyDiagnostics, false),
+                (ManagerAccountAction::PickProgram, false),
+            ]
+        );
+        assert!(host.commands[4].path.is_some());
         assert_eq!(host.live[0]["show_gemini"], "true");
+    });
+}
+
+/// 失敗的原因寫在那個服務自己的列，不另外多一行；太長或不屬於任何一列時才另外顯示。
+#[test]
+fn a_reason_is_shown_once_in_its_own_row() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let zones = |service: Option<&str>, reason: &str| {
+        let v = ManagerAccountsView {
+            local: programs(&["claude", "gemini"]),
+            notice: Some(ManagerAccountNotice {
+                id: 1,
+                package: AI.to_string(),
+                failed_service: service.map(str::to_string),
+                text: format!("Google Antigravity：{reason}"),
+            }),
+            ..nothing_linked()
+        };
+        let mut ui = ui_with(entry(AI, &[]), v);
+        paint_offscreen(&gpu, &mut ui);
+        let shown = ui.info_zones.iter().filter(|z| z.name.contains(reason));
+        shown
+            .map(|z| (z.key.clone(), z.name.clone()))
+            .collect::<Vec<_>>()
+    };
+    let shown = zones(Some("gemini"), "授權被拒絕或已取消");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].0.ends_with("account:gemini"));
+    assert!(
+        shown[0]
+            .1
+            .contains("瀏覽器登入沒有完成：授權被拒絕或已取消")
+    );
+    for (service, reason) in [
+        (Some("gemini"), "很長的原因".repeat(30)),
+        (None, "原因".into()),
+    ] {
+        let shown = zones(service, &reason);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(!shown[0].0.ends_with("account:gemini"));
+    }
+}
+
+/// 從終端機回到視窗：只有等待登入的程式再讀取一次。
+#[test]
+fn returning_to_the_window_checks_the_sign_in_again() {
+    let statuses = vec![
+        local_status("claude", S::Failed, Some(ManagerLocalNeed::SignIn)),
+        local_status("gemini", S::Failed, Some(ManagerLocalNeed::Return)),
+    ];
+    let v = ManagerAccountsView {
+        statuses,
+        local: programs(&["claude", "gemini"]),
+        ..nothing_linked()
+    };
+    drive(ui_with(entry(AI, &[]), v), |rt, host| {
+        rt.recheck_local_programs(w());
+        let host = host.borrow();
+        assert_eq!(host.commands.len(), 1);
+        assert_eq!(host.commands[0].service.as_deref(), Some("gemini"));
+        assert_eq!(host.commands[0].action, ManagerAccountAction::Recheck);
+    });
+}
+
+/// 「加入其他服務…」：清單可以搜尋；選了就照原本的方式登入，已連結的不列。
+#[test]
+fn other_services_are_added_from_a_searchable_list() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let v = ManagerAccountsView {
+        local: programs(&["claude"]),
+        ..view(AI, &[("codex", S::Linked)])
+    };
+    let e = entry(AI, &[]);
+    let group = group_of(&e).expect("group");
+    let find = |text: &str| -> Vec<&str> {
+        find_matches(&v, group, &e, text)
+            .iter()
+            .map(|s| s.id)
+            .collect()
+    };
+    assert!(!find("").contains(&"codex") && find("").contains(&"claude"));
+    assert_eq!(find(" OPENR "), ["openrouter"]);
+    assert_eq!(find("agy zzz"), Vec::<&str>::new());
+    let mut ui = ui_with(e.clone(), v.clone());
+    paint_offscreen(&gpu, &mut ui);
+    let picks = |ui: &ManagerUiState| {
+        ui.hits
+            .iter()
+            .filter(|z| matches!(z.id, HitId::Account(_, AccountHit::Pick(_))))
+            .count()
+    };
+    assert_eq!(picks(&ui), 0, "平常不展開");
+    drive(ui_with(e, v), |rt, host| {
+        rt.handle_account_click(w(), 0, AccountHit::Add);
+        assert!(rt.ui.menu.is_none());
+        assert_eq!(
+            rt.ui
+                .inline_edit
+                .as_ref()
+                .map(|e| (e.key.as_str(), e.sensitive)),
+            Some(("account:find", false))
+        );
+        paint_offscreen(&gpu, &mut rt.ui);
+        assert!(picks(&rt.ui) > 5);
+        rt.handle_account_click(w(), 0, AccountHit::Pick("openrouter".to_string()));
+        assert!(rt.ui.accounts.step.is_none());
+        let host = host.borrow();
+        assert!(matches!(
+            host.commands[0].action,
+            ManagerAccountAction::SignIn {
+                notice_accepted: false
+            }
+        ));
     });
 }
 
@@ -1207,12 +1380,30 @@ fn a_refused_usage_offers_the_official_program_in_the_row() {
     for (found, detail) in [(false, "原因"), (true, "改用這台電腦上的 agy 讀取")] {
         v.local = vec![source(found)];
         let e = entry(AI, &[]);
-        let models = rows(&v, group_of(&e).expect("group"), &e);
-        assert_eq!(models[0].detail.as_deref(), Some(detail));
+        let group = group_of(&e).expect("group");
+        let models = all_rows(&v, group, &e);
+        assert_eq!(
+            (models.len(), models[0].detail.as_deref()),
+            (1, Some(detail))
+        );
+        assert_eq!(
+            local_rows(&v, group).len(),
+            usize::from(found),
+            "移到最上面"
+        );
         let mut ui = ui_with(e, v.clone());
         paint_offscreen(&gpu, &mut ui);
         assert_eq!(ui.hits.iter().any(|z| z.id == hit), found);
     }
+    // 更新失敗一次可能只是網路不穩：連續失敗才移到上面
+    let group = account_services::groups()
+        .iter()
+        .find(|g| g.package == AI)
+        .expect("AI");
+    v.statuses[0].state = S::Failed;
+    assert_eq!(local_rows(&v, group).len(), 0);
+    v.statuses[0].failing = true;
+    assert_eq!(local_rows(&v, group).len(), 1);
     drive(ui_with(entry(AI, &[]), v), |rt, host| {
         rt.handle_account_click(w(), 0, AccountHit::UseLocal("gemini".to_string()));
         assert!(rt.ui.accounts.confirm.is_none(), "一次就好");

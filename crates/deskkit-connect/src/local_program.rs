@@ -2,16 +2,16 @@
 //!
 //! 只有 `ai_login::local` 使用，而且只在使用者選擇之後。規則：
 //! - 只執行已知安裝位置或 `PATH` 中本機磁碟的絕對路徑，檔案必須是 Windows 執行檔；不經過殼層。
-//! - 沒有視窗、標準輸入關閉、低於一般的優先權、自己的空白工作資料夾。
+//! - 沒有視窗、低於一般的優先權、自己的空白工作資料夾；標準輸入關閉，只有 [`converse`] 例外。
 //! - 有時間與輸出上限；超過時連同它啟動的程式一起結束。同一時間只執行一個。
 //! - 輸出只交給呼叫端解析：不記錄，也不顯示。
+//! - [`open_terminal`] 不同：使用者按了「在終端機登入」，在看得到的終端機執行官方的登入，不讀取任何內容。
 #![forbid(unsafe_code)]
 
-use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, Prefix};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use crate::job_object::JobObject;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 /// 輸出上限；超過就結束程式。
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -84,11 +85,13 @@ pub(crate) enum RunFault {
 /// 程式結束後的結果。刻意不實作 `Debug`：輸出可能含帳號資料。
 pub(crate) struct Finished {
     pub(crate) success: bool,
+    /// 結束代碼（只用於診斷）
+    pub(crate) code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
 }
 
 /// 可以執行的檔案：本機磁碟上的絕對路徑，內容是 Windows 執行檔。
-fn runnable(path: &Path) -> bool {
+pub(crate) fn runnable(path: &Path) -> bool {
     let local = matches!(
         path.components().next(),
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))
@@ -102,16 +105,163 @@ fn runnable(path: &Path) -> bool {
         .is_ok_and(|()| head == *b"MZ")
 }
 
-/// 先看已知的安裝位置，再依序看 `PATH`。
-pub(crate) fn find(known: &[PathBuf], path_var: Option<&OsStr>, exe: &str) -> Option<PathBuf> {
-    let on_path = path_var
-        .map(|raw| std::env::split_paths(raw).collect::<Vec<_>>())
-        .unwrap_or_default();
-    known
-        .iter()
-        .cloned()
-        .chain(on_path.into_iter().map(|dir| dir.join(exe)))
-        .find(|path| runnable(path))
+/// 在新的終端機視窗執行官方程式自己的登入。不等它、不讀取也不送出任何內容，之後也不結束它。
+pub(crate) fn open_terminal(exe: &Path, args: &[&str]) -> Result<(), RunFault> {
+    if !runnable(exe) {
+        return Err(RunFault::CannotStart);
+    }
+    let mut command = Command::new(exe);
+    // 從使用者自己的資料夾開始，和自己打開終端機一樣
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|dir| Path::new(dir).is_dir()) {
+        command.current_dir(home);
+    }
+    command
+        .args(args)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| RunFault::CannotStart)
+}
+
+/// 啟動程式並放進範圍。
+fn start(
+    exe: &Path,
+    args: &[&str],
+    work_dir: &Path,
+    stdin: Stdio,
+) -> Result<(Child, JobObject), RunFault> {
+    if !runnable(exe) || std::fs::create_dir_all(work_dir).is_err() {
+        return Err(RunFault::CannotStart);
+    }
+    let mut child = Command::new(exe)
+        .args(args)
+        .current_dir(work_dir)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        // 錯誤訊息用不到，也不保留
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .spawn()
+        .map_err(|_| RunFault::CannotStart)?;
+    let Ok(job) = JobObject::around(&child) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(RunFault::CannotStart);
+    };
+    Ok((child, job))
+}
+
+/// 程式輸出的一行，或輸出結束。
+enum Piece {
+    Line(String),
+    TooMuch,
+    End,
+}
+
+/// 與程式以標準輸入輸出交談：一行一則訊息。
+pub(crate) trait Chat {
+    /// 送出一行。
+    fn send(&mut self, line: &str) -> Result<(), RunFault>;
+    /// 等下一行；程式結束輸出時為 `None`。
+    fn next(&mut self) -> Result<Option<String>, RunFault>;
+}
+
+struct Pipes {
+    input: ChildStdin,
+    lines: mpsc::Receiver<Piece>,
+    deadline: Instant,
+    permit: Permit,
+}
+
+impl Chat for Pipes {
+    fn send(&mut self, line: &str) -> Result<(), RunFault> {
+        // 程式已經結束時寫不進去：由下一次讀取得到結尾
+        let _ = writeln!(self.input, "{line}").and_then(|()| self.input.flush());
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<String>, RunFault> {
+        loop {
+            if !self.permit.valid() {
+                return Err(RunFault::Stopped);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(RunFault::TimedOut);
+            }
+            match self.lines.recv_timeout(POLL) {
+                Ok(Piece::Line(line)) => return Ok(Some(line)),
+                Ok(Piece::TooMuch) => return Err(RunFault::TooMuchOutput),
+                Ok(Piece::End) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+/// 啟動程式並與它交談；談完（或失敗）就關閉輸入，再連同它啟動的程式一起結束。
+/// 只能在背景執行緒呼叫。
+pub(crate) fn converse(
+    exe: &Path,
+    args: &[&str],
+    work_dir: &Path,
+    limit: Duration,
+    permit: Permit,
+    talk: &mut dyn FnMut(&mut dyn Chat) -> Result<(), RunFault>,
+) -> Result<(), RunFault> {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    if !permit.valid() {
+        return Err(RunFault::Stopped);
+    }
+    let deadline = Instant::now() + limit;
+    let (mut child, job) = start(exe, args, work_dir, Stdio::piped())?;
+    let (tx, lines) = mpsc::channel();
+    let input = child.stdin.take();
+    let reading = child
+        .stdout
+        .take()
+        .is_some_and(|pipe| crate::try_spawn_job("program-lines", move || read_lines(pipe, &tx)));
+    let result = match input.filter(|_| reading) {
+        Some(input) => talk(&mut Pipes {
+            input,
+            lines,
+            deadline,
+            permit,
+        }),
+        None => Err(RunFault::CannotStart),
+    };
+    // 輸入已關閉：正常的程式會自己結束，等一下再強制結束
+    let grace = Instant::now() + DRAIN;
+    while result.is_ok() && matches!(child.try_wait(), Ok(None)) && Instant::now() < grace {
+        std::thread::sleep(POLL);
+    }
+    job.terminate();
+    let _ = child.wait();
+    result
+}
+
+/// 一行一行交出去；總量超過上限時停止。
+fn read_lines(pipe: impl Read, tx: &mpsc::Sender<Piece>) {
+    let mut reader = BufReader::new(pipe.take(MAX_OUTPUT as u64 + 1));
+    let mut total = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let piece = match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => Piece::End,
+            Ok(n) => {
+                total += n;
+                if total > MAX_OUTPUT {
+                    Piece::TooMuch
+                } else {
+                    Piece::Line(String::from_utf8_lossy(&line).trim_end().to_string())
+                }
+            }
+        };
+        let last = !matches!(piece, Piece::Line(_));
+        if tx.send(piece).is_err() || last {
+            return;
+        }
+    }
 }
 
 /// 執行一個程式並等它結束。只能在背景執行緒呼叫。
@@ -126,25 +276,8 @@ pub(crate) fn run(
     if !permit.valid() {
         return Err(RunFault::Stopped);
     }
-    if !runnable(exe) || std::fs::create_dir_all(work_dir).is_err() {
-        return Err(RunFault::CannotStart);
-    }
     let deadline = Instant::now() + limit;
-    let mut child = Command::new(exe)
-        .args(args)
-        .current_dir(work_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // 錯誤訊息用不到，也不保留
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-        .spawn()
-        .map_err(|_| RunFault::CannotStart)?;
-    let Ok(job) = JobObject::around(&child) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(RunFault::CannotStart);
-    };
+    let (mut child, job) = start(exe, args, work_dir, Stdio::null())?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = mpsc::channel();
     let reading = child.stdout.take().is_some_and(|pipe| {
@@ -186,6 +319,7 @@ pub(crate) fn run(
     let stdout = std::mem::take(&mut *output.lock().unwrap_or_else(PoisonError::into_inner));
     Ok(Finished {
         success: status.success(),
+        code: status.code(),
         stdout,
     })
 }
@@ -215,6 +349,8 @@ pub(crate) static TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
@@ -242,27 +378,64 @@ mod tests {
     }
 
     #[test]
-    fn only_executables_on_local_disks_are_found() {
+    fn only_executables_on_local_disks_can_run() {
         let dir = temp("find");
-        let (a, b) = (dir.join("a"), dir.join("b"));
-        for sub in [&a, &b] {
-            std::fs::create_dir_all(sub).expect("dir");
-        }
-        let path = std::env::join_paths([Path::new("relative"), &a, &b]).expect("path");
-        let known = [dir.join("known").join("agy.exe")];
-        let search = || find(&known, Some(&path), "agy.exe");
-        assert_eq!(search(), None);
+        let file = dir.join("agy.exe");
+        assert!(!runnable(&file));
         // 名稱相同但不是執行檔（例如指令檔）：不採用
-        std::fs::write(a.join("agy.exe"), "@echo off").expect("write");
-        assert_eq!(search(), None);
-        std::fs::write(b.join("agy.exe"), "MZfake").expect("write");
-        assert_eq!(search(), Some(b.join("agy.exe")));
-        std::fs::create_dir_all(dir.join("known")).expect("dir");
-        std::fs::write(&known[0], "MZfake").expect("write");
-        assert_eq!(search(), Some(known[0].clone()));
+        std::fs::write(&file, "@echo off").expect("write");
+        assert!(!runnable(&file));
+        std::fs::write(&file, "MZfake").expect("write");
+        assert!(runnable(&file) && !runnable(&dir));
         assert!(!runnable(Path::new(r"\\server\share\agy.exe")));
         assert!(!runnable(Path::new("agy.exe")));
-        assert_eq!(find(&[], None, "agy.exe"), None);
+        assert_eq!(
+            open_terminal(&dir.join("none.exe"), &[]).err(),
+            Some(RunFault::CannotStart)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn talk(
+        dir: &Path,
+        script: &str,
+        limit: Duration,
+        lines: &[&str],
+    ) -> (Vec<String>, Option<RunFault>) {
+        std::fs::write(dir.join("fake.cmd"), script).expect("script");
+        let mut heard = Vec::new();
+        let args = ["/d", "/c", r".\fake.cmd"];
+        let result = converse(&cmd(), &args, dir, limit, Permit::now(), &mut |chat| {
+            for line in lines {
+                chat.send(line)?;
+                heard.extend(chat.next()?);
+            }
+            heard.extend(chat.next()?);
+            Ok(())
+        });
+        (heard, result.err())
+    }
+
+    /// 一行一則的交談；結束、太久與太多輸出都會收場。
+    #[test]
+    fn conversations_are_bounded_and_end_the_program() {
+        let _turn = TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = temp("talk");
+        let long = Duration::from_secs(20);
+        let echo = "@set /p a=\r\n@echo got %a%\r\n@set /p b=\r\n@echo got %b%\r\n";
+        let (heard, fault) = talk(&dir, echo, long, &["one", "two"]);
+        assert_eq!((heard.join("|").as_str(), fault), ("got one|got two", None));
+        // 談完了還不結束的程式：強制結束，不會一直等
+        let started = Instant::now();
+        let stays = "@echo hi\r\n@ping -n 30 127.0.0.1 >nul\r\n";
+        assert_eq!(talk(&dir, stays, long, &[]), (vec!["hi".to_string()], None));
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let silent = "@ping -n 30 127.0.0.1 >nul\r\n";
+        let (_, fault) = talk(&dir, silent, Duration::from_secs(2), &[]);
+        assert_eq!(fault, Some(RunFault::TimedOut));
+        std::fs::write(dir.join("big.txt"), vec![b'x'; MAX_OUTPUT + 1]).expect("big");
+        let (_, fault) = talk(&dir, "@type big.txt\r\n", long, &[]);
+        assert_eq!(fault, Some(RunFault::TooMuchOutput));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -265,8 +265,8 @@ enum Stage {
     },
     /// 已收到授權，正在換取並保存登入資料
     Finishing,
-    /// 登入完成，正在第一次取得用量
-    Reading,
+    /// 登入完成，正在第一次取得用量；官方程式進行到第幾步（0：還沒開始）
+    Reading { step: u8 },
 }
 
 /// 進行中的 AI 登入。
@@ -284,6 +284,8 @@ struct AiLogin {
     stage: Stage,
     /// 要在瀏覽器輸入的裝置代碼
     code: Option<DeviceCode>,
+    /// 不是登入，而是第一次從官方程式讀取
+    local: bool,
 }
 
 #[derive(Debug, Default)]
@@ -302,6 +304,10 @@ struct Registry {
     ai_login: Option<AiLogin>,
     /// 等 AI 模組空出來的登入（識別碼、帳號）；只保留最新的一個
     ai_queued: Option<(u64, Account)>,
+    /// 等待中的是從官方程式讀取，不是登入
+    ai_queued_local: bool,
+    /// 已經為這些帳號的官方程式開啟終端機登入，還沒讀到用量
+    ai_terminals: BTreeSet<Account>,
     /// 這次執行期間見過憑證的 AI 帳號：憑證後來不見又不是使用者登出，就是授權失效
     ai_seen: BTreeSet<Account>,
 }
@@ -317,6 +323,8 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     ai_busy: false,
     ai_login: None,
     ai_queued: None,
+    ai_queued_local: false,
+    ai_terminals: BTreeSet::new(),
     ai_seen: BTreeSet::new(),
 });
 
@@ -400,7 +408,7 @@ pub fn state(account: Account, package: &str, data_dir: &Path) -> AccountState {
     let health = if let Account::Ai(provider) = account {
         if let Some(login) = reg.ai_login.as_ref().filter(|l| l.account == account) {
             // 憑證剛寫入：登入已完成，正在抓第一次用量
-            if matches!(login.stage, Stage::Reading) {
+            if matches!(login.stage, Stage::Reading { .. }) {
                 return AccountState::ReadingUsage;
             }
             let waiting = matches!(login.stage, Stage::Waiting { .. });
@@ -547,7 +555,7 @@ pub fn sign_in_wait(account: Account) -> Option<SignInWait> {
     let login = reg.ai_login.as_ref().filter(|l| l.account == account)?;
     match &login.stage {
         Stage::Waiting { wait, .. } => Some(*wait),
-        Stage::Preparing | Stage::Finishing | Stage::Reading => None,
+        Stage::Preparing | Stage::Finishing | Stage::Reading { .. } => None,
     }
 }
 
@@ -574,7 +582,7 @@ pub fn reopen(account: Account) -> bool {
 }
 
 /// 開始一次 AI 登入（工作執行緒開始之前）。
-pub(crate) fn begin_ai_sign_in(service: &str, package: &str, data_dir: &Path) {
+pub(crate) fn begin_ai_sign_in(service: &str, package: &str, data_dir: &Path, local: bool) {
     let Some(account) = Account::from_service(service) else {
         return;
     };
@@ -590,6 +598,7 @@ pub(crate) fn begin_ai_sign_in(service: &str, package: &str, data_dir: &Path) {
         failed: None,
         stage: Stage::Preparing,
         code: None,
+        local,
     });
     reg.ai_busy = true;
     reg.revision += 1;
@@ -620,7 +629,23 @@ pub(crate) fn ai_finishing() {
 
 /// 登入已完成（或選擇了官方程式），正在第一次取得用量。
 pub(crate) fn ai_reading() {
-    set_stage(Stage::Reading);
+    set_stage(Stage::Reading { step: 0 });
+}
+
+/// 正在第一次讀取的官方程式進到下一步。
+pub(crate) fn ai_reading_step(now: u8) {
+    let mut reg = registry();
+    if let Some(Stage::Reading { step }) = reg.ai_login.as_mut().map(|l| &mut l.stage) {
+        *step = now;
+        reg.revision += 1;
+    }
+}
+
+/// 官方程式讀到用量了：它已經登入。
+pub(crate) fn ai_signed_in(service: &str) {
+    if let Some(account) = Account::from_service(service) {
+        registry().ai_terminals.remove(&account);
+    }
 }
 
 /// 剛登入的帳號已經有結果；AI 模組可能還在更新其他服務。
@@ -701,18 +726,107 @@ pub fn detail(account: Account, data_dir: &Path) -> Option<String> {
     };
     let last = ai_login::LastFetch::of(id, data_dir);
     if let Some(program) = ai_login::local_program_in_use(id, data_dir) {
-        return Some(
-            last.local_fault(id)
-                .map_or_else(|| format!("使用這台電腦上的 {program}"), str::to_string),
-        );
+        if last.local_fault(id).is_some() {
+            return Some(last.text().to_string());
+        }
+        return Some(ai_login::usage_line(id, data_dir).map_or_else(
+            || format!("使用這台電腦上的 {program}"),
+            |line| format!("來自 {program}：{line}"),
+        ));
     }
     last.usage_denied().map(str::to_string)
 }
 
-/// 使用者是否選擇從官方程式讀取這個帳號的用量。
+/// 使用者是否選擇從官方程式讀取這個帳號的用量（包含正要開始的第一次讀取）。
 #[must_use]
 pub fn reads_locally(account: Account, data_dir: &Path) -> bool {
+    let starting = || {
+        let reg = registry();
+        let now = reg.ai_login.as_ref();
+        now.is_some_and(|l| l.account == account && l.local)
+            || (reg.ai_queued_local && reg.ai_queued.is_some_and(|(_, a)| a == account))
+    };
     matches!(account, Account::Ai(id) if ai_login::local_program_in_use(id, data_dir).is_some())
+        || starting()
+}
+
+/// 從官方程式讀取時，要使用者做的事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalNeed {
+    /// 程式還沒登入
+    SignIn,
+    /// 已經為它開啟終端機，等使用者登入
+    Return,
+    /// 找不到程式
+    Locate,
+}
+
+/// 官方程式需要使用者做什麼；讀取中或一切正常時為 `None`。
+#[must_use]
+pub fn local_need(account: Account, data_dir: &Path) -> Option<LocalNeed> {
+    let Account::Ai(id) = account else {
+        return None;
+    };
+    let reg = registry();
+    if reg.ai_login.as_ref().is_some_and(|l| l.account == account) {
+        return None;
+    }
+    let opened = reg.ai_terminals.contains(&account);
+    drop(reg);
+    let _ = ai_login::local_program_in_use(id, data_dir)?;
+    match ai_login::LastFetch::of(id, data_dir).local_fault(id)? {
+        ai_login::LocalFault::SignedOut if opened => Some(LocalNeed::Return),
+        ai_login::LocalFault::SignedOut => Some(LocalNeed::SignIn),
+        ai_login::LocalFault::Missing => Some(LocalNeed::Locate),
+        _ => None,
+    }
+}
+
+/// 第一次從官方程式讀取時進行到第幾步 `(目前, 全部)`。
+#[must_use]
+pub fn local_step(account: Account) -> Option<(u8, u8)> {
+    let reg = registry();
+    let login = reg.ai_login.as_ref()?;
+    match login.stage {
+        Stage::Reading { step } if login.account == account && login.local => Some((step, 3)),
+        _ => None,
+    }
+}
+
+/// 在看得到的終端機執行官方程式自己的登入（例如 `codex login`）。`DeskKit` 不讀取那個視窗的任何內容；
+/// 使用者登入完再以 [`AiRequest::UseLocal`] 讀取。回傳是否已開啟。
+#[must_use]
+pub fn open_local_sign_in(account: Account, data_dir: &Path) -> bool {
+    let Account::Ai(id) = account else {
+        return false;
+    };
+    let opened = ai_login::open_local_sign_in(id, data_dir);
+    if opened {
+        let mut reg = registry();
+        reg.ai_terminals.insert(account);
+        reg.revision += 1;
+    }
+    opened
+}
+
+/// 使用者選了官方程式的檔案；成功時回傳它是哪個帳號的。
+///
+/// # Errors
+/// 不是認得的程式，或無法保存（可以直接顯示的文字）。
+pub fn set_local_program(picked: &Path, data_dir: &Path) -> Result<Account, String> {
+    ai_login::set_local_program(picked, data_dir).map(Account::Ai)
+}
+
+/// 瀏覽器登入是否連續好幾次讀不到用量。
+#[must_use]
+pub fn keeps_failing(account: Account) -> bool {
+    matches!(account, Account::Ai(id) if ai_login::keeps_failing(id))
+}
+
+/// 可以貼給協助者的診斷資料；不含帳號、權杖、檔案路徑與程式輸出。
+#[must_use]
+pub fn ai_diagnostics(data_dir: &Path) -> String {
+    ai_login::diagnostics_report(data_dir)
 }
 
 /// 這個小工具是否正從使用者安裝的官方程式讀取（解除安裝的說明要提到那些程式不受影響）。
@@ -798,6 +912,7 @@ pub(crate) fn queue_sign_in(
         reg.revision += 1;
         let turn = (reg.revision, account);
         reg.ai_queued = Some(turn);
+        reg.ai_queued_local = path.starts_with("ai/local?");
         turn
     };
     let (package, instance) = (ctx.widget_id.to_string(), ctx.instance_key.to_string());
@@ -863,7 +978,9 @@ pub(crate) fn end_ai_sign_out(
         if failed || account.has_credential(&package, data_dir) {
             track.finish(Err(DISCONNECT_FAILED));
         } else {
-            registry().ai_seen.remove(&account);
+            let mut reg = registry();
+            reg.ai_seen.remove(&account);
+            reg.ai_terminals.remove(&account);
         }
     }
 }
@@ -876,7 +993,7 @@ pub(crate) fn ai_sign_in_failed(reason: &'static str) {
 }
 
 /// 一次用量更新要說明的原因；成功（`None`）時收起之前的說明。同一個原因只提示一次。
-pub(crate) fn ai_fetch_note(service: &str, reason: Option<&'static str>) {
+pub(crate) fn ai_fetch_note(service: &str, reason: Option<&str>) {
     let Some(account) = Account::from_service(service) else {
         return;
     };

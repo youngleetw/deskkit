@@ -36,12 +36,12 @@ pub struct UninstallFacts {
     pub unsent: bool,
     /// 會一併移除的登入（服務名稱）
     pub sign_ins: Vec<String>,
-    /// 正從使用者安裝的官方程式讀取（`agy`、Claude Code）
+    /// 正從使用者安裝的官方程式讀取（Codex、Claude Code、`agy`）
     pub local_programs: bool,
 }
 
 /// 確認文字：官方程式自己的登入不是 `DeskKit` 的，解除安裝時不碰。
-const PROGRAMS_UNTOUCHED: &str = "agy 與 Claude Code 自己的登入不受影響。";
+const PROGRAMS_UNTOUCHED: &str = "Codex、Claude Code 與 agy 自己的登入不受影響。";
 
 /// 有自己資料的官方小工具。沒列出的沒有要刪除的資料，確認文字也不提。
 pub const WIDGET_DATA: &[WidgetData] = &[

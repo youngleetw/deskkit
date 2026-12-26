@@ -8714,10 +8714,10 @@ fn render_manager_previews(
         );
     }
     if opts.preview_only.is_some() {
-        return Ok(());
+        return accounts::render_previews(gpu, registry, &base, &mut thumbs, (out_dir, &wanted));
     }
     render_glass_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
-    accounts::render_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
+    accounts::render_previews(gpu, registry, &base, &mut thumbs, (out_dir, &|_| true))?;
     render_system_prefs_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
     render_readme_previews(gpu, &base, out_dir)
 }

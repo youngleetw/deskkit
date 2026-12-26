@@ -20,6 +20,7 @@ pub mod store;
 pub mod sync_gate;
 pub(crate) mod todo;
 pub mod updates;
+mod user_path;
 
 pub use ai_login::last_live_state;
 pub use stocks::restore_quotes;
