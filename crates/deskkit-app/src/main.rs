@@ -7874,7 +7874,7 @@ fn execute_host_actions(
                         "devices/refresh" => needs_telemetry_refresh = true,
                         "devices/copy-report" => {
                             let devs = deskkit_telemetry::last_wireless_batteries();
-                            let report = if devs.is_empty() {
+                            let mut report = if devs.is_empty() {
                                 "DeskKit Wireless Device Report: 未偵測到回報電量的無線裝置"
                                     .to_string()
                             } else {
@@ -7895,6 +7895,8 @@ fn execute_host_actions(
                                     .collect();
                                 format!("DeskKit Wireless Device Report:\n{}", lines.join("\n"))
                             };
+                            let notes = deskkit_telemetry::wireless_notes();
+                            report.push_str(&device_options::unread_text(&notes));
                             let _ = write_clipboard_text(&report);
                         }
                         "notes/add" => {
