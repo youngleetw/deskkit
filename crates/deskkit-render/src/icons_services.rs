@@ -1116,7 +1116,9 @@ unsafe fn draw_openrouter(pen: &IconPen<'_>) -> Result<(), RenderError> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_service_icon;
+    use super::{Tint, is_service_icon, shapes_of};
+    use crate::theme::{contrast_of, relative_luminance};
+    use deskkit_common::ColorRgba;
 
     #[test]
     fn service_icons_are_reachable_by_name() {
@@ -1138,5 +1140,31 @@ mod tests {
             assert!(is_service_icon(service.icons[0]), "{}", service.id);
         }
         assert!(!is_service_icon("cpu"));
+    }
+
+    /// 帳號清單的彩色標誌在深色卡片上看得清楚（3:1）；疊在標誌裡面的細節不算。
+    #[test]
+    fn coloured_marks_stand_out_on_a_dark_card() {
+        let card = relative_luminance(ColorRgba::new(0.11, 0.11, 0.13, 1.0));
+        for service in deskkit_common::account_services::groups()
+            .iter()
+            .flat_map(|g| g.services)
+        {
+            let name = service.icons[0];
+            if matches!(name, "huggingface" | "opencode") {
+                continue;
+            }
+            for shape in shapes_of(name, false).unwrap_or_default() {
+                let colors = match shape.tint {
+                    Tint::Ink => continue,
+                    Tint::Solid(c) | Tint::Paired { on_dark: c, .. } => [c, c],
+                    Tint::Across(from, to) => [from, to],
+                };
+                for color in colors {
+                    let ratio = contrast_of(relative_luminance(color), card);
+                    assert!(ratio >= 3.0, "{name}: {ratio:.2}");
+                }
+            }
+        }
     }
 }

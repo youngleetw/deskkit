@@ -1,4 +1,5 @@
-//! 服務自己的標誌：由 `docs/THIRD_PARTY_ASSETS.md` 列出的向量圖轉成 24×24 格子的路徑，只改了大小與位置。
+//! 服務自己的標誌：由 `docs/THIRD_PARTY_ASSETS.md` 列出的向量圖轉成 24×24 格子的路徑，只改了大小與位置；
+//! 在深色底上看不清楚的顏色，深色主題改用稍亮的同色（SiliconFlow、智譜、豆包的藍色）。
 //!
 //! 商標屬於各服務，只用來指出是哪一個服務。品牌規範不允許的（Vercel、Meta）不在這裡，使用字母標誌。
 
@@ -484,7 +485,10 @@ pub(super) const ZAI: &[Shape] = &[fill(
 )];
 
 pub(super) const ZHIPU: &[Shape] = &[fill(
-    Tint::Solid(rgb(0x38, 0x59, 0xff)),
+    Tint::Paired {
+        on_dark: rgb(0x58, 0x74, 0xff),
+        on_light: rgb(0x38, 0x59, 0xff),
+    },
     &[
         M(11.99, 21.81),
         C(11.94, 21.81, 11.88, 21.83, 11.84, 21.87),
@@ -887,7 +891,10 @@ pub(super) const ELEVENLABS: &[Shape] = &[fill(
 
 pub(super) const DOUBAO: &[Shape] = &[
     fill(
-        Tint::Solid(rgb(0x1e, 0x37, 0xfc)),
+        Tint::Paired {
+            on_dark: rgb(0x4a, 0x60, 0xff),
+            on_light: rgb(0x1e, 0x37, 0xfc),
+        },
         &[
             M(6.07, 15.26),
             C(6.22, 12.0, 7.71, 10.05, 8.28, 9.41),
@@ -933,7 +940,10 @@ pub(super) const DOUBAO: &[Shape] = &[
         ],
     ),
     fill(
-        Tint::Solid(rgb(0x1e, 0x37, 0xfc)),
+        Tint::Paired {
+            on_dark: rgb(0x4a, 0x60, 0xff),
+            on_light: rgb(0x1e, 0x37, 0xfc),
+        },
         &[
             M(16.47, 5.9),
             C(16.16, 5.58, 15.85, 5.26, 15.54, 4.95),
@@ -1050,7 +1060,10 @@ pub(super) const STEPFUN: &[Shape] = &[fill(
 )];
 
 pub(super) const SILICONFLOW: &[Shape] = &[fill(
-    Tint::Solid(rgb(0x6e, 0x29, 0xf6)),
+    Tint::Paired {
+        on_dark: rgb(0x8a, 0x55, 0xf9),
+        on_light: rgb(0x6e, 0x29, 0xf6),
+    },
     &[
         M(21.86, 6.83),
         L(12.47, 6.83),
