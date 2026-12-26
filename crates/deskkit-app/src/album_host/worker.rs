@@ -354,7 +354,7 @@ impl Finder<'_> {
                 cell: want.cell,
                 pos,
                 index,
-                image: Arc::new(photo.image),
+                image: Arc::new(photo.image.release_after_upload()),
                 date: photo.date.or_else(|| {
                     let local = file.modified + i64::from(self.offset_minutes) * 60;
                     civil_date(local.div_euclid(86_400))

@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::MediaSnapshot;
@@ -22,6 +23,7 @@ use windows::Storage::Streams::DataReader;
 
 use crate::media_clock::{MediaClock, RawTimeline, Reading, seek_target, stamp_to_unix_ms};
 use crate::media_live::{self, LiveMedia};
+use crate::media_names::{Names, Signs};
 use crate::media_watch::MediaSignal;
 use crate::worker::current_unix_ms;
 
@@ -92,6 +94,8 @@ struct SessionHook {
     app: String,
     properties: Option<i64>,
     playback: Option<i64>,
+    /// 曲名等內容改變過，還沒重新讀取
+    renamed: Arc<AtomicBool>,
     timeline: Option<i64>,
 }
 
@@ -105,8 +109,11 @@ fn app_of(session: &Session) -> String {
 impl SessionHook {
     fn new(session: Session, signal: &Arc<MediaSignal>) -> Self {
         let on_properties = Arc::clone(signal);
+        let renamed = Arc::new(AtomicBool::new(true));
+        let on_renamed = Arc::clone(&renamed);
         let properties = session
             .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                on_renamed.store(true, Ordering::Release);
                 on_properties.report();
                 Ok(())
             }))
@@ -130,6 +137,7 @@ impl SessionHook {
             session,
             properties,
             playback,
+            renamed,
             timeline,
         }
     }
@@ -156,6 +164,7 @@ pub(crate) struct MediaWatch {
     // 先解除播放器的通知，再放掉連線
     session: Option<SessionHook>,
     manager: Option<ManagerHook>,
+    names: Names,
     clock: MediaClock,
 }
 
@@ -171,6 +180,7 @@ impl MediaWatch {
     pub(crate) fn release(&mut self) {
         self.session = None;
         self.manager = None;
+        self.names = Names::default();
         self.clock.reset();
         media_live::clear();
     }
@@ -198,7 +208,11 @@ impl MediaWatch {
         }
         let media = hook.manager.GetCurrentSession().ok().and_then(|session| {
             self.listen(&session);
-            read_session(&session, &mut self.clock)
+            // 沒有登記到通知時每次都讀
+            let told = self.session.as_ref().is_none_or(|hook| {
+                hook.properties.is_none() || hook.renamed.swap(false, Ordering::AcqRel)
+            });
+            read_session(&session, &mut self.names, &mut self.clock, told)
         });
         if media.is_none() {
             media_live::clear();
@@ -295,25 +309,41 @@ pub(crate) fn seek_current(request: &SeekRequest) -> SeekOutcome {
     current_session().map_or(SeekOutcome::NotAttempted, |session| seek(&session, request))
 }
 
+/// `(曲名, 創作者, 專輯)`；要等播放器回應。
+fn read_names(session: &Session) -> Option<[String; 3]> {
+    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let text = |value: windows::core::Result<windows::core::HSTRING>| {
+        value
+            .map(|s| s.to_string().trim().to_string())
+            .unwrap_or_default()
+    };
+    Some([
+        text(props.Title()),
+        text(props.Artist()),
+        text(props.AlbumTitle()),
+    ])
+}
+
 fn read_session(
     session: &Session,
+    names: &mut Names,
     clock: &mut MediaClock,
+    told: bool,
 ) -> Option<(MediaSnapshot, Option<MediaTimeline>)> {
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-    let title = props.Title().map(|s| s.to_string()).unwrap_or_default();
-    let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default();
-    let album = props
-        .AlbumTitle()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
     let raw_app = session
         .SourceAppUserModelId()
         .map(|s| s.to_string())
         .unwrap_or_default();
     let source_app = normalize_source_app_name(&raw_app);
 
-    if title.trim().is_empty() && artist.trim().is_empty() && source_app.is_empty() {
+    let raw = read_timeline(session);
+    let signs = Signs {
+        app: &raw_app,
+        length: raw.end.saturating_sub(raw.start),
+        position: raw.position.saturating_sub(raw.start),
+    };
+    let [title, artist, album] = names.get(signs, told, Instant::now(), || read_names(session))?;
+    if title.is_empty() && artist.is_empty() && source_app.is_empty() {
         return None;
     }
 
@@ -330,8 +360,8 @@ fn read_session(
     let timeline = clock.observe(
         Reading {
             app: &raw_app,
-            title: title.trim(),
-            raw: read_timeline(session),
+            title: &title,
+            raw,
             playing: is_playing,
             rate,
             seekable,
@@ -344,8 +374,8 @@ fn read_session(
     let timeline = Some(timeline).filter(|line| line.length_ms > 0);
     media_live::note(
         LiveMedia {
-            title: title.trim().to_string(),
-            artist: artist.trim().to_string(),
+            title: title.clone(),
+            artist: artist.clone(),
             playing: is_playing,
             position: timeline.map(|line| {
                 let position = Duration::from_millis(line.position_at(now_ms));
@@ -354,14 +384,14 @@ fn read_session(
             rate_permille: timeline.map_or(0, |line| line.rate_permille),
             cover: None,
         },
-        || read_cover(&props),
+        || read_cover(&session.TryGetMediaPropertiesAsync().ok()?.get().ok()?),
     );
 
     Some((
         MediaSnapshot {
-            title: title.trim().to_string(),
-            artist: artist.trim().to_string(),
-            album: album.trim().to_string(),
+            title,
+            artist,
+            album,
             source_app,
             is_playing,
             position_secs: timeline.map_or(0, |line| secs(line.position_at(now_ms))),

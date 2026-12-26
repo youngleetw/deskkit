@@ -90,7 +90,7 @@ impl Stage<'_> {
         }
     }
 
-    /// 封面筆刷：填滿以 `(cx, cy)` 為中心、`side` 見方的格子，並繞中心轉 `turn` 圈。
+    /// 封面筆刷：填滿以 `(cx, cy)` 為中心、`side` 見方的格子，並繞中心轉 `turn` 圈；沒有像素可畫時為 `None`。
     ///
     /// # Safety
     /// 同 [`Self::draw`]。
@@ -100,11 +100,13 @@ impl Stage<'_> {
         (cx, cy): (f32, f32),
         side: f32,
         turn: f32,
-    ) -> Result<windows::Win32::Graphics::Direct2D::ID2D1BitmapBrush1, RenderError> {
+    ) -> Result<Option<windows::Win32::Graphics::Direct2D::ID2D1BitmapBrush1>, RenderError> {
         let mut cache = self.resources.photo_bitmaps.borrow_mut();
         cache.evict_stale();
         // SAFETY: 由呼叫端保證。
-        let brush = unsafe { cache.brush(self.ctx, photo)? };
+        let Some(brush) = (unsafe { cache.brush(self.ctx, photo)? }) else {
+            return Ok(None);
+        };
         let (width, height) = photo.size();
         let (sx, sy, sw, sh) = cover(width, height, (side, side));
         let scale = side / sw.max(1.0);
@@ -123,7 +125,7 @@ impl Stage<'_> {
             brush.SetTransform(&raw const transform);
             brush.SetOpacity(1.0);
         }
-        Ok(brush)
+        Ok(Some(brush))
     }
 
     /// # Safety
@@ -202,10 +204,15 @@ impl Stage<'_> {
                     right: center.0 + side * 0.5,
                     bottom: center.1 + side * 0.5,
                 };
-                ctx.FillRectangle(&raw const area, &brush);
+                if let Some(brush) = &brush {
+                    ctx.FillRectangle(&raw const area, brush);
+                }
             }
-            if let Some(photo) = photo {
-                let brush = self.cover_brush(photo, center, label * 2.0, turn)?;
+            let art = match photo {
+                Some(photo) => self.cover_brush(photo, center, label * 2.0, turn)?,
+                None => None,
+            };
+            if let Some(brush) = art {
                 ctx.FillEllipse(&circle(label), &brush);
             } else {
                 ctx.FillEllipse(&circle(label), &make_brush(ctx, BLANK_LABEL)?);
@@ -250,9 +257,12 @@ impl Stage<'_> {
         };
         // SAFETY: 由呼叫端保證。
         unsafe {
-            if let Some(photo) = photo {
-                let side = p.width.max(p.height);
-                let brush = self.cover_brush(photo, center, side, 0.0)?;
+            let side = p.width.max(p.height);
+            let art = match photo {
+                Some(photo) => self.cover_brush(photo, center, side, 0.0)?,
+                None => None,
+            };
+            if let Some(brush) = art {
                 self.ctx.FillRoundedRectangle(&raw const rect, &brush);
                 Ok(())
             } else {

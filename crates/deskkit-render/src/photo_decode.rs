@@ -492,7 +492,9 @@ mod tests {
         let x = if right { w * 3 / 4 } else { w / 4 };
         let y = if bottom { h * 3 / 4 } else { h / 4 };
         let at = ((y * w + x) * 4) as usize;
-        match image.bgra[at..at + 3]
+        let bgra = image.upload(|px| Ok::<_, ()>(px.to_vec()));
+        let bgra = bgra.expect("copy").expect("pixels");
+        match bgra[at..at + 3]
             .iter()
             .map(|v| *v > 128)
             .collect::<Vec<_>>()[..]
@@ -548,7 +550,8 @@ mod tests {
             .expect("decode")
             .image;
         assert_eq!(large.size(), (32, 32));
-        assert!(large.bgra.chunks_exact(4).all(|px| px[3] == 255));
+        let opaque = large.upload(|px| Ok::<_, ()>(px.chunks_exact(4).all(|px| px[3] == 255)));
+        assert_eq!(opaque, Ok(Some(true)));
         // 副檔名與內容不符時看內容
         let renamed = Temp::new("renamed.png", QUADRANTS);
         assert!(decoder.decode(&renamed.0, (16, 16)).is_ok());

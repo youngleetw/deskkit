@@ -11,7 +11,8 @@
 //!
 //! 名稱後面接數字為桌面與預覽的玻璃濃度（例如 `manager-scroll80`；預設 0），
 //! 再加 `-alone` 表示桌面上沒有卡片，只量管理中心自己（例如 `manager-idle-alone`），
-//! 加 `-behind` 表示卡片全部被管理中心擋住。`--seconds` 為每一段的長度。
+//! 加 `-behind` 表示卡片全部被管理中心擋住，
+//! `-covered` 表示全部被其他程式的視窗擋住。`--seconds` 為每一段的長度。
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +35,7 @@ use deskkit_telemetry::{TelemetryChannel, TelemetryWorker, TelemetryWorkerConfig
 use crate::live_thumbs::{
     DesktopState, LiveFeed, MAX_LIVE_SANDBOXES, ThumbnailHost, preview_channels,
 };
-use crate::manager_cover::{Behind, Paint};
+use crate::manager_cover::{Behind, Cover, Paint};
 use crate::{CliOptions, current_unix_ms, load_package_sandbox, new_wasm_host, next_wakeup_due};
 
 /// 桌面上的卡片：套件、模式、尺寸。
@@ -86,7 +87,7 @@ struct Desk {
     draws: usize,
     draw_time: Duration,
     /// 全部被管理中心擋住
-    behind: bool,
+    cover: Option<Cover>,
 }
 
 impl Desk {
@@ -118,7 +119,7 @@ impl Desk {
             let _ = card.sandbox.take_host_actions();
             let now = Instant::now();
             card.behind
-                .set(self.behind && !card.animator.wants_vsync(), now);
+                .set(self.cover.filter(|_| !card.animator.wants_vsync()), now);
             let step = card.animator.step_due(now);
             if !card.dirty && !step {
                 continue;
@@ -267,8 +268,17 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
     {
         let name = name.trim();
         let alone = name.ends_with("-alone");
-        let behind = name.ends_with("-behind");
-        let spec = name.trim_end_matches("-alone").trim_end_matches("-behind");
+        let cover = if name.ends_with("-behind") {
+            Some(Cover::Manager)
+        } else if name.ends_with("-covered") {
+            Some(Cover::Windows)
+        } else {
+            None
+        };
+        let spec = name
+            .trim_end_matches("-alone")
+            .trim_end_matches("-behind")
+            .trim_end_matches("-covered");
         let (spec, unfolded) = spec
             .strip_suffix("-open")
             .map_or((spec, false), |spec| (spec, true));
@@ -286,7 +296,7 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
             },
             length,
             alone,
-            behind,
+            cover,
             unfolded,
         };
         bench.scenario(name, kind)?;
@@ -305,7 +315,7 @@ struct Bench<'a> {
     /// 桌面上沒有卡片：只量管理中心自己
     alone: bool,
     /// 卡片全部被管理中心擋住
-    behind: bool,
+    cover: Option<Cover>,
     /// 小工具庫的內容全部展開
     unfolded: bool,
 }
@@ -365,7 +375,7 @@ impl Bench<'_> {
             last_ts: 0,
             draws: 0,
             draw_time: Duration::ZERO,
-            behind: self.behind,
+            cover: self.cover,
         }
     }
 

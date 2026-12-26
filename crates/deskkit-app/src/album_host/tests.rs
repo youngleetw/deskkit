@@ -280,6 +280,46 @@ fn late_or_calm_switches_do_not_animate() {
 }
 
 #[test]
+fn a_rebuilt_gpu_shows_the_same_photos_again() {
+    let folder = Folder::photos("gpu", 5);
+    let mut stage = Stage::new(&folder.0, &[], None);
+    stage.run();
+    stage.pass(10_000);
+    stage.run();
+    assert!(stage.transition(0).is_some());
+    let (before, status) = (stage.shown(), stage.state());
+    let old = stage.player.photos(stage.now.at).expect("photos");
+    let due = stage.player.next_due(stage.now);
+
+    stage.player.gpu_lost();
+    assert_eq!(stage.transition(0), None, "換掉的照片也不在了");
+    assert_eq!(stage.run(), 1, "只重新解碼一次");
+    assert_eq!((stage.shown(), stage.state()), (before, status));
+    assert_eq!(stage.player.next_due(stage.now), due, "換片時間不變");
+    let new = stage.player.photos(stage.now.at).expect("photos");
+    for (old, new) in old.cells.iter().zip(&new.cells) {
+        assert_ne!(old.current, new.current, "是新的像素");
+    }
+    assert_eq!(stage.run(), 0);
+
+    // 資料夾剛好不在：說明原因，回來之後接著播
+    let away = folder.0.with_extension("away");
+    fs::rename(&folder.0, &away).expect("unplug");
+    stage.player.gpu_lost();
+    stage.run();
+    assert_eq!(stage.state()[0], "missing");
+    assert!(
+        stage.player.photos(stage.now.at).is_none(),
+        "不留下空白的照片"
+    );
+    fs::rename(&away, &folder.0).expect("plug");
+    stage.pass(30_000);
+    stage.run();
+    assert_eq!(stage.state()[0], "ok");
+    assert_eq!(stage.shown().len(), 3);
+}
+
+#[test]
 fn a_missing_folder_keeps_the_photos_until_it_returns() {
     let folder = Folder::photos("missing", 4);
     let away = folder.0.with_extension("away");

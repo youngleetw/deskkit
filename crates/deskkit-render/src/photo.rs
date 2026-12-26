@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 /// 照片裁切時的垂直中心（由上往下的比例）：人臉多半在中間偏上。
@@ -83,32 +83,51 @@ impl PhotoAsset {
     }
 }
 
+/// 照片的像素；複製的 [`PhotoImage`] 共用同一份。
+#[derive(Debug)]
+pub(crate) struct PhotoPixels {
+    bgra: Mutex<Vec<u8>>,
+    /// 放上 GPU 之後就不再需要
+    once: bool,
+}
+
+impl PhotoPixels {
+    /// 像素已經放上 GPU 並從記憶體放掉。
+    pub(crate) fn only_on_gpu(&self) -> bool {
+        self.bgra
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+}
+
 /// 解碼後的一張照片：BGRA、不透明、由上而下，每列 `width × 4` 位元組。
 #[derive(Debug, Clone)]
 pub struct PhotoImage {
     width: u32,
     height: u32,
-    pub(crate) bgra: Arc<[u8]>,
+    pub(crate) pixels: Arc<PhotoPixels>,
     /// 各區塊的相對亮度（`0..=1`，已轉成線性光再取平均後換回感知亮度）
     luma: [[f32; LUMA_GRID]; LUMA_GRID],
     average: [f32; 3],
 }
 
 impl PhotoImage {
-    /// 換成按鈕上的圖片（海報）；像素共用同一份，不複製。超過 512×512 時為 `None`。
+    /// 換成按鈕上的圖片（海報），像素另存一份。超過 512×512 或像素已經放掉時為 `None`。
     #[must_use]
     pub fn to_tile_image(&self) -> Option<crate::TileImage> {
-        (self.width <= 512 && self.height <= 512).then(|| crate::TileImage {
+        let bgra = self.lock();
+        (self.width <= 512 && self.height <= 512 && !bgra.is_empty()).then(|| crate::TileImage {
             width: self.width,
             height: self.height,
-            bgra: Arc::clone(&self.bgra),
+            bgra: Arc::from(bgra.as_slice()),
         })
     }
 }
 
 impl PartialEq for PhotoImage {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.bgra, &other.bgra)
+        Arc::ptr_eq(&self.pixels, &other.pixels)
     }
 }
 
@@ -127,10 +146,51 @@ impl PhotoImage {
         Some(Self {
             width,
             height,
-            bgra: bgra.into(),
+            pixels: Arc::new(PhotoPixels {
+                bgra: Mutex::new(bgra),
+                once: false,
+            }),
             luma,
             average,
         })
+    }
+
+    /// 只給一個繪圖資源快取使用的照片：放上 GPU 之後放掉記憶體裡的像素。
+    ///
+    /// GPU 裝置遺失後要重新解碼。
+    #[must_use]
+    pub fn release_after_upload(self) -> Self {
+        let bgra = std::mem::take(&mut *self.lock());
+        Self {
+            pixels: Arc::new(PhotoPixels {
+                bgra: Mutex::new(bgra),
+                once: true,
+            }),
+            ..self
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.pixels
+            .bgra
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 以像素建立 GPU 上的複本；像素已經放掉時為 `None`。
+    pub(crate) fn upload<T, E>(
+        &self,
+        create: impl FnOnce(&[u8]) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        let mut bgra = self.lock();
+        if bgra.is_empty() {
+            return Ok(None);
+        }
+        let created = create(&bgra)?;
+        if self.pixels.once {
+            *bgra = Vec::new();
+        }
+        Ok(Some(created))
     }
 
     /// `(寬, 高)`（像素）。
@@ -139,10 +199,10 @@ impl PhotoImage {
         (self.width, self.height)
     }
 
-    /// 像素占用的位元組數。
+    /// 還留在記憶體裡的像素（位元組，不含 GPU）。
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        self.bgra.len()
+        self.lock().len()
     }
 
     /// 平均顏色 `(紅, 綠, 藍)`，`0..=1`。
@@ -406,9 +466,7 @@ const SAMPLE_SIDE: u32 = 512;
 #[must_use]
 pub fn sample_photos() -> Arc<Vec<Arc<PhotoImage>>> {
     static CACHE: Mutex<Weak<Vec<Arc<PhotoImage>>>> = Mutex::new(Weak::new());
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(photos) = cache.upgrade() {
         return photos;
     }

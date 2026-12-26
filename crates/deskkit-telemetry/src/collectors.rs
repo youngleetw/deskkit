@@ -4,7 +4,7 @@
 //! - `GetIfTable2` 檢查 `HardwareInterface` 且排除 `FilterInterface`（杜絕 NDIS LWF 雙重計數）
 //! - 以 `InterfaceLuid` 為 Key 逐介面算差值（防止網卡增減產生虛假尖峰）
 //! - 採 `GetBestRoute2` 判定預設路由主網卡並同步取得本機 `IPv4`
-//! - `MIB_IF_TABLE2` 以 RAII Guard 確保永遠呼叫 `FreeMibTable`
+//! - 網路介面表只在介面變動時重新讀取（見 `network_rows`）
 //! - 採集 CPU 即時頻率 (`Processor Frequency` × `% Processor Performance`)
 
 #![allow(unsafe_code)]
@@ -28,9 +28,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
-use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetBestRoute2, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
-};
+use windows::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IF_ROW2, MIB_IPFORWARD_ROW2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET};
 use windows::Win32::Storage::FileSystem::{
@@ -59,6 +57,7 @@ use crate::WirelessCollector;
 use crate::hub::{ChannelSet, TelemetryChannel, TelemetryProvider};
 use crate::media_smtc::MediaWatch;
 use crate::media_watch::MediaSignal;
+use crate::network_rows::{NetworkRows, luid_of};
 use crate::perf_collectors::{BASELINE_MAX_AGE, Lazy, PdhQuery, PerformanceCollectors};
 use crate::volume_watch::{VolumeSignal, WatchedEndpoint};
 
@@ -71,43 +70,6 @@ const IF_TYPE_TUNNEL: u32 = 131;
 /// `MIB_IF_ROW2.InterfaceAndOperStatusFlags` 位元旗標（對應 Windows `netioapi.h` 位元欄位）。
 const FLAG_HARDWARE_INTERFACE: u8 = 0x01;
 const FLAG_FILTER_INTERFACE: u8 = 0x02;
-
-/// `MIB_IF_TABLE2` RAII 守護結構，保證任何提前返回路徑皆會釋放系統配置表記憶體。
-struct MibIfTableGuard(*mut MIB_IF_TABLE2);
-
-impl MibIfTableGuard {
-    fn query() -> Option<Self> {
-        let mut table_ptr = std::ptr::null_mut();
-        // SAFETY: `GetIfTable2` 配置系統 MIB 表，由 `Self::drop` 保證呼叫 `FreeMibTable`。
-        let status = unsafe { GetIfTable2(&raw mut table_ptr) };
-        if status.is_err() || table_ptr.is_null() {
-            None
-        } else {
-            Some(Self(table_ptr))
-        }
-    }
-
-    fn rows(&self) -> &[MIB_IF_ROW2] {
-        // SAFETY: `self.0` 由成功的 `GetIfTable2` 回傳，`NumEntries` 為 `Table` 陣列的合法長度。
-        unsafe {
-            let table = &*self.0;
-            let count = usize::try_from(table.NumEntries).unwrap_or(0);
-            std::slice::from_raw_parts(table.Table.as_ptr(), count)
-        }
-    }
-}
-
-impl Drop for MibIfTableGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: 釋放由 `GetIfTable2` 分配之系統 MIB 記憶體。
-            unsafe {
-                FreeMibTable(self.0.cast());
-            }
-            self.0 = std::ptr::null_mut();
-        }
-    }
-}
 
 /// Windows PDH CPU 查詢器（`% Processor Utility` + 基礎頻率 + `% Processor Performance`）。
 struct PdhCpuQuery {
@@ -505,6 +467,7 @@ pub struct WindowsTelemetryProvider {
     /// 合計使用率；有卡片顯示每個核心時改用 `performance` 的同一次查詢，不開啟這一個
     cpu_query: Lazy<PdhCpuQuery>,
     logical_cores: u16,
+    net_rows: NetworkRows,
     net_baseline: NetworkBaseline,
     battery_health_cache: Option<(Instant, BatteryHealthData)>,
     wireless: WirelessCollector,
@@ -549,6 +512,7 @@ impl WindowsTelemetryProvider {
         Self {
             cpu_query: Lazy::Untried,
             logical_cores,
+            net_rows: NetworkRows::default(),
             net_baseline: NetworkBaseline::default(),
             battery_health_cache: None,
             wireless,
@@ -628,7 +592,7 @@ impl TelemetryProvider for WindowsTelemetryProvider {
 
     #[allow(clippy::too_many_lines)]
     fn sample_network(&mut self, batch: &mut MaskedTelemetryBatch) {
-        let Some(guard) = MibIfTableGuard::query() else {
+        let Some(rows) = self.net_rows.read(Instant::now()) else {
             // 查詢失敗不等於沒有連線：不發布快照
             batch.network = None;
             return;
@@ -680,13 +644,9 @@ impl TelemetryProvider for WindowsTelemetryProvider {
         let mut fallback_traffic: u64 = 0;
         let mut any_up = false;
 
-        for row in guard.rows() {
-            if !is_relevant_hardware_interface(row) {
-                continue;
-            }
+        for row in &rows {
             any_up = true;
-            // SAFETY: `NET_LUID_LH` 為標準 64-bit union，讀取 `.Value` 永遠安全。
-            let luid = unsafe { row.InterfaceLuid.Value };
+            let luid = luid_of(row);
             next_per_luid.insert(
                 luid,
                 InterfaceCounters {
@@ -1004,7 +964,7 @@ fn network_rates(
 /// 2. 排除 Loopback / Tunnel
 /// 3. **必須為 `HardwareInterface` 且不得為 `FilterInterface`**（徹底杜絕 NDIS LWF 篩選器雙倍計算）
 /// 4. 排除 Hyper-V `vEthernet` 虛擬交換器
-fn is_relevant_hardware_interface(row: &MIB_IF_ROW2) -> bool {
+pub(crate) fn is_relevant_hardware_interface(row: &MIB_IF_ROW2) -> bool {
     if row.OperStatus != IfOperStatusUp {
         return false;
     }

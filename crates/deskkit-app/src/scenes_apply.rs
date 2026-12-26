@@ -350,7 +350,6 @@ impl SceneHost {
         sync_all_widget_exclusions(state.widgets, sc.env.desktop_icons);
         sync_telemetry_worker(state.worker, state.widgets);
         *state.last_telemetry_ts = 0;
-        state.worker.set_suspended(sc.env.hidden_all);
         sc.update_positions();
         sc.save_layout();
         // 版面存好之後才把作用中的情境寫進情境檔

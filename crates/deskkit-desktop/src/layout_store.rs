@@ -219,6 +219,10 @@ pub struct PersistedLayout {
     /// 沒有這個欄位或內容看不懂時一律為 `false`；目前只能直接改設定檔，下次啟動生效。
     #[serde(default, deserialize_with = "only_true")]
     pub try_unverified_batteries: bool,
+    /// 卡片被其他程式的視窗整張擋住時不播看不到的動畫。只供出問題時關閉：直接在設定檔改成 `false`，
+    /// 下次啟動生效；沒有這個欄位或內容看不懂時一律為 `true`。
+    #[serde(default = "default_true", deserialize_with = "unless_false")]
+    pub rest_behind_windows: bool,
     /// 「顯示手機電量」：讀取「手機連結」的一個本機檔案，只取手機名稱與電量。
     /// 沒有這個欄位或內容看不懂時一律為 `false`。
     #[serde(default, deserialize_with = "only_true")]
@@ -262,6 +266,11 @@ where
     Ok(deskkit_common::lenient(from)?.unwrap_or_default())
 }
 
+/// 只有明確寫著 `false` 才算關閉；其他內容不讓整份檔案失敗。
+fn unless_false<'de, D: serde::Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
+    Ok(deskkit_common::lenient(from)?.unwrap_or(true))
+}
+
 /// 只有明確寫著 `true` 才算開啟；其他內容不讓整份檔案失敗。
 fn only_true<'de, D: serde::Deserializer<'de>>(from: D) -> Result<bool, D::Error> {
     Ok(deskkit_common::lenient(from)?.unwrap_or(false))
@@ -300,6 +309,7 @@ impl Default for PersistedLayout {
             manager_window_dip: None,
             manager_shelf_size: None,
             try_unverified_batteries: false,
+            rest_behind_windows: true,
             phone_link_battery: false,
             update_rate: UpdateRate::default(),
         }

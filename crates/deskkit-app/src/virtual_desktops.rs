@@ -12,16 +12,16 @@
 //!
 //! 全螢幕暫停的重新評估由主迴圈在同一輪緊接著進行（前景事件本身就會喚醒主迴圈，
 //! 桌面 A 的全螢幕 App 不會讓桌面 B 的卡片繼續暫停）。這個查詢每次約 0.5 ms，所以只在前景
-//! 切換過或距上次滿一秒時才做（[`VirtualDesktopGuard::take_pause_query_due`]）。
+//! 視窗換過、移動過，或距上次滿 5 秒時才做，暫停中則每次醒來都做（[`VirtualDesktopGuard::take_pause_query_due`]）。
 
 #![forbid(unsafe_code)]
 
 use std::time::Instant;
 
 use deskkit_desktop::{
-    DropPreviewWindow, ForegroundWatch, GateDecision, GuardAction, LocateBackoff, Win32Hwnd, gate,
-    locate_desktop_shell, log_due, owner_is_live, pause_query_due, plan_guard_action,
-    window_is_view_candidate,
+    DropPreviewWindow, ForegroundWatch, GateDecision, GuardAction, LocateBackoff, RectI32,
+    Win32Hwnd, foreground_place, gate, locate_desktop_shell, log_due, owner_is_live,
+    pause_query_due, plan_guard_action, window_is_view_candidate,
 };
 
 use crate::ActiveWidget;
@@ -125,6 +125,8 @@ pub struct VirtualDesktopGuard {
     /// 上次查詢全螢幕暫停狀態之後是否切換過前景
     fg_since_pause_query: bool,
     last_pause_query_ms: Option<u64>,
+    /// 上一輪的前景視窗與位置
+    front: (isize, RectI32),
 }
 
 impl VirtualDesktopGuard {
@@ -144,6 +146,7 @@ impl VirtualDesktopGuard {
             view_warned: false,
             fg_since_pause_query: false,
             last_pause_query_ms: None,
+            front: foreground_place(),
         }
     }
 
@@ -197,11 +200,18 @@ impl VirtualDesktopGuard {
     }
 
     /// 這一輪是否要重新查詢全螢幕暫停狀態（在 [`Self::tick`] 之後呼叫）；回傳 `true` 時視為已查詢。
-    /// 前景切換過就立即查（切到另一個虛擬桌面時暫停中的卡片同一輪恢復），否則距上次滿 [`deskkit_desktop::PAUSE_REQUERY_MS`]（0.5 秒）才查：
-    /// 閒置時主迴圈約每秒醒來一次，每次都會查到。
-    pub fn take_pause_query_due(&mut self, now: Instant) -> bool {
+    /// 前景視窗換過或改變大小就立即查（切到另一個虛擬桌面時暫停中的卡片同一輪恢復），其餘見
+    /// [`deskkit_desktop::pause_query_due`]。
+    pub fn take_pause_query_due(&mut self, now: Instant, paused: bool) -> bool {
         let now_ms = self.now_ms(now);
-        let due = pause_query_due(self.fg_since_pause_query, self.last_pause_query_ms, now_ms);
+        let front = foreground_place();
+        self.fg_since_pause_query |= std::mem::replace(&mut self.front, front) != front;
+        let due = pause_query_due(
+            self.fg_since_pause_query,
+            paused,
+            self.last_pause_query_ms,
+            now_ms,
+        );
         if due {
             self.fg_since_pause_query = false;
             self.last_pause_query_ms = Some(now_ms);
@@ -405,13 +415,16 @@ mod tests {
     /// 全螢幕暫停中主迴圈約每 `FULLSCREEN_POLL` 醒來一次（可能早幾毫秒，`FP-11`）：每一次都要重新
     /// 查詢全螢幕狀態，否則離開全螢幕要多等一整輪才恢復更新。
     #[test]
-    fn every_idle_wake_requeries_the_fullscreen_state() {
+    fn every_wake_while_paused_requeries_the_fullscreen_state() {
         let idle = u64::try_from(crate::FULLSCREEN_POLL.as_millis()).unwrap_or(u64::MAX);
         assert!(PAUSE_REQUERY_MS < idle);
         let mut last = Some(0);
         for wake in 1..=10 {
             let now = wake * (idle - 5);
-            assert!(pause_query_due(false, last, now), "wake {wake} at {now} ms");
+            assert!(
+                pause_query_due(false, true, last, now),
+                "wake {wake} at {now} ms"
+            );
             last = Some(now);
         }
     }

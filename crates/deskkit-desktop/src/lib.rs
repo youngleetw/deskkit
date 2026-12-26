@@ -23,6 +23,8 @@ pub mod layout_store;
 pub mod monitors;
 pub mod occlusion;
 pub(crate) mod popup_menu;
+pub mod power_notice;
+pub mod presence;
 pub mod quick_controls;
 pub mod runtime_loop;
 pub mod scene_store;
@@ -35,6 +37,7 @@ pub(crate) mod undo_key;
 pub mod virtual_desktop;
 pub mod widget_menu;
 pub mod window;
+pub mod window_cover;
 
 use thiserror::Error;
 
@@ -89,9 +92,12 @@ pub use monitors::{
     format_topology_summary,
 };
 pub use occlusion::{
-    ForegroundCover, MonitorId, PauseReason, foreground_cover, is_desktop_foreground,
-    is_monitor_covered_by_fullscreen, monitor_id_for_window, query_fullscreen_pause_state,
+    ForegroundCover, MonitorId, PauseReason, foreground_cover, foreground_place,
+    is_desktop_foreground, is_monitor_covered_by_fullscreen, monitor_id_for_window,
+    query_desktop_pause_state, query_fullscreen_pause_state,
 };
+pub use power_notice::is_battery_saver_on;
+pub use presence::{last_input_tick, session_is_active};
 pub use runtime_loop::{
     ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, foreground_event_count,
     pump_pending_messages, register_ui_thread, spawn_waking_relay, thread_cpu_time, ui_vsync_count,
@@ -109,7 +115,7 @@ pub use tray::{
 };
 pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
 pub use virtual_desktop::{
-    ForegroundWatch, GateDecision, GuardAction, LocateBackoff, PAUSE_REQUERY_MS,
+    ForegroundWatch, GateDecision, GuardAction, LocateBackoff, PAUSE_REQUERY_MS, PAUSE_SAFETY_MS,
     SWITCH_DEBOUNCE_MS, gate, log_due, owner_is_live, pause_query_due, plan_guard_action,
     window_is_view_candidate,
 };

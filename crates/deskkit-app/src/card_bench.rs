@@ -1,6 +1,8 @@
 //! `--bench-thumbnails --bench-scenario card-cost`：量測桌面卡片每次重畫的成本，無視窗、可重複。
 //!
 //! 節點來自真實的套件，經過真正的動畫控制器與繪製流程（[`BenchSurface`]），時間以虛擬時鐘推進。
+//! `card-photo` 只量相簿換片，`card-pose` 只量整張卡片的動畫（進場、淡化、懸停，每秒 144 格）。
+//!
 //! 數字為整個行程的 CPU 時間：沒有顯示卡的電腦上也包含軟體繪圖。
 
 #![forbid(unsafe_code)]
@@ -15,6 +17,7 @@ use deskkit_common::{
     FlatNodeKind, FlatUiNode, SemanticColor, ThemeMode, UiNode, WidgetSize, WidgetToneConfig,
 };
 use deskkit_desktop::PerfProcessSample;
+use deskkit_render::photo::{PhotoCell, PhotoMotion, PhotoSet, PhotoTransition, sample_photos};
 use deskkit_render::{
     BenchSurface, Drawn, GAUGE_STEP, PaintResourceCache, RenderPacket, SharedGpuDevice,
     WallpaperBlurCache, WidgetAnimator,
@@ -155,7 +158,7 @@ impl Bench<'_> {
     }
 
     /// 在桌布上來回拖移，每秒 60 格。
-    fn drag(&self, size: WidgetSize, tree: &[FlatUiNode]) -> Result<()> {
+    fn drag(&self, size: WidgetSize, tree: &[FlatUiNode], held: bool) -> Result<()> {
         for (glass, glass_pct) in GLASS {
             let mut card = self.card(size, glass_pct);
             self.play(&mut card, tree, (100, 100))?;
@@ -166,7 +169,10 @@ impl Bench<'_> {
             for at in 0..frames {
                 std::thread::sleep(Duration::from_millis(16));
                 let x = 100 + at * 9;
-                let packet = packet(tree, size, glass_pct, (x, 100 + at * 3));
+                let mut packet = packet(tree, size, glass_pct, (x, 100 + at * 3));
+                if held {
+                    (packet.lift, packet.scale) = (1.0, 1.04);
+                }
                 let shown = card.surface.draw_frame(
                     self.gpu,
                     &mut card.resources,
@@ -178,13 +184,166 @@ impl Bench<'_> {
             }
             let _ = card.surface.pixels()?;
             report(
-                "拖移",
+                if held { "拿起拖移" } else { "拖移" },
                 glass,
                 size,
                 &before,
                 usize::try_from(frames)?,
                 drawn,
             );
+        }
+        Ok(())
+    }
+
+    /// 相簿換片：拼貼只換第一格，單張換整張。
+    #[allow(clippy::cast_precision_loss)]
+    fn photos(&self, dpi_scale: f32) -> Result<()> {
+        const STEPS: usize = 36;
+        let size = WidgetSize::XLarge6x4;
+        let samples = sample_photos();
+        let photo = |at: usize| samples.get(at % samples.len().max(1)).cloned();
+        let image = |asset_id: &str| UiNode::Image {
+            asset_id: asset_id.to_string(),
+            corner_radius: 0.0,
+        };
+        let collage = [
+            "photo:0:0,0,336,344",
+            "photo:1:338,0,174,171",
+            "photo:2:338,173,174,171",
+        ];
+        for (name, cells) in [("拼貼", &collage[..]), ("單張", &["photo:0:fill"][..])] {
+            let nodes = UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: cells.iter().map(|id| image(id)).collect(),
+            }
+            .to_flat_nodes();
+            for (kind, label) in [
+                (PhotoTransition::Fade, "淡入淡出"),
+                (PhotoTransition::Slide, "滑動"),
+                (PhotoTransition::Zoom, "推近"),
+            ] {
+                for (glass, glass_pct) in GLASS {
+                    let mut card = self.card(size, glass_pct);
+                    let (mut before, mut drawn) = (PerfProcessSample::capture(), 0);
+                    let rounds = self.rounds.div_ceil(12);
+                    // 第一輪建立快取，不算
+                    for frame in 0..(rounds + 1) * STEPS {
+                        if frame == STEPS {
+                            let _ = card.surface.pixels()?;
+                            (before, drawn) = (PerfProcessSample::capture(), 0);
+                        }
+                        let (round, step) = (frame / STEPS, frame % STEPS);
+                        let time = step as f32 / (STEPS - 1) as f32;
+                        let cells = (0..cells.len()).map(|at| {
+                            let shown = if at == 0 { round } else { at };
+                            let previous = photo(shown).filter(|_| at == 0 && time < 1.0);
+                            PhotoCell {
+                                current: photo(shown + usize::from(at == 0)),
+                                motion: previous.map(|previous| PhotoMotion {
+                                    previous,
+                                    kind,
+                                    time,
+                                    forward: true,
+                                }),
+                            }
+                        });
+                        let mut packet = packet(&nodes, size, glass_pct, (240, 160));
+                        packet.dpi_scale = dpi_scale;
+                        packet.photos = Some(std::sync::Arc::new(PhotoSet {
+                            cells: cells.collect(),
+                        }));
+                        let shown = card.surface.draw_frame(
+                            self.gpu,
+                            &mut card.resources,
+                            &packet,
+                            self.wallpaper,
+                            &[],
+                        )?;
+                        drawn += usize::from(shown != Drawn::Nothing);
+                    }
+                    let _ = card.surface.pixels()?;
+                    let label = format!("換片每格 {name} {label} {:.0}%", dpi_scale * 100.0);
+                    report(&label, glass, size, &before, rounds * STEPS, drawn);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 整張卡片的動畫，每秒 144 格：進場、桌面淡化、按鈕懸停與按下。
+    fn poses(&self, size: WidgetSize) -> Result<()> {
+        type Start = fn(&mut WidgetAnimator, usize);
+        let starts: [(&str, bool, Start); 4] = [
+            ("進場", true, |_, _| {}),
+            ("桌面淡化", false, |a, round| {
+                a.set_sonoma_faded(round % 2 == 0);
+            }),
+            ("懸停", false, |a, round| {
+                a.set_hovered_action((round % 2 == 0).then_some("go"));
+            }),
+            ("按下", false, |a, round| {
+                a.set_pressed_action((round % 2 == 0).then_some("go"));
+            }),
+        ];
+        let tree = UiNode::VStack {
+            gap: 6.0,
+            padding: 14.0,
+            children: vec![
+                UiNode::text("記憶體", 12.0, false),
+                UiNode::text("31%", 30.0, true),
+                UiNode::text("共 32 GB", 11.0, false),
+                UiNode::Button {
+                    action_id: "go".to_string(),
+                    label: "開始".to_string(),
+                    icon: Some("play".to_string()),
+                },
+            ],
+        }
+        .to_flat_nodes();
+        for (label, entrance, start) in starts {
+            for (glass, glass_pct) in GLASS {
+                let mut card = self.card(size, glass_pct);
+                let rounds = self.rounds.div_ceil(12).max(2);
+                let mut before = PerfProcessSample::capture();
+                let (mut drawn, mut ticks) = (0, 0);
+                for round in 0..=rounds {
+                    if round == 1 {
+                        let _ = card.surface.pixels()?;
+                        (before, drawn, ticks) = (PerfProcessSample::capture(), 0, 0);
+                    }
+                    if entrance {
+                        card.animator = WidgetAnimator::new_with_entrance(true);
+                        card.now = Instant::now() + Duration::from_secs(1);
+                    }
+                    let _ = card.animator.advance(&tree, card.now);
+                    start(&mut card.animator, round);
+                    loop {
+                        card.now += Duration::from_micros(6_944);
+                        let _ = card.animator.advance(&tree, card.now);
+                        let mut packet = packet(&tree, size, glass_pct, (240, 160));
+                        packet.button_states = card.animator.button_states();
+                        packet.opacity = card.animator.opacity();
+                        packet.scale = card.animator.scale();
+                        packet.sonoma_fade = card.animator.sonoma_fade_factor();
+                        let shown = card.surface.draw_frame(
+                            self.gpu,
+                            &mut card.resources,
+                            &packet,
+                            self.wallpaper,
+                            &[],
+                        )?;
+                        drawn += usize::from(shown != Drawn::Nothing);
+                        ticks += 1;
+                        if !card.animator.is_animating() {
+                            break;
+                        }
+                    }
+                }
+                let _ = card.surface.pixels()?;
+                let label = format!("{label}（動畫器 {} 格）", ticks / rounds);
+                report(&label, glass, size, &before, rounds, drawn);
+            }
         }
         Ok(())
     }
@@ -460,6 +619,21 @@ fn cost(
         wallpaper.is_some(),
         bench.rounds
     );
+    match opts.bench_scenario.as_deref() {
+        Some("card-photo") => {
+            for scale in [1.0, 2.0] {
+                bench.photos(scale)?;
+            }
+            return Ok(());
+        }
+        Some("card-pose") => {
+            for size in [WidgetSize::Medium4x2, WidgetSize::XLarge6x4] {
+                bench.poses(size)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let host = new_wasm_host(opts, None)?;
     let mut clock = load(
         &host,
@@ -496,7 +670,9 @@ fn cost(
             )?);
         }
         bench.measure("系統總覽", size, &ticks)?;
-        bench.drag(size, &ticks[0])?;
+        for held in [false, true] {
+            bench.drag(size, &ticks[0], held)?;
+        }
         for (label, by) in [("數字 +1", 1), ("數字 +2", 2), ("數字 +10", 10)] {
             bench.measure(label, size, &[number(31), number(31 + by)])?;
         }

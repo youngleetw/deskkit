@@ -576,6 +576,12 @@ impl TelemetryWorker {
         }
     }
 
+    /// 目前是否為省電降頻模式。
+    #[must_use]
+    pub fn power_saver_mode(&self) -> bool {
+        self.power_saver.load(Ordering::Acquire)
+    }
+
     /// 改變更新速度，立即生效（不重建執行緒、不清空資料）。
     pub fn set_rate(&self, rate: UpdateRate) {
         let prev = self.rate.swap(rate.index(), Ordering::AcqRel);

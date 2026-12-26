@@ -464,7 +464,13 @@ pub(super) fn queue_auto_rotation(widgets: &mut [ActiveWidget], now: Instant, pa
         if now < due {
             continue;
         }
-        if paused || w.stack.hovered || w.covered || w.window.is_dragging() || w.glide.is_some() {
+        if paused
+            || w.stack.hovered
+            || w.covered
+            || w.behind.by_windows()
+            || w.window.is_dragging()
+            || w.glide.is_some()
+        {
             w.stack.next_rotate_at = Some(now + STACK_ROTATE_HOVER_DELAY);
         } else {
             w.stack.request = Some(StackRequest::Rotate);
@@ -1444,7 +1450,7 @@ impl StackToast {
 /// 或其他程式的視窗蓋住卡片。
 fn toast_blocked(hidden_all: bool, rect: RectI32) -> bool {
     hidden_all
-        || query_fullscreen_pause_state().should_suspend()
+        || deskkit_desktop::query_fullscreen_pause_state().should_suspend()
         || deskkit_desktop::foreground_cover(rect) != deskkit_desktop::ForegroundCover::Clear
 }
 

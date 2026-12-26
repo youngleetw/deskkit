@@ -57,6 +57,9 @@ deskkit-sdk = { git = "https://github.com/youngleetw/deskkit", tag = "sdk-0.6.0"
 
 小工具可以使用其他 crate，但要能編譯到 `wasm32-wasip2`，而且不能依賴檔案系統、網路、執行緒或時區資料庫。
 
+Rust 預設給每個 WASM 元件 1 MiB 堆疊，在 Windows 上每張卡片都會實際占用。官方小工具只用 256 KiB；自己的專案可以加一個
+`build.rs`，內容照 [`widgets/stack_size.rs`](../widgets/stack_size.rs)（`rerun-if-changed` 改成 `build.rs`）。
+
 ## 2. `Widget` 介面與生命週期
 
 ```rust
