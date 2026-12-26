@@ -139,6 +139,8 @@ pub struct StoreHost {
     /// 快取是否已經讀過
     loaded: bool,
     list_job: Option<BackgroundTask<(Option<RefreshOutcome>, StoreSnapshot)>>,
+    /// 還在讀快取時使用者就要求連線：讀完接著連線
+    fetch_next: bool,
     last_outcome: Option<RefreshOutcome>,
     /// 上次嘗試連線的時間（UNIX 秒；失敗後也要隔一段時間才自動再試）
     last_attempt_unix: u64,
@@ -180,6 +182,7 @@ impl StoreHost {
             snapshot: StoreSnapshot::default(),
             loaded: false,
             list_job: None,
+            fetch_next: false,
             last_outcome: None,
             last_attempt_unix: 0,
             installs: BTreeMap::new(),
@@ -359,6 +362,7 @@ impl StoreHost {
             return;
         };
         if self.list_job.is_some() {
+            self.fetch_next |= fetch;
             return;
         }
         let (cache, versions) = (self.cache.clone(), self.versions.clone());
@@ -406,9 +410,11 @@ impl StoreHost {
         let Some(job) = &self.list_job else {
             return;
         };
+        let mut only_read = false;
         match job.poll() {
             TaskPoll::Pending => return,
             TaskPoll::Done((outcome, snapshot)) => {
+                only_read = outcome.is_none();
                 self.snapshot = snapshot;
                 self.revocations = self.snapshot.revocations().clone();
                 self.list_revision += 1;
@@ -423,6 +429,9 @@ impl StoreHost {
         self.list_job = None;
         self.forget_outdated_previews();
         self.bump();
+        if std::mem::take(&mut self.fetch_next) && only_read {
+            self.start_list_job(true, now_unix);
+        }
         // 剛讀完快取：需要時接著連線
         if page_open {
             self.page_opened(now_unix);
@@ -446,9 +455,9 @@ impl StoreHost {
         self.revocations.find(wasm_sha256)
     }
 
-    /// 看過任何撤銷。
-    pub fn has_revocations(&self) -> bool {
-        !self.revocations.is_empty()
+    /// 看過的撤銷；一筆都沒有時為 `None`。
+    pub fn revocations(&self) -> Option<&RevocationSet> {
+        (!self.revocations.is_empty()).then_some(&self.revocations)
     }
 
     // ── 安裝 ──

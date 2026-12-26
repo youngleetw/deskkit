@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, PackageSource};
 use deskkit_common::preview_png::PreviewImage;
-use deskkit_common::store_index::{StoreConfig, StoreWidget, size_name};
+use deskkit_common::store_index::{RevocationSet, StoreConfig, StoreWidget, size_name};
 use deskkit_common::{PermissionItem, ThemeMode, WidgetManifest, WidgetSize};
 use deskkit_connect::store::StoreSource;
 use deskkit_render::{
@@ -27,6 +27,35 @@ use crate::store_host::{InstallState, ListStatus, PreviewLookup, ReadyPackage, S
 
 /// 被倉庫停用、不能載入的已安裝小工具：ID → 給使用者看的原因。
 static BLOCKED: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+/// 目前看過的停用通知；倉庫沒有設定或沒有任何停用時為 `None`。
+static REVOKED: RwLock<Option<RevocationSet>> = RwLock::new(None);
+
+/// 套件清單剛換過（安裝、更新、復原解除安裝）：決定載入哪些小工具之前重新比對停用通知。
+/// 等到下一輪 [`StoreDesk::sync_blocked`] 才比對的話，停用的版本會先跑起來。
+pub fn recheck_blocked(registry: &PackageRegistry, wasm_sha256: &dyn Fn(&Path) -> Option<String>) {
+    let revoked = REVOKED.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(revoked) = revoked.as_ref() else {
+        return;
+    };
+    let blocked = blocked_among(registry, revoked, wasm_sha256);
+    *BLOCKED.write().unwrap_or_else(PoisonError::into_inner) = blocked;
+}
+
+/// 使用者安裝的小工具裡，`widget.wasm` 被停用的那些。
+fn blocked_among(
+    registry: &PackageRegistry,
+    revoked: &RevocationSet,
+    wasm_sha256: &dyn Fn(&Path) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let all = registry.all().into_iter();
+    all.filter(|pkg| pkg.source == PackageSource::UserInstalled)
+        .filter_map(|pkg| {
+            let hash = wasm_sha256(&pkg.package_dir.join("widget.wasm"))?;
+            let found = revoked.find(&hash)?;
+            Some((pkg.id().to_string(), revoked_text(&found.reason)))
+        })
+        .collect()
+}
 
 /// 這個已安裝的小工具被倉庫停用的原因；沒有停用時為 `None`。
 #[must_use]
@@ -109,30 +138,21 @@ impl StoreDesk {
         if !self.host.configured() {
             return false;
         }
-        let installed = || {
-            let all = registry.all().into_iter();
-            all.filter(|pkg| pkg.source == PackageSource::UserInstalled)
-        };
         let mut hasher = DefaultHasher::new();
         self.host.list_revision().hash(&mut hasher);
-        for pkg in installed() {
+        let all = registry.all().into_iter();
+        for pkg in all.filter(|pkg| pkg.source == PackageSource::UserInstalled) {
             (pkg.id(), &pkg.manifest_sha256, pkg.version()).hash(&mut hasher);
         }
         let key = hasher.finish();
         if self.checked.replace(key) == Some(key) {
             return false;
         }
-        let blocked: BTreeMap<String, String> = if self.host.has_revocations() {
-            installed()
-                .filter_map(|pkg| {
-                    let hash = wasm_sha256(&pkg.package_dir.join("widget.wasm"))?;
-                    let revoked = self.host.revocation(&hash)?;
-                    Some((pkg.id().to_string(), revoked_text(&revoked.reason)))
-                })
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
+        let revoked = self.host.revocations();
+        let blocked = revoked
+            .map(|revoked| blocked_among(registry, revoked, wasm_sha256))
+            .unwrap_or_default();
+        *REVOKED.write().unwrap_or_else(PoisonError::into_inner) = revoked.cloned();
         if self.blocked == blocked {
             return false;
         }
@@ -735,4 +755,4 @@ pub fn installed_message(name: &str, update: bool) -> String {
 
 pub mod preview;
 #[cfg(test)]
-mod tests;
+pub mod tests;

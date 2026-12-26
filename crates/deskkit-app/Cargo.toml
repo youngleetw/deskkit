@@ -33,3 +33,5 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # 測試當下產生金鑰並簽署假的社群清單
 ed25519-dalek.workspace = true
+# 把測試用的 WAT 編成真正的 widget.wasm（wasmtime 已經用到的同一個套件）
+wat = "1"

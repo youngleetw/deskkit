@@ -77,33 +77,48 @@ impl Bench {
         StoreHost::new(&self.data, Some(self.config.clone()), source)
     }
 
-    fn put(&self, url: String, bytes: Vec<u8>) {
+    pub fn put(&self, url: String, bytes: Vec<u8>) {
         self.store.files.lock().unwrap().insert(url, bytes);
     }
 
     fn publish(&self, index: &Value) {
+        self.publish_signed_by(&self.key, index);
+    }
+
+    fn publish_signed_by(&self, key: &SigningKey, index: &Value) {
         let bytes = serde_json::to_vec(index).unwrap();
-        let signature = self.key.sign(&bytes).to_bytes().to_vec();
+        let signature = key.sign(&bytes).to_bytes().to_vec();
         self.put(self.config.index_url(), bytes);
         self.put(self.config.signature_url(), signature);
     }
 
     /// 放上一個版本的套件與清單。
     pub fn publish_package(&self, sequence: u64, manifest: &str, revoked: &[&str]) {
-        let package = write_zip(&[
-            ("manifest.toml", manifest.as_bytes()),
-            ("widget.wasm", WASM),
-        ])
-        .unwrap();
-        self.publish(&index(sequence, manifest, &package, revoked));
-        self.put(package_url(), package);
+        self.publish_release(sequence, &Release::new("1.2.0", manifest, WASM), revoked);
+    }
+
+    /// 放上 `release` 這個版本的套件與清單。
+    pub fn publish_release(&self, sequence: u64, release: &Release<'_>, revoked: &[&str]) {
+        self.publish(&index(sequence, release, revoked));
+        self.put(package_url(release.version), release.package.clone());
+    }
+
+    /// 同樣的內容，但清單以另一把金鑰簽署。
+    pub fn publish_forged(&self, sequence: u64, release: &Release<'_>) {
+        let other = SigningKey::from_bytes(&[7; 32]);
+        self.publish_signed_by(&other, &index(sequence, release, &[]));
+    }
+
+    /// 倉庫連不上。
+    pub fn go_offline(&self) {
+        self.store.files.lock().unwrap().clear();
     }
 
     pub fn asked(&self) -> usize {
         self.store.asked.lock().unwrap().len()
     }
 
-    fn staging_is_empty(&self) -> bool {
+    pub fn staging_is_empty(&self) -> bool {
         fs::read_dir(self.data.join("staging")).map_or(true, |dir| dir.count() == 0)
     }
 }
@@ -111,6 +126,29 @@ impl Bench {
 impl Drop for Bench {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.data);
+    }
+}
+
+/// 一個版本的套件。
+pub struct Release<'a> {
+    version: &'a str,
+    manifest: &'a str,
+    wasm: &'a [u8],
+    pub package: Vec<u8>,
+}
+
+impl<'a> Release<'a> {
+    pub fn new(version: &'a str, manifest: &'a str, wasm: &'a [u8]) -> Self {
+        let files = [
+            ("manifest.toml", manifest.as_bytes()),
+            ("widget.wasm", wasm),
+        ];
+        Self {
+            version,
+            manifest,
+            wasm,
+            package: write_zip(&files).unwrap(),
+        }
     }
 }
 
@@ -140,11 +178,13 @@ preferred_interval_ms = 60000
     )
 }
 
-fn package_url() -> String {
-    format!("https://github.com/{REPO}/releases/download/{ID}-1.2.0/water-1.2.0.dkwidget")
+pub fn package_url(version: &str) -> String {
+    format!("https://github.com/{REPO}/releases/download/{ID}-{version}/water-{version}.dkwidget")
 }
 
-fn index(sequence: u64, manifest: &str, package: &[u8], revoked: &[&str]) -> Value {
+fn index(sequence: u64, release: &Release<'_>, revoked: &[&str]) -> Value {
+    let (version, package) = (release.version, &release.package);
+    let clipboard = release.manifest.contains("clipboard_write = true # listed");
     let revoked: Vec<Value> = revoked
         .iter()
         .map(|hash| json!({"id": ID, "wasm_sha256": [hash], "reason": "不安全", "date": "2026-12-20"}))
@@ -157,14 +197,14 @@ fn index(sequence: u64, manifest: &str, package: &[u8], revoked: &[&str]) -> Val
             "source": format!("https://github.com/{REPO}/tree/{}/widgets/{ID}", "a".repeat(40)),
             "review": format!("https://github.com/{REPO}/pull/128"),
             "latest": {
-                "version": "1.2.0", "published": "2026-12-18",
+                "version": version, "published": "2026-12-18",
                 "min_host_version": "0.11.0", "wit_version": "0.6.0",
-                "package": {"url": package_url(), "size": package.len(), "sha256": sha256_hex(package)},
-                "manifest_sha256": sha256_hex(manifest.as_bytes()), "wasm_sha256": sha256_hex(WASM),
-                "permissions": {"telemetry": [], "filesystem": "none", "clipboard_write": false,
+                "package": {"url": package_url(version), "size": package.len(), "sha256": sha256_hex(package)},
+                "manifest_sha256": sha256_hex(release.manifest.as_bytes()), "wasm_sha256": sha256_hex(release.wasm),
+                "permissions": {"telemetry": [], "filesystem": "none", "clipboard_write": clipboard,
                     "open_uri_domains": [], "host_actions": []},
                 "styles": [{"value": "default", "label": "標準", "sizes": ["small_2x2"]}],
-                "previews": {"url": format!("https://github.com/{REPO}/releases/download/{ID}-1.2.0/previews.zip"),
+                "previews": {"url": format!("https://github.com/{REPO}/releases/download/{ID}-{version}/previews.zip"),
                     "size": 10, "sha256": sha256_hex(b"previews")}
             }
         }],
@@ -251,6 +291,24 @@ fn the_list_is_asked_for_at_most_once_an_hour_and_shown_from_the_cache_meanwhile
 }
 
 #[test]
+fn asking_to_connect_while_the_cache_is_read_is_not_lost() {
+    let bench = Bench::new("early");
+    bench.publish_package(5, &manifest(""), &[]);
+    drop(connected(&bench));
+    let mut host = bench.host();
+    host.page_opened(NOW + 60);
+    assert!(host.refreshing(), "reading the cache");
+    host.retry(NOW + 60);
+    wait(&mut host, NOW + 60, |host| !host.refreshing());
+    assert_eq!(bench.asked(), 4);
+    // 已經在連線時再按一次不會多連一次
+    host.retry(NOW + 60);
+    host.retry(NOW + 60);
+    wait(&mut host, NOW + 60, |host| !host.refreshing());
+    assert_eq!(bench.asked(), 6);
+}
+
+#[test]
 fn offline_keeps_the_list_and_old_lists_are_called_old() {
     let bench = Bench::new("offline");
     bench.publish_package(5, &manifest(""), &[]);
@@ -324,7 +382,12 @@ fn a_package_that_asks_for_more_than_the_list_says_is_not_installed() {
 fn failures_say_why_and_can_be_retried() {
     let bench = Bench::new("retry");
     bench.publish_package(5, &manifest(""), &[]);
-    let package = bench.store.files.lock().unwrap().remove(&package_url());
+    let package = bench
+        .store
+        .files
+        .lock()
+        .unwrap()
+        .remove(&package_url("1.2.0"));
     let mut host = connected(&bench);
     host.install(ID);
     wait(&mut host, NOW, |host| !host.downloading());
@@ -333,12 +396,12 @@ fn failures_say_why_and_can_be_retried() {
     let package = package.unwrap();
     let mut changed = package.clone();
     changed[40] ^= 1;
-    bench.put(package_url(), changed);
+    bench.put(package_url("1.2.0"), changed);
     host.install(ID);
     wait(&mut host, NOW, |host| !host.downloading());
     let mismatch = InstallState::Failed(ui_copy::STORE_FAIL_MISMATCH.to_string());
     assert_eq!(host.install_state(ID), Some(mismatch));
-    bench.put(package_url(), package);
+    bench.put(package_url("1.2.0"), package);
     host.install(ID);
     wait(&mut host, NOW, |host| !host.downloading());
     host.install_finished(ID, Err("壞了".to_string()));

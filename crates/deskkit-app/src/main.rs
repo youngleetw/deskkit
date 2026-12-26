@@ -77,6 +77,10 @@ mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
 mod store_desk;
+// 社群小工具從清單到刪除的整條路，要在本機編譯，正式版（無 JIT）交給 `wgt.exe`
+#[cfg(test)]
+#[cfg(feature = "jit")]
+mod store_e2e_tests;
 mod store_host;
 mod store_previews;
 mod style_matrix;
@@ -13090,13 +13094,40 @@ fn apply_store_package(
     state: &mut InstalledApplyState<'_>,
     env_: &InstalledApplyEnv<'_>,
 ) {
-    ctx.wasm_host
-        .set_trusted_artifacts(load_host_trust(ctx.opts));
-    ctx.wasm_host.evict_widget(widget_id);
-    if state.registry.get(widget_id).is_none() {
-        state.persisted.install_to_library(widget_id);
-    }
+    adopt_store_package(
+        ctx.wasm_host,
+        ctx.opts,
+        state.registry,
+        state.persisted,
+        widget_id,
+    );
     reload_and_rebuild(ctx, state, env_);
+}
+
+/// 重新載入桌面之前：讀進新的信任紀錄、丟掉舊版的程式碼，第一次安裝的放進小工具庫。
+fn adopt_store_package(
+    wasm_host: &WasmComponentHost,
+    opts: &CliOptions,
+    registry: &PackageRegistry,
+    persisted: &mut PersistedLayout,
+    widget_id: &str,
+) {
+    wasm_host.set_trusted_artifacts(load_host_trust(opts));
+    wasm_host.evict_widget(widget_id);
+    if registry.get(widget_id).is_none() {
+        persisted.install_to_library(widget_id);
+    }
+}
+
+/// 重新探索套件並決定桌面上要有哪些小工具。
+fn rediscover(
+    dirs: &[(PathBuf, PackageSource)],
+    registry: &mut PackageRegistry,
+    persisted: &mut PersistedLayout,
+) -> Vec<ActiveSpec> {
+    *registry = persisted.discover_packages(dirs);
+    store_desk::recheck_blocked(registry, &cached_file_sha256);
+    resolve_active_packages(registry, persisted)
 }
 
 /// 套件或啟用清單改變後：重新探索註冊表、差異重建小工具、套用鎖定與顯示狀態並保存佈局。
@@ -13106,8 +13137,7 @@ fn reload_and_rebuild(
     env_: &InstalledApplyEnv<'_>,
 ) {
     let dirs = resolve_package_search_dirs(ctx.opts.packages_dir.as_deref());
-    *state.registry = state.persisted.discover_packages(&dirs);
-    *state.active_specs = resolve_active_packages(state.registry, state.persisted);
+    *state.active_specs = rediscover(&dirs, state.registry, state.persisted);
     for w in state.widgets.iter_mut() {
         w.stack.stale = true;
     }

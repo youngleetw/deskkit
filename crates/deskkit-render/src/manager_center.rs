@@ -16019,7 +16019,7 @@ unsafe fn paint_consent_row(
         )
     }
 }
-/// 底部按鈕（macOS 慣例）：「取消」在左、「安裝」在最右側；預設按鈕仍是「取消」（強調色，Enter／Esc 都是取消），
+/// 底部按鈕（macOS 慣例）：「取消」在左、「安裝」（更新時為「更新」）在最右側；預設按鈕仍是「取消」（強調色，Enter／Esc 都是取消），
 /// 「安裝」為一般按鈕，必須明確點選。回傳 `(安裝, 取消)` 的範圍。
 unsafe fn paint_consent_footer(
     ctx: &ID2D1DeviceContext,
@@ -16029,10 +16029,14 @@ unsafe fn paint_consent_footer(
     ui: &ManagerUiState,
 ) -> Result<(D2D_RECT_F, D2D_RECT_F), RenderError> {
     let btn_y = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
+    let label = ui
+        .consent
+        .as_ref()
+        .map_or("安裝", |view| view.summary.confirm_label());
     let (install, cancel) = consent_footer_buttons(
         geom.text_r,
         btn_y,
-        button_width(dwrite, "安裝").max(76.0),
+        button_width(dwrite, label).max(76.0),
         button_width(dwrite, "取消").max(76.0),
     );
     // SAFETY: 呼叫端保證位於有效繪製階段。
@@ -16041,7 +16045,7 @@ unsafe fn paint_consent_footer(
             ctx,
             dwrite,
             install,
-            "安裝",
+            label,
             ButtonKind::Normal,
             ui.hovered == Some(HitId::ConsentInstall),
             colors,
