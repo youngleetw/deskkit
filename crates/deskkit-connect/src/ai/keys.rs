@@ -174,13 +174,6 @@ pub(super) static SERVICES: &[KeyService] = &[
             fal,
         )
     },
-    // https://deepinfra.com/docs 的 payment/checklist：儲值餘額以負數表示
-    bearer(
-        "deepinfra",
-        &["api.deepinfra.com"],
-        "/payment/checklist?compute_owed=true",
-        |v, _| money_of(-number(v.get("stripe_balance"))?, Unit::Usd),
-    ),
     // https://docs.linkup.so 的 credits/balance
     bearer(
         "linkup",
@@ -420,9 +413,21 @@ fn deepseek(value: &Value, _now: i64) -> Option<UsageSnapshot> {
         Some((number(info.get("total_balance"))?, unit, info))
     }
     let infos = value.get("balance_infos")?.as_array()?;
-    let found = infos.iter().filter_map(read);
-    let (amount, unit, info) =
-        found.reduce(|best, next| if next.0 > best.0 { next } else { best })?;
+    // 兩種幣別不能比大小：有錢的在前，都有錢時固定先列人民幣
+    let has = |amount: f64| amount >= 0.01;
+    let mut found: Vec<_> = infos.iter().filter_map(read).collect();
+    found.sort_by_key(|(amount, unit, _)| (!has(*amount), *unit != Unit::Cny));
+    let (amount, unit, info) = *found.first()?;
+    let other = found.iter().find(|(a, u, _)| *u != unit && has(*a));
+    if let Some((more, other, _)) = other {
+        // 另一種幣別的餘額各列一項，不相加也不換算
+        let name = if *other == Unit::Usd {
+            "美元餘額"
+        } else {
+            "人民幣餘額"
+        };
+        return snapshot_of(amount, unit, vec![balance_part(name, *more, *other)?]);
+    }
     let parts = [
         ("儲值", info.get("topped_up_balance")),
         ("贈送", info.get("granted_balance")),
@@ -442,20 +447,29 @@ fn moonshot(value: &Value, unit: Unit) -> Option<UsageSnapshot> {
 
 /// 餘額與它的組成；有任何一部分讀不到或是負數時只有餘額。
 fn split(amount: f64, unit: Unit, parts: &[(&str, Option<&Value>)]) -> Option<UsageSnapshot> {
-    let mut quotas = vec![balance(amount, unit)?];
     let read = |(name, value): &(&str, Option<&Value>)| {
-        let part = balance(number(*value).filter(|v| *v >= 0.0)?, unit)?;
-        let Window::Balance { hundredths, unit } = part.window else {
-            return None;
-        };
-        Some(Quota {
-            group: (*name).to_string(),
-            window: Window::Part { hundredths, unit },
-            ..part
-        })
+        balance_part(name, number(*value).filter(|v| *v >= 0.0)?, unit)
     };
     let parts: Option<Vec<Quota>> = parts.iter().map(read).collect();
-    quotas.extend(parts.unwrap_or_default());
+    snapshot_of(amount, unit, parts.unwrap_or_default())
+}
+
+/// 餘額底下的一項。
+fn balance_part(name: &str, amount: f64, unit: Unit) -> Option<Quota> {
+    let part = balance(amount, unit)?;
+    let Window::Balance { hundredths, unit } = part.window else {
+        return None;
+    };
+    Some(Quota {
+        group: name.to_string(),
+        window: Window::Part { hundredths, unit },
+        ..part
+    })
+}
+
+fn snapshot_of(amount: f64, unit: Unit, parts: Vec<Quota>) -> Option<UsageSnapshot> {
+    let mut quotas = vec![balance(amount, unit)?];
+    quotas.extend(parts);
     UsageSnapshot::new(None, quotas)
 }
 
@@ -476,17 +490,20 @@ fn glm(value: &Value, now: i64) -> Option<UsageSnapshot> {
     };
     let now = u64::try_from(now).unwrap_or(0);
     let tokens = of("TOKENS_LIMIT");
-    let count = tokens.len();
+    // 重置時間在 5 小時之後的一定不是 5 小時的額度
+    let far = |reset: Option<u64>| reset.is_some_and(|r| r > now + FIVE_HOURS + 600);
+    let (count, weekly) = (tokens.len(), tokens.iter().filter(|t| far(t.1)).count());
     let mut quotas: Vec<Quota> = tokens
         .into_iter()
-        .enumerate()
         .take(2)
-        .map(|(at, (used, reset))| {
-            // 重置時間在 5 小時之後的一定不是 5 小時的額度
-            let far = reset.is_some_and(|r| r > now + FIVE_HOURS + 600);
-            let weekly = far || (count > 1 && at == 1);
-            let window = if weekly { ONE_WEEK } else { FIVE_HOURS };
-            Quota::plain(Window::Seconds(window), used, reset)
+        .map(|(used, reset)| {
+            let window = match (far(reset), count, weekly) {
+                (true, _, 1) => Window::Seconds(ONE_WEEK),
+                (false, 1, _) | (false, 2, 1) => Window::Seconds(FIVE_HOURS),
+                // 分不出來（例如每週的額度也在 5 小時內重置）：不寫時段，不用重置的先後猜
+                _ => Window::Unknown,
+            };
+            Quota::plain(window, used, reset)
         })
         .collect();
     quotas.extend(

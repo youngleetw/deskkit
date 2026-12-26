@@ -609,6 +609,7 @@ fn ai_usage() -> Vec<AuditSample> {
     let with_balance = |provider: &str, quotas: &[AiQuota], balance: &str| {
         format!("{};,balance,,,{balance}", entry(provider, "", quotas))
     };
+    let two_currencies = with_balance("deepseek", &[], "12345.67,cny;美元餘額,part,,,1234.56,usd");
     let codex = entry("codex", "ChatGPT Plus", &ai_windows(42, 29));
     let claude = entry("claude", "", &ai_windows(0, 100));
     // 四項額度都有重置時間
@@ -744,6 +745,19 @@ fn ai_usage() -> Vec<AuditSample> {
                 &[],
                 "1234.56,cny;儲值,part,,,1134.56,cny;贈送,part,,,100.00,cny",
             )])],
+        )
+        .with_config("active_provider", "deepseek"),
+        // 同一個服務有兩種幣別的餘額：自己一張卡，以及和其他服務並列
+        sample("two-currencies", &[wire(&[&two_currencies])])
+            .with_config("active_provider", "deepseek"),
+        sample(
+            "two-currencies-shared",
+            &[wire(&[
+                &codex,
+                &two_currencies,
+                &with_balance("moonshot", &[], "49.58,usd"),
+                &with_balance("poe", &[], "1250,points"),
+            ])],
         )
         .with_config("active_provider", "deepseek"),
         sample("all-refused", &[all_bare("refused")]),

@@ -251,13 +251,13 @@ impl<'a> View<'a> {
                     Self::bar(pct, color),
                 ]);
             }
-            Critical::Balance(_, balance) => {
+            Critical::Balance(section, balance) => {
                 let (amount, unit) = balance.brief();
                 children.extend([
                     vstack(
                         0.0,
                         vec![
-                            center_note(remark.unwrap_or(BALANCE_LABEL)),
+                            center_note(remark.unwrap_or(balance_label(section.usage, true))),
                             center_value(&amount, fit_size(&amount, 18.0, NARROW)),
                             center_note(unit),
                         ],
@@ -314,7 +314,7 @@ impl<'a> View<'a> {
             Critical::Balance(_, balance) => {
                 let amount = balance.text();
                 let size = fit_size(&amount, 19.0, SHORT);
-                let label = remark.unwrap_or(BALANCE_LABEL);
+                let label = remark.unwrap_or(balance_label(section.usage, true));
                 vec![
                     hstack(
                         GAP,
@@ -519,7 +519,7 @@ impl<'a> View<'a> {
                 if !quotas.is_empty() {
                     children.push(vstack(scale.group_gap, groups.collect()));
                 }
-                children.extend(Self::balance(section, scale));
+                children.extend(Self::balance(section, scale, true));
                 vstack(scale.gap, children)
             }
             Style::Tightest(scale) => {
@@ -528,7 +528,7 @@ impl<'a> View<'a> {
                 let mut children = vec![Self::tall_head(section, scale, kept.or(more))];
                 match tightest(quotas) {
                     Some(quota) => children.push(self.tall_cell(section, quota, true, scale)),
-                    None => children.extend(Self::balance(section, scale)),
+                    None => children.extend(Self::balance(section, scale, true)),
                 }
                 vstack(scale.gap, children)
             }
@@ -584,7 +584,10 @@ impl<'a> View<'a> {
     fn tall_line(&self, section: &Section<'_>, stale: Option<String>) -> UiNode {
         const SCALE: Scale = Scale::NORMAL;
         let quota = tightest(&section.usage.quotas);
-        let label = quota.map_or_else(|| BALANCE_LABEL.to_string(), |q| q.window.label());
+        let label = quota.map_or_else(
+            || balance_label(section.usage, false).to_string(),
+            |q| q.window.label(),
+        );
         let room = TALL - SCALE.icon - 14.0 - text_ems(section.provider.short) * SCALE.title * 1.05;
         let label = (text_ems(&label) * FONT_CAPTION_MIN_DIP <= room).then_some(label);
         let head = Self::tall_head(section, SCALE, stale.or(label));
@@ -682,7 +685,7 @@ impl<'a> View<'a> {
                     children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer, parts]);
                 }
             } else {
-                children.extend(Self::balance(section, Scale::MEDIUM));
+                children.extend(Self::balance(section, Scale::MEDIUM, true));
             }
         }
         children
@@ -765,7 +768,7 @@ impl<'a> View<'a> {
             }));
             children.push(vstack(scale.gap, rows));
         }
-        if let Some(balance) = Self::balance(section, scale) {
+        if let Some(balance) = Self::balance(section, scale, true) {
             children.extend([UiNode::Spacer, balance]);
         }
         children

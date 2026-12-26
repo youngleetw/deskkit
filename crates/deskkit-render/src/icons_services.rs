@@ -174,7 +174,6 @@ fn shapes_of(name: &str, mono: bool) -> Option<&'static [Shape]> {
         "factory" => brands::FACTORY,
         "tavily" => brands::TAVILY,
         "fal" => brands::FAL,
-        "deepinfra" => brands::DEEPINFRA,
         "meshy" => brands::MESHY,
         "tripo" => brands::TRIPO,
         "parallel" => brands::PARALLEL,

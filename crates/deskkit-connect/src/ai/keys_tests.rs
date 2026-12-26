@@ -93,12 +93,6 @@ fn documented_balances_are_read() {
             2_450,
             Unit::Usd,
         ),
-        (
-            "deepinfra",
-            r#"{"stripe_balance":-12.34}"#,
-            1_234,
-            Unit::Usd,
-        ),
         ("linkup", r#"{"balance":123.456}"#, 12_345, Unit::Points),
         ("meshy", r#"{"balance":1000}"#, 100_000, Unit::Points),
         (
@@ -171,6 +165,25 @@ fn a_balance_is_split_only_as_reported() {
         parts("moonshotcn", r#"{"data":{"available_balance":4}}"#),
         []
     );
+    // 兩種幣別不比大小：空的不算；都有錢時先列人民幣，另一種自成一項
+    let both = |cny: &str, usd: &str| {
+        format!(
+            r#"{{"balance_infos":[{{"currency":"USD","total_balance":"{usd}"}},{{"currency":"CNY","total_balance":"{cny}"}}]}}"#
+        )
+    };
+    assert_eq!(
+        amount("deepseek", &both("0.00", "5.00")),
+        Some((500, Unit::Usd))
+    );
+    assert_eq!(parts("deepseek", &both("0.00", "5.00")), []);
+    assert_eq!(
+        amount("deepseek", &both("3.00", "0")),
+        Some((300, Unit::Cny))
+    );
+    assert_eq!(amount("deepseek", &both("0", "0")), Some((0, Unit::Cny)));
+    let two = both("3.00", "5.00");
+    assert_eq!(amount("deepseek", &two), Some((300, Unit::Cny)));
+    assert_eq!(parts("deepseek", &two), [("美元餘額".to_string(), 500)]);
     // 寫進快取再讀出來，交給小工具的內容相同；設定頁只寫總額
     let dir = Dir::new();
     keyed(&dir, "deepseek");
@@ -181,6 +194,10 @@ fn a_balance_is_split_only_as_reported() {
     assert!(live.contains(wire), "{live}");
     let shown = crate::ai_login::usage_line("deepseek", &dir.0);
     assert_eq!(shown.as_deref(), Some("餘額 ¥110.00"));
+    let snapshot = read("deepseek", &two).expect("usage");
+    crate::ai_login::record(&dir.0, "deepseek", &FetchOutcome::Ok(snapshot));
+    let shown = crate::ai_login::usage_line("deepseek", &dir.0);
+    assert_eq!(shown.as_deref(), Some("餘額 ¥3.00，美元餘額 $5.00"));
 }
 
 #[allow(clippy::too_many_lines)] // 一個服務一筆範例
@@ -223,6 +240,20 @@ fn documented_quotas_are_read() {
         "zai",
         &glm(&tokens(42, later)),
         &[("", "604800", 42, Some(later))],
+    );
+    // 一週快結束時，每週的額度可能比 5 小時的先重置：分不出來就不寫時段
+    let sooner = soon - 600;
+    check(
+        "zai",
+        &glm(&format!("{},{}", tokens(18, soon), tokens(42, sooner))),
+        &[("", "", 42, Some(sooner)), ("", "", 18, Some(soon))],
+    );
+    // 還沒開始用的 5 小時額度沒有重置時間；另一項在好幾天後，所以分得出來
+    let idle = r#"{"type":"TOKENS_LIMIT","percentage":0}"#;
+    check(
+        "zai",
+        &glm(&format!("{},{idle}", tokens(42, later))),
+        &[("", "18000", 0, None), ("", "604800", 42, Some(later))],
     );
     check(
         "ollama",
@@ -412,12 +443,13 @@ fn a_rate_limit_keeps_the_key_and_waits() {
 /// 檢查的紀錄全程式共用一份。
 static CHECKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn check(
-    dir: &Dir,
-    id: &'static str,
-    key: &str,
-    world: &Script,
-) -> (Option<UsageSnapshot>, Option<KeyState>) {
+pub(in crate::ai_login) fn checks() -> std::sync::MutexGuard<'static, ()> {
+    CHECKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn check(dir: &Dir, id: &'static str, key: &str, world: &Script) -> (bool, Option<KeyState>) {
     let turn = key_check::start(id);
     let secret = SecretText::new(key.to_string());
     let found = key_check::check_with(world, turn, id, &secret, &dir.0);
@@ -433,15 +465,13 @@ fn refused(state: Option<KeyState>) -> String {
 
 #[test]
 fn a_key_is_kept_only_after_it_worked() {
-    let _turn = CHECKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = checks();
     let dir = Dir::new();
     let good = r#"{"balance_infos":[{"currency":"USD","total_balance":"5"}]}"#;
     // 前後的空白與換行是複製時帶到的
     let world = Script::new([reply(200, good)]);
     let (found, _) = check(&dir, "deepseek", "  sk-first-KEYSECRET\r\n", &world);
-    assert!(found.is_some());
+    assert!(found);
     assert_eq!(world.calls()[0].bearer, "sk-first-KEYSECRET");
     let kept = |dir: &Dir| dir.load("deepseek").map(|s| s.access.clone());
     assert_eq!(kept(&dir).as_deref(), Some("sk-first-KEYSECRET"));
@@ -457,7 +487,7 @@ fn a_key_is_kept_only_after_it_worked() {
         let world = Script::new([answer]);
         let (found, state) = check(&dir, "deepseek", "sk-second-KEYSECRET", &world);
         let text = refused(state);
-        assert!(found.is_none() && text.contains(says), "{text}");
+        assert!(!found && text.contains(says), "{text}");
         assert!(text.contains("DeepSeek") && !text.contains("KEYSECRET"));
         assert_eq!(kept(&dir).as_deref(), Some("sk-first-KEYSECRET"));
     }
@@ -471,11 +501,11 @@ fn a_key_is_kept_only_after_it_worked() {
         "sk-admin-1234567890",
     ] {
         let (found, state) = check(&dir, "deepseek", bad, &none);
-        assert!(found.is_none());
+        assert!(!found);
         assert!(!refused(state).contains("1234567890"));
     }
     let long = "k".repeat(513);
-    assert!(check(&dir, "deepseek", &long, &none).0.is_none());
+    assert!(!check(&dir, "deepseek", &long, &none).0);
     let (_, state) = check(&dir, "mimo", "sk-1234567890", &none);
     assert!(refused(state).contains("tp-"));
     assert_eq!(none.calls().len(), 0);
@@ -483,15 +513,13 @@ fn a_key_is_kept_only_after_it_worked() {
 
 #[test]
 fn a_cancelled_or_removed_check_saves_nothing() {
-    let _turn = CHECKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = checks();
     let good = || reply(200, r#"{"balance":"1.00"}"#);
     // 檢查途中按了取消
     let dir = Dir::new();
     let mut world = Script::new([good()]);
     world.meanwhile = Some((0, Box::new(|| key_check::cancel("vercel"))));
-    assert!(check(&dir, "vercel", "vck_1234567890", &world).0.is_none());
+    assert!(!check(&dir, "vercel", "vck_1234567890", &world).0);
     assert!(dir.load("vercel").is_none());
     // 檢查途中移除了這個服務
     let dir = Dir::new();
@@ -509,7 +537,7 @@ fn a_cancelled_or_removed_check_saves_nothing() {
             .expect("signed out");
         }),
     ));
-    assert!(check(&dir, "vercel", "vck_1234567890", &world).0.is_none());
+    assert!(!check(&dir, "vercel", "vck_1234567890", &world).0);
     assert!(dir.load("vercel").is_none());
 }
 
@@ -525,13 +553,11 @@ fn no_file_contains_the_key() {
             }
         }
     }
-    let _turn = CHECKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = checks();
     let dir = Dir::new();
     let world = Script::new([reply(200, r#"{"balance":"1.00"}"#)]);
     let (found, _) = check(&dir, "vercel", KEY, &world);
-    crate::ai_login::record(&dir.0, "vercel", &FetchOutcome::Ok(found.expect("usage")));
+    assert!(found);
     let mut all = Vec::new();
     files(&dir.0, &mut all);
     assert!(all.len() >= 2, "{all:?}");

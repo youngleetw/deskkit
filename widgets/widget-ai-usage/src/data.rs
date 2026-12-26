@@ -223,6 +223,12 @@ impl ProviderUsage {
         self.quotas.is_empty() && self.balance.is_none()
     }
 
+    /// 除了 `balance`，還有沒有另一種幣別的餘額（寫在 `parts`，不是組成）。
+    pub fn has_other_balance(&self) -> bool {
+        let main = self.balance.map(|b| b.unit);
+        main.is_some_and(|unit| self.parts.iter().any(|(_, part)| part.unit != unit))
+    }
+
     /// 可以顯示的項目數。
     pub fn items(&self) -> usize {
         self.quotas.len() + usize::from(self.balance.is_some())

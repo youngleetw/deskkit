@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -157,11 +158,66 @@ fn chosen_places(data_dir: &Path) -> BTreeMap<String, PathBuf> {
         .unwrap_or_default()
 }
 
-/// 這台電腦上的位置與安裝方式。只看檔案在不在，不執行。
+/// 這台電腦上的位置與安裝方式。只看檔案在不在，不執行；會查看磁碟，只在背景執行緒呼叫。
 pub(crate) fn locate(program: &Program, data_dir: &Path) -> Option<(PathBuf, Install)> {
     let places = chosen_places(data_dir);
     let chosen = places.get(program.service).map(PathBuf::as_path);
     program.find(chosen, &Surroundings::real())
+}
+
+type Places = BTreeMap<&'static str, (PathBuf, Install)>;
+
+/// 最近一次尋找的結果與它的資料夾。
+static FOUND: Mutex<Option<(PathBuf, Places)>> = Mutex::new(None);
+/// 正在尋找。
+static SEARCHING: AtomicBool = AtomicBool::new(false);
+
+fn found_places() -> std::sync::MutexGuard<'static, Option<(PathBuf, Places)>> {
+    FOUND.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 在背景執行緒重新尋找全部程式；結果改變時通知帳號清單。上一次還沒結束時不重複開始。
+pub(crate) fn search(data_dir: &Path) {
+    struct Turn;
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            SEARCHING.store(false, Ordering::SeqCst);
+        }
+    }
+    if SEARCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // 執行緒沒有建立時也會放開
+    let turn = Turn;
+    let data_dir = data_dir.to_path_buf();
+    crate::spawn_job("find-programs", move || {
+        let _turn = turn;
+        if search_now(&data_dir) {
+            crate::accounts::touch();
+        }
+    });
+}
+
+/// 尋找全部程式並記下結果；回傳是否和上次不同。
+pub(super) fn search_now(data_dir: &Path) -> bool {
+    let places = all()
+        .iter()
+        .filter_map(|p| Some((p.service, locate(p, data_dir)?)))
+        .collect();
+    let now = Some((data_dir.to_path_buf(), places));
+    let mut found = found_places();
+    let changed = *found != now;
+    *found = now;
+    changed
+}
+
+/// 最近一次找到的位置；不查看磁碟，可以在介面執行緒呼叫。
+pub(crate) fn last_found(program: &Program, data_dir: &Path) -> Option<(PathBuf, Install)> {
+    let found = found_places();
+    let (dir, places) = found.as_ref()?;
+    (dir == data_dir)
+        .then(|| places.get(program.service).cloned())
+        .flatten()
 }
 
 /// 使用者選了程式檔案：認得是哪一個就記下位置，並回傳服務識別碼。
@@ -179,14 +235,17 @@ pub(crate) fn set_place(picked: &Path, data_dir: &Path) -> Result<&'static str, 
         return Err(REMOVED.to_string());
     }
     let mut places = chosen_places(data_dir);
-    places.insert(program.service.to_string(), exe);
+    places.insert(program.service.to_string(), exe.clone());
     save(data_dir, PLACES_FILE, &places)?;
+    if let Some((_, found)) = found_places().as_mut().filter(|(dir, _)| dir == data_dir) {
+        found.insert(program.service, (exe, Install::Chosen));
+    }
     Ok(program.service)
 }
 
 /// 在看得到的終端機執行官方程式自己的登入；回傳是否已開啟。
 pub(crate) fn open_sign_in(program: &Program, data_dir: &Path) -> bool {
-    locate(program, data_dir)
+    last_found(program, data_dir)
         .is_some_and(|(exe, _)| local_program::open_terminal(&exe, program.login).is_ok())
 }
 

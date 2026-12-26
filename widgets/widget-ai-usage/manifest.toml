@@ -179,10 +179,6 @@ value = "fal"
 label = "fal"
 
 [[config.options]]
-value = "deepinfra"
-label = "DeepInfra"
-
-[[config.options]]
 value = "linkup"
 label = "Linkup"
 
@@ -512,15 +508,6 @@ presentation = "account_source"
 [[config]]
 key = "show_fal"
 label = "顯示 fal"
-description = ""
-type = "bool"
-default = "true"
-group = "account"
-presentation = "account_source"
-
-[[config]]
-key = "show_deepinfra"
-label = "顯示 DeepInfra"
 description = ""
 type = "bool"
 default = "true"

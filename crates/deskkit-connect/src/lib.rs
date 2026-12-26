@@ -9,6 +9,7 @@ pub(crate) mod ai_login;
 pub mod calendar;
 mod calendar_sys;
 pub mod credential_files;
+mod drives;
 pub mod http;
 mod job_object;
 mod local_program;

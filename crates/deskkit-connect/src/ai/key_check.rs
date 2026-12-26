@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use deskkit_common::SecretText;
 
 use super::keys::{self, KeyService};
-use super::{BACKOFF, Fault, Link, System, UsageSnapshot, World, begin, keep};
+use super::{Fault, FetchOutcome, Link, System, World, begin, keep};
 
 /// 檢查一把金鑰的結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +76,38 @@ pub(in crate::ai_login) fn finish(id: u64, state: KeyState) {
     crate::accounts::touch();
 }
 
+/// 沒有取消時執行 `save`，成功就記為已加入。
+///
+/// 執行期間一直拿著鎖：同時按下的取消不是在保存之前生效（什麼都不保存），就是在完成之後（已經加入）。
+fn commit(id: u64, save: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut last = last();
+    let check = last
+        .as_mut()
+        .filter(|c| c.id == id && c.state == KeyState::Checking)
+        .ok_or_else(String::new)?;
+    save()?;
+    check.state = KeyState::Added;
+    Ok(())
+}
+
+/// 檢查結束的保證：放開時還沒有結果，就說明沒有完成。
+pub(in crate::ai_login) struct Ending(u64);
+
+impl Ending {
+    pub(in crate::ai_login) const fn of(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        if wanted(self.0) {
+            let text = "檢查沒有完成，請再試一次。";
+            finish(self.0, KeyState::Refused(text.to_string()));
+        }
+    }
+}
+
 /// 放棄還在檢查的金鑰：之後的結果不保存。
 pub(in crate::ai_login) fn cancel(service: &str) {
     let mut last = last();
@@ -108,13 +140,13 @@ pub(in crate::ai_login) fn wait_turn<T>(id: u64, take: impl Fn() -> Option<T>) -
     }
 }
 
-/// 檢查並保存。
+/// 檢查並保存；回傳是否已經加入。
 pub(in crate::ai_login) fn check(
     id: u64,
     service: &'static str,
     secret: &SecretText,
     data_dir: &Path,
-) -> Option<UsageSnapshot> {
+) -> bool {
     check_with(&System, id, service, secret, data_dir)
 }
 
@@ -124,15 +156,15 @@ pub(super) fn check_with(
     service: &'static str,
     secret: &SecretText,
     data_dir: &Path,
-) -> Option<UsageSnapshot> {
-    let found = keys::find(service)?;
-    match try_key(world, id, found, secret, data_dir) {
-        Ok(snapshot) => Some(snapshot),
-        Err(text) => {
-            finish(id, KeyState::Refused(text));
-            None
-        }
+) -> bool {
+    let Some(found) = keys::find(service) else {
+        return false;
+    };
+    let result = try_key(world, id, found, secret, data_dir);
+    if let Err(text) = &result {
+        finish(id, KeyState::Refused(text.clone()));
     }
+    result.is_ok()
 }
 
 fn try_key(
@@ -141,7 +173,7 @@ fn try_key(
     found: &'static KeyService,
     secret: &SecretText,
     data_dir: &Path,
-) -> Result<UsageSnapshot, String> {
+) -> Result<(), String> {
     let service = super::Connector::id(found);
     let name = deskkit_common::account_services::groups()
         .iter()
@@ -164,10 +196,68 @@ fn try_key(
         }
         _ => format!("現在連不到 {name}，請稍後再試一次。"),
     })?;
-    if !wanted(id) {
-        return Err(String::new());
+    commit(id, || {
+        keep(claim, service, &keys::session_of(key), None)?;
+        super::super::record(data_dir, service, &FetchOutcome::Ok(snapshot));
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 取消和保存同時發生：先取消就不保存；保存已經開始時，取消等它完成。
+    #[test]
+    fn cancelling_never_overlaps_with_saving() {
+        let _turn = super::super::tests::keys_tests::checks();
+        let id = start("deepseek");
+        cancel("deepseek");
+        let mut saved = false;
+        let late = commit(id, || {
+            saved = true;
+            Ok(())
+        });
+        assert!(late.is_err() && !saved && current().is_none());
+
+        let id = start("deepseek");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = commit(id, || {
+            std::thread::spawn(move || {
+                cancel("deepseek");
+                let _ = tx.send(());
+            });
+            // 取消還在等
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            Ok(())
+        });
+        assert_eq!(done, Ok(()));
+        rx.recv_timeout(Duration::from_secs(5)).expect("cancelled");
+        assert_eq!(current().map(|c| c.state), Some(KeyState::Added));
+        // 沒有存進去就不是已加入
+        let id = start("deepseek");
+        assert!(commit(id, || Err("disk".to_string())).is_err());
+        assert!(wanted(id));
+        cancel("deepseek");
     }
-    keep(claim, service, &keys::session_of(key), None)?;
-    BACKOFF.clear(service);
-    Ok(snapshot)
+
+    /// 執行緒沒有建立、提早離開或中斷：都會有結果。
+    #[test]
+    fn a_check_always_ends() {
+        let _turn = super::super::tests::keys_tests::checks();
+        let id = start("deepseek");
+        let ending = Ending::of(id);
+        // 執行緒沒有建立時，工作內容直接被丟掉
+        let job = move || drop(ending);
+        assert!(wanted(id));
+        drop(job);
+        let state = current().map(|c| c.state);
+        assert!(matches!(state, Some(KeyState::Refused(text)) if !text.is_empty()));
+        // 已經有結果的不改
+        let id = start("deepseek");
+        let ending = Ending::of(id);
+        finish(id, KeyState::Added);
+        drop(ending);
+        assert_eq!(current().map(|c| c.state), Some(KeyState::Added));
+    }
 }

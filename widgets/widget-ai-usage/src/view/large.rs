@@ -265,7 +265,7 @@ impl<'a> View<'a> {
                     1.0,
                     vec![
                         caption(section.provider.short),
-                        caption(BALANCE_LABEL),
+                        caption(balance_label(section.usage, false)),
                         text(balance.text(), 20.0, 700, SemanticColor::Primary, true),
                     ],
                 ));

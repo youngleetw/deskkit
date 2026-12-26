@@ -465,17 +465,6 @@ const GROUPS: &[AccountGroup] = &[
                 },
             ),
             keyed(
-                "deepinfra",
-                "DeepInfra",
-                &["deepinfra", "spark"],
-                "show_deepinfra",
-                KeyAccess {
-                    page: "https://deepinfra.com/dash/keys",
-                    advice: "建立金鑰時只給「billing:read」權限就夠了。",
-                    aliases: "",
-                },
-            ),
-            keyed(
                 "linkup",
                 "Linkup",
                 &["linkup", "spark"],
