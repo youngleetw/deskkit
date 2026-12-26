@@ -80,6 +80,7 @@ mod poster_paint;
 mod repaint;
 mod scene_paint;
 mod text_layer;
+mod tile_ink;
 mod tile_paint;
 
 pub use bench_surface::BenchSurface;
@@ -199,7 +200,7 @@ pub struct PaintResourceCache {
     caption: Option<(ThemePalette, bool)>,
     /// 接下來這段文字開頭的 ▲▼ 用的顏色（數字已經改用一般字色時）
     glyph: std::cell::Cell<Option<ColorRgba>>,
-    /// 量測對比時只畫背景與文字陰影，不畫內容
+    /// 量測對比時只畫背景、內容的底板與文字陰影，不畫內容
     hide_content: std::cell::Cell<bool>,
     /// 透明卡片底下要自己畫上的清楚桌布（只有管理中心的預覽圖使用）
     under_glass: crate::wallpaper::SharpWallpapers,
@@ -2016,6 +2017,7 @@ unsafe fn draw_part(
             }
             let accents = crate::panel::accent_areas(primitives);
             let only_air = std::cell::Cell::new(false);
+            let only_plates = std::cell::Cell::new(false);
             let lit = control_paint::LitPanels::new(primitives);
             let mut content = |target: &ID2D1DeviceContext, resources: &mut PaintResourceCache| {
                 for (at, primitive) in primitives.iter().enumerate() {
@@ -2027,7 +2029,10 @@ unsafe fn draw_part(
                     };
                     // 點亮的底板自己就是淺色底，上面的字不必、也不該再有陰影
                     let on_lit = lit.holds(primitive);
-                    if !wanted || (on_lit && only_air.get()) {
+                    if !wanted
+                        || (on_lit && only_air.get())
+                        || (only_plates.get() && !ink_looks::is_plate(primitive))
+                    {
                         continue;
                     }
                     let own = blocks.as_ref().and_then(|b| b.palette(at));
@@ -2162,6 +2167,12 @@ unsafe fn draw_part(
                 ),
                 None if resources.hide_content.get() => Ok(()),
                 None => content(ctx, resources),
+            };
+            let draw_result = if resources.hide_content.get() {
+                only_plates.set(true);
+                draw_result.and_then(|()| content(ctx, resources))
+            } else {
+                draw_result
             };
             resources.heavier.set(0);
             if content_layer {

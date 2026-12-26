@@ -212,11 +212,18 @@ pub(super) unsafe fn draw_panel(
             let darker = ColorRgba::new(0.35, 0.35, 0.40, 1.0);
             mix_color(lit_fill(palette, tone), darker, hover * 0.06 + press * 0.12)
         }
-        None => mix_color(
-            mix_color(palette.button_bg, palette.button_hover_bg, hover),
-            palette.button_pressed_bg,
-            press,
-        ),
+        None => match palette.place.and_then(|place| place.fill) {
+            // 加濃過的底：滑過與按下再濃一點
+            Some(fill) => ColorRgba {
+                a: (fill.a + hover * 0.08 + press * 0.08).min(1.0),
+                ..fill
+            },
+            None => mix_color(
+                mix_color(palette.button_bg, palette.button_hover_bg, hover),
+                palette.button_pressed_bg,
+                press,
+            ),
+        },
     };
     // SAFETY: 呼叫端保證位於 BeginDraw / EndDraw 之間；shape 為區域變數，筆刷由同一個 ctx 建立。
     unsafe {
