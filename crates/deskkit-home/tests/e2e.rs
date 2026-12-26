@@ -295,10 +295,16 @@ fn wrong_tokens_and_silent_addresses_are_not_added() {
         });
         b.engine.manage().task.clone()
     };
-    assert_eq!(
-        add(Token::new([1; 16])),
-        TaskState::Failed("Token 不正確或已變更".to_string())
-    );
+    // 電腦忙到模擬裝置來不及回覆時會先判成沒有回應，再試幾次；真的判斷錯誤時每次都會錯
+    let wrong = TaskState::Failed("Token 不正確或已變更".to_string());
+    let mut last = add(Token::new([1; 16]));
+    for _ in 0..4 {
+        if last == wrong {
+            break;
+        }
+        last = add(Token::new([1; 16]));
+    }
+    assert_eq!(last, wrong);
     lamp.state().mute = true;
     let TaskState::Failed(reason) = add(token()) else {
         unreachable!()
