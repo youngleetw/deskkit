@@ -14,6 +14,8 @@ pub mod http;
 mod job_object;
 mod local_program;
 mod local_time;
+mod pseudo_console;
+mod screen_text;
 pub(crate) mod secret_store;
 pub mod sign_ins;
 pub(crate) mod stocks;

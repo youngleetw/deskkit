@@ -58,4 +58,4 @@
 
 ## 參考的文件（沒有複製程式碼）
 
-- **CodexBar**，Copyright (c) 2026 Peter Steinberger，MIT 授權，<https://github.com/steipete/CodexBar>。讀取官方程式用量的做法（`agy` 輸出的欄位變化、Claude Code 文字報告的段落、Codex 的安裝位置）參考它的文件；`crates/deskkit-connect/src/ai/` 的程式碼為自行撰寫。
+- **CodexBar**，Copyright (c) 2026 Peter Steinberger，MIT 授權，<https://github.com/steipete/CodexBar>。讀取官方程式用量的做法（`agy` 輸出的欄位變化、Claude Code 文字報告的段落與用量畫面的操作方式、Codex 的安裝位置）參考它的文件；`crates/deskkit-connect/src/ai/` 的程式碼為自行撰寫。

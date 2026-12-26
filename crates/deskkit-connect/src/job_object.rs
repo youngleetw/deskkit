@@ -2,7 +2,6 @@
 #![allow(unsafe_code)] // FFI 邊界模組：每個 unsafe 區塊皆附 SAFETY 說明
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::process::Child;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::{
@@ -18,14 +17,14 @@ pub(crate) struct JobObject(OwnedHandle);
 
 impl JobObject {
     /// 建立範圍並放進剛啟動的程式。
-    pub(crate) fn around(child: &Child) -> Result<Self, String> {
+    pub(crate) fn around(child: &impl AsRawHandle) -> Result<Self, String> {
         let failed = |_| "無法限制外部程式".to_string();
         // SAFETY: 不指定安全性屬性與名稱；回傳的控制代碼由下一行接手。
         let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(failed)?;
         // SAFETY: `raw` 是剛建立、沒有其他擁有者的有效控制代碼，由 `OwnedHandle` 負責關閉。
         let job = Self(unsafe { OwnedHandle::from_raw_handle(raw.0) });
         job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
-        // SAFETY: 兩個控制代碼在呼叫期間都有效：工作物件由 `job` 擁有，行程由 `child` 擁有。
+        // SAFETY: 兩個控制代碼在呼叫期間都有效：工作物件由 `job` 擁有，行程由 `child` 借出。
         unsafe { AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle())) }
             .map_err(failed)?;
         Ok(job)
