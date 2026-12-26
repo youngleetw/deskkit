@@ -17,6 +17,9 @@ use crate::package_file::StagedPackage;
 
 const SETTINGS_FILE: &str = "settings.json";
 const INSTALLED_FILE: &str = "installed.json";
+const STARTED_FILE: &str = "installing.json";
+/// 啟動時仍沒有結果、而且比這更早開始的安裝，不會再完成了（UNIX 秒）。
+const STARTED_KEEP_SECS: u64 = 60 * 60;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -131,5 +134,65 @@ impl Installed {
 
     pub fn remove(&mut self, id: &str) -> bool {
         self.widgets.remove(id).is_some()
+    }
+}
+
+/// 一次開始了、還不知道結果的安裝。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StartedInstall {
+    started_unix: u64,
+    #[serde(flatten)]
+    record: InstalledRecord,
+}
+
+/// 開始編譯之前先記下的安裝（鍵為 ID）：`DeskKit` 在安裝途中結束時，下次啟動才知道裝好的是社群的版本。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Started {
+    installs: BTreeMap<String, StartedInstall>,
+}
+
+impl Started {
+    pub fn load(dir: &Path) -> Self {
+        load(dir, STARTED_FILE)
+    }
+
+    pub fn save(&self, dir: &Path) {
+        save(dir, STARTED_FILE, self);
+    }
+
+    pub fn insert(&mut self, id: &str, record: InstalledRecord, started_unix: u64) {
+        let install = StartedInstall {
+            started_unix,
+            record,
+        };
+        self.installs.insert(id.to_string(), install);
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.installs.remove(id).is_some()
+    }
+
+    /// 取出已經完成的：`done` 判斷現在裝著的是不是那一份。
+    pub fn take_done(
+        &mut self,
+        done: impl Fn(&str, &InstalledRecord) -> bool,
+    ) -> Vec<(String, InstalledRecord)> {
+        let all = std::mem::take(&mut self.installs);
+        let (finished, left) = all
+            .into_iter()
+            .partition(|(id, install)| done(id, &install.record));
+        self.installs = left;
+        let finished: BTreeMap<String, StartedInstall> = finished;
+        let records = finished.into_iter();
+        records.map(|(id, install)| (id, install.record)).collect()
+    }
+
+    /// 丟掉太早以前開始的；回傳是否有改變。
+    pub fn drop_old(&mut self, now_unix: u64) -> bool {
+        let before = self.installs.len();
+        self.installs
+            .retain(|_, install| now_unix.abs_diff(install.started_unix) <= STARTED_KEEP_SECS);
+        before != self.installs.len()
     }
 }

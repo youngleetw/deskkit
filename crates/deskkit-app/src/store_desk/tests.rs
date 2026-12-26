@@ -176,6 +176,103 @@ fn an_update_asks_only_when_it_wants_more() {
     assert_eq!(current.state, CommunityState::Installed);
 }
 
+/// 開始安裝之後 `DeskKit` 就結束了，沒有等到結果。
+fn closed_while_installing(bench: &Bench) {
+    let mut desk = desk(bench);
+    let none = PackageRegistry::default();
+    desk.command(CommunityCommand::Connect, NOW);
+    until(&mut desk, &none, |view| !view.widgets.is_empty());
+    desk.command(CommunityCommand::Install(ID.to_string()), NOW);
+    until(&mut desk, &none, |view| {
+        only(view).state == CommunityState::Processing
+    });
+    assert!(desk.take_ready().is_some());
+}
+
+/// 重新啟動：`now` 時裝著 `registry`；回傳是否認得它是從社群安裝的。
+fn known_after_restart(bench: &Bench, registry: &PackageRegistry, now: u64) -> bool {
+    let mut desk = desk(bench);
+    let _ = desk.sync_blocked(registry, &hash_of);
+    desk.tick(now);
+    let known = desk.view(registry, now).installed.contains(ID);
+    // 每天的檢查（才會知道版本被停用）跟著這個紀錄走
+    assert_eq!(desk.host.auto_check_wanted(), known);
+    known
+}
+
+#[test]
+fn an_install_that_finished_after_the_app_closed_is_still_a_store_widget() {
+    let bench = Bench::new("desk-closed");
+    let text = manifest("");
+    bench.publish_package(5, &text, &[]);
+    closed_while_installing(&bench);
+    let none = PackageRegistry::default();
+    // 太快重新啟動：安裝還沒結束，先留著；同一次執行期間看到它裝好就補記
+    assert!(!known_after_restart(&bench, &none, NOW + 60));
+    {
+        let mut desk = desk(&bench);
+        let _ = desk.sync_blocked(&none, &hash_of);
+        desk.tick(NOW + 60);
+        let done = installed(&bench, &text);
+        let _ = desk.sync_blocked(&done, &hash_of);
+        assert!(desk.view(&done, NOW + 60).installed.contains(ID));
+    }
+    // 之後就是一般的紀錄，不受時間影響
+    let done = installed(&bench, &text);
+    assert!(known_after_restart(&bench, &done, NOW + 1_000_000));
+}
+
+#[test]
+fn an_unfinished_install_claims_nothing_that_is_different_or_came_later() {
+    let text = manifest("");
+    // 裝著的內容不同（清單或程式），不是那一份
+    let bench = Bench::new("desk-closed-other");
+    bench.publish_package(5, &text, &[]);
+    closed_while_installing(&bench);
+    let other = installed(&bench, &text.replace("\"1.2.0\"", "\"1.1.0\""));
+    assert!(!known_after_restart(&bench, &other, NOW + 60));
+    let same = installed(&bench, &text);
+    let wasm = bench
+        .data
+        .join("user-packages")
+        .join(ID)
+        .join("widget.wasm");
+    fs::write(wasm, "changed").unwrap();
+    assert!(!known_after_restart(&bench, &same, NOW + 60));
+
+    // 一直沒有裝好的：過了時限的那次啟動丟掉，之後自己裝的同一份不算
+    let bench = Bench::new("desk-closed-old");
+    bench.publish_package(5, &text, &[]);
+    closed_while_installing(&bench);
+    let none = PackageRegistry::default();
+    assert!(!known_after_restart(&bench, &none, NOW + 2 * 60 * 60));
+    assert!(!known_after_restart(
+        &bench,
+        &installed(&bench, &text),
+        NOW + 2 * 60 * 60
+    ));
+
+    // 看到失敗的不留紀錄
+    let bench = Bench::new("desk-closed-failed");
+    bench.publish_package(5, &text, &[]);
+    {
+        let mut desk = desk(&bench);
+        desk.command(CommunityCommand::Connect, NOW);
+        until(&mut desk, &none, |view| !view.widgets.is_empty());
+        desk.command(CommunityCommand::Install(ID.to_string()), NOW);
+        until(&mut desk, &none, |view| {
+            only(view).state == CommunityState::Processing
+        });
+        assert!(desk.take_ready().is_some());
+        assert!(desk.finish_install(Err("壞了".to_string())));
+    }
+    assert!(!known_after_restart(
+        &bench,
+        &installed(&bench, &text),
+        NOW + 60
+    ));
+}
+
 #[test]
 fn a_disabled_version_is_not_loaded_and_can_only_be_removed() {
     let _blocking = blocking();

@@ -375,6 +375,95 @@ fn a_community_widget_lives_the_same_life_when_wgt_compiles_it() {
 
 #[cfg(feature = "jit")]
 #[test]
+fn closing_the_app_during_an_install_does_not_lose_where_it_came_from() {
+    closed_halfway("e2e-closed");
+}
+
+#[test]
+fn a_wgt_that_outlives_the_app_does_not_lose_where_it_came_from() {
+    if through_wgt() {
+        closed_halfway("e2e-wgt-closed");
+    }
+}
+
+/// `DeskKit` 在編譯途中結束，編譯自己做完；`app` 沒有收到任何結果。
+fn close_during_install(mut app: Machine<'_>) {
+    let task = app.begin_install().unwrap();
+    drop(app);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut task = Some(task);
+    while poll_host_task(&mut task).is_none() {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn closed_halfway(tag: &str) {
+    const DAY: u64 = 24 * HOUR;
+    let _blocking = blocking();
+    let bench = Bench::new(tag);
+    let (text, wasm) = first_version();
+    bench.publish_release(1, &Release::new("1.2.0", &text, &wasm), &[]);
+    let mut app = Machine::start(&bench, NOW);
+    app.refresh_list();
+    let mut now = app.now;
+    close_during_install(app);
+
+    // 第一次安裝：重新啟動就認得，也照常載入
+    let mut app = Machine::start(&bench, now + 60);
+    assert!(app.view().installed.contains(ID));
+    app.persisted.enabled_widgets.push(ID.to_string());
+    app.reload();
+    assert_eq!(app.desktop_text().0, "ONE");
+
+    // 更新途中結束：換成新版的紀錄
+    let (new_text, new_wasm) = second_version();
+    let second = Release::new("1.3.0", &new_text, &new_wasm);
+    bench.publish_release(2, &second, &[]);
+    app.refresh_list();
+    now = app.now;
+    close_during_install(app);
+    let mut app = Machine::start(&bench, now + 60);
+    assert_eq!(app.desktop_text().0, "TWO");
+    assert!(app.view().installed.contains(ID));
+
+    // 之後被停用：沒有打開頁面，每天的檢查也會知道並停止載入
+    let hash = sha256_hex(&new_wasm);
+    bench.publish_release(3, &second, &[&hash]);
+    app.now += 2 * DAY;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while blocked_reason(ID).is_none() {
+        assert!(Instant::now() < deadline, "timed out");
+        app.turn();
+    }
+    assert_eq!(app.specs.len(), 0);
+
+    // 修正版在更新途中結束，而且結束之前就知道它也被停用：離線重新啟動，一次都不載入
+    let fixed_text = new_text.replace("\"1.3.0\"", "\"1.4.0\"");
+    let fixed_wasm = component("FIX");
+    let fixed = Release::new("1.4.0", &fixed_text, &fixed_wasm);
+    bench.publish_release(4, &fixed, &[&hash]);
+    app.refresh_list();
+    let task = app.begin_install().unwrap();
+    let fixed_hash = sha256_hex(&fixed_wasm);
+    bench.publish_release(5, &fixed, &[&hash, &fixed_hash]);
+    app.refresh_list();
+    now = app.now;
+    drop(app);
+    let mut task = Some(task);
+    while poll_host_task(&mut task).is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    bench.go_offline();
+    let mut app = Machine::start(&bench, now + 60);
+    assert_eq!(app.registry.get(ID).unwrap().version().to_string(), "1.4.0");
+    assert_eq!(app.specs.len(), 0, "never loaded");
+    assert!(blocked_reason(ID).is_some());
+    assert!(app.view().installed.contains(ID));
+}
+
+#[cfg(feature = "jit")]
+#[test]
 fn changed_packages_forged_lists_and_older_lists_install_nothing() {
     refusals("e2e-refused");
 }

@@ -128,7 +128,7 @@ impl StoreDesk {
         self.host.auto_check_in(now_unix).map(Duration::from_secs)
     }
 
-    /// 依看過的停用通知更新 [`blocked_reason`]。`wasm_sha256` 計算已安裝套件的 `widget.wasm`。
+    /// 補記上次途中結束的安裝，再依看過的停用通知更新 [`blocked_reason`]。`wasm_sha256` 計算已安裝套件的 `widget.wasm`。
     /// 結果改變時回傳 `true`（桌面要重新載入）。
     pub fn sync_blocked(
         &mut self,
@@ -148,19 +148,31 @@ impl StoreDesk {
         if self.checked.replace(key) == Some(key) {
             return false;
         }
+        self.host.settle_started(|id, record| {
+            let pkg = registry.get(id);
+            pkg.filter(|pkg| pkg.source == PackageSource::UserInstalled)
+                .is_some_and(|pkg| {
+                    pkg.manifest_sha256 == record.manifest_sha256
+                        && wasm_sha256(&pkg.package_dir.join("widget.wasm")).as_ref()
+                            == Some(&record.wasm_sha256)
+                })
+        });
         let revoked = self.host.revocations();
         let blocked = revoked
             .map(|revoked| blocked_among(registry, revoked, wasm_sha256))
             .unwrap_or_default();
         *REVOKED.write().unwrap_or_else(PoisonError::into_inner) = revoked.cloned();
+        // 公開的那一份一律換掉：可能還是重新探索時或上一個 `StoreDesk` 留下的
+        BLOCKED
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&blocked);
         if self.blocked == blocked {
             return false;
         }
         for id in blocked.keys() {
             tracing::warn!(id = %id, "倉庫已停用這個版本，不載入");
         }
-        let mut shared = BLOCKED.write().unwrap_or_else(PoisonError::into_inner);
-        shared.clone_from(&blocked);
         self.blocked = blocked;
         true
     }

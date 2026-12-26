@@ -28,7 +28,7 @@ use deskkit_connect::updates::DownloadProgress;
 use crate::background::{BackgroundTask, TaskPoll};
 use crate::package_file::{StagedPackage, stage_package_file};
 pub use files::InstalledRecord;
-use files::{Installed, Settings};
+use files::{Installed, Settings, Started};
 
 /// 這段時間內不重複取得清單。
 const FRESH_SECS: u64 = 60 * 60;
@@ -129,6 +129,10 @@ pub struct StoreHost {
     staging_dir: PathBuf,
     settings: Settings,
     installed: Installed,
+    /// 開始了、還不知道結果的安裝（含上次執行留下的）
+    started: Started,
+    /// 最近一次 [`Self::poll`] 的時間；`None` 表示啟動後還沒有輪詢過
+    polled_unix: Option<u64>,
     snapshot: StoreSnapshot,
     /// 看過的撤銷；建立時就先讀出來，載入任何小工具之前即可使用
     revocations: RevocationSet,
@@ -167,6 +171,12 @@ impl StoreHost {
             } else {
                 Installed::default()
             },
+            started: if configured {
+                Started::load(&dir)
+            } else {
+                Started::default()
+            },
+            polled_unix: None,
             revocations: if configured {
                 cache.load_revocations()
             } else {
@@ -401,6 +411,10 @@ impl StoreHost {
 
     /// 收回背景工作的結果（不阻塞）。`page_open` 為社群區塊是否在畫面上。
     pub fn poll(&mut self, now_unix: u64, page_open: bool) {
+        // 只在啟動後丟一次：上次交給 `wgt` 的安裝可能還在跑，這次執行期間都留著
+        if self.polled_unix.replace(now_unix).is_none() && self.started.drop_old(now_unix) {
+            self.started.save(self.cache.dir());
+        }
         self.poll_list(now_unix, page_open);
         self.poll_installs();
         self.poll_previews();
@@ -587,9 +601,35 @@ impl StoreHost {
         self.installs.insert(id, Install::Processing(record));
     }
 
-    /// 取出一個等待安裝的套件（安裝流程空出來時才呼叫）。
+    /// 取出一個等待安裝的套件（安裝流程空出來時才呼叫）。開始編譯之前先記下它的來源：
+    /// 編譯途中 `DeskKit` 結束的話，由 [`Self::settle_started`] 接著處理。
     pub fn take_ready(&mut self) -> Option<ReadyPackage> {
-        (!self.ready.is_empty()).then(|| self.ready.remove(0))
+        if self.ready.is_empty() {
+            return None;
+        }
+        let ready = self.ready.remove(0);
+        if let Some(Install::Processing(record)) = self.installs.get(&ready.id) {
+            let now = self.polled_unix.unwrap_or_default();
+            self.started.insert(&ready.id, record.clone(), now);
+            self.started.save(self.cache.dir());
+        }
+        Some(ready)
+    }
+
+    /// 上次沒有等到結果的安裝，如果現在裝著的正是那一份，就記為從社群安裝的。
+    pub fn settle_started(&mut self, is_installed: impl Fn(&str, &InstalledRecord) -> bool) {
+        let done = self.started.take_done(is_installed);
+        if done.is_empty() {
+            return;
+        }
+        for (id, record) in done {
+            tracing::info!(id = %id, version = %record.version, "補記一個從社群安裝的小工具");
+            self.installed.insert(&id, record);
+        }
+        // 先寫來源再刪紀錄：中間又結束的話，下次啟動再補一次
+        self.installed.save(self.cache.dir());
+        self.started.save(self.cache.dir());
+        self.bump();
     }
 
     /// 安裝流程的結果：成功時記下來源是社群，失敗時顯示原因。
@@ -607,6 +647,9 @@ impl StoreHost {
                     .insert(id.to_string(), Install::Failed(reason));
             }
         }
+        if self.started.remove(id) {
+            self.started.save(self.cache.dir());
+        }
         self.bump();
     }
 
@@ -619,6 +662,9 @@ impl StoreHost {
 
     /// 小工具真正刪除之後，忘記它的安裝紀錄。
     pub fn forget_installed(&mut self, id: &str) {
+        if self.started.remove(id) {
+            self.started.save(self.cache.dir());
+        }
         if self.installed.remove(id) {
             self.installed.save(self.cache.dir());
             self.bump();
