@@ -47,6 +47,15 @@ impl Runner for Script {
             waiting: Vec::new(),
         })
     }
+
+    fn usage_screen(&self, _: &Program) -> Result<UsageSnapshot, Trouble> {
+        let (ok, _) = self.answer("[screen]").map_err(trouble_of)?;
+        let quota =
+            super::super::super::Quota::plain(super::super::super::Window::Unknown, 5, None);
+        ok.then(|| UsageSnapshot::new(None, vec![quota]))
+            .flatten()
+            .ok_or(Trouble::NoLimits)
+    }
 }
 
 /// 一行一則的回覆：送出要求時由腳本決定回答；第一則之前先夾帶通知與對方的要求。
@@ -156,10 +165,22 @@ fn claude_code_is_asked_after_its_sign_in() {
     let out: Turn = ("auth status", Ok((false, "")));
     let result = play("claude", &exe, &[out]);
     assert_eq!(result, (Err(Trouble::SignedOut), 0));
-    // 有登入，但方案不提供數字
+    // 有登入，但輸出裡沒有數字：改讀用量畫面
     let plan = r#"{"type":"result","result":"You are currently using your subscription to power your Claude Code usage"}"#;
-    let result = play("claude", &exe, &[signed, (ask, Ok((true, plan)))]);
-    assert_eq!(result, (Err(Trouble::Hidden), 0));
+    let screen: Turn = ("[screen]", Ok((true, "")));
+    let turns = [signed, (ask, Ok((true, plan))), screen];
+    let (result, unused) = play("claude", &exe, &turns);
+    assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(1), 0));
+    // 記得這個檔案只在畫面上顯示：不再先試指令，畫面也沒有時如實說明
+    let empty: Turn = ("[screen]", Ok((false, "")));
+    let result = play("claude", &exe, &[signed, empty]);
+    assert_eq!(result, (Err(Trouble::NoLimits), 0));
+    // 換了版本就重新試指令；只有花費、沒有額度的回覆也改讀畫面
+    std::fs::write(&exe, "MZ newest").expect("exe");
+    let cost = r#"{"type":"result","result":"Estimated cost: $0.0000\nUsage: 0 input, 0 output"}"#;
+    let turns = [version, signed, (ask, Ok((true, cost))), screen];
+    let (result, unused) = play("claude", &exe, &turns);
+    assert_eq!((result.map(|s| s.quotas.len()), unused), (Ok(1), 0));
     let _ = std::fs::remove_file(&exe);
 }
 

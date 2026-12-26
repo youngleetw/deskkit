@@ -2309,7 +2309,11 @@ unsafe fn paint_local(
         caption: None,
         button: None,
     });
-    let notes: Vec<NoteRow> = notice.into_iter().chain(missing).collect();
+    let notes: Vec<NoteRow> = notice
+        .into_iter()
+        .chain(screen_note(models))
+        .chain(missing)
+        .collect();
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let mut y = page.group_header("在這台電腦找到", y)?;
@@ -2333,6 +2337,19 @@ unsafe fn paint_local(
         }
         Ok(y + GROUP_GAP)
     }
+}
+
+/// 有 Claude Code 時說明讀取的方式：它的額度可能只出現在自己的畫面上。
+fn screen_note(models: &[RowModel]) -> Option<NoteRow> {
+    let listed = |m: &RowModel| matches!(&m.row, AccountRow::Service(id) if id == "claude");
+    models.iter().any(listed).then(|| NoteRow {
+        title: "讀取 Claude 用量時會在背景打開 Claude Code".to_string(),
+        caption: Some(
+            "DeskKit 只輸入 /usage 並讀取用量畫面，不會送出問題。第一次會讓 Claude Code 信任 DeskKit 自己的空白資料夾，這個選擇由 Claude Code 記在它的設定檔。"
+                .to_string(),
+        ),
+        button: None,
+    })
 }
 
 /// 一列說明，右側最多一個按鈕。
