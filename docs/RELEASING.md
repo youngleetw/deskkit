@@ -65,7 +65,7 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 `.github/workflows/release.yml`：
 
 1. 檢查標籤與 `Cargo.toml` 版本一致。
-2. `cargo test --workspace`。
+2. 先建置 `wgt`（社群小工具的測試需要它），再執行 `cargo test --workspace`。
 3. `scripts/package-release.ps1`：
    - `build-widgets-aot.ps1` 建置全部官方小工具套件（目前 16 個），並清掉 `target\packages` 裡已不再發行的官方套件；
    - 只打包 `widgets/` 裡還有的官方小工具，缺少任何一個就中止；`target\packages` 裡的其他套件不會進入發行包；

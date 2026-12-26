@@ -57,7 +57,11 @@ jobs:
 
       - name: Run tests
         shell: pwsh
-        run: cargo test --workspace
+        # 與 check-all.ps1 相同：社群小工具的測試需要先建置好的 wgt.exe
+        run: |
+          cargo build -p deskkit-cli
+          if ($LASTEXITCODE -ne 0) { throw "wgt 建置失敗" }
+          cargo test --workspace
 
       - name: Build and package (widgets AOT + no-JIT host + zip + SHA-256)
         shell: pwsh
