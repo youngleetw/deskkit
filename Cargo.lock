@@ -449,6 +449,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskkit-claude-status"
+version = "0.11.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deskkit-cli"
 version = "0.11.1"
 dependencies = [
@@ -479,6 +487,7 @@ dependencies = [
 name = "deskkit-connect"
 version = "0.11.1"
 dependencies = [
+ "deskkit-claude-status",
  "deskkit-common",
  "ed25519-dalek",
  "serde",

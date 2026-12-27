@@ -8,7 +8,7 @@
 ## 1. Rust 安全性、品質與 `unsafe` 隔離守則
 
 1. **嚴格隔離 `unsafe` 邊界**：
-   - `deskkit-common`、`deskkit-sdk`、`deskkit-cli`、`deskkit-app` 以及所有 `widgets/*` crate **一律強制宣告 `#![forbid(unsafe_code)]`**。
+   - `deskkit-common`、`deskkit-sdk`、`deskkit-cli`、`deskkit-claude-status`、`deskkit-app` 以及所有 `widgets/*` crate **一律強制宣告 `#![forbid(unsafe_code)]`**。
    - 僅底層 Win32 / DirectX / COM / FFI 檔案允許 `#![allow(unsafe_code)]`，且同一 crate 內的純邏輯子模組（如 `grid.rs`、`layout.rs`、`theme.rs`、`hub.rs`）仍須宣告 `#![forbid(unsafe_code)]`。
    - **每個 `unsafe` 區塊上方必須附帶 `// SAFETY: ...` 註解**，明確說明前置不變條件與資源生命週期保證（無例外）。
 2. **禁止在正式路徑 Panic**：

@@ -128,6 +128,29 @@ if ($running.Count -gt 0) {
     }
 }
 
+# 「用 Claude Code 的狀態列更新用量」：還原 Claude Code 的設定，要在刪除資料與程式之前。
+# 小程式自己讀寫設定檔（只改 statusLine）；結束代碼 0 是完成或不需要，3 是後來被改過而保留，其他是沒有成功。
+$statusLineDir = Join-Path $dataRoot "claude-status-line"
+if (Test-Path -LiteralPath $statusLineDir) {
+    $restored = -1
+    $statusExe = Join-Path $installFull "deskkit-claude-status.exe"
+    if (Test-Path -LiteralPath $statusExe) {
+        try {
+            & $statusExe --restore $dataRoot | Out-Null
+            $restored = $LASTEXITCODE
+        }
+        catch { $restored = -1 }
+    }
+    if ($restored -eq 3) { Write-Host "Claude Code 的狀態列後來被改過，保留目前的內容。" }
+    if ($restored -eq 0 -or $restored -eq 3) {
+        # 裡面有 Claude Code 設定檔的備份，可能含有金鑰：不留下
+        Remove-Item -LiteralPath $statusLineDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        Write-Warning "Claude Code 的狀態列設定沒有還原（settings.json 可能是唯讀或格式有誤）。原本的狀態列仍會顯示；要清掉 DeskKit 的部分，請修改 settings.json 的 statusLine。"
+    }
+}
+
 # 開始功能表捷徑，以及舊版用來自動啟動的「啟動」資料夾捷徑
 foreach ($folder in @("Programs", "Startup")) {
     $link = Join-Path ([Environment]::GetFolderPath($folder)) "$appName.lnk"

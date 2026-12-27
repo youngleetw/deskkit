@@ -44,7 +44,7 @@ flowchart TD
 ```
 
 ### `unsafe` 嚴格隔離矩陣
-- **零 `unsafe` 區域（`#![forbid(unsafe_code)]`）**：`deskkit-common`、`deskkit-sdk`、`deskkit-cli`、`deskkit-app`、所有 `widgets/*`、以及底層 crate 的純邏輯模組（`grid.rs`、`layout_store.rs`、`hub.rs`、`theme.rs`、`layout.rs`、`animator.rs`、`isolation.rs`）。
+- **零 `unsafe` 區域（`#![forbid(unsafe_code)]`）**：`deskkit-common`、`deskkit-sdk`、`deskkit-cli`、`deskkit-claude-status`、`deskkit-app`、所有 `widgets/*`、以及底層 crate 的純邏輯模組（`grid.rs`、`layout_store.rs`、`hub.rs`、`theme.rs`、`layout.rs`、`animator.rs`、`isolation.rs`）。
 - **受控 FFI 邊界（`#![allow(unsafe_code)]` + 強制 `// SAFETY:`）**：僅限 Win32 / COM / DirectX / PDH / IPHelper / `Component::deserialize` 檔案；所有原生控制代碼與 COM 資源皆以 RAII `Drop` 守衛封裝。
 
 ---

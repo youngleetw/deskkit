@@ -1,0 +1,16 @@
+[package]
+name = "deskkit-claude-status"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# Claude Code 每次更新狀態列都會執行一次：只依賴標準函式庫與 serde_json，保持啟動快、體積小
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
