@@ -13,11 +13,12 @@
 //! 文件（MIT，見 `docs/THIRD_PARTY_ASSETS.md`），程式碼為自行撰寫。
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::super::UsageSnapshot;
-use super::diagnostics::{self, Stage};
+use super::diagnostics::{self, Stage, TrustStop};
 use super::local::Trouble;
 use super::reports::{self, Report};
 use super::reset_time::Clock;
@@ -95,8 +96,8 @@ enum View {
 struct Visit<'a> {
     service: &'static str,
     terminal: &'a mut dyn Terminal,
-    /// 我們自己的空白資料夾；不能確定是我們的時為 `None`，那就不回答信任問題
-    folder: Option<&'a str>,
+    /// 我們自己的空白資料夾；不能確定是我們的時為原因，那就不回答信任問題
+    folder: Result<&'a str, TrustStop>,
     pace: Pace,
     clock: &'a Clock,
 }
@@ -117,7 +118,7 @@ macro_rules! done {
 pub(super) fn read(
     service: &'static str,
     terminal: &mut dyn Terminal,
-    folder: Option<&str>,
+    folder: Result<&str, TrustStop>,
     pace: Pace,
     clock: &Clock,
 ) -> Step<UsageSnapshot> {
@@ -205,24 +206,40 @@ impl Visit<'_> {
     /// 畫面寫的剛好是我們的資料夾時選「是」；選項確實移到「是」才按 Enter。
     fn trust_our_folder(&mut self) -> Step<()> {
         let started = Instant::now();
-        let mut moved: Option<Instant> = None;
+        // 最近一次按方向鍵的時間，以及當時選取的列
+        let mut moved: Option<(Instant, usize)> = None;
         loop {
             let lines = self.terminal.lines();
-            let ours = self.folder.is_some_and(|folder| names_only(&lines, folder));
-            match trust_choice(&lines).filter(|_| ours) {
-                Some((yes, chosen)) if yes == chosen => {
+            let choice = self.folder.and_then(|folder| trust_choice(&lines, folder));
+            // 看不懂時可能只是畫到一半；移動選項要多一點時間
+            let patience = self.pace.again * if moved.is_some() { 3 } else { 1 };
+            let late = started.elapsed() > patience;
+            let stop = match choice {
+                Ok((yes, chosen)) if yes == chosen => {
                     self.terminal.send(ENTER);
                     return Ok(Ok(()));
                 }
-                // 不是我們的資料夾，或看不懂選項；可能只是畫到一半，時間到了才放棄
-                _ if started.elapsed() > 3 * self.pace.again => {
-                    return Ok(Err(Trouble::NeedsAnswer));
+                Ok(_) if late && moved.is_some() => TrustStop::NotMoving,
+                Ok((yes, chosen)) => {
+                    // 已經移動了一列就接著按；沒有反應時隔一下再試
+                    let ready = moved
+                        .is_none_or(|(at, from)| from != chosen || at.elapsed() > self.pace.again);
+                    if ready {
+                        self.terminal.send(if yes > chosen { DOWN } else { UP });
+                        moved = Some((Instant::now(), chosen));
+                    }
+                    done!(self.next());
+                    continue;
                 }
-                Some((yes, chosen)) if moved.is_none_or(|at| at.elapsed() > self.pace.again) => {
-                    self.terminal.send(if yes > chosen { DOWN } else { UP });
-                    moved = Some(Instant::now());
-                }
-                _ => {}
+                Err(stop) => stop,
+            };
+            if late {
+                diagnostics::trust_stopped(self.service, stop);
+                return Ok(Err(if stop == TrustStop::Repository {
+                    Trouble::Repository
+                } else {
+                    Trouble::NeedsAnswer
+                }));
             }
             done!(self.next());
         }
@@ -345,9 +362,12 @@ fn plain(line: &str) -> &str {
 }
 
 /// 目前選取的項目（`❯ Yes…`、`❯ 1. Yes…`）的文字。
+///
+/// Claude Code 認不出終端機時（從圖形介面的程式啟動，沒有 `WT_SESSION` 或 `TERM`）改用 `>`。
 fn selected(line: &str) -> Option<&str> {
-    let line = plain(line);
-    line.strip_prefix('\u{276f}').map(str::trim)
+    let text = plain(line).strip_prefix(['\u{276f}', '>'])?;
+    // 標記後面一定有空白：`>>` 之類的不是
+    (text.is_empty() || text.starts_with(char::is_whitespace)).then(|| text.trim())
 }
 
 /// 一整列的橫線。
@@ -358,9 +378,9 @@ fn rule(line: &str) -> bool {
 
 /// 輸入列目前的內容（上下各有一條橫線）；沒有輸入列時為 `None`，灰色的提示字當成空的。
 fn prompt(lines: &[String]) -> Option<String> {
-    let at = lines.windows(3).rposition(|three| {
-        rule(&three[0]) && rule(&three[2]) && three[1].trim_start().starts_with('\u{276f}')
-    })?;
+    let at = lines
+        .windows(3)
+        .rposition(|three| rule(&three[0]) && rule(&three[2]) && selected(&three[1]).is_some())?;
     let text = selected(&lines[at + 1])?;
     let hint = text.starts_with("Try \"");
     Some(if hint {
@@ -411,7 +431,13 @@ fn recognise(lines: &[String]) -> View {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     if text.trim().is_empty() {
         View::Blank
-    } else if has(&["trust this folder", "trust the files in this folder"]) {
+    } else if has(&[
+        "trust this folder",
+        "trust this repository",
+        "trust the files in this folder",
+        "quick safety check:",
+        "ready to code here?",
+    ]) {
         View::Trust
     } else if has(&[
         "select login method",
@@ -443,55 +469,131 @@ fn recognise(lines: &[String]) -> View {
     }
 }
 
-/// 信任問題裡「是」與目前選取的列。
-fn trust_choice(lines: &[String]) -> Option<(usize, usize)> {
+/// 信任問題裡「是」與目前選取的列；問的不是我們的資料夾，或看不懂選項時為停下的原因。
+fn trust_choice(lines: &[String], folder: &str) -> Result<(usize, usize), TrustStop> {
     let option = |line: &str| {
         let line = selected(line).unwrap_or_else(|| plain(line));
         // 有些版本的選項前面有編號
         line.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ' '))
             .to_lowercase()
     };
-    let yes = |line: &String| {
-        let line = option(line);
-        line == "yes, i trust this folder" || line == "yes, proceed"
+    let yes: Vec<usize> = (0..lines.len())
+        .filter(|at| {
+            matches!(
+                option(&lines[*at]).as_str(),
+                "yes, i trust this folder" | "yes, proceed"
+            )
+        })
+        .collect();
+    // 選項是「是」上下連續的幾列；其他地方的標記（例如輸入列）不算
+    let options = yes.first().map_or(0..0, |at| paragraph(lines, *at));
+    let end = if yes.is_empty() {
+        lines.len()
+    } else {
+        options.start
     };
-    let mut choices = lines.iter().enumerate().filter(|(_, line)| yes(line));
-    let (at, _) = choices.next()?;
-    let mut marks = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| selected(line).is_some());
-    let (chosen, _) = marks.next()?;
-    // 只有一個「是」、一個選取的項目，而且就在旁邊，才算看得懂
-    let clear = choices.next().is_none() && marks.next().is_none() && at.abs_diff(chosen) <= 2;
-    clear.then_some((at, chosen))
+    asks_about(&lines[..end], folder)?;
+    let marks: Vec<usize> = options
+        .filter(|at| selected(&lines[*at]).is_some())
+        .collect();
+    match (yes.as_slice(), marks.as_slice()) {
+        ([yes], [mark]) => Ok((*yes, *mark)),
+        _ => Err(TrustStop::Options {
+            marks: marks.len(),
+            yes: yes.len(),
+        }),
+    }
 }
 
-/// 畫面上的路徑只有一個，而且剛好是 `folder`。
-fn names_only(lines: &[String], folder: &str) -> bool {
-    let is_path = |line: &&str| {
-        let mut c = line.chars();
-        c.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && c.next() == Some(':')
-            && c.next().is_some_and(|c| matches!(c, '\\' | '/'))
-            || line.starts_with("\\\\")
-            || line.starts_with('~')
+/// `at` 所在的段落：上下到空白列為止。
+fn paragraph(lines: &[String], at: usize) -> Range<usize> {
+    let blank = |line: &String| plain(line).is_empty();
+    let start = lines[..at].iter().rposition(blank).map_or(0, |b| b + 1);
+    let end = lines[at..]
+        .iter()
+        .position(blank)
+        .map_or(lines.len(), |b| at + b);
+    start..end
+}
+
+/// 開頭是磁碟機、網路位置或使用者資料夾的路徑。
+fn starts_like_path(line: &str) -> bool {
+    let mut c = line.chars();
+    (c.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && c.next() == Some(':')
+        && c.next().is_some_and(|c| matches!(c, '\\' | '/')))
+        || line.starts_with("\\\\")
+        // 開頭是 `~` 又有空白的是句子（例如「~/.claude/settings.json 有 hooks」）
+        || (line.starts_with('~') && !line.contains(char::is_whitespace))
+}
+
+/// 選項上面有一段剛好是 `folder`（太長時可能折成幾列），而且沒有另一個自成一段的路徑。
+/// 其他文字裡提到的路徑（例如設定檔的位置）不影響。
+fn asks_about(lines: &[String], folder: &str) -> Result<(), TrustStop> {
+    let clean = |text: &str| {
+        let text = text.replace('/', "\\").to_ascii_lowercase();
+        text.trim_end_matches('\\').to_string()
     };
-    let same = |line: &str| line.replace('/', "\\").eq_ignore_ascii_case(folder);
-    let mut paths = lines.iter().map(|line| plain(line)).filter(is_path);
-    paths.next().is_some_and(same) && paths.next().is_none()
+    let folder = clean(folder);
+    let mut ours = false;
+    let mut stop = None;
+    let mut at = 0;
+    while at < lines.len() {
+        let text = plain(&lines[at]);
+        if !starts_like_path(text) {
+            at += 1;
+            continue;
+        }
+        // 折行的路徑：接上後面的列剛好是我們的資料夾
+        let mut joined = String::new();
+        let wrapped = lines[at..].iter().take(3).position(|line| {
+            joined.push_str(plain(line));
+            clean(&joined) == folder
+        });
+        if let Some(more) = wrapped {
+            ours = true;
+            at += more + 1;
+            continue;
+        }
+        // 上層資料夾是 Git 儲存庫時，要信任的是整個儲存庫
+        let path = clean(text);
+        let above = folder
+            .strip_prefix(&path)
+            .is_some_and(|rest| rest.starts_with('\\'));
+        let alone = paragraph(lines, at).all(|row| starts_like_path(plain(&lines[row])));
+        if above {
+            stop = Some(TrustStop::Repository);
+        } else if alone {
+            stop = stop.or(Some(TrustStop::OtherFolder));
+        }
+        at += 1;
+    }
+    match stop {
+        Some(stop) => Err(stop),
+        None if ours => Ok(()),
+        None => Err(TrustStop::OtherFolder),
+    }
 }
 
 /// 我們自己的空白資料夾的完整路徑：建立它，並確認不是連結、裡面沒有東西。
-pub(super) fn own_folder(folder: &Path) -> Option<String> {
-    std::fs::create_dir_all(folder).ok()?;
-    let real = std::fs::canonicalize(folder).ok()?;
-    let real = real.to_str()?;
+pub(super) fn own_folder(folder: &Path) -> Result<String, TrustStop> {
+    let real = std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::canonicalize(folder))
+        .map_err(|_| TrustStop::NotOurs)?;
+    let real = real.to_str().ok_or(TrustStop::NotOurs)?;
     let real = real.strip_prefix(r"\\?\").unwrap_or(real);
     // 中間任何一段是連結時，實際的位置會不一樣
-    let direct = folder.to_str()?.eq_ignore_ascii_case(real);
-    let empty = std::fs::read_dir(folder).ok()?.next().is_none();
-    (direct && empty).then(|| real.to_string())
+    if !folder
+        .to_str()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case(real))
+    {
+        return Err(TrustStop::NotOurs);
+    }
+    let mut inside = std::fs::read_dir(folder).map_err(|_| TrustStop::NotOurs)?;
+    if inside.next().is_some() {
+        return Err(TrustStop::NotEmpty);
+    }
+    Ok(real.to_string())
 }
 
 #[cfg(test)]

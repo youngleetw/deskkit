@@ -40,7 +40,17 @@ struct Fake {
     log: std::fs::File,
 }
 
+/// 名稱以此結尾的情境：像從圖形介面啟動時一樣，選取標記是 `>`。
+const PLAIN: &str = "-plain";
+
 fn draw(text: &str) {
+    let scene = std::env::var("DESKKIT_FAKE_SCENE").unwrap_or_default();
+    let mark = if scene.ends_with(PLAIN) {
+        ">"
+    } else {
+        "\u{276f}"
+    };
+    let text = text.replace('\u{276f}', mark);
     print!("\u{1b}[2J\u{1b}[H{text}");
     std::io::stdout().flush().expect("flush");
 }
@@ -108,7 +118,8 @@ fn fake_program() {
     let same: fn(&str) -> String = str::to_string;
     let folder = std::env::current_dir().expect("folder");
     let folder = folder.display().to_string();
-    match scene.as_str() {
+    let scene = scene.trim_end_matches(PLAIN);
+    match scene {
         "limits" | "trust" => {
             draw("");
             pause(600);
@@ -128,6 +139,7 @@ fn fake_program() {
             while fake.key() != 0x1b {}
             assert_eq!(fake.command("Claude Max", same), "");
         }
+        "repository" | "two-marks" | "stuck" => odd_trust(scene, &folder),
         "other-folder" => trust(&mut fake, r"C:\Users\someone\project"),
         "login" => {
             draw(" Select login method:\r\n\r\n \u{276f} 1. Claude account\r\n   2. API");
@@ -187,6 +199,20 @@ fn fake_program() {
     }
 }
 
+/// 不能回答的信任問題；按鍵沒有作用。
+fn odd_trust(scene: &str, folder: &str) {
+    let above = Path::new(folder).parent().expect("parent");
+    let above = above.display().to_string().replace('\\', "/");
+    let (what, path, yes_mark) = match scene {
+        "repository" => ("repository", above.as_str(), " "),
+        "two-marks" => ("folder", folder, ">"),
+        _ => ("folder", folder, " "),
+    };
+    draw(&format!(
+        " Trust this {what}?\r\n {path}\r\n\r\n > No, exit\r\n {yes_mark} Yes, I trust this {what}"
+    ));
+}
+
 /// 信任問題：一開始停在「否」。
 fn trust(fake: &mut Fake, folder: &str) {
     let rule = "\u{2500}".repeat(RULE);
@@ -212,6 +238,17 @@ fn trust(fake: &mut Fake, folder: &str) {
 
 /// 結果與程式收到的按鍵（不含最後離開用的 Ctrl+C）。
 fn visit(scene: &str, limit: Duration) -> (Step<UsageSnapshot>, String) {
+    let (result, keys, _) = visit_and_report(scene, limit);
+    (result, keys)
+}
+
+/// 另外回傳診斷資料。
+fn visit_and_report(scene: &str, limit: Duration) -> (Step<UsageSnapshot>, String, String) {
+    // 診斷資料是全部測試共用的：從開始到讀出來都不讓別的測試寫
+    let _mine = diagnostics::tests::TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    diagnostics::program_started("claude", None);
     let _turn = local_program::TESTS
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -233,6 +270,8 @@ fn visit(scene: &str, limit: Duration) -> (Step<UsageSnapshot>, String) {
         ("DESKKIT_FAKE_LOG", log.to_str().expect("log")),
     ];
     let mut result = Ok(Err(Trouble::Failed));
+    // 拿到鎖之後才計時：不把等其他測試的時間算進去
+    let started = Instant::now();
     let ran = local_program::on_screen(
         &Launch {
             exe: &exe,
@@ -243,9 +282,13 @@ fn visit(scene: &str, limit: Duration) -> (Step<UsageSnapshot>, String) {
         limit,
         Permit::now(),
         &mut |terminal| {
-            result = Ok(read("claude", terminal, Some(&folder), quick(), &clock())?);
+            result = Ok(read("claude", terminal, Ok(&folder), quick(), &clock())?);
             Ok(())
         },
+    );
+    assert!(
+        started.elapsed() < limit + Duration::from_secs(20),
+        "{scene}"
     );
     // 執行中的程式的工作資料夾刪不掉：刪得掉就代表它已經結束。電腦忙碌時系統會晚一點才放開
     let ended = Instant::now();
@@ -258,7 +301,8 @@ fn visit(scene: &str, limit: Duration) -> (Step<UsageSnapshot>, String) {
     }
     let keys = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
-    (ran.and(result), keys.replace('\u{3}', ""))
+    let report = diagnostics::report(&dir);
+    (ran.and(result), keys.replace('\u{3}', ""), report)
 }
 
 const ENOUGH: Duration = Duration::from_secs(40);
@@ -274,6 +318,7 @@ fn limits_are_read_once_they_settle() {
         ("limits", "/usage\r\u{1b}"),
         // 選項先移到「是」才按 Enter
         ("trust", "\u{1b}[B\r/usage\r\u{1b}"),
+        ("trust-plain", "\u{1b}[B\r/usage\r\u{1b}"),
     ] {
         let (result, pressed) = visit(scene, ENOUGH);
         let usage = result.expect(scene).expect(scene);
@@ -316,6 +361,28 @@ fn nothing_is_typed_on_other_screens() {
     }
 }
 
+/// 信任問題沒有回答時：沒有按 Enter，診斷資料寫出固定的原因，不含路徑。
+#[test]
+fn the_reason_for_not_trusting_is_kept() {
+    for (scene, trouble_is, reason) in [
+        ("repository", Trouble::Repository, "要信任的是上層的儲存庫"),
+        ("other-folder", Trouble::NeedsAnswer, "資料夾不同"),
+        (
+            "two-marks",
+            Trouble::NeedsAnswer,
+            "看不懂選項（選取標記 2 個，「是」1 個）",
+        ),
+        ("stuck", Trouble::NeedsAnswer, "選項沒有移動"),
+    ] {
+        let (result, keys, text) = visit_and_report(scene, ENOUGH);
+        assert_eq!(result.expect(scene).err(), Some(trouble_is), "{scene}");
+        assert!(!keys.contains('\r'), "{scene}");
+        let line = format!("畫面停在：詢問是否信任資料夾\n沒有回答的原因：{reason}\n");
+        assert!(text.contains(&line), "{scene}: {text}");
+        assert!(!text.contains("deskkit-screen"), "{text}");
+    }
+}
+
 /// 輸入列不是剛好 `/usage`，或選單停在別的指令：不按 Enter，不會有東西送給模型。
 #[test]
 fn enter_is_only_pressed_on_the_exact_command() {
@@ -339,10 +406,8 @@ fn a_screen_without_limits_says_so() {
 
 #[test]
 fn a_stuck_or_noisy_program_is_ended() {
-    let started = Instant::now();
     let (result, _) = visit("hang", Duration::from_secs(3));
     assert_eq!(result, Err(RunFault::TimedOut));
-    assert!(started.elapsed() < Duration::from_secs(30));
     // 輸出到上限，或一直不是認得的畫面：看哪一個先發生
     let (result, keys) = visit("flood", Duration::from_secs(60));
     assert!(matches!(
@@ -357,17 +422,64 @@ fn only_our_own_empty_folder_counts() {
     let dir = std::env::temp_dir().join(format!("deskkit-own-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let real = own_folder(&dir);
-    // 暫存資料夾使用短檔名時無法確認，也就不回答
-    if let Some(real) = real {
-        assert!(names_only(&[format!(" {real}")], &real));
-        assert!(names_only(&[real.replace('\\', "/").to_uppercase()], &real));
-        assert!(!names_only(&[real.clone(), r" D:\other".into()], &real));
-        assert!(!names_only(&[format!(r"{real}\sub")], &real));
-        assert!(!names_only(&["Trust this folder?".into()], &real));
+    // 暫存資料夾使用短檔名時無法確認
+    if let Ok(real) = real {
+        assert!(real.eq_ignore_ascii_case(dir.to_str().expect("text")));
     }
     std::fs::write(dir.join("CLAUDE.md"), "x").expect("file");
-    assert_eq!(own_folder(&dir), None);
+    assert!(own_folder(&dir).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trust_questions_are_read_in_every_known_layout() {
+    const OURS: &str = r"C:\Users\me\AppData\Local\DeskKit\ai-local-work\usage-screen";
+    let ask = |text: String| {
+        let lines: Vec<String> = text.lines().map(ToString::to_string).collect();
+        assert_eq!(recognise(&lines), View::Trust, "{text}");
+        trust_choice(&lines, OURS)
+    };
+    let (yes, no) = ("Yes, I trust this folder", "No, exit");
+    for (options, choice) in [
+        (format!("\u{276f} 1. {yes}\n  2. {no}"), (4, 4)),
+        (format!("  {yes}\n\u{276f} {no}"), (4, 5)),
+        (format!("> {no}\n  Cancel\n  Other\n  {yes}"), (7, 4)),
+    ] {
+        let text = format!("Accessing workspace:\n\n {OURS}\n\n{options}\n\nQuick safety check:");
+        // 選項的列數不變，路徑、段落與標記在別處都不影響
+        assert_eq!(ask(text.clone()), Ok(choice));
+        let noisy = text.replace("Accessing workspace:", "~/.claude/settings.json runs hooks")
+            + "\n\n> \n~/other\nC:/x/y is mentioned here";
+        assert_eq!(ask(noisy), Ok(choice));
+    }
+    let with = |above: &str| ask(format!("Trust this folder?\n{above}\n\n> {no}\n  {yes}\n"));
+    assert!(with(&OURS.replace('\\', "/").to_uppercase()).is_ok());
+    // 太長折成兩列
+    let (first, second) = OURS.split_at(30);
+    assert!(with(&format!(" {first}\n {second}")).is_ok());
+    assert!(
+        with(&format!(
+            "{OURS}\nSee ~/.claude and D:\\x\n~/.claude/settings.json has a hook"
+        ))
+        .is_ok()
+    );
+    for (above, stop) in [
+        (format!("{OURS}\n\nD:\\other"), TrustStop::OtherFolder),
+        (format!("{OURS}\\sub"), TrustStop::OtherFolder),
+        (r"C:\Us".to_string(), TrustStop::OtherFolder),
+        (String::new(), TrustStop::OtherFolder),
+        (format!("in {OURS} now"), TrustStop::OtherFolder),
+        ("C:/Users/me".to_string(), TrustStop::Repository),
+        (format!("C:/Users/me\n\n{OURS}"), TrustStop::Repository),
+    ] {
+        assert_eq!(with(&above), Err(stop), "{above}");
+    }
+    let odd = |options: &str| ask(format!("Trust this folder?\n\n{OURS}\n\n{options}"));
+    let stop = |marks, yes| Err(TrustStop::Options { marks, yes });
+    assert_eq!(odd(&format!("> {no}\n> {yes}")), stop(2, 1));
+    assert_eq!(odd(&format!("  {no}\n  {yes}\n\n> ")), stop(0, 1));
+    assert_eq!(odd(&format!("> {yes}\n  {yes}")), stop(1, 2));
+    assert_eq!(odd("> Allow\n  Deny"), stop(0, 0));
 }
 
 #[test]
