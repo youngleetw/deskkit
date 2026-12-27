@@ -9548,11 +9548,12 @@ fn device_notes_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         ("ask", Receiver::Off, Some(Why::AsksModel)),
         ("read", Receiver::Read, None),
         ("refused", Receiver::Read, Some(Why::Refused)),
+        ("silent", Receiver::Read, Some(Why::Silent)),
         ("full", Receiver::Full, None),
         ("paused", Receiver::Full, Some(Why::Paused)),
     ] {
         let why = found.map_or("", Why::text);
-        let row = (mode.code(), why, found == Some(Why::Refused));
+        let row = (mode.code(), why, device_options::receiver_kind(found));
         let none = std::iter::empty();
         let lists = vec![
             power_unread(none),

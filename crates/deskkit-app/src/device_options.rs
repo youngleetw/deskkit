@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use deskkit_common::MaskedTelemetryBatch;
 use deskkit_common::WidgetManifest;
 use deskkit_common::host_options::{
-    DEVICES_WAITING_KEY, DeviceChoice, HostOptionList, POWER_DEVICES, power_devices,
-    power_receiver, power_unknown, power_unread,
+    DEVICES_WAITING_KEY, DeviceChoice, HostOptionList, POWER_DEVICES, RECEIVER_REFUSED,
+    RECEIVER_SILENT, power_devices, power_receiver, power_unknown, power_unread,
 };
 use deskkit_telemetry::{Unknown, Why, WirelessNotes};
 
@@ -50,7 +50,7 @@ impl OptionDesk {
             let unread = unread.map(|u| (u.name, u.why.text(), u.why == Why::NeedsSwitch));
             let receiver = notes.receiver.map(|r| {
                 let why = r.why.map_or("", Why::text);
-                (r.mode.code(), why, r.why == Some(Why::Refused))
+                (r.mode.code(), why, receiver_kind(r.why))
             });
             lists = vec![
                 power_devices(snap.battery.as_ref(), wireless, snap.timestamp_ms),
@@ -68,6 +68,15 @@ impl OptionDesk {
             self.revision += 1;
         }
         (seen != self.revision).then(|| (self.revision, self.lists.clone()))
+    }
+}
+
+/// 接收器沒有給電量的種類；只有拒絕與沒有回答時，設定頁才提供完整方式。
+pub fn receiver_kind(why: Option<Why>) -> &'static str {
+    match why {
+        Some(Why::Refused) => RECEIVER_REFUSED,
+        Some(Why::Silent) => RECEIVER_SILENT,
+        _ => "",
     }
 }
 

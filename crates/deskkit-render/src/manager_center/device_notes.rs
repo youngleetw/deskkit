@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 use deskkit_common::host_options::{
-    POWER_RECEIVER, POWER_UNKNOWN, POWER_UNREAD, RECEIVER_REFUSED, UNREAD_WAITING,
+    POWER_RECEIVER, POWER_UNKNOWN, POWER_UNREAD, RECEIVER_REFUSED, RECEIVER_SILENT, UNREAD_WAITING,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
@@ -159,6 +159,16 @@ fn receiver_row(ui: &ManagerUiState, w_idx: usize) -> Option<ReceiverRow> {
             buttons: &[("改用完整方式讀取", DeviceHit::Full), STOP],
         });
     }
+    if mode == "read" && fresh.is_some_and(|row| row.value == RECEIVER_SILENT) {
+        return Some(ReceiverRow {
+            title: "PMO 鍵盤（2.4G）沒有回應",
+            note: "先確認鍵盤沒有接著線，按幾個鍵喚醒它，再等一分鐘。還是沒有時可以改用完整方式：\
+                   會多送開始與結束指令，結束時鍵盤會把尚未儲存的設定一併存入，\
+                   請先關閉 PMO HUB 與調整燈光的程式。"
+                .to_string(),
+            buttons: &[("改用完整方式讀取", DeviceHit::Full), STOP],
+        });
+    }
     let state = match (found, fresh) {
         (None, _) => "接收器沒有插上",
         (Some(_), None) => READING,
@@ -268,13 +278,18 @@ pub(super) unsafe fn paint_unread(
     let Some(notes) = notes(ui, w_idx) else {
         return Ok(y);
     };
+    let asks = receiver_row(ui, w_idx).is_some_and(|row| row.buttons[0].1 == DeviceHit::Pmo);
     let note = list_note(notes.unknown);
     // 沒有東西可以複製時不放按鈕
     let label = if notes.unknown == 0 { "" } else { COPY_LABEL };
     // SAFETY: 由呼叫端保證。
     unsafe {
-        if !notes.others.is_empty() {
+        if !notes.others.is_empty() || asks {
             y = page.group_header("沒有讀到電量的裝置", y)?;
+        }
+        // 頁面很長：還沒回答時，在找「為什麼沒有電量」的地方也問一次
+        if asks {
+            y = paint_receiver(page, ui, w_idx, y)?;
         }
         let button = (LIST_TITLE, note.as_str(), label, DeviceHit::Copy);
         paint_card(page, ui, w_idx, &notes.others, button, y)
@@ -451,17 +466,25 @@ mod tests {
     fn the_receiver_row_changes_with_every_choice() {
         let on_event = &mut |_: ManagerHostEvent<'_>| false;
         let mut ui = form_ui(&[(TRY_UNVERIFIED_KEY, "true"), (RECEIVER_KEY, "off")]);
-        ui.set_host_options(vec![power_receiver(Some(("off", "原因", false)))]);
+        let no_rows = std::iter::empty();
+        let asks = power_receiver(Some(("off", "原因", "")));
+        ui.set_host_options(vec![power_unread(no_rows), asks]);
         with_runtime(ui, on_event, |rt| {
             let title = |rt: &WindowRuntime<'_, '_>| receiver_row(&rt.ui, 0).map(|r| r.title);
             let note = |rt: &WindowRuntime<'_, '_>| receiver_row(&rt.ui, 0).expect("列").note;
             assert_eq!(title(rt), Some("這是 PMO 鍵盤嗎？"));
-            assert_eq!(device_hits(&rt.ui), [DeviceHit::Pmo]);
+            // 最上面與「沒有讀到電量的裝置」各一個
+            assert_eq!(device_hits(&rt.ui), [DeviceHit::Pmo, DeviceHit::Pmo]);
             assert!(rt.handle_device_click(0, DeviceHit::Pmo));
             assert_eq!(rt.ui.to_result().shared_settings[RECEIVER_KEY], "read");
             assert_eq!(note(rt), READING, "結果還是先前的");
 
-            let refused = |mode| vec![power_receiver(Some((mode, "拒絕", true)))];
+            let refused = |mode| vec![power_receiver(Some((mode, "拒絕", RECEIVER_REFUSED)))];
+            rt.ui
+                .set_host_options(vec![power_receiver(Some(("read", "", RECEIVER_SILENT)))]);
+            assert_eq!(title(rt), Some("PMO 鍵盤（2.4G）沒有回應"));
+            let buttons = receiver_row(&rt.ui, 0).expect("列").buttons;
+            assert_eq!(buttons.len(), 2, "完整方式與停止");
             rt.ui.set_host_options(refused("read"));
             assert_eq!(title(rt), Some("接收器要先開啟讀取階段才肯回答"));
             let (label, help) = describe(&rt.ui, 0, DeviceHit::Full);

@@ -248,6 +248,15 @@ impl Notebook {
         found.map(|(_, status)| status)
     }
 
+    /// 接著充電線的 PMO 鍵盤是否拒絕提供電量。
+    pub fn cable_refuses(&self) -> bool {
+        self.last.iter().any(|((unit, _), status)| {
+            unit.1 == 0x36B0
+                && crate::odm::qmk::PMO_CABLES.contains(&unit.2)
+                && matches!(status, Status::Refused(_))
+        })
+    }
+
     /// 忘記這個名稱：使用者改變了選擇，先前的狀態不再成立。
     pub fn forget(&mut self, name: &str) {
         self.last.retain(|(_, known), _| known != name);

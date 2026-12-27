@@ -314,7 +314,10 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Vec<Sighting> {
         self.choose_receiver(policy.receiver);
+        let by_cable = pmo_on_cable(interfaces) && !self.notes.cable_refuses();
         let mut jobs = plan(interfaces, system_known, policy);
+        // 由充電線讀取時不問接收器
+        jobs.retain(|job| !(by_cable && job.entry.asks_model));
         let standard = plan_standard(interfaces, system_known, &jobs);
         let present: HashSet<Key> = jobs
             .iter()
@@ -324,7 +327,13 @@ impl Engine {
         // 拔除的裝置連同長期開著的通道一起放掉
         self.tracks.retain(|key, _| present.contains(key));
         self.notes.keep(interfaces);
-        note_unasked(&mut self.notes, &jobs, interfaces, system_known, policy);
+        note_unasked(
+            &mut self.notes,
+            &jobs,
+            interfaces,
+            system_known,
+            (policy, by_cable),
+        );
 
         let start = host.now_ms();
         for (key, members) in &standard {
@@ -431,7 +440,7 @@ fn plan(interfaces: &[HidInterface], system_known: &HashSet<PlaceId>, policy: Po
     }
     let mut jobs = Vec::new();
     for (index, entry) in registry::entries().iter().enumerate() {
-        if !entry.is_allowed(policy) || (entry.asks_model && pmo_on_cable(interfaces)) {
+        if !entry.is_allowed(policy) {
             continue;
         }
         for ((place, vendor, product), group) in &groups {
@@ -520,7 +529,8 @@ fn receiver_name() -> &'static str {
     entries.find(|e| e.asks_model).map_or("", |e| e.name)
 }
 
-/// 是否有 PMO 鍵盤接著充電線：同一把鍵盤此時不會經由接收器回答。
+/// 是否有 PMO 鍵盤接著充電線：同一把鍵盤此時通常不會經由接收器回答。充電線那邊拒絕提供電量時
+/// （鍵盤切在 2.4G、線只用來充電）仍然問接收器。
 fn pmo_on_cable(interfaces: &[HidInterface]) -> bool {
     let cables = crate::odm::qmk::PMO_CABLES;
     let is_cable = |hid: &HidInterface| hid.vendor == 0x36B0 && cables.contains(&hid.product);
@@ -538,7 +548,7 @@ fn note_unasked(
     jobs: &[Job],
     interfaces: &[HidInterface],
     system_known: &HashSet<PlaceId>,
-    policy: Policy,
+    (policy, by_cable): (Policy, bool),
 ) {
     let units: BTreeSet<Unit> = interfaces
         .iter()
@@ -586,7 +596,7 @@ fn note_unasked(
         if first.asks_model && fits {
             let status = match policy.receiver {
                 Receiver::Off => Status::AsksModel,
-                _ if pmo_on_cable(interfaces) => Status::OnCable,
+                _ if by_cable => Status::OnCable,
                 _ => Status::NoPlace(describe(own.into_iter().map(|(_, hid)| hid))),
             };
             notes.note(unit, first.name, status);
@@ -1767,6 +1777,27 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(*host.sent.borrow(), [PMO_ASK.to_vec()], "接收器不必再問");
         assert_eq!(engine.receiver().and_then(|r| r.why), Some(Why::OnCable));
+    }
+
+    /// 線插著、鍵盤切在 2.4G：充電線那邊拒絕提供電量時，下一輪改問接收器。
+    #[test]
+    fn a_cable_that_refuses_does_not_hide_the_receiver() {
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let both = [aurora80(65), dongle(DONGLE, 65)].concat();
+        let policy = with(Receiver::Read);
+        host.reply(&answer(&REFUSED));
+        assert_eq!(
+            engine
+                .round(&both, &HashSet::new(), policy, &mut host)
+                .len(),
+            0
+        );
+        assert_eq!(engine.receiver().and_then(|r| r.why), Some(Why::OnCable));
+        host.reply(&answer(&LEVEL));
+        let seen = engine.round(&both, &HashSet::new(), policy, &mut host);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "PMO 鍵盤（2.4G）");
+        assert_eq!(seen[0].reading.percent, Some(78));
     }
 
     /// 開關關閉：不開啟任何東西，但說得出是哪一款與原因。打開之後同一刻就詢問，不必等下一次。
