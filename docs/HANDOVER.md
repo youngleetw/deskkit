@@ -13,6 +13,7 @@
 - 0.11.0g：AI 使用量改以電腦上已登入的官方程式為主。Codex 與 Claude Code 只用假程式測過，`agy` 實際讀取過。
 - 0.11.0h：再加入 33 個 AI 服務（30 個用 API 金鑰，都還沒用真實帳號試過），並修正審查找到的 7 個問題，包括 PATH 有離線網路磁碟機時可能卡住桌面（0.11.0g 也有）。
 - 0.11.0 之後（分支 `p19-claude-screen`）：使用者的 Claude Code 2.1.358 用指令只回報花費，額度只在互動畫面上，所以改在看不見的主控台（ConPTY）讀取 `/usage` 畫面。程式在 `ai/claude_screen.rs`（操作）、`screen_text.rs`（還原畫面）、`pseudo_console.rs`（FFI）。還沒有在有額度的帳號上試過；讀不到時先看「複製診斷資料」的「畫面停在」。
+- 分支 `p20-claude-status-line`：用 Claude Code 官方的狀態列（`statusLine`）取得用量，預設關閉。小程式與設定檔的改寫在 `crates/deskkit-claude-status`，讀取、管理設定檢查與變更通知在 `ai/status_line.rs`。還沒有在有額度的真實帳號上試過；沒有 Git Bash（改用 PowerShell）的 Claude Code 也沒有實際跑過。Claude Code 用哪一種 shell 是依官方文件推斷，判斷錯誤時狀態列會是空白，關閉即可還原。
 - `v0.10.0` 的發布頁已於 2026-12-27 下架；標籤與歷史保留，要處理先問使用者。以後的版本一樣要使用者確認才發布。
 - 發布前先手動執行一次「DeskKit Release」試打包（不會公開）：0.11.0 就是這樣找到發布流程缺少 `wgt` 的問題。
 - GitHub 的檢查用最新的 stable Rust，可能比本機新；發布前用同一版跑 clippy。

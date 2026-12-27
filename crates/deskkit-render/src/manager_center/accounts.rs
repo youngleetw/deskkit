@@ -2476,13 +2476,13 @@ fn status_line_note(view: &ManagerAccountsView, models: &[RowModel]) -> Option<N
     let (title, caption, button) = match line.state {
         ManagerStatusLineState::Off => (
             format!("{STATUS_LINE_TITLE}：關閉"),
-            "開啟後，使用 Claude Code 時會直接取得官方數字，通常不必在背景打開它。".to_string(),
+            "使用 Claude Code 時直接取得官方數字，通常不必在背景打開它。".to_string(),
             "開啟…",
         ),
         ManagerStatusLineState::On => (
             format!("{STATUS_LINE_TITLE}：開啟"),
             format!(
-                "{}超過 15 分鐘沒有新的數字時，才會在背景打開 Claude Code 讀取。",
+                "{}超過 15 分鐘沒有新數字時，才會在背景打開 Claude Code。",
                 line.captured.as_ref().map_or_else(
                     || "還沒有取得數字，請在 Claude Code 傳送一則訊息。".to_string(),
                     |at| format!("最近取得：{at}。")
@@ -2492,12 +2492,12 @@ fn status_line_note(view: &ManagerAccountsView, models: &[RowModel]) -> Option<N
         ),
         ManagerStatusLineState::Changed => (
             format!("{STATUS_LINE_TITLE}：已停用"),
-            "狀態列後來被改過，DeskKit 保留目前的內容，沒有更動。要使用請重新開啟。".to_string(),
+            "狀態列後來被改過，DeskKit 沒有更動它。要使用請重新開啟。".to_string(),
             "重新開啟…",
         ),
         ManagerStatusLineState::Moved => (
             format!("{STATUS_LINE_TITLE}：需要重新開啟"),
-            "DeskKit 的位置或 Claude Code 使用的命令列改變了。請先關閉，再開啟一次。".to_string(),
+            "DeskKit 的位置或 Claude Code 的命令列改變了，請關閉後再開啟。".to_string(),
             "關閉",
         ),
     };
@@ -2535,7 +2535,7 @@ fn build_status_line(instance_key: &str, preview: &ManagerStatusLinePreview) -> 
         kind: ConfirmKind::StatusLine,
         title: format!("{STATUS_LINE_TITLE}？"),
         body: format!(
-            "會修改 Claude Code 的設定檔，只改 statusLine 這一項：{}\n{change}\n\
+            "{}：只改 Claude Code 這個設定檔的 statusLine。\n{change}\n\
              修改前會把設定檔備份到 DeskKit 的資料夾。\n\
              只有在使用 Claude Code 時才會更新。DeskKit 只記下用量百分比與時間。\n\
              關閉這個選項、刪除小工具資料或解除安裝時，會還原成原本的狀態列。",
