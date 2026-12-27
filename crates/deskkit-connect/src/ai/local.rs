@@ -67,6 +67,8 @@ pub(crate) enum Trouble {
     NoLimits,
     /// 有畫面在等使用者回答；`DeskKit` 不代為回答
     NeedsAnswer,
+    /// 要信任的是上層的整個 Git 儲存庫，不是我們的資料夾
+    Repository,
     /// 不認得的畫面
     Unfamiliar,
     Busy,
@@ -78,7 +80,7 @@ pub(crate) enum Trouble {
 }
 
 impl Trouble {
-    const SHOWN: [Self; 13] = [
+    const SHOWN: [Self; 14] = [
         Self::Missing,
         Self::SignedOut,
         Self::TooOld,
@@ -87,6 +89,7 @@ impl Trouble {
         Self::NoPlan,
         Self::NoLimits,
         Self::NeedsAnswer,
+        Self::Repository,
         Self::Unfamiliar,
         Self::Busy,
         Self::Slow,
@@ -108,6 +111,9 @@ impl Trouble {
             Self::NeedsAnswer => {
                 format!("{name} 有問題等你回答，請在終端機打開它一次，再回來更新")
             }
+            Self::Repository => {
+                format!("{name} 要信任上層的整個 Git 儲存庫，DeskKit 不會代為同意")
+            }
             Self::Unfamiliar => format!("不認得 {name} 的畫面，請先確認它能正常打開"),
             Self::Busy => format!("服務請 {name} 稍後再試，之後會自動更新"),
             Self::Slow => format!("{name} 太久沒有回應，稍後會再試"),
@@ -121,7 +127,7 @@ impl Trouble {
     const fn retry_now(self) -> bool {
         matches!(
             self,
-            Self::Missing | Self::SignedOut | Self::TooOld | Self::NeedsAnswer
+            Self::Missing | Self::SignedOut | Self::TooOld | Self::NeedsAnswer | Self::Repository
         )
     }
 }
@@ -416,7 +422,7 @@ impl Runner for RealRunner<'_> {
                 result = claude_screen::read(
                     program.service,
                     terminal,
-                    ours.as_deref(),
+                    ours.as_deref().map_err(|stop| *stop),
                     claude_screen::PACE,
                     &Clock::this_computer(),
                 )?;
