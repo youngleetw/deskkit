@@ -3412,6 +3412,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 主迴圈閒置時可能無限期等待（`FP-11`）：背景同步結果經轉送執行緒送達時一併喚醒 UI 執行緒
     register_ui_thread();
     let weather_rx = spawn_waking_relay(weather_rx);
+    // 使用者開啟了「用 Claude Code 的狀態列更新用量」時，有新的數字就送給卡片
+    if let Some(data_dir) = configs_dir.parent() {
+        deskkit_connect::accounts::start_status_line(data_dir, &weather_tx);
+    }
     // 前景變更時喚醒主迴圈（Sonoma 淡化、全螢幕偵測不再靠每秒輪詢；`FP-13`）
     let _foreground_hook = deskkit_desktop::ForegroundWakeHook::install();
     let mut window_rest = window_rest::WindowRest::new(persisted.rest_behind_windows);
@@ -10819,6 +10823,7 @@ fn store_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
                     unsent: true,
                     sign_ins: sign_ins.iter().map(ToString::to_string).collect(),
                     local_programs: id == "ai-usage",
+                    status_line: false,
                 },
                 ..deskkit_render::ManagerPreviewAccounts::default()
             }),

@@ -7,6 +7,7 @@ members = [
     "crates/deskkit-battery",
     "crates/deskkit-telemetry",
     "crates/deskkit-connect",
+    "crates/deskkit-claude-status",
     "crates/deskkit-home",
     "crates/deskkit-runtime",
     "crates/deskkit-sdk",
@@ -181,6 +182,7 @@ deskkit-render = { path = "crates/deskkit-render" }
 deskkit-battery = { path = "crates/deskkit-battery" }
 deskkit-telemetry = { path = "crates/deskkit-telemetry" }
 deskkit-connect = { path = "crates/deskkit-connect" }
+deskkit-claude-status = { path = "crates/deskkit-claude-status" }
 deskkit-home = { path = "crates/deskkit-home" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }

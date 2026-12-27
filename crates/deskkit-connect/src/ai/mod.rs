@@ -52,6 +52,7 @@ mod poe;
 mod programs;
 mod reports;
 mod reset_time;
+pub(crate) mod status_line;
 
 /// 使用 [`Session`] 的連結；是否開放由 [`deskkit_common::ai_providers`] 的 `offered` 決定。
 const CONNECTORS: [&dyn Connector; 8] = [

@@ -276,6 +276,9 @@ pub(crate) fn report(data_dir: &Path) -> String {
             if let Some(run) = &entry.program {
                 write_run(&mut out, run);
             }
+            if service == super::status_line::SERVICE {
+                out.push_str(&super::status_line::report(data_dir));
+            }
         }
         if let Some(reason) = entry.sign_in_failed {
             let _ = writeln!(out, "瀏覽器登入沒有完成：{reason}");

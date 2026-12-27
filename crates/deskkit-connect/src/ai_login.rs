@@ -1336,6 +1336,10 @@ enum FetchOutcome {
 /// 以識別碼抓取用量；使用者選擇了官方程式的服務不連網。
 fn fetch_by_id(id: &'static str, data_dir: &Path, ask: &Ask) -> FetchOutcome {
     if let Some(program) = ai::local::program(id).filter(|_| ai::local::enabled(id, data_dir)) {
+        // Claude Code 的狀態列剛給過數字：已經寫進快取，不必執行它
+        if ai::status_line::take(id, data_dir, ask) {
+            return FetchOutcome::Later;
+        }
         return ai::local::fetch(program, data_dir, ask);
     }
     let outcome = {
@@ -1653,7 +1657,7 @@ pub(crate) use ai::{forget_backoff, secret_name};
 /// 有檔案刪不掉。
 pub(crate) fn forget_local(data_dir: &Path) -> Result<(), String> {
     // 先結束正在執行的官方程式；不占用快取的鎖
-    let local = ai::local::forget(data_dir);
+    let local = ai::local::forget(data_dir).and(ai::status_line::forget(data_dir));
     let _cache = CACHE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1736,6 +1740,20 @@ pub(crate) fn record_late_result(data_dir: &Path, provider: &str) {
 
 /// 把一次抓取或登出的結果寫進快取；已經登出的服務不會再寫回用量。
 fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
+    record_at(data_dir, provider, outcome, None);
+}
+
+/// 把先前（`captured_at`）從狀態列取得的用量寫進快取。
+fn record_captured(data_dir: &Path, provider: &str, usage: UsageSnapshot, captured_at: u64) {
+    record_at(
+        data_dir,
+        provider,
+        &FetchOutcome::Ok(usage),
+        Some(captured_at),
+    );
+}
+
+fn record_at(data_dir: &Path, provider: &str, outcome: &FetchOutcome, captured_at: Option<u64>) {
     let _cache = CACHE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1749,7 +1767,7 @@ fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
     } else {
         outcome
     };
-    if let Err(err) = update_cache(data_dir, provider, outcome) {
+    if let Err(err) = update_cache(data_dir, provider, outcome, captured_at) {
         tracing::warn!(provider, error = %err, "用量快取沒有寫入");
     }
 }
@@ -1786,7 +1804,13 @@ fn refresh_usage(provider: &'static str, data_dir: &Path, ask: &Ask) -> bool {
 /// 更新 `ai-usage.json` 快取中指定供應商的鍵（保留其他鍵）。
 ///
 /// 更新失敗時只改狀態與錯誤說明：上一次的數值與更新時間都保留，重新啟動後仍能顯示為上次結果。
-fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std::io::Result<()> {
+/// `captured_at` 是數字取得的時間（從狀態列取得時）；`None` 為現在。
+fn update_cache(
+    data_dir: &Path,
+    provider: &str,
+    outcome: &FetchOutcome,
+    captured_at: Option<u64>,
+) -> std::io::Result<()> {
     if matches!(outcome, FetchOutcome::Later) {
         return Ok(());
     }
@@ -1811,6 +1835,8 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std:
             "weekly",
             "session_resets_at",
             "weekly_resets_at",
+            "captured_at",
+            "read_at",
         ] {
             obj.remove(&key(suffix));
         }
@@ -1869,10 +1895,16 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std:
                     obj.insert(key(&format!("{name}_resets_at")), Value::from(reset));
                 }
             }
-            obj.insert(
-                "updated_at".to_string(),
-                Value::from(u64::try_from(now_unix().max(0)).unwrap_or(0)),
-            );
+            let updated = if let Some(captured) = captured_at {
+                obj.insert(key("captured_at"), Value::from(captured));
+                // 卡片只有一個更新時間：不寫得比數字實際取得的時間新，也不蓋掉其他服務比較新的時間
+                let last = obj.get("updated_at").and_then(Value::as_u64);
+                last.unwrap_or(0).max(captured)
+            } else {
+                u64::try_from(now_unix().max(0)).unwrap_or(0)
+            };
+            obj.insert(key("read_at"), Value::from(captured_at.unwrap_or(updated)));
+            obj.insert("updated_at".to_string(), Value::from(updated));
         }
         FetchOutcome::Later => {}
         FetchOutcome::Err(error) => {
@@ -2852,6 +2884,23 @@ pub(crate) fn open_local_sign_in(provider: &str, data_dir: &Path) -> bool {
     ai::local::program(provider).is_some_and(|p| ai::local::open_sign_in(p, data_dir))
 }
 
+/// 快取中這個服務的數字是什麼時候的（Unix 秒）；舊版寫入的快取沒有這一項。
+fn read_at(provider: &str, data_dir: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
+    let cache: Value = serde_json::from_str(&raw).ok()?;
+    cache.get(format!("{provider}_read_at"))?.as_u64()
+}
+
+/// 快取中的數字是從狀態列取得時，取得的時間（當地時間）。
+pub(crate) fn captured_text(provider: &str, data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
+    let cache: Value = serde_json::from_str(&raw).ok()?;
+    let at = cache.get(format!("{provider}_captured_at"))?.as_u64()?;
+    Some(ai::status_line::clock_text(at))
+}
+
+pub(crate) use ai::status_line;
+
 /// 快取中這個服務的用量，寫成一行（最多兩個時段，取第一個模型群組）；沒有時為 `None`。
 pub(crate) fn usage_line(provider: &str, data_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
@@ -3028,7 +3077,7 @@ mod tests {
             Quota::plain(balance(11_000, Unit::Cny), 0, None),
         ];
         let snapshot = UsageSnapshot::new(None, quotas).expect("snapshot");
-        update_cache(&dir, "kilo", &FetchOutcome::Ok(snapshot)).unwrap();
+        update_cache(&dir, "kilo", &FetchOutcome::Ok(snapshot), None).unwrap();
         let read = || std::fs::read_to_string(dir.join(CACHE_FILE)).unwrap();
         let wire = build_live_state(&read(), "ok");
         assert!(
@@ -3048,9 +3097,9 @@ mod tests {
         assert!(wire.ends_with(";,balance,,,14.25,usd;,balance,,,1.00,points"));
         // 限流等待中：快取完全不動
         let before = read();
-        update_cache(&dir, "kilo", &FetchOutcome::Later).unwrap();
+        update_cache(&dir, "kilo", &FetchOutcome::Later, None).unwrap();
         assert_eq!(read(), before);
-        update_cache(&dir, "kilo", &FetchOutcome::SignedOut).unwrap();
+        update_cache(&dir, "kilo", &FetchOutcome::SignedOut, None).unwrap();
         assert!(build_live_state(&read(), "ok").ends_with("|kilo;signed_out;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3403,7 +3452,7 @@ mod tests {
         .unwrap();
         let read = || std::fs::read_to_string(&path).unwrap();
         // 升級後第一次更新就失敗：舊版欄位的數值與更新時間都還在
-        update_cache(&dir, "claude", &FetchOutcome::Err("離線".to_string())).unwrap();
+        update_cache(&dir, "claude", &FetchOutcome::Err("離線".to_string()), None).unwrap();
         let wire = build_live_state(&read(), "failed");
         assert!(wire.starts_with("v2|failed|5|"), "{wire}");
         assert!(wire.contains("|claude;error;;,18000,3,|"), "{wire}");
@@ -3412,8 +3461,8 @@ mod tests {
             plan: Some("ChatGPT Free".to_string()),
             quotas: vec![Quota::plain(Window::Seconds(2_592_000), 40, Some(77))],
         };
-        update_cache(&dir, "codex", &FetchOutcome::Ok(snapshot)).unwrap();
-        update_cache(&dir, "codex", &FetchOutcome::Err("離線".to_string())).unwrap();
+        update_cache(&dir, "codex", &FetchOutcome::Ok(snapshot), None).unwrap();
+        update_cache(&dir, "codex", &FetchOutcome::Err("離線".to_string()), None).unwrap();
         let wire = build_live_state(&read(), "failed");
         assert!(
             wire.contains("|codex;error;ChatGPT Free;,2592000,40,77|"),
@@ -3427,7 +3476,7 @@ mod tests {
                 Quota::plain(Window::Seconds(ONE_WEEK), 2, Some(9)),
             ],
         };
-        update_cache(&dir, "claude", &FetchOutcome::Ok(weekly)).unwrap();
+        update_cache(&dir, "claude", &FetchOutcome::Ok(weekly), None).unwrap();
         let cache: Value = serde_json::from_str(&read()).unwrap();
         assert_eq!(cache["claude_session"], 1);
         assert_eq!(cache["claude_weekly"], 2);
@@ -3435,7 +3484,7 @@ mod tests {
         assert_eq!(cache["note"], "keep");
         assert!(cache["updated_at"].as_u64().unwrap() > 5);
 
-        update_cache(&dir, "codex", &FetchOutcome::SignedOut).unwrap();
+        update_cache(&dir, "codex", &FetchOutcome::SignedOut, None).unwrap();
         assert!(!read().contains("codex_quotas") && !read().contains("codex_plan"));
         assert!(build_live_state(&read(), "ok").contains("|codex;signed_out;|"));
         let _ = std::fs::remove_dir_all(&dir);
