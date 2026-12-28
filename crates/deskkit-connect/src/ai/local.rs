@@ -1,7 +1,7 @@
 //! 從使用者自己安裝並登入的官方命令列程式讀取用量（有哪些程式見 [`super::programs`]）。
 //!
 //! 只有使用者在帳號清單按了「顯示用量」之後才會執行；`DeskKit` 不讀取這些程式的登入資料，
-//! 也不改它們的設定。執行的規則見 [`crate::local_program`]。
+//! 也不改它們的設定（Claude Code 讀取畫面時會自己記下對空白資料夾的信任，見 [`super::claude_screen`]）。執行的規則見 [`crate::local_program`]。
 //!
 //! - `agy usage --json`：Antigravity CLI 1.5.22 起提供；1.5.28 起缺少的剩餘量會省略而不是寫成 0，
 //!   並有 `agy login --status`（已登入時結束代碼為 0）。出處：官方儲存庫 `google-antigravity/antigravity-cli`
@@ -9,6 +9,8 @@
 //! - `claude -p "/usage" --output-format stream-json`：Agent SDK 參考文件的 `SDKUsageReport`
 //!   （標示為實驗性質），附在一則 `assistant` 訊息上，不會執行模型。另外關閉使用者的 hooks 與 MCP
 //!   伺服器（只影響這一次執行）。`claude auth status` 已登入時結束代碼為 0。
+//!   有些登入方式只在互動畫面顯示額度：這時改在看不見的主控台讀取它的 `/usage` 畫面（見
+//!   [`super::claude_screen`]），並記住這個版本，之後直接讀畫面。
 //! - `codex app-server`：官方儲存庫 `openai/codex` 的 `codex-rs/app-server/README.md`；只讀取帳號與額度，
 //!   不開始任何對話（見 [`super::codex_talk`]）。
 //!
@@ -22,12 +24,14 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::super::{FetchOutcome, UsageSnapshot};
+use super::claude_screen;
 use super::codex_talk;
 use super::diagnostics::{self, Step};
 use super::programs::{Install, Reading, Surroundings};
 pub(crate) use super::programs::{Program, all, program};
 use super::reports::Report;
-use crate::local_program::{self, Chat, Finished, Permit, RunFault};
+use super::reset_time::Clock;
+use crate::local_program::{self, Chat, Finished, Launch, Permit, RunFault};
 use crate::secret_store;
 
 /// 選擇從官方程式讀取的服務（只有識別碼）。
@@ -36,8 +40,12 @@ const CHOICE_FILE: &str = "ai-local-sources.json";
 const PLACES_FILE: &str = "ai-local-programs.json";
 /// 官方程式的空白工作資料夾。
 const WORK_DIR: &str = "ai-local-work";
+/// 讀取用量畫面時的資料夾（在 [`WORK_DIR`] 底下）：只給這件事用，永遠是空的。
+const SCREEN_DIR: &str = "usage-screen";
 /// 一次讀取（包含檢查登入）最多花多久。
 const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// 讀取用量畫面最多花多久（另外計算）。
+const SCREEN_LIMIT: Duration = Duration::from_secs(60);
 /// 背景更新的最短間隔；少的 5 秒是為了不讓同樣每 15 分鐘一次的卡片計時誤差跳過一輪。
 const BACKGROUND_GAP: Duration = Duration::from_secs(15 * 60 - 5);
 /// 「立即更新」的最短間隔。
@@ -55,6 +63,14 @@ pub(crate) enum Trouble {
     Hidden,
     /// 以 API 金鑰等方式登入，沒有方案用量
     NoPlan,
+    /// 看得到用量畫面，但上面沒有方案額度
+    NoLimits,
+    /// 有畫面在等使用者回答；`DeskKit` 不代為回答
+    NeedsAnswer,
+    /// 要信任的是上層的整個 Git 儲存庫，不是我們的資料夾
+    Repository,
+    /// 不認得的畫面
+    Unfamiliar,
     Busy,
     Slow,
     Unreadable,
@@ -64,13 +80,17 @@ pub(crate) enum Trouble {
 }
 
 impl Trouble {
-    const SHOWN: [Self; 10] = [
+    const SHOWN: [Self; 14] = [
         Self::Missing,
         Self::SignedOut,
         Self::TooOld,
         Self::NoUsage,
         Self::Hidden,
         Self::NoPlan,
+        Self::NoLimits,
+        Self::NeedsAnswer,
+        Self::Repository,
+        Self::Unfamiliar,
         Self::Busy,
         Self::Slow,
         Self::Unreadable,
@@ -87,6 +107,14 @@ impl Trouble {
             Self::NoUsage => format!("{name} 沒有回報用量，稍後會再試"),
             Self::Hidden => format!("{name} 沒有提供這個方案的用量數字"),
             Self::NoPlan => format!("{name} 不是用訂閱方案登入，沒有用量可以顯示"),
+            Self::NoLimits => format!("{name} 的用量畫面沒有顯示方案額度"),
+            Self::NeedsAnswer => {
+                format!("{name} 有問題等你回答，請在終端機打開它一次，再回來更新")
+            }
+            Self::Repository => {
+                format!("{name} 要信任上層的整個 Git 儲存庫，DeskKit 不會代為同意")
+            }
+            Self::Unfamiliar => format!("不認得 {name} 的畫面，請先確認它能正常打開"),
             Self::Busy => format!("服務請 {name} 稍後再試，之後會自動更新"),
             Self::Slow => format!("{name} 太久沒有回應，稍後會再試"),
             Self::Unreadable => format!("看不懂 {name} 的回應，稍後會再試"),
@@ -97,7 +125,10 @@ impl Trouble {
 
     /// 只檢查了安裝或登入、還沒有向服務要用量：使用者處理完可以馬上再試。
     const fn retry_now(self) -> bool {
-        matches!(self, Self::Missing | Self::SignedOut | Self::TooOld)
+        matches!(
+            self,
+            Self::Missing | Self::SignedOut | Self::TooOld | Self::NeedsAnswer | Self::Repository
+        )
     }
 }
 
@@ -349,6 +380,8 @@ pub(super) trait Runner {
         limit: Duration,
         talk: &mut dyn FnMut(&mut dyn Chat) -> Result<(), RunFault>,
     ) -> Result<(), RunFault>;
+    /// 打開用量畫面。
+    fn usage_screen(&self, program: &Program) -> Result<UsageSnapshot, Trouble>;
 }
 
 /// 真正執行官方程式。
@@ -370,6 +403,34 @@ impl Runner for RealRunner<'_> {
         talk: &mut dyn FnMut(&mut dyn Chat) -> Result<(), RunFault>,
     ) -> Result<(), RunFault> {
         local_program::converse(self.exe, args, self.work_dir, limit, self.permit, talk)
+    }
+
+    fn usage_screen(&self, program: &Program) -> Result<UsageSnapshot, Trouble> {
+        let folder = self.work_dir.join(SCREEN_DIR);
+        let ours = claude_screen::own_folder(&folder);
+        let mut result = Err(Trouble::Failed);
+        local_program::on_screen(
+            &Launch {
+                exe: self.exe,
+                args: claude_screen::ARGUMENTS,
+                environment: claude_screen::ENVIRONMENT,
+                work_dir: &folder,
+            },
+            SCREEN_LIMIT,
+            self.permit,
+            &mut |terminal| {
+                result = claude_screen::read(
+                    program.service,
+                    terminal,
+                    ours.as_deref().map_err(|stop| *stop),
+                    claude_screen::PACE,
+                    &Clock::this_computer(),
+                )?;
+                Ok(())
+            },
+        )
+        .map_err(trouble_of)?;
+        result
     }
 }
 
@@ -448,6 +509,7 @@ fn read(program: &Program, exe: &Path, runner: &dyn Runner) -> Result<UsageSnaps
             status,
             usage,
             parse,
+            screen,
         } => {
             if !status.is_empty() {
                 let signed_in = run(Step::SignIn, status)?.success;
@@ -456,9 +518,24 @@ fn read(program: &Program, exe: &Path, runner: &dyn Runner) -> Result<UsageSnaps
                     return Err(Trouble::SignedOut);
                 }
             }
+            let stamp = stamp(exe).filter(|_| *screen);
+            let only_on_screen = || {
+                ONLY_ON_SCREEN
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
+            if stamp.as_ref().is_some_and(|s| only_on_screen().contains(s)) {
+                diagnostics::at(program.service, Step::Usage);
+                return runner.usage_screen(program);
+            }
             let done = run(Step::Usage, usage)?;
             match parse(&String::from_utf8_lossy(&done.stdout)) {
                 Report::Unreadable if !done.success => return Err(Trouble::Failed),
+                // 輸出沒有額度，但它自己的畫面可能有
+                Report::Nothing | Report::Hidden if *screen => {
+                    only_on_screen().extend(stamp);
+                    return runner.usage_screen(program);
+                }
                 report => report,
             }
         }
@@ -499,12 +576,17 @@ type Stamp = (PathBuf, u64, Option<SystemTime>);
 /// 執行一步並取得輸出。
 type RunStep<'a> = dyn Fn(Step, &[&str]) -> Result<Finished, Trouble> + 'a;
 static CHECKED: Mutex<BTreeMap<Stamp, [u32; 3]>> = Mutex::new(BTreeMap::new());
+/// 指令輸出沒有額度、只能讀用量畫面的執行檔：之後直接讀畫面，不必每次先試。
+static ONLY_ON_SCREEN: Mutex<BTreeSet<Stamp>> = Mutex::new(BTreeSet::new());
+
+fn stamp(exe: &Path) -> Option<Stamp> {
+    let about = std::fs::metadata(exe).ok()?;
+    Some((exe.to_path_buf(), about.len(), about.modified().ok()))
+}
 
 /// 有最低版本的程式一定要看得懂版本；其他程式的版本只用於診斷，問不到就繼續。
 fn check_version(program: &Program, exe: &Path, run: &RunStep<'_>) -> Result<(), Trouble> {
-    let stamp = std::fs::metadata(exe)
-        .ok()
-        .map(|m| (exe.to_path_buf(), m.len(), m.modified().ok()));
+    let stamp = stamp(exe);
     let checked = || CHECKED.lock().unwrap_or_else(PoisonError::into_inner);
     let known = stamp.as_ref().and_then(|s| checked().get(s).copied());
     let version = if known.is_some() {

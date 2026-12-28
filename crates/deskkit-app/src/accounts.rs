@@ -14,12 +14,14 @@ use deskkit_common::account_services::{self, AccountGroup};
 use deskkit_common::package::{PackageRegistry, PackageSource};
 use deskkit_connect::accounts::{
     self as link, Account, AccountState, AiRequest, LocalNeed, Quiet, SignInWait,
+    StatusLineRequest, StatusLineState,
 };
 use deskkit_connect::{ActionContext, LiveUpdate};
 use deskkit_render::{
     ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
     ManagerKeyCheck, ManagerKeyState, ManagerLocalNeed, ManagerLocalSource, ManagerSignInWait,
+    ManagerStatusLine, ManagerStatusLinePreview, ManagerStatusLineState,
 };
 use deskkit_runtime::HostActionRequest;
 
@@ -322,6 +324,37 @@ fn view_key_check(check: link::KeyCheck) -> ManagerKeyCheck {
     }
 }
 
+/// 「用 Claude Code 的狀態列更新用量」要顯示的內容。
+fn status_line() -> ManagerStatusLine {
+    let line = link::status_line();
+    ManagerStatusLine {
+        state: match line.state {
+            StatusLineState::Off => ManagerStatusLineState::Off,
+            StatusLineState::On => ManagerStatusLineState::On,
+            StatusLineState::Changed => ManagerStatusLineState::Changed,
+            StatusLineState::Moved => ManagerStatusLineState::Moved,
+        },
+        captured: line.captured,
+        message: line.message.map(str::to_string),
+        preview: line.preview.map(|p| ManagerStatusLinePreview {
+            id: p.id,
+            path: p.path,
+            before: p.before,
+            helper: p.helper,
+        }),
+    }
+}
+
+/// 狀態列的操作：在背景執行，結果改變時連結層的版本號會改變。
+const fn status_line_request(action: ManagerAccountAction) -> Option<StatusLineRequest> {
+    match action {
+        ManagerAccountAction::StatusLinePreview => Some(StatusLineRequest::Preview),
+        ManagerAccountAction::StatusLineEnable => Some(StatusLineRequest::Enable),
+        ManagerAccountAction::StatusLineDisable => Some(StatusLineRequest::Disable),
+        _ => None,
+    }
+}
+
 /// 可以改從官方程式讀取的服務。
 fn local_sources(data_dir: &Path) -> Vec<ManagerLocalSource> {
     let services = account_services::groups().iter().flat_map(|g| g.services);
@@ -455,6 +488,7 @@ impl AccountDesk {
             self.local_checked = Some(now);
             // 在背景執行緒尋找；結果不同時連結層的版本號會改變
             link::find_local_programs(data_dir);
+            link::request_status_line(StatusLineRequest::Look, data_dir);
         }
         if stale {
             let local = local_sources(data_dir);
@@ -545,6 +579,7 @@ impl AccountDesk {
             page: self.view.page.clone(),
             diagnostics_copied: self.view.diagnostics_copied,
             key_check: link::key_check().map(view_key_check),
+            status_line: status_line(),
         };
         self.set_view(view);
     }
@@ -609,6 +644,10 @@ impl AccountDesk {
         let Some(data_dir) = env.data_dir() else {
             return;
         };
+        if let Some(request) = status_line_request(command.action) {
+            link::request_status_line(request, data_dir);
+            return;
+        }
         let account = command.service.as_deref().and_then(account_of);
         // 新的操作：上一則說明已經看過了
         self.view.diagnostics_copied = false;
@@ -655,14 +694,7 @@ impl AccountDesk {
                     self.use_program(picked, command, env, data_dir);
                 }
             }
-            (ManagerAccountAction::CopyDiagnostics, _) => {
-                let copied = super::write_clipboard_text(&link::ai_diagnostics(data_dir));
-                let view = ManagerAccountsView {
-                    diagnostics_copied: copied,
-                    ..self.view.clone()
-                };
-                self.set_view(view);
-            }
+            (ManagerAccountAction::CopyDiagnostics, _) => self.copy_diagnostics(data_dir),
             (ManagerAccountAction::CopyCode, Some(account)) => {
                 if let Some(code) = link::device_code(account) {
                     let _ = super::write_clipboard_text(&code.text);
@@ -706,6 +738,15 @@ impl AccountDesk {
         // 立刻反映結果，不等下一次檢查
         self.source = None;
         self.refresh(env, Instant::now());
+    }
+
+    fn copy_diagnostics(&mut self, data_dir: &Path) {
+        let copied = super::write_clipboard_text(&link::ai_diagnostics(data_dir));
+        let view = ManagerAccountsView {
+            diagnostics_copied: copied,
+            ..self.view.clone()
+        };
+        self.set_view(view);
     }
 
     /// 使用者選了程式檔案：認得的就直接讀取用量。

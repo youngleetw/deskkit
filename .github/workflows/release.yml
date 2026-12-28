@@ -82,6 +82,9 @@ jobs:
           # Windows（GUI）子系統：接上管線 PowerShell 才會等它結束並設定 $LASTEXITCODE
           & "$dir/deskkit-app.exe" --dry-run --packages-dir "$dir/packages" | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "打包後的主程式無法載入內建小工具套件" }
+          # 狀態列小程式：不輸出任何文字，結束代碼 0
+          $said = '{}' | & "$dir/deskkit-claude-status.exe"
+          if ($LASTEXITCODE -ne 0 -or $said) { throw "打包後的狀態列小程式沒有正常執行" }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6

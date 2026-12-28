@@ -5,6 +5,7 @@
 //! - 沒有視窗、低於一般的優先權、自己的空白工作資料夾；標準輸入關閉，只有 [`converse`] 例外。
 //! - 有時間與輸出上限；超過時連同它啟動的程式一起結束。同一時間只執行一個。
 //! - 輸出只交給呼叫端解析：不記錄，也不顯示。
+//! - [`on_screen`] 在看不見的主控台執行，讀取畫面上的文字並按鍵；結束時同樣連同它啟動的程式一起結束。
 //! - [`open_terminal`] 不同：使用者按了「在終端機登入」，在看得到的終端機執行官方的登入，不讀取任何內容。
 #![forbid(unsafe_code)]
 
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use crate::drives::on_fixed_drive;
 use crate::job_object::JobObject;
+use crate::pseudo_console::HiddenConsole;
+use crate::screen_text::Screen;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -243,6 +246,170 @@ pub(crate) fn converse(
     job.terminate();
     let _ = child.wait();
     result
+}
+
+/// 看不見的主控台有多大：夠寬、夠高，畫面不會被折行或捲走。
+const SCREEN: (u16, u16) = (160, 200);
+/// 主控台畫面輸出的上限（重畫很多次也不到這個大小）。
+const MAX_SCREEN_OUTPUT: usize = 4 * MAX_OUTPUT;
+/// 不再需要時，請程式自己結束的等待時間；使用者已經改變選擇時縮短。
+const LEAVE: Duration = Duration::from_secs(3);
+const LEAVE_AT_ONCE: Duration = Duration::from_millis(700);
+
+/// 要在看不見的主控台啟動的程式。
+pub(crate) struct Launch<'a> {
+    pub(crate) exe: &'a Path,
+    pub(crate) args: &'a [&'a str],
+    /// 只給這個程式的環境變數
+    pub(crate) environment: &'a [(&'a str, &'a str)],
+    pub(crate) work_dir: &'a Path,
+}
+
+/// 程式的畫面與鍵盤。
+pub(crate) trait Terminal {
+    /// 等一下新的畫面；程式已經結束時為 `false`。
+    fn wait(&mut self) -> Result<bool, RunFault>;
+    /// 目前畫面上每一列的文字。
+    fn lines(&self) -> Vec<String>;
+    /// 按鍵。
+    fn send(&mut self, keys: &str);
+}
+
+/// 畫面輸出的一段。
+enum Drawn {
+    Bytes(Vec<u8>),
+    TooMuch,
+}
+
+struct ScreenTerminal {
+    console: HiddenConsole,
+    screen: Screen,
+    drawn: mpsc::Receiver<Drawn>,
+    deadline: Instant,
+    permit: Permit,
+}
+
+impl ScreenTerminal {
+    /// 把已經到的輸出畫上去；最多等 `wait`。
+    fn draw(&mut self, wait: Duration) -> Result<(), RunFault> {
+        let first = self.drawn.recv_timeout(wait).ok();
+        for piece in first.into_iter().chain(self.drawn.try_iter()) {
+            match piece {
+                Drawn::Bytes(bytes) => self.screen.feed(&bytes),
+                Drawn::TooMuch => return Err(RunFault::TooMuchOutput),
+            }
+        }
+        let replies = self.screen.take_replies();
+        if !replies.is_empty() {
+            self.console.send(&replies);
+        }
+        Ok(())
+    }
+
+    /// 按兩次 Ctrl+C 請程式自己結束，讓它有時間寫完自己的檔案；不輸入任何文字。
+    fn leave(&mut self, patience: Duration) {
+        let until = Instant::now() + patience;
+        let mut presses = 0;
+        while Instant::now() < until && self.console.ended(Duration::ZERO).is_none() {
+            // 有些畫面要按兩次；中間隔一下，程式才會當成兩次
+            if presses < 4 {
+                self.console.send("\u{3}");
+                presses += 1;
+            }
+            let pause = Instant::now() + 4 * POLL;
+            while Instant::now() < pause && self.console.ended(POLL).is_none() {
+                let _ = self.draw(Duration::ZERO);
+            }
+        }
+    }
+}
+
+impl Terminal for ScreenTerminal {
+    fn wait(&mut self) -> Result<bool, RunFault> {
+        if !self.permit.valid() {
+            return Err(RunFault::Stopped);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(RunFault::TimedOut);
+        }
+        self.draw(POLL)?;
+        if self.console.ended(Duration::ZERO).is_none() {
+            return Ok(true);
+        }
+        // 結束前畫的最後一點內容
+        self.draw(POLL)?;
+        Ok(false)
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.screen.lines()
+    }
+
+    fn send(&mut self, keys: &str) {
+        self.console.send(keys);
+    }
+}
+
+/// 在看不見的主控台裡啟動程式並操作它的畫面；談完（或失敗）就請它結束，再連同它啟動的程式一起結束。
+/// 只能在背景執行緒呼叫。
+pub(crate) fn on_screen(
+    launch: &Launch<'_>,
+    limit: Duration,
+    permit: Permit,
+    talk: &mut dyn FnMut(&mut dyn Terminal) -> Result<(), RunFault>,
+) -> Result<(), RunFault> {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    if !permit.valid() {
+        return Err(RunFault::Stopped);
+    }
+    let Launch {
+        exe,
+        args,
+        environment,
+        work_dir,
+    } = launch;
+    if !runnable(exe) || std::fs::create_dir_all(work_dir).is_err() {
+        return Err(RunFault::CannotStart);
+    }
+    let deadline = Instant::now() + limit;
+    let (console, output) = HiddenConsole::start(exe, args, work_dir, environment, SCREEN)
+        .ok_or(RunFault::CannotStart)?;
+    let (tx, drawn) = mpsc::channel();
+    if !crate::try_spawn_job("program-screen", move || read_screen(output, &tx)) {
+        return Err(RunFault::CannotStart);
+    }
+    let mut terminal = ScreenTerminal {
+        console,
+        screen: Screen::new(SCREEN),
+        drawn,
+        deadline,
+        permit,
+    };
+    let result = talk(&mut terminal);
+    terminal.leave(if permit.valid() { LEAVE } else { LEAVE_AT_ONCE });
+    result
+}
+
+/// 把畫面輸出交出去。一直讀到結尾，超過上限的部分丟掉：主控台要等輸出讀完才關得掉。
+fn read_screen(mut output: impl Read, tx: &mpsc::Sender<Drawn>) {
+    let mut total = 0;
+    let mut buffer = vec![0_u8; 16 * 1024];
+    loop {
+        match output.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(n) if total <= MAX_SCREEN_OUTPUT => {
+                total += n;
+                let _ = tx.send(if total > MAX_SCREEN_OUTPUT {
+                    Drawn::TooMuch
+                } else {
+                    Drawn::Bytes(buffer.get(..n).unwrap_or_default().to_vec())
+                });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// 一行一行交出去；總量超過上限時停止。

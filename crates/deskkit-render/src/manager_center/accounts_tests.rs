@@ -1385,6 +1385,73 @@ fn the_list_is_grouped_and_ordered() {
     assert_eq!(ids("豆包"), ["doubao"]);
 }
 
+/// 「用 Claude Code 的狀態列更新用量」：先看更動，按了確認才請宿主寫入；取消什麼都不做。
+#[test]
+fn the_status_line_is_changed_only_after_the_change_was_shown() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let with = |state, preview: Option<u64>| ManagerAccountsView {
+        statuses: vec![local_status("claude", S::Linked, None)],
+        local: programs(&["claude"]),
+        status_line: ManagerStatusLine {
+            state,
+            preview: preview.map(|id| ManagerStatusLinePreview {
+                id,
+                path: r"C:\Users\me\.claude\settings.json".to_string(),
+                before: Some("old-line --flag".to_string()),
+                helper: "helper".to_string(),
+            }),
+            ..ManagerStatusLine::default()
+        },
+        ..nothing_linked()
+    };
+    // 還沒用 Claude Code 讀取用量：不提
+    let mut unused = with(ManagerStatusLineState::Off, None);
+    unused.statuses.clear();
+    let mut ui = ui_with(entry(AI, &[]), unused);
+    paint_offscreen(&gpu, &mut ui);
+    assert!(!names(&ui).join("\n").contains(STATUS_LINE_TITLE));
+
+    let off = with(ManagerStatusLineState::Off, None);
+    drive(ui_with(entry(AI, &[]), off), |rt, host| {
+        let actions = || -> Vec<ManagerAccountAction> {
+            host.borrow().commands.iter().map(|c| c.action).collect()
+        };
+        paint_offscreen(&gpu, &mut rt.ui);
+        assert!(names(&rt.ui).join("\n").contains("狀態列更新用量：關閉"));
+        for (id, accept) in [(1, false), (2, true)] {
+            host.borrow_mut().commands.clear();
+            host.borrow_mut().answer = Some((id, with(ManagerStatusLineState::Off, Some(id))));
+            rt.handle_account_click(w(), 0, AccountHit::StatusLine);
+            assert_eq!(actions(), [ManagerAccountAction::StatusLinePreview]);
+            let confirm = rt.ui.accounts.confirm.clone().expect("dialog");
+            for wanted in [
+                "settings.json",
+                "statusLine",
+                "old-line --flag",
+                "備份",
+                "還原",
+            ] {
+                assert!(confirm.body.contains(wanted), "{wanted}");
+            }
+            paint_offscreen(&gpu, &mut rt.ui);
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(accept));
+            assert!(!rt.ui.accounts.sheet_open());
+            // 同一個更動不會再跳出來
+            let _ = rt.poll_accounts(w());
+            assert!(!rt.ui.accounts.sheet_open());
+            assert_eq!(
+                actions().contains(&ManagerAccountAction::StatusLineEnable),
+                accept
+            );
+        }
+        host.borrow_mut().commands.clear();
+        host.borrow_mut().answer = Some((3, with(ManagerStatusLineState::On, None)));
+        let _ = rt.poll_accounts(w());
+        rt.handle_account_click(w(), 0, AccountHit::StatusLine);
+        assert_eq!(actions(), [ManagerAccountAction::StatusLineDisable]);
+    });
+}
+
 const KEY: &str = "sk-KEYSECRET-0123456789";
 
 fn key_check(id: u64, state: ManagerKeyState) -> (u64, ManagerAccountsView) {

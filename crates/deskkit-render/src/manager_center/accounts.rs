@@ -192,6 +192,46 @@ pub struct ManagerKeyCheck {
     pub state: ManagerKeyState,
 }
 
+/// 「用 Claude Code 的狀態列更新用量」目前的狀態。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ManagerStatusLineState {
+    /// 沒有開啟
+    #[default]
+    Off,
+    /// 使用中
+    On,
+    /// 開啟之後，狀態列被別人改過
+    Changed,
+    /// 要關閉後重新開啟（換了安裝位置或 shell）
+    Moved,
+}
+
+/// 開啟之前要給使用者看的更動。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerStatusLinePreview {
+    /// 識別碼（新的一定比較大）
+    pub id: u64,
+    /// 要改的設定檔
+    pub path: String,
+    /// 目前的狀態列指令；沒有時為 `None`
+    pub before: Option<String>,
+    /// 小程式的位置
+    pub helper: String,
+}
+
+/// 「用 Claude Code 的狀態列更新用量」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagerStatusLine {
+    /// 目前的狀態
+    pub state: ManagerStatusLineState,
+    /// 最近一次取得用量的時間
+    pub captured: Option<String>,
+    /// 上一次操作的結果或沒有成功的原因
+    pub message: Option<String>,
+    /// 等使用者確認的更動
+    pub preview: Option<ManagerStatusLinePreview>,
+}
+
 /// 全部帳號的狀態（宿主提供；沒有列出的服務視為沒有連結）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagerAccountsView {
@@ -217,6 +257,8 @@ pub struct ManagerAccountsView {
     pub diagnostics_copied: bool,
     /// 最近一次檢查 API 金鑰
     pub key_check: Option<ManagerKeyCheck>,
+    /// 用 Claude Code 的狀態列更新用量
+    pub status_line: ManagerStatusLine,
 }
 
 /// 使用者對帳號的操作。
@@ -255,6 +297,12 @@ pub enum ManagerAccountAction {
     CancelKey,
     /// 開啟服務建立金鑰的頁面
     OpenKeyPage,
+    /// 準備開啟「用 Claude Code 的狀態列更新用量」：只查看，不寫任何東西
+    StatusLinePreview,
+    /// 看過更動並確認：寫入 Claude Code 的設定
+    StatusLineEnable,
+    /// 關閉並還原 Claude Code 的設定
+    StatusLineDisable,
 }
 
 /// 送給宿主的操作。
@@ -291,6 +339,8 @@ pub enum AccountHit {
     PickProgram(Option<String>),
     /// 「複製診斷資料」
     CopyDiagnostics,
+    /// 開啟或關閉「用 Claude Code 的狀態列更新用量」
+    StatusLine,
     /// 「新增帳號」或「加入其他服務…」
     Add,
     /// 「加入其他服務」清單中的一個服務
@@ -388,6 +438,8 @@ enum ConfirmKind {
     Uninstall,
     /// 要先安裝的官方程式；確認後選擇它的位置
     Install(&'static str),
+    /// 修改 Claude Code 的狀態列設定
+    StatusLine,
     /// 家庭頁的確認（見 `home_ui`）
     Home(HomeAsk),
 }
@@ -446,6 +498,8 @@ pub(super) struct AccountUi {
     view: ManagerAccountsView,
     step: Option<AddStep>,
     confirm: Option<AccountConfirm>,
+    /// 已經顯示過的狀態列更動
+    seen_status_line: u64,
     /// 貼上 API 金鑰的工作表
     pub(super) key: Option<KeySheet>,
     /// 換頁後不再顯示到這個識別碼為止的訊息
@@ -1495,7 +1549,35 @@ impl WindowRuntime<'_, '_> {
             self.refresh_account_menu();
         }
         let changed = self.follow_key_check(hwnd) || changed;
+        let changed = self.show_status_line_change() || changed;
         self.show_requested_page(hwnd) || changed
+    }
+
+    /// 宿主準備好狀態列的更動：顯示確認的對話框。其他工作表開著時先等它關閉。
+    fn show_status_line_change(&mut self) -> bool {
+        let accounts = &self.ui.accounts;
+        let seen = accounts.seen_status_line;
+        let Some(preview) = accounts
+            .view
+            .status_line
+            .preview
+            .clone()
+            .filter(|p| p.id > seen)
+        else {
+            return false;
+        };
+        if self.ui.consent.is_some() || self.ui.scenes.sheet.is_some() || accounts.sheet_open() {
+            return false;
+        }
+        self.ui.accounts.seen_status_line = preview.id;
+        let w_idx = self.ui.active_tab.checked_sub(MANAGER_FIRST_WIDGET_TAB);
+        let entry = w_idx.and_then(|i| self.ui.widgets.get(i));
+        // 等待期間換到別的頁面：不突然跳出來
+        let Some(entry) = entry.filter(|e| e.manifest.widget.id == AI_PACKAGE) else {
+            return false;
+        };
+        self.ui.accounts.confirm = Some(build_status_line(&entry.instance_key, &preview));
+        true
     }
 
     /// 宿主要求的帳號頁：切換到那個小工具，顯示登入前的說明或「新增帳號」選單。
@@ -1659,6 +1741,20 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
+    /// 開啟時先請宿主準備要給使用者看的更動；關閉直接還原。
+    fn status_line_clicked(&mut self, hwnd: HWND, w_idx: usize) {
+        let action = match self.ui.accounts.view.status_line.state {
+            ManagerStatusLineState::Off | ManagerStatusLineState::Changed => {
+                ManagerAccountAction::StatusLinePreview
+            }
+            ManagerStatusLineState::On | ManagerStatusLineState::Moved => {
+                ManagerAccountAction::StatusLineDisable
+            }
+        };
+        self.send_account(w_idx, None, action);
+        let _ = self.poll_accounts(hwnd);
+    }
+
     /// 帳號清單的點擊。
     pub(super) fn handle_account_click(&mut self, hwnd: HWND, w_idx: usize, hit: AccountHit) {
         match hit {
@@ -1738,6 +1834,7 @@ impl WindowRuntime<'_, '_> {
                 self.send_account(w_idx, None, ManagerAccountAction::CopyDiagnostics);
                 let _ = self.poll_accounts(hwnd);
             }
+            AccountHit::StatusLine => self.status_line_clicked(hwnd, w_idx),
             AccountHit::Cancel(service) => {
                 self.send_account(w_idx, Some(&service), ManagerAccountAction::Cancel);
             }
@@ -2059,7 +2156,7 @@ impl WindowRuntime<'_, '_> {
         }
         // 焦點回到原來的控制項；執行後那一列會消失，改到「新增帳號」
         if let Some(w_idx) = w_idx {
-            let hit = if accept {
+            let hit = if accept && confirm.kind != ConfirmKind::StatusLine {
                 AccountHit::Add
             } else {
                 confirm.origin.clone()
@@ -2075,6 +2172,9 @@ impl WindowRuntime<'_, '_> {
             ConfirmKind::Install(id) => {
                 let service = Some((*id).to_string());
                 self.pending_modal = Some(super::PendingModal::PickProgram { w_idx, service });
+            }
+            ConfirmKind::StatusLine => {
+                self.send_account(w_idx, None, ManagerAccountAction::StatusLineEnable);
             }
             ConfirmKind::SignIn(id) => {
                 let service = self
@@ -2309,7 +2409,12 @@ unsafe fn paint_local(
         caption: None,
         button: None,
     });
-    let notes: Vec<NoteRow> = notice.into_iter().chain(missing).collect();
+    let notes: Vec<NoteRow> = notice
+        .into_iter()
+        .chain(screen_note(&ui.accounts.view, models))
+        .chain(status_line_note(&ui.accounts.view, models))
+        .chain(missing)
+        .collect();
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let mut y = page.group_header("在這台電腦找到", y)?;
@@ -2332,6 +2437,112 @@ unsafe fn paint_local(
             y += note.height(page);
         }
         Ok(y + GROUP_GAP)
+    }
+}
+
+/// 有 Claude Code 時說明讀取的方式：它的額度可能只出現在自己的畫面上。
+fn screen_note(view: &ManagerAccountsView, models: &[RowModel]) -> Option<NoteRow> {
+    // 狀態列使用中：由它自己的說明交代什麼時候還會打開
+    let shown = lists_claude(models) && view.status_line.state != ManagerStatusLineState::On;
+    shown.then(|| NoteRow {
+        title: "讀取 Claude 用量時會在背景打開 Claude Code".to_string(),
+        caption: Some(
+            "DeskKit 只輸入 /usage 並讀取用量畫面，不會送出問題。第一次會讓 Claude Code 信任 DeskKit 自己的空白資料夾，這個選擇由 Claude Code 記在它的設定檔。"
+                .to_string(),
+        ),
+        button: None,
+    })
+}
+
+fn lists_claude(models: &[RowModel]) -> bool {
+    let is_claude = |m: &RowModel| matches!(&m.row, AccountRow::Service(id) if id == "claude");
+    models.iter().any(is_claude)
+}
+
+const STATUS_LINE_TITLE: &str = "用 Claude Code 的狀態列更新用量";
+
+/// 狀態列的選項。沒有開啟時只在正從 Claude Code 讀取用量時顯示；開啟過就一定看得到，才關得掉。
+fn status_line_note(view: &ManagerAccountsView, models: &[RowModel]) -> Option<NoteRow> {
+    let line = &view.status_line;
+    let reading = view
+        .found(AI_PACKAGE, "claude")
+        .is_some_and(|status| status.local);
+    if line.state == ManagerStatusLineState::Off
+        && line.message.is_none()
+        && !(reading && lists_claude(models))
+    {
+        return None;
+    }
+    let (title, caption, button) = match line.state {
+        ManagerStatusLineState::Off => (
+            format!("{STATUS_LINE_TITLE}：關閉"),
+            "使用 Claude Code 時直接取得官方數字，通常不必在背景打開它。".to_string(),
+            "開啟…",
+        ),
+        ManagerStatusLineState::On => (
+            format!("{STATUS_LINE_TITLE}：開啟"),
+            format!(
+                "{}超過 15 分鐘沒有新數字時，才會在背景打開 Claude Code。",
+                line.captured.as_ref().map_or_else(
+                    || "還沒有取得數字，請在 Claude Code 傳送一則訊息。".to_string(),
+                    |at| format!("最近取得：{at}。")
+                )
+            ),
+            "關閉",
+        ),
+        ManagerStatusLineState::Changed => (
+            format!("{STATUS_LINE_TITLE}：已停用"),
+            "狀態列後來被改過，DeskKit 沒有更動它。要使用請重新開啟。".to_string(),
+            "重新開啟…",
+        ),
+        ManagerStatusLineState::Moved => (
+            format!("{STATUS_LINE_TITLE}：需要重新開啟"),
+            "DeskKit 的位置或 Claude Code 的命令列改變了，請關閉後再開啟。".to_string(),
+            "關閉",
+        ),
+    };
+    Some(NoteRow {
+        title,
+        caption: Some(line.message.clone().unwrap_or(caption)),
+        button: Some((AccountHit::StatusLine, button)),
+    })
+}
+
+/// 對話框裡的指令最多顯示幾個字元。
+const MAX_COMMAND_CHARS: usize = 120;
+
+fn build_status_line(instance_key: &str, preview: &ManagerStatusLinePreview) -> AccountConfirm {
+    let one_line = |text: &str| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut out: String = text.chars().take(MAX_COMMAND_CHARS).collect();
+        if text.chars().nth(MAX_COMMAND_CHARS).is_some() {
+            out.push('…');
+        }
+        out
+    };
+    let change = match &preview.before {
+        Some(before) => format!(
+            "目前：{}\n之後：先執行 DeskKit 的 deskkit-claude-status.exe，再照常執行上面的指令。狀態列看起來不變。",
+            one_line(before)
+        ),
+        None => format!(
+            "目前：沒有設定狀態列\n之後：{}。它不顯示任何文字。",
+            preview.helper
+        ),
+    };
+    AccountConfirm {
+        instance_key: instance_key.to_string(),
+        kind: ConfirmKind::StatusLine,
+        title: format!("{STATUS_LINE_TITLE}？"),
+        body: format!(
+            "{}：只改 Claude Code 這個設定檔的 statusLine。\n{change}\n\
+             修改前會把設定檔備份到 DeskKit 的資料夾。\n\
+             只有在使用 Claude Code 時才會更新。DeskKit 只記下用量百分比與時間。\n\
+             關閉這個選項、刪除小工具資料或解除安裝時，會還原成原本的狀態列。",
+            preview.path
+        ),
+        button: Some("修改並開啟"),
+        origin: AccountHit::StatusLine,
     }
 }
 
@@ -2407,6 +2618,7 @@ impl NoteRow {
             }
             let key = self.button.as_ref().map_or("notice", |(hit, _)| match hit {
                 AccountHit::CopyDiagnostics => "diagnostics-text",
+                AccountHit::StatusLine => "status-line-text",
                 _ => "missing",
             });
             ui.info_zones.push(a11y::InfoZone {
@@ -3583,6 +3795,7 @@ pub(super) fn hit_key(w_idx: usize, hit: &AccountHit) -> String {
         AccountHit::Recheck(id) => format!("{id}:recheck"),
         AccountHit::PickProgram(id) => format!("{}:pick", id.as_deref().unwrap_or("local")),
         AccountHit::CopyDiagnostics => "diagnostics".to_string(),
+        AccountHit::StatusLine => "status-line".to_string(),
         AccountHit::CopyCode(id) => format!("{id}:copy"),
         AccountHit::KeyField => return "account-sheet:key".to_string(),
         AccountHit::KeyPage => return "account-sheet:key-page".to_string(),
@@ -3678,6 +3891,21 @@ pub(super) fn describe(
         AccountHit::CopyDiagnostics => {
             button("複製診斷資料".to_string(), "不含帳號、權杖與程式輸出的內容")
         }
+        AccountHit::StatusLine => {
+            let on = matches!(
+                ui.accounts.view.status_line.state,
+                ManagerStatusLineState::On | ManagerStatusLineState::Moved
+            );
+            let verb = if on { "關閉" } else { "開啟" };
+            button(
+                format!("{STATUS_LINE_TITLE}：{verb}"),
+                if on {
+                    "還原 Claude Code 的設定"
+                } else {
+                    "先顯示會修改什麼"
+                },
+            )
+        }
         AccountHit::SignIn(id) => {
             let name = account_services::group_for(&entry?.manifest)?
                 .service(id)?
@@ -3718,6 +3946,7 @@ pub(super) fn describe(
             let confirm = ui.accounts.confirm.as_ref()?;
             let help = match confirm.kind {
                 ConfirmKind::SignIn(_) => "開啟瀏覽器登入",
+                ConfirmKind::StatusLine => "修改 Claude Code 的設定檔",
                 _ => "",
             };
             button(confirm.button?.to_string(), help)
@@ -3748,6 +3977,8 @@ pub struct ManagerPreviewAccounts {
     pub key: Option<ManagerPreviewKey>,
     /// 顯示解除安裝這個小工具的確認工作表
     pub uninstall: bool,
+    /// 顯示修改 Claude Code 狀態列的確認工作表
+    pub status_line: bool,
     /// 確認工作表：會一併刪除的帳號內容
     pub uninstall_facts: UninstallFacts,
 }
@@ -3779,6 +4010,11 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
         if let Some(service) = id.as_deref().and_then(|id| group.service(id)) {
             ui.accounts.confirm = build_notice(&entry, service, about, AccountHit::Add);
         }
+    }
+    if let Some(change) =
+        (preview.view.status_line.preview.as_ref()).filter(|_| preview.status_line)
+    {
+        ui.accounts.confirm = Some(build_status_line(&entry.instance_key, change));
     }
     if let Some(key) = &preview.key {
         super::key_sheet::apply_preview(ui, w_idx, key);

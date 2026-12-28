@@ -6,6 +6,8 @@
 
 use serde_json::Value;
 
+use super::reset_time::{self, Clock};
+
 use super::super::{
     FIVE_HOURS, ONE_MONTH, ONE_WEEK, Quota, UsageSnapshot, Window, antigravity_group,
     chatgpt_plan_name, parse_claude_usage, parse_iso8601_unix, percent,
@@ -161,33 +163,53 @@ fn push_line(out: &mut String, text: Option<&Value>) {
     }
 }
 
+/// Claude Code 用量畫面上的文字；重置時間以這台電腦的時區換算。
+pub(super) fn claude_screen(text: &str, clock: &Clock) -> Report {
+    claude_limits(text, Some(clock))
+}
+
 /// 標題底下最多看幾行。
 const HEADING_REACH: usize = 12;
 
 /// Claude Code 的文字用量報告：「Current session」是五小時，「Current week (all models)」是每週；
-/// 單一模型的每週額度不是整體額度。文字裡的重置時間沒有日期與時區的保證，不採用。
+/// 單一模型的每週額度不是整體額度。`-p` 的文字沒有保證重置時間的格式，不採用（沒有 `clock`）。
 fn claude_text(text: &str) -> Report {
+    claude_limits(text, None)
+}
+
+fn claude_limits(text: &str, clock: Option<&Clock>) -> Report {
     // 這一段是「哪些用法占了多少」，裡面的百分比不是額度
     let lower = text.to_lowercase().replace('\u{2019}', "'");
     let report = lower
-        .split("what's contributing to your limits usage")
+        .split("what's contributing to your")
         .next()
         .unwrap_or_default();
     let mut quotas: Vec<Quota> = Vec::new();
     let mut open: Option<(u64, usize)> = None;
+    // 百分比已經讀到、還沒看到重置時間的那一項
+    let mut undated = false;
     for line in report.lines() {
         let line = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
         let rest = if let Some(rest) = line.strip_prefix("current session") {
             open = Some((FIVE_HOURS, HEADING_REACH));
+            undated = false;
             rest
         } else if let Some(rest) = line.strip_prefix("current week") {
             let scope = rest.trim_start();
             let all = !scope.starts_with('(') || scope.starts_with("(all models)");
             open = all.then_some((ONE_WEEK, HEADING_REACH));
+            undated = false;
             rest
         } else {
             line
         };
+        if let Some((clock, quota)) = clock.zip(quotas.last_mut()).filter(|_| undated) {
+            let Window::Seconds(window) = quota.window else {
+                continue;
+            };
+            quota.reset = reset_time::parse(rest, window, clock);
+            undated = quota.reset.is_none();
+        }
         let Some((seconds, left)) = open else {
             continue;
         };
@@ -195,6 +217,7 @@ fn claude_text(text: &str) -> Report {
             let window = Window::Seconds(seconds);
             if !quotas.iter().any(|q| q.window == window) {
                 quotas.push(Quota::plain(window, used, None));
+                undated = true;
             }
             open = None;
         } else {

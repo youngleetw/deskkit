@@ -38,7 +38,13 @@ pub struct UninstallFacts {
     pub sign_ins: Vec<String>,
     /// 正從使用者安裝的官方程式讀取（Codex、Claude Code、`agy`）
     pub local_programs: bool,
+    /// 正使用 Claude Code 的狀態列取得用量
+    pub status_line: bool,
 }
+
+/// 確認文字：刪除資料時會還原 Claude Code 的設定。
+const STATUS_LINE_RESTORED: &str =
+    "Claude Code 的狀態列會還原成原本的樣子；如果後來被改過，就保留目前的內容。";
 
 /// 確認文字：官方程式自己的登入不是 `DeskKit` 的，解除安裝時不碰。
 const PROGRAMS_UNTOUCHED: &str = "Codex、Claude Code 與 agy 自己的登入不受影響。";
@@ -224,6 +230,9 @@ impl WidgetData {
         if facts.local_programs {
             text.push_str(PROGRAMS_UNTOUCHED);
         }
+        if facts.status_line {
+            text.push_str(STATUS_LINE_RESTORED);
+        }
         if self.in_scenes {
             // 情境是使用者自己存的桌面，不是 DeskKit 的備份
             text.push_str("已儲存的情境會留著自己的一份。");
@@ -350,6 +359,8 @@ mod tests {
         assert!(!ai.describe_loss(&facts).contains("Claude Code"));
         facts.local_programs = true;
         assert!(ai.describe_loss(&facts).ends_with(PROGRAMS_UNTOUCHED));
+        facts.status_line = true;
+        assert!(ai.describe_loss(&facts).ends_with(STATUS_LINE_RESTORED));
     }
 
     #[test]

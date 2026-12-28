@@ -30,6 +30,22 @@ fn nothing_private_can_appear() {
     signed_in("claude", false);
     let took = Duration::from_millis(1234);
     program_done("claude", took, Some(Trouble::SignedOut));
+    // 其他測試可能留下別的服務的紀錄：只看這個服務
+    let text = report(&dir);
+    let text = text.split("\n[").find(|part| part.starts_with("claude]"));
+    let text = text.expect("claude");
+    assert!(!text.contains("讀取方式") && !text.contains("畫面停在"));
+    // 改讀用量畫面：只寫方式、階段與有沒有看到百分比
+    at("claude", Step::Usage);
+    assert!(report(&dir).contains("讀取方式：指令輸出\n"));
+    stage("claude", Stage::Panel);
+    let screen = |saw| format!("讀取方式：用量畫面\n畫面停在：用量畫面\n看到百分比：{saw}\n");
+    assert!(report(&dir).contains(&screen("否")));
+    saw_percentages("claude");
+    stage("claude", Stage::Panel);
+    assert!(report(&dir).contains(&screen("是")));
+    at("claude", Step::SignIn);
+    exit_code("claude", Some(1));
     {
         let _mine = working_on("mistral");
         for secret in SECRETS {

@@ -9,7 +9,8 @@ use deskkit_render::{
     HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountOffers,
     ManagerAccountState, ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput,
     ManagerKeyState, ManagerLocalNeed, ManagerLocalSource, ManagerPreviewAccounts,
-    ManagerPreviewKey, ManagerPreviewOverlay, ManagerSignInWait, SharedGpuDevice,
+    ManagerPreviewKey, ManagerPreviewOverlay, ManagerSignInWait, ManagerStatusLine,
+    ManagerStatusLinePreview, ManagerStatusLineState, SharedGpuDevice,
     render_manager_preview_png_with,
 };
 
@@ -163,6 +164,64 @@ fn program_shots() -> Vec<(&'static str, ManagerAccountsView)> {
         ("ai_p_lost", only_found(lost, &["codex"])),
         ("ai_p_refused", refused),
         ("ai_p_copied", copied),
+    ]
+}
+
+/// 「用 Claude Code 的狀態列更新用量」：各種狀態與開啟前的確認。
+fn status_line_shots() -> Vec<(&'static str, ManagerPreviewAccounts)> {
+    use ManagerStatusLineState::{Changed, Moved, Off, On};
+    let shown = |line: ManagerStatusLine, detail: &'static str| {
+        let claude = ProgramState::Shown(detail);
+        let mut view = only_found(
+            programs(&[("claude", ManagerAccountState::Linked, claude)]),
+            &["claude", "codex"],
+        );
+        view.status_line = line;
+        ManagerPreviewAccounts {
+            view,
+            ..ManagerPreviewAccounts::default()
+        }
+    };
+    let state = |state| ManagerStatusLine {
+        state,
+        ..ManagerStatusLine::default()
+    };
+    let screen = "來自 Claude Code：5 小時剩 63%，每週剩 92%";
+    let confirm = |before: Option<&str>| {
+        let line = ManagerStatusLine {
+            preview: Some(ManagerStatusLinePreview {
+                id: 1,
+                path: r"C:\Users\me\.claude\settings.json".to_string(),
+                before: before.map(str::to_string),
+                helper: r"C:\Users\me\AppData\Local\Programs\DeskKit\deskkit-claude-status.exe"
+                    .to_string(),
+            }),
+            ..ManagerStatusLine::default()
+        };
+        ManagerPreviewAccounts {
+            status_line: true,
+            ..shown(line, screen)
+        }
+    };
+    vec![
+        ("ai_s_off", shown(state(Off), screen)),
+        (
+            "ai_s_on",
+            shown(
+                ManagerStatusLine {
+                    captured: Some("14:32".to_string()),
+                    ..state(On)
+                },
+                "狀態列 14:32：5 小時剩 63%，每週剩 92%",
+            ),
+        ),
+        ("ai_s_changed", shown(state(Changed), screen)),
+        ("ai_s_moved", shown(state(Moved), screen)),
+        (
+            "ai_s_confirm",
+            confirm(Some("bash ~/.claude/statusline-command.sh")),
+        ),
+        ("ai_s_confirm_none", confirm(None)),
     ]
 }
 
@@ -324,6 +383,14 @@ fn shots() -> Vec<AccountShot> {
         ..shot(TIME, "time_failed", time_failed)
     });
     out.push(shot(FOCUS, "focus_failed", focus_failed));
+    out.extend(
+        status_line_shots()
+            .into_iter()
+            .map(|(name, accounts)| AccountShot {
+                accounts,
+                ..shot(AI, name, view("", &[]))
+            }),
+    );
     out.extend(key_shots().into_iter().map(|(name, accounts)| AccountShot {
         accounts,
         ..shot(AI, name, view("", &[]))
@@ -494,7 +561,18 @@ pub fn render_previews(
             continue;
         };
         debug_assert!(group(shot.package).is_some());
-        for (tag, theme, window_size_dip, scale) in variants {
+        // 會修改別的程式的設定：兩種外觀都要在最小視窗與大字下看過
+        let more = [
+            ("min_dark", ThemeMode::Dark, Some((740.0, 480.0)), 1.5),
+            (
+                "text150_light",
+                ThemeMode::Light,
+                Some((740.0, 480.0)),
+                2.25,
+            ),
+        ];
+        let more = more.into_iter().filter(|_| shot.name.starts_with("ai_s_"));
+        for (tag, theme, window_size_dip, scale) in variants.into_iter().chain(more) {
             let name = format!("manager_accounts_{}_{tag}", shot.name);
             if !wanted(&name) {
                 continue;

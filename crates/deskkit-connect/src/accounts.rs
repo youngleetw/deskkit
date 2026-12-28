@@ -732,7 +732,10 @@ pub fn detail(account: Account, data_dir: &Path) -> Option<String> {
         }
         return Some(ai_login::usage_line(id, data_dir).map_or_else(
             || format!("使用這台電腦上的 {program}"),
-            |line| format!("來自 {program}：{line}"),
+            |line| match ai_login::captured_text(id, data_dir) {
+                Some(at) => format!("狀態列 {at}：{line}"),
+                None => format!("來自 {program}：{line}"),
+            },
         ));
     }
     if ai_login::takes_key(id) && ai_login::sign_in_saved(id, data_dir) {
@@ -768,6 +771,32 @@ pub fn refuse_key(account: Account, text: &str) {
 /// 在背景重新尋找這台電腦上的官方程式；結果不同時版本號會改變（見 [`revision`]）。
 pub fn find_local_programs(data_dir: &Path) {
     ai_login::find_local_programs(data_dir);
+}
+
+pub use ai_login::status_line::{
+    StatusLinePreview, StatusLineRequest, StatusLineState, StatusLineView,
+};
+
+/// 主程式啟動時呼叫一次：開啟了「用 Claude Code 的狀態列更新用量」時，有新的數字就送給卡片。
+pub fn start_status_line(data_dir: &Path, tx: &Sender<LiveUpdate>) {
+    ai_login::status_line::start(data_dir, tx.clone());
+}
+
+/// 「用 Claude Code 的狀態列更新用量」目前的情況；不碰磁碟。
+#[must_use]
+pub fn status_line() -> StatusLineView {
+    ai_login::status_line::view()
+}
+
+/// 查看、預覽、開啟或關閉狀態列；在背景執行，結果改變時 [`revision`] 會改變。
+pub fn request_status_line(request: StatusLineRequest, data_dir: &Path) {
+    ai_login::status_line::request(request, data_dir);
+}
+
+/// 這個小工具是否正在使用 Claude Code 的狀態列（解除安裝時會還原）。
+#[must_use]
+pub fn uses_status_line(package: &str, data_dir: &Path) -> bool {
+    package == ai_login::WIDGET_ID && ai_login::status_line::in_use(data_dir)
 }
 
 /// 放棄還在檢查的金鑰。

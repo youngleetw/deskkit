@@ -162,12 +162,14 @@ pub fn wireless_notes() -> WirelessNotes {
 }
 
 /// 列舉同廠牌、但不認得、沒有可用通道或拒絕提供電量的裝置，並讀取它們的產品名稱；不送出任何報告。
+/// 另外回傳看到的同廠牌產品各一行（編號與通道數），用來分辨「沒偵測到」與「認不出來」。
 /// 每個沒有回應的裝置最多等 0.3 秒，不要在畫面執行緒上呼叫。
 #[must_use]
-pub fn read_unknown_devices() -> Vec<Unknown> {
+pub fn read_unknown_devices() -> (Vec<Unknown>, Vec<String>) {
     let mut hids = hid::HidList::with_names();
     hids.refresh(false);
-    registry::unknown_devices(&hids.interfaces(), &wireless_notes().refusals)
+    let unknown = registry::unknown_devices(&hids.interfaces(), &wireless_notes().refusals);
+    (unknown, hids.found())
 }
 
 /// 無線裝置電量的採集器。複製品共用同一條背景執行緒與結果，最後一個釋放時停止。

@@ -33,6 +33,7 @@ use crate::secret_store::{Claim, CommitError, Missing};
 
 pub(super) mod antigravity;
 pub(super) mod claude;
+mod claude_screen;
 pub(super) mod codex;
 mod codex_talk;
 pub(super) mod diagnostics;
@@ -50,6 +51,8 @@ mod parallel;
 mod poe;
 mod programs;
 mod reports;
+mod reset_time;
+pub(crate) mod status_line;
 
 /// 使用 [`Session`] 的連結；是否開放由 [`deskkit_common::ai_providers`] 的 `offered` 決定。
 const CONNECTORS: [&dyn Connector; 8] = [

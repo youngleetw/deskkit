@@ -39,6 +39,70 @@ impl Step {
     }
 }
 
+/// 操作用量畫面時最後認得的階段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Starting,
+    /// 詢問是否信任資料夾
+    Trust,
+    Login,
+    /// 其他等使用者回答的畫面
+    Question,
+    Unknown,
+    Prompt,
+    Typed,
+    Panel,
+    Limits,
+}
+
+impl Stage {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Starting => "啟動中",
+            Self::Trust => "詢問是否信任資料夾",
+            Self::Login => "登入畫面",
+            Self::Question => "等使用者回答的畫面",
+            Self::Unknown => "不認得的畫面",
+            Self::Prompt => "輸入列",
+            Self::Typed => "已輸入 /usage",
+            Self::Panel => "用量畫面",
+            Self::Limits => "方案額度",
+        }
+    }
+}
+
+/// 信任資料夾的問題沒有回答的原因：固定的種類，選項只有數量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrustStop {
+    /// 我們的資料夾不是空的
+    NotEmpty,
+    /// 資料夾是連結，或無法確認
+    NotOurs,
+    OtherFolder,
+    /// 畫面要信任的是上層的整個 Git 儲存庫
+    Repository,
+    Options {
+        marks: usize,
+        yes: usize,
+    },
+    NotMoving,
+}
+
+impl TrustStop {
+    fn text(self) -> String {
+        match self {
+            Self::NotEmpty => "我們的資料夾不是空的".to_string(),
+            Self::NotOurs => "無法確認我們的資料夾".to_string(),
+            Self::OtherFolder => "資料夾不同".to_string(),
+            Self::Repository => "要信任的是上層的儲存庫".to_string(),
+            Self::Options { marks, yes } => {
+                format!("看不懂選項（選取標記 {marks} 個，「是」{yes} 個）")
+            }
+            Self::NotMoving => "選項沒有移動".to_string(),
+        }
+    }
+}
+
 /// 從官方程式讀取的經過。
 #[derive(Debug, Clone, Default)]
 struct ProgramRun {
@@ -47,6 +111,10 @@ struct ProgramRun {
     signed_in: Option<bool>,
     exit_code: Option<i32>,
     step: Option<Step>,
+    /// 改讀用量畫面時：最後認得的階段，以及有沒有看到百分比
+    screen: Option<(Stage, bool)>,
+    /// 沒有回答信任問題的原因
+    trust: Option<TrustStop>,
     /// 花了多久與結果；執行中為 `None`
     done: Option<(Duration, Option<Trouble>)>,
 }
@@ -107,6 +175,25 @@ pub(super) fn at(service: &'static str, step: Step) {
         run.exit_code = None;
     });
     crate::accounts::ai_reading_step(step.number());
+}
+
+/// 用量畫面進行到哪一個階段。
+pub(super) fn stage(service: &'static str, stage: Stage) {
+    change_run(service, |run| {
+        run.screen = Some((stage, run.screen.is_some_and(|(_, saw)| saw)));
+    });
+}
+
+pub(super) fn trust_stopped(service: &'static str, stop: TrustStop) {
+    change_run(service, |run| run.trust = Some(stop));
+}
+
+pub(super) fn saw_percentages(service: &'static str) {
+    change_run(service, |run| {
+        if let Some((_, saw)) = &mut run.screen {
+            *saw = true;
+        }
+    });
 }
 
 pub(super) fn version(service: &'static str, version: [u32; 3]) {
@@ -227,6 +314,9 @@ pub(crate) fn report(data_dir: &Path) -> String {
             if let Some(run) = &entry.program {
                 write_run(&mut out, run);
             }
+            if service == super::status_line::SERVICE {
+                out.push_str(&super::status_line::report(data_dir));
+            }
         }
         if let Some(reason) = entry.sign_in_failed {
             let _ = writeln!(out, "瀏覽器登入沒有完成：{reason}");
@@ -263,6 +353,21 @@ fn write_run(out: &mut String, run: &ProgramRun) {
     }
     if let Some(code) = run.exit_code {
         let _ = writeln!(out, "結束代碼：{code}");
+    }
+    if run.step == Some(Step::Usage) {
+        let way = if run.screen.is_some() {
+            "用量畫面"
+        } else {
+            "指令輸出"
+        };
+        let _ = writeln!(out, "讀取方式：{way}");
+    }
+    if let Some((stage, saw)) = run.screen {
+        let _ = writeln!(out, "畫面停在：{}", stage.text());
+        if let Some(stop) = run.trust {
+            let _ = writeln!(out, "沒有回答的原因：{}", stop.text());
+        }
+        let _ = writeln!(out, "看到百分比：{}", if saw { "是" } else { "否" });
     }
     let step = run.step.map_or("尋找程式", Step::text);
     let _ = match run.done {

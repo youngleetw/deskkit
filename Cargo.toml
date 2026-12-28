@@ -7,6 +7,7 @@ members = [
     "crates/deskkit-battery",
     "crates/deskkit-telemetry",
     "crates/deskkit-connect",
+    "crates/deskkit-claude-status",
     "crates/deskkit-home",
     "crates/deskkit-runtime",
     "crates/deskkit-sdk",
@@ -31,7 +32,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.11.1"
 # 目前不發佈到 crates.io；cargo-deny 據此允許工作區內部的路徑相依不寫版本
 publish = false
 edition = "2024"
@@ -144,6 +145,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
@@ -180,6 +182,7 @@ deskkit-render = { path = "crates/deskkit-render" }
 deskkit-battery = { path = "crates/deskkit-battery" }
 deskkit-telemetry = { path = "crates/deskkit-telemetry" }
 deskkit-connect = { path = "crates/deskkit-connect" }
+deskkit-claude-status = { path = "crates/deskkit-claude-status" }
 deskkit-home = { path = "crates/deskkit-home" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }

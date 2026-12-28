@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use deskkit_common::MaskedTelemetryBatch;
 use deskkit_common::WidgetManifest;
 use deskkit_common::host_options::{
-    DEVICES_WAITING_KEY, DeviceChoice, HostOptionList, POWER_DEVICES, power_devices,
-    power_receiver, power_unknown, power_unread,
+    DEVICES_WAITING_KEY, DeviceChoice, HostOptionList, POWER_DEVICES, RECEIVER_REFUSED,
+    RECEIVER_SILENT, power_devices, power_receiver, power_unknown, power_unread,
 };
 use deskkit_telemetry::{Unknown, Why, WirelessNotes};
 
@@ -50,7 +50,7 @@ impl OptionDesk {
             let unread = unread.map(|u| (u.name, u.why.text(), u.why == Why::NeedsSwitch));
             let receiver = notes.receiver.map(|r| {
                 let why = r.why.map_or("", Why::text);
-                (r.mode.code(), why, r.why == Some(Why::Refused))
+                (r.mode.code(), why, receiver_kind(r.why))
             });
             lists = vec![
                 power_devices(snap.battery.as_ref(), wireless, snap.timestamp_ms),
@@ -68,6 +68,15 @@ impl OptionDesk {
             self.revision += 1;
         }
         (seen != self.revision).then(|| (self.revision, self.lists.clone()))
+    }
+}
+
+/// 接收器沒有給電量的種類；只有拒絕與沒有回答時，設定頁才提供完整方式。
+pub fn receiver_kind(why: Option<Why>) -> &'static str {
+    match why {
+        Some(Why::Refused) => RECEIVER_REFUSED,
+        Some(Why::Silent) => RECEIVER_SILENT,
+        _ => "",
     }
 }
 
@@ -198,8 +207,44 @@ pub fn copy_unknown() -> Option<usize> {
             let _ = sender.send(deskkit_telemetry::read_unknown_devices());
         })
         .ok()?;
-    let list = receiver.recv_timeout(LIST_WAIT).ok()?;
-    deskkit_desktop::write_clipboard_text(&unknown_text(&list)).then_some(list.len())
+    let (list, found) = receiver.recv_timeout(LIST_WAIT).ok()?;
+    let mut text = unknown_text(&list);
+    let version = env!("CARGO_PKG_VERSION");
+    text.push_str("\n這台電腦上偵測到的同廠牌裝置（DeskKit ");
+    text.push_str(version);
+    text.push_str("）：");
+    for line in &found {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
+    text.push_str(&unread_text(&deskkit_telemetry::wireless_notes()));
+    deskkit_desktop::write_clipboard_text(&text).then_some(list.len())
+}
+
+/// 附在複製內容最後：認得、但沒有電量的裝置各是什麼原因，以及共用接收器的讀取方式。
+/// 名稱可能是使用者自訂的，所以只寫原因。都沒有時為空字串。
+pub fn unread_text(notes: &WirelessNotes) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if !notes.unread.is_empty() || notes.receiver.is_some() {
+        text.push_str("\n認得，但沒有電量：");
+    }
+    if let Some(receiver) = &notes.receiver {
+        let why = match receiver.why {
+            Some(Why::AsksModel) => "還沒在設定頁回答「這是 PMO 鍵盤嗎？」，所以沒有讀取",
+            Some(why) => why.text(),
+            None => "讀得到",
+        };
+        let mode = receiver.mode.code();
+        let _ = write!(
+            text,
+            "\n- 接收器 Wireless 2.4G Dongle 36B0:3002：{why}（方式 {mode}）"
+        );
+    }
+    for device in &notes.unread {
+        let _ = write!(text, "\n- 一個裝置：{}", device.why.text());
+    }
+    text
 }
 
 /// 複製的內容。
@@ -314,6 +359,32 @@ mod tests {
             ]
         );
         assert_eq!(sources(&snap(&["A"]), None).len(), 4);
+    }
+
+    /// 複製的內容寫明接收器卡在哪裡；其他裝置只寫原因，不寫可能是自訂的名稱。
+    #[test]
+    fn copied_text_says_why_a_known_device_has_no_level() {
+        assert_eq!(unread_text(&WirelessNotes::default()), "");
+        let with = |mode, why| WirelessNotes {
+            receiver: Some(ReceiverNote { mode, why }),
+            ..WirelessNotes::default()
+        };
+        let asks = unread_text(&with(Receiver::Off, Some(Why::AsksModel)));
+        assert!(asks.contains("36B0:3002：還沒在設定頁回答"), "{asks}");
+        let silent = unread_text(&with(Receiver::Read, Some(Why::Silent)));
+        assert!(
+            silent.ends_with("沒有回應（關機或睡眠）（方式 read）"),
+            "{silent}"
+        );
+        let named = WirelessNotes {
+            unread: vec![Unread {
+                name: "小明的耳機".to_string(),
+                why: Why::Away,
+            }],
+            ..WirelessNotes::default()
+        };
+        let text = unread_text(&named);
+        assert_eq!(text, "\n認得，但沒有電量：\n- 一個裝置：裝置不在線上");
     }
 
     #[test]

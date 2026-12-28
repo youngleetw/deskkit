@@ -87,6 +87,7 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 DeskKit-<版本>-windows-x64/
 ├── deskkit-app.exe        # 主程式
 ├── wgt.exe                # 小工具開發與套件管理工具
+├── deskkit-claude-status.exe  # Claude Code 狀態列執行的小程式（使用者開啟後才會用到）
 ├── packages/<widget-id>/  # 內建小工具（manifest.toml + widget.cwasm）
 ├── bundled-packages.sha256  # 內建小工具的信任清單（三欄，見上）
 ├── install.ps1 / uninstall.ps1

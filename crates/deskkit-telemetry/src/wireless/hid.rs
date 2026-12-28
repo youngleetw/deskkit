@@ -5,7 +5,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
@@ -326,6 +326,11 @@ fn describe(
     })
 }
 
+/// 靠名稱分辨的產品卻沒有讀到名稱：剛插上或剛開機時可能還沒準備好。不可記住，下一輪要再讀。
+fn lacks_name(hid: &HidInterface) -> bool {
+    hid.product_text.is_none() && registry::needs_text(hid.vendor, hid.product)
+}
+
 /// 目前存在的 HID 集合。描述元以路徑快取，只有新插入的裝置需要重新解析。
 #[derive(Default)]
 pub(super) struct HidList {
@@ -333,6 +338,8 @@ pub(super) struct HidList {
     current: Vec<Arc<Collection>>,
     /// 連同產品名稱一起讀取（只在使用者要複製清單時）
     names_too: bool,
+    /// 看得到路徑、但開不起來或解析不了的集合：廠商 ID 與產品 ID
+    skipped: Vec<(u16, u16)>,
 }
 
 impl HidList {
@@ -348,6 +355,7 @@ impl HidList {
     pub(super) fn refresh(&mut self, serial_too: bool) {
         let mut seen = HashMap::new();
         self.current.clear();
+        self.skipped.clear();
         // SAFETY: 純查詢，沒有參數。
         let hid_class = unsafe { HidD_GetHidGuid() };
         for_each_interface(hid_class, |text, path, place| {
@@ -355,10 +363,13 @@ impl HidList {
             let found = self
                 .known
                 .remove(text)
+                .filter(|known| !lacks_name(&known.hid))
                 .or_else(|| describe(text, path, place(), self.names_too).map(Arc::new));
             if let Some(collection) = found {
                 self.current.push(Arc::clone(&collection));
                 seen.insert(text.to_string(), collection);
+            } else if let Some(hid) = HidInterface::from_path(text) {
+                self.skipped.push((hid.vendor, hid.product));
             }
         });
         self.known = seen;
@@ -376,9 +387,40 @@ impl HidList {
         }
     }
 
+    /// 對照表中廠商的每個產品各一行：編號、可用與打不開的通道數、有沒有讀到名稱。
+    /// 不含名稱、路徑與序號。
+    pub(super) fn found(&self) -> Vec<String> {
+        let opened = self.current.iter().map(|c| {
+            let hid = &c.hid;
+            ((hid.vendor, hid.product), hid.product_text.is_some(), true)
+        });
+        let skipped = self.skipped.iter().map(|id| (*id, false, false));
+        count_found(opened.chain(skipped))
+    }
+
     pub(super) fn interfaces(&self) -> Vec<HidInterface> {
         self.current.iter().map(|c| c.hid.clone()).collect()
     }
+}
+
+/// 見 [`HidList::found`]；每一項為（編號, 有名稱, 打得開）。
+fn count_found(items: impl Iterator<Item = ((u16, u16), bool, bool)>) -> Vec<String> {
+    let mut all: BTreeMap<(u16, u16), (usize, usize, bool)> = BTreeMap::new();
+    for (id, named, opened) in items.filter(|(id, ..)| registry::is_listed_vendor(id.0)) {
+        let (open, closed, name) = all.entry(id).or_default();
+        *(if opened { open } else { closed }) += 1;
+        *name |= named;
+    }
+    all.into_iter()
+        .map(|((vendor, product), (open, closed, named))| {
+            let name = if named {
+                "有名稱"
+            } else {
+                "沒有讀到名稱"
+            };
+            format!("{vendor:04X}:{product:04X} 通道 {open}，打不開 {closed}，{name}")
+        })
+        .collect()
 }
 
 /// 依序交出一類裝置介面的路徑與查詢容器識別的函式。
@@ -1012,6 +1054,33 @@ impl Host for HidHost<'_> {
 mod tests {
     use super::*;
 
+    /// 靠名稱分辨的接收器沒讀到名稱時要再讀；不需要名稱的產品不必。
+    #[test]
+    fn a_missing_name_is_read_again_only_when_it_matters() {
+        let path = |id: &str| format!(r"\\?\hid#{id}&mi_01#7&1&0&0000#{{guid}}");
+        let hid = |id: &str| HidInterface::from_path(&path(id)).expect("路徑");
+        let mut dongle = hid("vid_36b0&pid_3002");
+        assert!(lacks_name(&dongle));
+        dongle.product_text = Some("Wireless 2.4G Dongle".to_string());
+        assert!(!lacks_name(&dongle));
+        assert!(!lacks_name(&hid("vid_1234&pid_5678")));
+    }
+
+    #[test]
+    fn found_devices_are_counted_without_their_names() {
+        let dongle = (0x36B0, 0x3002);
+        let items = [
+            (dongle, false, true),
+            (dongle, true, true),
+            (dongle, false, false),
+            ((0x1234, 1), true, true),
+        ];
+        assert_eq!(
+            count_found(items.into_iter()),
+            ["36B0:3002 通道 2，打不開 1，有名稱"]
+        );
+    }
+
     #[test]
     fn reports_are_padded_but_never_cut_short() {
         assert_eq!(fit(&[1, 2], 4), Ok(vec![1, 2, 0, 0]));
@@ -1063,6 +1132,7 @@ mod tests {
             known: HashMap::new(),
             current: vec![Arc::new(collection)],
             names_too: false,
+            skipped: Vec::new(),
         };
         (server, list)
     }

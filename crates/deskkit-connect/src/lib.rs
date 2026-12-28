@@ -8,12 +8,16 @@ pub mod accounts;
 pub(crate) mod ai_login;
 pub mod calendar;
 mod calendar_sys;
+mod claude_policies;
 pub mod credential_files;
 mod drives;
+mod folder_watch;
 pub mod http;
 mod job_object;
 mod local_program;
 mod local_time;
+mod pseudo_console;
+mod screen_text;
 pub(crate) mod secret_store;
 pub mod sign_ins;
 pub(crate) mod stocks;
@@ -33,12 +37,22 @@ use std::sync::mpsc::Sender;
 /// 背景連結工作完成後回寫給小工具的一筆即時資料。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveUpdate {
-    /// 目標實例鍵（`FP-30`；第一個實例即套件 ID，其餘為 `套件 ID#n`）：只送給這一個實例
+    /// 目標實例鍵（`FP-30`；第一個實例即套件 ID，其餘為 `套件 ID#n`）；送給誰見 [`Self::reaches`]
     pub widget_id: String,
     /// 要寫入的設定鍵（例如 `stocks_live_state`）
     pub key: String,
     /// 線路格式內容
     pub value: String,
+}
+
+impl LiveUpdate {
+    /// 這筆資料要不要送給這個實例。AI 用量在這台電腦上只有一份：桌面上每一張卡片都要收到，
+    /// 不只是要求更新的那一張；其他資料只給要求的實例。
+    #[must_use]
+    pub fn reaches(&self, package: &str, instance: &str) -> bool {
+        self.widget_id == instance
+            || (self.key == ai_login::LIVE_KEY && package == ai_login::WIDGET_ID)
+    }
 }
 
 /// 告訴小工具這次「立即更新」的結果（見 [`deskkit_common::refresh`]）。背景同步也會送出，小工具只在
