@@ -13,7 +13,7 @@
 [![Native](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-orange?style=flat-square&logo=rust&logoColor=white)](#為什麼選擇-deskkit)
 [![License](https://img.shields.io/badge/License-Apache%202.0-34C759?style=flat-square)](./LICENSE)
 
-[立即安裝](#快速安裝) · [0.11.0 重點](#0110-重點) · [畫面](#畫面) · [16 款小工具](#內建-16-款小工具) · [自己做小工具](./docs/WIDGET_DEVELOPMENT.md)
+[立即安裝](#快速安裝) · [0.11 重點](#011-重點) · [畫面](#畫面) · [16 款小工具](#內建-16-款小工具) · [自己做小工具](./docs/WIDGET_DEVELOPMENT.md)
 
 </div>
 
@@ -56,7 +56,9 @@
 
 ---
 
-## 0.11.0 重點
+## 0.11 重點
+
+> **0.11.1（2026-12-28）**：修正 Claude 用量讀不到、換大小後卡片沒有用量的問題；可以選用 Claude Code 的狀態列更新用量。
 
 | | |
 | :-- | :-- |
