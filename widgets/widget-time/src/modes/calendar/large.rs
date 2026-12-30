@@ -13,7 +13,9 @@ use crate::almanac::{
     moment_line, moment_row, month, moon_phase, section, terms_from, week, weeks_in_month,
 };
 use crate::events::{EventRow, fit, text_units};
-use crate::shared::{caption, card, card_row, flexible_text, hstack, text, title, vstack};
+use crate::shared::{
+    caption, card, card_row, flexible_text, hstack, subtitle, text, title, vstack,
+};
 
 /// 4×4 右欄：標題與時間各一行。
 const SPLIT_LARGE: PanelSpec = PanelSpec {
@@ -48,7 +50,7 @@ impl Calendar {
     // ---- 資料 ----
 
     /// 可列出的行程；關閉行程、或正在顯示同步訊息時為空。
-    fn listed(&self, today: &Today) -> Vec<&EventRow> {
+    pub(super) fn listed(&self, today: &Today) -> Vec<&EventRow> {
         if !self.show_events || self.account.fresh_message(today.unix_secs).is_some() {
             return Vec::new();
         }
@@ -56,7 +58,7 @@ impl Calendar {
     }
 
     /// 沒有行程可列時的說明：同步訊息、請登入帳號，或「近期沒有行程」等狀態。
-    fn notice(&self, today: &Today, spec: PanelSpec) -> Vec<UiNode> {
+    pub(super) fn notice(&self, today: &Today, spec: PanelSpec) -> Vec<UiNode> {
         if !self.listed(today).is_empty() || !self.show_events {
             return Vec::new();
         }
@@ -133,7 +135,6 @@ impl Calendar {
             DayStyle {
                 today: today.date.epoch_day,
                 notes: self.show_lunar,
-                sparse: false,
                 min_weeks,
                 marked: &self.marks(),
             },
@@ -155,7 +156,7 @@ impl Calendar {
 
     /// 干支年；關閉農曆時為年月。
     fn sub_heading(&self, today: &Today) -> UiNode {
-        caption(self.year_month_and_ganzhi(today))
+        subtitle(self.year_month_and_ganzhi(today))
     }
 
     // ---- 日期與行程 ----
@@ -176,10 +177,7 @@ impl Calendar {
                 UiNode::divider(),
                 self.this_month(
                     today,
-                    GridSpec {
-                        dots: false,
-                        ..GridSpec::new(FONT_SECONDARY_MIN_DIP, FONT_CAPTION_MIN_DIP, 0.0)
-                    },
+                    GridSpec::new(FONT_SECONDARY_MIN_DIP, FONT_CAPTION_MIN_DIP, 0.0),
                 ),
             ],
         )
@@ -409,7 +407,6 @@ impl Calendar {
             DayStyle {
                 today: today.date.epoch_day,
                 notes: self.show_lunar,
-                sparse: false,
                 min_weeks: 0,
                 marked: &self.marks(),
             },

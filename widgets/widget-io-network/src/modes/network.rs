@@ -1,25 +1,28 @@
 //! 網路狀態：目前連線的下載與上傳速度、延遲與區域網路 IP。
 
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP,
-    FONT_SECONDARY_MIN_DIP, MaskedTelemetryBatch, NetworkSnapshot, SemanticColor, UiNode,
-    WidgetSize, host_clipboard_write_text,
+    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, FONT_SECONDARY_MIN_DIP, MaskedTelemetryBatch,
+    NetworkSnapshot, SemanticColor, UiNode, WidgetSize, host_clipboard_write_text,
 };
 
 use crate::parts::{
-    HERO_DIP, cells, chart_block, flow_panel, halves, heading, inline_cells, live_chart,
-    long_chart, pad, panes, rule, session_rows, slim_flows, slim_notice, text,
+    Blank, HERO_DIP, cells, chart_block, flow_panel, halves, inline_cells, live_chart, long_chart,
+    pad, panes, rule, session_rows, slim_flows, text,
 };
 use crate::shared::{
-    DOWNLOAD, Flow, FlowHistory, Rate, SIDE_WIDTH, UPLOAD, WIDE_SIDE_WIDTH, colored, column,
-    detail_row, flow_hero, flow_line, flow_pair, header, note, peak_note, row, secondary,
-    side_and_main, title,
+    DOWNLOAD, Flow, FlowHistory, Rate, SIDE_WIDTH, UPLOAD, WIDE_SIDE_WIDTH, arrow, colored, column,
+    detail_row, flow_hero, flow_line, flow_line_hero, header, note, number_and_unit, peak_note,
+    row, secondary, side_and_main, title,
 };
 
 mod quality;
 
 /// 複製圓鍵的邊長 (DIP)：宿主純圖示鈕的高度，同寬即為圓形。
 const COPY_KEY_DIP: f32 = 30.0;
+/// 6×4 數字表的寬度 (DIP)。
+const TABLE_WIDTH: f32 = 280.0;
+const OFFLINE: &str = "沒有連線";
+const CHECK_LINK: &str = "檢查網路線或 Wi-Fi";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Style {
@@ -182,27 +185,6 @@ impl Network {
             .map_or_else(Rate::none, |n| self.rate(n.tx_bytes_per_sec))
     }
 
-    /// 沒有連線、最近也沒有任何流量：走勢圖留白，不畫一條代表 0 的線。
-    fn blank_chart(&self) -> bool {
-        self.connected().is_none() && self.history.peak().is_none_or(|peak| peak == 0)
-    }
-
-    fn chart(&self) -> UiNode {
-        if self.blank_chart() {
-            FlowHistory::default().chart()
-        } else {
-            self.history.chart()
-        }
-    }
-
-    fn lane_charts(&self) -> [UiNode; 2] {
-        if self.blank_chart() {
-            FlowHistory::default().lane_charts()
-        } else {
-            self.history.lane_charts()
-        }
-    }
-
     /// 連線名稱：Wi-Fi 名稱或連線類型；隱私模式只顯示類型。
     fn name(&self) -> String {
         let Some(net) = &self.net else {
@@ -228,30 +210,13 @@ impl Network {
         }
     }
 
-    /// 標題列右側：等待中／已斷線的狀態，連線時為走勢圖的峰值刻度。
+    /// 標題列；右側為走勢圖的峰值刻度。
     fn header(&self) -> UiNode {
-        self.header_with(None)
-    }
-
-    /// 標題列；`extra` 排在右側標註之前。
-    fn header_with(&self, extra: Option<UiNode>) -> UiNode {
-        let trailing = match &self.net {
-            None => Some(note(self.wait.label())),
-            Some(net) if !net.is_connected => Some(colored(
-                "已斷線",
-                FONT_CAPTION_MIN_DIP,
-                SemanticColor::Danger,
-            )),
-            Some(_) => self
-                .history
-                .peak()
-                .map(|peak| peak_note(&self.rate(peak), self.history.window_secs())),
-        };
-        let name = column(0.0, vec![title(self.name())]).with_flex_share(1.0);
-        let mut children = vec![name];
-        children.extend(extra);
-        children.extend(trailing);
-        row(12.0, children)
+        let peak = self.history.peak();
+        header(
+            title(self.name()),
+            peak.map(|peak| peak_note(&self.rate(peak), self.history.window_secs())),
+        )
     }
 
     fn latency(&self) -> Option<String> {
@@ -271,29 +236,36 @@ impl Network {
 
     /// 小卡片最後一行：延遲，沒有時為 IP；隱私模式只說明已連線。
     fn status_line(&self) -> UiNode {
-        let text = match &self.net {
-            None => self.wait.label().to_string(),
-            Some(net) if !net.is_connected => {
-                return colored("已斷線", FONT_SECONDARY_MIN_DIP, SemanticColor::Danger);
-            }
-            Some(net) => self.latency().map_or_else(
-                || {
-                    net.local_ipv4
-                        .clone()
-                        .filter(|_| !self.privacy_mask)
-                        .unwrap_or_else(|| "已連線".to_string())
-                },
-                |ms| format!("延遲 {ms}"),
-            ),
-        };
+        let text = self.latency().map_or_else(
+            || {
+                self.connected()
+                    .and_then(|net| net.local_ipv4.clone())
+                    .filter(|_| !self.privacy_mask)
+                    .unwrap_or_else(|| "已連線".to_string())
+            },
+            |ms| format!("延遲 {ms}"),
+        );
         colored(text, FONT_SECONDARY_MIN_DIP, SemanticColor::Tertiary)
     }
 
     /// 依尺寸與風格產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
         self.history.begin_frame(size);
+        let blank = |heading| Blank {
+            heading,
+            short: "網路",
+            symbol: "wifi",
+        };
         if self.style == Style::Quality {
-            return self.render_quality(size);
+            return self.render_quality(size, blank("網路品質"));
+        }
+        match &self.net {
+            None => return blank("網路狀態").waiting(size, &self.wait),
+            Some(net) if !net.is_connected => {
+                let color = SemanticColor::Warning;
+                return blank("網路狀態").card(size, OFFLINE, Some(CHECK_LINK), color);
+            }
+            Some(_) => {}
         }
         if size.is_slim() {
             return self.render_slim(size);
@@ -301,7 +273,6 @@ impl Network {
         let children = match size {
             WidgetSize::Small2x2 => self.render_small(),
             WidgetSize::Medium4x2 => self.render_medium(),
-            _ if self.connected().is_none() => self.render_offline(size),
             WidgetSize::Tall2x4 => self.render_tall(),
             WidgetSize::Large4x4 => self.render_large(),
             _ => self.render_xlarge(),
@@ -318,41 +289,52 @@ impl Network {
     }
 
     fn render_small(&self) -> Vec<UiNode> {
-        let mut children = vec![title(self.name())];
-        children.extend(flow_hero(DOWNLOAD, &self.download(), 28.0));
-        children.push(flow_line(UPLOAD, &self.upload()));
-        children.push(UiNode::Spacer);
-        children.push(self.status_line());
-        children
+        let [(down, down_rate), (up, up_rate)] = self.flows();
+        if self.style == Style::Stats {
+            return vec![
+                title(self.name()),
+                UiNode::Spacer,
+                flow_line_hero(down, &down_rate, 22.0),
+                flow_line_hero(up, &up_rate, 22.0),
+                UiNode::Spacer,
+                self.status_line(),
+            ];
+        }
+        vec![
+            title(self.name()),
+            flow_line_hero(down, &down_rate, HERO_DIP),
+            flow_line(up, &up_rate),
+            self.history.chart(),
+        ]
     }
 
     fn render_medium(&self) -> Vec<UiNode> {
-        // 統計摘要沒有走勢圖，不需要圖頂刻度：標題右側改放位址或延遲
-        let heading = match self.connected() {
-            Some(_) if self.style == Style::Stats => {
-                header(title(self.name()), Some(self.status_line()))
-            }
-            _ => self.header(),
+        let heading = match self.style {
+            // 統計摘要沒有走勢圖：標題右側改放位址或延遲
+            Style::Stats => header(title(self.name()), Some(self.status_line())),
+            // 兩張圖同一個刻度，寫在標題右側
+            Style::Lanes => self.header(),
+            Style::Merged | Style::Quality => title(self.name()),
         };
         let mut children = vec![heading];
         match self.style {
             Style::Merged | Style::Quality => {
-                let mut side = flow_hero(DOWNLOAD, &self.download(), 32.0);
+                let mut side = flow_hero(DOWNLOAD, &self.download(), 34.0);
                 side.push(flow_line(UPLOAD, &self.upload()));
                 side.push(UiNode::Spacer);
-                // 等待中與斷線已寫在標題右側
-                if self.connected().is_some() {
-                    side.push(self.status_line());
-                }
-                children.push(side_and_main(SIDE_WIDTH, 16.0, side, vec![self.chart()]));
+                side.push(self.status_line());
+                let chart = vec![live_chart(&self.history, self.history.chart(), |rate| {
+                    self.rate(rate)
+                })];
+                children.push(side_and_main(SIDE_WIDTH, 16.0, side, chart));
             }
             Style::Lanes => {
                 let rates = [(DOWNLOAD, self.download()), (UPLOAD, self.upload())];
                 let lanes = rates
                     .iter()
-                    .zip(self.lane_charts())
+                    .zip(self.history.lane_charts())
                     .map(|((flow, rate), chart)| {
-                        let mut lane = flow_hero(*flow, rate, 28.0);
+                        let mut lane = flow_hero(*flow, rate, HERO_DIP);
                         lane.push(chart);
                         column(2.0, lane).with_flex_share(1.0)
                     })
@@ -366,11 +348,8 @@ impl Network {
                     .into_iter()
                     .enumerate()
                     .map(|(lane, (flow, rate))| {
-                        let rows = self.connected().map(|_| {
-                            let [_, best, total] = self.session_rows(lane);
-                            [best, total]
-                        });
-                        flow_panel(flow, &rate, HERO_DIP, rows.into_iter().flatten())
+                        let [_, best, total] = self.session_rows(lane);
+                        flow_panel(flow, &rate, HERO_DIP, [best, total])
                     });
                 children.push(halves(20.0, halves_of));
                 children.push(UiNode::Spacer);
@@ -380,31 +359,9 @@ impl Network {
     }
 
     fn render_slim(&self, size: WidgetSize) -> UiNode {
-        match &self.net {
-            None => slim_notice(size, "網路", self.wait.label(), SemanticColor::Tertiary),
-            Some(net) if !net.is_connected => {
-                slim_notice(size, "網路", "已斷線", SemanticColor::Danger)
-            }
-            Some(_) => {
-                // 引擎的走勢圖至少 36 DIP 高，放不下兩張：分開走勢在這兩個尺寸也合併成一張
-                let chart = (self.style != Style::Stats).then(|| self.chart());
-                slim_flows(size, &self.flows(), chart)
-            }
-        }
-    }
-
-    /// 等待中或斷線：保留兩個方向的位置，數值留空；狀態寫在標題右側。
-    fn render_offline(&self, size: WidgetSize) -> Vec<UiNode> {
-        let mut children = vec![self.header()];
-        if size == WidgetSize::Tall2x4 {
-            for (flow, rate) in &self.flows() {
-                children.extend(flow_hero(*flow, rate, HERO_DIP));
-            }
-        } else {
-            children.push(flow_pair(&self.flows(), HERO_DIP));
-        }
-        children.push(self.chart());
-        children
+        // 引擎的走勢圖至少 36 DIP 高，放不下兩張：分開走勢在這兩個尺寸也合併成一張
+        let chart = (self.style != Style::Stats).then(|| self.history.chart());
+        slim_flows(size, &self.flows(), chart)
     }
 
     fn flows(&self) -> [(Flow, Rate); 2] {
@@ -425,14 +382,16 @@ impl Network {
     }
 
     fn live(&self) -> UiNode {
-        live_chart(&self.history, self.chart(), |bytes| self.rate(bytes))
+        live_chart(&self.history, self.history.chart(), |bytes| {
+            self.rate(bytes)
+        })
     }
 
     /// 標題列：右側為統計涵蓋的時間。
     fn session_header(&self) -> UiNode {
         header(
             title(self.name()),
-            Some(note(self.history.session.span_text())),
+            self.history.session.span_text().map(note),
         )
     }
 
@@ -494,11 +453,11 @@ impl Network {
                     let [_, best, total] = self.session_rows(lane);
                     children.push(flow_panel(*flow, rate, 24.0, [best, total]));
                 }
-                children.push(self.chart());
+                children.push(self.history.chart());
                 children.push(self.status_line());
             }
             Style::Lanes => {
-                let lanes = [down, up].into_iter().zip(self.lane_charts());
+                let lanes = [down, up].into_iter().zip(self.history.own_scale_charts());
                 for (lane, ((flow, rate), chart)) in lanes.enumerate() {
                     if lane > 0 {
                         children.push(rule());
@@ -542,7 +501,10 @@ impl Network {
                 children.push(self.live());
             }
             Style::Lanes => {
-                let lanes = self.flows().into_iter().zip(self.lane_charts());
+                let lanes = self
+                    .flows()
+                    .into_iter()
+                    .zip(self.history.own_scale_charts());
                 for (lane, ((flow, rate), chart)) in lanes.enumerate() {
                     if lane > 0 {
                         children.push(rule());
@@ -555,49 +517,86 @@ impl Network {
                 }
             }
             Style::Stats => {
-                let halves_of = [0, 1].map(|lane| self.period_panel(lane, false));
-                children.push(halves(20.0, halves_of).with_flex_share(1.0));
+                children.push(column(0.0, self.period_table(false)).with_flex_share(1.0));
             }
         }
         children.extend(self.link_section());
         children
     }
 
-    /// 只有數字的一欄：目前速率，以及同一個方向在各段時間的最高與平均。
+    /// 兩個方向對照的數字表：目前速率在上，其下是各段時間的平均與最高，名稱只寫一次。
     /// `long` 時（6×4）高度夠再列過去 15 分鐘。
-    fn period_panel(&self, lane: usize, long: bool) -> UiNode {
-        let [down, up] = self.flows();
-        let (flow, rate) = if lane == 0 { down } else { up };
-        let history = &self.history;
-        let mut children = vec![column(3.0, flow_hero(flow, &rate, HERO_DIP))];
-        let mut period = |name: String, best: u64, average: u64, total: Option<String>| {
-            let mut rows = vec![
-                heading(name, None),
-                detail_row("最高", self.rate(best).text()),
-                detail_row("平均", self.rate(average).text()),
-            ];
-            rows.extend(total.map(|text| detail_row("累計", text)));
-            children.push(UiNode::Spacer);
-            children.push(column(3.0, rows));
+    fn period_table(&self, long: bool) -> Vec<UiNode> {
+        const NAMES: f32 = 60.0;
+        // 容得下「Mbps」
+        const UNIT_WIDTH: f32 = 36.0;
+        let line = |label: &str, values: [Vec<UiNode>; 2]| {
+            let mut nodes = vec![column(0.0, vec![secondary(label)]).with_width(NAMES)];
+            nodes.extend(values.map(|mut value| {
+                value.insert(0, UiNode::Spacer);
+                row(4.0, value).with_flex_share(1.0)
+            }));
+            row(8.0, nodes)
         };
-        if let Some((best, average)) = history.lane_peak(lane).zip(history.lane_average(lane)) {
-            period(
-                format!("過去 {} 秒", history.window_secs()),
-                best,
-                average,
-                None,
-            );
+        let numbers = |label: &str, values: [String; 2]| {
+            let ink = |value| {
+                vec![text(
+                    value,
+                    FONT_SECONDARY_MIN_DIP,
+                    500,
+                    SemanticColor::Primary,
+                )]
+            };
+            line(label, values.map(ink))
+        };
+        let rates = |label: &str, values: [u64; 2]| {
+            numbers(label, values.map(|bytes| self.rate(bytes).text()))
+        };
+        let flows = self.flows();
+        let mut groups = vec![vec![
+            line(
+                " ",
+                [&flows[0], &flows[1]]
+                    .map(|(flow, rate)| vec![arrow(*flow, rate), secondary(flow.label)]),
+            ),
+            line(
+                "目前",
+                [&flows[0], &flows[1]].map(|(_, rate)| {
+                    number_and_unit(&rate.number, rate.unit, HERO_DIP, Some(UNIT_WIDTH))
+                }),
+            ),
+        ]];
+        let history = &self.history;
+        if let (Some(down), Some(up)) = (history.lane_peak(0), history.lane_peak(1)) {
+            let secs = history.window_secs();
+            groups.push(vec![
+                rates(
+                    &format!("{secs} 秒平均"),
+                    [0, 1].map(|lane| history.lane_average(lane).unwrap_or(0)),
+                ),
+                rates(&format!("{secs} 秒最高"), [down, up]),
+            ]);
         }
-        if let Some((best, average)) = history.session.long_stats(lane).filter(|_| long) {
-            period("過去 15 分鐘".to_string(), best, average, None);
+        let session = &history.session;
+        if let (Some(down), Some(up), true) = (session.long_stats(0), session.long_stats(1), long) {
+            groups.push(vec![
+                rates("15 分平均", [down.1, up.1]),
+                rates("15 分最高", [down.0, up.0]),
+            ]);
         }
-        period(
-            "全部記錄".to_string(),
-            history.session.peak(lane),
-            history.session.average(lane),
-            Some(history.session.total_text(lane)),
-        );
-        column(if long { 0.0 } else { 2.0 }, children)
+        groups.push(vec![
+            rates("全部平均", [0, 1].map(|lane| session.average(lane))),
+            rates("全部最高", [0, 1].map(|lane| session.peak(lane))),
+            numbers("累計", [0, 1].map(|lane| session.total_text(lane))),
+        ]);
+        let mut out = Vec::with_capacity(groups.len() * 4);
+        for group in groups {
+            if !out.is_empty() {
+                out.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer]);
+            }
+            out.push(column(5.0, group));
+        }
+        out
     }
 
     fn render_xlarge(&self) -> Vec<UiNode> {
@@ -618,7 +617,7 @@ impl Network {
             Style::Lanes => self
                 .flows()
                 .into_iter()
-                .zip(self.lane_charts())
+                .zip(self.history.own_scale_charts())
                 .enumerate()
                 .map(|(lane, ((flow, rate), chart))| {
                     let mut children = flow_hero(flow, &rate, HERO_DIP);
@@ -634,36 +633,17 @@ impl Network {
                 })
                 .collect(),
             Style::Stats => {
-                let mut link = vec![heading("連線", None)];
-                let mut facts = self.link_facts();
-                facts.push(("合計用量", self.history.session.sum_text()));
-                link.push(cells(&facts, 1));
-                if let Some(ip) = self.ip() {
-                    link.push(row(
-                        4.0,
-                        vec![
-                            column(
-                                1.0,
-                                vec![
-                                    secondary("區域網路 IP"),
-                                    text(ip, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary),
-                                ],
-                            ),
-                            UiNode::Spacer,
-                            copy_key(),
-                        ],
-                    ));
-                }
-                link.push(UiNode::Spacer);
                 vec![
-                    (0.0, vec![self.period_panel(0, true).with_flex_share(1.0)]),
-                    (0.0, vec![self.period_panel(1, true).with_flex_share(1.0)]),
-                    (0.0, link),
+                    (
+                        TABLE_WIDTH,
+                        vec![column(0.0, self.period_table(true)).with_flex_share(1.0)],
+                    ),
+                    (0.0, vec![self.live()]),
                 ]
             }
         };
         let mut children = vec![self.session_header(), panes(16.0, body)];
-        if self.style == Style::Lanes {
+        if matches!(self.style, Style::Lanes | Style::Stats) {
             children.extend(self.link_strip());
         }
         children
@@ -739,7 +719,7 @@ mod tests {
     fn assert_no_values(mode: &Network, size: WidgetSize) {
         for text in texts(&mode.render(size)) {
             assert!(
-                !text.contains(|c: char| c.is_ascii_digit() || c == '-'),
+                !text.contains(|c: char| c.is_ascii_digit()) && !text.contains("--"),
                 "{size:?} {text}"
             );
         }
@@ -754,24 +734,24 @@ mod tests {
             for size in SIZES {
                 assert!(has(&mode, size, "更新中…"), "{style} {size:?}");
                 assert_no_values(&mode, size);
-                assert!(!has(&mode, size, "已斷線"));
+                assert!(!has(&mode, size, OFFLINE));
             }
             mode.on_telemetry(&batch(false, 0, 0));
-            assert!(mode.blank_chart(), "斷線時不畫代表 0 的線");
             for size in SIZES {
-                assert!(has(&mode, size, "已斷線"), "{style} {size:?}");
-                assert!(size.is_slim() || has(&mode, size, "未連線"));
+                assert!(has(&mode, size, OFFLINE), "{style} {size:?}");
+                assert!(size.is_slim() || has(&mode, size, CHECK_LINK));
                 assert_no_values(&mode, size);
+                // 沒有值的標籤與代表 0 的線都不畫
+                assert!(charts(&mode.render(size)).is_empty(), "{style} {size:?}");
                 assert_eq!(buttons(&mode.render(size)).len(), 0);
             }
             mode.on_telemetry(&batch(true, 2_000_000, 1_000));
-            assert!(!mode.blank_chart());
             for size in SIZES {
                 assert!(
                     size.is_slim() || has(&mode, size, "辦公室-5G"),
                     "{style} {size:?}"
                 );
-                assert!(!has(&mode, size, "已斷線"));
+                assert!(!has(&mode, size, OFFLINE));
             }
         }
     }
@@ -878,10 +858,14 @@ mod tests {
                         .all(|t| !t.contains("延遲") && !t.contains("訊號")),
                     "{texts:?}"
                 );
-                let lanes = style == "speed_gauges"
-                    && matches!(size, WidgetSize::Medium4x2 | WidgetSize::Tall2x4);
+                // 位置留給走勢圖的版面不寫 IP
+                let charted = match size {
+                    WidgetSize::Small2x2 => style != "compact_cards",
+                    WidgetSize::Medium4x2 | WidgetSize::Tall2x4 => style == "speed_gauges",
+                    _ => false,
+                };
                 assert!(
-                    lanes || texts.iter().any(|t| t == "192.168.1.50"),
+                    charted || texts.iter().any(|t| t == "192.168.1.50"),
                     "{style} {size:?} {texts:?}"
                 );
             }

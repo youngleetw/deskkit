@@ -200,9 +200,11 @@ fn an_existing_status_line_looks_exactly_the_same_in_git_bash() {
         assert_eq!(captured(&place), Some(30.0), "{original}");
         // 小程式不見了：原本的狀態列照樣顯示
         std::fs::rename(place.helper(), place.0.join("app/moved.exe")).unwrap();
-        let plain = place.run(Shell::Bash, original, &input(1.0)).unwrap();
+        // 內容有目前的時間：兩次要用同一份
+        let data = input(1.0);
+        let plain = place.run(Shell::Bash, original, &data).unwrap();
         let ours = place
-            .run(Shell::Bash, &place.written_command(), &input(1.0))
+            .run(Shell::Bash, &place.written_command(), &data)
             .unwrap();
         assert_eq!(plain.stdout, ours.stdout, "{original}");
         assert_eq!(plain.status.code(), ours.status.code(), "{original}");

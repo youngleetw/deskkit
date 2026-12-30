@@ -178,8 +178,6 @@ pub(crate) struct DayStyle<'a> {
     pub(crate) today: i64,
     /// 日期下方加上農曆、節日與節氣
     pub(crate) notes: bool,
-    /// 小字只寫在今天、初一、十五、節日與節氣
-    pub(crate) sparse: bool,
     /// 月曆至少排幾週（並排的兩個月列高一致）
     pub(crate) min_weeks: usize,
     /// 這一天是否有行程
@@ -207,28 +205,29 @@ fn day_cell(epoch_day: i64, style: DayStyle<'_>, holidays: &[Holiday]) -> UiNode
             SemanticColor::Danger,
         )
     } else {
-        let color = if (style.marked)(epoch_day) {
-            SemanticColor::Accent
-        } else if weekday_from_days(epoch_day) >= 5 {
+        let color = if weekday_from_days(epoch_day) >= 5 {
             SemanticColor::Secondary
         } else {
             SemanticColor::Primary
         };
-        text(format!("[center] {day}"), FONT_BODY_MIN_DIP, 600, color)
+        // 沒有小字時，有行程的圓點在數字下面
+        let dotted = !style.notes && (style.marked)(epoch_day);
+        let tag = if dotted { "[dot]" } else { "[center]" };
+        text(format!("{tag} {day}"), FONT_BODY_MIN_DIP, 600, color)
     };
     if !style.notes {
         return number;
     }
-    let (mut note, strong) = cell_note(epoch_day, holidays).unwrap_or_default();
-    if style.sparse && !strong && !is_today && note != "十五" {
-        note = " ".to_string();
-    }
+    let (note, strong) = cell_note(epoch_day, holidays).unwrap_or_default();
+    // 圓點在小字下面：放在數字與小字之間會貼住筆畫
+    let dotted = !is_today && !note.is_empty() && (style.marked)(epoch_day);
+    let tag = if dotted { "[dot]" } else { "[center]" };
     vstack(
-        1.0,
+        0.0,
         vec![
             number,
             text(
-                format!("[center]{note}"),
+                format!("{tag}{note}"),
                 FONT_CAPTION_MIN_DIP,
                 500,
                 if strong {
@@ -274,7 +273,7 @@ pub(crate) fn month(year: i64, month: u32, start_monday: bool, style: DayStyle<'
     let blank = || {
         // 有小字的月曆：空格也佔兩行，並排的兩個月列高才相同
         if style.notes {
-            vstack(1.0, vec![letter(" "), caption(" ")])
+            vstack(0.0, vec![letter(" "), caption(" ")])
         } else {
             letter(" ")
         }

@@ -85,6 +85,19 @@ fn duration_text(minutes: i64) -> String {
     format!("{} 時 {} 分", minutes / 60, minutes % 60)
 }
 
+/// 離下一次日出或日落多久。畫面每五分鐘才重畫一次，只寫大約的時間。
+fn until_text(minutes: i64, what: &str) -> String {
+    match minutes {
+        ..=4 => format!("即將{what}"),
+        5..=57 => format!("約 {} 分鐘後{what}", (minutes + 2) / 5 * 5),
+        _ => {
+            let halves = (minutes + 15) / 30;
+            let half = if halves % 2 == 1 { ".5" } else { "" };
+            format!("約 {}{half} 小時後{what}", halves / 2)
+        }
+    }
+}
+
 /// 這張卡片所在的地方與現在。
 struct Here {
     now_secs: i64,
@@ -134,6 +147,20 @@ struct SunDay {
     day: i64,
     rise: u16,
     set: u16,
+}
+
+/// 現在到下一次日出或日落；今天的都過了、又沒有明天的時刻時為 `None`。
+fn next_turn(days: &[SunDay], here: &Here) -> Option<String> {
+    let turns = days
+        .iter()
+        .flat_map(|day| [(day.day, day.rise, "日出"), (day.day, day.set, "日落")]);
+    turns
+        .map(|(day, minute, what)| {
+            let at = here.midnight(day) + i64::from(minute) * 60;
+            (at - here.now_secs, what)
+        })
+        .find(|(left, _)| *left > 0)
+        .map(|(left, what)| until_text(left / 60, what))
 }
 
 impl SunDay {
@@ -198,6 +225,12 @@ impl WeatherWidget {
         (here, known.is_some())
     }
 
+    /// 本機推算今天的日出與日落；不知道位置或時區時為 `None`。
+    pub(super) fn local_sun(&self, now_ms: u64) -> Option<(u16, u16)> {
+        let (here, known) = self.here(now_ms);
+        here.computed(here.today, None).filter(|_| known)
+    }
+
     /// 今天起 `count` 天的日出與日落；沒有的那一天略過。
     fn sun_days(here: &Here, known: bool, data: Option<&WeatherData>, count: usize) -> Vec<SunDay> {
         let compute = known && here.place.is_some();
@@ -240,12 +273,20 @@ impl WeatherWidget {
             );
             picture(&name, width, height)
         };
-        // 在本機推算時沒有東西要更新，標題只寫城市
+        let next = next_turn(&days, &here);
+        // 2×2 與 2×4 的標題列放不下，另外寫一行
+        let narrow = size.dip_dimensions().0 < 200.0;
+        let aside = next.clone().filter(|_| !narrow).map(note);
+        // 在本機推算時沒有東西要更新，標題列沒有按鈕
         let heading = if known && here.place.is_some() {
-            self.city_title()
+            let mut children = vec![self.city_title(), UiNode::Spacer];
+            children.extend(aside);
+            row(6.0, children)
         } else {
-            self.title_row(None)
+            self.title_row(aside)
         };
+        let next =
+            next.map(|text| middle(&text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary));
         let (rise, set) = (clock_text(today.rise), clock_text(today.set));
         let block = |name: &str, value: &str| {
             column(
@@ -262,30 +303,15 @@ impl WeatherWidget {
             facts.retain(|(name, _)| name != "正午");
         }
         Some(match size {
-            WidgetSize::Narrow1x2 => {
-                #[allow(clippy::cast_precision_loss)]
-                let hours = today.length() as f64 / 60.0;
-                slim(vec![
-                    UiNode::Spacer,
-                    block("日出", &rise),
-                    UiNode::Spacer,
-                    block("日落", &set),
-                    UiNode::Spacer,
-                    middle(
-                        "白天",
-                        FONT_SECONDARY_MIN_DIP,
-                        500,
-                        SemanticColor::Secondary,
-                    ),
-                    middle(
-                        &format!("{hours:.1} 小時"),
-                        FONT_CAPTION_MIN_DIP,
-                        600,
-                        SemanticColor::Primary,
-                    ),
-                    UiNode::Spacer,
-                ])
-            }
+            WidgetSize::Narrow1x2 => slim(vec![
+                UiNode::Spacer,
+                arc(52.0, 38.0),
+                UiNode::Spacer,
+                block("日出", &rise),
+                UiNode::Spacer,
+                block("日落", &set),
+                UiNode::Spacer,
+            ]),
             WidgetSize::Short2x1 => slim(vec![
                 UiNode::Spacer,
                 row(
@@ -303,19 +329,20 @@ impl WeatherWidget {
                 ),
                 UiNode::Spacer,
             ]),
-            WidgetSize::Small2x2 => card(
-                0.0,
-                vec![
+            WidgetSize::Small2x2 => {
+                let mut children = vec![
                     heading,
                     UiNode::Spacer,
-                    arc(128.0, 62.0),
+                    arc(128.0, 48.0),
                     UiNode::Spacer,
                     row(
                         0.0,
                         vec![block("日出", &rise), UiNode::Spacer, block("日落", &set)],
                     ),
-                ],
-            ),
+                ];
+                children.extend(next);
+                card(0.0, children)
+            }
             WidgetSize::Medium4x2 => card(
                 0.0,
                 vec![
@@ -340,7 +367,9 @@ impl WeatherWidget {
                     .into_iter()
                     .map(pair_row)
                     .collect();
-                let mut children = vec![heading, arc(128.0, 74.0), UiNode::divider()];
+                let mut children = vec![heading, arc(128.0, 70.0)];
+                children.extend(next);
+                children.push(UiNode::divider());
                 children.push(column(0.0, spread(rows)).with_flex_share(1.0));
                 card(8.0, children)
             }
@@ -567,7 +596,7 @@ impl WeatherWidget {
                     centered(vec![disc(92.0)]),
                     UiNode::Spacer,
                     middle(
-                        &format!("{name} {}", lit.trim_start_matches("照亮 ")),
+                        &format!("{name} · {lit}"),
                         FONT_BODY_MIN_DIP,
                         600,
                         SemanticColor::Primary,
@@ -720,10 +749,16 @@ impl WeatherWidget {
                     (weekday_name(day), SemanticColor::Secondary)
                 };
                 column(
-                    5.0,
+                    3.0,
                     vec![
-                        centered(vec![Self::moon_picture(moon, here, 34.0)]),
+                        centered(vec![Self::moon_picture(moon, here, 38.0)]),
                         middle(word, FONT_SECONDARY_MIN_DIP, 600, color),
+                        middle(
+                            &month_day(day),
+                            FONT_CAPTION_MIN_DIP,
+                            500,
+                            SemanticColor::Secondary,
+                        ),
                     ],
                 )
                 .with_flex_share(1.0)
@@ -733,10 +768,10 @@ impl WeatherWidget {
             0.0,
             vec![
                 row(
-                    18.0,
+                    20.0,
                     vec![
-                        column(0.0, vec![Self::moon_picture(now.phase, here, 192.0)])
-                            .with_width(192.0),
+                        column(0.0, vec![Self::moon_picture(now.phase, here, 180.0)])
+                            .with_width(180.0),
                         column(0.0, right).with_flex_share(1.0),
                     ],
                 ),
@@ -876,7 +911,7 @@ mod tests {
         }
     }
 
-    /// 不知道城市在哪裡、也沒有資料：說「無資料」，不畫曲線。
+    /// 不知道城市在哪裡、也沒有資料：說沒有資料，不畫曲線。
     #[test]
     fn an_unknown_city_shows_no_curve() {
         for city in ["不存在的城市", "紐約"] {
@@ -886,7 +921,8 @@ mod tests {
             for size in WidgetSize::ALL {
                 let (texts, pictures) = shown(&w, size, NOON);
                 assert!(pictures.iter().all(|p| !p.contains("sun_arc")), "{size:?}");
-                assert!(texts.iter().any(|t| t.contains("無資料")), "{texts:?}");
+                let says_so = |t: &String| t.contains("沒有天氣資料") || t.contains("沒有資料");
+                assert!(texts.iter().any(says_so), "{texts:?}");
             }
         }
     }

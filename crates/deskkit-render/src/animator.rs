@@ -47,6 +47,22 @@ impl SmoothScalar {
         self.target = target.clamp(0.0, 1.0);
     }
 
+    fn distance(&self) -> f32 {
+        (self.target - self.current).abs()
+    }
+
+    /// 儀表用：換上新的目標並推進一步。靜止中只變動一點點（每秒的遙測抖動）或 `snap` 時直接到位，
+    /// 閒置桌面不必為肉眼幾乎看不出的變化播放約 400 ms 的彈簧（`FP-11`）。
+    fn follow(&mut self, target: f32, snap: bool, dt: f32) -> bool {
+        self.set_target(target);
+        let small = self.distance() < GAUGE_SNAP_DELTA && self.velocity.abs() < GAUGE_REST_VELOCITY;
+        if snap || small {
+            *self = Self::new(self.target);
+            return false;
+        }
+        self.advance(dt, GAUGE_OMEGA)
+    }
+
     /// 以解析臨界阻尼彈簧公式推進一步（自然角頻率 `omega` 越大越俐落，保證零震盪過衝）。
     fn advance(&mut self, dt_secs: f32, omega: f32) -> bool {
         let delta = self.current - self.target;
@@ -114,6 +130,87 @@ impl ButtonSprings {
             && self.hover.target <= 0.0
             && self.press.current <= 0.0
             && self.press.target <= 0.0
+    }
+}
+
+/// 區間條的起點、終點與圓點。
+#[derive(Debug, Clone, Copy)]
+struct RangeSprings {
+    start: SmoothScalar,
+    end: SmoothScalar,
+    marker: Option<SmoothScalar>,
+}
+
+impl RangeSprings {
+    /// 非有限值（第三方小工具除以零）與排版時相同，視為 0。
+    fn settled(start: f32, end: f32, marker: Option<f32>) -> Self {
+        let at = |v: f32| SmoothScalar::new(finite_ratio(v));
+        Self {
+            start: at(start),
+            end: at(end),
+            marker: marker.filter(|m| m.is_finite()).map(at),
+        }
+    }
+
+    /// 進場時的起點：比例條由零填滿，區間由起點展開；圓點直接在自己的位置。
+    fn swept(target: Self) -> Self {
+        let mut from = target;
+        if target.is_bar() {
+            from.start.current = 0.0;
+        } else {
+            from.end.current = target.start.target;
+        }
+        from
+    }
+
+    /// 終點為 0 是「比例條」的寫法（由 0 填到起點），與溫度區間的畫法不同。
+    fn is_bar(&self) -> bool {
+        self.end.target <= 0.0
+    }
+
+    fn each(&mut self) -> impl Iterator<Item = &mut SmoothScalar> {
+        [&mut self.start, &mut self.end]
+            .into_iter()
+            .chain(self.marker.as_mut())
+    }
+
+    /// 離目標最遠的一項還差多少。
+    fn distance(&self) -> f32 {
+        [Some(self.start), Some(self.end), self.marker]
+            .into_iter()
+            .flatten()
+            .map(|s| s.distance())
+            .fold(0.0, f32::max)
+    }
+}
+
+/// 圖示名稱代表的開關狀態；不是開關時為 `None`。
+pub(crate) fn switch_state(icon: &str) -> Option<bool> {
+    match icon {
+        "switch_on" => Some(true),
+        "switch_off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 開關節點的動作與狀態。
+fn switch_of(node: &FlatUiNode) -> Option<(&str, bool)> {
+    let FlatNodeKind::Button {
+        action_id, icon, ..
+    } = &node.kind
+    else {
+        return None;
+    };
+    let on = switch_state(button_style(icon.as_deref()).0?)?;
+    Some((action_id, on))
+}
+
+/// `0.0..=1.0` 的比例；非有限值為 0，否則彈簧永不收斂、畫面會一直重畫。
+fn finite_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -199,6 +296,10 @@ pub struct WidgetAnimator {
     counters: HashMap<u32, NumericSpring>,
     /// 即時走勢圖的平移（見 [`ChartMotion`]）
     charts: HashMap<u32, ChartMotion>,
+    /// 區間條的起點、終點與圓點
+    ranges: HashMap<u32, RangeSprings>,
+    /// 開關圓鈕的位置（以 `action_id` 為鍵）
+    switches: HashMap<String, SmoothScalar>,
     buttons: HashMap<String, ButtonSprings>,
     /// 更新中與剛完成的按鈕（以 `action_id` 為鍵；平時是空的）
     busy: HashMap<String, BusyPhase>,
@@ -216,6 +317,8 @@ pub struct WidgetAnimator {
     scratch: Vec<FlatUiNode>,
     /// 本幀需要回填的儀表：`(節點索引, 目前比例)`
     overrides: Vec<(usize, f32)>,
+    /// 本幀需要回填的區間條：`(節點索引, 目前位置)`
+    range_overrides: Vec<(usize, RangeSprings)>,
     /// 本幀需要回填的滾動數值文字：`(節點索引, 格式化後的即時文字)`
     count_overrides: Vec<(usize, String)>,
     /// 本幀平移中的走勢圖：`(節點索引, 主、次線)`
@@ -240,18 +343,31 @@ pub struct WidgetAnimator {
     content_outgoing: bool,
     /// 使用者點了這張卡片的通知（`FP-34`）：輕輕浮起一次再落回
     attention: SmoothScalar,
+    /// 響鈴中還要再浮起幾次，以及下一次的時間
+    ring: Option<(u8, Instant)>,
+    /// 內容交叉淡化已經進行的秒數（見 [`Self::start_content_fade`]）
+    fade: Option<f32>,
+    /// 交叉淡化中舊畫面還剩多少
+    fade_left: f32,
+    /// 使用者剛操作過：在這之前的大幅變動以較高的頻率步進
+    user_until: Option<Instant>,
+    /// 進行中的只有儀表，但其中有使用者造成的大幅變動
+    brisk: bool,
+    /// 正在拖的滑桿與最近一次取樣的時間：直接跟手，不經過彈簧
+    held_slider: Option<(String, Instant)>,
     /// 滑鼠停在卡片上的進度（`:hover` 按鈕的不透明度）
     card_hover: f32,
     /// 滑鼠是否停在卡片上
     card_hovered: bool,
     /// 照片換片中（進度由宿主計算，這裡只負責持續要下一幀）
     photo_moving: bool,
-    /// 進行中的只有換片：高更新率螢幕上每秒最多約 90 幀
-    photo_only: bool,
+    /// 進行中的只有換片與淡化：高更新率螢幕上每秒最多約 90 幀
+    capped: bool,
 }
 
-/// 換片時兩幀的最小間隔：60 Hz 螢幕每次垂直同步都畫，120 Hz 以上隔一次才畫。
-const PHOTO_MIN_STEP: Duration = Duration::from_millis(11);
+/// 換片、淡化與使用者造成的大幅變動，兩幀的最小間隔：60 Hz 螢幕每次垂直同步（16 ms）都畫，
+/// 120 Hz 以上隔一次才畫。
+const VSYNC_MIN_STEP: Duration = Duration::from_millis(11);
 /// 照片上的按鈕淡入與淡出的時間（秒）。
 const CARD_HOVER_IN: f32 = 0.12;
 const CARD_HOVER_OUT: f32 = 0.20;
@@ -262,6 +378,11 @@ const ATTENTION_SCALE_DELTA: f32 = 0.03;
 const ATTENTION_LIFT: f32 = 0.6;
 /// 通知提示的彈簧角頻率（約 0.6 秒來回）。
 const ATTENTION_OMEGA: f32 = 16.0;
+/// 響鈴中每隔這麼久再浮起一次，最多再 [`RING_REPEATS`] 次。
+const RING_EVERY: Duration = Duration::from_secs(2);
+const RING_REPEATS: u8 = 5;
+/// 過了這麼久還沒輪到（隱藏、鎖定或被擋住）：不補播。
+const RING_LATE: Duration = Duration::from_millis(500);
 
 /// 頁碼位置正規化的分母（堆疊最多 10 個成員）。
 const INDICATOR_POSITION_SPAN: f32 = 9.0;
@@ -269,6 +390,8 @@ const INDICATOR_POSITION_SPAN: f32 = 9.0;
 const CONTENT_OUT: Duration = Duration::from_millis(90);
 /// 內容轉場：新內容進入的時間。
 const CONTENT_IN: Duration = Duration::from_millis(210);
+/// 卡片內換狀態、換設定或換主題時，新舊畫面交叉淡化的時間。
+const CONTENT_FADE: Duration = Duration::from_millis(180);
 /// 內容轉場的垂直位移 (DIP)：沿捲動方向滑動，與 iOS／macOS 堆疊相同。
 const CONTENT_SHIFT_DIP: f32 = 14.0;
 /// 到底回彈的時間。
@@ -299,6 +422,8 @@ impl WidgetAnimator {
             ratios: HashMap::with_capacity(8),
             counters: HashMap::new(),
             charts: HashMap::new(),
+            ranges: HashMap::new(),
+            switches: HashMap::new(),
             buttons: HashMap::with_capacity(4),
             busy: HashMap::new(),
             entrance,
@@ -312,6 +437,7 @@ impl WidgetAnimator {
             gauges_only: false,
             scratch: Vec::new(),
             overrides: Vec::new(),
+            range_overrides: Vec::new(),
             count_overrides: Vec::new(),
             chart_overrides: Vec::new(),
             moving: Vec::new(),
@@ -324,10 +450,16 @@ impl WidgetAnimator {
             content_alpha: 1.0,
             content_outgoing: false,
             attention: SmoothScalar::new(0.0),
+            ring: None,
+            fade: None,
+            fade_left: 0.0,
+            user_until: None,
+            brisk: false,
+            held_slider: None,
             card_hover: 0.0,
             card_hovered: false,
             photo_moving: false,
-            photo_only: false,
+            capped: false,
         }
     }
 
@@ -374,6 +506,79 @@ impl WidgetAnimator {
     pub fn start_attention_pulse(&mut self) {
         self.attention.set_target(1.0);
         self.wake();
+    }
+
+    /// 開始響鈴：浮起一次，之後每 [`RING_EVERY`] 再一次，有次數上限；點卡片或停止響鈴就不再浮起。
+    /// 減少動態效果時只有第一次（加深投影）。
+    pub fn start_ringing(&mut self) {
+        self.start_attention_pulse();
+        self.ring = (!reduce_motion()).then(|| (RING_REPEATS, Instant::now() + RING_EVERY));
+    }
+
+    /// 停止響鈴：正在浮起的照常落回。
+    pub fn stop_ringing(&mut self) {
+        self.ring = None;
+    }
+
+    /// 到了再浮起一次的時間；錯過的（剛才看不到卡片）連同後面的都取消。
+    fn advance_ring(&mut self, now: Instant) {
+        let Some((left, due)) = self.ring.filter(|(_, due)| now >= *due) else {
+            return;
+        };
+        self.ring = None;
+        if now.saturating_duration_since(due) < RING_LATE && !reduce_motion() {
+            self.attention.set_target(1.0);
+            self.ring = (left > 1).then(|| (left - 1, due + RING_EVERY));
+        }
+    }
+
+    /// 使用者剛操作了這張卡片：接下來的大幅變動用較高的頻率步進。
+    pub fn note_user_change(&mut self) {
+        self.user_until = Some(Instant::now() + USER_CHANGE);
+    }
+
+    /// 正在拖這支滑桿（每次取樣都呼叫）：直接跟手，不經過彈簧。
+    pub fn hold_slider(&mut self, action_id: &str) {
+        let now = Instant::now();
+        match &mut self.held_slider {
+            Some((held, at)) if held == action_id => *at = now,
+            other => *other = Some((action_id.to_owned(), now)),
+        }
+    }
+
+    /// 卡片內容換成另一種樣子：新舊畫面交叉淡化（減少動態效果時也保留，沒有位移）。
+    /// 新的數值直接就位，不從不相干的舊值滾過來；開關照常滑動。
+    /// 淡化途中再換一次時接著原本的淡化，不從頭來過。
+    pub fn start_content_fade(&mut self) {
+        self.settle_gauges();
+        if self.fade.is_none() {
+            self.fade = Some(0.0);
+            self.fade_left = 1.0;
+        }
+        self.wake();
+    }
+
+    /// 交叉淡化中舊畫面還剩多少（`1.0` 剛開始、`0.0` 沒有在淡化）。
+    #[must_use]
+    pub const fn content_fade(&self) -> f32 {
+        self.fade_left
+    }
+
+    /// 推進交叉淡化；回傳是否仍在進行。
+    fn advance_fade(&mut self, dt: f32) -> bool {
+        let Some(age) = &mut self.fade else {
+            return false;
+        };
+        *age += dt;
+        // 第一格就看得到變化，不先重畫一次舊的畫面
+        let t = (*age + VSYNC_MIN_STEP.as_secs_f32()) / CONTENT_FADE.as_secs_f32();
+        if t >= 1.0 {
+            self.fade = None;
+            self.fade_left = 0.0;
+            return false;
+        }
+        self.fade_left = (1.0 - t).powi(2);
+        true
     }
 
     /// 推進通知提示；浮到頂後自動落回。回傳是否仍在進行。
@@ -462,11 +667,11 @@ impl WidgetAnimator {
     /// 換成另一個堆疊成員：清除上一個成員的儀表彈簧與按鈕懸停／按下狀態，
     /// 新成員的儀表直接落在自己的數值，不從上一個成員的數值彈過去。
     pub fn reset_content_state(&mut self) {
-        self.ratios.clear();
-        self.counters.clear();
+        self.settle_values();
         self.buttons.clear();
         self.busy.clear();
         self.overrides.clear();
+        self.range_overrides.clear();
         self.count_overrides.clear();
         self.scratch.clear();
         self.hovered_action = None;
@@ -673,6 +878,7 @@ impl WidgetAnimator {
             }
         }
         if let Some(next) = action {
+            self.stop_ringing();
             self.buttons
                 .entry(next.to_owned())
                 .or_insert_with(ButtonSprings::idle)
@@ -699,23 +905,69 @@ impl WidgetAnimator {
                 press: s.press.current,
                 spin: None,
                 check: 0.0,
+                toggle: None,
             })
             .collect();
+        let mut update = |id: &str, set: &dyn Fn(&mut ButtonVisualState)| {
+            if let Some(state) = states.iter_mut().find(|s| s.action_id == id) {
+                return set(state);
+            }
+            let mut state = ButtonVisualState {
+                action_id: id.to_owned(),
+                hover: 0.0,
+                press: 0.0,
+                spin: None,
+                check: 0.0,
+                toggle: None,
+            };
+            set(&mut state);
+            states.push(state);
+        };
         for (id, phase) in &self.busy {
             let (spin, check) = (phase.spin(self.last_tick), phase.check(self.last_tick));
-            if let Some(state) = states.iter_mut().find(|s| s.action_id == *id) {
-                (state.spin, state.check) = (spin, check);
-            } else {
-                states.push(ButtonVisualState {
-                    action_id: id.clone(),
-                    hover: 0.0,
-                    press: 0.0,
-                    spin,
-                    check,
-                });
-            }
+            update(id, &|state| (state.spin, state.check) = (spin, check));
+        }
+        for (id, at) in self.switches.iter().filter(|(_, at)| at.distance() > 0.0) {
+            update(id, &|state| state.toggle = Some(at.current));
         }
         states
+    }
+
+    /// 開關換了狀態時圓鈕滑過去；第一次出現或減少動態效果時直接就位。回傳是否仍在滑動。
+    fn advance_switches(&mut self, nodes: &[FlatUiNode], dt: f32) -> bool {
+        let mut moving = false;
+        let mut seen = 0usize;
+        for (idx, node) in nodes.iter().enumerate() {
+            let Some((action_id, on)) = switch_of(node) else {
+                continue;
+            };
+            // 同一個動作出現兩次時以第一個為準，否則兩邊狀態不同會一直來回
+            let again = |n: &FlatUiNode| switch_of(n).is_some_and(|(id, _)| id == action_id);
+            if nodes[..idx].iter().any(again) {
+                continue;
+            }
+            seen += 1;
+            let target = f32::from(u8::from(on));
+            let Some(at) = self.switches.get_mut(action_id) else {
+                self.switches
+                    .insert(action_id.to_owned(), SmoothScalar::new(target));
+                continue;
+            };
+            at.set_target(target);
+            if reduce_motion() || !at.advance(dt, SWITCH_OMEGA) || at.distance() < 0.01 {
+                *at = SmoothScalar::new(target);
+            } else {
+                moving = true;
+            }
+        }
+        if self.switches.len() > seen {
+            self.switches.retain(|id, _| {
+                nodes
+                    .iter()
+                    .any(|n| switch_of(n).is_some_and(|(k, _)| k == id))
+            });
+        }
+        moving
     }
 
     /// 推進更新按鈕的轉動與勾號；回傳是否仍在進行。減少動態效果時不轉動（繪製時改為變淡），
@@ -768,7 +1020,8 @@ impl WidgetAnimator {
         }
         self.active = true;
         self.gauges_only = false;
-        self.photo_only = false;
+        self.capped = false;
+        self.brisk = false;
     }
 
     /// 根據最新一幀的 [`FlatUiNode`] 更新所有儀表與進度條的目標比例，並同步推進全部彈簧一步。
@@ -790,11 +1043,78 @@ impl WidgetAnimator {
         &self.scratch
     }
 
-    /// 下一次 [`Self::advance`] 直接落在新的數值與走勢圖，不從目前的畫面變過去（卡片剛才看不到）。
+    /// 下一次 [`Self::advance`] 直接落在新的數值、走勢圖與開關，不從目前的畫面變過去
+    /// （卡片剛才看不到）；錯過的響鈴提示也不補播。
     pub fn settle_values(&mut self) {
+        self.settle_gauges();
+        self.switches.clear();
+        self.ring = None;
+    }
+
+    fn settle_gauges(&mut self) {
         self.ratios.clear();
+        self.ranges.clear();
         self.counters.clear();
         self.charts.clear();
+    }
+
+    /// 推進一個比例（圓環、弧形、進度條、滑桿）；回傳 `(目前的值, 離目標多遠, 是否仍在移動)`。
+    fn advance_ratio(
+        &mut self,
+        id: u32,
+        ratio: f32,
+        (entering, live, snap): (bool, bool, bool),
+        dt: f32,
+    ) -> (f32, f32, bool) {
+        let target = finite_ratio(ratio);
+        let entry = self
+            .ratios
+            .entry(id)
+            .or_insert_with(|| SmoothScalar::new(if entering { 0.0 } else { target }));
+        let moving = if entering && !reduce_motion() {
+            // 錯開進場尚未輪到這張卡片時維持在零，等卡片開始浮現才一起動
+            entry.set_target(target);
+            live && entry.advance(dt, GAUGE_OMEGA)
+        } else {
+            entry.follow(target, snap || reduce_motion(), dt)
+        };
+        (entry.current.clamp(0.0, 1.0), entry.distance(), moving)
+    }
+
+    /// 推進一條區間條；與進度條相同的彈簧與規則。回傳 `(離目標多遠, 是否仍在移動)`。
+    fn advance_range(
+        &mut self,
+        (idx, id): (usize, u32),
+        (start, end, marker): (f32, f32, Option<f32>),
+        (entering, live): (bool, bool),
+        dt: f32,
+    ) -> (f32, bool) {
+        let target = RangeSprings::settled(start, end, marker);
+        let entry = self.ranges.entry(id).or_insert(if entering {
+            RangeSprings::swept(target)
+        } else {
+            target
+        });
+        // 換了畫法，或圓點出現、消失：沒有中間的樣子
+        if entry.is_bar() != target.is_bar() || entry.marker.is_some() != target.marker.is_some() {
+            *entry = target;
+        }
+        let goals = [Some(target.start), Some(target.end), target.marker];
+        let mut moving = false;
+        for (at, goal) in entry.each().zip(goals.into_iter().flatten()) {
+            moving |= if entering && !reduce_motion() {
+                at.set_target(goal.target);
+                live && at.advance(dt, GAUGE_OMEGA)
+            } else {
+                at.follow(goal.target, reduce_motion(), dt)
+            };
+        }
+        let shown = *entry;
+        let distance = shown.distance();
+        if distance > f32::EPSILON {
+            self.range_overrides.push((idx, shown));
+        }
+        (distance, moving)
     }
 
     /// 更新所有儀表與進度條的目標比例，並推進全部彈簧一步。
@@ -812,18 +1132,24 @@ impl WidgetAnimator {
         self.last_tick = now;
 
         let mut still_animating = if now >= self.entrance_start {
-            self.entrance.advance(dt, ENTRANCE_OMEGA)
+            let omega = if self.entrance.target > 0.0 {
+                ENTRANCE_OMEGA
+            } else {
+                EXIT_OMEGA
+            };
+            self.entrance.advance(dt, omega)
         } else {
             // 錯開進場：尚未輪到時維持隱形並持續要求下一幀
             self.entrance.current < 1.0
         };
-        still_animating |= self.sonoma_fade.advance(dt, 14.0);
+        still_animating |= self.sonoma_fade.advance(dt, SONOMA_OMEGA);
         still_animating |= self.stack_target.advance(dt, STACK_FEEDBACK_OMEGA);
         still_animating |= self.drop_hint.advance(dt, STACK_FEEDBACK_OMEGA);
         still_animating |= self.indicator_alpha.advance(dt, HOVER_OMEGA);
         still_animating |= self.indicator_position.advance(dt, STACK_FEEDBACK_OMEGA);
         still_animating |= self.advance_content_transition(now);
         still_animating |= self.lift.advance_bouncy(dt, LIFT_OMEGA, LIFT_DAMPING_RATIO);
+        self.advance_ring(now);
         still_animating |= self.advance_attention(dt);
         still_animating |= self.advance_card_hover(dt);
 
@@ -838,20 +1164,27 @@ impl WidgetAnimator {
             still_animating |= springs.press.advance(dt, press_omega);
         }
         self.buttons.retain(|_, s| !s.is_idle());
+        still_animating |= self.advance_switches(nodes, dt);
 
         // 卡片進場期間第一次出現的儀表由零掃入目標值（與淡入、放大同步完成），
         // 其餘時候（例如切換尺寸或風格）新儀表直接落在目標值，不製造多餘的動作
         let entering = self.entrance.current < 0.999;
         let entrance_live = now >= self.entrance_start;
         self.overrides.clear();
+        self.range_overrides.clear();
         self.count_overrides.clear();
         self.chart_overrides.clear();
-        self.photo_only = self.photo_moving && !still_animating;
-        still_animating |= self.photo_moving;
+        let blending = self.advance_fade(dt) || self.photo_moving;
+        self.capped = blending && !still_animating;
+        still_animating |= blending;
         let others_animating = still_animating;
         // 轉動與勾號用儀表的步進頻率就夠順，不必鎖定垂直同步
         still_animating |= self.advance_busy(nodes, now);
+        self.held_slider
+            .take_if(|(_, at)| now.saturating_duration_since(*at) > SLIDER_HOLD);
+        let mut farthest = 0.0_f32;
         let mut gauge_count = 0usize;
+        let mut range_count = 0usize;
         let mut counter_count = 0usize;
         let mut chart_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
@@ -886,37 +1219,46 @@ impl WidgetAnimator {
                 }
                 continue;
             }
+            if let FlatNodeKind::RangeBar {
+                start, end, marker, ..
+            } = &node.kind
+            {
+                range_count += 1;
+                let (distance, moving) = self.advance_range(
+                    (idx, node.id),
+                    (*start, *end, *marker),
+                    (entering, entrance_live),
+                    dt,
+                );
+                farthest = farthest.max(distance);
+                still_animating |= moving;
+                continue;
+            }
+            if let FlatNodeKind::Slider {
+                action_id, ratio, ..
+            } = &node.kind
+            {
+                gauge_count += 1;
+                let held = matches!(&self.held_slider, Some((id, _)) if id == action_id);
+                let (current, distance, moving) =
+                    self.advance_ratio(node.id, *ratio, (false, true, held), dt);
+                farthest = farthest.max(distance);
+                still_animating |= moving;
+                if !ratio.is_finite() || (current - *ratio).abs() > f32::EPSILON {
+                    self.overrides.push((idx, current));
+                }
+                continue;
+            }
             if let FlatNodeKind::RingGauge { ratio, .. }
             | FlatNodeKind::ArcGauge { ratio, .. }
             | FlatNodeKind::ProgressBar { ratio, .. } = &node.kind
             {
                 gauge_count += 1;
-                // 非有限值（第三方小工具除以零）視為 0，否則彈簧永不收斂、畫面會一直鎖在垂直同步
-                let target = if ratio.is_finite() {
-                    ratio.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let entry = self
-                    .ratios
-                    .entry(node.id)
-                    .or_insert_with(|| SmoothScalar::new(if entering { 0.0 } else { target }));
-                // 靜止中的儀表只變動一點點（每秒的遙測抖動）或系統要求減少動態效果時直接跳到新值：
-                // 閒置桌面不必為肉眼幾乎看不出的變化播放約 400 ms 的彈簧（`FP-11`）
-                let small_step = (target - entry.current).abs() < GAUGE_SNAP_DELTA
-                    && entry.velocity.abs() < GAUGE_REST_VELOCITY;
-                entry.set_target(target);
-                // 系統「減少動態效果」：圓環、儀表與進度條直接落在目標值，不掃入也不滑動；
-                // 非進場時的微小遙測抖動同樣直接到位（`FP-11`）
-                if reduce_motion() || (!entering && small_step) {
-                    entry.current = entry.target;
-                    entry.velocity = 0.0;
-                }
-                // 錯開進場尚未輪到這張卡片時維持在零，等卡片開始浮現才一起動
-                if entrance_live && entry.advance(dt, GAUGE_OMEGA) {
-                    still_animating = true;
-                }
-                let current = entry.current.clamp(0.0, 1.0);
+                let target = finite_ratio(*ratio);
+                let (current, distance, moving) =
+                    self.advance_ratio(node.id, *ratio, (entering, entrance_live, false), dt);
+                farthest = farthest.max(distance);
+                still_animating |= moving;
                 let mut synced_gauge_pct = false;
                 if !ratio.is_finite() || (current - *ratio).abs() > f32::EPSILON {
                     self.overrides.push((idx, current));
@@ -966,8 +1308,17 @@ impl WidgetAnimator {
                     .any(|n| n.id == *id && matches!(n.kind, FlatNodeKind::Sparkline { .. }))
             });
         }
+        if self.ranges.len() > range_count {
+            self.ranges.retain(|id, _| {
+                nodes
+                    .iter()
+                    .any(|n| n.id == *id && matches!(n.kind, FlatNodeKind::RangeBar { .. }))
+            });
+        }
         self.active = still_animating;
         self.gauges_only = still_animating && !others_animating;
+        self.user_until.take_if(|until| now >= *until);
+        self.brisk = self.gauges_only && self.user_until.is_some() && farthest >= BRISK_DISTANCE;
         overridden
     }
 
@@ -978,10 +1329,13 @@ impl WidgetAnimator {
         self.moving
             .extend(self.overrides.iter().map(|(idx, _)| *idx));
         self.moving
+            .extend(self.range_overrides.iter().map(|(idx, _)| *idx));
+        self.moving
             .extend(self.count_overrides.iter().map(|(idx, _)| *idx));
         self.moving
             .extend(self.chart_overrides.iter().map(|(idx, _)| *idx));
         let overridden = !self.overrides.is_empty()
+            || !self.range_overrides.is_empty()
             || !self.count_overrides.is_empty()
             || !self.chart_overrides.is_empty();
         if overridden {
@@ -1004,10 +1358,26 @@ impl WidgetAnimator {
                 if let Some(
                     FlatNodeKind::RingGauge { ratio, .. }
                     | FlatNodeKind::ArcGauge { ratio, .. }
-                    | FlatNodeKind::ProgressBar { ratio, .. },
+                    | FlatNodeKind::ProgressBar { ratio, .. }
+                    | FlatNodeKind::Slider { ratio, .. },
                 ) = self.scratch.get_mut(idx).map(|node| &mut node.kind)
                 {
                     *ratio = current;
+                }
+            }
+            for &(idx, at) in &self.range_overrides {
+                if let Some(FlatNodeKind::RangeBar {
+                    start, end, marker, ..
+                }) = self.scratch.get_mut(idx).map(|node| &mut node.kind)
+                {
+                    *start = at.start.current;
+                    // 終點為 0 是另一種畫法：移動途中不要碰到
+                    *end = if at.is_bar() {
+                        0.0
+                    } else {
+                        at.end.current.max(0.001)
+                    };
+                    *marker = at.marker.map(|m| m.current);
                 }
             }
             for (idx, [first, second]) in self.chart_overrides.drain(..) {
@@ -1042,6 +1412,7 @@ impl WidgetAnimator {
                             FlatNodeKind::RingGauge { .. }
                                 | FlatNodeKind::ArcGauge { .. }
                                 | FlatNodeKind::ProgressBar { .. }
+                                | FlatNodeKind::Slider { .. }
                         )
                 })
             });
@@ -1132,25 +1503,39 @@ impl WidgetAnimator {
     /// 這張卡片下一格的時間；靜止或鎖定垂直同步時為 `None`。
     #[must_use]
     pub fn next_step(&self) -> Option<Instant> {
-        (self.active && self.gauges_only).then(|| self.last_tick + GAUGE_STEP)
+        let ring = self.ring.map(|(_, due)| due).filter(|_| !self.active);
+        self.gauge_step().or(ring)
+    }
+
+    fn gauge_step(&self) -> Option<Instant> {
+        (self.active && self.gauges_only && !self.brisk).then(|| self.last_tick + GAUGE_STEP)
     }
 
     /// 現在該畫下一格：互動動畫每一幀都畫；數值與走勢圖以 [`GAUGE_STEP`] 為限，其他卡片以垂直同步
     /// 步進時也不會跟著變快。相差不到半格的一起畫，好幾張卡片很快就會對齊在同一格。
     #[must_use]
     pub fn step_due(&self, now: Instant) -> bool {
-        self.active
-            && (!self.photo_only || now >= self.last_tick + PHOTO_MIN_STEP)
+        if !self.active {
+            return self.ring.is_some_and(|(_, due)| now >= due);
+        }
+        (!(self.capped || self.brisk) || now >= self.last_tick + VSYNC_MIN_STEP)
             && self
-                .next_step()
+                .gauge_step()
                 .is_none_or(|due| now + GAUGE_STEP / 2 >= due)
     }
 
     /// 是否需要以垂直同步步進：進行中的動畫不只有儀表彈簧（懸停、按壓、進場、拿起等）。
-    /// 只有儀表在移動時宿主以 [`GAUGE_STEP`] 的間隔步進即可（數值過渡，不是跟手的互動）。
+    /// 只有儀表在移動時宿主以 [`GAUGE_STEP`] 的間隔步進即可（數值過渡，不是跟手的互動）；
+    /// 使用者剛造成的大幅變動例外（到剩下 [`BRISK_DISTANCE`] 為止）。
     #[must_use]
     pub const fn wants_vsync(&self) -> bool {
-        self.active && !self.gauges_only
+        self.active && (!self.gauges_only || self.brisk)
+    }
+
+    /// 進行中的只有儀表、數值與走勢圖：可以只重畫 [`Self::moving_nodes`]。
+    #[must_use]
+    pub const fn only_values_move(&self) -> bool {
+        self.gauges_only
     }
 
     /// 回傳目前是否仍有尚未收斂的微動畫（收斂後為 `false`，宿主應立即停止高頻計時器）。
@@ -1168,6 +1553,18 @@ const STACK_TARGET_FADE: f32 = 0.25;
 const STACK_FEEDBACK_OMEGA: f32 = 20.0;
 /// 卡片進場彈簧角頻率（約 350ms 收斂）。
 const ENTRANCE_OMEGA: f32 = 15.0;
+/// 卡片退場彈簧角頻率（約 220ms 看不見）：離開比出現快。
+const EXIT_OMEGA: f32 = 26.0;
+/// 桌面淡化（Sonoma）彈簧角頻率。
+const SONOMA_OMEGA: f32 = 14.0;
+/// 開關圓鈕滑動的彈簧角頻率（約 220ms 到位）。
+const SWITCH_OMEGA: f32 = 30.0;
+/// 最後一次拖曳取樣後這麼久以內，滑桿仍直接跟手（系統回報的值會晚一點到）。
+const SLIDER_HOLD: Duration = Duration::from_millis(300);
+/// 使用者操作後這麼久以內的大幅變動算是他造成的（切換裝置、重設計時的結果可能晚一點到）。
+const USER_CHANGE: Duration = Duration::from_millis(1_500);
+/// 離目標超過這個比例才算大幅變動。
+const BRISK_DISTANCE: f32 = 0.15;
 /// 拖移拿起／放下彈簧角頻率。
 const LIFT_OMEGA: f32 = 26.0;
 /// 拿起／放下彈簧的阻尼比（略低於 1，帶一次輕微回彈，接近 Apple 的彈性手感）。
@@ -1678,8 +2075,8 @@ mod tests {
             let _ = anim.apply_to_nodes(&[], t);
             frames += 1;
         }
-        // 約 450 ms 內幾乎看不見（主機另有上限，到期一律銷毀）
-        assert!(frames <= 28, "退場花了 {frames} 個畫格");
+        // 離開比出現快：約 230 ms 內幾乎看不見（主機另有上限，到期一律銷毀）
+        assert!(frames <= 15, "退場花了 {frames} 個畫格");
         assert!(anim.opacity() <= 0.02);
     }
 
@@ -2006,6 +2403,262 @@ mod tests {
         assert!(peak_lift > 0.5, "the card visibly lifts: {peak_lift}");
         assert!(anim.lift() < 0.01, "and settles back");
         assert!(!animating, "then stops asking for frames");
+    }
+
+    /// 每 16 ms 推進一次直到停下；回傳經過的畫格數。
+    fn settle(anim: &mut WidgetAnimator, nodes: &[FlatUiNode], t: &mut Instant) -> u32 {
+        for frame in 1..200 {
+            *t += Duration::from_millis(16);
+            let _ = anim.advance(nodes, *t);
+            if !anim.is_animating() {
+                return frame;
+            }
+        }
+        unreachable!("動畫沒有停下來");
+    }
+
+    fn switch_node(on: bool) -> Vec<FlatUiNode> {
+        deskkit_common::UiNode::Button {
+            action_id: "wifi".to_string(),
+            label: String::new(),
+            icon: Some(if on { "switch_on" } else { "switch_off" }.to_string()),
+        }
+        .to_flat_nodes()
+    }
+
+    #[test]
+    fn a_switch_slides_over_in_about_a_fifth_of_a_second_then_rests() {
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.advance(&switch_node(false), t);
+        assert!(!anim.is_animating(), "第一次出現時直接在自己的位置");
+        assert_eq!(anim.button_states().len(), 0);
+
+        let mut at = 0.0;
+        let mut near = 0;
+        for frame in 1..40 {
+            t += Duration::from_millis(16);
+            let _ = anim.advance(&switch_node(true), t);
+            let Some(now) = anim.button_states().first().and_then(|b| b.toggle) else {
+                break;
+            };
+            assert!(now >= at && now < 1.0, "只往一個方向走：{at} → {now}");
+            assert!(anim.wants_vsync());
+            at = now;
+            if now < 0.98 {
+                near = frame;
+            }
+        }
+        assert!((10..=16).contains(&near), "{near} 個畫格才到位");
+        assert!(!anim.is_animating() && anim.button_states().is_empty());
+
+        // 卡片剛才看不到：直接就位
+        anim.settle_values();
+        let _ = anim.advance(&switch_node(false), t + Duration::from_millis(16));
+        assert!(!anim.is_animating());
+        // 開關不見了：不留下它的彈簧
+        let _ = anim.advance(&[], t + Duration::from_millis(32));
+        assert!(anim.switches.is_empty());
+    }
+
+    fn range_node(start: f32, end: f32, marker: Option<f32>) -> Vec<FlatUiNode> {
+        deskkit_common::UiNode::RangeBar {
+            start,
+            end,
+            marker,
+            start_color: SemanticColor::Accent,
+            end_color: SemanticColor::Warning,
+        }
+        .to_flat_nodes()
+    }
+
+    fn shown_range(anim: &mut WidgetAnimator, nodes: &[FlatUiNode], t: Instant) -> [f32; 3] {
+        let shown = anim.apply_to_nodes(nodes, t);
+        let FlatNodeKind::RangeBar {
+            start, end, marker, ..
+        } = shown[0].kind
+        else {
+            unreachable!("不是區間條");
+        };
+        [start, end, marker.unwrap_or(-1.0)]
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn range_bars_follow_the_same_spring_as_progress_bars() {
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let before = range_node(0.2, 0.5, Some(0.3));
+        assert_eq!(shown_range(&mut anim, &before, t), [0.2, 0.5, 0.3]);
+        assert!(!anim.is_animating());
+
+        let after = range_node(0.4, 0.9, Some(0.8));
+        t += Duration::from_millis(32);
+        let [start, end, marker] = shown_range(&mut anim, &after, t);
+        assert!(start > 0.2 && start < 0.4 && end > 0.5 && end < 0.9);
+        assert!(marker > 0.3 && marker < 0.8);
+        assert_eq!(anim.moving_nodes(), [0]);
+        assert!(anim.only_values_move() && !anim.wants_vsync());
+        assert!(settle(&mut anim, &after, &mut t) < 60);
+        assert_eq!(shown_range(&mut anim, &after, t), [0.4, 0.9, 0.8]);
+
+        // 每秒的小抖動、圓點消失、換成比例條：直接到位
+        for jump in [
+            range_node(0.41, 0.89, Some(0.81)),
+            range_node(0.41, 0.89, None),
+            range_node(0.7, 0.0, None),
+        ] {
+            t += Duration::from_millis(32);
+            let _ = anim.advance(&jump, t);
+            assert!(!anim.is_animating());
+        }
+        // 非有限值不會讓彈簧停不下來
+        t += Duration::from_millis(32);
+        let _ = anim.advance(&range_node(f32::NAN, f32::INFINITY, Some(f32::NAN)), t);
+        assert!(anim.ranges.values().all(|r| r.distance().is_finite()));
+        let _ = anim.advance(&[], t);
+        assert!(anim.ranges.is_empty());
+    }
+
+    #[test]
+    fn an_entering_range_opens_from_its_start_and_a_solid_bar_fills_from_zero() {
+        for (nodes, solid) in [
+            (range_node(0.3, 0.8, None), false),
+            (range_node(0.6, 0.0, None), true),
+        ] {
+            let mut anim = WidgetAnimator::new_with_entrance(true);
+            let t = Instant::now() + Duration::from_millis(16);
+            let [start, end, _] = shown_range(&mut anim, &nodes, t);
+            if solid {
+                assert!(start < 0.3 && end <= 0.0, "{start} {end}");
+            } else {
+                assert!((start - 0.3).abs() < 0.001 && end < 0.6, "{start} {end}");
+            }
+        }
+    }
+
+    fn slider_node(ratio: f32) -> Vec<FlatUiNode> {
+        deskkit_common::UiNode::Slider {
+            action_id: "volume".to_string(),
+            label: "音量".to_string(),
+            ratio,
+            color: SemanticColor::Accent,
+        }
+        .to_flat_nodes()
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_slider_glides_to_outside_changes_but_sticks_to_the_finger() {
+        let ratio = |anim: &mut WidgetAnimator, to: f32, t: Instant| {
+            let shown = anim.apply_to_nodes(&slider_node(to), t);
+            let FlatNodeKind::Slider { ratio, .. } = shown[0].kind else {
+                unreachable!("不是滑桿");
+            };
+            ratio
+        };
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        assert_eq!(ratio(&mut anim, 0.2, t), 0.2);
+        // 拖曳中：每一次取樣都立即到位
+        for to in [0.5, 0.9, 0.1] {
+            t += Duration::from_millis(16);
+            anim.hold_slider("volume");
+            assert_eq!(ratio(&mut anim, to, t), to);
+        }
+        assert!(!anim.is_animating());
+        // 放開一段時間後由別處改變：滑過去
+        t += SLIDER_HOLD + Duration::from_millis(400);
+        let mid = ratio(&mut anim, 0.8, t);
+        assert!(mid > 0.1 && mid < 0.8 && anim.is_animating());
+        settle(&mut anim, &slider_node(0.8), &mut t);
+    }
+
+    #[test]
+    fn only_a_big_change_the_user_made_steps_every_frame() {
+        let mut t = Instant::now();
+        for (user, to, brisk) in [(false, 0.9, false), (true, 0.9, true), (true, 0.3, false)] {
+            let mut anim = WidgetAnimator::new_with_entrance(false);
+            let _ = anim.advance(&[sample_ring(1, 0.2)], t);
+            if user {
+                anim.note_user_change();
+            }
+            t += Duration::from_millis(16);
+            let _ = anim.advance(&[sample_ring(1, to)], t);
+            assert!(anim.is_animating());
+            assert_eq!(anim.wants_vsync(), brisk, "{user} {to}");
+            assert_eq!(anim.next_step().is_none(), brisk);
+            assert_eq!(anim.step_due(t + Duration::from_millis(16)), brisk);
+            assert!(anim.only_values_move(), "仍然只重畫圓環");
+            // 剩下的一小段回到平常的步進
+            for _ in 0..12 {
+                t += Duration::from_millis(16);
+                let _ = anim.advance(&[sample_ring(1, to)], t);
+            }
+            assert!(!anim.wants_vsync());
+        }
+    }
+
+    #[test]
+    fn a_content_fade_runs_once_and_ends_with_nothing_left() {
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.advance(&[sample_ring(1, 0.1)], t);
+        anim.start_content_fade();
+        let mut left = 1.0;
+        let mut frames = 0;
+        while anim.is_animating() {
+            t += Duration::from_millis(16);
+            // 新的樣子直接是新的數值
+            assert!(!anim.advance(&[sample_ring(1, 0.9)], t));
+            assert!(anim.content_fade() < left, "每一格都看得到進展");
+            left = anim.content_fade();
+            frames += 1;
+            assert!(frames < 20);
+        }
+        assert!((9..=13).contains(&frames), "{frames} 個畫格");
+        assert!(anim.content_fade() <= 0.0 && anim.next_step().is_none());
+    }
+
+    #[test]
+    fn ringing_lifts_a_few_more_times_then_gives_up() {
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        anim.start_ringing();
+        settle(&mut anim, &[], &mut t);
+        let mut pulses = 0;
+        while let Some(due) = anim.next_step() {
+            assert!(!anim.step_due(t), "中間不醒來");
+            t = due;
+            assert!(anim.step_due(t));
+            let _ = anim.advance(&[], t);
+            assert!(anim.is_animating());
+            settle(&mut anim, &[], &mut t);
+            pulses += 1;
+            assert!(pulses < 20);
+        }
+        assert_eq!(pulses, RING_REPEATS);
+
+        // 停止、點卡片、剛才看不到、錯過時間：都不再浮起
+        for how in 0..4 {
+            let mut anim = WidgetAnimator::new_with_entrance(false);
+            let mut t = Instant::now();
+            anim.start_ringing();
+            settle(&mut anim, &[], &mut t);
+            match how {
+                0 => anim.stop_ringing(),
+                1 => {
+                    let _ = anim.set_pressed_action(Some("stop"));
+                    let _ = anim.set_pressed_action(None);
+                    settle(&mut anim, &[], &mut t);
+                }
+                2 => anim.settle_values(),
+                _ => {
+                    let _ = anim.advance(&[], t + Duration::from_secs(30));
+                }
+            }
+            assert!(!anim.is_animating() && anim.next_step().is_none(), "{how}");
+        }
     }
 
     fn refresh_node(style: &str) -> Vec<FlatUiNode> {

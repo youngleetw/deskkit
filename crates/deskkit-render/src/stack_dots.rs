@@ -151,7 +151,7 @@ fn offset_at(index: f32, position: f32) -> f32 {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn layout(width_dip: f32, height_dip: f32, total: usize, position: f32) -> DotLayout {
     layout_on(width_dip, height_dip, total, position, DotSide::Right)
 }
@@ -232,7 +232,7 @@ pub(crate) fn layout_on(
 /// 只算襯底矩形（左, 上, 右, 下），不產生圓點清單（每幀更新點擊區用，不配置記憶體）。
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
-#[allow(dead_code)] // 僅測試使用： production 點陣渲染走 platter_on
+#[cfg(test)]
 pub(crate) fn platter(
     width_dip: f32,
     height_dip: f32,
@@ -271,7 +271,7 @@ pub fn platter_on(
 
 /// 卡片座標 `(x, y)` 是否點在頁碼上；是的話回傳最接近的成員索引。
 #[must_use]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn member_at(
     width_dip: f32,
     height_dip: f32,

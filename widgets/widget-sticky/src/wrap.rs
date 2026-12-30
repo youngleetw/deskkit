@@ -41,15 +41,23 @@ const fn opening(c: char) -> bool {
     matches!(c, '（' | '「' | '『' | '【' | '〈' | '《' | '(' | '[')
 }
 
-/// 拆成至多 `max` 行；放不下時最後一行以「…」結尾。
-pub fn lines(text: &str, size: f32, width_dip: f32, max: usize) -> Vec<String> {
+/// 去掉空白後的總寬度 (em)：任何排法至少要這麼寬，放不進的字級不必真的拆行。
+pub fn ink_ems(text: &str) -> f32 {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(em_width)
+        .sum()
+}
+
+/// 拆成至多 `max` 行；放不下時最後一行以「…」結尾，並回傳 `false`。
+pub fn lines(text: &str, size: f32, width_dip: f32, max: usize) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::new();
     let mut rest = text.trim();
     while !rest.is_empty() {
         let end = line_end(rest, size, width_dip);
         if out.len() + 1 == max && end < rest.len() {
             out.push(shorten(rest, size, width_dip));
-            return out;
+            return (out, false);
         }
         let line = rest[..end].trim_end();
         if !line.is_empty() || !out.is_empty() {
@@ -57,10 +65,10 @@ pub fn lines(text: &str, size: f32, width_dip: f32, max: usize) -> Vec<String> {
         }
         rest = rest[end..].trim_start_matches([' ', '\n', '\u{3000}']);
         if out.len() >= max {
-            break;
+            return (out, rest.is_empty());
         }
     }
-    out
+    (out, true)
 }
 
 /// 第一行到哪裡（位元組位置）。

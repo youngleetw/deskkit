@@ -7,6 +7,7 @@
 
 pub mod config_memory;
 mod data_wait;
+mod empty_state;
 #[cfg(not(feature = "wasm-component"))]
 pub mod notify_stub;
 pub mod refresh;
@@ -49,6 +50,7 @@ pub use deskkit_common::{
     ai_providers, cities, host_options, launcher, media_timeline, poster_tile, sky, tile_icon,
     time_text, todo_wire,
 };
+pub use empty_state::empty_state;
 pub use refresh::Refresh;
 
 /// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。

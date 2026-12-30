@@ -11,11 +11,13 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, ID2D1Bitmap1,
-    ID2D1DeviceContext,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_PRIMITIVE_BLEND_ADD,
+    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, ID2D1Bitmap1, ID2D1DeviceContext,
 };
+use windows_numerics::Matrix3x2;
 
 use super::album;
 use super::motion::{self, Still};
@@ -32,11 +34,15 @@ use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket, StackIndicator, TileImages};
 
 /// 改變的範圍超過卡片的這個比例時整張重畫：省下的不多，少一條路徑。
-const MOST_OF_CARD: f32 = 0.6;
+const MOST_OF_CARD: f32 = 0.8;
 /// 反鋸齒與線寬最多超出計算範圍多少（DIP）。
 pub(super) const PAD: f32 = 3.0;
 /// 模糊的陰影最遠到標準差的幾倍。
 const BLUR_REACH: f32 = 3.0;
+/// 多分一塊的固定成本相當於這麼大的面積（DIP²）：合起來多畫的不到這麼多就合併。
+const SPLIT_COST: f32 = 9000.0;
+/// 一次最多分幾塊。
+const MAX_REGIONS: usize = 4;
 /// 動畫中圓環與長條的末端移動不到這麼多像素時，看不出差別。
 const VISIBLE_STEP_PX: f32 = 0.5;
 /// 拖移中的透明卡片只有顏色隨桌布微調時，最多隔這麼久重畫一次；換字色一律立刻重畫。
@@ -310,13 +316,15 @@ pub(super) struct Painted {
 /// 與上一次相比要畫多少。
 enum Change {
     Nothing,
-    /// 卡片座標（DIP）
-    Area(D2D_RECT_F),
+    /// 各個不同的範圍，卡片座標（DIP）；至少一個
+    Areas(Vec<D2D_RECT_F>),
     Whole,
 }
 
 /// 顏色差不到半階（8 位元），或邊緣移動造成的差別不到半階。
 const UNSEEN: f32 = 0.5 / 255.0;
+/// 開關的圓鈕走完全程的像素數（以最高的顯示比例估計）。
+const SWITCH_TRAVEL: f32 = 48.0;
 
 /// 還在往終點走，而且這一步乘上 `weight` 之後看不出來。
 #[allow(clippy::float_cmp)]
@@ -331,9 +339,14 @@ impl Painted {
             let same = ButtonVisualState {
                 hover: a.hover,
                 press: a.press,
+                toggle: a.toggle,
                 ..b.clone()
             };
-            *a == same && creeps(a.hover, b.hover, 1.0) && creeps(a.press, b.press, 1.0)
+            let slides = match (a.toggle, b.toggle) {
+                (Some(from), Some(to)) => creeps(from, to, SWITCH_TRAVEL),
+                (from, to) => from == to,
+            };
+            *a == same && slides && creeps(a.hover, b.hover, 1.0) && creeps(a.press, b.press, 1.0)
         };
         let still_there = Frame {
             scene: self.frame.scene.clone(),
@@ -377,7 +390,7 @@ impl Painted {
         ruler: &Ruler<'_>,
     ) -> Option<D2D_RECT_F> {
         match self.change(frame, primitives, look, ruler) {
-            Change::Area(area) => Some(area),
+            Change::Areas(areas) => areas.into_iter().reduce(motion::union),
             _ => None,
         }
     }
@@ -407,8 +420,10 @@ impl Painted {
                 && self.frame.same_extras(frame, b)
         };
         let (before, after) = (self.primitives.len(), primitives.len());
-        let mut area = self.rough;
-        let mut add = |rect: D2D_RECT_F| area = Some(area.map_or(rect, |a| motion::union(a, rect)));
+        let mut areas: Vec<D2D_RECT_F> = self.rough.into_iter().collect();
+        // 內容與文字陰影都裁在卡片裡，外面的不必重畫也不算面積
+        let card = frame.card_area();
+        let mut add = |rect: D2D_RECT_F| areas.extend(overlap(&rect, &card));
         if before == after {
             let pairs = self.primitives.iter().zip(primitives).enumerate();
             for (at, (old, new)) in pairs.filter(|(at, _)| !same(*at, *at)) {
@@ -446,16 +461,16 @@ impl Painted {
             }
         }
         if self.frame.indicator != frame.indicator {
-            for f in [&self.frame, frame] {
-                if let Some(rect) = f.indicator_extent() {
-                    add(rect);
-                }
-            }
+            // 頁碼在卡片外側
+            let pages = [&self.frame, frame].map(Frame::indicator_extent);
+            areas.extend(pages.into_iter().flatten());
         }
-        match area {
-            None => Change::Nothing,
-            Some(_) if !frame.scene.calm() || frame.has_photos => Change::Whole,
-            Some(area) => Change::Area(area),
+        if areas.is_empty() {
+            Change::Nothing
+        } else if !frame.scene.calm() || frame.has_photos {
+            Change::Whole
+        } else {
+            Change::Areas(areas)
         }
     }
 
@@ -632,6 +647,16 @@ pub(super) fn grow(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
     }
 }
 
+/// 共同的部分；沒有交集時為 `None`。
+fn overlap(a: &D2D_RECT_F, b: &D2D_RECT_F) -> Option<D2D_RECT_F> {
+    meets(a, b).then(|| D2D_RECT_F {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    })
+}
+
 pub(super) fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
@@ -654,6 +679,32 @@ pub(super) fn identical(a: &DrawPrimitive, b: &DrawPrimitive) -> bool {
 /// 只有長條或圓環的比例不同，而且末端移動不到 [`VISIBLE_STEP_PX`]。
 fn nearly(a: &DrawPrimitive, b: &DrawPrimitive, scale: f32) -> bool {
     let mut moved = b.clone();
+    if let (
+        PrimitiveKind::RangeBar {
+            start: s0,
+            end: e0,
+            marker: m0,
+            ..
+        },
+        PrimitiveKind::RangeBar {
+            start, end, marker, ..
+        },
+    ) = (&a.kind, &mut moved.kind)
+    {
+        let steps = [
+            (*s0, *start),
+            (*e0, *end),
+            (m0.unwrap_or(0.0), marker.unwrap_or(0.0)),
+        ];
+        (*start, *end, *marker) = (*s0, *e0, *m0);
+        let unseen = |(from, to): (f32, f32)| {
+            from.to_bits() == to.to_bits()
+                || (0.01..0.99).contains(&from)
+                    && (0.01..0.99).contains(&to)
+                    && (from - to).abs() * a.width * scale < VISIBLE_STEP_PX
+        };
+        return steps.into_iter().all(unseen) && *a == moved;
+    }
     let (from, to, length) = match (&a.kind, &mut moved.kind) {
         (
             PrimitiveKind::RingGauge { ratio: from, .. },
@@ -853,6 +904,9 @@ pub(super) struct CardFrames {
     /// 拖移毛玻璃卡片時才有：畫在透明底上的內容，每一格貼到新的桌布上
     carried: Option<ID2D1Bitmap1>,
     painted: Option<Painted>,
+    /// 交叉淡化中舊畫面還剩多少，與那張舊畫面
+    fade: f32,
+    old: Option<ID2D1Bitmap1>,
     /// 拖移或滑移中
     roaming: bool,
     /// 顏色還沒跟上目前的位置
@@ -868,6 +922,115 @@ impl CardFrames {
         self.under = None;
         self.carried = None;
         self.painted = None;
+        self.old = None;
+    }
+
+    pub(super) fn drop_old(&mut self) {
+        self.old = None;
+    }
+
+    pub(super) const fn fade_from(&mut self, left: f32) {
+        self.fade = left;
+    }
+
+    /// 交叉淡化的一格：每個像素都是新舊兩張依比例相加，沒有改變的部分因此維持原樣。
+    /// 沒有舊的畫面可用時為 `None`（照平常的方式畫）。
+    #[allow(clippy::too_many_arguments)]
+    fn dissolve(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        resources: &mut PaintResourceCache,
+        packet: &RenderPacket,
+        primitives: &[DrawPrimitive],
+        wallpaper: Option<&WallpaperBlurCache>,
+        surface: (u32, u32),
+        present: &mut Present<'_>,
+    ) -> Result<Option<Drawn>, RenderError> {
+        if self.old.is_none() {
+            let Some(shown) = self.painted.take() else {
+                return Ok(None);
+            };
+            let bitmap = motion::target(gpu, packet)?;
+            motion::draw_on(gpu, packet, &bitmap, &mut |ctx| {
+                // SAFETY: `draw_on` 在有效的繪製區間內呼叫，裝置相同。
+                unsafe {
+                    draw_part(
+                        ctx,
+                        gpu,
+                        resources,
+                        packet,
+                        &shown.primitives,
+                        wallpaper,
+                        &shown.look,
+                        Part::All,
+                    )
+                }
+            })?;
+            self.forget();
+            self.old = Some(bitmap);
+        }
+        let Some(old) = &self.old else {
+            return Ok(None);
+        };
+        let left = self.fade.clamp(0.0, 1.0);
+        let scale = packet.dpi_scale.max(0.5);
+        #[allow(clippy::cast_precision_loss)]
+        let all = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: surface.0 as f32 / scale,
+            bottom: surface.1 as f32 / scale,
+        };
+        let look = frame_look(resources, packet, primitives, wallpaper);
+        present(None, &mut |ctx| {
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: all,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0 - left,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            // SAFETY: `present` 在有效的繪製區間內呼叫，裝置相同；裁切、圖層與混合模式成對還原，
+            // `draw_part` 會還原變換。
+            unsafe {
+                ctx.PushAxisAlignedClip(&raw const all, D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.Clear(Some(&D2D1_COLOR_F::default()));
+                ctx.PushLayer(&raw const layer, None);
+                std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+                std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+                let drawn = draw_part(
+                    ctx,
+                    gpu,
+                    resources,
+                    packet,
+                    primitives,
+                    wallpaper,
+                    &look,
+                    Part::All,
+                );
+                ctx.PopLayer();
+                ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+                ctx.DrawBitmap(
+                    old,
+                    None,
+                    left,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                );
+                ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+                ctx.PopAxisAlignedClip();
+                drawn
+            }
+        })?;
+        Ok(Some(Drawn::Whole))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn keeps_old_look(&self) -> bool {
+        self.old.is_some()
     }
 
     pub(super) const fn roam(&mut self, roaming: bool) {
@@ -958,6 +1121,17 @@ impl CardFrames {
         surface: (u32, u32),
         present: &mut Present<'_>,
     ) -> Result<Drawn, RenderError> {
+        if self.fade > 0.0 {
+            let shown = self.dissolve(
+                gpu, resources, packet, primitives, wallpaper, surface, present,
+            )?;
+            if let Some(drawn) = shown {
+                return Ok(drawn);
+            }
+        } else if self.old.is_some() {
+            // 淡化結束：放掉舊的畫面，整張準確地畫一次
+            self.forget();
+        }
         let frame = Frame::new(resources, packet, wallpaper);
         let creeping = |p: &Painted| p.frame != frame && p.hardly_moved(&frame, primitives);
         if self.painted.as_ref().is_some_and(creeping) {
@@ -1128,7 +1302,7 @@ impl CardFrames {
                 };
                 b.change(&frame, primitives, &look, &ruler)
             });
-        let mut region = None;
+        let mut parts = Vec::new();
         match change {
             Change::Nothing => {
                 // 完全透明的卡片移動後長得一樣：只更新位置
@@ -1136,10 +1310,7 @@ impl CardFrames {
                 self.behind = false;
                 return Ok(Drawn::Nothing);
             }
-            Change::Area(area) => {
-                region = to_pixels(area, packet, surface)
-                    .filter(|(rect, _)| !most_of_card(rect, packet));
-            }
+            Change::Areas(areas) => parts = regions(&areas, packet, surface),
             Change::Whole => {
                 if let Some(before) = before.filter(|b| {
                     self.roaming
@@ -1154,44 +1325,13 @@ impl CardFrames {
             }
         }
 
-        // 陰影會散開：附近的文字也要在場，範圍內的像素才與整張重畫相同
-        let outset = packet.outset_dip.max(0.0);
-        let inside = region.map(|(_, area)| D2D_RECT_F {
-            left: area.left - outset,
-            top: area.top - outset,
-            right: area.right - outset,
-            bottom: area.bottom - outset,
-        });
-        let flags: Option<Vec<bool>> = inside.map(|area| {
-            let ruler = Ruler {
-                gpu,
-                resources: &*resources,
-                packet,
-            };
-            let touches = |(at, p)| {
-                meets(&look.most(p, at), &area) && meets(&look.extent(&ruler, p, at), &area)
-            };
-            primitives.iter().enumerate().map(touches).collect()
-        });
-        present(region.map(|(rect, _)| rect), &mut |ctx| {
-            let part = match (flags.as_deref(), inside) {
-                (Some(flags), Some(area)) => Part::Only(flags, area),
-                _ => Part::All,
-            };
-            // SAFETY: `present` 在有效的繪製區間內呼叫；裁切成對還原，`draw_part` 會還原變換。
-            unsafe {
-                if let Some((_, area)) = &region {
-                    ctx.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
-                }
-                let drawn = draw_part(
-                    ctx, gpu, resources, packet, primitives, wallpaper, &look, part,
-                );
-                if region.is_some() {
-                    ctx.PopAxisAlignedClip();
-                }
-                drawn
-            }
-        })?;
+        let whole = [None];
+        let split: Vec<_> = parts.iter().copied().map(Some).collect();
+        for region in if split.is_empty() { &whole[..] } else { &split } {
+            paint_region(
+                gpu, resources, packet, primitives, wallpaper, &look, *region, present,
+            )?;
+        }
         self.painted = Some(Painted {
             frame,
             primitives: primitives.to_vec(),
@@ -1201,8 +1341,111 @@ impl CardFrames {
             at: Instant::now(),
         });
         self.behind = false;
-        Ok(region.map_or(Drawn::Whole, |(rect, _)| Drawn::Part(rect)))
+        let all = parts.iter().map(|(rect, _)| *rect).reduce(around);
+        Ok(all.map_or(Drawn::Whole, Drawn::Part))
     }
+}
+
+/// 兩塊像素合起來的範圍。
+fn around(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// 把改變的範圍整理成分開重畫的幾塊；整張重畫比較省時為空的。
+fn regions(
+    areas: &[D2D_RECT_F],
+    packet: &RenderPacket,
+    surface: (u32, u32),
+) -> Vec<(RECT, D2D_RECT_F)> {
+    let size = |r: &D2D_RECT_F| (r.right - r.left) * (r.bottom - r.top);
+    // 合併後多畫的面積；重疊的部分本來要畫兩次
+    let extra = |a: &D2D_RECT_F, b: &D2D_RECT_F| size(&motion::union(*a, *b)) - size(a) - size(b);
+    let mut kept: Vec<D2D_RECT_F> = Vec::new();
+    for area in areas {
+        let mut area = *area;
+        while let Some(at) = kept.iter().position(|k| extra(k, &area) <= SPLIT_COST) {
+            area = motion::union(kept.swap_remove(at), area);
+        }
+        kept.push(area);
+    }
+    while kept.len() > MAX_REGIONS {
+        let pairs = (0..kept.len()).flat_map(|b| (0..b).map(move |a| (a, b)));
+        let near = pairs.min_by(|&(a, b), &(c, d)| {
+            extra(&kept[a], &kept[b]).total_cmp(&extra(&kept[c], &kept[d]))
+        });
+        let Some((a, b)) = near else { break };
+        let last = kept.swap_remove(b);
+        kept[a] = motion::union(kept[a], last);
+    }
+    let parts: Vec<_> = kept
+        .into_iter()
+        .filter_map(|area| to_pixels(area, packet, surface))
+        .collect();
+    if parts
+        .iter()
+        .map(|(rect, _)| share(rect, packet))
+        .sum::<f32>()
+        > MOST_OF_CARD
+    {
+        return Vec::new();
+    }
+    parts
+}
+
+/// 重畫一塊（`None` 為整張）；其他參數與 [`CardFrames::draw`] 相同。
+#[allow(clippy::too_many_arguments)]
+fn paint_region(
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    packet: &RenderPacket,
+    primitives: &[DrawPrimitive],
+    wallpaper: Option<&WallpaperBlurCache>,
+    look: &FrameLook,
+    region: Option<(RECT, D2D_RECT_F)>,
+    present: &mut Present<'_>,
+) -> Result<(), RenderError> {
+    // 陰影會散開：附近的文字也要在場，範圍內的像素才與整張重畫相同
+    let outset = packet.outset_dip.max(0.0);
+    let inside = region.map(|(_, area)| D2D_RECT_F {
+        left: area.left - outset,
+        top: area.top - outset,
+        right: area.right - outset,
+        bottom: area.bottom - outset,
+    });
+    let flags: Option<Vec<bool>> = inside.map(|area| {
+        let ruler = Ruler {
+            gpu,
+            resources: &*resources,
+            packet,
+        };
+        let touches =
+            |(at, p)| meets(&look.most(p, at), &area) && meets(&look.extent(&ruler, p, at), &area);
+        primitives.iter().enumerate().map(touches).collect()
+    });
+    present(region.map(|(rect, _)| rect), &mut |ctx| {
+        let part = match (flags.as_deref(), inside) {
+            (Some(flags), Some(area)) => Part::Only(flags, area),
+            _ => Part::All,
+        };
+        // SAFETY: `present` 在有效的繪製區間內呼叫；裁切成對還原，`draw_part` 會還原變換。
+        unsafe {
+            if let Some((_, area)) = &region {
+                ctx.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            let drawn = draw_part(
+                ctx, gpu, resources, packet, primitives, wallpaper, look, part,
+            );
+            if region.is_some() {
+                ctx.PopAxisAlignedClip();
+            }
+            drawn
+        }
+    })
 }
 
 /// 卡片底下要畫沒有模糊的桌布。
@@ -1245,12 +1488,17 @@ fn content_of(
     Ok(bitmap)
 }
 
-#[allow(clippy::cast_precision_loss)]
 pub(super) fn most_of_card(rect: &RECT, packet: &RenderPacket) -> bool {
+    share(rect, packet) > MOST_OF_CARD
+}
+
+/// 這塊像素佔卡片面積的比例。
+#[allow(clippy::cast_precision_loss)]
+fn share(rect: &RECT, packet: &RenderPacket) -> f32 {
     let scale = packet.dpi_scale.max(0.5);
     let card = packet.width_dip * packet.height_dip * scale * scale;
     let area = (rect.right - rect.left) as f32 * (rect.bottom - rect.top) as f32;
-    area > card * MOST_OF_CARD
+    area / card.max(1.0)
 }
 
 #[cfg(test)]
@@ -1483,6 +1731,7 @@ mod tests {
                         press: 0.0,
                         spin: None,
                         check: 0.0,
+                        toggle: None,
                     });
                 } else {
                     packet.opacity = at;
@@ -1522,6 +1771,161 @@ mod tests {
         assert_ne!(draw(0.5055, &[]), Drawn::Nothing, "停下來一定準確");
     }
 
+    /// 交叉淡化：沒有改變的地方始終不變，改變的地方介於兩者之間；結束後與整張重畫相同，位圖也放掉。
+    #[test]
+    fn a_dissolve_only_changes_what_differs_and_leaves_nothing_behind() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for (scale, glass) in [(1.0, 80), (1.5, 0)] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let (mut shown, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+            let packets = [("7%", 0.2), ("62%", 0.8)]
+                .map(|(value, ratio)| packet(scale, glass, &card(value, "共 32 GB", ratio)));
+            let mut still = |at: usize| {
+                whole.forget();
+                whole
+                    .draw_frame(&gpu, &mut resources, &packets[at], None, &[])
+                    .expect("whole");
+                whole.pixels().expect("pixels")
+            };
+            let [old, new] = [still(0), still(1)];
+            assert!(differs(&old, &new) > 60);
+
+            shown
+                .draw_frame(&gpu, &mut resources, &packets[0], None, &[])
+                .expect("old");
+            for left in [0.8, 0.5, 0.1] {
+                shown.set_content_fade(left);
+                let drawn = shown
+                    .draw_frame(&gpu, &mut resources, &packets[1], None, &[])
+                    .expect("fade");
+                assert_eq!(drawn, Drawn::Whole);
+                assert!(shown.keeps_old_look());
+                let mixed = shown.pixels().expect("pixels").bgra_pixels;
+                let pairs = old.bgra_pixels.iter().zip(&new.bgra_pixels);
+                for ((a, b), got) in pairs.zip(&mixed) {
+                    let want = f32::from(*a) * left + f32::from(*b) * (1.0 - left);
+                    assert!(
+                        (want - f32::from(*got)).abs() <= 3.0,
+                        "{a} {b} {left} {got}"
+                    );
+                }
+            }
+            shown.set_content_fade(0.0);
+            shown
+                .draw_frame(&gpu, &mut resources, &packets[1], None, &[])
+                .expect("end");
+            assert!(!shown.keeps_old_look());
+            assert_eq!(differs(&shown.pixels().expect("pixels"), &new), 0);
+            let again = shown
+                .draw_frame(&gpu, &mut resources, &packets[1], None, &[])
+                .expect("rest");
+            assert_eq!(again, Drawn::Nothing, "結束後不再重畫");
+        }
+    }
+
+    /// 區間條移動中只重畫自己的範圍，與整張重畫相同；看不出移動的那一格不畫。
+    #[test]
+    fn a_moving_range_bar_repaints_only_itself() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        for glass in [80, 0] {
+            let mut resources = PaintResourceCache::new(&gpu);
+            let (mut shown, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+            let mut last = Drawn::Nothing;
+            for (start, end, marker, moving) in [
+                (0.2, 0.5, 0.3, &[][..]),
+                (0.25, 0.6, 0.4, &[2]),
+                (0.2501, 0.6001, 0.4, &[2]),
+                (0.4, 0.9, 0.8, &[]),
+            ] {
+                let tree = UiNode::VStack {
+                    gap: 6.0,
+                    padding: 14.0,
+                    children: vec![
+                        UiNode::text("週一", 13.0, false),
+                        UiNode::RangeBar {
+                            start,
+                            end,
+                            marker: Some(marker),
+                            start_color: SemanticColor::Accent,
+                            end_color: SemanticColor::Warning,
+                        },
+                        UiNode::text("晴時多雲", 13.0, false),
+                    ],
+                };
+                let packet = packet(1.0, glass, &tree);
+                last = shown
+                    .draw_frame(&gpu, &mut resources, &packet, None, moving)
+                    .expect("draw");
+                if last == Drawn::Nothing {
+                    assert!((start - 0.2501).abs() < 0.0001);
+                    continue;
+                }
+                assert!(matches!(last, Drawn::Part(_)) || (start - 0.2).abs() < 0.0001);
+                whole.forget();
+                whole
+                    .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                    .expect("whole");
+                let (a, b) = (shown.pixels().expect("a"), whole.pixels().expect("b"));
+                assert!(differs(&a, &b) <= 1, "{glass} {start}");
+            }
+            assert!(matches!(last, Drawn::Part(_)));
+        }
+    }
+
+    /// 滑動中的開關只重畫自己的範圍，每一格與整張重畫相同；起訖兩格就是關與開。
+    #[test]
+    fn a_sliding_switch_repaints_only_itself() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut resources = PaintResourceCache::new(&gpu);
+        let (mut shown, mut whole) = (BenchSurface::scribbling(), BenchSurface::default());
+        let tree = |on: bool| UiNode::HStack {
+            gap: 8.0,
+            padding: 14.0,
+            children: vec![
+                UiNode::text("無線網路", 13.0, false),
+                UiNode::Button {
+                    action_id: "wifi".to_string(),
+                    label: String::new(),
+                    icon: Some(if on { "switch_on" } else { "switch_off" }.to_string()),
+                },
+            ],
+        };
+        let mut frames = Vec::new();
+        for (on, toggle, press) in [
+            (false, None, 0.0),
+            (true, Some(0.1), 1.0),
+            (true, Some(0.6), 0.4),
+            (true, None, 0.0),
+        ] {
+            let mut packet = packet(1.5, 80, &tree(on));
+            packet.button_states.push(ButtonVisualState {
+                action_id: "wifi".to_string(),
+                hover: 0.0,
+                press,
+                spin: None,
+                check: 0.0,
+                toggle,
+            });
+            let drawn = shown
+                .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                .expect("draw");
+            whole.forget();
+            whole
+                .draw_frame(&gpu, &mut resources, &packet, None, &[])
+                .expect("whole");
+            let pixels = shown.pixels().expect("a");
+            assert!(differs(&pixels, &whole.pixels().expect("b")) <= 1);
+            assert!(
+                frames.is_empty() || matches!(drawn, Drawn::Part(_)),
+                "{drawn:?}"
+            );
+            frames.push(pixels);
+        }
+        for pair in frames.windows(2) {
+            assert!(differs(&pair[0], &pair[1]) > 10, "每一格都不同");
+        }
+    }
+
     /// 每一種原語（含最小與較大的範圍）實際畫到的像素都在量到的範圍之內，量到的範圍也不超出 [`extent`]。
     #[test]
     fn every_primitive_paints_inside_its_extent() {
@@ -1545,6 +1949,7 @@ mod tests {
                             press: 1.0,
                             spin: Some(0.1),
                             check: 1.0,
+                            toggle: None,
                         });
                     }
                     let mut paint = |primitives: &[DrawPrimitive]| {

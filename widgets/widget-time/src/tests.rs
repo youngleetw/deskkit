@@ -393,8 +393,10 @@ fn unlinked_calendar_keeps_the_real_month_and_asks_to_sign_in_once() {
         for size in ALL_SIZES {
             let all = texts(&w, size);
             let label = format!("{style} {size:?}: {all:?}");
-            // 較矮的整月月曆與農曆卡沒有行程區
-            let has_events = style == "apple_split" || size.dip_dimensions().1 > 200.0;
+            // 較矮的整月月曆與農曆小卡沒有行程區
+            let has_events = style == "apple_split"
+                || size.dip_dimensions().1 > 200.0
+                || (style == "lunar_focus" && size == WidgetSize::Medium4x2);
             let asked = if size == WidgetSize::Narrow1x2 {
                 // 直條分成兩行
                 all.join("").matches(shown).count()
@@ -446,16 +448,50 @@ fn medium_shows_near_events_or_the_month() {
     assert!(has(&far, "[today] 9") && !has(&far, "冬至"));
 }
 
+/// 農曆焦點 4×2：右欄先放行程，剩下的位置才放節日與節氣。
+#[test]
+fn medium_lunar_focus_lists_events_then_occasions() {
+    let style = "calendar_display_style = lunar_focus";
+    let medium = texts(&with_events(style), WidgetSize::Medium4x2);
+    for expected in ["[moon] 冬月初一", "設計評審", "繳信用卡費", "牙醫回診"] {
+        assert!(has(&medium, expected), "{expected}: {medium:?}");
+    }
+    assert!(!has(&medium, "行憲紀念日"), "{medium:?}");
+    let empty = texts(
+        &widget(&format!("{style}\nshow_events = false")),
+        WidgetSize::Medium4x2,
+    );
+    assert!(
+        has(&empty, "行憲紀念日") && has(&empty, "冬至"),
+        "{empty:?}"
+    );
+}
+
 #[test]
 fn large_sizes_list_upcoming_events_and_mark_days() {
     let w = with_events("");
     let large = texts(&w, WidgetSize::Large4x4);
     assert!(has(&large, "設計評審") && has(&large, "繳信用卡費"));
     assert!(has(&large, "牙醫回診"));
-    // 小月曆以強調色標出有行程的日子
+    // 小月曆也在有行程的日子下面加圓點，數字維持原色
+    let grid = with_events("calendar_display_style = month_grid");
+    for size in [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Tall2x4,
+    ] {
+        assert!(
+            flat(&grid, size).iter().any(|n| matches!(
+                &n.kind,
+                FlatNodeKind::Text { content, color: SemanticColor::Primary, .. }
+                    if content.starts_with("[dot]")
+            )),
+            "{size:?}"
+        );
+    }
     for (day, color) in [
-        ("[center] 10", SemanticColor::Accent),
-        ("[center] 22", SemanticColor::Accent),
+        ("[dot] 10", SemanticColor::Primary),
+        ("[dot] 22", SemanticColor::Primary),
         ("[today] 9", SemanticColor::Danger),
         ("[center] 11", SemanticColor::Primary),
     ] {

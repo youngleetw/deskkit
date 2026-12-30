@@ -51,7 +51,7 @@ fn the_card_advances_one_second_every_second_between_samples() {
         assert!(w.on_wakeup(next));
         now = next;
         let elapsed = 98 + second;
-        for wanted in [elapsed, 243 - elapsed, 243] {
+        for wanted in [elapsed, 243] {
             let wanted = NowPlayingMode::format_mm_ss(wanted);
             assert!(says(&w, size, &wanted), "{second} {wanted}");
         }
@@ -249,7 +249,7 @@ fn dragging_follows_the_pointer_and_seeks_once_on_release() {
         AT + 3_000
     ));
     assert!(!w.on_wakeup(AT + 4_000));
-    assert!(has(&w, size, "02:02") && says(&w, size, "剩餘 02:01"));
+    assert!(has(&w, size, "02:02"));
     assert_eq!(w.next_tick(AT + 4_000), AT + 4_000 + IDLE_WAKE_MS);
     assert!(drag(&mut w, "pos:0.7500:0.5000"));
     assert!(!drag(&mut w, "pos:0.7500:0.6000"), "同一秒不重繪");

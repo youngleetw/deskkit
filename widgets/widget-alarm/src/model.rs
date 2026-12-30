@@ -649,9 +649,9 @@ impl Book {
         }
     }
 
-    /// 本週每一天會響幾個（只響一次的算在它會響的那天）。
+    /// 本週每一天會響幾個、最早的是幾點幾分（只響一次的算在它會響的那天）。
     #[must_use]
-    pub fn week_counts(&self, now: u64, zone: Zone) -> [usize; 7] {
+    pub fn week_rings(&self, now: u64, zone: Zone) -> [(usize, Option<(u8, u8)>); 7] {
         let today = zone.local(now);
         let monday = today.epoch_day - i64::from(today.weekday);
         std::array::from_fn(|i| {
@@ -664,7 +664,11 @@ impl Book {
                     .map(|at| zone.local(at).epoch_day - monday);
                 day.and_then(|d| usize::try_from(d).ok()) == Some(i)
             };
-            self.alarms.iter().filter(|a| a.on).filter(on_day).count()
+            let rings = self.alarms.iter().filter(|a| a.on).filter(on_day);
+            rings.fold((0, None), |(count, first), a| {
+                let at = (a.hour, a.minute);
+                (count + 1, Some(first.map_or(at, |first| at.min(first))))
+            })
         })
     }
 

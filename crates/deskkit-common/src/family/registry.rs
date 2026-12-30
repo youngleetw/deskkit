@@ -65,7 +65,7 @@ pub const FAMILIES: &[WidgetFamily] = &[
     WidgetFamily {
         id: "controls",
         name: "快速控制",
-        category_id: "system",
+        category_id: "tools",
         package_id: "com.deskkit.controls",
         aliases: &["控制中心", "開關"],
         official: true,
@@ -89,7 +89,7 @@ pub const FAMILIES: &[WidgetFamily] = &[
     WidgetFamily {
         id: "home",
         name: "家庭",
-        category_id: "power",
+        category_id: "tools",
         package_id: "com.deskkit.home",
         aliases: &["智慧家庭", "家電"],
         official: true,
@@ -121,7 +121,7 @@ pub const FAMILIES: &[WidgetFamily] = &[
     WidgetFamily {
         id: "timer",
         name: "計時",
-        category_id: "focus",
+        category_id: "time",
         package_id: "com.deskkit.timer",
         aliases: &["計時器"],
         official: true,
@@ -153,7 +153,7 @@ pub const FAMILIES: &[WidgetFamily] = &[
     WidgetFamily {
         id: "album",
         name: "相簿",
-        category_id: "life",
+        category_id: "media",
         package_id: "com.deskkit.album",
         aliases: &["照片", "相片"],
         official: true,
@@ -286,15 +286,18 @@ pub const VARIANTS: &[WidgetVariant] = &[
         icon: "devices",
         package_id: "com.deskkit.power",
         family_id: "power-devices",
-        aliases: &["電池", "筆電電池", "週邊電量", "多裝置總覽", "所有裝置"],
-    },
-    WidgetVariant {
-        id: "single-device",
-        name: "單一裝置",
-        icon: "battery",
-        package_id: "com.deskkit.power",
-        family_id: "power-devices",
-        aliases: &["單一裝置電量", "藍牙裝置", "滑鼠電量"],
+        aliases: &[
+            "電池",
+            "筆電電池",
+            "週邊電量",
+            "多裝置總覽",
+            "所有裝置",
+            "單一裝置電量",
+            "藍牙裝置",
+            "滑鼠電量",
+            "鍵盤電量",
+            "耳機電量",
+        ],
     },
     // com.deskkit.time
     WidgetVariant {
@@ -503,7 +506,11 @@ pub fn resolve_variant(instance_key: &str, mode: Option<&str>) -> Option<&'stati
     modes_of_package(instance_key)
         .find(|variant| Some(variant.id) == mode)
         .or_else(|| modes_of_package(instance_key).next())
-        .or_else(|| legacy_package(instance_key).and_then(|legacy| variant_by_id(legacy.mode)))
+        .or_else(|| {
+            // 舊套件的模式後來併進另一種內容時，用那個套件的預設模式
+            let legacy = legacy_package(instance_key)?;
+            variant_by_id(legacy.mode).or_else(|| modes_of_package(legacy.package_id).next())
+        })
 }
 
 /// 官方家族數量（恒為 [`FAMILIES`] 的長度，供測試與 UI 斷言）。
@@ -630,8 +637,8 @@ mod tests {
     }
 
     #[test]
-    fn 註冊表完整性_模式二十九個且全域唯一() {
-        assert_eq!(VARIANTS.len(), 29);
+    fn 註冊表完整性_模式二十八個且全域唯一() {
+        assert_eq!(VARIANTS.len(), 28);
         for variant in VARIANTS {
             let family = family_by_id(variant.family_id).expect("款式的家族必存在");
             assert_eq!(variant.package_id, family.package_id, "{}", variant.id);
@@ -663,11 +670,7 @@ mod tests {
                 "磁碟與網路",
                 &["disk-io", "disk-space", "network"],
             ),
-            (
-                "com.deskkit.power",
-                "電力與裝置",
-                &["multi-device", "single-device"],
-            ),
+            ("com.deskkit.power", "電力與裝置", &["multi-device"]),
             ("com.deskkit.home", "家庭", &["home"]),
             (
                 "com.deskkit.time",
@@ -729,7 +732,7 @@ mod tests {
     fn 註冊表完整性_每家族款式數() {
         assert_eq!(variants_of("hardware-performance").len(), 5);
         assert_eq!(variants_of("storage-network").len(), 3);
-        assert_eq!(variants_of("power-devices").len(), 2);
+        assert_eq!(variants_of("power-devices").len(), 1);
         assert_eq!(variants_of("date-time").len(), 4);
         assert_eq!(variants_of("timer").len(), 3);
         assert_eq!(variants_of("media-audio").len(), 2);
@@ -777,7 +780,7 @@ mod tests {
     fn 搜尋驗收錨點() {
         let cases: &[(&str, &str, &str)] = &[
             ("處理序排行", "hardware-performance", "processes"),
-            ("單一裝置電量", "power-devices", "single-device"),
+            ("單一裝置電量", "power-devices", "multi-device"),
             ("農曆", "date-time", "clock"),
             ("GPU", "hardware-performance", "gpu"),
             ("番茄鐘", "timer", "pomodoro"),

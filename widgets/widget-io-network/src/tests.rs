@@ -178,7 +178,7 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
     assert!(!widget.on_telemetry(&telemetry_at(5_100, 9 << 20, 0)));
     assert!(has(&widget, "更新中…"));
     assert!(widget.on_telemetry(&telemetry_at(5_250, 2 << 20, 0)));
-    assert!(has(&widget, "2.00") && has(&widget, "30 秒峰值 2.00 MB/s"));
+    assert!(has(&widget, "2.00") && has(&widget, "峰值 2.00 MB/s"));
 
     widget.on_config_changed("mode = disk-io").expect("config");
     widget.on_telemetry(&telemetry_at(9_000, 0, 0));
@@ -186,7 +186,7 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
     assert!(has(&widget, "更新中…"));
     widget.on_telemetry(&telemetry_at(9_250, 0, 0));
     assert!(widget.on_performance(&performance(3 << 20, 0, 5.0)));
-    assert!(has(&widget, "3.00") && has(&widget, "30 秒峰值 3.00 MB/s"));
+    assert!(has(&widget, "3.00") && has(&widget, "峰值 3.00 MB/s"));
 
     // 閒置（速率為 0）的相同快照仍立即採用，不會一直等待
     widget.on_telemetry(&telemetry_at(9_500, 0, 0));

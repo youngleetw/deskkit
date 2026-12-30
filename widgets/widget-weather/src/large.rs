@@ -10,7 +10,7 @@ use deskkit_sdk::{
     CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
 };
 
-use super::hourly::CurveLayout;
+use super::hourly::{CURVE_HOURS, CurveLayout, STRIP_STEP};
 use super::{
     DayForecast, FORECAST_ICON_SIZE, FORECAST_ICON_WIDTH, LARGE_HERO_ICON, LARGE_HERO_TEMP,
     METRIC_ICON_SIZE, MISSING, NO_FORECAST, RAIN_LABEL, RowLayout, TITLE_GAP, WeatherData,
@@ -25,7 +25,7 @@ const SECTION_GAP: f32 = 5.0;
 const TILE_VALUE_SIZE: f32 = 17.0;
 /// 4×4 的預報天數。
 const LARGE_DAYS: usize = 6;
-/// 4×4 逐時列的格數。
+/// 4×4 逐時列與 6×4 左欄的格數，每格相隔兩小時。
 const STRIP_COLUMNS: usize = 6;
 /// 6×4 的預報天數（宿主提供的全部）。
 pub(super) const WIDE_DAYS: usize = 10;
@@ -33,7 +33,7 @@ pub(super) const WIDE_DAYS: usize = 10;
 const WIDE_TABLE_DAYS: usize = 6;
 /// 6×4 兩欄之間的距離 (DIP)；中間是分隔線。
 const WIDE_COLUMN_GAP: f32 = 16.0;
-/// 6×4 左欄的寬度 (DIP)：放得下 24 小時曲線與兩欄數值。
+/// 6×4 左欄的寬度 (DIP)：放得下六格逐時預報與兩欄數值。
 const WIDE_LEFT: f32 = 214.0;
 /// 每日明細表中天氣描述欄的寬度 (DIP)：四個字。
 const DESC_COLUMN: f32 = 50.0;
@@ -272,12 +272,11 @@ impl WeatherWidget {
             "umbrella",
             SemanticColor::Water,
             RAIN_LABEL,
-            // 其他數值都有、只缺這一項時寫「--」：未知不是 0%
-            (data.rain_today().is_some()
-                || data.feels_like_c.is_some()
-                || data.humidity_pct.is_some()
-                || data.wind_kmh.is_some())
-            .then(|| percent_text(data.rain_today())),
+            // 只缺今天時寫「--」（未知不是 0%）；每天都沒有時不列
+            data.daily
+                .iter()
+                .any(|day| day.rain_pct.is_some())
+                .then(|| percent_text(data.rain_today())),
             today
                 .and_then(|d| d.rain_tenths_mm)
                 .map(|mm| format!("雨量 {}.{} mm", mm / 10, mm % 10)),
@@ -300,19 +299,18 @@ impl WeatherWidget {
                 .and_then(|d| d.uv_index)
                 .map(|uv| uv_level(uv).to_string()),
         );
+        let sun = today.and_then(|d| d.sun);
         push(
             FactKind::Sun,
             "moon",
             SemanticColor::Secondary,
             "日落",
-            today.and_then(|d| d.sun).map(|(_, set)| clock_text(set)),
-            today
-                .and_then(|d| d.sun)
-                .map(|(rise, _)| format!("日出 {}", clock_text(rise))),
+            sun.map(|(_, set)| clock_text(set)),
+            sun.map(|(rise, _)| format!("日出 {}", clock_text(rise))),
         );
         push(
             FactKind::Pressure,
-            "",
+            "barometer",
             SemanticColor::Secondary,
             "氣壓",
             data.pressure_hpa.map(|v| format!("{v} hPa")),
@@ -377,6 +375,26 @@ impl WeatherWidget {
         lines
     }
 
+    /// 描述，下一行是體感與今天的高低溫。
+    fn feels_and_range(&self, data: &WeatherData) -> Vec<UiNode> {
+        let feels = data
+            .feels_like_c
+            .map(|c| format!("體感 {}", self.format_temp(c)));
+        let range = data.today_high_c.or(data.today_low_c).map(|_| {
+            format!(
+                "最高 {}  最低 {}",
+                self.temp_or_missing(data.today_high_c),
+                self.temp_or_missing(data.today_low_c)
+            )
+        });
+        let parts: Vec<String> = feels.into_iter().chain(range).collect();
+        let mut lines = Vec::from_iter(Self::desc_text(data, FONT_BODY_MIN_DIP));
+        if !parts.is_empty() {
+            lines.push(note_text(parts.join(" · "), FONT_SECONDARY_MIN_DIP, true));
+        }
+        lines
+    }
+
     /// 現況：氣溫、圖示與兩行說明 `lines`；`extras` 在右緣，一項一列、內容靠右對齊。
     fn summary(&self, data: &WeatherData, lines: Vec<UiNode>, extras: Vec<Pair>) -> UiNode {
         let mut children = vec![self.hero_temp(data, LARGE_HERO_TEMP)];
@@ -397,7 +415,7 @@ impl WeatherWidget {
                     ],
                 })
             });
-            children.push(column(0.0, rows.collect()));
+            children.push(column(2.0, rows.collect()));
         }
         UiNode::HStack {
             gap: 10.0,
@@ -415,16 +433,13 @@ impl WeatherWidget {
                 .by_ref()
                 .take(columns)
                 .map(|fact| {
-                    // 沒有合適圖示的數值（氣壓）只有名稱
-                    let mut name = Vec::with_capacity(2);
-                    if !fact.icon.is_empty() {
-                        name.push(icon_text(fact.icon, fact.color, METRIC_ICON_SIZE));
-                    }
-                    name.push(note_text(fact.label, FONT_SECONDARY_MIN_DIP, false));
                     let name = UiNode::HStack {
                         gap: 4.0,
                         padding: 0.0,
-                        children: name,
+                        children: vec![
+                            icon_text(fact.icon, fact.color, METRIC_ICON_SIZE),
+                            note_text(fact.label, FONT_SECONDARY_MIN_DIP, false),
+                        ],
                     };
                     let mut value = value_with_unit(&fact.value, TILE_VALUE_SIZE);
                     value.push(UiNode::Spacer);
@@ -504,13 +519,12 @@ impl WeatherWidget {
     fn day_table(&self, data: &WeatherData, count: usize, now_ms: u64) -> Vec<UiNode> {
         let days: Vec<DayForecast> = data.daily.iter().take(count).cloned().collect();
         let temps = self.padded_temps(&days);
+        let rain = days.iter().any(|day| day.rain_pct.is_some());
         days.iter()
             .zip(temps)
             .enumerate()
-            .map(|(index, (day, (low, high)))| UiNode::HStack {
-                gap: 7.0,
-                padding: 0.0,
-                children: vec![
+            .map(|(index, (day, (low, high)))| {
+                let mut children = vec![
                     body_text(self.day_label(data, index, now_ms), FONT_BODY_MIN_DIP),
                     Self::day_icon(day).with_width(FORECAST_ICON_WIDTH),
                     note_text(
@@ -520,10 +534,17 @@ impl WeatherWidget {
                     )
                     .with_width(DESC_COLUMN),
                     UiNode::Spacer,
-                    rain_cell(day.rain_pct),
-                    note_text(low, FONT_BODY_MIN_DIP, true),
-                    body_text(high, FONT_BODY_MIN_DIP),
-                ],
+                ];
+                if rain {
+                    children.push(rain_cell(day.rain_pct));
+                }
+                children.push(note_text(low, FONT_BODY_MIN_DIP, true));
+                children.push(body_text(high, FONT_BODY_MIN_DIP));
+                UiNode::HStack {
+                    gap: 7.0,
+                    padding: 0.0,
+                    children,
+                }
             })
             .collect()
     }
@@ -539,13 +560,17 @@ impl WeatherWidget {
     pub(super) fn render_large(&self, data: &WeatherData, now_ms: u64) -> UiNode {
         let (width, _) = WidgetSize::Large4x4.content_dimensions();
         let mut parts = Vec::with_capacity(4);
-        let mut title_note = Some(Self::rain_note(data));
+        let mut title_note = Self::rain_note(data);
         match self.style {
             WeatherStyle::Standard | WeatherStyle::SunArc | WeatherStyle::Moon => {
+                // 降雨機率已經在逐時列與「今天」那一列；標題列改寫日落，右側只留兩行
+                title_note = None;
                 let mut extras = Vec::new();
                 if self.show_details {
-                    let facts =
-                        self.pick_facts(data, &[FactKind::Humidity, FactKind::Wind, FactKind::Sun]);
+                    title_note = Self::sun_pairs(data).pop().map(|(name, at)| {
+                        note_text(format!("{name} {at}"), FONT_SECONDARY_MIN_DIP, true)
+                    });
+                    let facts = self.pick_facts(data, &[FactKind::Humidity, FactKind::Wind]);
                     extras.extend(facts.into_iter().map(Fact::into_pair));
                 }
                 parts.push(fixed(self.summary(data, self.feels_lines(data), extras)));
@@ -559,6 +584,7 @@ impl WeatherWidget {
                 parts.push(fixed(self.summary(data, self.feels_lines(data), extras)));
                 let layout = CurveLayout {
                     width,
+                    hours: CURVE_HOURS,
                     marks: 7,
                     icons: true,
                     rain_chart: false,
@@ -575,9 +601,11 @@ impl WeatherWidget {
             }
             WeatherStyle::Metrics => {
                 title_note = None;
-                let feels = self.pick_facts(data, &[FactKind::FeelsLike]);
-                let extras = feels.into_iter().map(Fact::into_pair).collect();
-                parts.push(fixed(self.summary(data, self.summary_lines(data), extras)));
+                parts.push(fixed(self.summary(
+                    data,
+                    self.feels_and_range(data),
+                    Vec::new(),
+                )));
                 let facts = self.pick_facts(
                     data,
                     &[
@@ -624,7 +652,7 @@ impl WeatherWidget {
                 fixed(self.summary(data, self.summary_lines(data), Vec::new())),
                 growing(no_forecast()),
             ];
-            let title = self.title_row(Some(Self::rain_note(data)));
+            let title = self.title_row(Self::rain_note(data));
             return card(SECTION_GAP, sections(Some(title), parts));
         }
         match self.style {
@@ -636,35 +664,54 @@ impl WeatherWidget {
         }
     }
 
-    /// 6×4 天氣預報：左欄是現況、24 小時曲線與今天的數值，右欄是十天的溫度區間條。
+    /// 6×4 天氣預報：左欄是現況、接下來十小時與今天的數值，右欄是十天的溫度區間條。
     fn render_wide_standard(&self, data: &WeatherData, now_ms: u64) -> UiNode {
-        let mut now = vec![self.hero_row(data, LARGE_HERO_TEMP, 32, false)];
-        now.extend(self.summary_lines(data));
-        let mut parts = vec![fixed(column(2.0, now))];
         let layout = CurveLayout {
             width: WIDE_LEFT,
-            marks: 5,
-            icons: false,
+            hours: STRIP_STEP * (STRIP_COLUMNS - 1),
+            marks: STRIP_COLUMNS,
+            icons: true,
             rain_chart: false,
         };
-        parts.extend(self.day_curve(data, layout, now_ms).map(growing));
-        let facts: Vec<Pair> = self
-            .pick_facts(
-                data,
-                &[
-                    FactKind::FeelsLike,
-                    FactKind::Humidity,
-                    FactKind::Rain,
-                    FactKind::Wind,
-                ],
-            )
-            .into_iter()
-            .map(Fact::into_pair)
-            .collect();
-        let mut pairs = if self.show_details { facts } else { Vec::new() };
-        pairs.extend(Self::sun_pairs(data));
-        if !pairs.is_empty() {
-            parts.push(fixed(pair_grid(pairs)));
+        let curve = self.day_curve(data, layout, now_ms);
+        let has_curve = curve.is_some();
+        // 右欄的「今天」已經有高低溫與降雨機率：把高度讓給逐時預報
+        let listed = has_curve && !data.daily.is_empty() && data.feels_like_c.is_some();
+        let mut now = vec![self.hero_row(data, LARGE_HERO_TEMP, 32, false)];
+        now.extend(if listed {
+            self.feels_lines(data)
+        } else {
+            self.summary_lines(data)
+        });
+        let mut parts = vec![fixed(column(2.0, now))];
+        parts.extend(curve.map(growing));
+        let kinds: &[FactKind] = match (self.show_details, listed) {
+            (false, _) => &[],
+            (true, true) => &[FactKind::Humidity, FactKind::Wind],
+            (true, false) => &[
+                FactKind::FeelsLike,
+                FactKind::Humidity,
+                FactKind::Rain,
+                FactKind::Wind,
+            ],
+        };
+        let facts = self.pick_facts(data, kinds);
+        if has_curve || facts.is_empty() {
+            let mut pairs: Vec<Pair> = facts.into_iter().map(Fact::into_pair).collect();
+            pairs.extend(Self::sun_pairs(data));
+            if !pairs.is_empty() {
+                parts.push(fixed(pair_grid(pairs)));
+            }
+        } else {
+            // 沒有逐時資料：數值格取代曲線的位置
+            let mut facts = facts;
+            let mut filled = data.clone();
+            if let Some(today) = filled.daily.first_mut() {
+                // 舊格式沒有日出日落：和日照風格一樣在本機推算
+                today.sun = today.sun.or_else(|| self.local_sun(now_ms));
+            }
+            facts.extend(self.pick_facts(&filled, &[FactKind::Uv, FactKind::Sun]));
+            parts.push(growing(Self::tile_block(facts)));
         }
         let caption = format!("{} 日預報", data.daily.len().min(WIDE_DAYS));
         Self::two_columns(
@@ -680,6 +727,7 @@ impl WeatherWidget {
         let (width, _) = WidgetSize::XLarge6x4.content_dimensions();
         let layout = CurveLayout {
             width,
+            hours: CURVE_HOURS,
             marks: 9,
             icons: false,
             rain_chart: true,
@@ -695,8 +743,18 @@ impl WeatherWidget {
         } else {
             parts.push(growing(self.day_bars(data, WIDE_DAYS, now_ms)));
         }
-        let title = self.title_row(Some(Self::rain_note(data)));
+        let title = self.title_row(Self::rain_note(data));
         card(SECTION_GAP, sections(Some(title), parts))
+    }
+
+    /// 兩欄的數值格：三列時平均分布，較少時靠上、空白留在最下面。
+    fn tile_block(facts: Vec<Fact>) -> UiNode {
+        let mut rows = Self::tiles(facts, 2);
+        if rows.len() > 2 {
+            return column(0.0, spread(rows));
+        }
+        rows.push(UiNode::Spacer);
+        column(12.0, rows)
     }
 
     /// 6×4 詳細數值：左欄六個數值格，右欄 24 小時曲線與每日明細表。
@@ -715,11 +773,12 @@ impl WeatherWidget {
         let mut left = vec![self.summary(data, self.feels_lines(data), Vec::new())];
         if !facts.is_empty() {
             left.push(UiNode::divider());
-            left.push(column(0.0, spread(Self::tiles(facts, 2))).with_flex_share(1.0));
+            left.push(Self::tile_block(facts).with_flex_share(1.0));
         }
         let (width, _) = WidgetSize::XLarge6x4.content_dimensions();
         let layout = CurveLayout {
             width: width - WIDE_LEFT - 2.0 * WIDE_COLUMN_GAP - 1.0,
+            hours: CURVE_HOURS,
             marks: 7,
             icons: false,
             rain_chart: true,

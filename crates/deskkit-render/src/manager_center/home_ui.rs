@@ -1249,7 +1249,7 @@ fn device_foot(view: &ManagerHomeView) -> Foot {
     };
     Foot {
         title: if view.loaded && view.devices.is_empty() && notice.is_none() {
-            "還沒有加入裝置"
+            "還沒有裝置"
         } else {
             ""
         },

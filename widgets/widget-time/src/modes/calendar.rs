@@ -23,7 +23,8 @@ use crate::events::{AccountState, EventRow, EventsState, Press, SyncStatus, fit,
 use crate::lunar::{format_lunar_date, format_lunar_short, lunar_from_epoch_day};
 use crate::shared::{
     Env, caption, card, card_row, centered, centered_caption, centered_row, flexible_text, hstack,
-    is_on, middle_column, next_minute, slim_card, slim_fill, text, title, vstack, weekday_text,
+    is_on, middle_column, next_minute, slim_card, slim_fill, subtitle, text, title, vstack,
+    weekday_text,
 };
 
 /// 定期重新同步行程的間隔（毫秒）。
@@ -67,6 +68,8 @@ const NOT_LINKED_LABEL: &str = "未連結行事曆";
 
 /// 4×2 左側日期欄寬度 (DIP)。
 const DATE_COLUMN_DIP: f32 = 84.0;
+/// 農曆焦點 4×2 左側日期欄寬度，與 2×2 的內容同寬 (DIP)。
+const FOCUS_COLUMN_DIP: f32 = 128.0;
 /// 2×1 左側日期欄寬度 (DIP)。
 const SLIM_DATE_COLUMN_DIP: f32 = 38.0;
 /// 行程色條字級 (DIP)：色條高約為字級 1.25 倍，跨滿兩行。
@@ -98,6 +101,12 @@ const PANEL_MEDIUM: PanelSpec = PanelSpec {
     title_units: 1_420,
     detail_units: 1_560,
 };
+/// 農曆焦點 4×2 的右欄（162 DIP）。
+const PANEL_FOCUS: PanelSpec = PanelSpec {
+    max_rows: 3,
+    title_units: 1_100,
+    detail_units: 1_200,
+};
 /// 2×4 訊息的寬度預算（每行）。
 const TALL_MESSAGE_UNITS: u32 = 1_020;
 /// 2×1 訊息的寬度預算（每行）。
@@ -121,9 +130,10 @@ struct GridSpec {
     gap: f32,
     /// 至少排幾週（雙月並排時兩個月共用同一組列高）
     min_weeks: usize,
-    /// 有行程的日期加小圓點；列高放不下圓點時改以強調色標出
-    dots: bool,
 }
+
+/// 2×2 與 4×2 月曆格的卡片內距 (DIP)。
+const SMALL_MONTH_PADDING_DIP: f32 = 12.0;
 
 impl GridSpec {
     const fn new(day_size: f32, header_size: f32, gap: f32) -> Self {
@@ -132,7 +142,6 @@ impl GridSpec {
             header_size,
             gap,
             min_weeks: 0,
-            dots: true,
         }
     }
 }
@@ -554,7 +563,7 @@ impl Calendar {
 
     /// 平時的次要文字；更新時改為更新的說明。
     fn quiet_caption(&self, text: String) -> UiNode {
-        caption(self.note().map_or(text, str::to_string))
+        subtitle(self.note().map_or(text, str::to_string))
     }
 
     // ---- 日期積木 ----
@@ -615,6 +624,11 @@ impl Calendar {
         (self.leading_blanks(year, month) + days).div_ceil(7)
     }
 
+    /// 這個月不超過五週。
+    fn fits_five_weeks(&self, today: &Today) -> bool {
+        self.weeks_needed(today.date.year, today.date.month) <= 5
+    }
+
     const fn is_weekend_column(&self, column: usize) -> bool {
         if self.start_monday {
             column >= 5
@@ -625,7 +639,7 @@ impl Calendar {
 
     /// 7 欄月曆：表頭與當月日期，前後月份的格子留白。
     ///
-    /// 今天以 `[today]` 紅圓標示，有行程的日期以 `[dot]` 在數字下加小圓點（小月曆改用強調色）；週末為次要色。
+    /// 今天以 `[today]` 紅圓標示，有行程的日期以 `[dot]` 在數字下加小圓點；週末為次要色。
     /// `today` 為 0 表示這個月沒有今天。
     fn month_grid(&self, year: i64, month: u32, today: u32, spec: GridSpec) -> UiNode {
         let headers = if self.start_monday {
@@ -662,16 +676,11 @@ impl Calendar {
             } else {
                 let marked =
                     self.show_events && self.events.has_mark(first_day + i64::from(day) - 1);
-                let (tag, color) = match (marked, spec.dots) {
-                    (true, false) => ("[center]", SemanticColor::Accent),
-                    (marked, _) => (
-                        if marked { "[dot]" } else { "[center]" },
-                        if self.is_weekend_column(column) {
-                            SemanticColor::Secondary
-                        } else {
-                            SemanticColor::Primary
-                        },
-                    ),
+                let tag = if marked { "[dot]" } else { "[center]" };
+                let color = if self.is_weekend_column(column) {
+                    SemanticColor::Secondary
+                } else {
+                    SemanticColor::Primary
                 };
                 text(format!("{tag} {day}"), spec.day_size, 500, color)
             });
@@ -691,56 +700,52 @@ impl Calendar {
         self.month_grid(today.date.year, today.date.month, today.date.day, spec)
     }
 
-    /// 高度只有一行多的小月曆：需要六週的月份字級略縮，才放得進 2×2 與 4×2。
+    /// 旁邊或下面還有別的內容的小月曆；需要六週的月份字級略縮。
     fn compact_grid(&self, today: &Today) -> UiNode {
-        let size = if self.weeks_needed(today.date.year, today.date.month) > 5 {
-            FONT_CAPTION_MIN_DIP
-        } else {
+        let size = if self.fits_five_weeks(today) {
             FONT_SECONDARY_MIN_DIP
+        } else {
+            FONT_CAPTION_MIN_DIP
         };
-        self.this_month(
-            today,
-            GridSpec {
-                dots: false,
-                ..GridSpec::new(size, FONT_CAPTION_MIN_DIP, 0.0)
-            },
-        )
+        self.this_month(today, GridSpec::new(size, FONT_CAPTION_MIN_DIP, 0.0))
     }
 
     /// 2×2 與 4×2 的月曆卡。橫跨六週的月份放不下標題列：省略標題，
     /// 不讓最後一週壓進卡片內距，也不把字縮到難以辨識。
     fn compact_month(&self, today: &Today, header: UiNode) -> UiNode {
         let mut children = Vec::with_capacity(2);
-        if self.weeks_needed(today.date.year, today.date.month) <= 5 {
-            children.push(header);
+        if self.fits_five_weeks(today) {
+            // 內距縮小讓每一列高一點；標題往內縮，仍對齊其他卡片的左右緣
+            let inset = || vstack(0.0, Vec::new()).with_width(4.0);
+            children.push(hstack(
+                0.0,
+                vec![inset(), header.with_flex_share(1.0), inset()],
+            ));
         }
-        children.push(self.compact_grid(today));
-        card(2.0, children)
+        // 列距只有 19 DIP：用最小的字級，行程的圓點才落在兩列之間
+        children.push(self.this_month(
+            today,
+            GridSpec::new(FONT_CAPTION_MIN_DIP, FONT_CAPTION_MIN_DIP, 0.0),
+        ));
+        UiNode::VStack {
+            gap: 1.0,
+            padding: SMALL_MONTH_PADDING_DIP,
+            children,
+        }
     }
 
     // ---- 2×2 ----
 
     fn render_small(&self, today: &Today) -> UiNode {
         match self.style {
-            Style::MonthGrid => self.compact_month(
-                today,
-                self.header(
+            Style::MonthGrid => {
+                let header = self.header(
                     title(month_name(today.date.month)),
                     self.note().map(str::to_string),
-                ),
-            ),
-            Style::LunarFocus => {
-                let mut children = vec![
-                    self.weekday_header(today),
-                    day_node(today, 48.0),
-                    UiNode::Spacer,
-                ];
-                if let Some(lunar) = self.lunar_short(today) {
-                    children.push(Self::moon_line(&lunar, 15.0));
-                }
-                children.push(self.quiet_caption(year_month(today)));
-                card(0.0, children)
+                );
+                self.compact_month(today, header)
             }
+            Style::LunarFocus => card(0.0, vec![self.focus_column(today)]),
             Style::AppleSplit | Style::LunarVertical => {
                 let next = self
                     .small_next_event(today)
@@ -748,14 +753,33 @@ impl Calendar {
                     .or_else(|| self.status(today).map(|status| caption(status.short())));
                 let mut children = vec![
                     self.weekday_header(today),
-                    day_node(today, if next.is_some() { 40.0 } else { 48.0 }),
+                    day_node(today, if next.is_some() { 36.0 } else { 48.0 }),
                 ];
-                children.extend(next);
-                children.push(UiNode::Spacer);
-                children.push(self.quiet_caption(self.month_and_lunar(today)));
+                // 月份緊接日期，行程自成一段貼底；沒有行程時月份貼底
+                let month = self.quiet_caption(self.month_and_lunar(today));
+                if let Some(next) = next {
+                    children.extend([month, UiNode::Spacer, next]);
+                } else {
+                    children.extend([UiNode::Spacer, month]);
+                }
                 card(0.0, children)
             }
         }
+    }
+
+    /// 農曆焦點的一欄：星期與日期在上，農曆與年月貼底。
+    fn focus_column(&self, today: &Today) -> UiNode {
+        let mut children = vec![
+            self.weekday_header(today),
+            day_node(today, 48.0),
+            UiNode::Spacer,
+        ];
+        children.extend(
+            self.lunar_short(today)
+                .map(|lunar| Self::moon_line(&lunar, 15.0)),
+        );
+        children.push(self.quiet_caption(year_month(today)));
+        vstack(0.0, children)
     }
 
     /// 2×2 的下一筆行程：色條 + 標題 + 開始時間。
@@ -772,23 +796,43 @@ impl Calendar {
         match self.style {
             Style::MonthGrid => self.compact_month(today, self.month_header(today)),
             Style::LunarFocus => {
-                let mut hero = vec![day_node(today, 56.0)];
-                if let Some(lunar) = self.lunar_short(today) {
-                    hero.push(UiNode::Spacer);
-                    hero.push(Self::moon_line(&lunar, 20.0));
-                }
-                card(
-                    0.0,
+                let day = today.date.epoch_day;
+                let mut right = self.notice(today, PANEL_FOCUS);
+                let events = self.listed(today);
+                // 高度共約五行小字；一筆行程佔兩行
+                let spare = 5_usize.saturating_sub(right.len() + 2 * events.len());
+                right.extend(
+                    events
+                        .into_iter()
+                        .take(PANEL_FOCUS.max_rows)
+                        .map(|row| event_row(row, day, PANEL_FOCUS)),
+                );
+                right.extend(
+                    self.occasions(today, spare)
+                        .iter()
+                        .map(|moment| moment_tiny(moment, day)),
+                );
+                card_row(
+                    14.0,
                     vec![
-                        self.weekday_header(today),
-                        hstack(12.0, hero),
-                        UiNode::Spacer,
-                        self.quiet_caption(self.year_month_and_ganzhi(today)),
+                        self.focus_column(today).with_width(FOCUS_COLUMN_DIP),
+                        vstack(CARD_GAP_COMPACT_DIP, right).with_flex_share(1.0),
                     ],
                 )
             }
             Style::AppleSplit | Style::LunarVertical => {
-                let mut left = vec![self.weekday_header(today), day_node(today, 44.0)];
+                let mut left = vec![
+                    self.weekday_header(today),
+                    day_node(today, 44.0),
+                    UiNode::Spacer,
+                    subtitle(month_name(today.date.month)),
+                ];
+                left.extend(
+                    self.note()
+                        .map(str::to_string)
+                        .or_else(|| self.lunar_short(today))
+                        .map(caption),
+                );
                 // 這一欄很窄：較長的提示不畫色條才放得下
                 left.extend(self.sign_in_hint(today).map(|hint| {
                     if self.sign_in_available {
@@ -798,14 +842,6 @@ impl Calendar {
                     }
                 }));
                 left.extend(self.status(today).map(|status| caption(status.short())));
-                left.push(UiNode::Spacer);
-                left.push(caption(month_name(today.date.month)));
-                left.extend(
-                    self.note()
-                        .map(str::to_string)
-                        .or_else(|| self.lunar_short(today))
-                        .map(caption),
-                );
                 // 右欄優先放今明兩天的行程；沒有時放整個月的月曆
                 let near = self.account.fresh_message(today.unix_secs).is_some()
                     || self
@@ -845,7 +881,7 @@ impl Calendar {
 
     // ---- 1×2 與 2×1 ----
 
-    /// 今天前後的這一週：`(星期, 日期, 是否今天, 顏色)`，由每週起始日開始。
+    /// 今天前後的這一週：`(星期, 日期)`，由每週起始日開始。有行程的日子用圓點標出。
     fn this_week(&self, today: &Today) -> Vec<(&'static str, UiNode)> {
         let headers = if self.start_monday {
             ["一", "二", "三", "四", "五", "六", "日"]
@@ -873,14 +909,14 @@ impl Calendar {
                         SemanticColor::Danger,
                     )
                 } else {
-                    let color = if self.show_events && self.events.has_mark(epoch_day) {
-                        SemanticColor::Accent
-                    } else if self.is_weekend_column(column) {
+                    let marked = self.show_events && self.events.has_mark(epoch_day);
+                    let color = if self.is_weekend_column(column) {
                         SemanticColor::Secondary
                     } else {
                         SemanticColor::Primary
                     };
-                    text(format!("[center] {day}"), FONT_BODY_MIN_DIP, 500, color)
+                    let tag = if marked { "[dot]" } else { "[center]" };
+                    text(format!("{tag} {day}"), FONT_BODY_MIN_DIP, 500, color)
                 };
                 (header, cell)
             })

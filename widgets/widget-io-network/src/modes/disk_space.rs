@@ -10,20 +10,24 @@ use deskkit_sdk::{
 };
 
 use crate::parts::{
-    Cell, HERO_DIP, SLIM_RING_DIP, cells, centered, chart_block, halves, lead, pad, panes, rule,
-    slim_card, slim_notice, table_with_actions, text,
+    Blank, Cell, HERO_DIP, SLIM_RING_DIP, cells, centered, chart_block, halves, lead, pad, panes,
+    rule, slim_card, slim_notice, table_with_actions, text,
 };
 use crate::shared::{
     SIDE_WIDTH, WIDE_SIDE_WIDTH, big_number, colored, column, detail_row, header, note, row,
     secondary, title,
 };
-use crate::usage_log::{KV_KEY, MIN_CHART_DAYS, NO_CHANGE, UsageLog, change_text};
+use crate::usage_log::{KV_KEY, NO_CHANGE, UsageLog, change_text};
 
 const FULL_TEXT: &str = "快滿了";
 /// 用量達到這個比例起改用提醒色，並寫「快滿了」。
 const WARN_PCT: f32 = 85.0;
 /// 單一區塊的圓環直徑 (DIP)：不隨卡片放大。
 const LEAD_RING_DIP: f32 = 88.0;
+/// 6×4 沒有走勢時的圓環直徑 (DIP)。
+const WIDE_RING_DIP: f32 = 132.0;
+/// 表格最鬆的列距 (DIP)：連同文字約 24 DIP 一列。
+const TABLE_GAP_MAX: f32 = 8.0;
 /// 2×4 的圓環直徑 (DIP)：留得下四顆磁碟的清單。
 const TALL_RING_DIP: f32 = 76.0;
 /// 多欄磁碟格中的圓環直徑 (DIP)。
@@ -383,12 +387,32 @@ impl DiskSpace {
     /// 依尺寸與風格產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
         let Some(selected) = self.volumes.get(self.selected_index()) else {
-            return self.render_empty(size);
+            let blank = Blank {
+                heading: "儲存空間",
+                short: "磁碟",
+                symbol: "drive",
+            };
+            return if self.seen {
+                blank.card(size, "沒有本機磁碟", None, SemanticColor::Tertiary)
+            } else {
+                blank.waiting(size, &self.wait)
+            };
         };
         let single = self.volumes.len() == 1;
+        let tall = matches!(
+            size,
+            WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+        );
+        if tall && single && self.log.trend(&self.volumes).is_none() {
+            return self.lone_drive(size, selected);
+        }
         match size {
             WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => self.render_slim(size, selected),
-            WidgetSize::Small2x2 => self.render_small(selected),
+            WidgetSize::Small2x2 => match self.style {
+                Style::Bars => self.small_bar(selected),
+                Style::Grid if !single => self.small_grid(),
+                _ => self.render_small(selected),
+            },
             WidgetSize::Medium4x2 => match self.style {
                 Style::Ring | Style::Grid if single => self.medium_single(selected),
                 Style::Grid => self.medium_grid(),
@@ -410,52 +434,6 @@ impl DiskSpace {
                 Style::Grid => self.wide_grid(),
             },
         }
-    }
-
-    /// 沒有磁碟可顯示：保留圓環（或橫條）與項目名稱，數值留空。
-    fn render_empty(&self, size: WidgetSize) -> UiNode {
-        let message = if self.seen {
-            "未找到本機磁碟"
-        } else {
-            self.wait.label()
-        };
-        if size.is_slim() {
-            return slim_notice(size, "儲存空間", message, SemanticColor::Tertiary);
-        }
-        let ring = |label: &str| UiNode::RingGauge {
-            label: label.to_string(),
-            ratio: 0.0,
-            value_text: String::new(),
-            color: SemanticColor::Tertiary,
-        };
-        let labels = [USED, FREE, TOTAL].map(|label| detail_row(label, ""));
-        let mut children = vec![title("儲存空間")];
-        if size == WidgetSize::Small2x2 {
-            children.push(ring(message));
-        } else if size == WidgetSize::Tall2x4 {
-            children.push(lead(ring(""), LEAD_RING_DIP));
-            children.push(colored(
-                format!("[center]{message}"),
-                FONT_BODY_MIN_DIP,
-                SemanticColor::Secondary,
-            ));
-            children.push(rule());
-            children.extend(labels);
-            children.push(UiNode::Spacer);
-        } else {
-            // 圓環不隨卡片放大
-            let mut info = vec![
-                UiNode::Spacer,
-                colored(message, FONT_BODY_MIN_DIP, SemanticColor::Secondary),
-            ];
-            info.extend(labels);
-            info.push(UiNode::Spacer);
-            children.push(beside(ring(""), LEAD_RING_DIP, column(4.0, info)));
-            if size != WidgetSize::Medium4x2 {
-                children.push(UiNode::Spacer);
-            }
-        }
-        card(CARD_GAP_COMPACT_DIP, children)
     }
 
     /// 標題列。磁碟分段持續缺席時保留舊資料，並在右側提示，不讓使用者把舊數字當成現況；
@@ -496,26 +474,89 @@ impl DiskSpace {
         shown
     }
 
+    /// 2×2 單顆磁碟的標題列。
+    fn small_heading(&self, vol: &DiskVolumeSnapshot) -> UiNode {
+        if self.degraded {
+            // 放不下完整標題與提示，只留磁碟代號
+            return self.heading(drive_name(vol), 0);
+        }
+        let full = is_full(vol)
+            .then(|| colored(FULL_TEXT, FONT_CAPTION_MIN_DIP, usage_color(used_pct(vol))));
+        header(title(drive_heading(vol)), full)
+    }
+
     fn render_small(&self, vol: &DiskVolumeSnapshot) -> UiNode {
-        // 2×2 放不下完整標題與提示，提示出現時只留磁碟代號
-        let heading = if self.degraded {
-            drive_name(vol).to_string()
-        } else {
-            drive_heading(vol)
-        };
         card(
             CARD_GAP_COMPACT_DIP,
             vec![
-                if self.degraded {
-                    self.heading(&heading, 0)
-                } else {
-                    let full = is_full(vol).then(|| {
-                        colored(FULL_TEXT, FONT_CAPTION_MIN_DIP, usage_color(used_pct(vol)))
-                    });
-                    header(title(heading), full)
-                },
+                self.small_heading(vol),
                 opens(vol, ring(vol, self.capacity_text(vol))),
             ],
+        )
+    }
+
+    /// 2×2 橫條：容量大數字在上，已使用的比例與橫條在下。
+    fn small_bar(&self, vol: &DiskVolumeSnapshot) -> UiNode {
+        // 橫條畫的是已使用：大數字是可用時要寫明百分比指的是哪一個
+        let share = if self.show_free {
+            format!("已用 {}", used_pct_text(vol))
+        } else {
+            used_pct_text(vol)
+        };
+        let share = row(
+            CARD_GAP_COMPACT_DIP,
+            vec![
+                secondary(format!("共 {}", format_bytes(vol.total_bytes))),
+                UiNode::Spacer,
+                text(share, FONT_SECONDARY_MIN_DIP, 600, usage_ink(used_pct(vol))),
+            ],
+        );
+        let body = column(
+            0.0,
+            vec![
+                UiNode::Spacer,
+                secondary(self.metric_label()),
+                capacity(self.metric(vol), HERO_DIP),
+                UiNode::Spacer,
+                share,
+                pad(3.0),
+                plain_bar(vol),
+            ],
+        );
+        card(
+            0.0,
+            vec![
+                self.small_heading(vol),
+                opens(vol, body.with_flex_share(1.0)),
+            ],
+        )
+    }
+
+    /// 2×2 各磁碟圓環：兩顆並排，由選定的磁碟開始。
+    fn small_grid(&self) -> UiNode {
+        const SHOWN: usize = 2;
+        let start = self.selected_index();
+        let tiles = (0..SHOWN).map(|i| {
+            let vol = &self.volumes[(start + i) % self.volumes.len()];
+            let tile = column(
+                0.0,
+                vec![
+                    centered(plain_ring(vol).with_width(56.0)),
+                    pad(3.0),
+                    center(drive_name(vol), SemanticColor::Primary),
+                    center(&format_bytes(self.metric(vol)), SemanticColor::Secondary),
+                ],
+            );
+            opens(vol, tile)
+        });
+        let heading = if self.degraded {
+            self.heading("磁碟", 0)
+        } else {
+            self.counted_heading(SHOWN)
+        };
+        card(
+            0.0,
+            vec![heading, UiNode::Spacer, halves(8.0, tiles), UiNode::Spacer],
         )
     }
 
@@ -589,7 +630,7 @@ impl DiskSpace {
         let bars = self
             .shown(MAX)
             .into_iter()
-            .map(|(_, vol)| bar(vol, format!("{USED} {}", used_pct_text(vol))))
+            .map(|(_, vol)| self.capacity_bar(vol))
             .collect();
         let totals = if self.style == Style::Ring {
             vec![ring(&all, self.capacity_text(&all))]
@@ -624,6 +665,28 @@ impl DiskSpace {
             4.0,
             vec![self.counted_heading(MAX), body.with_flex_share(1.0)],
         )
+    }
+
+    /// 4×2 清單的一顆磁碟：名稱、容量與比例，下方為比例條。
+    fn capacity_bar(&self, vol: &DiskVolumeSnapshot) -> UiNode {
+        let pair = format_pair(vol.used_bytes, vol.total_bytes);
+        let capacity = if self.volumes.len() == 1 {
+            // 已使用與總容量就在左邊的大數字
+            let (label, bytes) = self.other_metric(vol);
+            format!("{label} {}", format_bytes(bytes))
+        } else if self.show_free || pair.matches(' ').count() > 3 {
+            // 兩個單位的「871 GB / 1.82 TB」放不進這一行
+            format!("{} {}", self.metric_label(), format_bytes(self.metric(vol)))
+        } else {
+            pair
+        };
+        let line = UiNode::ProgressBar {
+            label: format!("{} {capacity}", drive_name(vol)),
+            ratio: used_pct(vol) / 100.0,
+            value_text: used_pct_text(vol),
+            color: usage_color(used_pct(vol)),
+        };
+        opens(vol, line)
     }
 
     /// 4×2 每顆磁碟一個圓環。
@@ -667,7 +730,13 @@ impl DiskSpace {
                     column(
                         0.0,
                         vec![
-                            centered(plain_ring(vol).with_width(46.0)),
+                            // 線細一些，圈內才放得下「100%」
+                            centered(
+                                plain_ring(vol)
+                                    .with_value_font_size(FONT_SECONDARY_MIN_DIP)
+                                    .with_stroke_width(4.0)
+                                    .with_width(46.0),
+                            ),
                             center(drive_name(vol), SemanticColor::Primary),
                         ],
                     ),
@@ -840,25 +909,115 @@ impl DiskSpace {
         ))
     }
 
-    /// 全部磁碟的走勢；紀錄還不夠時說明什麼時候會有。
-    fn chart_or_hint(&self) -> UiNode {
+    /// 全部磁碟的走勢；紀錄還不夠時為 `None`。
+    fn total_chart(&self) -> Option<UiNode> {
         self.usage_chart(&self.volumes, "已使用空間 · ", true)
-            .unwrap_or_else(|| {
-                let hint = format!("用量走勢記錄中，滿 {MIN_CHART_DAYS} 天後顯示");
-                column(
-                    0.0,
-                    vec![
-                        UiNode::Spacer,
-                        colored(
-                            format!("[center]{hint}"),
-                            FONT_SECONDARY_MIN_DIP,
-                            SemanticColor::Tertiary,
-                        ),
-                        UiNode::Spacer,
-                    ],
-                )
-                .with_flex_share(1.0)
-            })
+    }
+
+    /// 只有一顆磁碟、還沒有走勢的大卡片：圓環與三項容量填滿卡片，走勢出現後才換版面。
+    fn lone_drive(&self, size: WidgetSize, vol: &DiskVolumeSnapshot) -> UiNode {
+        let heading = self.counted_heading(1);
+        if self.style == Style::Bars {
+            let group = opens(vol, self.lone_bar(size, vol));
+            return card(0.0, vec![heading, UiNode::Spacer, group, UiNode::Spacer]);
+        }
+        let big_ring = |dip| lead(ring(vol, String::new()), dip);
+        let mut figures: Vec<UiNode> = self
+            .capacity_facts(vol)
+            .into_iter()
+            .map(|(label, value)| figure(label, &value))
+            .collect();
+        let changes = self.change_facts();
+        let body = match size {
+            WidgetSize::Tall2x4 => {
+                let mut nodes = vec![big_ring(112.0), UiNode::Spacer];
+                if changes.is_empty() {
+                    nodes.push(column(8.0, figures));
+                } else {
+                    nodes.extend(tall_rows(self.drive_facts(0)));
+                }
+                nodes.push(UiNode::Spacer);
+                column(0.0, nodes)
+            }
+            WidgetSize::XLarge6x4 => {
+                if !changes.is_empty() {
+                    figures.push(cells(&changes, 2));
+                }
+                let mut values = vec![UiNode::Spacer];
+                for (i, node) in figures.into_iter().enumerate() {
+                    if i > 0 {
+                        values.push(rule());
+                    }
+                    values.push(node);
+                }
+                values.push(UiNode::Spacer);
+                let ring = vec![UiNode::Spacer, big_ring(176.0), UiNode::Spacer];
+                panes(16.0, vec![(0.0, ring), (0.0, values)])
+            }
+            _ => {
+                let mut nodes = vec![
+                    UiNode::Spacer,
+                    big_ring(144.0),
+                    UiNode::Spacer,
+                    rule(),
+                    pad(4.0),
+                    halves(12.0, figures),
+                ];
+                if !changes.is_empty() {
+                    nodes.extend([pad(8.0), cells(&changes, 2)]);
+                }
+                column(0.0, nodes)
+            }
+        };
+        card(
+            CARD_GAP_COMPACT_DIP,
+            vec![heading, opens(vol, body.with_flex_share(1.0))],
+        )
+    }
+
+    /// 同上的橫條風格：大數字、比例條與其餘容量是一組，由呼叫端上下置中。
+    fn lone_bar(&self, size: WidgetSize, vol: &DiskVolumeSnapshot) -> UiNode {
+        // 橫條畫的是已使用：大數字是可用時要寫明百分比指的是哪一個
+        let share = if self.show_free {
+            format!("{USED} {}", used_pct_text(vol))
+        } else {
+            used_pct_text(vol)
+        };
+        let mut nodes = vec![
+            row(
+                CARD_GAP_COMPACT_DIP,
+                vec![
+                    secondary(self.metric_label()),
+                    UiNode::Spacer,
+                    text(share, FONT_BODY_MIN_DIP, 600, usage_ink(used_pct(vol))),
+                ],
+            ),
+            capacity(self.metric(vol), 34.0),
+            pad(8.0),
+            plain_bar(vol),
+            pad(14.0),
+        ];
+        let figures = self
+            .capacity_facts(vol)
+            .into_iter()
+            .skip(1)
+            .map(|(label, value)| figure(label, &value));
+        let changes = self.change_facts();
+        let narrow = size == WidgetSize::Tall2x4;
+        nodes.push(if narrow {
+            column(8.0, figures.collect())
+        } else {
+            halves(12.0, figures)
+        });
+        if !changes.is_empty() {
+            nodes.push(pad(10.0));
+            if narrow {
+                nodes.extend(tall_rows(changes));
+            } else {
+                nodes.push(cells(&changes, 2));
+            }
+        }
+        column(0.0, nodes)
     }
 
     fn tall_ring(&self) -> UiNode {
@@ -871,7 +1030,7 @@ impl DiskSpace {
         if self.volumes.len() == 1 {
             children.extend(tall_rows(self.drive_facts(0)));
             children.push(rule());
-            children.push(self.chart_or_short_hint());
+            children.extend(self.short_chart());
             return card(CARD_GAP_COMPACT_DIP, children);
         }
         let mut facts = self.capacity_facts(&all);
@@ -892,17 +1051,8 @@ impl DiskSpace {
     }
 
     /// 2×4 的走勢；一行只有 128 DIP。
-    fn chart_or_short_hint(&self) -> UiNode {
+    fn short_chart(&self) -> Option<UiNode> {
         self.usage_chart(&self.volumes, "", true)
-            .unwrap_or_else(|| {
-                column(
-                    1.0,
-                    vec![
-                        note("用量走勢記錄中，"),
-                        note(format!("滿 {MIN_CHART_DAYS} 天後顯示")),
-                    ],
-                )
-            })
     }
 
     fn tall_bars(&self) -> UiNode {
@@ -920,8 +1070,7 @@ impl DiskSpace {
             children.push(opens(&all, column(CARD_GAP_COMPACT_DIP, lead)));
             children.extend(tall_rows(self.drive_facts(0).split_off(1)));
             children.push(rule());
-            children.push(self.chart_or_short_hint());
-            children.push(UiNode::Spacer);
+            children.extend(self.short_chart());
             return card(CARD_GAP_COMPACT_DIP, children);
         }
         children.push(note(format!("共 {}", format_bytes(all.total_bytes))));
@@ -978,9 +1127,10 @@ impl DiskSpace {
         }
         if count == 1 {
             children.push(rule());
-            children.push(self.chart_or_short_hint());
+            children.extend(self.short_chart());
+        } else {
+            children.push(UiNode::Spacer);
         }
-        children.push(UiNode::Spacer);
         card(CARD_GAP_COMPACT_DIP, children)
     }
 
@@ -1030,8 +1180,11 @@ impl DiskSpace {
         let chart = self
             .usage_chart(std::slice::from_ref(vol), "", true)
             .filter(|_| full);
-        let columns = facts.len().clamp(2, 4);
-        let figures = if full && chart.is_none() {
+        let lone = full && chart.is_none();
+        // 有變化時一共四項：排成兩行，大字的「沒有變化」才不會超出
+        let airy = lone && facts.len() <= 2;
+        let columns = if lone { 2 } else { facts.len().clamp(2, 4) };
+        let figures = if airy {
             halves(
                 12.0,
                 facts
@@ -1044,7 +1197,12 @@ impl DiskSpace {
         let mut nodes = vec![row(CARD_GAP_COMPACT_DIP, head), plain_bar(vol), figures];
         let grows = chart.is_some();
         nodes.extend(chart);
-        let block = opens(vol, column(if grows { 2.0 } else { 4.0 }, nodes));
+        let gap = match (grows, airy) {
+            (true, _) => 2.0,
+            (_, true) => 10.0,
+            _ => 4.0,
+        };
+        let block = opens(vol, column(gap, nodes));
         if grows {
             block.with_flex_share(1.0)
         } else {
@@ -1059,17 +1217,29 @@ impl DiskSpace {
         // 高度夠時每顆列出全部明細
         let full = count * 118.0 <= height;
         let roomy = count * 84.0 <= height;
+        // 走勢出現之前，兩三顆磁碟平均分配高度，不在下方留一大塊空白
+        let even = self.volumes.len() <= 3
+            && !self
+                .volumes
+                .iter()
+                .any(|vol| self.log.trend(std::slice::from_ref(vol)).is_some());
         let spread = |nodes: Vec<UiNode>| {
+            const ROW_GAP: f32 = 10.0;
+            if even {
+                return evenly(nodes, roomy, full);
+            }
             let mut out = Vec::with_capacity(nodes.len() * 2 + 1);
             for node in nodes {
                 if !out.is_empty() {
                     if roomy {
-                        out.extend([UiNode::Spacer, pad(6.0), UiNode::divider(), pad(6.0)]);
+                        out.extend([pad(ROW_GAP), UiNode::divider()]);
                     }
-                    out.push(UiNode::Spacer);
+                    out.push(pad(ROW_GAP));
                 }
                 out.push(node);
             }
+            // 列距固定，多出來的高度集中在最下方
+            out.push(UiNode::Spacer);
             out
         };
         if count * 74.0 <= height + 6.0 {
@@ -1093,28 +1263,48 @@ impl DiskSpace {
         let chart = self
             .usage_chart(&self.volumes, "已使用空間 · ", true)
             .filter(|_| self.volumes.len() == 4);
-        let charted = chart.is_some();
+        #[allow(clippy::cast_precision_loss)]
+        let gap = if chart.is_some() {
+            3.0
+        } else {
+            ((height - 18.0) / max as f32 - 16.0).clamp(5.0, TABLE_GAP_MAX)
+        };
+        // 列數很多時少一欄，節點數才有上限
+        let both = max <= 8;
+        let (label, other): (_, fn(&DiskVolumeSnapshot) -> u64) = if self.show_free {
+            (USED, |vol: &DiskVolumeSnapshot| vol.used_bytes)
+        } else {
+            (FREE, |vol: &DiskVolumeSnapshot| vol.free_bytes)
+        };
+        let columns = if both { 5 } else { 4 };
         let shown = self.shown(max);
         let actions: Vec<String> = shown.iter().filter_map(|(_, v)| open_action(v)).collect();
         let rows = shown
             .into_iter()
             .map(|(_, vol)| {
-                vec![
+                let mut cells = vec![
                     Cell::Name(drive_name(vol).to_string()),
                     bar_cell(vol),
                     Cell::Value(used_pct_text(vol), usage_ink(used_pct(vol))),
                     Cell::Value(format_bytes(self.metric(vol)), SemanticColor::Primary),
-                ]
+                ];
+                if both {
+                    cells.push(Cell::Value(
+                        format_bytes(other(vol)),
+                        SemanticColor::Primary,
+                    ));
+                }
+                cells
             })
             .collect();
         (
             vec![
                 table_with_actions(
-                    &[-30.0, 1.0, -38.0, -62.0],
-                    &["磁碟", "", "比例", self.metric_label()],
+                    &[-30.0, 1.0, -36.0, -60.0, -60.0][..columns],
+                    &["磁碟", "", "比例", self.metric_label(), label][..columns],
                     rows,
                     &actions,
-                    if charted { 3.0 } else { 5.0 },
+                    gap,
                 ),
                 pad(4.0),
                 chart.unwrap_or(UiNode::Spacer),
@@ -1128,12 +1318,8 @@ impl DiskSpace {
         let summary = self.ring_summary(&all, LEAD_RING_DIP);
         let mut children = match self.volumes.as_slice() {
             [_] => {
-                let nodes = vec![
-                    self.counted_heading(1),
-                    summary,
-                    rule(),
-                    self.chart_or_hint(),
-                ];
+                let mut nodes = vec![self.counted_heading(1), summary, rule()];
+                nodes.extend(self.total_chart());
                 return card(CARD_GAP_COMPACT_DIP, nodes);
             }
             _ => vec![summary, rule()],
@@ -1152,8 +1338,12 @@ impl DiskSpace {
             .iter()
             .flatten()
             .any(|(label, _)| label == "今天");
-        // 下方還有走勢圖時排緊一些
-        let gap = if self.volumes.len() <= 4 { 3.0 } else { 5.0 };
+        // 下方還有走勢圖時排緊一些；列數不多時放鬆到 24 DIP 一列
+        let gap = match self.volumes.len() {
+            ..=4 => 3.0,
+            5 | 6 => TABLE_GAP_MAX,
+            _ => 5.0,
+        };
         let shown = self.shown(max);
         let actions: Vec<String> = shown.iter().filter_map(|(_, v)| open_action(v)).collect();
         let rows = shown
@@ -1214,8 +1404,13 @@ impl DiskSpace {
 
     /// 合計：大數字在左，總容量與變化在右，下方為合計比例條。
     fn number_summary(&self, all: &DiskVolumeSnapshot) -> Vec<UiNode> {
-        let facts = self.capacity_facts(all).split_off(1);
-        let mut facts: Vec<(&str, String)> = facts;
+        // 橫條畫的是已使用：百分比一律跟著「已使用」，不寫在可用的數字上
+        let used = format!("{USED} {}", used_pct_text(all));
+        let label = if self.show_free { FREE } else { &used };
+        let mut facts: Vec<(&str, String)> = self.capacity_facts(all).split_off(1);
+        if self.show_free {
+            facts[0].0 = &used;
+        }
         facts.extend(self.change_facts());
         facts.truncate(3);
         vec![
@@ -1224,14 +1419,7 @@ impl DiskSpace {
                 vec![
                     column(
                         1.0,
-                        vec![
-                            secondary(format!("{} {}", self.metric_label(), {
-                                let pct = used_pct(all);
-                                let pct = if self.show_free { 100.0 - pct } else { pct };
-                                format!("{pct:.0}%")
-                            })),
-                            capacity(self.metric(all), HERO_DIP),
-                        ],
+                        vec![secondary(label), capacity(self.metric(all), HERO_DIP)],
                     )
                     .with_flex_share(1.0),
                     column(
@@ -1255,22 +1443,27 @@ impl DiskSpace {
         let summary = column(CARD_GAP_COMPACT_DIP, self.number_summary(&all));
         children.push(opens(&all, summary));
         children.push(rule());
-        match self.volumes.as_slice() {
-            [_] => children.push(self.chart_or_hint()),
-            [_, _] => {
+        match (self.volumes.as_slice(), self.total_chart()) {
+            ([_], chart) => children.extend(chart),
+            (volumes, None) if volumes.len() <= 3 => children.push(self.even_drives(190.0)),
+            ([_, _], chart) => {
                 children.push(self.bar_columns(16.0));
                 children.push(rule());
-                children.push(self.chart_or_hint());
+                children.extend(chart);
             }
-            _ => {
+            (volumes, chart) => {
                 children.push(self.drive_table(MAX, false));
-                if self.volumes.len() <= 4 {
-                    children.push(rule());
-                    children.push(self.chart_or_hint());
+                if let Some(chart) = chart.filter(|_| volumes.len() <= 4) {
+                    children.extend([rule(), chart]);
                 }
             }
         }
         card(CARD_GAP_COMPACT_DIP, children)
+    }
+
+    /// 走勢出現之前，整塊高度給各磁碟的明細。
+    fn even_drives(&self, height: f32) -> UiNode {
+        column(0.0, self.drive_list(height).0).with_flex_share(1.0)
     }
 
     /// 全部磁碟的合計，並排三格。
@@ -1292,7 +1485,7 @@ impl DiskSpace {
             // 沒有其他磁碟可比較：與總量圓環相同
             children.push(self.ring_summary(only, LEAD_RING_DIP));
             children.push(rule());
-            children.push(self.chart_or_hint());
+            children.extend(self.total_chart());
             return card(CARD_GAP_COMPACT_DIP, children);
         }
         if count == 2 {
@@ -1399,8 +1592,14 @@ impl DiskSpace {
             } else {
                 name
             };
+            // 沒有走勢而且欄寬夠時圓環大一些
+            let ring_dip = if narrow || chart.is_some() {
+                LEAD_RING_DIP
+            } else {
+                WIDE_RING_DIP
+            };
             let mut nodes = vec![
-                lead(ring(vol, String::new()), LEAD_RING_DIP),
+                lead(ring(vol, String::new()), ring_dip),
                 pad(4.0),
                 colored(
                     format!("[center]{name}"),
@@ -1408,16 +1607,13 @@ impl DiskSpace {
                     SemanticColor::Primary,
                 ),
             ];
-            nodes.extend(facts.into_iter().map(|(label, value)| {
+            if narrow {
                 // 四欄時一欄只有約 100 DIP
-                let label = if narrow {
-                    label.trim_start_matches("近 ")
-                } else {
-                    label
-                };
-                detail_row(label, value)
-            }));
-            nodes.push(chart.unwrap_or(UiNode::Spacer));
+                for (label, _) in &mut facts {
+                    *label = label.trim_start_matches("近 ");
+                }
+            }
+            nodes.extend(facts_filling(facts, chart));
             (
                 0.0,
                 vec![opens(vol, column(5.0, nodes).with_flex_share(1.0))],
@@ -1468,7 +1664,6 @@ impl DiskSpace {
 
     fn wide_ring(&self) -> UiNode {
         let all = self.all_disks();
-        let mut side = vec![opens(&all, lead(ring(&all, String::new()), LEAD_RING_DIP))];
         let mut facts: Vec<(&str, String)> = self.capacity_facts(&all);
         facts.extend(self.change_facts());
         let single = self.volumes.len() == 1;
@@ -1480,21 +1675,24 @@ impl DiskSpace {
         if self.volumes.len() >= 4 && chart.is_none() {
             facts.extend(self.extremes());
         }
-        side.extend(
-            facts
-                .into_iter()
-                .map(|(label, value)| detail_row(label, value)),
-        );
-        side.push(chart.unwrap_or(UiNode::Spacer));
-        let (main, shown) = if single {
-            (vec![self.chart_or_hint()], 1)
+        // 沒有走勢時圓環大一些，並與右側平均分配的磁碟一樣上下置中
+        let centred = chart.is_none() && self.volumes.len() <= 3;
+        let ring_dip = if centred {
+            WIDE_RING_DIP
         } else {
-            self.drive_list(279.0)
+            LEAD_RING_DIP
         };
-        let main = if single {
-            main
+        let mut side = vec![opens(&all, lead(ring(&all, String::new()), ring_dip))];
+        if centred {
+            side.insert(0, UiNode::Spacer);
+            side.push(pad(4.0));
+        }
+        side.extend(facts_filling(facts, chart));
+        let (main, shown) = if single {
+            (self.total_chart().into_iter().collect(), 1)
         } else {
-            vec![column(0.0, main).with_flex_share(1.0)]
+            let (list, shown) = self.drive_list(279.0);
+            (vec![column(0.0, list).with_flex_share(1.0)], shown)
         };
         card(
             CARD_GAP_COMPACT_DIP,
@@ -1592,20 +1790,17 @@ impl DiskSpace {
             opens(&all, column(CARD_GAP_COMPACT_DIP, summary)),
             rule(),
         ];
-        match self.volumes.as_slice() {
-            [_] => children.push(self.chart_or_hint()),
-            volumes if volumes.len() <= 3 => {
+        match (self.volumes.len(), self.total_chart()) {
+            (1, chart) => children.extend(chart),
+            (2 | 3, None) => children.push(self.even_drives(200.0)),
+            (2 | 3, chart) => {
                 children.push(self.bar_columns(24.0));
                 children.push(rule());
-                children.push(self.chart_or_hint());
+                children.extend(chart);
             }
-            volumes => {
+            (count, chart) => {
                 children.push(self.drive_table(MAX, true));
-                children.push(if volumes.len() <= 4 {
-                    self.chart_or_hint()
-                } else {
-                    UiNode::Spacer
-                });
+                children.push(chart.filter(|_| count == 4).unwrap_or(UiNode::Spacer));
             }
         }
         card(CARD_GAP_COMPACT_DIP, children)
@@ -1619,23 +1814,33 @@ impl DiskSpace {
             [only] => {
                 children.push(self.ring_summary(only, LEAD_RING_DIP));
                 children.push(rule());
-                children.push(self.chart_or_hint());
+                children.extend(self.total_chart());
             }
             [_, _] | [_, _, _] => {
                 children.push(self.ring_panes());
             }
             volumes if count == 4 => {
+                let chart = self.total_chart();
+                if chart.is_none() {
+                    children.push(UiNode::Spacer);
+                }
                 for (row, pair) in volumes.chunks(2).enumerate() {
                     let tiles = pair
                         .iter()
                         .enumerate()
                         .map(|(i, vol)| column(0.0, vec![self.wide_tile(row * 2 + i, vol, 2)]));
                     children.push(halves(24.0, tiles));
-                    children.push(pad(4.0));
+                    children.push(if chart.is_some() {
+                        pad(4.0)
+                    } else {
+                        UiNode::Spacer
+                    });
                 }
-                children.push(self.total_cells());
                 children.push(rule());
-                children.push(self.chart_or_hint());
+                children.push(self.total_cells());
+                if let Some(chart) = chart {
+                    children.extend([rule(), chart]);
+                }
             }
             _ => {
                 let columns = 3;
@@ -1659,6 +1864,36 @@ impl DiskSpace {
         }
         card(CARD_GAP_COMPACT_DIP, children)
     }
+}
+
+/// 列與列之間平均分配多出來的高度；`ruled` 時以細線分開，`centred` 時上下也留白。
+fn evenly(nodes: Vec<UiNode>, ruled: bool, centred: bool) -> Vec<UiNode> {
+    let mut out = Vec::with_capacity(nodes.len() * 4 + 1);
+    if centred {
+        out.push(UiNode::Spacer);
+    }
+    for (i, node) in nodes.into_iter().enumerate() {
+        if i > 0 {
+            out.push(UiNode::Spacer);
+            if ruled {
+                out.extend([UiNode::divider(), UiNode::Spacer]);
+            }
+        }
+        out.push(node);
+    }
+    if centred {
+        out.push(UiNode::Spacer);
+    }
+    out
+}
+
+/// 明細與其下的走勢；沒有走勢時明細靠上，留白集中在最下方。
+fn facts_filling(facts: Vec<(&str, String)>, chart: Option<UiNode>) -> [UiNode; 2] {
+    let rows = facts
+        .into_iter()
+        .map(|(label, value)| detail_row(label, value))
+        .collect();
+    [column(4.0, rows), chart.unwrap_or(UiNode::Spacer)]
 }
 
 /// 置中的次要字級文字。
@@ -2024,7 +2259,7 @@ mod tests {
         }
         assert!(mode.on_telemetry(&batch(Vec::new())));
         for size in SIZES {
-            assert!(says(&mode, size, "未找到本機磁碟"), "{size:?}");
+            assert!(says(&mode, size, "沒有本機磁碟"), "{size:?}");
         }
 
         mode.on_telemetry(&batch(vec![vol("C:\\", 141, 200)]));

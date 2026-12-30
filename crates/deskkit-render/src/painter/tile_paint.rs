@@ -31,7 +31,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Matrix3x2;
 
-use super::{PaintResourceCache, draw_icon, draw_text, make_brush, mix_color, shade};
+use super::{
+    PaintResourceCache, control_paint, draw_icon, draw_text, make_brush, mix_color, shade,
+};
 use crate::device::SharedGpuDevice;
 use crate::icons::IconSurface;
 use crate::layout::DrawPrimitive;
@@ -40,8 +42,6 @@ use crate::{RenderError, TileImage};
 
 /// Apple App 圖示的圓角比例（圓角半徑 ÷ 邊長）。
 const ICON_CORNER_RATIO: f32 = 0.2237;
-/// 按壓到底時圖示縮小的比例。
-const PRESS_SHRINK: f32 = 0.08;
 /// 按壓到底時圖示疊加的暗度。
 const PRESS_DIM_ALPHA: f32 = 0.22;
 /// 懸停到底時整格底色的不透明度（以前景色淡疊）。
@@ -236,7 +236,7 @@ pub(super) unsafe fn draw_tile(
             ctx.FillRoundedRectangle(&raw const wash, &brush);
         }
 
-        let scaled = side * (1.0 - PRESS_SHRINK * draw.press);
+        let scaled = side * (1.0 - control_paint::PRESS_ICON * draw.press);
         let cx = p.x + p.width * 0.5;
         let cy = p.y + TILE_TOP_INSET_DIP + side * 0.5;
         let shape = rounded_square(cx, cy, scaled);

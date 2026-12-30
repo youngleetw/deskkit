@@ -133,16 +133,18 @@ pub const SHELF_MORE: &str = "@more";
 pub const SHELF_MORE_NAME: &str = "更多小工具";
 
 /// 展示架的固定類別 `(識別鍵, 顯示名稱, 圓點色相, 包含的內建類別)`，依側邊欄順序。
-/// 只有一個小工具的相近類別合併，側邊欄不必捲動就看得完。
+///
+/// 依「拿來做什麼」分：看電腦狀態的都在「系統監測」，按了會有動作的在「控制與捷徑」；用途不同的
+/// （天氣、股市、AI）各自一類，不湊在一起。
 const SHELF_CATEGORIES: [(&str, &str, u16, &[&str]); 8] = [
-    ("system", "系統監測", 211, &["system"]),
-    ("storage", "磁碟與網路", 192, &["storage"]),
-    ("power", "電力與裝置", 135, &["power"]),
-    ("time", "日期與時間", 34, &["time"]),
-    ("focus", "專注與待辦", 4, &["focus"]),
-    ("media", "媒體與音效", 349, &["media"]),
-    ("life-finance", "天氣與財經", 241, &["life", "finance"]),
-    ("ai-tools", "AI 與工具", 280, &["ai", "tools"]),
+    ("system", "系統監測", 211, &["system", "storage", "power"]),
+    ("tools", "控制與捷徑", 50, &["tools"]),
+    ("time", "時間與計時", 28, &["time"]),
+    ("focus", "待辦與便條", 4, &["focus"]),
+    ("media", "影音與相片", 330, &["media"]),
+    ("life", "天氣與生活", 192, &["life"]),
+    ("finance", "股市與財經", 145, &["finance"]),
+    ("ai", "AI 使用量", 280, &["ai"]),
 ];
 
 /// 側邊欄「小工具庫」的一個類別。
@@ -224,14 +226,15 @@ mod tests {
             let shelf = shelf_category_of(family.category_id, &[]);
             assert_ne!(shelf, CATEGORY_OTHER, "{}", family.id);
         }
-        assert_eq!(
-            shelf_category_of("life", &[]),
-            shelf_category_of("finance", &[])
-        );
-        assert_eq!(
-            shelf_category_of("ai", &[]),
-            shelf_category_of("tools", &[])
-        );
+        // 磁碟、網路與電量都是「看電腦狀態」
+        for category in ["system", "storage", "power"] {
+            assert_eq!(shelf_category_of(category, &[]), "system");
+        }
+        // 用途不同的不湊在一起
+        let apart = ["life", "finance", "ai", "tools"].map(|c| shelf_category_of(c, &[]));
+        let mut distinct = apart.to_vec();
+        distinct.dedup();
+        assert_eq!(distinct.len(), apart.len());
     }
 
     #[test]
@@ -244,13 +247,13 @@ mod tests {
             [
                 "全部",
                 "系統監測",
-                "磁碟與網路",
-                "電力與裝置",
-                "日期與時間",
-                "專注與待辦",
-                "媒體與音效",
-                "天氣與財經",
-                "AI 與工具"
+                "控制與捷徑",
+                "時間與計時",
+                "待辦與便條",
+                "影音與相片",
+                "天氣與生活",
+                "股市與財經",
+                "AI 使用量"
             ]
         );
         let rows = shelf_categories(&[custom()], true);

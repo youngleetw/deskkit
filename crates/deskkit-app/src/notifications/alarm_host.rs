@@ -453,7 +453,10 @@ impl Notifier {
                 w.next_wakeup_due_ms = 0;
                 w.dirty = true;
                 if rung.contains(&key) {
-                    w.animator.start_attention_pulse();
+                    w.animator.start_ringing();
+                } else {
+                    // 停止、稍後提醒或改了設定：不再浮起
+                    w.animator.stop_ringing();
                 }
                 continue;
             }

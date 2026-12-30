@@ -42,7 +42,8 @@ pub fn space(height: f32) -> UiNode {
 }
 
 /// 元件的高度：文字是一行，按鈕是指定的高度。
-fn height_of(node: &UiNode) -> f32 {
+#[must_use]
+pub fn height_of(node: &UiNode) -> f32 {
     match node {
         UiNode::Text { size, content, .. } => {
             // 含中文的行比只有數字的高

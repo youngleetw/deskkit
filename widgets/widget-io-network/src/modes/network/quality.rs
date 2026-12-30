@@ -8,8 +8,8 @@ use deskkit_sdk::{
     SemanticColor, UiNode, WidgetSize,
 };
 
-use super::Network;
-use crate::parts::{cells, centered, heading, panes, slim_card, text};
+use super::{CHECK_LINK, Network, OFFLINE};
+use crate::parts::{Blank, cells, centered, heading, pad, panes, slim_card, text};
 use crate::shared::{big_number, colored, column, detail_row, note, row, secondary, title};
 
 /// 一次測試的結果。
@@ -32,6 +32,8 @@ enum Verdict {
     Good,
     Fair,
     Unstable,
+    /// 之前有回應，最近幾乎每次都沒有
+    Lost,
     /// 一次都沒有回應：有些路由器不回應這種測試，不能說是斷線
     Silent,
     Offline,
@@ -44,16 +46,18 @@ impl Verdict {
             Self::Good => "很好",
             Self::Fair => "普通",
             Self::Unstable => "不穩",
-            Self::Silent => "沒有回應",
-            Self::Offline => "沒有連線",
+            Self::Silent | Self::Lost => "沒有回應",
+            Self::Offline => OFFLINE,
         }
     }
 
     const fn color(self) -> SemanticColor {
         match self {
             Self::Measuring => SemanticColor::Tertiary,
-            Self::Good | Self::Fair => SemanticColor::Primary,
+            Self::Good => SemanticColor::Success,
+            Self::Fair => SemanticColor::Primary,
             Self::Silent => SemanticColor::Secondary,
+            Self::Lost => SemanticColor::Danger,
             Self::Unstable | Self::Offline => SemanticColor::Warning,
         }
     }
@@ -184,6 +188,7 @@ impl Link {
             return Verdict::Silent;
         }
         match (self.average(), self.loss_pct().unwrap_or(0)) {
+            (_, 90..) => Verdict::Lost,
             (Some(0..30), 0) => Verdict::Good,
             // 30 次裡少一次還算普通
             (Some(0..100), 0..5) => Verdict::Fair,
@@ -212,8 +217,11 @@ impl Link {
     }
 }
 
+/// 還沒量到的數值。
+const UNKNOWN: &str = "--";
+
 fn ms(value: Option<u32>) -> String {
-    value.map_or_else(|| "—".to_string(), |ms| format!("{ms} ms"))
+    value.map_or_else(|| UNKNOWN.to_string(), |ms| format!("{ms} ms"))
 }
 
 impl Network {
@@ -226,7 +234,7 @@ impl Network {
         }
     }
 
-    /// 大數字；不到 1 毫秒寫成 `<1`，沒有數值時為「—」。
+    /// 大數字；不到 1 毫秒寫成 `<1`，沒有數值時為「--」。
     fn delay_hero(&self, size: f32) -> UiNode {
         let delay = self
             .link
@@ -235,7 +243,7 @@ impl Network {
         match delay {
             Some(0) => big_number("<1", "ms", size),
             Some(ms) => big_number(&ms.to_string(), "ms", size),
-            None => big_number("—", "", size),
+            None => big_number(UNKNOWN, "", size),
         }
     }
 
@@ -248,8 +256,8 @@ impl Network {
     fn loss_text(&self) -> String {
         match self.link_verdict() {
             Verdict::Measuring => "到路由器".to_string(),
-            Verdict::Offline if self.link.last_ok.is_empty() => "檢查網路線或 Wi-Fi".to_string(),
-            Verdict::Offline => format!("上次正常 {}", self.link.last_ok),
+            Verdict::Offline if self.link.last_ok.is_empty() => CHECK_LINK.to_string(),
+            Verdict::Offline | Verdict::Lost => format!("上次正常 {}", self.link.last_ok),
             Verdict::Silent => "路由器不回應測試".to_string(),
             _ => format!("遺失 {}%", self.link.loss_pct().unwrap_or(0)),
         }
@@ -263,7 +271,15 @@ impl Network {
         ]
     }
 
-    pub(super) fn render_quality(&self, size: WidgetSize) -> UiNode {
+    pub(super) fn render_quality(&self, size: WidgetSize, blank: Blank) -> UiNode {
+        if self.net.is_none() && self.link.loss_pct().is_none() {
+            return blank.waiting(size, &self.wait);
+        }
+        // 沒有連線，最近 15 分鐘也沒有量到任何一次：沒有東西可畫
+        if self.link_verdict() == Verdict::Offline && self.link.loss_pct().is_none() {
+            let detail = self.loss_text();
+            return blank.card(size, OFFLINE, Some(&detail), SemanticColor::Warning);
+        }
         match size {
             WidgetSize::Narrow1x2 => self.quality_narrow(),
             WidgetSize::Short2x1 => self.quality_short(),
@@ -291,12 +307,17 @@ impl Network {
         let number = match self.link.delay().filter(|_| verdict != Verdict::Offline) {
             Some(0) => "<1".to_string(),
             Some(ms) => ms.to_string(),
-            None => "—".to_string(),
+            None => UNKNOWN.to_string(),
         };
         let mut nodes = vec![
-            centered(text("[wifi]", 22.0, 500, SemanticColor::Secondary)),
+            centered(text("[wifi]", 22.0, 500, verdict.color())),
             UiNode::Spacer,
-            centered(text(number, 24.0, 500, SemanticColor::Primary)),
+            text(
+                format!("[center]{number}"),
+                24.0,
+                500,
+                SemanticColor::Primary,
+            ),
             line("ms".to_string(), SemanticColor::Secondary),
             UiNode::Spacer,
         ];
@@ -304,10 +325,13 @@ impl Network {
             verdict,
             Verdict::Measuring | Verdict::Offline | Verdict::Silent
         ) {
-            nodes.push(line(
-                format!("遺失{}%", self.link.loss_pct().unwrap_or(0)),
-                SemanticColor::Secondary,
-            ));
+            // 「遺失 100%」比直條寬
+            let loss = if self.link.loss_pct() == Some(100) {
+                "全部遺失".to_string()
+            } else {
+                self.loss_text()
+            };
+            nodes.push(line(loss, SemanticColor::Secondary));
         }
         nodes.push(line(verdict.text().to_string(), verdict.color()));
         slim_card(nodes)
@@ -419,7 +443,7 @@ impl Network {
             let loss = self
                 .link
                 .loss_pct()
-                .map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
+                .map_or_else(|| UNKNOWN.to_string(), |pct| format!("{pct}%"));
             rows.push(detail_row("遺失", loss));
         }
         rows.extend(
@@ -456,8 +480,8 @@ impl Network {
                     .with_flex_share(1.0),
                 ],
             ),
-            UiNode::Spacer,
-            self.link.chart(width, 104),
+            pad(6.0),
+            self.link.chart(width, 106),
             row(4.0, vec![note("15 分鐘前"), UiNode::Spacer, note("現在")]),
             UiNode::Spacer,
             cells(&self.numbers(), 3),
@@ -469,11 +493,11 @@ impl Network {
         nodes
     }
 
-    /// 連線名稱與速度；沒有連線時速度為「—」。
+    /// 連線名稱與速度；沒有連線時速度為「--」。
     fn quality_link_facts(&self) -> [(&'static str, String); 3] {
         let speed = |rate: String| {
             if rate.is_empty() {
-                "—".to_string()
+                UNKNOWN.to_string()
             } else {
                 rate
             }
@@ -506,27 +530,36 @@ impl Network {
                 )
             }));
         }
-        nodes.push(UiNode::Spacer);
+        nodes.push(pad(12.0));
         nodes.push(heading("回應時間", Some("15 分鐘".to_string())));
-        nodes.extend(self.link.spread().map(|(name, count, share)| {
-            row(
-                8.0,
-                vec![
-                    column(0.0, vec![note(name)]).with_width(62.0),
-                    column(
-                        0.0,
-                        vec![UiNode::ProgressBar {
-                            label: String::new(),
-                            ratio: share,
-                            value_text: String::new(),
-                            color: SemanticColor::Accent,
-                        }],
-                    )
-                    .with_flex_share(1.0),
-                    row(0.0, vec![UiNode::Spacer, secondary(count.to_string())]).with_width(20.0),
-                ],
-            )
-        }));
+        nodes.extend(self.link.spread().into_iter().enumerate().map(
+            |(i, (name, count, share))| {
+                // 最後兩列是「超過 50 ms」與「沒有回應」
+                let slow = i >= 3;
+                row(
+                    8.0,
+                    vec![
+                        column(0.0, vec![note(name)]).with_width(62.0),
+                        column(
+                            0.0,
+                            vec![UiNode::ProgressBar {
+                                label: String::new(),
+                                ratio: share,
+                                value_text: String::new(),
+                                color: if slow {
+                                    SemanticColor::Warning
+                                } else {
+                                    SemanticColor::Accent
+                                },
+                            }],
+                        )
+                        .with_flex_share(1.0),
+                        row(0.0, vec![UiNode::Spacer, secondary(count.to_string())])
+                            .with_width(20.0),
+                    ],
+                )
+            },
+        ));
         nodes.push(UiNode::Spacer);
         if let Some(pct) = self.connected().and_then(|net| net.wifi_signal_pct) {
             nodes.push(detail_row("訊號", format!("{pct}%")));
@@ -559,6 +592,10 @@ mod tests {
         let mut mode = Network::default();
         mode.configure("network_display_style", "quality");
         mode.configure("net_quality_state", state);
+        mode.net = Some(deskkit_sdk::NetworkSnapshot {
+            is_connected: true,
+            ..Default::default()
+        });
         mode
     }
 
@@ -572,6 +609,8 @@ mod tests {
             ("v1;200.180;14:02;", Verdict::Unstable),
             ("v1;3.x.3;14:02;14:01", Verdict::Unstable),
             ("v1;x.x;;14:01", Verdict::Silent),
+            // 曾經正常：幾乎全部遺失不只是「不穩」
+            ("v1;x.x.x;14:02;14:05", Verdict::Lost),
             ("v1;3.3.n;14:02;14:03", Verdict::Offline),
             // 後面的留空不算最近一次
             ("v1;3._._;14:02;", Verdict::Good),
@@ -612,7 +651,7 @@ mod tests {
         for size in SIZES {
             let waiting = joined(&mode("").render(size));
             assert!(
-                waiting.contains("測量中…") && waiting.contains('—'),
+                waiting.contains("測量中…") && waiting.contains(UNKNOWN),
                 "{size:?} {waiting}"
             );
             assert!(!waiting.contains("0%"), "{size:?} {waiting}");

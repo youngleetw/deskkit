@@ -9,8 +9,9 @@ fn device_list_skips_bad_entries_and_clamps_volume() {
     assert_eq!(parsed[0].icon(), "speaker");
     assert_eq!((parsed[1].volume_pct, parsed[1].muted), (100, true));
     assert_eq!(parsed[1].icon(), "speaker_mute");
-    assert_eq!(parsed[1].value_text(), "靜音");
-    assert!(parsed[1].ratio().abs() < f32::EPSILON);
+    // 靜音時仍是原本的音量
+    assert_eq!(parsed[1].value_text(), "100%");
+    assert!((parsed[1].ratio() - 1.0).abs() < f32::EPSILON);
     // 空字串＝沒有輸出裝置；全部無效＝保留舊清單
     assert_eq!(parse_devices(" "), Some(Vec::new()));
     assert_eq!(parse_devices("garbage"), None);
@@ -127,6 +128,11 @@ fn titles_wrap_where_a_reader_would_break_them() {
     assert_eq!(
         wrap_title(long, 128.0, &sizes, 2).0.to_bits(),
         14.0_f32.to_bits()
+    );
+    // 最後一行不會只剩一個字
+    assert_eq!(
+        wrap_title("第七盞路燈", 52.0, &[12.0], 2).1,
+        ["第七盞", "路燈"]
     );
     assert_eq!(wrap_lines("", 52.0, 12.0, 2), [""]);
 }

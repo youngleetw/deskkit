@@ -183,7 +183,10 @@ fn write_configs(dir: &Path, jobs: Vec<ConfigJob>, snapshot: bool) -> ConfigOutc
     for job in jobs {
         let declared: BTreeSet<String> =
             job.manifest.config.iter().map(|f| f.key.clone()).collect();
-        let (incoming, _) = layout_bundle::exportable_config(&job.incoming, Some(&declared));
+        // 舊情境存的是當時的設定：先換成現在的項目，再濾掉資訊清單沒有宣告的
+        let mut incoming = job.incoming;
+        deskkit_common::host_options::upgrade(&job.manifest, &mut incoming);
+        let (incoming, _) = layout_bundle::exportable_config(&incoming, Some(&declared));
         let path = config_file_path(dir, &job.storage);
         // 讀取、合併、保留原始檔與寫入在同一次持鎖內（`FP-14`）：延後中的便條內容先落盤並一起合併，
         // 之後排入的新內容也不會在這次寫入前落盤而被蓋掉

@@ -261,6 +261,10 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
     /// # Errors
     /// 位圖無法讀回時回傳 [`RenderError`]。
     pub fn drift(&mut self) -> Result<ManagerBenchDrift, RenderError> {
+        // 輸入改變了捲動的目標、還沒輪到下一格：先照平常的一格畫上去
+        if self.runtime.ui.animating {
+            self.runtime.redraw_step(HWND::default());
+        }
         // 已經換了內容、還在等這一輪做完的卡片先畫上去
         self.runtime
             .redraw_damage(HWND::default(), &Damage::Areas(Vec::new()));
@@ -377,7 +381,7 @@ impl<'a, 'b> ManagerBench<'a, 'b> {
         }
     }
 
-    fn input(&mut self, act: ManagerBenchAct) {
+    pub(super) fn input(&mut self, act: ManagerBenchAct) {
         let hwnd = HWND::default();
         self.turns = self.turns.wrapping_add(1);
         if act == ManagerBenchAct::Scroll {

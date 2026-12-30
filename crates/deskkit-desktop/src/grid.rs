@@ -361,83 +361,6 @@ pub(crate) fn grid_extent(work_area: RectI32, cfg: GridConfig) -> (i32, i32) {
     (usable(work_area.width), usable(work_area.height))
 }
 
-/// 即時拖移防碰撞解算：阻止小工具覆蓋桌面圖示或其他小工具，並沿無阻礙軸順滑側移。
-#[must_use]
-#[allow(dead_code)]
-pub(crate) fn resolve_drag_position(
-    proposed: RectI32,
-    current: RectI32,
-    obstacles: &[RectI32],
-) -> RectI32 {
-    let collides = |r: RectI32| obstacles.iter().any(|o| o.intersects(r));
-    if !collides(proposed) {
-        return proposed;
-    }
-
-    // 1. 優先嘗試單軸滑動（沿圖示或卡片外緣流暢貼邊滑行）
-    let slide_x = RectI32::new(proposed.x, current.y, proposed.width, proposed.height);
-    let slide_y = RectI32::new(current.x, proposed.y, proposed.width, proposed.height);
-    let ok_x = !collides(slide_x);
-    let ok_y = !collides(slide_y);
-    match (ok_x, ok_y) {
-        (true, true) => {
-            let dx =
-                i64::from(proposed.x - slide_x.x).pow(2) + i64::from(proposed.y - slide_x.y).pow(2);
-            let dy =
-                i64::from(proposed.x - slide_y.x).pow(2) + i64::from(proposed.y - slide_y.y).pow(2);
-            return if dx <= dy { slide_x } else { slide_y };
-        }
-        (true, false) => return slide_x,
-        (false, true) => return slide_y,
-        (false, false) => {}
-    }
-
-    // 2. 若游標快速跨越阻擋物，尋找撞擊目標四邊外緣最近的無重疊貼邊位置
-    if let Some(blocker) = obstacles.iter().find(|o| o.intersects(proposed)) {
-        let tangents = [
-            RectI32::new(
-                blocker.x - proposed.width - 2,
-                proposed.y,
-                proposed.width,
-                proposed.height,
-            ),
-            RectI32::new(
-                blocker.right() + 2,
-                proposed.y,
-                proposed.width,
-                proposed.height,
-            ),
-            RectI32::new(
-                proposed.x,
-                blocker.y - proposed.height - 2,
-                proposed.width,
-                proposed.height,
-            ),
-            RectI32::new(
-                proposed.x,
-                blocker.bottom() + 2,
-                proposed.width,
-                proposed.height,
-            ),
-        ];
-        let mut best: Option<(i64, RectI32)> = None;
-        for cand in tangents {
-            if !collides(cand) {
-                let d =
-                    i64::from(cand.x - proposed.x).pow(2) + i64::from(cand.y - proposed.y).pow(2);
-                if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, cand));
-                }
-            }
-        }
-        if let Some((_, rect)) = best {
-            return rect;
-        }
-    }
-
-    current
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,11 +649,5 @@ mod tests {
             .expect("finds nearest free slot");
         assert!(!nearest.intersects(icon));
         assert!(nearest.x < 400 && nearest.y < 400);
-
-        // 即時拖移撞向圖示時，沿外緣滑行且絕不覆蓋圖示
-        let current = RectI32::new(140, 24, 160, 160);
-        let proposed = RectI32::new(50, 24, 160, 160);
-        let resolved = resolve_drag_position(proposed, current, &[icon]);
-        assert!(!resolved.intersects(icon));
     }
 }

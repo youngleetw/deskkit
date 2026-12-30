@@ -271,10 +271,10 @@ impl Bench<'_> {
         Ok(())
     }
 
-    /// 整張卡片的動畫，每秒 144 格：進場、桌面淡化、按鈕懸停與按下。
+    /// 整張卡片的動畫，每秒 144 格：進場、桌面淡化、內容淡化、按鈕懸停與按下、開關。
     fn poses(&self, size: WidgetSize) -> Result<()> {
         type Start = fn(&mut WidgetAnimator, usize);
-        let starts: [(&str, bool, Start); 4] = [
+        let starts: [(&str, bool, Start); 6] = [
             ("進場", true, |_, _| {}),
             ("桌面淡化", false, |a, round| {
                 a.set_sonoma_faded(round % 2 == 0);
@@ -285,22 +285,30 @@ impl Bench<'_> {
             ("按下", false, |a, round| {
                 a.set_pressed_action((round % 2 == 0).then_some("go"));
             }),
+            ("內容淡化", false, |a, _| a.start_content_fade()),
+            ("開關", false, |_, _| {}),
         ];
-        let tree = UiNode::VStack {
-            gap: 6.0,
-            padding: 14.0,
-            children: vec![
-                UiNode::text("記憶體", 12.0, false),
-                UiNode::text("31%", 30.0, true),
-                UiNode::text("共 32 GB", 11.0, false),
-                UiNode::Button {
-                    action_id: "go".to_string(),
-                    label: "開始".to_string(),
-                    icon: Some("play".to_string()),
-                },
-            ],
-        }
-        .to_flat_nodes();
+        let tree = |on: bool| {
+            UiNode::VStack {
+                gap: 6.0,
+                padding: 14.0,
+                children: vec![
+                    UiNode::Button {
+                        action_id: "wifi".to_string(),
+                        label: String::new(),
+                        icon: Some(if on { "switch_on" } else { "switch_off" }.to_string()),
+                    },
+                    UiNode::text("31%", 30.0, true),
+                    UiNode::text("共 32 GB", 11.0, false),
+                    UiNode::Button {
+                        action_id: "go".to_string(),
+                        label: "開始".to_string(),
+                        icon: Some("play".to_string()),
+                    },
+                ],
+            }
+            .to_flat_nodes()
+        };
         for (label, entrance, start) in starts {
             for (glass, glass_pct) in GLASS {
                 let mut card = self.card(size, glass_pct);
@@ -316,6 +324,7 @@ impl Bench<'_> {
                         card.animator = WidgetAnimator::new_with_entrance(true);
                         card.now = Instant::now() + Duration::from_secs(1);
                     }
+                    let tree = tree(label == "開關" && round % 2 == 0);
                     let _ = card.animator.advance(&tree, card.now);
                     start(&mut card.animator, round);
                     loop {
@@ -326,6 +335,7 @@ impl Bench<'_> {
                         packet.opacity = card.animator.opacity();
                         packet.scale = card.animator.scale();
                         packet.sonoma_fade = card.animator.sonoma_fade_factor();
+                        card.surface.set_content_fade(card.animator.content_fade());
                         let shown = card.surface.draw_frame(
                             self.gpu,
                             &mut card.resources,

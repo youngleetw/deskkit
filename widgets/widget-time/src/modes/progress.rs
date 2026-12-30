@@ -13,7 +13,7 @@ use deskkit_sdk::{
 
 use crate::shared::{
     Env, caption, card, card_row, centered_caption, centered_row, hstack, is_on, middle_column,
-    slim_card, text, title, vstack,
+    slim_card, subtitle, text, title, vstack,
 };
 
 const DAY_SECS: u64 = 86_400;
@@ -247,7 +247,7 @@ impl Progress {
             (WidgetSize::Tall2x4, Style::Bars) => self.render_tall_bars(&now),
             (WidgetSize::Tall2x4, Style::Rings) => self.render_tall_rings(&now),
             (WidgetSize::Medium4x2, Style::Bars) => self.render_medium_bars(&now),
-            (WidgetSize::Medium4x2, Style::Rings) => card_row(12.0, self.rings(&now, &ALL_SCOPES)),
+            (WidgetSize::Medium4x2, Style::Rings) => self.render_medium_rings(&now),
             (WidgetSize::Large4x4, Style::Bars) => self.bars_large(&now),
             (WidgetSize::Large4x4, Style::Rings) => self.rings_large(&now),
             (WidgetSize::XLarge6x4, Style::Bars) => self.bars_wide(&now),
@@ -293,11 +293,13 @@ impl Progress {
         }
     }
 
-    fn rings(&self, now: &LocalDateTime, scopes: &[Scope]) -> Vec<UiNode> {
-        scopes
-            .iter()
-            .map(|&scope| Self::ring(scope.label(), self.of(scope, now)))
-            .collect()
+    /// 四個範圍並排，各有剩餘時間；整組在卡片高度的中央。
+    fn render_medium_rings(&self, now: &LocalDateTime) -> UiNode {
+        let rings = ALL_SCOPES.map(|scope| Self::labelled_ring(scope, self.of(scope, now)));
+        card(
+            0.0,
+            vec![UiNode::Spacer, hstack(12.0, rings.into()), UiNode::Spacer],
+        )
     }
 
     fn others(&self) -> impl Iterator<Item = Scope> + '_ {
@@ -382,8 +384,8 @@ impl Progress {
             0.0,
             vec![
                 title(self.focus.label()),
-                Self::number(progress, 48.0),
-                caption(self.focus.remaining_text(progress)),
+                Self::number(progress, 44.0),
+                subtitle(self.focus.remaining_text(progress)),
                 Self::focus_bar(progress),
             ],
         )];
@@ -449,7 +451,7 @@ impl Progress {
                 Style::Bars | Style::YearDots => vec![
                     title(self.focus.label()),
                     Self::number(progress, 40.0),
-                    caption(remaining),
+                    subtitle(remaining),
                     UiNode::Spacer,
                     Self::focus_bar(progress),
                 ],
@@ -464,7 +466,7 @@ impl Progress {
             vec![
                 title(self.focus.label()),
                 Self::number(progress, 40.0),
-                caption(self.focus.remaining_text(progress)),
+                subtitle(self.focus.remaining_text(progress)),
                 UiNode::Spacer,
                 Self::focus_bar(progress),
             ],
@@ -601,6 +603,11 @@ mod tests {
                 for expected in ["今天", "75%", "本週", "68%", "本月", "31%", "今年", "94%"]
                 {
                     assert!(all.contains(expected), "{style} {size:?}: {all}");
+                }
+                if style == "rings" {
+                    for expected in ["剩 6 小時", "剩 3 天", "剩 22 天"] {
+                        assert!(all.contains(expected), "{size:?}: {all}");
+                    }
                 }
             }
         }

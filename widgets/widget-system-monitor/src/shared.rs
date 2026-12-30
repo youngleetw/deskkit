@@ -40,10 +40,15 @@ impl Levels {
     /// 焦點數字的顏色：正常時為主要文字色，需要注意時才上色。
     #[must_use]
     pub fn text_color(self, pct: f32) -> SemanticColor {
-        match self.color(pct) {
-            SemanticColor::Accent => SemanticColor::Primary,
-            other => other,
-        }
+        text_ink(self.color(pct))
+    }
+}
+
+/// 圖形顏色對應的數字顏色：強調色的圖形旁是主要文字色，警示色則兩者相同。
+fn text_ink(graphic: SemanticColor) -> SemanticColor {
+    match graphic {
+        SemanticColor::Accent => SemanticColor::Primary,
+        alert => alert,
     }
 }
 
@@ -427,225 +432,40 @@ pub fn split_card(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
-/// 沒有資料時卡片保留的骨架；字串是照常顯示、但沒有數值的項目名稱。
-#[derive(Debug, Clone, Copy)]
-pub enum Blank<'a> {
-    /// 空的圓環
-    Ring(&'a [&'a str]),
-    /// 每個項目一個空的圓環
-    Rings(&'a [&'a str]),
-    /// 只有格線的走勢圖
-    Chart(&'a [&'a str]),
-    /// 每個項目一條空的軌道（名稱可為空字串）
-    Tracks(&'a [&'a str]),
-}
+/// 等太久仍沒有讀數時的說明。
+pub const UNREADABLE: &str = "無法取得讀數";
 
-/// 沒有資料時說明文字的字級 (DIP)。
-const MESSAGE_SIZE: f32 = 15.0;
-
-/// 走勢圖位置的空格線。
-fn blank_grid() -> UiNode {
-    UiNode::Sparkline {
-        points: Vec::new(),
-        secondary: None,
-        auto_scale: false,
-        color: SemanticColor::Tertiary,
-    }
-    .with_grid_lines(3)
-}
-
-fn blank_ring(label: &str) -> UiNode {
-    ring(label, 0.0, String::new(), SemanticColor::Tertiary)
-}
-
-/// 單一的空圓環：大尺寸時與有資料的圓環一樣大並置中，不撐滿整張卡片。
-fn blank_focus_ring(size: WidgetSize) -> UiNode {
-    let ring = blank_ring("");
-    if !matches!(
-        size,
-        WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
-    ) {
-        return ring;
-    }
-    let ring = fixed_column(RING_DIP, 0.0, vec![ring]);
-    let middle = row(0.0, vec![UiNode::Spacer, ring, UiNode::Spacer]);
-    stack(0.0, vec![UiNode::Spacer, middle, UiNode::Spacer])
-}
-
-/// 每個項目一個空的圓環，等寬並排。
-fn blank_rings(names: &[&str], size: WidgetSize) -> UiNode {
-    let line = |names: &[&str]| {
-        row(
-            16.0,
-            names
-                .iter()
-                .map(|name| flex_column(0.0, vec![blank_ring(name)]))
-                .collect(),
-        )
-    };
-    // 6×4 的右欄排不下四個並列的圓環
-    if size == WidgetSize::XLarge6x4 && names.len() > 3 {
-        stack(16.0, names.chunks(2).map(line).collect())
-    } else {
-        line(names)
-    }
-}
-
-/// 一條空的軌道；有名稱時在左側。
-fn blank_track(name: &str) -> UiNode {
-    let empty = flex_column(0.0, vec![bar(0.0, SemanticColor::Tertiary)]);
-    if name.is_empty() {
-        row(0.0, vec![empty])
-    } else {
-        row(
-            8.0,
-            vec![stack(0.0, vec![note(name)]).with_width(32.0), empty],
-        )
-    }
-}
-
-/// 只有名稱、沒有數值的項目列。
-fn blank_labels(names: &[&str]) -> Vec<UiNode> {
-    names
-        .iter()
-        .map(|name| stat_row(name, String::new(), LABEL_SIZE))
-        .collect()
-}
-
-/// 直條與橫條沒有資料時的卡片：圓環風格保留一個空的圓環，其餘只有名稱與說明。
-fn slim_empty(size: WidgetSize, heading: &str, message: &str, blank: Blank<'_>) -> UiNode {
-    let ringed = matches!(blank, Blank::Ring(_) | Blank::Rings(_));
-    if size == WidgetSize::Short2x1 {
-        let words = stack(
+/// 沒有可顯示的資料時的卡片：標題列以下置中說明原因，不列沒有數值的名稱與空的圖形。
+#[must_use]
+pub fn empty_card(size: WidgetSize, heading: &str, symbol: &str, message: &str) -> UiNode {
+    match size {
+        WidgetSize::Narrow1x2 => {
+            let ink = SemanticColor::Secondary;
+            let mut children = vec![centered(heading, LABEL_SIZE, 600, ink)];
+            // 一行最多四個字：較長的說明在詞的交界分成兩行
+            let split = ["沒有", "無法取得"].into_iter().find_map(|head| {
+                let rest = message.strip_prefix(head)?;
+                (message.chars().count() > 4).then_some((head, rest))
+            });
+            let (first, second) = split.map_or((message, None), |(a, b)| (a, Some(b)));
+            children.extend(
+                std::iter::once(first)
+                    .chain(second)
+                    .map(|line| centered(line, LABEL_SIZE, 400, ink)),
+            );
+            slim_card(4.0, children)
+        }
+        WidgetSize::Short2x1 => slim_card(
             2.0,
             vec![
-                title(heading),
-                text(message, LABEL_SIZE, 500, SemanticColor::Secondary),
-            ],
-        );
-        return if ringed {
-            let ring = blank_ring("").with_width(SLIM_RING);
-            slim_card(0.0, vec![row(6.0, vec![ring, words])])
-        } else {
-            slim_card(0.0, vec![words])
-        };
-    }
-    // 一行最多四個字：較長的說明分成兩行
-    let chars: Vec<char> = message.chars().collect();
-    let mut children = Vec::with_capacity(4);
-    if ringed {
-        children.push(row(0.0, vec![blank_ring("").with_width(SLIM_RING)]));
-    }
-    children.push(centered(heading, LABEL_SIZE, 600, SemanticColor::Secondary));
-    children.extend(chars.chunks(4).map(|line| {
-        centered(
-            line.iter().collect::<String>(),
-            LABEL_SIZE,
-            400,
-            SemanticColor::Secondary,
-        )
-    }));
-    slim_card(4.0, children)
-}
-
-/// 沒有可顯示的資料時的卡片：與有資料時相同的骨架（標題、空的圖形、項目名稱）加一行說明，沒有任何數值。
-#[must_use]
-pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'_>) -> UiNode {
-    let says = |prefix: &str, size| {
-        text(
-            format!("{prefix}{message}"),
-            size,
-            500,
-            SemanticColor::Secondary,
-        )
-    };
-    let track = |name: &&str| blank_track(name);
-    let (names, graphic) = match blank {
-        Blank::Ring(names) => (names, blank_focus_ring(size)),
-        Blank::Rings(names) => (&[][..], blank_rings(names, size)),
-        Blank::Chart(names) => (names, blank_grid()),
-        Blank::Tracks(names) => (
-            &[][..],
-            stack(4.0, spread(names.iter().map(track).collect())),
-        ),
-    };
-    match (size, blank) {
-        (WidgetSize::Narrow1x2 | WidgetSize::Short2x1, _) => {
-            slim_empty(size, heading, message, blank)
-        }
-        (WidgetSize::Small2x2, Blank::Ring(_)) => card(
-            4.0,
-            vec![title(heading), graphic, says("[center]", TITLE_SIZE)],
-        ),
-        (WidgetSize::Small2x2 | WidgetSize::Tall2x4, Blank::Rings(names)) => {
-            empty_card(size, heading, message, Blank::Tracks(names))
-        }
-        (WidgetSize::Tall2x4, Blank::Tracks(_)) => {
-            card(10.0, vec![title(heading), says("", MESSAGE_SIZE), graphic])
-        }
-        (WidgetSize::Tall2x4, _) => {
-            let mut children = vec![title(heading), says("", MESSAGE_SIZE), graphic];
-            if !names.is_empty() {
-                children.push(UiNode::divider());
-                children.push(stack(6.0, blank_labels(names)));
-            }
-            card(8.0, children)
-        }
-        (WidgetSize::Small2x2, Blank::Tracks(names)) => {
-            let mut children = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
-            children.extend(names.iter().take(3).map(track));
-            card(4.0, children)
-        }
-        (WidgetSize::Medium4x2, Blank::Ring(_)) => {
-            let mut right = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
-            right.extend(blank_labels(names));
-            split_card(
-                20.0,
-                vec![
-                    fixed_column(120.0, 0.0, vec![graphic]),
-                    flex_column(6.0, right),
-                ],
-            )
-        }
-        (WidgetSize::Medium4x2, Blank::Rings(_)) => card(
-            6.0,
-            vec![
-                row(
-                    8.0,
-                    vec![title(heading), UiNode::Spacer, says("", TITLE_SIZE)],
-                ),
-                stack(0.0, vec![graphic]),
+                centered(heading, TITLE_SIZE, 600, SemanticColor::Secondary),
+                centered(message, LABEL_SIZE, 500, SemanticColor::Secondary),
             ],
         ),
-        (WidgetSize::Small2x2, Blank::Chart(_)) => {
-            card(4.0, vec![title(heading), says("", MESSAGE_SIZE), graphic])
-        }
-        (WidgetSize::Medium4x2, _) => split_card(
-            18.0,
-            vec![
-                fixed_column(122.0, 4.0, vec![title(heading), says("", MESSAGE_SIZE)]),
-                flex_column(0.0, vec![graphic]),
-            ],
-        ),
-        (WidgetSize::Large4x4, _) => {
-            let mut children = vec![title(heading), says("", MESSAGE_SIZE), graphic];
-            if !names.is_empty() {
-                children.push(UiNode::divider());
-                children.push(stack(7.0, blank_labels(names)));
-            }
-            card(10.0, children)
-        }
-        (WidgetSize::XLarge6x4, _) => {
-            let mut left = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
-            left.extend(blank_labels(names));
-            split_card(
-                18.0,
-                vec![
-                    fixed_column(186.0, 8.0, left),
-                    UiNode::v_divider(),
-                    flex_column(0.0, vec![graphic]),
-                ],
-            )
+        _ => {
+            let detail = (message == UNREADABLE).then_some("稍後會自動重試");
+            let body = deskkit_sdk::empty_state(size, symbol, message, detail, None);
+            card(0.0, vec![title(heading), body])
         }
     }
 }
@@ -669,17 +489,16 @@ pub fn header(heading: impl Into<String>, detail: Option<String>) -> UiNode {
 /// 「標籤 …… 數值」列。
 #[must_use]
 pub fn stat_row(label: &str, value: impl Into<String>, size: f32) -> UiNode {
-    let value = value.into();
+    value_row(label, &value.into(), size, SemanticColor::Primary)
+}
+
+fn value_row(label: &str, value: &str, size: f32, ink: SemanticColor) -> UiNode {
     row(
         8.0,
         vec![
             text(label, size, 400, SemanticColor::Secondary),
             UiNode::Spacer,
-            crate::ranking::fit_missing(
-                number(value.as_str(), size, 500, SemanticColor::Primary),
-                &value,
-                size,
-            ),
+            crate::ranking::fit_missing(number(value, size, 500, ink), value, size),
         ],
     )
 }
@@ -774,7 +593,7 @@ pub fn line_meter(
             bar(ratio, color).with_flex_share(1.0),
             right_number(
                 crate::ranking::fit_missing(
-                    number(value.as_str(), LABEL_SIZE, 500, SemanticColor::Primary),
+                    number(value.as_str(), LABEL_SIZE, 500, text_ink(color)),
                     &value,
                     LABEL_SIZE,
                 ),
@@ -838,7 +657,8 @@ pub fn meter(
     color: SemanticColor,
     size: f32,
 ) -> UiNode {
-    stack(0.0, vec![stat_row(label, value, size), bar(ratio, color)])
+    let head = value_row(label, &value.into(), size, text_ink(color));
+    stack(0.0, vec![head, bar(ratio, color)])
 }
 
 /// 使用率圓環。有負載時至少畫出 2% 的弧，避免只剩一顆圓點。
@@ -1027,7 +847,7 @@ mod tests {
             4.0,
             vec![
                 header("標題", Some("右側".to_string())),
-                trend_block("", &History::seconds(), SemanticColor::Accent, 2),
+                trend_block("", &History::recent(), SemanticColor::Accent, 2),
                 meter("甲", "1", 0.5, SemanticColor::Accent, LABEL_SIZE),
             ],
         );

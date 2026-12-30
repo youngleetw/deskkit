@@ -12,10 +12,10 @@ use deskkit_sdk::{
 };
 
 use crate::outputs::{self, OutputPicker};
-use crate::panel::preset_payload;
+use crate::panel::{ROW_DIP, preset_payload, presets};
 use crate::shared::{
     MixerDevice, PACKAGE_ID, apply_device_push, card, column, fit_font_size, flatten, icon_button,
-    label, row, sync_default_device, value, volume_from_payload, volume_slider, volume_text,
+    label, row, sync_default_device, value, volume_color, volume_from_payload, volume_slider,
 };
 
 mod compact;
@@ -295,7 +295,14 @@ impl Widget for VolumeMixerMode {
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         // 1×2 與 2×1 放不下清單
         if self.outputs.is_open(&self.devices) && !ctx.size.is_slim() {
-            return self.outputs.render(ctx, &self.devices);
+            let above = (ctx.height_dip > 200.0).then(|| {
+                let out = self.active_output();
+                let items = vec![Self::title(), Self::hero(&out), out.slider()];
+                (column(2.0, items), MASTER_DIP)
+            });
+            let below =
+                large::has_presets(ctx.size, self.devices.len()).then(|| (presets(), ROW_DIP));
+            return self.outputs.render(ctx, &self.devices, above, below);
         }
         let out = self.active_output();
         if out.volume_pct.is_none() {
@@ -327,10 +334,10 @@ struct ActiveOutput {
 }
 
 impl ActiveOutput {
-    /// 大數字：百分比或「靜音」；沒有資料時留空，不以 0 或符號代替。
+    /// 大數字：百分比（靜音時是原本的音量）；沒有資料時留空，不以 0 或符號代替。
     fn value_text(&self) -> String {
         self.volume_pct
-            .map_or_else(String::new, |pct| volume_text(pct, self.muted))
+            .map_or_else(String::new, |pct| format!("{pct}%"))
     }
 
     fn slider(&self) -> UiNode {
@@ -386,11 +393,9 @@ impl VolumeMixerMode {
         label("音量", 13.0, 600, SemanticColor::Secondary)
     }
 
-    /// 音量大數字（卡片焦點）。「靜音」兩字比數字高也比數字寬，縮小一級才與數字等重，
-    /// 也不會把下方的滑桿往下推。
-    fn hero(out: &ActiveOutput, size: f32) -> UiNode {
-        let size = if out.muted { size * 0.85 } else { size };
-        value(out.value_text(), size, 500, SemanticColor::Primary)
+    /// 音量大數字（卡片焦點）；靜音時淡一階，旁邊的喇叭鍵畫上斜線。
+    fn hero(out: &ActiveOutput) -> UiNode {
+        value(out.value_text(), HERO_DIP, 500, volume_color(out.muted))
     }
 
     /// 「− / 靜音 / +」；`mute` 為 `false` 時只有加減鍵（靜音鍵在裝置列上）。
@@ -413,7 +418,7 @@ impl VolumeMixerMode {
             vec![
                 self.device_name(&out, width),
                 UiNode::Spacer,
-                Self::hero(&out, 32.0),
+                Self::hero(&out),
                 out.slider(),
                 UiNode::Spacer,
                 row(8.0, Self::volume_keys(&out, true)),
@@ -445,7 +450,7 @@ impl VolumeMixerMode {
                 row(
                     0.0,
                     vec![
-                        Self::hero(&out, 40.0),
+                        Self::hero(&out),
                         UiNode::Spacer,
                         row(8.0, Self::volume_keys(&out, true)).with_width(KEYS_WIDTH),
                     ],
@@ -456,6 +461,10 @@ impl VolumeMixerMode {
     }
 }
 
+/// 音量大數字 (DIP)：各尺寸相同，不隨卡片放大。
+const HERO_DIP: f32 = 34.0;
+/// 主音量區塊（標題、大數字、滑桿）的高度 (DIP)。
+const MASTER_DIP: f32 = 94.0;
 /// 4×2 標題「音量」與間距的寬度 (DIP)。
 const TITLE_WIDTH: f32 = 48.0;
 /// 2×2 與 4×2 裝置名稱按鈕的高度 (DIP)。

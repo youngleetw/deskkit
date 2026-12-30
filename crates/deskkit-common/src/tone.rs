@@ -516,17 +516,6 @@ impl WidgetToneConfig {
         best.map(|(i, _)| i)
     }
 
-    /// 以目前色相與飽和度計算出鮮明代表色（用於色相滑桿拇指、著色強度軌道與預覽點）。
-    #[must_use]
-    pub fn representative_color(self) -> ColorRgba {
-        let s = self.sanitized();
-        if s.is_frost_white() {
-            return ColorRgba::new(0.95, 0.96, 0.99, 1.0);
-        }
-        let sat = f32::from(s.saturation_pct) / 100.0;
-        hsl_to_rgba(f32::from(s.hue_deg), sat, 0.54, 1.0)
-    }
-
     /// 著色強度（0.0..=1.0；未啟用時為 0.0）。
     #[must_use]
     pub fn effective_strength(self) -> f32 {

@@ -7,12 +7,12 @@ use super::{
     City, DayCache, Face, ORIGINAL_ORDER, Style, cities_by_id, city_of_offset, city_offset_at, dial,
 };
 use crate::almanac::{
-    DayStyle, current_term, fact, ganzhi_year, holidays_from, iso_week, moment_line, month,
-    moon_phase, section, terms_from, tile, week,
+    DayStyle, Moment, current_term, fact, ganzhi_year, holidays_from, iso_week, moment_line,
+    moment_tiny, month, moon_phase, section, terms_from, tile, week,
 };
 use crate::lunar::{format_lunar_short, lunar_from_epoch_day};
 use crate::shared::{
-    caption, card, card_row, flexible_text, hstack, text, title, vstack, weekday_text,
+    caption, card, card_row, flexible_text, hstack, subtitle, text, title, vstack, weekday_text,
 };
 use deskkit_sdk::time::{LocalDateTime, days_from_civil};
 
@@ -23,6 +23,9 @@ pub(super) const MAX_OCCASIONS: usize = 4;
 const GAP: f32 = 9.0;
 
 const NO_MARKS: &dyn Fn(i64) -> bool = &|_| false;
+
+/// 世界時鐘一列中，晝夜圖示與城市名稱的寬度。
+const CITY_NAME_DIP: f32 = 84.0;
 
 impl Face<'_> {
     pub(super) fn large(&self) -> UiNode {
@@ -110,7 +113,12 @@ impl Face<'_> {
         if free >= 4 {
             nodes.push(self.next_week(self.clock.show_lunar));
         }
-        let lines = if free >= 4 { free - 3 } else { free };
+        // 一座城市也沒有時省下一條細線，多放一行
+        let lines = if free >= 4 {
+            free - 3 + usize::from(shown == 0)
+        } else {
+            free
+        };
         nodes.push(vstack(CARD_GAP_COMPACT_DIP, self.occasions(lines)));
         nodes
     }
@@ -206,15 +214,32 @@ impl Face<'_> {
     }
 
     /// 一座城市一行：晝夜與名稱、時差、時間。
-    pub(super) fn city_line(&self, city: &City) -> UiNode {
+    fn city_line(&self, city: &City) -> UiNode {
+        self.city_line_with(city, self.city_diff(city), 15.0)
+    }
+
+    /// 同 [`Self::city_line`]，給較窄的欄：不同日時只寫「昨天／明天」。
+    pub(super) fn short_city_line(&self, city: &City) -> UiNode {
+        self.city_line_with(city, self.short_diff(city), 14.0)
+    }
+
+    /// `twelve` 為 12 小時制時的時間字級。
+    fn city_line_with(&self, city: &City, diff: String, twelve: f32) -> UiNode {
         hstack(
-            CARD_GAP_COMPACT_DIP,
+            // 12 小時制的時間較寬：由間距讓出來
+            if self.clock.use_24h {
+                CARD_GAP_COMPACT_DIP
+            } else {
+                4.0
+            },
             vec![
-                self.city_label(city),
-                caption(self.city_diff(city)),
+                // 名稱固定寬度：各列的時差左緣對齊
+                self.city_label(city).with_width(CITY_NAME_DIP),
+                caption(diff),
+                UiNode::Spacer,
                 text(
                     self.city_time(city),
-                    if self.clock.use_24h { 17.0 } else { 15.0 },
+                    if self.clock.use_24h { 17.0 } else { twelve },
                     500,
                     SemanticColor::Primary,
                 ),
@@ -230,6 +255,36 @@ impl Face<'_> {
                 self.city_label(city),
                 text(self.city_time(city), size, 400, SemanticColor::Primary),
                 caption(self.city_diff(city)),
+            ],
+        )
+        .with_flex_share(1.0)
+    }
+
+    /// 同 [`Self::city_block`]，時差接在名稱後、「昨天」接在時間後：排滿四列時列距才夠。
+    fn dense_block(&self, city: &City, size: f32) -> UiNode {
+        // 緊跟在左邊的字後面：靠右會貼到隔壁那一格
+        let mut second = vec![text(
+            self.city_time(city),
+            size,
+            400,
+            SemanticColor::Primary,
+        )];
+        second.extend(self.day_word(city).map(caption));
+        second.push(UiNode::Spacer);
+        // 名稱依字數給寬度：剛好等寬時會因為進位而變成刪節號
+        let count = u8::try_from(city.label.chars().count()).unwrap_or(u8::MAX);
+        let spare = f32::from(5_u8.saturating_sub(count));
+        let name = self
+            .city_label(city)
+            .with_width(CITY_NAME_DIP - 12.0 * spare);
+        vstack(
+            0.0,
+            vec![
+                hstack(
+                    4.0,
+                    vec![name, caption(self.short_hours(city)), UiNode::Spacer],
+                ),
+                hstack(6.0, second),
             ],
         )
         .with_flex_share(1.0)
@@ -254,7 +309,6 @@ impl Face<'_> {
                 DayStyle {
                     today,
                     notes,
-                    sparse: false,
                     min_weeks: 0,
                     marked: NO_MARKS,
                 },
@@ -269,7 +323,6 @@ impl Face<'_> {
         let style = DayStyle {
             today: now.epoch_day,
             notes: false,
-            sparse: false,
             min_weeks: 0,
             marked: NO_MARKS,
         };
@@ -294,7 +347,7 @@ impl Face<'_> {
                     vec![
                         title(self.heading()),
                         self.hero(self.pick((56.0, 38.0, 46.0, 30.0))),
-                        caption(format!("{} · {}", self.long_date, self.weekday)),
+                        subtitle(format!("{} · {}", self.long_date, self.weekday)),
                     ],
                 )
                 .with_flex_share(1.0),
@@ -331,7 +384,7 @@ impl Face<'_> {
                 0.0,
                 vec![
                     title(self.heading()),
-                    self.hero(self.pick((60.0, 42.0, 48.0, 32.0))),
+                    self.hero(self.pick((56.0, 42.0, 48.0, 32.0))),
                     text(
                         format!("{} · {}", self.long_date, self.weekday),
                         FONT_BODY_MIN_DIP,
@@ -426,7 +479,13 @@ impl Face<'_> {
             .map(|row| {
                 let mut blocks: Vec<UiNode> = row
                     .iter()
-                    .map(|city| self.grid_block(city, size, wide || roomy))
+                    .map(|city| {
+                        if wide || roomy {
+                            self.grid_block(city, size)
+                        } else {
+                            self.dense_block(city, size)
+                        }
+                    })
                     .collect();
                 // 只有一列時平分寬度；多列時與上一列對齊
                 while rows > 1 && blocks.len() < columns {
@@ -472,22 +531,20 @@ impl Face<'_> {
         card(0.0, children)
     }
 
-    /// 方格的一格：名稱、時間、時差，以及（有空間時）當地的日出與日落。
-    fn grid_block(&self, city: &City, size: f32, with_sun: bool) -> UiNode {
+    /// 方格的一格：名稱、時間、時差，以及當地的日出與日落。
+    fn grid_block(&self, city: &City, size: f32) -> UiNode {
         let mut lines = vec![
             self.city_label(city),
             text(self.city_time(city), size, 400, SemanticColor::Primary),
             caption(self.city_diff(city)),
         ];
-        if with_sun {
-            lines.extend(self.sun(city).map(|(rise, set)| {
-                caption(format!(
-                    "日照 {}–{}",
-                    self.clock_at(city, rise),
-                    self.clock_at(city, set)
-                ))
-            }));
-        }
+        lines.extend(self.sun(city).map(|(rise, set)| {
+            caption(format!(
+                "日照 {}–{}",
+                self.clock_at(city, rise),
+                self.clock_at(city, set)
+            ))
+        }));
         vstack(0.0, lines).with_flex_share(1.0)
     }
 
@@ -503,7 +560,7 @@ impl Face<'_> {
                 0.0,
                 vec![
                     hstack(6.0, row),
-                    caption(format!("[center]{}", self.long_footnote())),
+                    subtitle(format!("[center]{}", self.long_footnote())),
                 ],
             ),
             UiNode::divider(),
@@ -516,13 +573,21 @@ impl Face<'_> {
             .into_iter()
             .map(|city| self.city_block(city, size))
             .collect();
-        // 沒有選城市：空間留給節日
-        let moments = if zones.is_empty() { MAX_OCCASIONS } else { 1 };
-        if !zones.is_empty() {
+        if zones.is_empty() {
+            // 沒有選城市：空間留給節日
+            children.push(vstack(CARD_GAP_COMPACT_DIP, self.occasions(MAX_OCCASIONS)));
+        } else {
             children.push(hstack(12.0, zones));
             children.push(UiNode::divider());
+            // 只剩一行的高度：兩個節日並排
+            let today = self.now().epoch_day;
+            let pair = self
+                .moments(2)
+                .iter()
+                .map(|moment| vstack(0.0, vec![moment_tiny(moment, today)]).with_flex_share(1.0))
+                .collect();
+            children.push(hstack(24.0, pair));
         }
-        children.push(vstack(0.0, self.occasions(moments)));
         card(GAP, children)
     }
 
@@ -536,7 +601,7 @@ impl Face<'_> {
             vec![
                 vstack(
                     0.0,
-                    vec![self.hero(self.giant_size()), caption(self.long_footnote())],
+                    vec![self.hero(self.giant_size()), subtitle(self.long_footnote())],
                 )
                 .with_flex_share(1.0),
                 Self::fact_column(facts).with_width(150.0),
@@ -547,7 +612,7 @@ impl Face<'_> {
         let zones: Vec<UiNode> = self
             .cities(5)
             .into_iter()
-            .map(|city| self.city_line(city))
+            .map(|city| self.short_city_line(city))
             .collect();
         // 沒有選城市：七天與節日各佔一欄
         let (left, zones) = if zones.is_empty() {
@@ -589,7 +654,7 @@ impl Face<'_> {
         nodes
     }
 
-    fn lunar_facts(&self) -> Vec<(String, String)> {
+    pub(super) fn lunar_facts(&self) -> Vec<(String, String)> {
         let today = self.now().epoch_day;
         let mut facts = Vec::with_capacity(4);
         facts.extend(moon_phase(today).map(|phase| ("月相".to_string(), phase.to_string())));
@@ -606,16 +671,23 @@ impl Face<'_> {
     }
 
     /// 接下來的節氣與節日，依日期排列，至多 [`MAX_OCCASIONS`] 個。
-    pub(super) fn occasions(&self, count: usize) -> Vec<UiNode> {
-        let mut lines = self.once_a_day(
-            |c| &mut c.occasions,
-            || self.compute_occasions(MAX_OCCASIONS),
-        );
-        lines.truncate(count);
-        lines
+    pub(super) fn moments(&self, count: usize) -> Vec<Moment> {
+        let mut moments =
+            self.once_a_day(|c| &mut c.occasions, || self.compute_moments(MAX_OCCASIONS));
+        moments.truncate(count);
+        moments
     }
 
-    fn compute_occasions(&self, count: usize) -> Vec<UiNode> {
+    /// 同上，一個一行。
+    pub(super) fn occasions(&self, count: usize) -> Vec<UiNode> {
+        let today = self.now().epoch_day;
+        self.moments(count)
+            .iter()
+            .map(|moment| moment_line(moment, today))
+            .collect()
+    }
+
+    fn compute_moments(&self, count: usize) -> Vec<Moment> {
         let today = self.now().epoch_day;
         let mut moments = terms_from(today + 1, count);
         // 清明同時是節氣與節日：只留節日那一筆
@@ -624,16 +696,13 @@ impl Face<'_> {
         moments.sort_by_key(|moment| moment.day);
         moments.truncate(count);
         moments
-            .iter()
-            .map(|moment| moment_line(moment, today))
-            .collect()
     }
 
     /// 上：農曆日與時間、月相與節氣；中：帶農曆的七天；下：接下來的節日與節氣。
     fn lunar_large(&self) -> UiNode {
         let mut left = self.lunar_heading();
         left.push(self.hero(self.pick((44.0, 36.0, 38.0, 28.0))));
-        left.push(caption(format!("{} · {}", self.long_date, self.weekday)));
+        left.push(subtitle(format!("{} · {}", self.long_date, self.weekday)));
         let mut children = vec![
             hstack(
                 18.0,
@@ -655,7 +724,7 @@ impl Face<'_> {
         let now = self.now();
         let mut left = self.lunar_heading();
         left.push(self.hero(self.pick((40.0, 34.0, 36.0, 27.0))));
-        left.push(caption(format!("{} · {}", self.long_date, self.weekday)));
+        left.push(subtitle(format!("{} · {}", self.long_date, self.weekday)));
         let mut children = vec![
             vstack(0.0, left),
             UiNode::divider(),
@@ -678,7 +747,6 @@ impl Face<'_> {
                                 let style = DayStyle {
                                     today: now.epoch_day,
                                     notes: true,
-                                    sparse: false,
                                     min_weeks: 0,
                                     marked: NO_MARKS,
                                 };
@@ -734,7 +802,7 @@ impl Face<'_> {
                         600,
                         SemanticColor::Primary,
                     ),
-                    caption(format!(
+                    subtitle(format!(
                         "[center]{}",
                         self.shown_lunar_full().unwrap_or(&self.long_date)
                     )),
@@ -750,17 +818,24 @@ impl Face<'_> {
         left.push(Self::fact_column(facts));
         let size = if self.clock.use_24h { 24.0 } else { 19.0 };
         let cities = self.cities(8);
+        let dense = cities.len() > 6;
         let rows: Vec<UiNode> = cities
             .chunks(2)
             .map(|pair| {
                 let mut blocks: Vec<UiNode> = pair
                     .iter()
-                    .map(|city| self.city_block(city, size))
+                    .map(|city| {
+                        if dense {
+                            self.dense_block(city, size)
+                        } else {
+                            self.city_block(city, size)
+                        }
+                    })
                     .collect();
                 if blocks.len() < 2 && cities.len() > 1 {
                     blocks.push(vstack(0.0, Vec::new()).with_flex_share(1.0));
                 }
-                hstack(16.0, blocks)
+                hstack(12.0, blocks)
             })
             .collect();
         // 一列城市的高度約等於三行文字
@@ -784,7 +859,7 @@ impl Face<'_> {
         card_row(
             20.0,
             vec![
-                vstack(10.0, left).with_width(164.0),
+                vstack(10.0, left).with_width(142.0),
                 UiNode::v_divider(),
                 right.with_flex_share(1.0),
             ],
@@ -793,13 +868,8 @@ impl Face<'_> {
 
     // ---- 只有指針 ----
 
-    /// 2×4：上下兩面表盤，下面那面是第一個不同時區的城市。
-    pub(super) fn two_faces(&self) -> UiNode {
-        self.faces(1, 2)
-    }
-
     /// 多面表盤並排：本地在第一格，其餘依城市清單的順序；名稱與時差在表盤下方。
-    fn faces(&self, columns: usize, rows: usize) -> UiNode {
+    pub(super) fn faces(&self, columns: usize, rows: usize) -> UiNode {
         let zones = self.cities(columns * rows - 1);
         // 面數不夠排成整齊的方格時縮減列數，每一面都放大
         let (columns, rows) = match (zones.len() + 1, columns) {
@@ -808,17 +878,21 @@ impl Face<'_> {
             (4, 2..) => (2, 2),
             _ => (columns, rows),
         };
-        let mut faces = vec![(self.env, self.local_label, self.weekday.to_string())];
-        faces.extend(zones.into_iter().map(|city| {
-            let mut env = self.env;
-            env.offset_minutes = city_offset_at(city, self.env.now_ms);
-            (env, city.label, self.city_diff(city))
-        }));
+        let mut faces = vec![(
+            dial(self.env, true),
+            self.local_label,
+            self.weekday.to_string(),
+        )];
+        faces.extend(
+            zones
+                .into_iter()
+                .map(|city| (self.city_hands(city), city.label, self.city_diff(city))),
+        );
         // 逐列排列：第 n 欄取第 n、n + 欄數 … 面
         let column = |start: usize| {
             let mut children = Vec::with_capacity(rows * 2);
-            for (env, name, note) in faces.iter().skip(start).step_by(columns) {
-                children.push(dial(*env, true));
+            for (face, name, note) in faces.iter().skip(start).step_by(columns) {
+                children.push(face.clone());
                 children.push(vstack(
                     0.0,
                     vec![
@@ -839,13 +913,29 @@ impl Face<'_> {
         }
         if columns == 1 {
             let mut children = Vec::with_capacity(4);
-            for (env, name, note) in &faces {
-                children.push(dial(*env, true));
+            for (face, name, note) in &faces {
+                children.push(face.clone());
                 children.push(caption(format!("[center]{name} · {note}")));
             }
             return card(6.0, children);
         }
         card_row(16.0, (0..columns).map(column).collect())
+    }
+
+    /// 其他城市只有指針的一面錶：不走秒針，每分鐘才重畫一次；每秒更新的只有本地那一面。
+    pub(super) fn city_hands(&self, city: &City) -> UiNode {
+        let mut env = self.env;
+        env.offset_minutes = city_offset_at(city, self.env.now_ms);
+        let mut node = dial(env, true);
+        if let UiNode::AnalogClock {
+            second,
+            show_seconds,
+            ..
+        } = &mut node
+        {
+            (*second, *show_seconds) = (0, false);
+        }
+        node
     }
 
     // ---- 只有數字 ----
@@ -902,14 +992,23 @@ impl Face<'_> {
         )
     }
 
-    /// 左：時間；右：三列兩欄的數字。
+    /// 左：時間、接下來七天與節日；右：三列兩欄的數字。
     fn figures_wide(&self) -> UiNode {
         let size = self.pick((80.0, 54.0, 66.0, 44.0));
+        let left = vec![
+            UiNode::Spacer,
+            self.hero(size),
+            UiNode::Spacer,
+            UiNode::divider(),
+            UiNode::Spacer,
+            self.next_week(self.clock.show_lunar),
+            UiNode::Spacer,
+            vstack(CARD_GAP_COMPACT_DIP, self.occasions(3)),
+        ];
         card_row(
             24.0,
             vec![
-                vstack(0.0, vec![UiNode::Spacer, self.hero(size), UiNode::Spacer])
-                    .with_width(236.0),
+                vstack(0.0, left).with_width(236.0),
                 UiNode::v_divider(),
                 vstack(
                     0.0,

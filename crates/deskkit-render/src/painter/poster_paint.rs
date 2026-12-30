@@ -25,6 +25,9 @@ const PRESS_FADE: f32 = 0.25;
 /// 素面格裡的圖示佔短邊的比例與上限 (DIP)。
 const ICON_RATIO: f32 = 0.56;
 const MAX_ICON_DIP: f32 = 56.0;
+/// 短邊小於這個長度的小海報（2×1）用較大的比例，字母才讀得清楚。
+const SMALL_PLATE_DIP: f32 = 56.0;
+const SMALL_ICON_RATIO: f32 = 0.8;
 /// 素面格上的文字與字符。
 const ON_PLATE: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.96);
 /// 素面格的名稱離下緣的距離 (DIP)。
@@ -172,7 +175,13 @@ unsafe fn draw_plain(
     } else {
         0.0
     };
-    let side = (p.width.min(p.height - name_room) * ICON_RATIO).min(MAX_ICON_DIP);
+    let short = p.width.min(p.height - name_room);
+    let ratio = if short < SMALL_PLATE_DIP {
+        SMALL_ICON_RATIO
+    } else {
+        ICON_RATIO
+    };
+    let side = (short * ratio).min(MAX_ICON_DIP);
     let icon = rounded_square(
         p.x + p.width * 0.5,
         p.y + (p.height - name_room) * 0.5,

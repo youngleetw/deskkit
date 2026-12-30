@@ -2,10 +2,15 @@
 //!
 //! 大卡片不放大圖示，而是放進更多格子：一律由左上角依使用者排的順序填滿等寬的格子。
 //! 欄數只在固定的項目數變化（4×4：4 欄變 5 欄；6×4：6 欄變 8 欄），增刪一個項目時不會整片重排。
-//! 列數少、下方有空間時，長名稱寫成兩行；項目很少時再寫網址或所在資料夾，但只寫得完整的。
+//! 列數少、下方有空間時，長名稱寫成兩行；項目很少時再寫網址或所在資料夾，
+//! 但每一項都寫得完整才寫，同一列才不會有高有低。4×4、6×4 用不到一半的列時，下方是「最近開過」。
 //!
-//! 清單的每一列是「種類圖示 + 名稱」的整列按鈕，下方是網址或所在資料夾；順序同樣由使用者
-//! 決定，設定可以改成依類型分組。
+//! 「新增」一律是最後一項的下一格。4×4、6×4 沒有排滿時整組上下置中，不留一大片空白在下方。
+//!
+//! 清單的每一列是與圖示版面相同的圖示、名稱，以及網址或所在資料夾，整列可以點；順序同樣由
+//! 使用者決定，設定可以改成依類型分組。
+//!
+//! 6×4 在 12 個項目以內時圖示較大，列距由多餘的高度平均分配，每一列等高。
 //!
 //! 每次重繪都有運算量上限（沙盒的 fuel），所以分欄只用列高計算，不反覆複製項目。
 
@@ -16,12 +21,19 @@ use deskkit_sdk::{
     FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
 };
 
+use crate::folder;
 use crate::{ADD_ACTION_ID, Item, LauncherWidget, MORE_ACTION_ID, Slot};
 
 /// 大卡片的圖示邊長 (DIP)：四列加上間距剛好填滿內容高度；卡片變大時圖示不變大。
 const SIDE: u8 = 44;
 /// 高型卡片單欄四個圖示磚時的圖示邊長 (DIP)。
 const DENSE_SIDE: u8 = 36;
+/// 6×4 項目不多時的圖示邊長與格數上限 (DIP)：12 個項目加「新增」。
+/// 宿主的圖示是 96 像素，縮小置中後在 200% 縮放仍然清楚。
+const ROOMY_SIDE: u8 = 56;
+const ROOMY_TILES: usize = 13;
+/// 圖示放大時，列距的下限與上限 (DIP)：多餘的高度平均分到列與列之間，太多時留在上下。
+const ROOMY_GAPS: (f32, f32) = (12.0, 40.0);
 /// 名稱兩側的留白 (DIP)，由宿主繪製圖示磚時扣除。
 const LABEL_INSET: f32 = 4.0;
 /// 名稱下方每多一行（名稱的第二行、網址或所在資料夾）的高度 (DIP)。
@@ -36,12 +48,11 @@ const HEADING_HEIGHT: f32 = 20.0;
 const HEADING_GAP: f32 = 4.0;
 /// 同一欄裡分區與分區的距離 (DIP)。
 const SECTION_GAP: f32 = 10.0;
-/// 清單一列的按鈕高度 (DIP)。
-const ROW_BUTTON_HEIGHT: f32 = 24.0;
-/// 清單按鈕裡文字的起點 (DIP)：說明與名稱對齊。
-const ROW_TEXT_INSET: f32 = 31.0;
-/// 清單按鈕裡圖示的起點 (DIP)：小標題與圖示對齊。
-const ROW_ICON_INSET: f32 = 12.0;
+/// 清單一列的高度與圖示邊長 (DIP)：只有名稱，或名稱下方另有說明。
+const LIST_ROW: (f32, u8) = (24.0, 20);
+const LIST_DETAIL_ROW: (f32, u8) = (40.0, 24);
+/// 有說明的清單裡，「新增」與「其他」只有一行字的高度 (DIP)。
+const LIST_ACTION_HEIGHT: f32 = 28.0;
 
 /// 項目的種類分區。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,18 +91,6 @@ impl Slot {
 
     pub(crate) fn is_folder(&self) -> bool {
         self.kind() == Some(TargetKind::Folder)
-    }
-
-    /// 清單裡的種類圖示。
-    const fn symbol(&self) -> &'static str {
-        match self.kind() {
-            Some(TargetKind::App) => "monitor",
-            Some(TargetKind::Web) => "link",
-            Some(TargetKind::Mail) => "envelope",
-            Some(TargetKind::Folder) => "folder",
-            Some(TargetKind::Document) => "copy",
-            None => "close",
-        }
     }
 
     /// 名稱下方的說明：網站的網址、收件地址、資料夾的路徑、App 與文件所在的資料夾；無效項目寫原因。
@@ -147,6 +146,11 @@ pub(crate) struct Plan {
     row_gap: f32,
 }
 
+/// 「最近開過」與上方圖示的距離、小標題連同間距、每一列的高度 (DIP)。
+const RECENT_GAP: f32 = 16.0;
+const RECENT_HEAD: f32 = 24.0;
+const RECENT_ROW: f32 = 42.0;
+
 impl Plan {
     /// `tiles` 格（含「新增」）在 `height` 高的卡片裡的排法。
     #[allow(
@@ -164,11 +168,23 @@ impl Plan {
             _ => 2,
         };
         // 單欄四個圖示磚時略為縮小，名稱下方才寫得下說明
-        let (side, row_gap) = if columns == 1 && tiles == 4 {
+        let (side, row_gap) = if card == WidgetSize::XLarge6x4 && tiles <= ROOMY_TILES {
+            (ROOMY_SIDE, ROOMY_GAPS.0)
+        } else if columns == 1 && tiles == 4 {
             (DENSE_SIDE, CARD_GAP_TIGHT_DIP)
         } else {
             (SIDE, CARD_PADDING_DIP)
         };
+        Self::fit(columns, side, row_gap, tiles, height)
+    }
+
+    /// 欄數與圖示大小已定，算出放得下幾列與名稱下方剩幾行。
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn fit(columns: usize, side: u8, row_gap: f32, tiles: usize, height: f32) -> Self {
         let cell = tile_height_dip(f32::from(side));
         let rows = ((height + row_gap) / (cell + row_gap)).max(1.0) as usize;
         let used = tiles.div_ceil(columns).clamp(1, rows) as f32;
@@ -181,6 +197,14 @@ impl Plan {
             extra_lines,
             row_gap,
         }
+    }
+
+    /// `tiles` 格排在 `height` 高的卡片裡，列與列之間平均分到的距離。
+    #[allow(clippy::cast_precision_loss)]
+    fn spread_gap(self, tiles: usize, height: f32) -> f32 {
+        let rows = tiles.div_ceil(self.columns).max(1) as f32;
+        let row = tile_height_dip(f32::from(self.side)) + self.extra_lines as f32 * DETAIL_HEIGHT;
+        ((height - rows * row) / (rows - 1.0).max(1.0)).clamp(ROOMY_GAPS.0, ROOMY_GAPS.1)
     }
 
     pub(crate) const fn capacity(self) -> usize {
@@ -471,16 +495,6 @@ fn list_rows<'a>(
     rows
 }
 
-/// 清單每列的按鈕：整列可點，平時不畫底色。
-fn row_button(action_id: String, label: String, icon: &str) -> UiNode {
-    UiNode::Button {
-        action_id,
-        label,
-        icon: Some(format!("{icon}:plain")),
-    }
-    .with_size_hint(ROW_BUTTON_HEIGHT)
-}
-
 impl LauncherWidget {
     /// 有項目的分區；小標題只提到實際有的種類。
     pub(crate) fn sections(&self) -> Vec<Section<'_>> {
@@ -516,7 +530,13 @@ impl LauncherWidget {
     }
 
     /// 一格：圖示磚，下方依序是名稱的第二行與說明，寫不下的省略。
-    fn item_cell(&self, slot: &Slot, monogram: &str, plan: Plan, width: f32) -> UiNode {
+    fn item_cell(
+        slot: &Slot,
+        monogram: &str,
+        plan: Plan,
+        width: f32,
+        detail: Option<String>,
+    ) -> UiNode {
         let mut tile = Self::item_tile(slot, plan.side, monogram);
         let mut lines = Vec::new();
         if plan.extra_lines > 0
@@ -526,11 +546,10 @@ impl LauncherWidget {
             lines.push((second.to_string(), 500, SemanticColor::Primary));
             *label = first.to_string();
         }
-        if self.slots.len() <= MAX_DETAILED_ITEMS && lines.len() < plan.extra_lines {
-            let detail = slot.detail();
-            if estimated_width(&detail) <= width {
-                lines.push((detail, 400, SemanticColor::Tertiary));
-            }
+        if lines.len() < plan.extra_lines
+            && let Some(detail) = detail
+        {
+            lines.push((detail, 400, SemanticColor::Tertiary));
         }
         let mut children = vec![tile];
         children.extend(lines.into_iter().map(|(line, weight, color)| {
@@ -544,9 +563,11 @@ impl LauncherWidget {
         stack(children)
     }
 
-    /// 2×4、4×4、6×4 的圖示版面：由左上角依使用者的順序填滿等寬的格子。
+    /// 2×4、4×4、6×4 的圖示版面：依使用者的順序填滿等寬的格子。
     pub(crate) fn render_icons(&self, size: WidgetSize, area: (f32, f32)) -> UiNode {
-        let plan = self.plan(size, area.1);
+        let mut plan = self.plan(size, area.1);
+        let tiles = self.slots.len() + usize::from(self.add_cell().is_some());
+        let recent = self.recent_rows(size, &mut plan, tiles, area.1);
         let width = plan.text_width(area.0);
         let capacity = plan.capacity();
         let total = self.slots.len();
@@ -557,27 +578,126 @@ impl LauncherWidget {
         };
         let visible = &self.slots[..shown];
         let labels: Vec<&str> = visible.iter().map(Slot::label).collect();
+        let details: Vec<String> = if plan.extra_lines > 0 && total <= MAX_DETAILED_ITEMS {
+            visible.iter().map(Slot::detail).collect()
+        } else {
+            Vec::new()
+        };
+        let whole = details.iter().all(|d| estimated_width(d) <= width);
+        let mut details = details.into_iter().filter(|_| whole);
         let mut cells: Vec<UiNode> = visible
             .iter()
             .zip(&launcher::monograms(&labels))
-            .map(|(slot, monogram)| self.item_cell(slot, monogram, plan, width))
+            .map(|(slot, monogram)| Self::item_cell(slot, monogram, plan, width, details.next()))
             .collect();
         if shown < total {
             cells.push(stack(vec![Self::more_tile(total - shown, plan.side)]));
         } else if shown < capacity && self.add_cell().is_some() {
             cells.push(stack(vec![Self::add_tile(plan.side)]));
         }
+        // 圖示放大時每一列等高：名稱都只有一行的列，把第二行的高度補在下方
+        let spread = (plan.side == ROOMY_SIDE).then(|| {
+            if recent.is_empty() {
+                plan.spread_gap(cells.len(), area.1)
+            } else {
+                plan.row_gap
+            }
+        });
         let mut rows = Vec::new();
         let mut cells = cells.into_iter().peekable();
         while cells.peek().is_some() {
-            let row = cells.by_ref().take(plan.columns).collect();
+            let row: Vec<UiNode> = cells.by_ref().take(plan.columns).collect();
+            let lines = row.iter().map(lines_below).max().unwrap_or(0);
             rows.push(cell_row(plan.columns, CARD_GAP_TIGHT_DIP, row));
+            if let Some(gap) = spread.filter(|_| cells.peek().is_some()) {
+                let missing =
+                    f32::from(u8::try_from(plan.extra_lines.saturating_sub(lines)).unwrap_or(0));
+                rows.push(gap_line(gap + missing * DETAIL_HEIGHT));
+            }
         }
-        UiNode::VStack {
-            gap: plan.row_gap,
-            padding: size.card_padding(),
+        if size == WidgetSize::Tall2x4 {
+            return UiNode::VStack {
+                gap: plan.row_gap,
+                padding: size.card_padding(),
+                children: rows,
+            };
+        }
+        let grid = UiNode::VStack {
+            gap: if spread.is_some() { 0.0 } else { plan.row_gap },
+            padding: 0.0,
             children: rows,
+        };
+        let mut children = vec![UiNode::Spacer, grid];
+        if !recent.is_empty() {
+            children.push(gap_line(RECENT_GAP));
+            if size == WidgetSize::XLarge6x4 {
+                children.push(UiNode::Spacer);
+            }
+            children.extend(recent);
         }
+        children.push(UiNode::Spacer);
+        UiNode::VStack {
+            gap: 0.0,
+            padding: size.card_padding(),
+            children,
+        }
+    }
+
+    /// 4×4 與 6×4 的圖示只用到一半以下的列時，下方放得下的「最近開過」；沒有紀錄就不畫。
+    #[allow(clippy::cast_precision_loss)]
+    fn recent_rows(
+        &self,
+        size: WidgetSize,
+        plan: &mut Plan,
+        tiles: usize,
+        height: f32,
+    ) -> Vec<UiNode> {
+        if !matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            return Vec::new();
+        }
+        let used = tiles.div_ceil(plan.columns);
+        if used > 2 {
+            return Vec::new();
+        }
+        let extra = plan.extra_lines.min(1);
+        let cell = tile_height_dip(f32::from(plan.side)) + extra as f32 * DETAIL_HEIGHT;
+        let grid = used as f32 * (cell + plan.row_gap) - plan.row_gap;
+        let room = height - grid - RECENT_GAP;
+        // 6×4 兩欄列得完就用兩欄，列不完才改三欄
+        let columns = if size == WidgetSize::Large4x4
+            || self.recents(usize::MAX).len() <= 2 * recent_lines(room)
+        {
+            2
+        } else {
+            3
+        };
+        let recent = self.recent_grid(columns, room);
+        if !recent.is_empty() {
+            plan.extra_lines = extra;
+        }
+        recent
+    }
+
+    /// 小標題與 `height` 裡放得下的幾列最近開過的項目；沒有紀錄或沒有位置時是空的。
+    pub(crate) fn recent_grid(&self, columns: usize, height: f32) -> Vec<UiNode> {
+        let recents = self.recents(recent_lines(height) * columns);
+        if recents.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![
+            text("最近開過".to_string(), 12.0, 600, SemanticColor::Secondary),
+            gap_line(HEADING_GAP),
+        ];
+        out.extend(recents.chunks(columns).map(|line| {
+            let cells = line
+                .iter()
+                .map(|(slot, recent)| {
+                    Self::detail_row(slot, 28, RECENT_ROW, &self.last_opened(*recent))
+                })
+                .collect();
+            cell_row(columns, CARD_GAP_COMPACT_DIP, cells)
+        }));
+        out
     }
 
     /// 清單的分欄方式；2×2 只有名稱放得下，其他尺寸在名稱下方寫網址或所在資料夾。
@@ -590,8 +710,16 @@ impl LauncherWidget {
         };
         let flow = Flow {
             columns,
-            item_height: ROW_BUTTON_HEIGHT + if detail { DETAIL_HEIGHT } else { 0.0 },
-            action_height: ROW_BUTTON_HEIGHT,
+            item_height: if detail {
+                LIST_DETAIL_ROW.0
+            } else {
+                LIST_ROW.0
+            },
+            action_height: if detail {
+                LIST_ACTION_HEIGHT
+            } else {
+                LIST_ROW.0
+            },
             // 名稱與自己的說明靠近，與下一項分開
             row_gap: if detail { CARD_GAP_TIGHT_DIP } else { 2.0 },
         };
@@ -613,6 +741,21 @@ impl LauncherWidget {
             }]
         };
         let total = self.slots.len();
+        // 大卡片用放得下的最少欄數：說明寫得完整，也不會全部擠在上半部。
+        // 6×4 依類型分組時一種一欄，只有旁邊要放「最近開過」時才合成一欄
+        let fewest = match size {
+            WidgetSize::XLarge6x4 if !self.group => flow.columns,
+            WidgetSize::Large4x4 => 1,
+            _ => usize::from(self.list_beside_recent(size)),
+        };
+        if fewest > 0 {
+            let rows = list_rows(&sections, total, self.add_cell(), headings);
+            let ends =
+                (1..=fewest).find_map(|columns| Flow { columns, ..flow }.arrange(&rows, height));
+            if let Some(ends) = ends {
+                return (rows, ends);
+            }
+        }
         // 全部放得下但差「新增」一列時不顯示它（右鍵選單與設定都能新增）
         for last in [self.add_cell(), None] {
             let rows = list_rows(&sections, total, last, headings);
@@ -634,49 +777,75 @@ impl LauncherWidget {
             .unwrap_or_default()
     }
 
+    /// 6×4 的清單項目少又有開啟紀錄時，右半邊是「最近開過」。
+    fn list_beside_recent(&self, size: WidgetSize) -> bool {
+        size == WidgetSize::XLarge6x4
+            && (3..=6).contains(&self.slots.len())
+            && !self.recents(1).is_empty()
+    }
+
     /// 清單版面。
     pub(crate) fn render_list(&self, size: WidgetSize, height: f32) -> UiNode {
         let (flow, detail) = Self::list_flow(size);
         let (rows, ends) = self.list_layout(size, height);
-        flow.render(size, &rows, &ends, |row| match row {
-            Row::Heading(title) => inset(ROW_ICON_INSET, heading(title)),
+        let list = flow.render(size, &rows, &ends, |row| match row {
+            Row::Heading(title) => heading(title),
             Row::Cell(cell) => Self::list_row(cell, detail),
-        })
+        });
+        match list {
+            UiNode::VStack {
+                gap,
+                padding,
+                mut children,
+            } if ends.len() == 1 && self.list_beside_recent(size) => {
+                let half = |child: UiNode| child.with_flex_share(1.0);
+                let list = children.drain(..).map(half);
+                let halves = list
+                    .chain([
+                        UiNode::Divider { vertical: true },
+                        half(self.recent_column()),
+                    ])
+                    .collect();
+                UiNode::VStack {
+                    gap,
+                    padding,
+                    children: vec![folder::row(CARD_GAP_COMPACT_DIP * 2.0, halves)],
+                }
+            }
+            list => list,
+        }
     }
 
     fn list_row(cell: &Cell<'_>, detail: bool) -> UiNode {
-        let slot = match cell {
-            Cell::More(count) => {
-                return row_button(
-                    MORE_ACTION_ID.to_string(),
-                    format!("其他 {count} 個"),
-                    "app_grid",
-                );
+        let (height, side) = if detail { LIST_DETAIL_ROW } else { LIST_ROW };
+        let (tile, name, action) = match cell {
+            Cell::Item(slot) if detail => {
+                return Self::detail_row(slot, side, height, &slot.detail());
             }
-            Cell::Add => {
-                return row_button(ADD_ACTION_ID.to_string(), "新增".to_string(), "plus");
-            }
-            Cell::Item(slot) => slot,
+            Cell::Item(slot) => return Self::item_row(slot, side, height),
+            Cell::More(count) => (
+                Self::more_tile(*count, side),
+                format!("其他 {count} 個"),
+                MORE_ACTION_ID,
+            ),
+            Cell::Add => (Self::add_tile(side), "新增".to_string(), ADD_ACTION_ID),
         };
-        let name = match &slot.item {
-            Item::Invalid { label: None, .. } => "無效項目",
-            _ => slot.label(),
-        };
-        let open = row_button(
-            launcher::open_tile_action(slot.slot),
-            name.to_string(),
-            slot.symbol(),
-        );
-        if !detail {
-            return open;
-        }
-        let detail = text(
-            slot.detail(),
-            FONT_CAPTION_MIN_DIP,
-            400,
-            SemanticColor::Tertiary,
-        );
-        stack(vec![open, inset(ROW_TEXT_INSET, detail)])
+        let height = if detail { LIST_ACTION_HEIGHT } else { height };
+        folder::action_row(tile, &name, action, f32::from(side), height)
+    }
+}
+
+/// `height` 裡放得下幾列最近開過的項目（扣掉小標題）。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn recent_lines(height: f32) -> usize {
+    ((height - RECENT_HEAD) / RECENT_ROW).max(0.0) as usize
+}
+
+/// 一格的圖示磚下方另外寫了幾行。
+fn lines_below(cell: &UiNode) -> usize {
+    match cell {
+        UiNode::VStack { children, .. } => children.len().saturating_sub(1),
+        _ => 0,
     }
 }
 
@@ -704,18 +873,6 @@ fn cell_row(columns: usize, gap: f32, mut cells: Vec<UiNode>) -> UiNode {
             .into_iter()
             .map(|cell| cell.with_flex_share(1.0))
             .collect(),
-    }
-}
-
-/// 固定寬度的左側留白與內容。
-fn inset(width: f32, content: UiNode) -> UiNode {
-    UiNode::HStack {
-        gap: 0.0,
-        padding: 0.0,
-        children: vec![
-            stack(Vec::new()).with_width(width),
-            content.with_flex_share(1.0),
-        ],
     }
 }
 
@@ -787,7 +944,9 @@ mod tests {
                 let plan = widget(0, count, 0).plan(size, height);
                 let columns = if count <= step { sparse } else { dense };
                 assert_eq!(plan.columns, columns, "{size:?} {count}");
-                assert!(plan.side <= SIDE);
+                // 6×4 項目不多時圖示放大，其他都不超過平常的大小
+                let roomy = size == WidgetSize::XLarge6x4 && count < ROOMY_TILES;
+                assert!(plan.side <= if roomy { ROOMY_SIDE } else { SIDE });
                 if count > step {
                     assert_eq!((plan.side, plan.capacity()), (SIDE, cells), "{size:?}");
                 } else {
@@ -799,6 +958,18 @@ mod tests {
                 assert!(used * cell + (used - 1.0) * plan.row_gap <= height);
             }
         }
+    }
+
+    /// 6×4 項目不多時，每一列的間隔相同，不因某一列有兩行名稱而改變。
+    #[test]
+    fn roomy_rows_share_the_height() {
+        let height = WidgetSize::XLarge6x4.content_dimensions().1;
+        for (tiles, gap) in [(13, 14.0), (7, 40.0)] {
+            let plan = Plan::new(WidgetSize::XLarge6x4, tiles, height);
+            assert_eq!((plan.side, plan.columns), (ROOMY_SIDE, 6));
+            assert!((plan.spread_gap(tiles, height) - gap).abs() < 0.01);
+        }
+        assert_eq!(Plan::new(WidgetSize::XLarge6x4, 14, height).side, SIDE);
     }
 
     #[test]
@@ -833,7 +1004,9 @@ mod tests {
                 .collect()
         };
         let few = "item_1=https://notion.so\nitem_2=行事曆 | https://calendar.example.com/a/b";
-        assert_eq!(texts(few), ["[center]notion.so"]);
+        assert!(texts(few).is_empty(), "有一項寫不下就全部不寫");
+        let short = "item_1=https://notion.so\nitem_2=https://x.com";
+        assert_eq!(texts(short), ["[center]notion.so", "[center]x.com"]);
         let many: Vec<String> = (1..=9)
             .map(|i| format!("item_{i}=A | https://x.com"))
             .collect();

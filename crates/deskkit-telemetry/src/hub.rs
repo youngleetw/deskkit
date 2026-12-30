@@ -298,23 +298,9 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         }
     }
 
-    /// 自訂特定頻道的最小採集間隔 (ms)。
-    pub fn set_channel_min_interval_ms(&mut self, channel: TelemetryChannel, interval_ms: u64) {
-        self.min_intervals_ms.insert(channel, interval_ms);
-    }
-
     /// 增加指定頻道的訂閱計數。
     pub fn subscribe(&mut self, channel: TelemetryChannel) {
         *self.ref_counts.entry(channel).or_insert(0) += 1;
-    }
-
-    /// 依小工具 Manifest 批次訂閱所有已宣告的遙測頻道。
-    pub fn subscribe_manifest(&mut self, manifest: &WidgetManifest) {
-        for perm in &manifest.permissions.telemetry {
-            if let Some(channel) = TelemetryChannel::from_permission_name(perm) {
-                self.subscribe(channel);
-            }
-        }
     }
 
     /// 減少指定頻道的訂閱計數（歸零後即停止該頻道採集）。

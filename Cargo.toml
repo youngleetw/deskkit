@@ -32,7 +32,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.1"
+version = "0.12.0"
 # 目前不發佈到 crates.io；cargo-deny 據此允許工作區內部的路徑相依不寫版本
 publish = false
 edition = "2024"
@@ -198,13 +198,10 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
+# 速度優先：每次呼叫的運算量比最小體積少一到三成，編譯後的 .cwasm 大小幾乎相同
 [profile.release-wasm]
 inherits = "release"
-opt-level = "z"
+opt-level = 2
 lto = true
 codegen-units = 1
 strip = true
-
-# 家庭小工具要在每次呼叫的運算上限內讀完二十幾台裝置的狀態，用速度換一點體積
-[profile.release-wasm.package.widget-home]
-opt-level = 3

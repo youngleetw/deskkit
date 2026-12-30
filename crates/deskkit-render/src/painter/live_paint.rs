@@ -1,20 +1,20 @@
-//! 畫出 [`crate::live_art`] 的圖形：唱片、封面、頻譜與連線紀錄。
+//! 畫出 [`crate::live_art`] 的圖形：唱片、封面、頻譜、連線紀錄、同心圓環與直條電池。
 
 #![allow(unsafe_code)]
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use super::{PaintResourceCache, draw_icon, make_brush};
+use super::{PaintResourceCache, draw_arc_path, draw_icon, make_brush};
 use crate::RenderError;
 use crate::device::SharedGpuDevice;
 use crate::glass;
 use crate::icons::IconSurface;
 use crate::layout::DrawPrimitive;
-use crate::live_art::{BAR_FULL, LiveArt, Ping};
+use crate::live_art::{BAR_FULL, Level, LiveArt, Ping};
 use crate::photo::{PhotoImage, cover};
 use crate::theme::ThemePalette;
 use crate::vinyl_bake::{LABEL_SHARE, bake};
@@ -29,10 +29,23 @@ const HOLE: ColorRgba = ColorRgba::new(0.06, 0.06, 0.07, 1.0);
 const MOST_DISCS: usize = 3;
 /// 沒有聲音時每一條留下的高度 (DIP)。
 const QUIET_BAR: f32 = 2.0;
+/// 頻譜直條的不透明度。
+const SPECTRUM_OPACITY: f32 = 0.72;
 /// 條寬佔一格的比例（寬 4、間距 3）。
 const BAR_SHARE: f32 = 4.0 / 7.0;
-/// 走勢縱軸至少涵蓋幾毫秒：很穩的連線畫成貼近底部的平線。
-const LEAST_PING_SPAN: f32 = 12.0;
+/// 縱軸至少涵蓋幾毫秒：很穩的連線畫成一排矮矮的直條。
+const LEAST_PING_SPAN: f32 = 9.0;
+/// 延遲再短也看得出和「沒有測」不同 (DIP)。
+const LEAST_PING_BAR: f32 = 4.0;
+/// 沒有回應的直條佔圖高的比例：不是延遲很長，因此不畫滿；連續好幾根也不會變成一大片色塊。
+const LOST_SHARE: f32 = 0.35;
+/// 同心圓環：線寬最多佔直徑的比例、兩圈之間的距離，以及中央至少留下的半徑比例。
+const RING_SHARE: f32 = 0.10;
+const RING_GAP: f32 = 0.018;
+const RING_HOLE: f32 = 0.22;
+/// 直條電池：正極的寬度比例、高度，以及外框與填色之間的距離 (DIP)。
+const CELL_CAP: (f32, f32) = (0.36, 3.0);
+const CELL_INSET: f32 = 2.5;
 
 /// 算好的唱片與它的邊長（像素），最近用的在後。
 #[derive(Default)]
@@ -86,6 +99,8 @@ impl Stage<'_> {
                 LiveArt::Cover => self.cover(photo, p, corner),
                 LiveArt::Bars(levels) => self.bars(levels, p),
                 LiveArt::Pings(pings) => self.pings(pings, p),
+                LiveArt::Nested(rings, icon) => self.nested(rings, icon.as_deref(), p),
+                LiveArt::Cell(level, icon) => self.cell(*level, icon.as_deref(), p),
             }
         }
     }
@@ -132,6 +147,7 @@ impl Stage<'_> {
     /// 同 [`Self::draw`]。
     unsafe fn icon(
         &self,
+        name: &str,
         (cx, cy): (f32, f32),
         side: f32,
         color: ColorRgba,
@@ -143,7 +159,7 @@ impl Stage<'_> {
                 self.ctx,
                 self.gpu,
                 self.resources,
-                "music",
+                name,
                 D2D_RECT_F {
                     left: cx - half,
                     top: cy - half,
@@ -216,7 +232,7 @@ impl Stage<'_> {
                 ctx.FillEllipse(&circle(label), &brush);
             } else {
                 ctx.FillEllipse(&circle(label), &make_brush(ctx, BLANK_LABEL)?);
-                self.icon(center, label, ON_LABEL)?;
+                self.icon("music", center, label, ON_LABEL)?;
                 // 沒有封面看不出在轉：標籤邊緣留一個記號
                 let (sin, cos) = (turn * TAU).sin_cos();
                 let mark = D2D1_ELLIPSE {
@@ -269,6 +285,7 @@ impl Stage<'_> {
                 let face = make_brush(self.ctx, faded(self.palette.text_primary, 0.08))?;
                 self.ctx.FillRoundedRectangle(&raw const rect, &face);
                 self.icon(
+                    "music",
                     center,
                     p.width.min(p.height) * 0.42,
                     self.palette.text_secondary,
@@ -284,10 +301,13 @@ impl Stage<'_> {
         let step = p.width / (levels.len().max(1) as f32 - (1.0 - BAR_SHARE));
         let width = step * BAR_SHARE;
         // 通透的卡片上強調色不一定看得清楚：改用這裡文字的顏色
-        let color = if self.palette.place.is_some() {
+        let color = if self.palette.high_contrast {
+            self.palette.accent
+        } else if self.palette.place.is_some() {
             self.palette.text_primary
         } else {
-            self.palette.accent
+            // 整片直條比曲名大得多：淡一些，才不會壓過文字
+            faded(self.palette.accent, SPECTRUM_OPACITY)
         };
         // SAFETY: 由呼叫端保證。
         unsafe {
@@ -314,7 +334,7 @@ impl Stage<'_> {
         Ok(())
     }
 
-    /// 同色等寬的折線；沒有回應的那幾次在底線上畫一個警示色的點，線在那裡斷開。
+    /// 一次測試一根直條，高度是延遲；沒有回應的是固定高度的警示色，沒有測的只留底部的小點。
     ///
     /// # Safety
     /// 同 [`Self::draw`]。
@@ -326,47 +346,171 @@ impl Stage<'_> {
                 _ => None,
             })
             .fold(0.0_f32, f32::max);
-        let span = (peak * 1.2).max(LEAST_PING_SPAN);
-        let base = p.y + p.height - 3.0;
-        let tall = p.height - 6.0;
+        let span = (peak * 1.1).max(LEAST_PING_SPAN);
         #[allow(clippy::cast_precision_loss)]
-        let step = (p.width - 6.0) / (pings.len().max(2) - 1) as f32;
-        let stroke = glass::chart_stroke(self.palette, true).min(1.75);
+        let step = p.width / pings.len().max(1) as f32;
+        let width = (step * 0.64).clamp(1.5, 6.0);
         // SAFETY: 由呼叫端保證。
         unsafe {
-            let floor = make_brush(self.ctx, self.palette.separator)?;
-            let line = make_brush(self.ctx, self.palette.text_secondary)?;
+            let quiet = make_brush(self.ctx, self.palette.separator)?;
+            let reply = make_brush(self.ctx, self.palette.text_secondary)?;
             let lost = make_brush(self.ctx, self.palette.warning)?;
-            let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
-            self.ctx
-                .DrawLine(at(p.x, base), at(p.x + p.width, base), &floor, 0.75, None);
-            let mut before: Option<Vector2> = None;
             for (index, ping) in pings.iter().enumerate() {
+                let (height, brush) = match ping {
+                    Ping::Unknown => (QUIET_BAR, &quiet),
+                    Ping::Lost => (p.height * LOST_SHARE, &lost),
+                    Ping::Delay(ms) => {
+                        let tall = p.height * f32::from(*ms) / span;
+                        (tall.max(LEAST_PING_BAR), &reply)
+                    }
+                };
                 #[allow(clippy::cast_precision_loss)]
-                let x = (index as f32).mul_add(step, p.x + 3.0);
-                let dot = |y: f32, radius: f32| D2D1_ELLIPSE {
-                    point: at(x, y),
+                let left = (index as f32).mul_add(step, p.x) + (step - width) * 0.5;
+                let radius = (width * 0.5).min(height * 0.5).min(2.0);
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left,
+                        top: p.y + p.height - height,
+                        right: left + width,
+                        bottom: p.y + p.height,
+                    },
                     radiusX: radius,
                     radiusY: radius,
                 };
-                match ping {
-                    Ping::Unknown => before = None,
-                    Ping::Lost => {
-                        before = None;
-                        self.ctx.FillEllipse(&dot(base, 2.5), &lost);
-                    }
-                    Ping::Delay(ms) => {
-                        let here = at(x, base - tall * f32::from(*ms) / span);
-                        if let Some(from) = before {
-                            let round = self.resources.round_stroke.as_ref();
-                            self.ctx.DrawLine(from, here, &line, stroke, round);
-                        } else {
-                            // 只有一筆也看得到
-                            self.ctx.FillEllipse(&dot(here.Y, stroke * 0.5), &line);
-                        }
-                        before = Some(here);
-                    }
+                self.ctx.FillRoundedRectangle(&raw const bar, brush);
+            }
+        }
+        Ok(())
+    }
+
+    /// 同心圓環：軌道中性，每一圈由十二點鐘方向順時針填滿。
+    ///
+    /// # Safety
+    /// 同 [`Self::draw`]。
+    unsafe fn nested(
+        &self,
+        rings: &[Level],
+        icon: Option<&str>,
+        p: &DrawPrimitive,
+    ) -> Result<(), RenderError> {
+        let side = p.width.min(p.height);
+        let center = (p.x + p.width * 0.5, p.y + p.height * 0.5);
+        let gap = (side * RING_GAP).max(1.5);
+        #[allow(clippy::cast_precision_loss)]
+        let room = side * 0.5 * (1.0 - RING_HOLE) / rings.len().max(1) as f32 - gap;
+        let stroke = room.min(side * RING_SHARE).max(3.0);
+        // SAFETY: 由呼叫端保證；形狀都是區域變數。
+        unsafe {
+            // 高對比不用半透明的底：軌道改為細線
+            let (track, track_w) = if self.palette.high_contrast {
+                (make_brush(self.ctx, self.palette.text_primary)?, 1.0)
+            } else {
+                (
+                    make_brush(self.ctx, self.palette.gauge_track)?,
+                    glass::track_width(self.palette, stroke),
+                )
+            };
+            for (index, ring) in rings.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let radius = (index as f32).mul_add(-(stroke + gap), (side - stroke) * 0.5 - 0.5);
+                let circle = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: center.0,
+                        Y: center.1,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.ctx
+                    .DrawEllipse(&raw const circle, &track, track_w, None);
+                let fill = make_brush(self.ctx, self.palette.resolve_semantic(ring.color))?;
+                match ring.percent {
+                    0 => {}
+                    100.. => self.ctx.DrawEllipse(&raw const circle, &fill, stroke, None),
+                    percent => draw_arc_path(
+                        self.ctx,
+                        self.gpu,
+                        self.resources,
+                        center.0,
+                        center.1,
+                        radius,
+                        -FRAC_PI_2,
+                        TAU * f32::from(percent) / 100.0,
+                        stroke,
+                        &fill,
+                    )?,
                 }
+            }
+            if let Some(name) = icon {
+                let glyph = (side * 0.30).clamp(16.0, 48.0);
+                self.icon(name, center, glyph, self.palette.text_primary)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 直立的電池：上方有正極，由下往上填滿。
+    ///
+    /// # Safety
+    /// 同 [`Self::draw`]。
+    unsafe fn cell(
+        &self,
+        level: Level,
+        icon: Option<&str>,
+        p: &DrawPrimitive,
+    ) -> Result<(), RenderError> {
+        let shape = |left: f32, top: f32, right: f32, bottom: f32, radius: f32| {
+            let radius = radius.min((right - left) * 0.5).min((bottom - top) * 0.5);
+            D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            }
+        };
+        let (cap_share, cap_h) = CELL_CAP;
+        let (right, bottom) = (p.x + p.width, p.y + p.height);
+        let cap_w = p.width * cap_share;
+        let cap_x = p.x + (p.width - cap_w) * 0.5;
+        let top = p.y + cap_h + 1.0;
+        let radius = (p.width * 0.28).min(12.0);
+        // SAFETY: 由呼叫端保證；形狀都是區域變數。
+        unsafe {
+            let cap = shape(cap_x, p.y, cap_x + cap_w, p.y + cap_h, 1.5);
+            if self.palette.high_contrast {
+                let edge = make_brush(self.ctx, self.palette.text_primary)?;
+                let body = shape(p.x + 0.5, top + 0.5, right - 0.5, bottom - 0.5, radius);
+                self.ctx.FillRoundedRectangle(&raw const cap, &edge);
+                self.ctx
+                    .DrawRoundedRectangle(&raw const body, &edge, 1.0, None);
+            } else {
+                let track = make_brush(self.ctx, self.palette.gauge_track)?;
+                let body = shape(p.x, top, right, bottom, radius);
+                self.ctx.FillRoundedRectangle(&raw const cap, &track);
+                self.ctx.FillRoundedRectangle(&raw const body, &track);
+            }
+            if level.percent > 0 {
+                let (floor, ceiling) = (bottom - CELL_INSET, top + CELL_INSET);
+                // 只剩一點點時仍看得出底部有顏色
+                let height = ((floor - ceiling) * f32::from(level.percent) / 100.0).max(3.0);
+                let fill = shape(
+                    p.x + CELL_INSET,
+                    floor - height,
+                    right - CELL_INSET,
+                    floor,
+                    radius - CELL_INSET,
+                );
+                let color = make_brush(self.ctx, self.palette.resolve_semantic(level.color))?;
+                self.ctx.FillRoundedRectangle(&raw const fill, &color);
+            }
+            if let Some(name) = icon {
+                let size = (p.width * 0.62).clamp(10.0, 26.0);
+                let center = (p.x + p.width * 0.5, f32::midpoint(top, bottom));
+                self.icon(name, center, size, self.palette.text_primary)?;
             }
         }
         Ok(())

@@ -1,4 +1,4 @@
-//! 最近開過的項目：只記啟動器自己開啟的，存在這張卡片的 KV，供資料夾與海報風格使用。
+//! 最近開過的項目：只記啟動器自己開啟的，存在這張卡片的 KV，各種風格共用。
 
 use deskkit_sdk::time::LocalDateTime;
 use deskkit_sdk::{host_kv_get, host_kv_set};
@@ -54,6 +54,13 @@ impl Slot {
 impl LauncherWidget {
     pub(crate) fn load_recent(&mut self) {
         self.recent = host_kv_get(RECENT_KV_KEY).map_or_else(Vec::new, |wire| parse(&wire));
+    }
+
+    /// 不再是示意內容：換回真正的紀錄。
+    pub(crate) fn leave_preview(&mut self) {
+        if std::mem::take(&mut self.preview) {
+            self.load_recent();
+        }
     }
 
     /// 示意紀錄：`序號@時間`，序號換成該項目的識別碼。

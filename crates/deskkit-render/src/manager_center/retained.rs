@@ -143,6 +143,7 @@ impl ManagerUiState {
             && self.content_alpha.current >= 0.999
             && self.content_slide_y.current == 0.0
             && self.menu.is_none()
+            && self.info_popover.is_none()
             && self.consent.is_none()
             && self.scenes.sheet.is_none()
             && !self.accounts.sheet_open()
@@ -759,6 +760,10 @@ mod tests {
             // 淡入的不透明度依時間改變，兩次繪製本來就不同：等全部備好、淡入結束再比
             assert!(prepare_all(bench));
             let _ = bench.run(ManagerBenchAct::Idle, Duration::from_millis(400));
+            // 停著時剛收到捲動、還沒輪到下一格：電腦忙碌時會停在這裡
+            bench.input(ManagerBenchAct::Scroll);
+            let drift = bench.drift().expect("pixels");
+            assert!(drift.worst <= 4, "剛收到捲動：{drift:?}");
             for act in [
                 ManagerBenchAct::Scroll,
                 ManagerBenchAct::Hover,

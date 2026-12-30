@@ -123,7 +123,7 @@ flowchart LR
         CPU["雙重時間保護\nFuel (2M ops) + Epoch (牆鐘)"]
         CB["三態熔斷器\nClosed -> Open -> Half-Open\n隔離錯誤卡片 + 手動重試按鈕"]
         ISO["WidgetStorageIsolation\n原子持久化 KV (64 KiB)\n隔離資料夾防穿越 (4 MiB)"]
-        NET["HttpTrafficQuota\n僅 HTTPS + 網域白名單\n防 SSRF + 30req/2MiB 滑動視窗"]
+        NET["http-fetch\n僅 HTTPS + 網域白名單 + 防 SSRF\n這一版一律停用對外連線"]
         MASK["MaskedTelemetryBatch\n未授權頻道強制 None"]
     end
 ```

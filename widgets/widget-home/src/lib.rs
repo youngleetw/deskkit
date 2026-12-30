@@ -266,7 +266,7 @@ impl HomeWidget {
     }
 
     fn tree(&self, ctx: &FrameContext) -> UiNode {
-        let add = || view::empty(ctx.size, "home", "還沒有加入裝置", "manage", "加入裝置");
+        let add = || view::empty(ctx.size, "home", "還沒有裝置", "manage", "加入裝置");
         let Some(home) = self.home.as_ref() else {
             return add();
         };

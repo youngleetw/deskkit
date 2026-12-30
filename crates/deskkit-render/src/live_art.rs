@@ -1,16 +1,20 @@
-//! 會動或帶資料的宿主圖形：唱片、封面、頻譜與連線紀錄。
+//! 會動或帶資料的宿主圖形：唱片、封面、頻譜、連線紀錄、同心圓環與直條電池。
 //!
 //! 小工具只寫圖片識別碼（例如 `vinyl@128`、`bars:18@128x64`）；轉到哪裡、每一條多高由宿主填進識別碼
 //! （`vinyl:0.250@128`），封面的像素由 [`crate::RenderPacket::cover`] 提供，沙盒看不到。
 
 #![forbid(unsafe_code)]
 
+use deskkit_common::{Hue, SemanticColor};
+
 /// 一張圖的寬高上下限（DIP）。
-const SIDE_DIP: (f32, f32) = (16.0, 480.0);
+const SIDE_DIP: (f32, f32) = (10.0, 480.0);
 /// 一次最多畫幾條頻譜。
 pub const MAX_BARS: usize = 48;
 /// 一次最多畫幾筆連線紀錄。
 pub const MAX_PINGS: usize = 120;
+/// 同心圓最多幾圈：再多就分不出是哪一圈。
+pub const MAX_RINGS: usize = 4;
 /// 頻譜每一條的最大值。
 pub const BAR_FULL: u8 = 99;
 
@@ -25,6 +29,38 @@ pub enum LiveArt {
     Bars(Vec<u8>),
     /// 連線紀錄，舊的在前
     Pings(Vec<Ping>),
+    /// 同心圓環，由外到內；只有一圈時中央可以放圖示
+    Nested(Vec<Level>, Option<String>),
+    /// 直立的電池，由下往上填滿；可以另有一個圖示（充電中的閃電）
+    Cell(Level, Option<String>),
+}
+
+/// 一圈或一根的填滿程度與顏色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    /// 填滿的百分比
+    pub percent: u8,
+    /// 顏色
+    pub color: SemanticColor,
+}
+
+impl Level {
+    /// 解析 `<百分比>-<顏色>`；不認得的顏色為綠色。
+    fn parse(raw: &str) -> Option<Self> {
+        let (percent, color) = raw.split_once('-')?;
+        Some(Self {
+            percent: percent.parse::<u8>().ok()?.min(100),
+            color: match color {
+                "warning" => SemanticColor::Warning,
+                "danger" => SemanticColor::Danger,
+                "tertiary" => SemanticColor::Tertiary,
+                "sky" => SemanticColor::Hue(Hue::Sky),
+                "violet" => SemanticColor::Hue(Hue::Violet),
+                "pink" => SemanticColor::Hue(Hue::Pink),
+                _ => SemanticColor::Success,
+            },
+        })
+    }
 }
 
 /// 一次連線測試。
@@ -44,7 +80,7 @@ pub fn box_of(asset_id: &str) -> Option<(f32, f32)> {
     let (name, size) = asset_id.rsplit_once('@')?;
     if !matches!(
         name.split(':').next(),
-        Some("vinyl" | "cover" | "bars" | "pings")
+        Some("vinyl" | "cover" | "bars" | "pings" | "nested" | "cell")
     ) {
         return None;
     }
@@ -92,6 +128,22 @@ impl LiveArt {
                         v => v.parse().map_or(Ping::Unknown, Ping::Delay),
                     })
                     .collect(),
+            ),
+            "nested" => {
+                let rings: Vec<Level> = parts
+                    .next()?
+                    .split('.')
+                    .filter_map(Level::parse)
+                    .take(MAX_RINGS)
+                    .collect();
+                if rings.is_empty() {
+                    return None;
+                }
+                Self::Nested(rings, parts.next().map(str::to_string))
+            }
+            "cell" => Self::Cell(
+                Level::parse(parts.next()?)?,
+                parts.next().map(str::to_string),
             ),
             _ => return None,
         })
@@ -149,6 +201,42 @@ mod tests {
                 Ping::Delay(18)
             ]))
         );
+    }
+
+    #[test]
+    fn levels_carry_a_percentage_and_a_colour() {
+        let level = |percent, color| Level { percent, color };
+        assert_eq!(box_of("cell:40-success@28x90"), Some((28.0, 90.0)));
+        assert_eq!(
+            LiveArt::parse("cell:140-danger@28x90"),
+            Some(LiveArt::Cell(level(100, SemanticColor::Danger), None))
+        );
+        assert_eq!(
+            LiveArt::parse("nested:9-danger.64-sky@96"),
+            Some(LiveArt::Nested(
+                vec![
+                    level(9, SemanticColor::Danger),
+                    level(64, SemanticColor::Hue(Hue::Sky))
+                ],
+                None
+            ))
+        );
+        assert!(matches!(
+            LiveArt::parse("nested:9-success:mouse@96"),
+            Some(LiveArt::Nested(rings, Some(icon))) if rings.len() == 1 && icon == "mouse"
+        ));
+        assert!(matches!(
+            LiveArt::parse("nested:1-a.2-a.3-a.4-a.5-a@96"),
+            Some(LiveArt::Nested(rings, _)) if rings.len() == MAX_RINGS
+        ));
+        for bad in [
+            "nested@96",
+            "nested:x@96",
+            "cell:success@28x90",
+            "cell:9@28",
+        ] {
+            assert_eq!(LiveArt::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ use super::gallery::{
 };
 use super::ia;
 use super::retained::{CardFrame, RowFrame, culled};
+use super::size_picker;
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
     ManagerUiState, PageCtx, SYS_NAV_LABELS, SpringVal, compute_max_content_scroll,
@@ -492,7 +493,9 @@ impl ShelfContent {
 pub struct ShelfGroup {
     /// 類別名稱
     pub name: String,
-    /// 依套件名稱與模式順序
+    /// 類別的識別色（標題前的圓點）；沒有自己顏色的為 `None`
+    pub hue: Option<u16>,
+    /// 官方依家族順序，其餘依套件名稱；同一套件依模式順序
     pub contents: Vec<ShelfContent>,
 }
 
@@ -757,7 +760,13 @@ fn package_looks(
 }
 
 fn category_name(ui: &ManagerUiState, entry: &super::ManagerWidgetEntry) -> String {
-    resolve_category_descriptor(&entry.category_id, &ui.custom_categories).name
+    // 搜尋用：自己的類別與展示架上的類別都找得到
+    let own = resolve_category_descriptor(&entry.category_id, &ui.custom_categories).name;
+    let shelf = ia::shelf_category_of(&entry.category_id, &ui.custom_categories);
+    ia::shelf_categories(&ui.custom_categories, false)
+        .into_iter()
+        .find(|row| row.id == shelf && row.name != own)
+        .map_or_else(|| own.clone(), |row| format!("{own} {}", row.name))
 }
 
 /// 套件裡符合搜尋字詞的內容（沒有字詞時是全部）。
@@ -911,6 +920,7 @@ fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
         // 官方在前，社群依類別接在後面（標題的說明見 `more_note`）
         let official = ShelfGroup {
             name: MORE_OFFICIAL.to_string(),
+            hue: None,
             contents: more_contents(ui, MORE_BASE, &ui.available),
         };
         return std::iter::once(official)
@@ -929,6 +939,7 @@ fn find_shelf_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
                 .filter(|content| chosen.is_none_or(|id| *id == content.id))
                 .collect(),
             name: row.name,
+            hue: row.hue,
         })
         .filter(|group| !group.contents.is_empty())
         .collect()
@@ -948,6 +959,7 @@ fn community_groups(ui: &ManagerUiState) -> Vec<ShelfGroup> {
             contents = rest;
             ShelfGroup {
                 name: format!("{MORE_COMMUNITY} · {}", row.name),
+                hue: row.hue,
                 contents: here,
             }
         })
@@ -1226,10 +1238,6 @@ fn placed_in_other_size(placed: &[WidgetSize], shown: WidgetSize) -> Option<Widg
     (first != shown && placed.iter().all(|size| *size == first)).then_some(first)
 }
 
-/// 尺寸選擇一段的寬度：每段是照比例畫的卡片外形，名稱由螢幕閱讀器朗讀。
-const SIZE_SEG_W: f32 = 34.0;
-/// 尺寸選擇的外形中一格的邊長。
-const SIZE_CELL: f32 = 4.2;
 /// 搜尋欄與尺寸選擇的距離。
 const HEADER_CONTROL_GAP: f32 = 12.0;
 
@@ -1349,8 +1357,7 @@ pub unsafe fn paint_tab_gallery(
         );
         header_page.header(title, 0.0, ui)?;
         // 3. 搜尋欄、全部展開與整頁共用的尺寸
-        #[allow(clippy::cast_precision_loss)]
-        let sizes_w = SIZE_SEG_W * gallery::SHELF_SIZES.len() as f32;
+        let sizes_w = size_picker::width(&gallery::SHELF_SIZES);
         let track = FocusRect::new(row.right - sizes_w, row.top, row.right, row.bottom);
         let mut right = track.left - HEADER_CONTROL_GAP;
         if let Some(open) = fold_all_opens(ui, &shelf_groups(ui)) {
@@ -1376,8 +1383,7 @@ pub unsafe fn paint_tab_gallery(
             id: HitId::GallerySearch,
             rect: rect(field),
         });
-        paint_size_choice(page, ui, track)?;
-        paint_size_tip(page, ui, track)?;
+        paint_sizes(page, ui, track)?;
 
         // 清單捲動後，頁首下緣出現一條分隔線（與 macOS 工具列相同）
         if ui.content_scroll.current > 0.5 {
@@ -1542,13 +1548,12 @@ unsafe fn paint_gallery_list(
         let layout = shelf_layout(ui, &groups, width);
         let folds = ShelfFolds::of(ui, &groups);
         let mut community_noted = false;
-        for (group, place) in groups.iter().zip(&layout.groups) {
+        for (n, (group, place)) in groups.iter().zip(&layout.groups).enumerate() {
             if let Some(top) = place.heading {
-                paint_heading(page, ui, &group.name, y + top, list_clip)?;
-                if on_more(ui) {
-                    // 社群的說明只寫在第一段
-                    let note = more_note(ui, &group.name, &mut community_noted);
-                    paint_more_note(page, ui, (&group.name, &note), y + top, list_clip)?;
+                let at = (y + top, list_clip);
+                paint_group_heading(page, ui, group, at, &mut community_noted)?;
+                if n == 0 && !on_more(ui) {
+                    paint_size_name(page, ui, y + top)?;
                 }
             }
             let card = offset(place.card, page.x0, y);
@@ -1614,9 +1619,9 @@ unsafe fn paint_invite(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        paint_heading(page, ui, MORE_COMMUNITY, y, list_clip)?;
+        paint_heading(page, ui, (MORE_COMMUNITY, None), y, list_clip)?;
         let note = ui.community.note.clone();
-        paint_more_note(page, ui, (MORE_COMMUNITY, &note), y, list_clip)?;
+        paint_more_note(page, ui, (MORE_COMMUNITY, None, &note), y, list_clip)?;
         community::paint_card(page, ui, y + gallery::HEADING_H + 8.0)
     }
 }
@@ -1678,14 +1683,14 @@ unsafe fn paint_community_detail(
 unsafe fn paint_more_note(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
-    (heading, text): (&str, &str),
+    (heading, hue, text): (&str, Option<u16>, &str),
     top: f32,
     list_clip: f32,
 ) -> Result<(), RenderError> {
     if let Some(zone) = ui.info_zones.last_mut() {
         zone.help = text.to_string();
     }
-    let left = page.x0 + 2.0 + measure_ui_text(page.dwrite(), heading, 12.5, 600) + 8.0;
+    let left = heading_right(page, heading, hue) + 8.0;
     let note = FocusRect::new(left, top, page.x1, top + gallery::HEADING_H);
     if text.is_empty() || !in_view(ui, note, list_clip) {
         return Ok(());
@@ -2360,11 +2365,126 @@ unsafe fn draw_chevron(
     Ok(())
 }
 
-/// 類別標題：一行小字，與卡片左緣對齊。
+/// 頁首的尺寸選擇與滑過形狀時的名稱。
+unsafe fn paint_sizes(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    track: FocusRect,
+) -> Result<(), RenderError> {
+    let size = ui.shelf.size;
+    let sizes = size_picker::layout(track, &gallery::SHELF_SIZES, size);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        size_picker::paint(
+            page,
+            ui,
+            &sizes,
+            size,
+            HitId::ShelfSizeLevel,
+            HitId::ShelfSize,
+        )?;
+        paint_size_tip(page, ui, &sizes)
+    }
+}
+
+/// 一類的標題，後面寫有幾項；「更多小工具」改寫來源的說明，社群的只寫在第一段。
+unsafe fn paint_group_heading(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    group: &ShelfGroup,
+    (top, list_clip): (f32, f32),
+    community_noted: &mut bool,
+) -> Result<(), RenderError> {
+    let label = (group.name.as_str(), group.hue);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        paint_heading(page, ui, label, top, list_clip)?;
+        if on_more(ui) {
+            let note = more_note(ui, &group.name, community_noted);
+            let label = (label.0, label.1, note.as_str());
+            paint_more_note(page, ui, label, top, list_clip)
+        } else {
+            paint_heading_count(page, ui, label, group.contents.len(), top)
+        }
+    }
+}
+
+/// 類別標題的字級。
+const HEADING_SIZE: f32 = 15.0;
+/// 標題前圓點的直徑與後面的距離。
+const HEADING_DOT: (f32, f32) = (9.0, 8.0);
+
+/// 標題文字的左緣：有識別色時讓出圓點的位置。
+fn heading_left(page: &PageCtx<'_>, hue: Option<u16>) -> f32 {
+    page.x0 + 2.0 + hue.map_or(0.0, |_| HEADING_DOT.0 + HEADING_DOT.1)
+}
+
+fn heading_right(page: &PageCtx<'_>, name: &str, hue: Option<u16>) -> f32 {
+    heading_left(page, hue) + measure_ui_text(page.dwrite(), name, HEADING_SIZE, 600)
+}
+
+/// 標題後面的「N 種」。
+unsafe fn paint_heading_count(
+    page: &PageCtx<'_>,
+    ui: &ManagerUiState,
+    (name, hue): (&str, Option<u16>),
+    count: usize,
+    top: f32,
+) -> Result<(), RenderError> {
+    let left = heading_right(page, name, hue) + 8.0;
+    let area = FocusRect::new(left, top, page.x1, top + gallery::HEADING_H);
+    if !in_view(ui, area, ui.list_clip_top) || count < 2 {
+        return Ok(());
+    }
+    let color = page.colors.text_muted;
+    let text = format!("{count} 項");
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            &text,
+            12.0,
+            400,
+            rect(area),
+            color,
+            0,
+        )
+    }
+}
+
+/// 第一個類別標題的右端、尺寸選擇的正下方：寫出選了哪一種尺寸，看得出上面的選擇是在選什麼。
+unsafe fn paint_size_name(
+    page: &PageCtx<'_>,
+    ui: &ManagerUiState,
+    top: f32,
+) -> Result<(), RenderError> {
+    let area = FocusRect::new(page.x1 - 200.0, top, page.x1, top + gallery::HEADING_H);
+    if !in_view(ui, area, ui.list_clip_top) {
+        return Ok(());
+    }
+    let text = format!("卡片尺寸：{}", gallery::size_name(ui.shelf.size));
+    let color = page.colors.text_muted;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            &text,
+            12.0,
+            400,
+            rect(area),
+            color,
+            2,
+        )
+    }
+}
+
+/// 類別標題：識別色圓點與名稱，與卡片左緣對齊。
 unsafe fn paint_heading(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
-    name: &str,
+    (name, hue): (&str, Option<u16>),
     top: f32,
     list_clip: f32,
 ) -> Result<(), RenderError> {
@@ -2379,55 +2499,35 @@ unsafe fn paint_heading(
     if bounds.bottom < list_clip || bounds.top > ui.window_height_dip {
         return Ok(());
     }
+    let left = heading_left(page, hue);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
+        if let Some(hue) = hue {
+            let color = if page.colors.high_contrast {
+                page.colors.accent
+            } else {
+                super::hsl_to_rgba(f32::from(hue), 0.78, 0.56, 1.0)
+            };
+            let r = HEADING_DOT.0 * 0.5;
+            let center = Vector2 {
+                X: bounds.left + r,
+                Y: f32::midpoint(bounds.top, bounds.bottom),
+            };
+            let dot = circle(center, r);
+            page.ctx
+                .FillEllipse(&raw const dot, &solid(page.ctx, color)?);
+        }
         draw_ui_text(
             page.ctx,
             page.dwrite(),
             name,
-            12.5,
+            HEADING_SIZE,
             600,
-            rect(bounds),
-            page.colors.text_secondary,
+            rect(FocusRect { left, ..bounds }),
+            page.colors.text_primary,
             0,
         )
     }
-}
-
-/// 整頁共用的尺寸：以卡片外形表示的切換鈕，由小到大。
-unsafe fn paint_size_choice(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    track: FocusRect,
-) -> Result<(), RenderError> {
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        if page.colors.high_contrast {
-            let border = page.colors.text_primary;
-            stroke_inset_rounded(page.ctx, rect(track), VIEW_TOGGLE_RADIUS, border, 1.0)?;
-        } else {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect(track),
-                radiusX: VIEW_TOGGLE_RADIUS,
-                radiusY: VIEW_TOGGLE_RADIUS,
-            };
-            page.ctx
-                .FillRoundedRectangle(&raw const rr, &solid(page.ctx, page.colors.seg_track)?);
-        }
-        let mut left = track.left;
-        for size in gallery::SHELF_SIZES {
-            let seg = FocusRect::new(left, track.top, left + SIZE_SEG_W, track.bottom);
-            let hit = HitId::ShelfSize(size);
-            let hovered = ui.hovered.as_ref() == Some(&hit);
-            draw_size_segment(page, size, seg, ui.shelf.size == size, hovered)?;
-            ui.hits.push(HitZone {
-                id: hit,
-                rect: rect(seg),
-            });
-            left = seg.right;
-        }
-    }
-    Ok(())
 }
 
 /// 尺寸圖示沒有文字：指著（或鍵盤焦點在）哪一個，就在下面寫出它的名稱。
@@ -2446,19 +2546,19 @@ pub fn size_tip(ui: &ManagerUiState) -> Option<WidgetSize> {
 unsafe fn paint_size_tip(
     page: &PageCtx<'_>,
     ui: &ManagerUiState,
-    track: FocusRect,
+    sizes: &size_picker::Layout,
 ) -> Result<(), RenderError> {
-    let Some(size) = size_tip(ui) else {
+    let Some((size, seg)) =
+        size_tip(ui).and_then(|size| sizes.shapes.iter().find(|(shape, _)| *shape == size))
+    else {
         return Ok(());
     };
-    let at = gallery::SHELF_SIZES.iter().position(|s| *s == size);
-    #[allow(clippy::cast_precision_loss)]
-    let center = track.left + SIZE_SEG_W * (at.unwrap_or(0) as f32 + 0.5);
-    let text = gallery::size_name(size);
+    let center = f32::midpoint(seg.left, seg.right);
+    let text = gallery::size_name(*size);
     let width = measure_ui_text(page.dwrite(), text, 12.0, 400).ceil() + 22.0;
     // 靠右的尺寸：說明不超出頁面
     let left = (center - width * 0.5).min(page.x1 - width);
-    let top = track.bottom + 6.0;
+    let top = seg.bottom + 6.0;
     let bounds = FocusRect::new(left, top, left + width, top + 26.0);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe { instances::paint_tip_bubble(page.ctx, page.gpu, page.colors, text, rect(bounds)) }
@@ -2539,63 +2639,6 @@ unsafe fn clip_unfolding(
         let drawn = with_opacity(page, clip, cell.open, body);
         page.ctx.PopAxisAlignedClip();
         drawn
-    }
-}
-
-/// 尺寸選擇的圓角（與側邊欄的分段切換相同）。
-const VIEW_TOGGLE_RADIUS: f32 = 6.0;
-
-/// 切換鈕的一段：選中時浮起的底塊，高對比時為實心強調色。
-unsafe fn draw_size_segment(
-    page: &PageCtx<'_>,
-    size: WidgetSize,
-    seg: FocusRect,
-    selected: bool,
-    hovered: bool,
-) -> Result<(), RenderError> {
-    let colors = page.colors;
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        if selected {
-            let thumb = seg.inflate(-2.0);
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect(thumb),
-                radiusX: VIEW_TOGGLE_RADIUS - 1.5,
-                radiusY: VIEW_TOGGLE_RADIUS - 1.5,
-            };
-            let fill = if colors.high_contrast {
-                colors.accent
-            } else {
-                colors.seg_thumb
-            };
-            page.ctx
-                .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
-        }
-        let color = match (selected, colors.high_contrast) {
-            (true, true) => colors.selected_text,
-            (false, false) if !hovered => colors.text_secondary,
-            _ => colors.text_primary,
-        };
-        let (cols, rows) = size.grid_span();
-        #[allow(clippy::cast_precision_loss)]
-        let (w, h) = (cols as f32 * SIZE_CELL, rows as f32 * SIZE_CELL);
-        let center = (
-            f32::midpoint(seg.left, seg.right),
-            f32::midpoint(seg.top, seg.bottom),
-        );
-        let shape = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: center.0 - w * 0.5,
-                top: center.1 - h * 0.5,
-                right: center.0 + w * 0.5,
-                bottom: center.1 + h * 0.5,
-            },
-            radiusX: 1.8,
-            radiusY: 1.8,
-        };
-        page.ctx
-            .FillRoundedRectangle(&raw const shape, &solid(page.ctx, color)?);
-        Ok(())
     }
 }
 

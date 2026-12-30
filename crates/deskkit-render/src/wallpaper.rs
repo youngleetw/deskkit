@@ -541,12 +541,6 @@ impl WallpaperBlurCache {
     pub const fn dominant_tint(&self) -> ColorRgba {
         self.dominant_tint
     }
-
-    /// 取得目前快取對應之桌布來源檔案路徑。
-    #[must_use]
-    pub fn source_path(&self) -> &PathBuf {
-        &self.source.path
-    }
 }
 
 /// 縮小解碼後的桌布與螢幕範圍在其中的左上角。

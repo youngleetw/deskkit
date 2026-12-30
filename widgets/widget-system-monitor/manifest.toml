@@ -2,7 +2,7 @@
 id = "com.deskkit.system-monitor"
 name = "系統監測"
 version = "0.1.0"
-min_host_version = "0.10.0"
+min_host_version = "0.12.0"
 wit_version = "0.6.0"
 sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
@@ -24,7 +24,7 @@ overview = ["cpu.utility", "memory.summary", "gpu.engine", "gpu.detail", "proces
 cpu = ["cpu.utility", "cpu.cores", "sensors.thermal", "process.top"]
 memory = ["memory.summary", "memory.detail", "process.top"]
 gpu = ["gpu.detail"]
-processes = ["process.top", "memory.detail"]
+processes = ["process.top", "memory.summary", "memory.detail"]
 
 # 這些尺寸在任何設定下都看不到的資料，宿主不為它們採集（測試逐一對照實際畫面）
 [permissions.telemetry_hidden_at.overview]

@@ -126,6 +126,16 @@ impl BenchSurface {
         self.frames.roam(roaming);
     }
 
+    /// 與 [`super::WidgetSurface::set_content_fade`] 相同。
+    pub const fn set_content_fade(&mut self, left: f32) {
+        self.frames.fade_from(left);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn keeps_old_look(&self) -> bool {
+        self.frames.keeps_old_look()
+    }
+
     /// 下一格整張重畫；字色的記憶保留，用來得到對照的畫面。
     pub fn forget(&mut self) {
         self.frames.forget();

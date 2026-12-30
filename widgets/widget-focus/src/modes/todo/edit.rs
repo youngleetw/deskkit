@@ -496,7 +496,7 @@ impl TodoMode {
 
     pub(super) fn delete_key(&self) -> UiNode {
         let armed = self.editing.as_ref().is_some_and(|e| e.armed);
-        let icon = if armed { "trash:danger" } else { "trash:plain" };
+        let icon = if armed { "trash:danger" } else { "trash" };
         key("edit_delete", "", icon, KEY)
     }
 

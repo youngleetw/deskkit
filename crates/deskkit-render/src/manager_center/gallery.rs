@@ -51,22 +51,23 @@ const ACTION_MIN_W: f32 = 130.0;
 /// 說明列達到這個寬度時，名稱與「加入」排成同一列。
 const ONE_ROW_MIN_W: f32 = 240.0;
 /// 類別標題的高度。
-pub const HEADING_H: f32 = 18.0;
+pub const HEADING_H: f32 = 22.0;
 /// 類別標題與下方卡片的距離。
 const HEADING_GAP: f32 = 8.0;
 /// 上一類的卡片與下一個類別標題的距離。
-const GROUP_GAP: f32 = 18.0;
+const GROUP_GAP: f32 = 28.0;
 /// 載入失敗的套件：整列（名稱、原因與按鈕）的高度。
 pub const NOTICE_H: f32 = 108.0;
 /// 一種內容的一列（收合時就只有這一列）。
-pub const ROW_H: f32 = 52.0;
+pub const ROW_H: f32 = 72.0;
 /// 列的左右內距。
 pub const ROW_PAD: f32 = 14.0;
 /// 列右端「N 種 ›」或「+ 加入」的寬度。
 pub const ROW_TAIL_W: f32 = 72.0;
-/// 收合時的小預覽：最多幾張、每張的範圍與間距。
+/// 收合時的小預覽：最多幾張、寬度的範圍（隨清單加寬）、高寬比與間距。
 pub const ROW_PREVIEWS: usize = 3;
-const PREVIEW_SLOT: (f32, f32) = (84.0, 38.0);
+const PREVIEW_W: (f32, f32) = (96.0, 124.0);
+const PREVIEW_ASPECT: f32 = 0.47;
 const PREVIEW_GAP: f32 = 8.0;
 /// 圖示、名稱與說明至少要有的寬度：小預覽放不下時減少張數。
 pub const ROW_TEXT_MIN_W: f32 = 220.0;
@@ -386,6 +387,15 @@ fn family_sort_key(instance_key: &str) -> (usize, usize) {
     }
 }
 
+/// 小工具庫裡套件的順序：官方依家族順序（最常用、最總括的在前），其餘排在後面。
+#[must_use]
+pub fn shelf_rank(package_id: &str) -> usize {
+    FAMILIES
+        .iter()
+        .position(|family| family.package_id == package_id)
+        .unwrap_or(usize::MAX)
+}
+
 /// 側邊欄清單可捲動的最大距離（`view` 為清單可見高度）。
 #[must_use]
 pub fn max_sidebar_scroll(content_h: f32, view: f32) -> f32 {
@@ -677,10 +687,12 @@ fn layout_tiles(
 /// 收合時的小預覽：靠右排在「N 種 ›」左邊，寬度不夠時減少張數。回傳位置與顯示比例。
 fn layout_previews(size: WidgetSize, looks: usize, row: FocusRect) -> (Vec<FocusRect>, f32) {
     let (full_w, full_h) = size.dip_dimensions();
-    let scale = (PREVIEW_SLOT.0 / full_w).min(PREVIEW_SLOT.1 / full_h);
-    let (w, h) = (full_w * scale, full_h * scale);
     let right = row.right - ROW_PAD - ROW_TAIL_W;
     let room = right - row.left - ROW_PAD - ROW_TEXT_MIN_W;
+    // 每一種尺寸用同樣大小的範圍：以並排兩張橫條剛好放得下為準
+    let slot = (room * 0.5 - PREVIEW_GAP).clamp(PREVIEW_W.0, PREVIEW_W.1);
+    let scale = (slot / full_w).min(slot * PREVIEW_ASPECT / full_h);
+    let (w, h) = (full_w * scale, full_h * scale);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let fits = (room / (w + PREVIEW_GAP)).floor().max(0.0) as usize;
     let count = looks.min(ROW_PREVIEWS).min(fits);
@@ -1233,7 +1245,7 @@ mod tests {
             // 改名前的名稱也找得到
             ("處理序排行", vec![("system-monitor", Some("processes"))]),
             ("顯示卡監測", vec![("system-monitor", Some("gpu"))]),
-            ("單一裝置電量", vec![("power", Some("single-device"))]),
+            ("單一裝置電量", vec![("power", None)]),
             ("天氣", vec![("weather", None)]),
             ("快速啟動器", vec![("launcher", None)]),
             // 套件名稱加內容名稱
@@ -1258,8 +1270,8 @@ mod tests {
     fn a_style_name_finds_every_content_that_offers_it() {
         let rings = found("圓環");
         assert!(rings.len() >= 6, "{rings:?}");
-        for (id, mode) in [("time", "countdown"), ("power", "multi-device")] {
-            assert!(rings.contains(&(id.to_string(), Some(mode.to_string()))));
+        for (id, mode) in [("time", Some("countdown")), ("power", None)] {
+            assert!(rings.contains(&(id.to_string(), mode.map(str::to_string))));
         }
     }
 
@@ -1621,11 +1633,13 @@ mod tests {
                     assert!((block.frame.height() - ROW_H).abs() < 0.01);
                     let most = content.looks.min(ROW_PREVIEWS);
                     assert!(block.previews.len() <= most);
-                    // 預設視窗以上三張都放得下
-                    assert!(
-                        width < 700.0 || block.previews.len() == most,
-                        "{size:?} {width}"
-                    );
+                    // 預設視窗至少兩張，加寬後三張都放得下
+                    let least = match width {
+                        w if w < 540.0 => 1,
+                        w if w < 720.0 => 2,
+                        _ => ROW_PREVIEWS,
+                    };
+                    assert!(block.previews.len() >= most.min(least), "{size:?} {width}");
                     let mut right = ROW_PAD + ROW_TEXT_MIN_W - 0.01;
                     for r in &block.previews {
                         assert!(r.left >= right && r.right <= width - ROW_PAD - ROW_TAIL_W);
@@ -1680,10 +1694,10 @@ mod tests {
 
     #[test]
     fn a_new_size_keeps_the_same_item_in_view() {
-        let old = [("a", 0.0), ("a1", 52.0), ("a2", 252.0), ("b", 452.0)];
-        let new = [("a", 0.0), ("a2", 52.0), ("b", 400.0)];
+        let old = [("a", 0.0), ("a1", ROW_H), ("a2", 252.0), ("b", 452.0)];
+        let new = [("a", 0.0), ("a2", ROW_H), ("b", 400.0)];
         // 最上面的那一張在新的版面中仍在同一個位置
-        assert_eq!(keep_in_view(&old, &new, 240.0), Some(40.0));
+        assert_eq!(keep_in_view(&old, &new, 240.0), Some(ROW_H - 12.0));
         // 它在新的尺寸沒有列出：用下一個
         assert_eq!(keep_in_view(&old, &new, 40.0), Some(0.0));
         assert_eq!(keep_in_view(&old, &new, 900.0), None);

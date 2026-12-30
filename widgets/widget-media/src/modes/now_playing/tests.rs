@@ -117,13 +117,13 @@ fn every_size_has_the_track_and_three_keys() {
                 .filter(|(id, ..)| ["prev", "play_pause", "next"].contains(&id.as_str()))
                 .map(|(id, _, icon)| (id, icon))
                 .collect();
-            // 1×2 與 2×1 只有「大封面」放得下上一首與下一首
+            // 1×2 只有播放鍵；2×1 只有「大封面」放得下上一首與下一首
             let mut wanted = vec![
                 ("prev".to_string(), "prev:plain".to_string()),
                 ("play_pause".to_string(), "pause:primary".to_string()),
                 ("next".to_string(), "next:plain".to_string()),
             ];
-            if size.is_slim() && style != "minimal" {
+            if size == WidgetSize::Narrow1x2 || (size.is_slim() && style != "minimal") {
                 wanted.retain(|key| key.0 == "play_pause");
             }
             let sorted = |mut keys: Vec<(String, String)>| {
@@ -205,7 +205,7 @@ fn the_play_key_is_neutral_when_nothing_is_playing() {
     }
 }
 
-/// 「含音量」在每個尺寸都有音量滑桿（2×2 不寫百分比）；其他風格在 2×4 以下的播放畫面沒有。
+/// 「含音量」在每個尺寸都有音量滑桿（2×1 與 2×2 不寫百分比）；其他風格在 2×4 以下的播放畫面沒有。
 #[test]
 fn studio_style_has_a_real_volume_slider() {
     let mut studio = player("display_style = studio");
@@ -217,12 +217,24 @@ fn studio_style_has_a_real_volume_slider() {
         assert_eq!(s[0].0, "volume_set");
         assert!((s[0].1 - 0.72).abs() < 0.001);
         assert_eq!(s[0].2, SemanticColor::Accent);
-        let written = *size != WidgetSize::Small2x2;
+        let written = !matches!(size, WidgetSize::Short2x1 | WidgetSize::Small2x2);
         assert_eq!(has(&studio, *size, "72%"), written, "{size:?}");
     }
     assert!(studio.on_telemetry(&audio(72, true)));
-    assert!(sliders(&studio, WidgetSize::Large4x4)[0].1.abs() < f32::EPSILON);
-    assert!(has(&studio, WidgetSize::Large4x4, "靜音"));
+    // 靜音：滑桿與數字留在原本的音量、變灰，旁邊是劃線喇叭
+    for size in SIZES {
+        let slider = &sliders(&studio, size)[0];
+        assert!((slider.1 - 0.72).abs() < 0.001, "{size:?}");
+        assert_eq!(slider.2, SemanticColor::Tertiary, "{size:?}");
+        assert!(
+            texts(&studio, size).iter().any(|t| t == "[speaker_mute]")
+                || buttons(&studio, size)
+                    .iter()
+                    .any(|b| b.2.starts_with("speaker_mute")),
+            "{size:?}"
+        );
+    }
+    assert!(has(&studio, WidgetSize::Large4x4, "72%"));
     for style in ["classic", "minimal"] {
         let mut w = player(&format!("display_style = {style}"));
         assert!(w.on_telemetry(&playing));
@@ -260,13 +272,13 @@ fn large_cards_list_every_device_with_its_own_volume() {
             assert_eq!(row("set_device:bt2").as_deref(), Some("speaker_mute:plain"));
             // 只有「含音量」調整每台裝置，其他風格的裝置列只有名稱與音量
             assert_eq!(row("toggle_mute:1").is_some(), style == "studio");
+            // 每台的加減鍵要橫跨 6×4 才放得下；4×4 是音量條與靜音鍵
+            let steps = style == "studio" && size == WidgetSize::XLarge6x4;
+            assert_eq!(row("vol_up:1").is_some(), steps, "{style} {size:?}");
             // 快速設定只在「音量」：這裡已經有滑桿
             assert!(!all.iter().any(|b| b.0.starts_with("volume_preset")));
-            let muted = |t: &String| t == "靜音";
-            assert!(
-                texts(&w, size).iter().any(muted) || all.iter().any(|b| b.1.ends_with("靜音")),
-                "{style} {size:?}"
-            );
+            // 靜音的那台仍寫原本的音量
+            assert!(has(&w, size, "55%"), "{style} {size:?}");
         }
         assert!(w.on_action("vol_up:1"));
         assert_eq!((w.devices[1].volume_pct, w.devices[1].muted), (60, false));
@@ -282,21 +294,48 @@ fn large_cards_list_every_device_with_its_own_volume() {
     }
 }
 
-/// 大尺寸另外寫出剩餘時間、來源、播放狀態與專輯。
+/// 大尺寸另外寫出來源與專輯。
 #[test]
 fn large_cards_say_more_than_the_small_ones() {
     for style in ["classic", "minimal", "studio"] {
         let mut w = player(&format!("display_style = {style}\n{DEVICES}"));
         assert!(w.on_telemetry(&track("Midnight City", "M83", "Hurry Up")));
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            for wanted in ["M83", "Hurry Up", "Spotify", "正在播放", "72%"] {
+            for wanted in ["M83", "Hurry Up", "Spotify", "72%"] {
                 assert!(says(&w, size, wanted), "{style} {size:?} {wanted}");
             }
             let small = texts(&w, WidgetSize::Medium4x2).len();
             assert!(texts(&w, size).len() > small, "{style} {size:?}");
         }
-        assert!(says(&w, WidgetSize::XLarge6x4, "02:25"), "{style}");
     }
+}
+
+/// 選輸出裝置時，四格高的卡片仍看得到正在播什麼與音量。
+#[test]
+fn choosing_an_output_keeps_the_song_in_sight() {
+    let mut w = player(DEVICES);
+    assert!(w.on_telemetry(&track("Midnight City", "M83", "")));
+    assert!(w.on_action(outputs::OPEN));
+    for size in [
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        assert!(says(&w, size, "Midnight City"), "{size:?}");
+        assert_eq!(sliders(&w, size).len(), 1, "{size:?}");
+    }
+}
+
+/// 6×4 經典：換過歌之後寫最近播放，來源移到曲目下方，不重複。
+#[test]
+fn the_widest_card_lists_recent_songs_once_there_are_any() {
+    let size = WidgetSize::XLarge6x4;
+    let mut w = player(DEVICES);
+    assert!(w.on_telemetry(&track("Midnight City", "M83", "")));
+    assert!(has(&w, size, "來源") && !has(&w, size, "最近播放"));
+    assert!(w.on_telemetry(&track("Outro", "M83", "")));
+    assert!(has(&w, size, "最近播放") && has(&w, size, "Midnight City"));
+    assert!(!has(&w, size, "來源") && has(&w, size, "Spotify"));
 }
 
 /// 沒有播放：曲目縮小，音量與輸出裝置用掉空間。
@@ -314,6 +353,68 @@ fn idle_large_cards_give_the_space_to_sound() {
         );
         assert_eq!(sliders(&w, size).len(), 1, "{size:?}");
         assert!(buttons(&w, size).iter().any(|b| b.0 == "set_device:bt2"));
+    }
+}
+
+/// 沒有播放而且讀得到音量：2×2 與 4×2 也能調音量，4×2 寫出輸出裝置。
+#[test]
+fn idle_small_cards_offer_the_volume() {
+    for style in ["classic", "minimal", "studio"] {
+        let w = player(&format!("display_style = {style}\n{DEVICES}"));
+        for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
+            assert_eq!(sliders(&w, size).len(), 1, "{style} {size:?}");
+            let keys = buttons(&w, size);
+            assert!(keys.iter().any(|b| b.0 == "play_pause"), "{style} {size:?}");
+            assert!(
+                keys.iter().any(|b| b.0 == outputs::OPEN),
+                "{style} {size:?}"
+            );
+        }
+        assert!(has(&w, WidgetSize::Medium4x2, "80%"), "{style}");
+    }
+}
+
+/// 沒有播放：沒有上一首與下一首；剛才聽過的歌取代快速設定。讀不到音量時只有一組說明與播放鍵。
+#[test]
+fn an_idle_card_offers_only_what_works() {
+    for style in [
+        "classic", "minimal", "studio", "vinyl", "lyrics", "spectrum",
+    ] {
+        let w = player(&format!("display_style = {style}\n{DEVICES}"));
+        for size in SIZES {
+            let all = buttons(&w, size);
+            assert!(
+                !all.iter().any(|b| b.0 == "prev" || b.0 == "next"),
+                "{style} {size:?}"
+            );
+        }
+    }
+    let mut w = player(DEVICES);
+    let preset = |w: &NowPlayingMode, size| {
+        buttons(w, size)
+            .iter()
+            .any(|b| b.0.starts_with("volume_preset"))
+    };
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        assert!(preset(&w, size) && !has(&w, size, "最近播放"), "{size:?}");
+    }
+    assert!(w.on_telemetry(&track("Midnight City", "M83", "")));
+    assert!(w.on_telemetry(&audio(72, false)));
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        assert!(
+            !preset(&w, size) && has(&w, size, "Midnight City"),
+            "{size:?}"
+        );
+    }
+    let bare = player("");
+    for size in [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        assert_eq!(buttons(&bare, size).len(), 1, "{size:?}");
     }
 }
 
@@ -395,15 +496,16 @@ fn hidden_actions_and_options_still_work() {
     assert_eq!(NowPlayingMode::format_mm_ss(12_345), "3:25:45");
 }
 
-/// 有輸出裝置時，4×4 與 6×4 仍顯示來源與播放狀態。
+/// 有輸出裝置時，4×4 與 6×4 仍顯示來源；播放中不重複寫狀態，暫停時才寫。
 #[test]
 fn source_and_state_stay_visible_with_devices() {
     for style in ["classic", "minimal", "studio"] {
         let mut w = player(&format!("display_style = {style}\n{DEVICES}"));
         assert!(w.on_telemetry(&track("Midnight City", "M83", "")));
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            assert!(says(&w, size, "Spotify") && says(&w, size, "正在播放"));
+            assert!(says(&w, size, "Spotify"), "{style} {size:?}");
         }
+        assert!(!says(&w, WidgetSize::Large4x4, "正在播放"), "{style}");
         assert!(w.on_action("play_pause"));
         assert!(says(&w, WidgetSize::Large4x4, "已暫停"), "{style}");
     }

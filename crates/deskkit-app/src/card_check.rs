@@ -672,6 +672,7 @@ fn check(
                 press,
                 spin: None,
                 check: 0.0,
+                toggle: None,
             })
             .into_iter()
             .collect(),

@@ -1,10 +1,14 @@
 //! 音量的小尺寸版面（1×2、2×1、2×4），以及所有尺寸共用的「沒有音量可調」畫面。
 
-use deskkit_sdk::{FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
+use deskkit_sdk::{
+    FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize, empty_state,
+};
 
 use super::{ActiveOutput, VolumeMixerMode, mute_state_icon};
 use crate::panel;
-use crate::shared::{card, centered, column, icon_button, label, row, slim_card, value};
+use crate::shared::{
+    card, centered, column, icon_button, label, row, slim_card, value, volume_color,
+};
 
 /// 1×2 加減鍵的高度 (DIP)。
 const ROCKER_DIP: f32 = 34.0;
@@ -25,7 +29,6 @@ impl VolumeMixerMode {
             Some(device) if !out.muted => device.kind_icon(),
             _ => mute_state_icon(out.muted),
         };
-        let size = if out.muted { 17.0 } else { 20.0 };
         slim_card(
             0.0,
             vec![
@@ -33,9 +36,9 @@ impl VolumeMixerMode {
                 UiNode::Spacer,
                 value(
                     format!("[center]{}", out.value_text()),
-                    size,
+                    20.0,
                     600,
-                    SemanticColor::Primary,
+                    volume_color(out.muted),
                 ),
                 centered(
                     icon_button("toggle_mute", &format!("{kind}:plain"))
@@ -72,7 +75,7 @@ impl VolumeMixerMode {
                             out.value_text(),
                             FONT_BODY_MIN_DIP,
                             600,
-                            SemanticColor::Primary,
+                            volume_color(out.muted),
                         ),
                     ],
                 ),
@@ -92,7 +95,7 @@ impl VolumeMixerMode {
             0.0,
             vec![
                 Self::title(),
-                Self::hero(&out, 40.0),
+                Self::hero(&out),
                 out.slider(),
                 row(8.0, Self::volume_keys(&out, true)),
                 UiNode::Spacer,
@@ -158,21 +161,9 @@ impl VolumeMixerMode {
                 ],
             ),
             _ => {
-                let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
-                let (icon_dip, text) = if large {
-                    (44, 15.0)
-                } else {
-                    (32, FONT_BODY_MIN_DIP)
-                };
-                card(
-                    8.0,
-                    vec![
-                        UiNode::Spacer,
-                        centered(icon(icon_dip)),
-                        line(&out.name, text),
-                        UiNode::Spacer,
-                    ],
-                )
+                let hint = self.no_devices.then_some("請接上喇叭或耳機");
+                let symbol = mute_state_icon(self.no_devices);
+                card(0.0, vec![empty_state(size, symbol, &out.name, hint, None)])
             }
         }
     }

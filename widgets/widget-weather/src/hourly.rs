@@ -10,16 +10,16 @@ use super::{
 /// 最多讀取的時數：宿主送 26 小時，多出來的不看。
 const MAX_HOURS: usize = 48;
 /// 曲線涵蓋的小時數；資料點多一個，頭尾都有值。
-const CURVE_HOURS: usize = 24;
+pub(super) const CURVE_HOURS: usize = 24;
 /// 24 小時都不會下雨時的說明。
 const DRY_DAY: &str = "24 小時內的降雨機率都是 0%";
 /// 雨傘列標的寬度 (DIP)。
 const ROW_LABEL_WIDTH: f32 = 16.0;
 /// 曲線下方的百分比一格至少要這麼寬，才能在列首再放雨傘列標 (DIP)；
 /// 更窄時（2×4）由正上方的「降雨機率」說明。
-const LABELLED_CELL_MIN: f32 = 36.0;
+const LABELLED_CELL_MIN: f32 = 32.0;
 /// 逐時列每格相隔的小時數。
-const STRIP_STEP: usize = 2;
+pub(super) const STRIP_STEP: usize = 2;
 
 /// 一個小時的預報。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,12 +109,14 @@ impl Hours {
     }
 }
 
-/// 24 小時曲線的樣子。
+/// 逐時曲線的樣子。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CurveLayout {
     /// 圖的寬度 (DIP)
     pub(super) width: f32,
-    /// 標出數值的格數；第一格是現在，最後一格是 24 小時後
+    /// 涵蓋的小時數，至多 [`CURVE_HOURS`]
+    pub(super) hours: usize,
+    /// 標出數值的格數；第一格是現在，最後一格是 `hours` 小時後
     pub(super) marks: usize,
     /// 每格是否有天氣圖示
     pub(super) icons: bool,
@@ -246,8 +248,8 @@ impl WeatherWidget {
         })
     }
 
-    /// 24 小時曲線：每格的時刻與氣溫、氣溫曲線、降雨機率。資料點對準各格的中央。
-    /// 時數不到 24 小時時為 `None`。
+    /// 逐時曲線：每格的時刻與氣溫、氣溫曲線、降雨機率。資料點對準各格的中央。
+    /// 時數不夠時為 `None`。
     pub(super) fn day_curve(
         &self,
         data: &WeatherData,
@@ -255,18 +257,20 @@ impl WeatherWidget {
         now_ms: u64,
     ) -> Option<UiNode> {
         let mut points = Self::upcoming(data, now_ms);
-        points.truncate(CURVE_HOURS + 1);
-        if points.len() <= CURVE_HOURS || layout.marks < 2 {
+        if points.len() <= layout.hours || layout.marks < 2 {
             return None;
         }
+        // 「24 小時都不會下雨」要看完整天，和曲線涵蓋幾小時無關
+        let dry = points.len() > CURVE_HOURS
+            && points[..=CURVE_HOURS]
+                .iter()
+                .all(|p| p.hour.rain_pct == Some(0));
+        points.truncate(layout.hours + 1);
         let marks: Vec<&HourMark> = points
             .iter()
-            .step_by(CURVE_HOURS / (layout.marks - 1))
+            .step_by(layout.hours / (layout.marks - 1))
             .collect();
         let rain: Option<Vec<u8>> = points.iter().map(|p| p.hour.rain_pct).collect();
-        let dry = rain
-            .as_ref()
-            .is_some_and(|rain| rain.iter().all(|pct| *pct == 0));
         #[allow(clippy::cast_precision_loss)]
         let count = marks.len() as f32;
         // 有降雨圖時雨傘放在圖的左側；沒有時每一列都在最左邊留出列標的寬度，百分比那列放雨傘

@@ -99,7 +99,17 @@ pub(crate) fn title(content: impl Into<String>) -> UiNode {
     flexible_text(content, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary)
 }
 
-/// 次要說明：12 DIP。
+/// 主數字下的第一行補充：12 / 500 次要色；再下一行才用 [`caption`]。
+pub(crate) fn subtitle(content: impl Into<String>) -> UiNode {
+    flexible_text(
+        content,
+        FONT_SECONDARY_MIN_DIP,
+        500,
+        SemanticColor::Secondary,
+    )
+}
+
+/// 第三層說明：12 DIP。
 pub(crate) fn caption(content: impl Into<String>) -> UiNode {
     UiNode::caption(content, FONT_SECONDARY_MIN_DIP, true)
 }

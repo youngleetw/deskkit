@@ -4,9 +4,9 @@ use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 
 use crate::model::{Device, Link};
 use crate::view::{
-    GAP, View, blank, button, caption, card, cells, centered, column, device_line, device_strip,
-    device_tile, halves, header, icon, label, pager, power_switch, refresh_button, row, scene_pill,
-    status, tone, value,
+    GAP, View, blank, button, caption, caption_with_refresh, card, cells, centered, column,
+    device_line, device_name, device_strip, device_tile, halves, header, icon, label, pager,
+    power_switch, refresh_button, row, scene_pill, status, tone, value,
 };
 
 /// 裝置磚與房間小標的高度，用來決定一頁放得下幾排。
@@ -42,8 +42,10 @@ pub fn single(view: &View, device: Option<&Device>) -> UiNode {
         } else {
             device.on.map(|_| power_switch(view, device))
         };
+        let keys = if key.is_some() { 41.0 } else { 0.0 };
+        let name = device_name(view, device, view.width() - 27.0 - keys, 12.5, false);
         let words = vec![
-            label(&device.name, 12.5, 500, SemanticColor::Primary),
+            label(name, 12.5, 500, SemanticColor::Primary),
             value(text, 12.0, 500, color),
         ];
         let mut line = vec![
@@ -61,7 +63,7 @@ pub fn single(view: &View, device: Option<&Device>) -> UiNode {
     let (text, color) = status(view, device, 52.0);
     let words = vec![
         label(
-            format!("[center]{}", device.name),
+            format!("[center]{}", device_name(view, device, 52.0, 12.0, false)),
             12.0,
             500,
             SemanticColor::Primary,
@@ -103,7 +105,7 @@ fn paged(count: usize, room: usize, page: usize) -> (std::ops::Range<usize>, usi
 
 /// 一排磚；不足的格子留白，磚的寬度不變。
 fn tile_row(view: &View, devices: &[&Device], columns: usize, width: f32) -> UiNode {
-    let tiles = devices.iter().map(|d| device_tile(view, d, width));
+    let tiles = devices.iter().map(|d| device_tile(view, d, width, true));
     cells(tiles.collect(), columns)
 }
 
@@ -121,7 +123,7 @@ fn tiles(view: &View, columns: usize) -> UiNode {
     let (range, page, pages) = paged(devices.len(), room, view.page);
     let mut tiles: Vec<UiNode> = devices[range]
         .iter()
-        .map(|d| device_tile(view, d, width))
+        .map(|d| device_tile(view, d, width, false))
         .collect();
     if pages > 1 {
         tiles.resize_with(room, || blank(TILE - 2.0).with_width(width));
@@ -146,7 +148,7 @@ fn tiles(view: &View, columns: usize) -> UiNode {
             .with_width(width),
         );
     }
-    let mut children = vec![header(view, view.width()), UiNode::Spacer];
+    let mut children = vec![header(view, view.width(), false), UiNode::Spacer];
     let mut tiles = tiles.into_iter();
     for at in 0..2 {
         let line: Vec<UiNode> = tiles.by_ref().take(columns).collect();
@@ -174,7 +176,7 @@ fn strips(view: &View) -> UiNode {
         .map(|d| device_strip(view, d, view.width()))
         .collect();
     let mut children = vec![
-        header(view, view.width()),
+        header(view, view.width(), false),
         blank(4.0),
         column(4.0, list),
         UiNode::Spacer,
@@ -286,29 +288,33 @@ fn groups(view: &View, page: &[Section], columns: usize, width: f32, height: f32
     column(gap, list)
 }
 
-/// 4×4：依房間分組的三欄磚格，底列是場景與重新整理。
+/// 4×4：依房間分組的三欄磚格，底列是場景與翻頁。
 fn large(view: &View) -> UiNode {
     let pages = sections(view, 3, 246.0);
     let page = view.page % pages.len().max(1);
     let shown = pages.get(page).map_or(&[][..], Vec::as_slice);
-    let room = if pages.len() > 1 { 2 } else { 3 };
+    // 底列排滿整個寬度；翻頁鍵寬 88
+    let (room, pill) = if pages.len() > 1 {
+        (2, 99.0)
+    } else {
+        (3, 97.0)
+    };
     let mut footer: Vec<UiNode> = view
         .home
         .scenes
         .iter()
         .take(room)
-        .map(|s| scene_pill(view, s, 84.0))
+        .map(|s| scene_pill(view, s, pill))
         .collect();
     footer.push(UiNode::Spacer);
     if pages.len() > 1 {
         footer.push(pager(page, pages.len()));
     }
-    footer.push(refresh_button(view));
     card(
         view.size,
         0.0,
         vec![
-            header(view, view.width()),
+            header(view, view.width(), true),
             blank(6.0),
             groups(view, shown, 3, 98.0, 236.0),
             UiNode::Spacer,
@@ -326,41 +332,42 @@ fn wide(view: &View) -> UiNode {
     let shown = pages.get(page).map_or(&[][..], Vec::as_slice);
     let left = column(
         6.0,
-        vec![header(view, LEFT), groups(view, shown, 3, 93.0, 281.0)],
+        vec![
+            header(view, LEFT, false),
+            groups(view, shown, 3, 93.0, 281.0),
+        ],
     )
     .with_width(LEFT);
 
     let mut right = Vec::new();
     let scenes = &view.home.scenes;
     if !scenes.is_empty() {
-        right.push(caption("場景"));
+        right.push(caption_with_refresh(view, "場景"));
         for pair in scenes.iter().take(6).collect::<Vec<_>>().chunks(2) {
             let pair = pair.iter().map(|s| scene_pill(view, s, 80.0));
             right.push(cells(pair.collect(), 2));
         }
-        right.push(blank(4.0));
     }
-    // 場景用掉幾列，剩下的高度就少放幾台
-    let room = 6 - scenes.len().min(6).div_ceil(2);
-    right.push(column(2.0, open_now(view, room, RIGHT)));
+    // 場景與翻頁鍵用掉幾列，剩下的高度就少放幾台
+    let room = 7 - scenes.len().min(6).div_ceil(2) - usize::from(pages.len() > 1);
+    right.push(column(2.0, open_now(view, room, RIGHT, scenes.is_empty())));
     right.push(UiNode::Spacer);
-    let mut footer = Vec::new();
     if pages.len() > 1 {
-        footer.push(pager(page, pages.len()));
+        right.push(centered(pager(page, pages.len())));
     }
-    footer.push(UiNode::Spacer);
-    footer.push(refresh_button(view));
-    right.push(row(0.0, footer));
     halves(view.size, left, column(5.0, right).with_width(RIGHT))
 }
 
-/// 「現在開著」的小標與最多 `most` 台；放不下的台數寫在小標右邊。
-pub fn open_now(view: &View, most: usize, width: f32) -> Vec<UiNode> {
+/// 「現在開著」的小標與最多 `most` 台；放不下的台數寫在小標右邊，`refresh` 時最右邊是重新整理鍵。
+pub fn open_now(view: &View, most: usize, width: f32, refresh: bool) -> Vec<UiNode> {
     let open: Vec<&Device> = running(view).collect();
     let mut title = vec![caption("現在開著"), UiNode::Spacer];
     if open.len() > most {
         let more = format!("+{}", open.len() - most);
         title.push(value(more, 12.0, 500, SemanticColor::Secondary));
+    }
+    if refresh {
+        title.push(refresh_button(view));
     }
     let mut lines = vec![row(4.0, title)];
     lines.extend(open.iter().take(most).map(|d| device_line(view, d, width)));

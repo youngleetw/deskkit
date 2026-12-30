@@ -488,7 +488,7 @@ const PREVIEW_ROWS: [(&str, &str, WidgetSize); 28] = [
     ("stocks", "", WidgetSize::Large4x4),
     ("system-monitor", "processes", WidgetSize::Medium4x2),
     ("io-network", "disk-io", WidgetSize::Medium4x2),
-    ("power", "single-device", WidgetSize::Small2x2),
+    ("power", "multi-device", WidgetSize::Medium4x2),
     ("time", "countdown", WidgetSize::Small2x2),
     ("time", "progress", WidgetSize::Small2x2),
     ("media", "volume-mixer", WidgetSize::Medium4x2),

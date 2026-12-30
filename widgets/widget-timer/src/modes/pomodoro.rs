@@ -13,7 +13,7 @@ use deskkit_sdk::{ConfigMemory, SemanticColor, UiNode, WidgetSize, host_kv_get, 
 
 use crate::frame::{Face, Key};
 use crate::history::{Clock, DayLog};
-use crate::shared::{MAX_SECS, Reminder, STEP_SECS, Style, left_text, ratio};
+use crate::shared::{MAX_SECS, Reminder, STEP_SECS, Style, ratio, short_length};
 
 /// 計時狀態在隔離 KV 中的鍵名。
 pub const STATE_KV_KEY: &str = "pomodoro_state";
@@ -546,7 +546,8 @@ impl PomodoroMode {
         }
     }
 
-    fn status_text(&self, clock: &Clock) -> String {
+    /// 狀態行；`round` 為真時寫出第幾輪（別處沒有寫的尺寸）。
+    fn status_text(&self, clock: &Clock, round: bool) -> String {
         if self.finished.is_some() {
             return format!(
                 "接下來{} {} 分鐘",
@@ -554,7 +555,6 @@ impl PomodoroMode {
                 self.minutes_of(self.phase)
             );
         }
-        let round = format!("第 {}/{ROUNDS_PER_SET} 輪", self.current_round());
         let state = if self.running {
             let end = self.end_ms.and_then(|end| clock.time_text(end));
             end.map_or_else(|| "計時中".to_string(), |time| format!("{time} 結束"))
@@ -569,7 +569,11 @@ impl PomodoroMode {
         } else {
             "已暫停".to_string()
         };
-        format!("{round} · {state}")
+        if round {
+            format!("第 {}/{ROUNDS_PER_SET} 輪 · {state}", self.current_round())
+        } else {
+            state
+        }
     }
 
     fn face(&self, size: WidgetSize, style: Style, clock: &Clock) -> Face {
@@ -607,9 +611,18 @@ impl PomodoroMode {
             Some(_) if size == WidgetSize::Short2x1 => "結束",
             _ => self.title_text(),
         };
+        // 剛結束一個階段、等著使用者開始下一個：綠色的滿環，和暫停、計時中一眼分得出來
+        let (color, title_color) = if self.finished.is_some() {
+            (SemanticColor::Success, SemanticColor::Success)
+        } else if idle || self.running {
+            (self.phase.color(), SemanticColor::Secondary)
+        } else {
+            (SemanticColor::Secondary, SemanticColor::Secondary)
+        };
         Face {
             style,
             title: self.title_text(),
+            title_color,
             // 「專注完成」已經佔滿標題列
             tag: if self.finished.is_some() {
                 String::new()
@@ -619,19 +632,24 @@ impl PomodoroMode {
             secs: self.remaining_secs,
             tenth: None,
             // 還沒開始是空環：整圈滿色看起來像已完成
-            ratio: Some(if idle {
+            ratio: Some(if self.finished.is_some() {
+                1.0
+            } else if idle {
                 0.0
             } else {
                 ratio(self.remaining_secs, self.run_secs())
             }),
-            color: self.phase.color(),
+            color,
             icon: if self.phase == PomodoroPhase::Focus {
                 "[tomato]"
             } else {
                 "[coffee]"
             },
             caption,
-            status: self.status_text(clock),
+            status: self.status_text(
+                clock,
+                matches!(size, WidgetSize::Medium4x2 | WidgetSize::Tall2x4),
+            ),
             second: if self.finished.is_some() {
                 format!("已完成 {} 顆番茄", self.completed_sessions)
             } else {
@@ -640,7 +658,7 @@ impl PomodoroMode {
             length: if idle {
                 format!("{minutes} 分鐘")
             } else {
-                left_text(self.remaining_secs)
+                format!("共 {}", short_length(self.run_secs()))
             },
             running: self.running,
             can_reset: !idle,

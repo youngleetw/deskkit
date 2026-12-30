@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
-use deskkit_common::{ConfigFieldType, WidgetManifest, is_config_field_visible};
+use deskkit_common::{ConfigFieldType, ConfigTier, WidgetManifest, is_config_field_visible};
 
 /// 一組要檢查的設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ fn affects_layout(key: &str) -> bool {
                 | "metric_mode"
                 | "active_provider"
                 | "sort_by"
-                | "target_mode"
+                | "shown_devices"
                 | "focus_scope"
                 | "phase"
                 | "todo_layout"
@@ -84,6 +84,8 @@ pub fn style_cases(manifest: &WidgetManifest, base: &BTreeMap<String, String>) -
         push_toggles(&mut cases, manifest, &prefix, &config);
         for field in manifest.config.iter().filter(|f| {
             f.field_type == ConfigFieldType::Choice
+                // 只為了讀取舊設定而保留的項目，小工具本身不看
+                && f.tier != ConfigTier::Internal
                 && affects_layout(&f.key)
                 && is_config_field_visible(&manifest.config, &config, f)
         }) {

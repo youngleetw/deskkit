@@ -4,16 +4,18 @@
 
 use deskkit_sdk::{SemanticColor, UiNode, WidgetSize};
 
-use crate::list::{
-    LARGE_ROW, View, big_row, coming, large_top, narrow_time, tall_row, tall_top, time_node, wide,
-};
+use crate::list::{View, coming, narrow_time, time_node, wide};
 use crate::model::{Alarm, Ring};
-use crate::place::{Cell, band, cell, cells, centered, key, key_at, middle, note, stack, text};
+use crate::place::{
+    Cell, band, cell, cells, centered, height_of, key, key_at, middle, note, row, stack, text,
+};
 
-use SemanticColor::{Primary, Secondary, Tertiary};
+use SemanticColor::{Accent, Primary, Secondary};
 
 fn heading() -> UiNode {
-    text("鬧鐘響了", 13.0, 600, Primary)
+    let bell = text("[bell]", 13.0, 600, Accent);
+    let words = text("鬧鐘響了", 13.0, 600, Primary);
+    row(4.0, vec![bell, words, UiNode::Spacer])
 }
 
 fn snooze(label: &str, x: f32, y: f32, w: f32, h: f32) -> Cell {
@@ -52,7 +54,7 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
         WidgetSize::Narrow1x2 => vec![
             band(
                 36.0,
-                vec![cell(15.0, 0.0, 26.0, text("[bell]", 20.0, 500, Primary))],
+                vec![cell(15.0, 0.0, 26.0, text("[bell]", 20.0, 500, Accent))],
             ),
             band(
                 74.0,
@@ -124,8 +126,8 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
                 ],
             ),
         ],
-        WidgetSize::Tall2x4 => tall(v, hero(34.0, 30.0), name),
-        WidgetSize::Large4x4 => large(v, hero(40.0, 34.0), name, first, &later),
+        WidgetSize::Tall2x4 => alone(hero(40.0, 32.0), name, first, "稍後", 128.0),
+        WidgetSize::Large4x4 => alone(hero(56.0, 48.0), name, first, &later, 304.0),
         WidgetSize::XLarge6x4 => {
             let mut left = vec![
                 band(
@@ -133,7 +135,7 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
                     vec![cells(
                         0.0,
                         140.0,
-                        vec![(0.0, heading()), (26.0, hero(44.0, 36.0))],
+                        vec![(5.0, heading()), (28.0, hero(44.0, 36.0))],
                     )],
                 ),
                 band(30.0, vec![big_name(name, 140.0, 28.0)]),
@@ -142,7 +144,7 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
                     vec![cell(0.0, 2.0, 140.0, note(first.repeat_text(), Secondary))],
                 ),
             ];
-            let coming = coming(v);
+            let coming = coming(v, None, 3, 20.0);
             #[allow(clippy::cast_precision_loss)] // 最多 4 行
             let spare = 102.0 - 20.0 * coming.len() as f32;
             left.extend(coming);
@@ -165,7 +167,10 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
                     vec![(2.0, heading()), (21.0, hero(32.0, 28.0))],
                 )],
             ),
-            band(32.0, vec![cell(0.0, 0.0, 128.0, note(name, Secondary))]),
+            band(
+                32.0,
+                vec![cell(0.0, 0.0, 128.0, text(name, 13.0, 600, Primary))],
+            ),
             band(
                 30.0,
                 vec![
@@ -178,54 +183,48 @@ pub fn render(v: &View<'_>, ring: &Ring, first: &Alarm, size: WidgetSize, paddin
     stack(padding, bands)
 }
 
-fn tall(v: &View<'_>, hero: UiNode, name: &str) -> Vec<UiNode> {
-    let mut bands = tall_top(heading(), None, hero, note(name, Secondary));
-    let (shown, _, _) = v.page_of(4);
-    let ringing = v.book.ringing().and_then(|r| r.alarms.first().copied());
-    for alarm in shown {
-        bands.push(tall_row(v, alarm, ringing, Vec::new()));
+/// 名稱至少多大；再長就折成兩行。
+const NAME_MIN: f32 = 15.0;
+
+/// 置中的名稱：短的 20 號，長的縮小，再長折成兩行。
+fn name_lines(name: &str, w: f32) -> Vec<UiNode> {
+    let line = |t: &str, size: f32| centered(t, size, 600, Primary);
+    #[allow(clippy::cast_precision_loss)] // 標籤最多十幾個字
+    let fit = (w / name.chars().count().max(1) as f32).floor();
+    if fit >= NAME_MIN {
+        return vec![line(name, fit.min(20.0))];
     }
-    #[allow(clippy::cast_precision_loss)] // 最多 4 列
-    bands.push(band(180.0 - 45.0 * shown.len() as f32, Vec::new()));
-    bands.push(band(
-        30.0,
-        vec![
-            snooze("稍後", 0.0, 0.0, 62.0, 30.0),
-            dismiss(66.0, 0.0, 62.0, 30.0),
-        ],
-    ));
-    bands
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 一行最多二十個字
+    let per_line = (w / NAME_MIN) as usize;
+    let at = name.char_indices().nth(per_line).map_or(0, |(at, _)| at);
+    let (first, rest) = name.split_at(at);
+    vec![line(first, NAME_MIN), line(rest, NAME_MIN)]
 }
 
-fn large(v: &View<'_>, hero: UiNode, name: &str, first: &Alarm, later: &str) -> Vec<UiNode> {
-    let mut bands = vec![band(28.0, vec![cell(0.0, 5.0, 200.0, heading())])];
-    bands.extend(large_top(
-        hero,
-        [
-            text(name, 13.0, 600, Primary),
-            note(first.repeat_text(), Secondary),
-            note("響鈴中", Tertiary),
-        ],
-    ));
-    let (shown, _, _) = v.page_of(4);
-    for alarm in shown {
-        bands.push(big_row(
-            v,
-            alarm,
-            Some(first.id),
-            LARGE_ROW,
-            [0.0, 76.0, 226.0, 276.0],
-            false,
-        ));
+/// 2×4 與 4×4：整張卡片只有大時間、名稱、重複方式與兩顆鍵。
+fn alone(hero: UiNode, name: &str, first: &Alarm, later: &str, w: f32) -> Vec<UiNode> {
+    let mut words = vec![row(0.0, vec![UiNode::Spacer, hero, UiNode::Spacer])];
+    words.extend(name_lines(name, w));
+    words.push(centered(&first.repeat_text(), 13.0, 500, Secondary));
+    let gap = 4.0;
+    let height: f32 = words.iter().map(|n| height_of(n) + gap).sum();
+    let mut y = (240.0 - height) / 2.0;
+    let mut items = Vec::with_capacity(words.len());
+    for node in words {
+        let next = y + height_of(&node) + gap;
+        items.push((y, node));
+        y = next;
     }
-    #[allow(clippy::cast_precision_loss)] // 最多 4 列
-    bands.push(band(172.0 - LARGE_ROW * shown.len() as f32, Vec::new()));
-    bands.push(band(
-        32.0,
-        vec![
-            snooze(later, 0.0, 0.0, 148.0, 32.0),
-            dismiss(156.0, 0.0, 148.0, 32.0),
-        ],
-    ));
-    bands
+    let key_w = (w - 8.0) / 2.0;
+    vec![
+        band(28.0, vec![cell(0.0, 5.0, w, heading())]),
+        band(240.0, vec![cells(0.0, w, items)]),
+        band(
+            36.0,
+            vec![
+                snooze(later, 0.0, 0.0, key_w, 36.0),
+                dismiss(key_w + 8.0, 0.0, key_w, 36.0),
+            ],
+        ),
+    ]
 }

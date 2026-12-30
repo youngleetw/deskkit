@@ -59,7 +59,7 @@ fn private_mib() -> f64 {
 /// 等配置器安定下來再取記憶體。
 fn settle(wait: Duration) -> f64 {
     std::thread::sleep(wait);
-    let _ = deskkit_desktop::health_monitor::compact_process_heap();
+    deskkit_desktop::health_monitor::compact_process_heap();
     private_mib()
 }
 

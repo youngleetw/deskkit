@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -18,12 +18,6 @@ use deskkit_common::FilesystemPermission;
 
 /// 預設單一小工具隔離資料夾容量上限 (4 MiB)。
 pub(crate) const DEFAULT_MAX_ISOLATED_DIR_BYTES: u64 = 4 * 1024 * 1024;
-/// 預設單一小工具 HTTP 滑動視窗長度 (60 秒)。
-pub(crate) const DEFAULT_HTTP_WINDOW_SECS: u64 = 60;
-/// 預設單一小工具每視窗最大 HTTP 請求次數。
-pub(crate) const DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW: usize = 30;
-/// 預設單一小工具每視窗最大 HTTP 傳輸流量 (2 MiB)。
-pub(crate) const DEFAULT_MAX_HTTP_BYTES_PER_WINDOW: u64 = 2 * 1024 * 1024;
 
 /// 取得預設的小工具隔離資料根目錄（`%LOCALAPPDATA%\DeskKit\widget-data`）。
 #[must_use]
@@ -348,12 +342,6 @@ impl WidgetStorageIsolation {
         }
     }
 
-    /// 目前已使用的 KV 位元組數。
-    #[must_use]
-    pub const fn kv_bytes_used(&self) -> usize {
-        self.kv_bytes
-    }
-
     /// 在小工具專屬隔離資料目錄中安全解析相對檔案路徑（拒絕所有路徑穿越與未授權存取）。
     ///
     /// # Errors
@@ -513,85 +501,6 @@ fn compute_dir_size_bytes(dir: &Path) -> u64 {
         }
     }
     total
-}
-
-/// 單一小工具 HTTP 滑動視窗流量與請求頻率配額管理器（對應 `SC-27a`）。
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(crate) struct HttpTrafficQuota {
-    window: Duration,
-    max_requests: usize,
-    max_bytes: u64,
-    history: VecDeque<(Instant, u64)>,
-}
-
-#[allow(dead_code)]
-impl Default for HttpTrafficQuota {
-    fn default() -> Self {
-        Self::new(
-            Duration::from_secs(DEFAULT_HTTP_WINDOW_SECS),
-            DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW,
-            DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
-        )
-    }
-}
-
-#[allow(dead_code)]
-impl HttpTrafficQuota {
-    /// 建立自訂滑動視窗與容量上限之 HTTP 配額控制器。
-    #[must_use]
-    pub const fn new(window: Duration, max_requests: usize, max_bytes: u64) -> Self {
-        Self {
-            window,
-            max_requests,
-            max_bytes,
-            history: VecDeque::new(),
-        }
-    }
-
-    fn prune(&mut self, now: Instant) {
-        while let Some(&(ts, _)) = self.history.front() {
-            if now.saturating_duration_since(ts) >= self.window {
-                self.history.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// 驗證並記帳一次 HTTP 請求（檢查次數上限與預估流量上限）。
-    ///
-    /// # Errors
-    /// 超過視窗內最大請求數或最大傳輸位元組時回傳配額錯誤。
-    pub fn check_and_record(&mut self, now: Instant, bytes: u64) -> Result<(), String> {
-        self.prune(now);
-        if self.history.len() >= self.max_requests {
-            return Err(format!(
-                "HTTP request rate limit exceeded ({} requests per {}s)",
-                self.max_requests,
-                self.window.as_secs()
-            ));
-        }
-        let used_bytes: u64 = self.history.iter().map(|&(_, b)| b).sum();
-        if used_bytes.saturating_add(bytes) > self.max_bytes {
-            return Err(format!(
-                "HTTP bandwidth quota exceeded ({} > {} bytes per {}s)",
-                used_bytes.saturating_add(bytes),
-                self.max_bytes,
-                self.window.as_secs()
-            ));
-        }
-        self.history.push_back((now, bytes));
-        Ok(())
-    }
-
-    /// 目前視窗內已消耗之請求數與位元組數。
-    #[must_use]
-    pub fn usage_snapshot(&mut self, now: Instant) -> (usize, u64) {
-        self.prune(now);
-        let bytes = self.history.iter().map(|&(_, b)| b).sum();
-        (self.history.len(), bytes)
-    }
 }
 
 /// 檢查目標主機名稱是否屬於本機回環、內網、私有網段或雲端中繼資料位址（防範 SSRF；
@@ -860,34 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_http_sliding_window_rate_and_byte_quotas() {
-        let mut quota = HttpTrafficQuota::new(Duration::from_secs(60), 2, 100);
-        let t0 = Instant::now();
-        assert!(quota.check_and_record(t0, 40).is_ok());
-        assert!(
-            quota
-                .check_and_record(t0 + Duration::from_secs(1), 40)
-                .is_ok()
-        );
-        // 第 3 次請求超次數上限
-        assert!(
-            quota
-                .check_and_record(t0 + Duration::from_secs(2), 10)
-                .is_err()
-        );
-        // 視窗滑過 61 秒後自動恢復額度
-        assert!(
-            quota
-                .check_and_record(t0 + Duration::from_secs(61), 90)
-                .is_ok()
-        );
-        // 再加 20 bytes 超過 100 bytes 上限
-        assert!(
-            quota
-                .check_and_record(t0 + Duration::from_secs(62), 20)
-                .is_err()
-        );
-
+    fn refuses_local_and_private_hosts() {
         assert!(is_blocked_ssrf_host("127.0.0.1"));
         assert!(is_blocked_ssrf_host("169.254.169.254"));
         assert!(is_blocked_ssrf_host("localhost"));

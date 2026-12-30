@@ -675,7 +675,7 @@ city = "東京"                         # 有 mode 時是「<mode>-<樣式>」�
 | 便條紙 | `sticky_yellow`、`sticky_pink`、`sticky_green`、`sticky_blue` |
 | 相簿 | `album_collage`、`album_single`、`album_fade`、`album_slide`、`album_zoom`、`album_none` |
 | 家庭 | `home_overview`、`home_device`、`home_scenes` |
-| 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
+| 電池 | `battery_bars`、`battery_rings`、`battery_nested`、`battery_columns`、`battery_value` |
 | 媒體 | `player`、`player_volume`、`player_cover`、`vinyl`、`lyrics`、`spectrum` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`moon_disc`、`sun_curve`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:bell`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:photo`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:timer`、`icon:tomato`、`icon:wifi` |
@@ -733,8 +733,8 @@ list = { item = "symbol", max_items = 12, empty = "還沒有股票" }
 telemetry = ["power.wireless_devices"]
 
 [[config]]
-key = "target_mode"
-label = "顯示哪部裝置"
+key = "shown_devices"
+label = "顯示裝置"
 type = "choice"
 default = "auto_lowest"
 presentation = "dropdown"

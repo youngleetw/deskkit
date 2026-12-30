@@ -835,29 +835,6 @@ impl ColorRgba {
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
     }
-
-    /// 轉為封裝的 `0xRRGGBBAA` 32 位元整數（對應 WIT `accent-rgba`）。
-    #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub fn to_packed_rgba(self) -> u32 {
-        let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let a = (self.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-        (r << 24) | (g << 16) | (b << 8) | a
-    }
-
-    /// 由 `0xRRGGBBAA` 32 位元整數還原。
-    #[must_use]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn from_packed_rgba(packed: u32) -> Self {
-        Self {
-            r: ((packed >> 24) & 0xFF) as f32 / 255.0,
-            g: ((packed >> 16) & 0xFF) as f32 / 255.0,
-            b: ((packed >> 8) & 0xFF) as f32 / 255.0,
-            a: (packed & 0xFF) as f32 / 255.0,
-        }
-    }
 }
 
 /// 扁平化 UI 節點類型（1:1 對應 `wit/widget.wit` `node-kind`）。

@@ -250,21 +250,16 @@ impl Session {
         amount(self.total[lane])
     }
 
-    /// 兩個方向合計。
-    pub fn sum_text(&self) -> String {
-        amount(self.total[0] + self.total[1])
-    }
-
-    /// 「記錄 1 小時 12 分」：平均、最高與累計涵蓋的時間。
-    pub fn span_text(&self) -> String {
-        match self.elapsed_ms / 60_000 {
-            0 => "記錄不到 1 分鐘".to_string(),
+    /// 「記錄 1 小時 12 分」：平均、最高與累計涵蓋的時間。不到一分鐘時走勢圖上已經寫明，不重複。
+    pub fn span_text(&self) -> Option<String> {
+        Some(match self.elapsed_ms / 60_000 {
+            0 => return None,
             minutes @ 1..60 => format!("記錄 {minutes} 分鐘"),
             minutes if minutes < 24 * 60 => {
                 format!("記錄 {} 小時 {} 分", minutes / 60, minutes % 60)
             }
             minutes => format!("記錄 {} 天 {} 小時", minutes / 1_440, minutes % 1_440 / 60),
-        }
+        })
     }
 
     /// 過去 15 分鐘每 20 秒的最高速率，最後一點是還沒過完的這一格；
@@ -533,11 +528,21 @@ impl FlowHistory {
         self.shown().filter_map(|slot| slot.level).reduce(f32::max)
     }
 
-    /// 兩張分開的走勢圖（讀取／下載在前），共用同一刻度，較小的一方不會看起來同樣達到峰值。
+    /// 兩張分開的走勢圖（讀取／下載在前），共用同一刻度：版面只寫一個峰值時用。
     pub fn lane_charts(&self) -> [UiNode; 2] {
+        self.lanes([self.max(); 2])
+    }
+
+    /// 兩張分開的走勢圖，各用自己的刻度：旁邊各自寫明最高速度，較慢的一方才看得出起伏。
+    pub fn own_scale_charts(&self) -> [UiNode; 2] {
+        let peak = |pick: fn(&Slot) -> f32| self.shown().map(pick).fold(0.0, f32::max);
+        self.lanes([peak(|slot| slot.inbound), peak(|slot| slot.outbound)])
+    }
+
+    fn lanes(&self, peaks: [f32; 2]) -> [UiNode; 2] {
         // 頂端保留 15% 留白，與引擎自動縮放一致
-        let top = (self.max() * 1.15).max(0.001);
-        let lane = |pick: fn(&Slot) -> f32, color| {
+        let [first, second] = peaks.map(|peak| (peak * 1.15).max(0.001));
+        let lane = |pick: fn(&Slot) -> f32, top: f32, color| {
             UiNode::Sparkline {
                 points: self.line(|slot| (pick(slot) / top).clamp(0.0, 1.0)),
                 secondary: None,
@@ -548,8 +553,8 @@ impl FlowHistory {
             .with_grid_lines(if self.slots.is_empty() { 3 } else { 0 })
         };
         [
-            lane(|slot| slot.inbound, SemanticColor::Accent),
-            lane(|slot| slot.outbound, SemanticColor::Success),
+            lane(|slot| slot.inbound, first, SemanticColor::Accent),
+            lane(|slot| slot.outbound, second, SemanticColor::Success),
         ]
     }
 }
@@ -579,7 +584,7 @@ pub fn note(content: impl Into<String>) -> UiNode {
 /// 走勢圖頂端代表的速率與它涵蓋的秒數；數字不可截斷，寬度不足時由標題省略。
 pub fn peak_note(peak: &Rate, secs: usize) -> UiNode {
     UiNode::Text {
-        content: format!("{secs} 秒峰值 {}", peak.text()),
+        content: format!("過去 {secs} 秒 · 峰值 {}", peak.text()),
         size: FONT_CAPTION_MIN_DIP,
         weight: 500,
         color: SemanticColor::Tertiary,
@@ -627,13 +632,18 @@ pub fn header(title_node: UiNode, trailing: Option<UiNode>) -> UiNode {
 
 /// 「標籤 …… 數值」明細列。
 pub fn detail_row(label: &str, value: impl Into<String>) -> UiNode {
+    let mut value = value.into();
+    if value == "--" {
+        // 「--」在內建字型裡特別窄：加上不換行空格，換成等寬字型時才放得下
+        value.insert(0, '\u{a0}');
+    }
     row(
         CARD_GAP_COMPACT_DIP,
         vec![
             secondary(label),
             UiNode::Spacer,
             UiNode::Text {
-                content: value.into(),
+                content: value,
                 size: FONT_SECONDARY_MIN_DIP,
                 weight: 500,
                 color: SemanticColor::Primary,
@@ -648,6 +658,19 @@ pub fn detail_row(label: &str, value: impl Into<String>) -> UiNode {
 ///
 /// 橫列只能垂直置中，因此在單位上方墊一段留白，把它推到數字的基線。
 pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
+    let mut children = number_and_unit(number, unit, size, None);
+    children.push(UiNode::Spacer);
+    row((size * 0.14).max(4.0), children)
+}
+
+/// [`big_number`] 的數字與單位，不含靠左的彈性間隔。
+/// `unit_width` 為單位的固定欄寬，單位在其中靠右：表格裡的大數字才對得齊下方各列的右緣。
+pub fn number_and_unit(
+    number: &str,
+    unit: &str,
+    size: f32,
+    unit_width: Option<f32>,
+) -> Vec<UiNode> {
     let unit_size = (size * 0.45).round().max(FONT_SECONDARY_MIN_DIP);
     // 基線約在行中央下方 0.35 倍字級：置中後兩者的落差要以兩倍的留白補上
     let lift = UiNode::VStack {
@@ -655,10 +678,14 @@ pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
         padding: 0.35 * (size - unit_size),
         children: Vec::new(),
     };
-    let unit_slot = column(
-        0.0,
-        vec![lift, colored(unit, unit_size, SemanticColor::Secondary)],
-    );
+    let unit_text = colored(unit, unit_size, SemanticColor::Secondary);
+    let unit_slot = match unit_width {
+        Some(width) => {
+            let line = row(0.0, vec![UiNode::Spacer, unit_text]);
+            column(0.0, vec![lift, line]).with_width(width)
+        }
+        None => column(0.0, vec![lift, unit_text]),
+    };
     let number_node = UiNode::Text {
         content: number.to_string(),
         size,
@@ -667,12 +694,15 @@ pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
         tabular_nums: true,
         ellipsis: false,
     };
-    let mut children = vec![number_node];
+    let mut children = vec![if number == "--" {
+        number_node.with_width((size * 0.95).ceil())
+    } else {
+        number_node
+    }];
     if !unit.is_empty() {
         children.push(unit_slot);
     }
-    children.push(UiNode::Spacer);
-    row((size * 0.14).max(4.0), children)
+    children
 }
 
 /// 方向箭頭；沒有資料時為三級灰。
@@ -702,6 +732,14 @@ pub fn flow_hero(flow: Flow, rate: &Rate, size: f32) -> Vec<UiNode> {
     ]
 }
 
+/// 一個方向的焦點速率，箭頭與數字同一列；放不下名稱列的小卡片使用。
+pub fn flow_line_hero(flow: Flow, rate: &Rate, size: f32) -> UiNode {
+    row(
+        5.0,
+        vec![arrow(flow, rate), big_number(&rate.number, rate.unit, size)],
+    )
+}
+
 /// 一個方向的單行速率「↑ 寫入 3.50 MB/s」。
 pub fn flow_line(flow: Flow, rate: &Rate) -> UiNode {
     row(
@@ -711,17 +749,6 @@ pub fn flow_line(flow: Flow, rate: &Rate) -> UiNode {
             secondary(format!("{} {}", flow.label, rate.text()).trim_end()),
             UiNode::Spacer,
         ],
-    )
-}
-
-/// 兩個方向並列的焦點速率（兩欄等寬、同字級）。
-pub fn flow_pair(flows: &[(Flow, Rate); 2], size: f32) -> UiNode {
-    row(
-        16.0,
-        flows
-            .iter()
-            .map(|(flow, rate)| column(0.0, flow_hero(*flow, rate, size)).with_flex_share(1.0))
-            .collect(),
     )
 }
 

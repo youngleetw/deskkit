@@ -18,7 +18,8 @@ use crate::frame::{Face, Key, hint, note, plain_key};
 use crate::history::{Clock, DayLog, minutes_text};
 use crate::sections::{heading, rule, stats};
 use crate::shared::{
-    MAX_SECS, Reminder, STEP_SECS, Style, clock_text, label, left_text, length_text, ratio, setting,
+    MAX_SECS, Reminder, STEP_SECS, Style, clock_text, label, length_text, ratio, setting,
+    short_length,
 };
 
 /// 狀態在隔離 KV 中的鍵名。
@@ -423,49 +424,43 @@ impl Countdown {
         Some(format!("{} 結束", clock.time_text(self.end_ms?)?))
     }
 
+    /// 「−」「＋」調整的長度：計時中是這一次的總長。
+    fn length(&self) -> String {
+        if self.is_active() {
+            format!("共 {}", short_length(self.total_secs))
+        } else {
+            short_length(self.set_secs)
+        }
+    }
+
     fn face(&self, size: WidgetSize, style: Style, clock: &Clock) -> Face {
         let tall = size == WidgetSize::Tall2x4;
-        let total = format!("共 {}", length_text(self.total_secs));
         let ends = self.ends_text(clock);
-        let last = self.recent.first().and_then(|r| when_text(r.end_ms, clock));
-        let last = last.map(|t| format!("上次：{t}")).unwrap_or_default();
-        let join = |a: String, b: &str| {
-            if a.is_empty() {
-                b.to_string()
-            } else {
-                format!("{a} · {b}")
-            }
-        };
-        let (title, caption, status, second) = match self.phase {
-            Phase::Idle if self.fresh => ("倒數計時", "倒數", "按 ▶ 開始".to_string(), last),
-            Phase::Idle if tall => ("倒數計時", "倒數", total, last),
-            Phase::Idle => ("倒數計時", "倒數", "準備開始".to_string(), last),
+        // 2×4 沒有「−」左邊的長度，寫在狀態行
+        let (title, caption, status) = match self.phase {
+            Phase::Idle if self.fresh => ("倒數計時", "倒數", "按 ▶ 開始".to_string()),
+            Phase::Idle if tall => ("倒數計時", "倒數", self.length()),
+            Phase::Idle => ("倒數計時", "倒數", "準備開始".to_string()),
             Phase::Running => (
                 "倒數計時",
                 "倒數",
                 ends.unwrap_or_else(|| "計時中".to_string()),
-                total,
             ),
-            // 其他尺寸的「剩 N 分」寫在「−」左邊
-            Phase::Paused if tall => (
-                "已暫停",
-                "已暫停",
-                join(left_text(self.remaining_secs), &total),
-                last,
-            ),
-            Phase::Paused => ("已暫停", "已暫停", total, last),
-            Phase::Done if tall => (
-                "時間到",
-                "時間到",
-                join(ends.unwrap_or_default(), &length_text(self.total_secs)),
-                String::new(),
-            ),
-            Phase::Done => (
-                "時間到",
-                "時間到",
-                join(ends.unwrap_or_default(), &total),
-                String::new(),
-            ),
+            Phase::Paused if tall => ("已暫停", "已暫停", self.length()),
+            Phase::Paused => ("已暫停", "已暫停", "按 ▶ 繼續".to_string()),
+            Phase::Done => {
+                let mut status = ends.unwrap_or_default();
+                if tall {
+                    let gap = if status.is_empty() { "" } else { " · " };
+                    let _ = write!(status, "{gap}{}", short_length(self.total_secs));
+                }
+                ("時間到", "時間到", status)
+            }
+        };
+        let (color, title_color) = match self.phase {
+            Phase::Idle | Phase::Running => (SemanticColor::Accent, SemanticColor::Secondary),
+            Phase::Paused => (SemanticColor::Secondary, SemanticColor::Secondary),
+            Phase::Done => (SemanticColor::Warning, SemanticColor::Warning),
         };
         let key = |action, icon, more| Key {
             action,
@@ -475,6 +470,7 @@ impl Countdown {
         Face {
             style,
             title,
+            title_color,
             tag: String::new(),
             secs: self.remaining_secs,
             tenth: None,
@@ -483,16 +479,12 @@ impl Countdown {
                 Phase::Done => 1.0,
                 Phase::Running | Phase::Paused => ratio(self.remaining_secs, self.total_secs),
             }),
-            color: SemanticColor::Accent,
+            color,
             icon: "[timer]",
             caption,
             status,
-            second,
-            length: if self.is_active() {
-                left_text(self.remaining_secs)
-            } else {
-                length_text(self.set_secs)
-            },
+            second: String::new(),
+            length: self.length(),
             running: self.is_running(),
             can_reset: self.phase != Phase::Idle,
             steppers: Some((key("less", "minus", false), key("more", "plus", true))),
@@ -506,24 +498,25 @@ impl Countdown {
         let face = self.face(size, style, clock);
         face.render(size, |c| match size {
             WidgetSize::Tall2x4 => {
-                heading(c, (0.0, 172.0, 128.0), "常用（分鐘）", None);
+                heading(c, (0.0, 172.0, 128.0), "常用", Some("分鐘".to_string()));
                 self.preset_keys(c, (0.0, 194.0), 3, (40.0, 30.0), 4.0);
             }
             WidgetSize::Large4x4 => {
-                heading(c, (0.0, 119.0, 144.0), "常用（分鐘）", None);
-                self.preset_keys(c, (0.0, 142.0), 3, (44.0, 42.0), 6.0);
+                heading(c, (0.0, 119.0, 144.0), "常用", Some("分鐘".to_string()));
+                self.preset_keys(c, (0.0, 142.0), 3, (44.0, 30.0), 6.0);
                 let today = clock.today().map(|day| self.log.on(day));
                 let summary = match today.filter(|d| d.count > 0) {
-                    Some(d) => format!("今天 {} 次 · 共 {}", d.count, minutes_text(d.minutes)),
-                    None => "今天還沒有計時".to_string(),
+                    Some(d) => format!("{} 次 · 共 {}", d.count, minutes_text(d.minutes)),
+                    None => "還沒有計時".to_string(),
                 };
-                c.put(Rect::new(0.0, 238.0, 144.0, 18.0), hint(summary));
+                heading(c, (0.0, 219.0, 144.0), "今天", None);
+                c.put(Rect::new(0.0, 238.0, 144.0, 18.0), note(summary));
                 c.put(Rect::new(152.0, 120.0, 1.0, 136.0), UiNode::v_divider());
                 heading(c, (160.0, 119.0, 144.0), "最近", None);
-                self.recent_rows(c, (160.0, 142.0, 144.0), 38.0, 3, clock);
+                self.recent_rows(c, (160.0, 141.0, 144.0), 29.0, 4, clock);
             }
             WidgetSize::XLarge6x4 => {
-                heading(c, (172.0, 0.0, 308.0), "常用（分鐘）", None);
+                heading(c, (172.0, 0.0, 308.0), "常用", Some("分鐘".to_string()));
                 self.preset_keys(c, (172.0, 22.0), 6, (48.0, 30.0), 4.0);
                 rule(c, 172.0, 62.0, 308.0);
                 heading(c, (172.0, 71.0, 308.0), "最近", None);
@@ -601,17 +594,18 @@ impl Countdown {
         }
         let wide = width > 200.0;
         let time_width = if wide { 78.0 } else { 54.0 };
-        let mut top = y + (pitch - 30.0) * 0.5;
+        let height = pitch.min(30.0);
+        let mut top = y;
         for (recent, action) in self.recent.iter().take(count).zip(RECENT_ACTIONS) {
             c.put(
-                Rect::new(x, top, time_width, 30.0),
+                Rect::new(x, top, time_width, height),
                 label(clock_text(recent.secs), 13.0, 500, SemanticColor::Primary),
             );
             let mut when = when_text(recent.end_ms, clock).unwrap_or_default();
             if wide && !when.is_empty() {
                 when.push_str(" 結束");
             }
-            let when_rect = Rect::new(x + time_width, top, width - time_width - 32.0, 30.0);
+            let when_rect = Rect::new(x + time_width, top, width - time_width - 32.0, height);
             c.put(when_rect, if wide { note(when) } else { hint(when) });
             let key = Key {
                 action,
@@ -619,8 +613,8 @@ impl Countdown {
                 enabled: !self.is_active(),
             };
             c.put(
-                Rect::new(x + width - 30.0, top, 30.0, 30.0),
-                plain_key(key, 30.0),
+                Rect::new(x + width - 30.0, top, 30.0, height),
+                plain_key(key, height),
             );
             top += pitch;
         }

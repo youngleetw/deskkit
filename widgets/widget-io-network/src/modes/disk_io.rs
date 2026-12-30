@@ -1,6 +1,6 @@
-//! 磁碟活動：即時讀取／寫入速率，以及實體磁碟的活動時間比例。
+//! 磁碟活動：即時讀取／寫入速率，以及實體磁碟的忙碌程度。
 //!
-//! 活動時間是磁碟忙碌的時間比例，不是容量使用率，因此一律寫明「活動時間」。
+//! 忙碌程度是磁碟在工作的時間比例，不是容量使用率，因此百分比旁一律寫明。
 
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, DiskIoDevice, FONT_BODY_MIN_DIP,
@@ -8,21 +8,21 @@ use deskkit_sdk::{
 };
 
 use crate::parts::{
-    Cell, HERO_DIP, SLIM_RING_DIP, centered, centered_row, chart_block, flow_panel, halves,
+    Blank, Cell, HERO_DIP, SLIM_RING_DIP, centered, centered_row, chart_block, flow_panel, halves,
     heading, lead, live_chart, long_chart, pad, panes, rule, session_rows, slim_card, slim_flows,
-    slim_notice, table, text,
+    table, text,
 };
 use crate::shared::{
     FlowHistory, READ, Rate, SIDE_WIDTH, WIDE_SIDE_WIDTH, WRITE, arrow, colored, column,
-    detail_row, flow_hero, flow_line, flow_pair, header, note, peak_note, row, secondary,
+    detail_row, flow_hero, flow_line, flow_line_hero, header, note, peak_note, row, secondary,
     side_and_main, title,
 };
 
 /// 進度條的最小可見比例：1–5% 的活動仍畫成一小段橫條，而不是一個圓點。
 const MIN_VISIBLE_RATIO: f32 = 0.06;
-const ACTIVE_TIME: &str = "活動時間";
+const BUSY: &str = "忙碌程度";
 const TITLE: &str = "磁碟活動";
-/// 系統沒有回報的活動時間；前面的不換行空格讓窄字型量測時留有餘裕。
+/// 系統沒有回報的忙碌程度；前面的不換行空格讓窄字型量測時留有餘裕。
 const UNKNOWN: &str = "\u{a0}--";
 /// 單顆磁碟的圓環直徑 (DIP)：約為 4×4 的四分之一。
 const LEAD_RING_DIP: f32 = 80.0;
@@ -38,7 +38,7 @@ enum Style {
     Ring,
 }
 
-/// 活動時間文字；系統沒有回報時為「--」。
+/// 忙碌程度文字；系統沒有回報時為「--」。
 fn activity_text(pct: f32) -> String {
     known_pct(pct).map_or_else(|| UNKNOWN.to_string(), |pct| format!("{pct:.0}%"))
 }
@@ -184,37 +184,19 @@ impl DiskIo {
             .fold(0, |acc, d| acc.saturating_add(d.write_bytes_per_sec))
     }
 
-    fn rate(&self, bytes_per_sec: u64) -> Rate {
-        // 尚未收到資料，或系統沒有實體磁碟：都不以 0 冒充
-        if self.devices.is_empty() {
-            Rate::none()
-        } else {
-            Rate::bytes(bytes_per_sec)
-        }
-    }
-
     fn read(&self) -> Rate {
-        self.rate(self.total_read())
+        Rate::bytes(self.total_read())
     }
 
     fn write(&self) -> Rate {
-        self.rate(self.total_write())
+        Rate::bytes(self.total_write())
     }
 
-    /// 依活動時間由高至低排序的磁碟。
+    /// 依忙碌程度由高至低排序的磁碟。
     fn ranked(&self) -> Vec<&DiskIoDevice> {
         let mut ranked: Vec<&DiskIoDevice> = self.devices.iter().collect();
         ranked.sort_by(|a, b| b.active_pct.total_cmp(&a.active_pct));
         ranked
-    }
-
-    /// 沒有磁碟可顯示時的說明：等待第一筆資料，或系統回報沒有實體磁碟。
-    const fn empty_label(&self) -> &'static str {
-        if self.has_data {
-            "沒有實體磁碟"
-        } else {
-            self.wait.label()
-        }
     }
 
     /// 依卡面顯示的整數百分比判斷，顏色與數字不會互相矛盾。
@@ -229,14 +211,11 @@ impl DiskIo {
         }
     }
 
-    /// 最忙碌磁碟的說明「C: 活動時間 37%」；偏高時才上警示色。
-    fn activity_line(&self) -> UiNode {
-        let Some(busiest) = self.ranked().first().copied() else {
-            return note(self.empty_label());
-        };
+    /// 最忙碌磁碟的說明「C: 忙碌程度 37%」；偏高時才上警示色。
+    fn activity_line(&self, busiest: &DiskIoDevice) -> UiNode {
         colored(
             format!(
-                "{} {ACTIVE_TIME} {}",
+                "{} {BUSY} {}",
                 display_name(&busiest.name),
                 activity_text(busiest.active_pct)
             ),
@@ -248,23 +227,13 @@ impl DiskIo {
         )
     }
 
-    /// 最忙碌磁碟的活動時間圓環。
-    fn ring(&self) -> UiNode {
-        let (pct, value_text, label) = self.ranked().first().map_or_else(
-            || (0.0, String::new(), self.empty_label().to_string()),
-            |d| {
-                (
-                    d.active_pct,
-                    activity_text(d.active_pct),
-                    format!("{} {ACTIVE_TIME}", display_name(&d.name)),
-                )
-            },
-        );
+    /// 最忙碌磁碟的忙碌程度圓環，下方寫明是哪一顆。
+    fn ring(&self, busiest: &DiskIoDevice) -> UiNode {
         UiNode::RingGauge {
-            label,
-            ratio: (pct / 100.0).clamp(0.0, 1.0),
-            value_text,
-            color: self.activity_color(pct),
+            label: format!("{} {BUSY}", display_name(&busiest.name)),
+            ratio: (busiest.active_pct / 100.0).clamp(0.0, 1.0),
+            value_text: activity_text(busiest.active_pct),
+            color: self.activity_color(busiest.active_pct),
         }
     }
 
@@ -275,36 +244,58 @@ impl DiskIo {
             .map(|peak| peak_note(&Rate::bytes(peak), self.history.window_secs()))
     }
 
-    fn render_small(&self, heading: UiNode) -> UiNode {
-        let mut children = vec![heading];
+    fn render_small(&self, busiest: &DiskIoDevice) -> Vec<UiNode> {
         if self.style == Style::Ring {
-            children.push(self.ring());
-        } else {
-            children.extend(flow_hero(READ, &self.read(), 28.0));
-            children.push(flow_line(WRITE, &self.write()));
-            children.push(UiNode::Spacer);
-            children.push(self.activity_line());
+            return vec![title(TITLE), self.ring(busiest)];
         }
-        UiNode::VStack {
-            gap: 3.0,
-            padding: CARD_PADDING_DIP,
-            children,
-        }
+        // 系統沒有回報時不寫：「--」占位卻沒有資訊
+        let activity = known_pct(busiest.active_pct).map(|pct| {
+            let name = display_name(&busiest.name);
+            // 只有單一代號放得下；較長的名稱會擠掉標題
+            let which = if name.len() <= 2 && pct < 99.5 {
+                name + " "
+            } else {
+                String::new()
+            };
+            colored(
+                format!("{which}忙碌 {pct:.0}%"),
+                FONT_SECONDARY_MIN_DIP,
+                match self.activity_color(pct) {
+                    SemanticColor::Accent => SemanticColor::Secondary,
+                    alert => alert,
+                },
+            )
+        });
+        vec![
+            header(title(TITLE), activity),
+            flow_line_hero(READ, &self.read(), HERO_DIP),
+            flow_line(WRITE, &self.write()),
+            self.history.chart(),
+        ]
     }
 
     /// 依尺寸產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
         self.history.begin_frame(size);
         let ring = self.style == Style::Ring;
+        let Some(busiest) = self.ranked().first().copied() else {
+            let blank = Blank {
+                heading: TITLE,
+                short: "磁碟",
+                symbol: "drive",
+            };
+            return if self.has_data {
+                blank.card(size, "沒有實體磁碟", None, SemanticColor::Tertiary)
+            } else {
+                blank.waiting(size, &self.wait)
+            };
+        };
         if size.is_slim() {
-            return self.render_slim(size);
-        }
-        if size == WidgetSize::Small2x2 {
-            return self.render_small(title(TITLE));
+            return self.render_slim(size, busiest);
         }
         let children = match size {
-            WidgetSize::Medium4x2 => self.render_medium(),
-            _ if self.devices.is_empty() => self.render_empty(size),
+            WidgetSize::Small2x2 => self.render_small(busiest),
+            WidgetSize::Medium4x2 => self.render_medium(busiest),
             WidgetSize::Tall2x4 if ring => self.tall_ring(),
             WidgetSize::Tall2x4 => self.tall_trend(),
             WidgetSize::Large4x4 if ring => self.large_ring(),
@@ -313,42 +304,43 @@ impl DiskIo {
             _ => self.wide_trend(),
         };
         UiNode::VStack {
-            gap: if size == WidgetSize::Medium4x2 {
-                4.0
-            } else {
-                CARD_GAP_COMPACT_DIP
+            gap: match size {
+                WidgetSize::Small2x2 => 3.0,
+                WidgetSize::Medium4x2 => 4.0,
+                _ => CARD_GAP_COMPACT_DIP,
             },
             padding: CARD_PADDING_DIP,
             children,
         }
     }
 
-    fn render_medium(&self) -> Vec<UiNode> {
-        let body = if self.style == Style::Ring {
-            side_and_main(
+    fn render_medium(&self, busiest: &DiskIoDevice) -> Vec<UiNode> {
+        if self.style == Style::Ring {
+            let body = side_and_main(
                 112.0,
                 16.0,
-                vec![self.ring()],
+                vec![self.ring(busiest)],
                 vec![
                     flow_line(READ, &self.read()),
                     flow_line(WRITE, &self.write()),
                     self.history.chart(),
                 ],
-            )
-        } else {
-            let mut stats = flow_hero(READ, &self.read(), 32.0);
-            stats.push(flow_line(WRITE, &self.write()));
-            stats.push(UiNode::Spacer);
-            stats.push(self.activity_line());
-            side_and_main(SIDE_WIDTH, 16.0, stats, vec![self.history.chart()])
-        };
-        vec![header(title(TITLE), self.peak()), body]
+            );
+            return vec![header(title(TITLE), self.peak()), body];
+        }
+        let mut stats = flow_hero(READ, &self.read(), 34.0);
+        stats.push(flow_line(WRITE, &self.write()));
+        stats.push(UiNode::Spacer);
+        if known_pct(busiest.active_pct).is_some() {
+            stats.push(self.activity_line(busiest));
+        }
+        vec![
+            title(TITLE),
+            side_and_main(SIDE_WIDTH, 16.0, stats, vec![self.live()]),
+        ]
     }
 
-    fn render_slim(&self, size: WidgetSize) -> UiNode {
-        let Some(busiest) = self.ranked().first().copied() else {
-            return slim_notice(size, "磁碟", self.empty_label(), SemanticColor::Tertiary);
-        };
+    fn render_slim(&self, size: WidgetSize, busiest: &DiskIoDevice) -> UiNode {
         if self.style == Style::Trend {
             let flows = [(READ, self.read()), (WRITE, self.write())];
             return slim_flows(size, &flows, Some(self.history.chart()));
@@ -365,7 +357,7 @@ impl DiskIo {
                 pad(6.0),
                 line(&name, SemanticColor::Primary),
                 pad(2.0),
-                line(ACTIVE_TIME, SemanticColor::Secondary),
+                line(BUSY, SemanticColor::Secondary),
                 UiNode::Spacer,
             ]);
         }
@@ -384,7 +376,7 @@ impl DiskIo {
                     column(
                         1.0,
                         vec![
-                            secondary(format!("{name} 活動")),
+                            secondary(format!("{name} 忙碌")),
                             rate(READ, &self.read()),
                             rate(WRITE, &self.write()),
                         ],
@@ -396,27 +388,9 @@ impl DiskIo {
         ])
     }
 
-    /// 等待資料或沒有磁碟：保留兩個方向的位置，數值留空。
-    fn render_empty(&self, size: WidgetSize) -> Vec<UiNode> {
-        let blank = Rate::none();
-        let mut children = vec![title(TITLE)];
-        if size == WidgetSize::Tall2x4 {
-            children.extend(flow_hero(READ, &blank, HERO_DIP));
-            children.extend(flow_hero(WRITE, &blank, HERO_DIP));
-        } else {
-            children.push(flow_pair(
-                &[(READ, blank.clone()), (WRITE, blank)],
-                HERO_DIP,
-            ));
-        }
-        children.push(FlowHistory::default().chart());
-        children.push(secondary(self.empty_label()));
-        children
-    }
-
     /// 標題列：右側為統計涵蓋的時間。
     fn session_header(&self) -> UiNode {
-        header(title(TITLE), Some(note(self.history.session.span_text())))
+        header(title(TITLE), self.history.session.span_text().map(note))
     }
 
     /// 讀取與寫入並排，各附平均、最高與累計。
@@ -441,27 +415,25 @@ impl DiskIo {
         live_chart(&self.history, self.history.chart(), Rate::bytes)
     }
 
-    /// 活動時間的走勢；計數器從來沒有回報時改畫速率。
-    fn activity_chart(&self) -> UiNode {
-        let Some(chart) = self.history.level_chart(SemanticColor::Accent) else {
-            return self.live();
-        };
+    /// 忙碌程度的走勢；計數器從來沒有回報時為 `None`。
+    fn activity_chart(&self) -> Option<UiNode> {
+        let chart = self.history.level_chart(SemanticColor::Accent)?;
         // 有多顆磁碟時，每一格取當時最忙碌的一顆
         let name = if self.devices.len() > 1 {
             "最忙碌磁碟"
         } else {
-            ACTIVE_TIME
+            BUSY
         };
-        chart_block(
+        Some(chart_block(
             format!("{name} · 過去 {} 秒", self.history.window_secs()),
             self.history
                 .level_peak()
-                .map(|peak| format!("最高 {:.0}%", peak * 100.0)),
+                .map(|peak| format!("峰值 {:.0}%", peak * 100.0)),
             chart,
-        )
+        ))
     }
 
-    /// 活動時間的顏色：偏高才上警示色，平常與內文同色。
+    /// 忙碌程度的顏色：偏高才上警示色，平常與內文同色。
     fn activity_ink(&self, pct: f32) -> SemanticColor {
         match self.activity_color(pct) {
             SemanticColor::Accent => SemanticColor::Primary,
@@ -469,7 +441,7 @@ impl DiskIo {
         }
     }
 
-    /// 每顆磁碟一列：讀取、寫入與活動時間；放不下時在欄位標題寫總數。
+    /// 每顆磁碟一列：讀取、寫入與忙碌程度；放不下時在欄位標題寫總數。
     fn device_table(&self, max: usize) -> UiNode {
         let total = self.devices.len();
         let name = if total > max {
@@ -501,7 +473,7 @@ impl DiskIo {
             .collect();
         table(
             &[1.0, 1.1, 1.1, 0.9],
-            &[&name, "讀取", "寫入", ACTIVE_TIME],
+            &[&name, "讀取", "寫入", BUSY],
             rows,
             // 三列以上時把高度留給走勢圖
             if self.devices.len().min(max) > 2 {
@@ -586,7 +558,7 @@ impl DiskIo {
         }
     }
 
-    /// 各磁碟的活動時間條（2×4）。
+    /// 各磁碟的忙碌程度條（2×4）。
     fn activity_bars(&self, max: usize) -> Vec<UiNode> {
         self.ranked()
             .into_iter()
@@ -608,7 +580,7 @@ impl DiskIo {
         };
         let hidden = self.devices.len().saturating_sub(MAX_ROWS);
         let mut activity = vec![heading(
-            ACTIVE_TIME,
+            BUSY,
             (hidden > 0).then(|| format!("另有 {hidden} 顆")),
         )];
         activity.extend(self.ranked().into_iter().take(MAX_ROWS).map(|dev| {
@@ -649,7 +621,7 @@ impl DiskIo {
                 lead(ring, LEAD_RING_DIP)
             });
             children.push(colored(
-                format!("[center]{} {ACTIVE_TIME}", display_name(&busiest.name)),
+                format!("[center]{} {BUSY}", display_name(&busiest.name)),
                 FONT_SECONDARY_MIN_DIP,
                 SemanticColor::Secondary,
             ));
@@ -692,6 +664,8 @@ impl DiskIo {
     fn large_ring(&self) -> Vec<UiNode> {
         let ranked = self.ranked();
         let totals = halves(20.0, self.flow_rows());
+        // 圓環風格的 4×4 沒有別的走勢圖
+        let chart = self.activity_chart().unwrap_or_else(|| self.live());
         match ranked.as_slice() {
             [only] => vec![
                 self.session_header(),
@@ -700,7 +674,7 @@ impl DiskIo {
                     vec![
                         UiNode::Spacer,
                         text(
-                            format!("{} {ACTIVE_TIME}", display_name(&only.name)),
+                            format!("{} {BUSY}", display_name(&only.name)),
                             FONT_BODY_MIN_DIP,
                             600,
                             SemanticColor::Primary,
@@ -711,21 +685,21 @@ impl DiskIo {
                         UiNode::Spacer,
                     ],
                 ),
-                self.activity_chart(),
+                chart,
                 rule(),
                 totals,
             ],
             devices if devices.len() <= 3 => vec![
                 self.session_header(),
                 self.disk_rings(devices.len(), 3, true),
-                self.activity_chart(),
+                chart,
                 rule(),
                 totals,
             ],
             _ => vec![
                 self.counted_header(6),
                 self.disk_rings(3, 6, false),
-                self.activity_chart(),
+                chart,
                 rule(),
                 halves(
                     20.0,
@@ -758,7 +732,8 @@ impl DiskIo {
     fn wide_trend(&self) -> Vec<UiNode> {
         let [read, write] = self.panels(HERO_DIP);
         let mut main = vec![self.live()];
-        main.push(long_chart(&self.history, Rate::bytes).unwrap_or_else(|| self.activity_chart()));
+        // 兩種都沒有時不補第二張同樣的速率圖，高度留給上面那張
+        main.extend(long_chart(&self.history, Rate::bytes).or_else(|| self.activity_chart()));
         main.push(rule());
         main.push(self.device_table(4));
         vec![
@@ -777,27 +752,27 @@ impl DiskIo {
     }
 
     fn wide_ring(&self) -> Vec<UiNode> {
+        let Some(activity) = self.activity_chart() else {
+            // 計數器從來沒有回報：整排「--」的圓環沒有資訊，改用走勢的版面
+            return self.wide_trend();
+        };
         let ranked = self.ranked();
-        let throughput = vec![halves(16.0, self.panels(20.0)), self.live()];
-        let left = match ranked.as_slice() {
-            [only] => vec![
-                self.lead_ring(
-                    only,
-                    vec![
-                        UiNode::Spacer,
-                        text(
-                            display_name(&only.name),
-                            FONT_BODY_MIN_DIP,
-                            600,
-                            SemanticColor::Primary,
-                        ),
-                        secondary(ACTIVE_TIME),
-                        UiNode::Spacer,
-                    ],
-                ),
-                self.activity_chart(),
-            ],
-            [_, _] => vec![self.disk_rings(2, 2, true), self.activity_chart()],
+        let rings = match ranked.as_slice() {
+            [only] => self.lead_ring(
+                only,
+                vec![
+                    UiNode::Spacer,
+                    text(
+                        display_name(&only.name),
+                        FONT_BODY_MIN_DIP,
+                        600,
+                        SemanticColor::Primary,
+                    ),
+                    secondary(BUSY),
+                    UiNode::Spacer,
+                ],
+            ),
+            [_, _] => self.disk_rings(2, 2, true),
             many => {
                 // 圓環自成一列，每顆的速率改列在下方的表格
                 let columns = many.len().min(MAX_RINGS);
@@ -811,12 +786,12 @@ impl DiskIo {
                             (
                                 TABLE_WIDTH,
                                 if many.len() <= 3 {
-                                    vec![self.device_table(3), self.activity_chart()]
+                                    vec![self.device_table(3), activity]
                                 } else {
                                     vec![self.device_table(MAX_RINGS), UiNode::Spacer]
                                 },
                             ),
-                            (0.0, throughput),
+                            (0.0, vec![halves(16.0, self.panels(20.0)), self.live()]),
                         ],
                     ),
                 ];
@@ -824,12 +799,27 @@ impl DiskIo {
         };
         vec![
             self.session_header(),
-            panes(16.0, vec![(0.0, left), (0.0, throughput)]),
+            panes(
+                16.0,
+                vec![
+                    (
+                        0.0,
+                        vec![
+                            rings,
+                            rule(),
+                            halves(16.0, self.panels(20.0)),
+                            UiNode::Spacer,
+                        ],
+                    ),
+                    // 忙碌程度的刻度固定 0–100%，給太高只是空白
+                    (0.0, vec![self.live(), activity.with_flex_share(0.35)]),
+                ],
+            ),
         ]
     }
 }
 
-/// 活動時間條的比例：1–5% 仍畫成一小段橫條。
+/// 忙碌程度條的比例：1–5% 仍畫成一小段橫條。
 fn bar_ratio(pct: f32) -> f32 {
     if pct < 0.5 {
         0.0
@@ -896,10 +886,17 @@ mod tests {
                             _ => None,
                         }),
                 );
-                assert!(
+                // 只有一個位置可寫時乾脆不寫；圓環與逐顆列出的表格才用「--」占位
+                let placed = style == "ring" && size != WidgetSize::XLarge6x4
+                    || !matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
+                assert_eq!(
                     shown.iter().any(|t| t.ends_with("--")),
+                    placed,
                     "{size:?} {shown:?}"
                 );
+                // 同一張速率圖不重複畫
+                let spans = shown.iter().filter(|t| t.starts_with("過去 ")).count();
+                assert!(spans <= 1, "{size:?} {shown:?}");
                 assert!(!shown.iter().any(|t| t.contains('%')), "{size:?} {shown:?}");
             }
         }
@@ -910,7 +907,14 @@ mod tests {
         let mut mode = DiskIo::default();
         assert!(!mode.tick(1_000));
         assert!(mode.tick(6_000));
-        assert!(texts(&mode.render(WidgetSize::Medium4x2)).contains(&"無資料".to_string()));
+        for size in SIZES {
+            let text = joined(&mode.render(size));
+            assert!(text.contains("無法取得"), "{size:?} {text}");
+            assert!(
+                size.is_slim() || text.contains("自動重試"),
+                "{size:?} {text}"
+            );
+        }
     }
 
     #[test]
@@ -934,9 +938,14 @@ mod tests {
                 texts.iter().any(|t| t == "3.50" || t == "寫入 3.50 MB/s"),
                 "{size:?} {texts:?}"
             );
-            // 活動時間一律寫明，不會被讀成容量使用率
+            // 忙碌程度一律寫明，不會被讀成容量使用率；2×2 緊接在標題「磁碟活動」之後
+            let named = if size == WidgetSize::Small2x2 {
+                TITLE
+            } else {
+                BUSY
+            };
             assert!(
-                size.is_slim() || texts.iter().any(|t| t.contains(ACTIVE_TIME)),
+                size.is_slim() || texts.iter().any(|t| t.contains(named)),
                 "{size:?}"
             );
             assert!(texts.iter().all(|t| !t.contains("使用中")));
@@ -1019,9 +1028,7 @@ mod tests {
             io.devices[1].read_bytes_per_sec = 0;
         }
         mode.on_performance(&quiet, 2_000);
-        assert!(
-            texts(&mode.render(WidgetSize::Medium4x2)).contains(&"30 秒峰值 12.0 MB/s".to_string())
-        );
+        assert!(texts(&mode.render(WidgetSize::Medium4x2)).contains(&"峰值 12.0 MB/s".to_string()));
     }
 
     #[test]

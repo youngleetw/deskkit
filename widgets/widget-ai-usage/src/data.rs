@@ -183,6 +183,16 @@ impl Balance {
         (amount, self.unit.name())
     }
 
+    /// 占兩筆總和的比例；幣別不同或有一筆是 0 時為 `None`。
+    pub fn share_with(self, other: Self) -> Option<f32> {
+        if self.unit != other.unit || self.hundredths == 0 || other.hundredths == 0 {
+            return None;
+        }
+        let total = self.hundredths + other.hundredths;
+        let share = u16::try_from(self.hundredths * 1_000 / total).ok()?;
+        Some(f32::from(share) / 1_000.0)
+    }
+
     /// `1,250 點`、`$12.50`。
     pub fn text(self) -> String {
         let whole = (self.hundredths / 100).to_string();

@@ -14,9 +14,9 @@ const NARROW: f32 = 52.0;
 /// 2×1 的內容寬度 (DIP)。
 const SHORT: f32 = 140.0;
 /// 2×4 的內容寬度 (DIP)。
-const TALL: f32 = 160.0 - 2.0 * PADDING;
-/// 2×4 扣掉頁尾後服務區塊可用的高度 (DIP)。
-const TALL_BUDGET: f32 = 336.0 - 2.0 * PADDING - ROW - 2.0 * STACK_GAP;
+const TALL: f32 = 160.0 - 2.0 * SNUG_PADDING;
+/// 2×4 扣掉標題列後服務區塊可用的高度 (DIP)。
+const TALL_BUDGET: f32 = 336.0 - 2.0 * SNUG_PADDING - ROW - 2.0 * STACK_GAP;
 /// 2×4 的兩欄額度最多放幾個服務；更多時每個服務精簡為一項。
 const TALL_PAIRED_MAX: usize = 4;
 
@@ -32,6 +32,9 @@ enum Style {
     /// 名稱與時段一行，進度條與百分比一行
     Listed,
 }
+
+/// 2×4 名稱右側的「上次結果」。
+const KEPT_NOTE: &str = "上次";
 
 /// 整張卡只看的那一項。
 pub(super) enum Critical<'a> {
@@ -63,9 +66,9 @@ fn center_note(content: &str) -> UiNode {
     )
 }
 
-fn center_value(content: &str, size: f32) -> UiNode {
+fn center_value(content: &str, size: f32, color: SemanticColor) -> UiNode {
     let content = format!("[center]{content}");
-    text(content, size, 700, SemanticColor::Primary, false)
+    text(content, size, 700, color, false)
 }
 
 /// 沒有對應服務時的圖示。
@@ -105,7 +108,7 @@ const fn state_lines(shown: Shown<'_>) -> (&'static str, &'static str) {
     match shown {
         Shown::Data { .. } => ("", ""),
         Shown::Syncing => ("更新中…", ""),
-        Shown::NoData | Shown::Absent => ("無資料", ""),
+        Shown::NoData | Shown::Absent => ("還沒有", "用量"),
         Shown::SignedOut => ("請登入", "帳號"),
         Shown::Failed => ("無法取得", "用量"),
         Shown::Refused => ("服務拒絕", "連線"),
@@ -140,7 +143,6 @@ fn slim_state(
             UiNode::Spacer,
             vstack(0.0, words),
             UiNode::Spacer,
-            empty_track(),
         ]);
     }
     let words = vec![
@@ -243,7 +245,11 @@ impl<'a> View<'a> {
                         0.0,
                         vec![
                             center_note(remark.unwrap_or(&window)),
-                            center_value(&value, fit_size(&value, 21.0, NARROW)),
+                            center_value(
+                                &value,
+                                fit_size(&value, 21.0, NARROW),
+                                figure_color(color),
+                            ),
                             center_note(word),
                         ],
                     ),
@@ -258,7 +264,11 @@ impl<'a> View<'a> {
                         0.0,
                         vec![
                             center_note(remark.unwrap_or(balance_label(section.usage, true))),
-                            center_value(&amount, fit_size(&amount, 18.0, NARROW)),
+                            center_value(
+                                &amount,
+                                fit_size(&amount, 18.0, NARROW),
+                                SemanticColor::Primary,
+                            ),
                             center_note(unit),
                         ],
                     ),
@@ -270,8 +280,8 @@ impl<'a> View<'a> {
     }
 
     fn short(&self, critical: &Critical<'_>) -> UiNode {
-        const ICON: f32 = 20.0;
-        const GAP: f32 = 6.0;
+        const ICON: f32 = 18.0;
+        const GAP: f32 = 4.0;
         let (Critical::Quota(section, _) | Critical::Balance(section, _)) = critical;
         let provider = section.provider;
         let name = |label: String| {
@@ -303,7 +313,7 @@ impl<'a> View<'a> {
                         GAP,
                         vec![
                             name(label.to_string()).with_flex_share(1.0),
-                            text(value, value_size, 700, SemanticColor::Primary, false),
+                            self.value(pct, value_size, color),
                         ],
                     ),
                     UiNode::Spacer,
@@ -337,42 +347,55 @@ impl<'a> View<'a> {
         slim_card(rows)
     }
 
-    /// 2×4：服務由上而下，底部是更新時間；只有一個服務時用大數字。
+    /// 2×4：服務由上而下；只有一個服務時用大數字。
     pub fn tall(&self, page: &Page, rest: &[usize]) -> UiNode {
         let sections = self.sections(&page.data);
-        let mut children = match (sections.as_slice(), rest) {
-            ([only], []) => self.tall_solo(only),
-            _ => separated(self.tall_blocks(&sections, rest)),
+        let children = if let ([only], []) = (sections.as_slice(), rest) {
+            let mut children = self.tall_solo(only);
+            children.push(UiNode::Spacer);
+            children
+        } else {
+            let mut children = vec![self.tall_title(&sections, page.others), UiNode::Spacer];
+            children.extend(separated(self.tall_blocks(&sections, rest)));
+            children
         };
-        children.push(UiNode::Spacer);
-        children.push(self.tall_footer(&sections, page.others));
-        card(STACK_GAP, children)
+        // 寬度只有兩格：兩欄額度需要較小的外距
+        UiNode::VStack {
+            gap: STACK_GAP,
+            padding: SNUG_PADDING,
+            children,
+        }
     }
 
-    /// 2×4 的頁尾只放得下一種文字：按鈕的說明、其他頁、上次結果，平時是更新時間。
-    fn tall_footer(&self, sections: &[Section<'_>], others: usize) -> UiNode {
+    /// 2×4 的標題列：寬度放不下時，更新失敗的說明取代標題。
+    fn tall_title(&self, sections: &[Section<'_>], others: usize) -> UiNode {
         let refused = sections.iter().any(|s| s.refused);
         let stale = sections.iter().filter(|s| s.stale).count();
-        let note_of = |line: &str| note(line, FONT_SECONDARY_MIN_DIP);
-        let mut children = if let Some(line) = self.refresh.note() {
-            vec![note_of(line)]
-        } else if others > 0 {
-            vec![
-                note_of(&others_text(others)),
-                icon_button("next_page", "chevron_right:plain"),
-            ]
-        } else if refused {
-            vec![note_of(REFUSED_NOTE)]
-        } else if stale == sections.len() {
-            vec![note_of(STALE_NOTE)]
-        } else if stale > 0 {
-            vec![note_of("部分為上次結果")]
-        } else {
-            let line = self.updated_text().unwrap_or_default();
-            vec![note_of(&line)]
+        let updating = self.refresh.note();
+        let mark = match stale {
+            _ if updating.is_some() => None,
+            0 => None,
+            _ if refused && others > 0 => Some("拒絕連線"),
+            _ if refused => Some(REFUSED_NOTE),
+            n if n == sections.len() => Some(STALE_NOTE),
+            // 各家的名稱旁已經標出是哪幾個
+            _ if others > 0 => None,
+            _ => Some("部分為上次結果"),
         };
-        children.extend([UiNode::Spacer, self.refresh.button()]);
-        hstack(1.0, children)
+        let mut children = vec![mark.map_or_else(overview_title, |line| warning(line, false))];
+        children.push(UiNode::Spacer);
+        if let Some(line) = updating {
+            let short = if line == "請稍後再試" {
+                "稍後再試"
+            } else {
+                line
+            };
+            children.push(note(short, FONT_CAPTION_MIN_DIP));
+        } else if others > 0 {
+            children.push(Self::pager(format!("+{others}")));
+        }
+        children.push(self.refresh.button());
+        hstack(4.0, children)
     }
 
     /// 整張卡用同一種排法：由詳細到精簡，取第一種放得下的。
@@ -486,20 +509,19 @@ impl<'a> View<'a> {
             UiNode::Spacer,
         ];
         children.extend(tail.map(|line| {
-            text(
-                line,
-                FONT_CAPTION_MIN_DIP,
-                500,
-                SemanticColor::Secondary,
-                false,
-            )
+            let color = if line == KEPT_NOTE {
+                SemanticColor::Warning
+            } else {
+                SemanticColor::Secondary
+            };
+            text(line, FONT_CAPTION_MIN_DIP, 500, color, false)
         }));
         hstack(5.0, children)
     }
 
     fn tall_block(&self, section: &Section<'_>, style: Style, mark: bool) -> UiNode {
         let quotas = &section.usage.quotas;
-        let kept = (mark && section.stale).then(|| "上次".to_string());
+        let kept = (mark && section.stale).then(|| KEPT_NOTE.to_string());
         match style {
             Style::Detailed(scale) | Style::Paired(scale) => {
                 let groups = tall_groups(quotas).into_iter().map(|(group, part)| {
@@ -539,7 +561,13 @@ impl<'a> View<'a> {
     /// 一列一項：與大卡片相同的格子。
     fn tall_row(&self, section: &Section<'_>, quota: &Quota, scale: Scale) -> UiNode {
         let below = reset_phrase(quota.reset_s, self.now_ms);
-        self.cell(section.provider, quota, quota.window.label(), below, scale)
+        self.cell(
+            section.provider,
+            quota,
+            (quota.window.label(), None),
+            below,
+            scale,
+        )
     }
 
     /// 同一組的一或兩項：兩項各佔一半，一項佔全寬；時段、百分比與進度條都在同樣的高度。
@@ -574,7 +602,7 @@ impl<'a> View<'a> {
             0.0,
             vec![
                 note(name, scale.label),
-                self.value(pct, scale.value),
+                self.value_line(pct, scale.value, color),
                 Self::bar(pct, color),
             ],
         )
@@ -597,7 +625,10 @@ impl<'a> View<'a> {
                 MetricMode::Remaining => 50.0,
                 MetricMode::Used => 62.0,
             };
-            let value = hstack(0.0, vec![UiNode::Spacer, self.value(pct, SCALE.value)]);
+            let value = hstack(
+                0.0,
+                vec![UiNode::Spacer, self.value(pct, SCALE.value, color)],
+            );
             hstack(
                 0.0,
                 vec![
@@ -646,6 +677,13 @@ impl<'a> View<'a> {
     fn tall_details(&self, section: &Section<'_>, head: UiNode) -> Vec<UiNode> {
         let usage = section.usage;
         let quotas = &usage.quotas;
+        if let (true, Some(balance)) = (quotas.is_empty(), usage.balance) {
+            // 只有餘額：連成一段置中
+            let size = fit_size(&balance.text(), 28.0, TALL);
+            let mut parts = vec![Self::amount(balance, size)];
+            parts.extend(Self::balance_parts(section, FONT_SECONDARY_MIN_DIP));
+            return vec![head, UiNode::Spacer, vstack(14.0, parts)];
+        }
         let mut children = vec![head];
         // 兩項額度各三列事實；只有一項時全部列出，有紀錄時再加走勢圖
         let facts = if quotas.len() == 1 { 5 } else { 3 };
@@ -669,24 +707,9 @@ impl<'a> View<'a> {
         if let Some(chart) = chart {
             children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer, chart]);
         }
-        if let Some(balance) = usage.balance {
+        if usage.balance.is_some() {
             children.push(UiNode::Spacer);
-            if quotas.is_empty() {
-                let amount = balance.text();
-                let size = fit_size(&amount, 26.0, TALL);
-                children.push(vstack(
-                    0.0,
-                    vec![
-                        note(BALANCE_LABEL, FONT_SECONDARY_MIN_DIP),
-                        text(amount, size, 700, SemanticColor::Primary, true),
-                    ],
-                ));
-                if let Some(parts) = Self::balance_parts(usage, FONT_SECONDARY_MIN_DIP) {
-                    children.extend([UiNode::Spacer, UiNode::divider(), UiNode::Spacer, parts]);
-                }
-            } else {
-                children.extend(Self::balance(section, Scale::MEDIUM, true));
-            }
+            children.extend(Self::balance(section, Scale::MEDIUM, true));
         }
         children
     }
@@ -703,20 +726,28 @@ impl<'a> View<'a> {
             .unwrap_or(plan);
         // 方案放得下時寫在名稱右側，不另佔一行
         let name = text_ems(section.provider.short) * HEAD.title * 1.05 + HEAD.icon + 14.0;
-        let beside = name + text_ems(plan) * FONT_CAPTION_MIN_DIP * 1.05 <= TALL;
-        let titles = |tail: Option<String>| {
-            if beside && tail.is_none() {
-                let plan = (!plan.is_empty()).then(|| plan.to_string());
-                return Self::tall_head(section, HEAD, plan);
-            }
-            let mut titles = vec![Self::tall_head(section, HEAD, tail)];
-            if !plan.is_empty() {
-                titles.push(note(plan, FONT_SECONDARY_MIN_DIP));
-            }
-            vstack(3.0, titles)
-        };
+        let used = name + REFRESH_WIDTH + 5.0;
+        let beside = used + text_ems(plan) * FONT_CAPTION_MIN_DIP * 1.05 <= TALL;
+        let tail = (beside && !plan.is_empty()).then(|| plan.to_string());
+        let head = hstack(
+            5.0,
+            vec![
+                Self::tall_head(section, HEAD, tail).with_flex_share(1.0),
+                self.refresh.button(),
+            ],
+        );
+        let mut titles = vec![head];
+        // 名稱下方：按下更新後的說明、更新失敗，平時是放不進名稱列的方案
+        if let Some(line) = self.refresh.note() {
+            titles.push(note(line, FONT_SECONDARY_MIN_DIP));
+        } else if section.stale {
+            titles.push(warning(stale_note(section.refused), true));
+        } else if !beside {
+            titles.push(note(plan, FONT_SECONDARY_MIN_DIP));
+        }
+        let title = vstack(3.0, titles);
         if quotas.len() <= 2 && quotas.iter().all(|q| q.group.is_empty()) {
-            return self.tall_details(section, titles(None));
+            return self.tall_details(section, title);
         }
         let top = HEAD.head() + 3.0 + line(FONT_SECONDARY_MIN_DIP) + 8.0;
         let budget = TALL_BUDGET - top;
@@ -754,7 +785,7 @@ impl<'a> View<'a> {
             shown.remove(spare.unwrap_or(0));
         }
         let hidden = quotas.len() - shown.len();
-        let mut children = vec![titles((hidden > 0).then(|| format!("+{hidden} 項")))];
+        let mut children = vec![title];
         for (group, part) in tall_groups(&shown) {
             children.push(UiNode::Spacer);
             let mut rows = Vec::new();
@@ -764,56 +795,20 @@ impl<'a> View<'a> {
             rows.extend(part.iter().map(|quota| {
                 let below = reset_phrase(quota.reset_s, self.now_ms).filter(|_| notes);
                 let label = quota.window.label();
-                self.cell(section.provider, quota, label, below, scale)
+                self.cell(section.provider, quota, (label, None), below, scale)
             }));
             children.push(vstack(scale.gap, rows));
         }
         if let Some(balance) = Self::balance(section, scale, true) {
             children.extend([UiNode::Spacer, balance]);
         }
-        children
-    }
-
-    /// 2×4 已連結的服務都還沒有資料：標題寫明狀態，下方是灰色的服務清單。
-    pub fn tall_skeleton(&self, linked: &[usize]) -> UiNode {
-        const MAX: usize = 5;
-        let state = self.effective(self.common_state(linked));
-        let (headline, detail) = state_message(state);
-        let heading = vec![
-            text(headline, 15.0, 600, SemanticColor::Primary, true),
-            UiNode::Spacer,
-            self.refresh.button(),
-        ];
-        let shown = &linked[..linked.len().min(MAX)];
-        let detail = if linked.len() > MAX {
-            others_text(linked.len() - MAX)
-        } else {
-            detail.to_string()
-        };
-        let mut children = vec![vstack(
-            1.0,
-            vec![hstack(6.0, heading), note(detail, FONT_CAPTION_MIN_DIP)],
-        )];
-        for &idx in shown {
-            let label = vec![
-                muted_icon(PROVIDERS[idx], Scale::NORMAL.icon),
-                text(
-                    PROVIDERS[idx].short,
-                    FONT_BODY_MIN_DIP,
-                    600,
-                    SemanticColor::Secondary,
-                    true,
-                ),
+        if hidden > 0 {
+            children.extend([
                 UiNode::Spacer,
-            ];
-            children.push(UiNode::Spacer);
-            children.push(vstack(
-                CARD_GAP_TIGHT_DIP,
-                vec![hstack(5.0, label), empty_track()],
-            ));
+                note(hidden_text(hidden), FONT_CAPTION_MIN_DIP),
+            ]);
         }
-        children.push(UiNode::Spacer);
-        card(0.0, children)
+        children
     }
 }
 

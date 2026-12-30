@@ -188,10 +188,10 @@ impl PomodoroMode {
     fn wide_record(&self, c: &mut Canvas, clock: &Clock) {
         let record = self.record(clock);
         let items = [
-            (record.today.minutes.to_string(), "今天分鐘"),
+            (format!("{} 分", record.today.minutes), "今天專注"),
             (record.today.count.to_string(), "今天完成"),
             (record.streak.to_string(), "連續天數"),
-            ((record.week_minutes() / 7).to_string(), "每天平均"),
+            (format!("{} 分", record.week_minutes() / 7), "每天平均"),
         ];
         stats(c, (172.0, 132.0, 308.0), &items);
         rule(c, 172.0, 179.0, 308.0);

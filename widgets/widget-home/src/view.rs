@@ -2,7 +2,7 @@
 
 use deskkit_sdk::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, FlatNodeKind, FlatUiNode, SemanticColor, UiNode,
-    WidgetSize,
+    WidgetSize, empty_state,
 };
 
 use crate::model::{Device, Home, Link, Scene, Status, Waiting};
@@ -11,6 +11,8 @@ use crate::model::{Device, Home, Link, Scene, Status, Waiting};
 pub const GAP: f32 = 5.0;
 /// 裝置磚的內距。
 const TILE_PADDING: f32 = 6.0;
+/// 打開之前要再點一次的說明，由長到短。
+const ASK_AGAIN: [&str; 2] = ["再點一次開啟", "再點一次"];
 /// 標題。
 const TITLE: &str = "家庭";
 
@@ -218,6 +220,66 @@ fn fitting<'a>(texts: &[&'a str], width: f32, size: f32) -> &'a str {
         .unwrap_or_default()
 }
 
+/// 去掉開頭與房間相同的字（「客廳落地燈」在客廳裡就是「落地燈」）；剩下的不成名稱時維持原樣。
+fn name_in_room(device: &Device) -> &str {
+    let rest = Some(device.room.as_str())
+        .filter(|room| !room.is_empty())
+        .and_then(|room| device.name.strip_prefix(room))
+        .map(|rest| rest.trim_start_matches([' ', '的', '-', '_', '·']));
+    rest.filter(|rest| rest.chars().any(char::is_alphabetic))
+        .unwrap_or(&device.name)
+}
+
+/// 太長時省略中間：同一間房的裝置名稱常常只差最後幾個字。
+fn clipped(name: &str, width: f32, size: f32) -> String {
+    if text_width(name, size) <= width {
+        return name.to_string();
+    }
+    let room = width - text_width("…", size);
+    let wide = |c: char| text_width(c.encode_utf8(&mut [0; 4]), size);
+    // 結尾多留一些：分得出來的字多半在後面
+    let mut left = room * 0.65;
+    let mut tail = name.len();
+    for (at, c) in name.char_indices().rev() {
+        left -= wide(c);
+        if left < 0.0 {
+            break;
+        }
+        tail = at;
+    }
+    let tail = name[tail..].trim_start();
+    let mut left = room - text_width(tail, size);
+    let head = name.chars().take_while(|c| {
+        left -= wide(*c);
+        left >= 0.0
+    });
+    let head: String = head.collect();
+    format!("{}…{tail}", head.trim_end())
+}
+
+/// 裝置名稱，寫成放得進 `width` 的一行；`grouped` 時旁邊已經寫著房間。
+pub fn device_name(view: &View, device: &Device, width: f32, size: f32, grouped: bool) -> String {
+    let short = name_in_room(device);
+    if grouped {
+        return clipped(short, width, size);
+    }
+    if text_width(&device.name, size) <= width {
+        return device.name.clone();
+    }
+    // 別的房間有同名的裝置時，房間要留著才分得出來
+    let twins = view
+        .home
+        .devices
+        .iter()
+        .filter(|d| name_in_room(d) == short);
+    let name = if twins.count() > 1 {
+        &device.name
+    } else {
+        short
+    };
+    clipped(name, width, size)
+}
+
 /// 裝置目前的狀態，寫成放得進 `width` 的一句話。
 pub fn status(view: &View, device: &Device, width: f32) -> (String, SemanticColor) {
     let pick = |texts: &[&str]| fitting(texts, width, 12.0).to_string();
@@ -243,10 +305,7 @@ pub fn status(view: &View, device: &Device, width: f32) -> (String, SemanticColo
         return (pick(&[words, "…"]), quiet);
     }
     if device.ask {
-        return (
-            pick(&["再點一次開啟", "再點一次", "再點"]),
-            SemanticColor::Warning,
-        );
+        return (pick(&ASK_AGAIN), SemanticColor::Warning);
     }
     if !device.error.is_empty() {
         return (pick(&[&device.error, "失敗"]), SemanticColor::Warning);
@@ -264,6 +323,10 @@ pub fn status(view: &View, device: &Device, width: f32) -> (String, SemanticColo
         }
         Some(false) => ("關".to_string(), calm),
         None => {
+            // 單獨的百分比看不出是電量還是亮度：放得下時寫出名稱
+            if let Some((name, text)) = device.readings().next().filter(|(_, t)| t.ends_with('%')) {
+                return (pick(&[&format!("{name} {text}"), text]), calm);
+            }
             let all: Vec<&str> = device.readings().map(|(_, text)| text).take(2).collect();
             let level = device.level().unwrap_or_default();
             match all.as_slice() {
@@ -302,9 +365,20 @@ fn tap(view: &View, device: &Device) -> Option<String> {
     (view.is_ready(device) && device.on.is_some()).then(|| format!("power:{}", device.id))
 }
 
-/// 裝置磚：上排圖示與狀態，下排名稱。
-pub fn device_tile(view: &View, device: &Device, width: f32) -> UiNode {
-    let (text, color) = status(view, device, width - 2.0 * TILE_PADDING - 17.0 - 4.0);
+/// 裝置磚：上排圖示與狀態，下排名稱；`grouped` 時上方有房間小標。
+pub fn device_tile(view: &View, device: &Device, width: f32, grouped: bool) -> UiNode {
+    let inner = width - 2.0 * TILE_PADDING;
+    let size = name_size(width);
+    let (mut text, color) = status(view, device, inner - 17.0 - 4.0);
+    // 要再點一次時狀態那一格寫不下：這幾秒由名稱那一行說明
+    let asking = device.ask && view.is_ready(device);
+    let name = if asking {
+        text.clear();
+        label(fitting(&ASK_AGAIN, inner, size), size, 600, color)
+    } else {
+        let name = device_name(view, device, inner, size, grouped);
+        label(name, size, 500, name_color(view, device))
+    };
     UiNode::VStack {
         gap: 1.0,
         padding: TILE_PADDING,
@@ -318,12 +392,7 @@ pub fn device_tile(view: &View, device: &Device, width: f32) -> UiNode {
                     value(text, 12.0, 500, color),
                 ],
             ),
-            label(
-                &device.name,
-                name_size(width),
-                500,
-                name_color(view, device),
-            ),
+            name,
         ],
     }
     .with_width(width)
@@ -344,7 +413,9 @@ fn name_color(view: &View, device: &Device) -> SemanticColor {
 
 /// 直式卡片的一列：圖示在左，名稱與狀態兩行，整列是一顆鍵。
 pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
-    let (text, color) = status(view, device, width - 16.0 - 20.0 - 8.0);
+    let inner = width - 11.0 - 20.0 - 8.0;
+    let (text, color) = status(view, device, inner);
+    let name = device_name(view, device, inner, 13.0, false);
     UiNode::HStack {
         gap: 8.0,
         padding: 5.5,
@@ -354,7 +425,7 @@ pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
             column(
                 0.0,
                 vec![
-                    label(&device.name, 13.0, 500, name_color(view, device)),
+                    label(name, 13.0, 500, name_color(view, device)),
                     value(text, 12.0, 500, color),
                 ],
             )
@@ -365,7 +436,9 @@ pub fn device_strip(view: &View, device: &Device, width: f32) -> UiNode {
 
 /// 右欄的一列：名稱、狀態與開關，沒有底板。
 pub fn device_line(view: &View, device: &Device, width: f32) -> UiNode {
-    let (text, color) = status(view, device, width - 20.0 - 16.0 - 44.0);
+    let inner = width - 18.0 - 16.0 - 34.0;
+    let (text, color) = status(view, device, inner);
+    let name = device_name(view, device, inner, 13.0, false);
     row(
         8.0,
         vec![
@@ -373,7 +446,7 @@ pub fn device_line(view: &View, device: &Device, width: f32) -> UiNode {
             column(
                 0.0,
                 vec![
-                    label(&device.name, 13.0, 500, name_color(view, device)),
+                    label(name, 13.0, 500, name_color(view, device)),
                     value(text, 12.0, 500, color),
                 ],
             )
@@ -429,16 +502,26 @@ pub fn summary(view: &View, width: f32) -> (String, SemanticColor) {
     (text.to_string(), SemanticColor::Secondary)
 }
 
-/// 標題列。
-pub fn header(view: &View, width: f32) -> UiNode {
-    let (text, color) = summary(view, width - 40.0);
+/// 標題列；連不上網路時緊接著標題說明，其他摘要靠右。
+pub fn header(view: &View, width: f32, refresh: bool) -> UiNode {
+    let keys = if refresh { 32.0 } else { 0.0 };
+    let (text, color) = summary(view, width - 40.0 - keys);
+    let mut children = vec![
+        label(TITLE, 13.0, 600, SemanticColor::Secondary),
+        value(text, 12.0, 500, color),
+    ];
+    children.insert(if view.is_offline() { 2 } else { 1 }, UiNode::Spacer);
+    if refresh {
+        children.push(refresh_button(view));
+    }
+    row(8.0, children)
+}
+
+/// 區塊的小標，右邊是重新整理鍵。
+pub fn caption_with_refresh(view: &View, text: &str) -> UiNode {
     row(
-        8.0,
-        vec![
-            label(TITLE, 13.0, 600, SemanticColor::Secondary),
-            UiNode::Spacer,
-            value(text, 12.0, 500, color),
-        ],
+        0.0,
+        vec![caption(text), UiNode::Spacer, refresh_button(view)],
     )
 }
 
@@ -452,9 +535,9 @@ pub fn refresh_button(view: &View) -> UiNode {
     let icon = if view.refreshing {
         "refresh:busy"
     } else {
-        "refresh:hover"
+        "refresh:quiet"
     };
-    button("refresh", "", Some(icon), 24.0)
+    button("refresh", "", Some(icon), 24.0).with_width(24.0)
 }
 
 /// 換頁鍵：兩顆鍵的位置固定，中間是頁碼。
@@ -465,7 +548,7 @@ pub fn pager(page: usize, pages: usize) -> UiNode {
             button(
                 format!("page:{}", (page + pages - 1) % pages),
                 "",
-                Some("chevron_left:plain"),
+                Some("chevron_left"),
                 28.0,
             )
             .with_width(28.0),
@@ -479,7 +562,7 @@ pub fn pager(page: usize, pages: usize) -> UiNode {
             button(
                 format!("page:{}", (page + 1) % pages),
                 "",
-                Some("chevron_right:plain"),
+                Some("chevron_right"),
                 28.0,
             )
             .with_width(28.0),
@@ -489,39 +572,73 @@ pub fn pager(page: usize, pages: usize) -> UiNode {
 
 /// 場景膠囊：圖示與名稱，高 30。
 pub fn scene_pill(view: &View, scene: &Scene, width: f32) -> UiNode {
-    let (text, tone, action) = scene_state(view, scene);
+    let now = scene_state(view, scene);
+    // 膠囊只有一行：要再點一次時在名稱後面加問號
+    let name = if now.ask {
+        format!("{}？", now.name)
+    } else {
+        now.name
+    };
     UiNode::HStack {
         gap: 4.0,
         padding: 5.5,
         children: vec![
-            panel(action),
-            icon(scene.icon, 17, tone),
-            label(text, 12.0, 500, SemanticColor::Primary).with_flex_share(1.0),
+            panel(now.action),
+            icon(scene.icon, 17, now.tone),
+            label(name, 12.0, 500, now.color).with_flex_share(1.0),
         ],
     }
     .with_width(width)
 }
 
-/// 場景現在的名稱、圖示濃淡與按下去要做的事；執行中與沒有網路時不能再按。
-pub fn scene_state<'a>(view: &View, scene: &'a Scene) -> (&'a str, &'static str, Option<String>) {
-    if view.waiting.scene.as_deref() == Some(scene.id.as_str()) {
-        ("執行中", "tertiary", None)
-    } else if view.is_offline() {
-        (&scene.name, "tertiary", None)
-    } else {
-        let action = Some(format!("scene:{}", scene.id));
-        let name = if scene.ask {
-            "再點一次"
+/// 場景現在的樣子。名稱一直都在，才知道按的是哪一個。
+pub struct SceneNow {
+    /// 名稱；執行中時後面有「…」
+    pub name: String,
+    /// 名稱的顏色
+    pub color: SemanticColor,
+    /// 圖示的濃淡
+    pub tone: &'static str,
+    /// 按下去要做的事；執行中與沒有網路時不能再按
+    pub action: Option<String>,
+    /// 要再點一次才會執行
+    pub ask: bool,
+}
+
+/// 場景現在的樣子。
+pub fn scene_state(view: &View, scene: &Scene) -> SceneNow {
+    let running = view.waiting.scene.as_deref() == Some(scene.id.as_str());
+    let ready = !running && !view.is_offline();
+    let ask = ready && scene.ask;
+    SceneNow {
+        name: if running {
+            format!("{}…", scene.name)
         } else {
-            &scene.name
-        };
-        (name, "primary", action)
+            scene.name.clone()
+        },
+        color: if ask {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Primary
+        },
+        tone: if ready { "primary" } else { "tertiary" },
+        action: ready.then(|| format!("scene:{}", scene.id)),
+        ask,
     }
+}
+
+/// 場景名稱下面的一行：再點一次才會執行。
+pub fn scene_ask(center: bool) -> UiNode {
+    let text = if center {
+        "[center]再點一次"
+    } else {
+        "再點一次"
+    };
+    label(text, 11.5, 500, SemanticColor::Warning)
 }
 
 /// 沒有內容時的說明與一顆鍵。
 pub fn empty(size: WidgetSize, symbol: &str, text: &str, action: &str, words: &str) -> UiNode {
-    let tall = size.dip_dimensions().1 > 200.0;
     let add = |text: &str, height: f32| button(action, text, Some(":primary"), height);
     match size {
         WidgetSize::Narrow1x2 => card(
@@ -550,23 +667,10 @@ pub fn empty(size: WidgetSize, symbol: &str, text: &str, action: &str, words: &s
                 UiNode::Spacer,
             ],
         ),
-        _ => card(
-            size,
-            if tall { 8.0 } else { 6.0 },
-            vec![
-                UiNode::Spacer,
-                centered(icon(symbol, 28, "secondary")),
-                label(
-                    format!("[center]{text}"),
-                    13.0,
-                    500,
-                    SemanticColor::Secondary,
-                ),
-                if tall { blank(6.0) } else { UiNode::Spacer },
-                centered(add(words, 30.0)),
-                if tall { UiNode::Spacer } else { blank(0.0) },
-            ],
-        ),
+        _ => {
+            let content = empty_state(size, symbol, text, None, Some(add(words, 30.0)));
+            card(size, 0.0, vec![content])
+        }
     }
 }
 

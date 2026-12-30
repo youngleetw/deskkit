@@ -46,8 +46,6 @@ const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
 pub(super) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// 結束時等待情境檔寫完的上限。（測試機可能很忙，測試時等久一點）
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
-/// 切換時被移除的卡片淡出的上限：到期一律銷毀（即使沒有畫格推進淡出）。
-const RETIRE_TIMEOUT: Duration = Duration::from_millis(450);
 /// 一般訊息（橫幅）在管理中心沒開時保留多久：之後才開啟不再重播舊訊息。
 const BANNER_TTL: Duration = Duration::from_secs(6);
 
@@ -430,10 +428,6 @@ pub(super) struct SceneHost {
     commands: Vec<(ManagerSceneCommand, bool)>,
     /// 桌面被情境切換、匯入或復原改寫的次數（管理中心據此重新整理小工具清單）
     desktop_revision: u64,
-    /// 切換後被移除、正在淡出的卡片（只繪製，不再呼叫小工具；淡出完或到期後銷毀）
-    retiring: Vec<ActiveWidget>,
-    /// `retiring` 的銷毀期限
-    retire_until: Option<Instant>,
     /// 進行中的分段套用
     pending: Option<PendingApply>,
     /// 從系統匣操作的結果（主迴圈以系統匣通知顯示）
@@ -471,8 +465,6 @@ impl SceneHost {
             import_seq: 0,
             commands: Vec::new(),
             desktop_revision: 0,
-            retiring: Vec::new(),
-            retire_until: None,
             pending: None,
             tray_notice: None,
             applying: None,
@@ -558,16 +550,13 @@ impl SceneHost {
     /// 才處理（系統匣的切換在恢復後套用）；這裡只銷毀淡出中的卡片（暫停時沒有畫格推進淡出，留著會停在
     /// 桌面上）並讓到期的「復原」失效。不呼叫小工具、不寫檔。
     pub(super) fn pause_upkeep(&mut self, now: Instant) {
-        if !self.retiring.is_empty() {
-            self.retiring.clear();
-            self.retire_until = None;
-        }
+        leaving::clear();
         self.expire_undos(now);
     }
 
     /// 下一次需要維護的時間（主迴圈的喚醒計畫，`FP-11`；暫停中不列入，見 [`Self::pause_upkeep`]）：操作、套用與背景檔案工作每秒檢查一次
     /// （前一秒的套用以垂直同步推進，見 [`Self::needs_frames`]）；版面剛存檔時立即檢查（排定自動擷取）；
-    /// 其餘為擷取、淡出銷毀與「復原」的確切期限。已過期卻還沒處理（等桌面靜止）的每秒再看一次。
+    /// 其餘為擷取與「復原」的確切期限。已過期卻還沒處理（等桌面靜止）的每秒再看一次。
     pub(super) fn next_due(&self, now: Instant) -> Option<Instant> {
         if self.has_queued_work() || self.pending.is_some() || self.task.is_some() {
             return Some(now + MAINTENANCE_INTERVAL);
@@ -577,7 +566,6 @@ impl SceneHost {
         }
         [
             self.capture_due,
-            self.retire_until,
             self.deleted.as_ref().map(|d| d.until),
             self.import_undo.as_ref().map(|u| u.until),
         ]
@@ -593,55 +581,12 @@ impl SceneHost {
         .min()
     }
 
-    /// 有正在淡出的卡片或要以畫格速率推進的套用（主迴圈據此以垂直同步推進畫格）。等設定寫入
+    /// 有要以畫格速率推進的套用（主迴圈據此以垂直同步推進畫格）。等設定寫入
     /// 超過一秒後不算（改由每秒的維護輪詢，不空轉垂直同步）。
     pub(super) fn needs_frames(&self) -> bool {
-        !self.retiring.is_empty()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(PendingApply::wants_frames)
-    }
-
-    /// 推進並繪製淡出中的卡片（只用上一幀的內容，不呼叫小工具）；淡出完或到期的銷毀。
-    /// 回傳是否還有卡片在淡出。
-    pub(super) fn step_retiring(
-        &mut self,
-        gpu: &SharedGpuDevice,
-        resources: &mut PaintResourceCache,
-        wallpaper: Option<&WallpaperBlurCache>,
-        theme: ThemeMode,
-    ) -> bool {
-        if self.retiring.is_empty() {
-            return false;
-        }
-        let expired = self.retire_until.is_none_or(|due| Instant::now() >= due);
-        // 只重繪上一幀的內容：沒有內容或熔斷狀態變了（繪製時會呼叫小工具）的直接銷毀
-        self.retiring.retain(|w| {
-            !expired
-                && !w.animator.exit_finished()
-                && !w.last_nodes.is_empty()
-                && w.sandbox.circuit_breaker().is_open() == w.isolated_shown
-        });
-        if self.retiring.is_empty() {
-            self.retire_until = None;
-            return false;
-        }
-        for w in &mut self.retiring {
-            w.dirty = false;
-        }
-        let (mut wasm_us, mut draw_us) = (Vec::new(), Vec::new());
-        let _ = render_dirty_widgets(
-            gpu,
-            resources,
-            &mut self.retiring,
-            wallpaper,
-            theme,
-            current_unix_ms(),
-            &mut wasm_us,
-            &mut draw_us,
-        );
-        true
+        self.pending
+            .as_ref()
+            .is_some_and(PendingApply::wants_frames)
     }
 
     /// 有排隊中的操作、待切換的情境或要以畫格速率推進的套用（管理中心開啟時下一個畫格就處理）。
@@ -887,11 +832,6 @@ impl SceneHost {
             }
             appearance_changed |= self.handle(cmd, from_tray, sc);
         }
-        if self.retire_until.is_some_and(|due| now >= due) {
-            // 沒有畫格推進淡出（例如管理中心開啟時桌面暫停）：到期仍一律銷毀
-            self.retiring.clear();
-            self.retire_until = None;
-        }
         if self.pending.is_some() {
             if std::mem::take(&mut self.resave_applying) && self.applying.is_some() {
                 // 登出被取消：情境檔回到「套用中」，中途當機也不會指向不一致的情境
@@ -901,7 +841,7 @@ impl SceneHost {
             return appearance_changed;
         }
         let settled =
-            desktop_settled(sc.state.widgets) && !sc.ops.has_pending() && self.retiring.is_empty();
+            desktop_settled(sc.state.widgets) && !sc.ops.has_pending() && !leaving::active();
         if let Some(id) = self.queue.take_ready(settled) {
             let from_tray = std::mem::take(&mut self.switch_from_tray);
             self.switch_to(&id, from_tray, sc);
@@ -1296,13 +1236,6 @@ impl SceneHost {
                 rollback,
             },
         );
-    }
-
-    /// 這次套用要淡出的卡片：上一批還沒淡出完的立即銷毀（同一個實例鍵同時只能有一個視窗）。
-    fn retire(&mut self) -> &mut Vec<ActiveWidget> {
-        self.retiring.clear();
-        self.retire_until = Some(Instant::now() + RETIRE_TIMEOUT);
-        &mut self.retiring
     }
 
     /// 「復原」匯入：版面立即還原（記憶體），設定檔在背景逐位元組還原，再分段重建桌面。

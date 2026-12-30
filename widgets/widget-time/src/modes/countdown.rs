@@ -24,7 +24,8 @@ use deskkit_sdk::{
 use crate::almanac::{moment_tiny, parse_moments};
 use crate::shared::{
     Env, baseline_pad, caption, card, card_row, centered, centered_caption, centered_row,
-    flexible_text, hstack, is_on, middle_column, slim_card, text, title, vstack, weekday_text,
+    flexible_text, hstack, is_on, middle_column, slim_card, subtitle, text, title, vstack,
+    weekday_text,
 };
 
 /// 目標日提醒的排程 id。
@@ -45,7 +46,7 @@ const ACTION_MIRRORED_KEYS: &[&str] = &["countdown_display_style"];
 enum Style {
     /// 大字天數
     Days,
-    /// 圓環（剩餘比例）
+    /// 圓環（已過比例）
     Ring,
     /// 天、時、分
     Precise,
@@ -448,18 +449,52 @@ impl Countdown {
         days_from_civil(year - 1, month, day.min(days_in_month(year - 1, month)))
     }
 
-    /// 剩餘比例（`1.0` 為整整一年前，`0.0` 為目標日 00:00）。
+    /// 已過比例，越接近越滿（`0.0` 為一年以前，`1.0` 為目標日 00:00 起）。
     ///
-    /// 全程固定為「上一個同月同日到目標日」的一年，使用者不需要設定任何東西；
-    /// 目標日當天與已過去的日子視為圓滿（`1.0`）。
-    fn remaining_ratio(target: &Target) -> f32 {
+    /// 全程固定為「上一個同月同日到目標日」的一年，使用者不需要設定任何東西。
+    fn elapsed_ratio(target: &Target) -> f32 {
         if target.days_left <= 0 {
             return 1.0;
         }
         let span_minutes = (target.epoch_day - Self::span_start(target)).max(1) * 1_440;
         #[allow(clippy::cast_precision_loss)]
-        let ratio = target.minutes_left as f32 / span_minutes as f32;
-        ratio.clamp(0.0, 1.0)
+        let remaining = target.minutes_left as f32 / span_minutes as f32;
+        (1.0 - remaining).clamp(0.0, 1.0)
+    }
+
+    /// 這一年的進度走到一半：還有一年以上（還沒開始）、當天與過去都沒有進度可畫。
+    fn has_progress(target: &Target) -> bool {
+        target.days_left > 0 && Self::elapsed_days(target) > 0
+    }
+
+    /// 畫圓環：還有一年以上時圓環是空的，改用數字的版面。
+    fn is_ring(&self, target: &Target) -> bool {
+        self.style == Style::Ring && (target.days_left <= 0 || Self::has_progress(target))
+    }
+
+    /// `已過 94%`；日子還沒到就不寫 100%。
+    fn elapsed_text(target: &Target) -> String {
+        let percent = (Self::elapsed_ratio(target) * 100.0).round().min(99.0);
+        format!("已過 {percent:.0}%")
+    }
+
+    /// 沒有進度時的一句說明：換算成週，不到一週則是下一個週年。
+    fn first_fact(target: &Target) -> String {
+        let skip = usize::from(target.days_left != 0 && target.days_left.abs() < 7);
+        Self::facts(target)
+            .into_iter()
+            .nth(skip)
+            .map(|(label, value)| format!("{label} {value}"))
+            .unwrap_or_default()
+    }
+
+    /// 窄欄的進度：進度條與「已過 94%」；沒有進度時是一句換算。
+    fn progress_note(target: &Target) -> Vec<UiNode> {
+        if Self::has_progress(target) {
+            vec![Self::bar_node(target), caption(Self::elapsed_text(target))]
+        } else {
+            vec![caption(Self::first_fact(target))]
+        }
     }
 
     // ---- 積木 ----
@@ -475,7 +510,7 @@ impl Countdown {
             vec![
                 self.title_node(),
                 UiNode::Spacer,
-                caption(self.date_text(target)),
+                subtitle(self.date_text(target)),
             ],
         )
     }
@@ -521,28 +556,22 @@ impl Countdown {
         )
     }
 
-    /// 圓環顯示剩餘比例：中央是剩餘天數與單位，圓弧隨日子接近而耗盡。
+    /// 圓環與進度條一樣畫已過比例：中央是剩餘天數與單位，圓弧隨日子接近而填滿。
     fn ring_node(&self, target: &Target) -> UiNode {
         let (number, unit) = self.headline(target);
         UiNode::RingGauge {
             label: String::new(),
-            ratio: Self::remaining_ratio(target),
+            ratio: Self::elapsed_ratio(target),
             // 引擎把空白後面的字畫成數字下方的小字單位
             value_text: format!("{number} {unit}").trim_end().to_string(),
             color: SemanticColor::Accent,
         }
     }
 
-    /// 已過比例進度條；目標日當天或已過去時不畫。
-    fn elapsed_bar(target: &Target) -> Option<UiNode> {
-        // 還有一年以上：這一年的進度還沒開始，空的進度條沒有意義
-        (target.days_left > 0 && Self::elapsed_days(target) > 0).then(|| Self::bar_node(target))
-    }
-
     fn bar_node(target: &Target) -> UiNode {
         UiNode::ProgressBar {
             label: String::new(),
-            ratio: 1.0 - Self::remaining_ratio(target),
+            ratio: Self::elapsed_ratio(target),
             value_text: String::new(),
             color: SemanticColor::Accent,
         }
@@ -553,29 +582,16 @@ impl Countdown {
         (target.epoch_day - target.days_left - Self::span_start(target)).max(0)
     }
 
-    /// 進度條兩端的說明：起算日與已過百分比；圓環畫的是剩餘，就寫剩餘百分比。
-    fn elapsed_row(&self, target: &Target) -> UiNode {
+    /// 進度條兩端的說明：起算日與已過百分比。
+    fn elapsed_row(target: &Target) -> UiNode {
         hstack(
             CARD_GAP_COMPACT_DIP,
             vec![
                 caption(format!("{} 起", short_date(Self::span_start(target)))),
                 UiNode::Spacer,
-                caption(if self.style == Style::Ring {
-                    Self::remaining_text(target)
-                } else {
-                    Self::elapsed_text(target)
-                }),
+                caption(Self::elapsed_text(target)),
             ],
         )
-    }
-
-    fn remaining_text(target: &Target) -> String {
-        format!("剩餘 {:.0}%", Self::remaining_ratio(target) * 100.0)
-    }
-
-    fn elapsed_text(target: &Target) -> String {
-        let elapsed = (1.0 - Self::remaining_ratio(target)) * 100.0;
-        format!("已過 {elapsed:.0}%")
     }
 
     /// 「天時分」的餘數；其他風格為 `None`。
@@ -656,43 +672,51 @@ impl Countdown {
             SemanticColor::Secondary,
         );
         let date = centered_caption(&Self::tiny_date(target));
-        if self.style == Style::Ring {
-            return slim_card(
-                0.0,
-                vec![
-                    name,
-                    UiNode::Spacer,
-                    self.ring_node(target)
-                        .with_value_font_size(16.0)
-                        .with_width(SLIM_RING_DIP),
-                    UiNode::Spacer,
-                    date,
-                ],
-            );
+        if self.is_ring(target) {
+            let mut children = vec![
+                name,
+                UiNode::Spacer,
+                self.ring_node(target)
+                    .with_value_font_size(16.0)
+                    .with_width(SLIM_RING_DIP),
+            ];
+            if Self::has_progress(target) {
+                children.push(centered_caption(&Self::elapsed_text(target)));
+            }
+            children.extend([UiNode::Spacer, date]);
+            return slim_card(0.0, children);
         }
         let mut children = vec![name, UiNode::Spacer];
         if self.style == Style::Precise && target.days_left > 0 {
-            children.extend(
-                Self::precise_parts(target)
-                    .into_iter()
-                    .map(|(value, unit)| {
-                        let value = value.to_string();
-                        let size = fit_digits(20.0, value.chars().count(), 52.0 - 16.0);
-                        centered_row(
-                            3.0,
-                            vec![
-                                text(value, size, 600, SemanticColor::Primary),
-                                caption(unit),
-                            ],
-                        )
-                    }),
-            );
+            let (days, rest) = Self::slim_parts(target);
+            let shown = if Self::is_long(target) { 0 } else { days };
+            // 三位數略縮；單位 12、前後三個間距 9
+            let size = fit_digits(20.0, shown.to_string().len(), SLIM_WIDTH_DIP - 21.0);
+            let row = |value: i64, unit: &str| {
+                centered_row(
+                    3.0,
+                    vec![
+                        text(value.to_string(), size, 600, SemanticColor::Primary),
+                        caption(unit),
+                    ],
+                )
+            };
+            if Self::is_long(target) {
+                // 四位數以上的天數旁邊放不下單位：單位換到下一行
+                let days = days.to_string();
+                let size = fit_digits(20.0, days.chars().count(), SLIM_WIDTH_DIP);
+                children.push(centered(&days, size, 600, SemanticColor::Primary));
+                children.push(centered_caption("天"));
+            } else {
+                children.push(row(days, "天"));
+            }
+            children.extend(rest.into_iter().map(|(value, unit)| row(value, unit)));
         } else {
             let (number, unit) = self.headline(target);
             if unit.is_empty() {
                 children.push(centered(&number, 22.0, 600, SemanticColor::Accent));
             } else {
-                let size = fit_digits(36.0, number.chars().count(), 52.0);
+                let size = fit_digits(36.0, number.chars().count(), SLIM_WIDTH_DIP);
                 children.push(centered(&number, size, 500, SemanticColor::Primary));
                 children.push(centered_caption(unit));
             }
@@ -711,7 +735,11 @@ impl Countdown {
             SemanticColor::Primary,
         );
         let date = caption(Self::tiny_date(target));
-        if self.style == Style::Ring {
+        if self.is_ring(target) {
+            let mut lines = vec![name, date];
+            if Self::has_progress(target) {
+                lines.push(caption(Self::elapsed_text(target)));
+            }
             return UiNode::HStack {
                 gap: 12.0,
                 padding: CARD_PADDING_SLIM_DIP,
@@ -719,18 +747,25 @@ impl Countdown {
                     self.ring_node(target)
                         .with_value_font_size(16.0)
                         .with_width(SLIM_RING_DIP),
-                    middle_column(0.0, vec![name, date]).with_flex_share(1.0),
+                    middle_column(0.0, lines).with_flex_share(1.0),
                 ],
             };
         }
         let (number, unit) = self.headline(target);
-        let mut row = Vec::with_capacity(8);
+        let mut row = Vec::with_capacity(4);
+        let mut gap = 5.0;
         if self.style == Style::Precise && target.days_left > 0 {
-            for (value, unit) in Self::precise_parts(target) {
+            let (days, rest) = Self::slim_parts(target);
+            // 單位要離自己的數字近、離下一個數字遠
+            gap = 8.0;
+            let digits = days.to_string().len().max(2) + 2 * rest.len();
+            let units = if rest.len() > 1 { 66.0 } else { 44.0 };
+            let size = fit_digits(20.0, digits, SHORT_WIDTH_DIP - units);
+            for (value, unit) in std::iter::once((days, "天")).chain(rest) {
                 row.push(hstack(
                     2.0,
                     vec![
-                        text(value.to_string(), 20.0, 600, SemanticColor::Primary),
+                        text(value.to_string(), size, 600, SemanticColor::Primary),
                         caption(unit),
                     ],
                 ));
@@ -741,15 +776,19 @@ impl Countdown {
             row.push(UiNode::Spacer);
             row.push(date);
         } else {
-            row.push(text(number, 24.0, 600, SemanticColor::Primary));
+            let digits = number.chars().count();
+            // 四位數以上：旁邊放不下日期，天數與單位要完整
+            let size = fit_digits(24.0, digits, SHORT_WIDTH_DIP - 40.0);
+            row.push(text(number, size, 600, SemanticColor::Primary));
             row.push(caption(unit));
             row.push(UiNode::Spacer);
-            row.push(date);
+            if digits < LONG_DAYS_DIGITS {
+                row.push(date);
+            }
         }
-        slim_card(0.0, vec![name, hstack(5.0, row)])
+        slim_card(0.0, vec![name, hstack(gap, row)])
     }
 
-    /// 高型：名稱、主數字（或圓環、天時分），下方是日期資訊。
     /// 高型：上方是主要的日子，下方列出接下來的其他日子。
     fn render_tall(&self, target: &Target) -> UiNode {
         let today = target.epoch_day - target.days_left;
@@ -765,57 +804,84 @@ impl Countdown {
         };
         let mut children = vec![vstack(
             0.0,
-            vec![self.title_node(), caption(full_date(target.epoch_day))],
+            vec![self.title_node(), subtitle(full_date(target.epoch_day))],
         )];
-        if self.style == Style::Ring {
+        if self.is_ring(target) {
             // 圓環用掉標題與清單之間的全部高度，最寬就是卡寬
             children.push(self.ring_node(target).with_value_font_size(44.0));
+            if Self::has_progress(target) {
+                children.push(centered_caption(&Self::elapsed_text(target)));
+            }
             children.push(UiNode::divider());
             children.push(moments(4));
             return card(CARD_GAP_COMPACT_DIP, children);
         }
         children.push(UiNode::Spacer);
         if precise {
+            let digits = target.minutes_left / 1_440;
+            let size = fit_digits(34.0, digits.to_string().len(), 128.0 - UNIT_SPACE_DIP);
             for (value, unit) in Self::precise_parts(target) {
-                children.push(Self::number_with_unit(value, unit, 34.0, 128.0));
+                children.push(Self::number_with_unit(value, unit, size));
             }
         } else {
-            children.push(self.headline_node(target, 64.0, 128.0));
+            children.push(self.headline_node(target, 56.0, 128.0));
         }
         children.push(UiNode::Spacer);
-        children.extend(Self::elapsed_bar(target));
+        children.extend(Self::progress_note(target));
         children.push(UiNode::divider());
-        children.push(moments(if precise { 3 } else { 5 }));
+        // 三列數字加上進度條：少一個日子
+        children.push(moments(match (precise, Self::has_progress(target)) {
+            (true, true) => 2,
+            (true, false) => 3,
+            (false, _) => 5,
+        }));
         card(5.0, children)
     }
 
     fn render_small(&self, target: &Target) -> UiNode {
-        if self.style == Style::Ring {
+        if self.is_ring(target) {
+            let mut top = vec![self.title_node(), UiNode::Spacer];
+            if Self::has_progress(target) {
+                top.push(caption(Self::elapsed_text(target)));
+            }
             return card(
                 CARD_GAP_TIGHT_DIP,
-                vec![self.title_node(), self.ring_node(target)],
+                vec![hstack(CARD_GAP_COMPACT_DIP, top), self.ring_node(target)],
             );
         }
         let remainder = self.remainder(target);
-        let size = if remainder.is_some() { 34.0 } else { 44.0 };
-        let mut children = vec![self.title_node(), self.headline_node(target, size, 128.0)];
+        // 日期跟著名稱，底部留給進度與它的說明；多一行時分時日期縮短，寫在名稱右邊
+        let size = if remainder.is_some() { 34.0 } else { 40.0 };
+        let heading = if remainder.is_some() && Self::has_progress(target) {
+            let row = vec![
+                self.title_node(),
+                UiNode::Spacer,
+                caption(Self::tiny_date(target)),
+            ];
+            hstack(CARD_GAP_COMPACT_DIP, row)
+        } else {
+            let rows = vec![self.title_node(), subtitle(full_date(target.epoch_day))];
+            vstack(0.0, rows)
+        };
+        let mut children = vec![heading, self.headline_node(target, size, 128.0)];
         children.extend(remainder.map(|rest| text(rest, 14.0, 500, SemanticColor::Secondary)));
         children.push(UiNode::Spacer);
-        children.extend(Self::elapsed_bar(target));
-        children.push(caption(full_date(target.epoch_day)));
-        card(2.0, children)
+        children.extend(Self::progress_note(target));
+        card(1.0, children)
     }
 
     fn render_medium(&self, target: &Target) -> UiNode {
-        if self.style == Style::Ring {
+        if self.is_ring(target) {
             let mut right = vec![
                 flexible_text(self.display_title(), 17.0, 600, SemanticColor::Primary),
-                caption(self.date_text(target)),
+                subtitle(self.date_text(target)),
                 UiNode::Spacer,
             ];
-            // 圓環畫的是剩餘比例：貼底註明它的基準日與已過比例
-            if target.days_left > 0 {
-                right.push(self.elapsed_row(target));
+            let started = Self::has_progress(target);
+            right.push(Self::fact_column(target, if started { 2 } else { 3 }));
+            if started {
+                right.push(UiNode::Spacer);
+                right.push(Self::elapsed_row(target));
             }
             return card_row(
                 20.0,
@@ -828,25 +894,34 @@ impl Countdown {
         }
         let mut children = vec![self.header(target), UiNode::Spacer];
         children.push(if self.style == Style::Precise && target.days_left > 0 {
-            // 天、時、分同樣大小、各佔三分之一，單位接在數字後
+            // 天、時、分同樣大小，單位接在數字後
+            let (widths, size) = Self::part_columns(target, 44.0, 304.0 - 16.0, UNIT_SPACE_DIP);
             hstack(
                 CARD_GAP_COMPACT_DIP,
                 Self::precise_parts(target)
                     .into_iter()
-                    .map(|(value, unit)| {
-                        vstack(0.0, vec![Self::number_with_unit(value, unit, 44.0, 94.0)])
-                            .with_flex_share(1.0)
+                    .zip(widths)
+                    .map(|((value, unit), width)| {
+                        vstack(0.0, vec![Self::number_with_unit(value, unit, size)])
+                            .with_width(width)
                     })
                     .collect(),
             )
         } else {
-            self.headline_node(target, 48.0, 304.0)
+            // 底部是三格換算時比進度條高
+            let size = if Self::has_progress(target) {
+                48.0
+            } else {
+                44.0
+            };
+            self.headline_node(target, size, 304.0)
         });
-        if let Some(bar) = Self::elapsed_bar(target) {
-            children.push(bar);
-            children.push(self.elapsed_row(target));
+        if Self::has_progress(target) {
+            children.push(Self::bar_node(target));
+            children.push(Self::elapsed_row(target));
         } else {
             children.push(UiNode::Spacer);
+            children.push(Self::fact_tiles(target));
         }
         card(2.0, children)
     }
@@ -861,15 +936,44 @@ impl Countdown {
         ]
     }
 
-    /// 數字與同一條基線上的小單位；`width` 為可用寬度。
-    fn number_with_unit(value: i64, unit: &str, size: f32, width: f32) -> UiNode {
+    /// 天數長到窄卡放不下完整的天、時、分。
+    fn is_long(target: &Target) -> bool {
+        (target.minutes_left / 1_440).to_string().len() >= LONG_DAYS_DIGITS
+    }
+
+    /// 1×2 與 2×1 的天數，以及放得下的時與分；天數很長時不寫分。
+    fn slim_parts(target: &Target) -> (i64, Vec<(i64, &'static str)>) {
+        let [(days, _), rest @ ..] = Self::precise_parts(target);
+        let shown = if Self::is_long(target) { 1 } else { 2 };
+        (days, rest.into_iter().take(shown).collect())
+    }
+
+    /// 天、時、分三欄的寬度，以及三欄共用、最長的一欄也放得下的字級。
+    ///
+    /// 天數較長時分得較寬；時與分固定以兩位數計，跨過 10 時欄位才不會移動。
+    /// `width` 不含欄距，`unit` 為數字旁單位佔的寬度。
+    fn part_columns(target: &Target, size: f32, width: f32, unit: f32) -> ([f32; 3], f32) {
+        let days = (target.minutes_left / 1_440).to_string().len().max(2);
+        let digits = [days, 2, 2];
+        let units = |count: usize| f32::from(u8::try_from(count).unwrap_or(u8::MAX)) + 1.2;
+        let total: f32 = digits.into_iter().map(units).sum();
+        let widths = digits.map(|count| width * units(count) / total);
+        let size = digits
+            .into_iter()
+            .zip(widths)
+            .fold(size, |size, (count, width)| {
+                fit_digits(size, count, width - unit)
+            });
+        (widths, size)
+    }
+
+    /// 數字與同一條基線上的小單位。
+    fn number_with_unit(value: i64, unit: &str, size: f32) -> UiNode {
         const UNIT_DIP: f32 = 15.0;
-        let value = value.to_string();
-        let size = fit_digits(size, value.chars().count(), width - UNIT_DIP - 5.0);
         hstack(
             4.0,
             vec![
-                text(value, size, 500, SemanticColor::Primary),
+                text(value.to_string(), size, 500, SemanticColor::Primary),
                 vstack(
                     0.0,
                     vec![
@@ -885,6 +989,14 @@ impl Countdown {
 
 /// `1×2` 與 `2×1` 的圓環直徑 (DIP)。
 const SLIM_RING_DIP: f32 = 52.0;
+
+/// `1×2` 與 `2×1` 的內容寬度 (DIP)。
+const SLIM_WIDTH_DIP: f32 = 52.0;
+const SHORT_WIDTH_DIP: f32 = 140.0;
+/// 天數到幾位數時，窄卡要省略日期或分。
+const LONG_DAYS_DIGITS: usize = 4;
+/// [`Countdown::number_with_unit`] 的單位與間距佔的寬度 (DIP)。
+const UNIT_SPACE_DIP: f32 = 20.0;
 
 /// 焦點數字後單位的字級。
 fn unit_size(number_size: f32) -> f32 {
@@ -977,7 +1089,7 @@ mod tests {
     fn defaults_to_next_new_year_without_any_configuration() {
         assert_eq!(
             widget("").texts(WidgetSize::Small2x2),
-            ["新年", "22", "天後", "2027/1/1 週五"]
+            ["新年", "2027/1/1 週五", "22", "天後", "已過 94%"]
         );
         for size in ALL_SIZES {
             let all = widget("").texts(size);
@@ -1040,7 +1152,7 @@ mod tests {
         // 距離 2027/1/1 00:00：21 天 4 時 4 分，各尺寸說的是同一段時間
         assert_eq!(
             w.texts(WidgetSize::Small2x2),
-            ["新年", "21", "天", "4 時 4 分", "2027/1/1 週五"]
+            ["新年", "1/1", "21", "天", "4 時 4 分", "已過 94%"]
         );
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
             assert_eq!(w.texts(size)[2..8], ["天", "21", "小時", "4", "分鐘", "4"]);
@@ -1072,14 +1184,150 @@ mod tests {
     }
 
     #[test]
-    fn ring_drains_as_the_day_approaches_over_one_year() {
+    fn ring_fills_as_the_day_approaches_over_one_year() {
+        let ratio = |config: &str| Countdown::elapsed_ratio(&widget(config).target());
+        // 剩 21 天 4 時，全程 365 天：已過約 94.2%
+        let elapsed = ratio("");
+        assert!(elapsed > 0.940 && elapsed < 0.945, "{elapsed}");
+        // 越接近越滿；當天與過去是滿的，一年以上還是空的
+        assert!(ratio("target_date = 2027-06-01") < elapsed);
+        for (date, full) in [
+            ("2026-12-10", 1.0),
+            ("2026-08-04", 1.0),
+            ("2060-10-01", 0.0),
+        ] {
+            let shown = ratio(&format!("target_date = {date}"));
+            assert!((shown - full).abs() < f32::EPSILON, "{date}: {shown}");
+        }
         let w = widget("countdown_display_style = ring");
-        // 剩 21 天 4 時，全程 365 天：約 5.8%
-        let remaining = Countdown::remaining_ratio(&w.target());
-        assert!(remaining > 0.055 && remaining < 0.060, "{remaining}");
-        assert_eq!(w.texts(WidgetSize::Small2x2), ["新年", "22 天後"]);
-        let today = widget("target_date = 2026-12-10");
-        assert!((Countdown::remaining_ratio(&today.target()) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(
+            w.texts(WidgetSize::Small2x2),
+            ["新年", "已過 94%", "22 天後"]
+        );
+        // 圓環與旁邊的說明是同一個數字
+        let medium = w.texts(WidgetSize::Medium4x2);
+        assert!(medium.contains(&"已過 94%".to_string()), "{medium:?}");
+    }
+
+    fn rings(node: &UiNode) -> Vec<f32> {
+        node.to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::RingGauge { ratio, .. } => Some(ratio),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 有進度的每個尺寸都寫出「已過」；沒有進度就不留空環，也不說「已過」。
+    #[test]
+    fn progress_is_always_named_and_never_empty() {
+        let env = Env {
+            now_ms: NOW_MS,
+            offset_minutes: 480,
+        };
+        for style in ["days", "ring", "precise"] {
+            let near = widget(&format!("countdown_display_style = {style}"));
+            let far = widget(&format!(
+                "target_date = 2060-10-01\nmore_dates = 十年之約 2036-01-01\ncountdown_display_style = {style}"
+            ));
+            for size in ALL_SIZES {
+                let all = near.texts(size).join("|");
+                // 窄卡只有圓環風格畫進度
+                let drawn = style == "ring" || !size.is_slim();
+                assert_eq!(all.contains("已過"), drawn, "{style} {size:?}: {all}");
+                let node = far.inner.render(size, env);
+                assert!(
+                    rings(&node).iter().all(|ratio| *ratio > 0.0),
+                    "{style} {size:?}"
+                );
+                let all = far.texts(size).join("|");
+                assert!(!all.contains("已過"), "{style} {size:?}: {all}");
+            }
+        }
+    }
+
+    /// 橫列中 `needle` 所在的那一列需要的寬度：文字以保守的字寬估算，再加上間距。
+    fn row_width(node: &UiNode, needle: &str) -> Option<f32> {
+        fn natural(node: &UiNode) -> f32 {
+            match node {
+                UiNode::Text { content, size, .. } => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let units = crate::events::text_units(content.trim_start_matches("[center]"))
+                        as f32
+                        / 100.0;
+                    units * size
+                }
+                UiNode::HStack { gap, children, .. } => {
+                    let gaps = u8::try_from(children.len().saturating_sub(1)).unwrap_or(0);
+                    children.iter().map(natural).sum::<f32>() + gap * f32::from(gaps)
+                }
+                UiNode::VStack { children, .. } => children.iter().map(natural).fold(0.0, f32::max),
+                _ => 0.0,
+            }
+        }
+        match node {
+            UiNode::HStack { .. } if visible_texts(node).iter().any(|t| t == needle) => {
+                Some(natural(node))
+            }
+            UiNode::Text { content, .. } if content.trim_start_matches("[center]") == needle => {
+                Some(natural(node))
+            }
+            UiNode::HStack { children, .. } | UiNode::VStack { children, .. } => {
+                children.iter().find_map(|child| row_width(child, needle))
+            }
+            _ => None,
+        }
+    }
+
+    /// 天數由一位到七位（西元 9999 年）：窄卡的數字、時間與單位都放得下，不靠省略號。
+    #[test]
+    fn slim_cards_keep_every_digit_and_unit_of_long_counts() {
+        for (date, days) in [
+            ("2026-12-15", 5),
+            ("2027-11-01", 326),
+            ("2029-12-31", 1_117),
+            ("2060-10-01", 12_349),
+            ("9999-12-31", 2_912_099),
+        ] {
+            for (style, shown, unit) in [("days", days, "天後"), ("precise", days - 1, "天")] {
+                let w = widget(&format!(
+                    "target_date = {date}\ncountdown_display_style = {style}"
+                ));
+                for (size, room) in [
+                    (WidgetSize::Narrow1x2, SLIM_WIDTH_DIP),
+                    (WidgetSize::Short2x1, SHORT_WIDTH_DIP),
+                ] {
+                    let env = Env {
+                        now_ms: NOW_MS,
+                        offset_minutes: 480,
+                    };
+                    let node = w.inner.render(size, env);
+                    let all = visible_texts(&node);
+                    assert!(all.iter().any(|t| t == unit), "{style} {size:?}: {all:?}");
+                    let width = row_width(&node, &shown.to_string());
+                    assert!(
+                        width.is_some_and(|width| width <= room + 0.01),
+                        "{date} {style} {size:?}: {width:?} > {room}, {all:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 天數再長，三欄的字級都一樣，而且加起來剛好是可用寬度。
+    #[test]
+    fn precise_columns_share_one_size() {
+        for date in ["2027-01-01", "2027-11-01", "2060-10-01", "9999-12-31"] {
+            let target = widget(&format!("target_date = {date}")).target();
+            let (widths, size) = Countdown::part_columns(&target, 44.0, 288.0, UNIT_SPACE_DIP);
+            assert!((widths.iter().sum::<f32>() - 288.0).abs() < 0.01);
+            for ((value, _), width) in Countdown::precise_parts(&target).into_iter().zip(widths) {
+                let digits = u8::try_from(value.to_string().len()).unwrap_or(u8::MAX);
+                let need = 0.58 * f32::from(digits) * size + UNIT_SPACE_DIP;
+                assert!(need <= width + 0.01, "{date}: {need} > {width}");
+            }
+        }
     }
 
     /// 紀念日的天數可達五位數：字級縮小，不擠出卡片。

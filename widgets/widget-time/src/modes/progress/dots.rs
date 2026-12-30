@@ -1,6 +1,6 @@
 //! 一年點陣：一天一個點（閏年 366 個），過去的實心、今天用強調色、還沒到的淡色。
 //!
-//! 窄卡放不下一年的點：1×2 改為七天一點，2×1 改為一個月一格。
+//! 窄卡放不下一年的點：1×2 改為七天一點，2×1 改為一個月一點。
 
 use deskkit_sdk::time::{LocalDateTime, is_leap_year};
 use deskkit_sdk::{
@@ -24,7 +24,7 @@ enum Unit {
     MonthRows(bool),
     /// 七天一點，5 欄 × 11 列
     Week,
-    /// 一個月一格
+    /// 一個月一點，6 欄 × 2 列
     Month,
 }
 
@@ -39,7 +39,7 @@ fn dots(now: &LocalDateTime, unit: Unit, width: f32, height: f32) -> UiNode {
             format!("31.12.{past}.{total}:months{labels}")
         }
         Unit::Week => format!("5.11.{}.53", past / 7),
-        Unit::Month => format!("12.1.{}.12", now.month.saturating_sub(1)),
+        Unit::Month => format!("6.2.{}.12", now.month.saturating_sub(1)),
     };
     scene(&format!("year_dots:{name}"), width, height)
 }
@@ -64,7 +64,7 @@ impl Progress {
                 gap: 10.0,
                 padding: CARD_PADDING_SLIM_DIP,
                 children: vec![
-                    middle_column(0.0, vec![dots(now, Unit::Month, 72.0, 34.0)]).with_width(72.0),
+                    middle_column(0.0, vec![dots(now, Unit::Month, 72.0, 24.0)]).with_width(72.0),
                     middle_column(
                         0.0,
                         vec![

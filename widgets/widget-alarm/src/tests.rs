@@ -473,7 +473,7 @@ fn fixed_controls_do_not_move() {
             WidgetSize::Small2x2,
             &[
                 ("add", [100.0, 0.0, 28.0, 28.0]),
-                ("toggle_next", [0.0, 98.0, 52.0, 30.0]),
+                ("toggle_next", [0.0, 98.0, 34.0, 30.0]),
                 ("view_next", [56.0, 98.0, 38.0, 30.0]),
                 ("edit_shown", [98.0, 98.0, 30.0, 30.0]),
             ],
@@ -607,6 +607,81 @@ fn editing_and_ringing_keys_stay_put_and_the_bin_is_apart() {
     }
 }
 
+/// 響鈴時 2×4、4×4 只有這一次的時間、名稱與重複方式。
+#[test]
+fn a_ringing_card_shows_nothing_else() {
+    let w = staged(&format!("{EIGHT}@ring=2"));
+    for size in [WidgetSize::Tall2x4, WidgetSize::Large4x4] {
+        let text = text_of(&w, size);
+        for wanted in ["鬧鐘響了", "07:30", "起床", "平日"] {
+            assert!(text.contains(wanted), "{size:?} {wanted}: {text}");
+        }
+        assert!(!text.contains("晨跑") && !text.contains("06:00"), "{text}");
+        assert_eq!(buttons(&w, size).len(), 2, "{size:?}");
+    }
+    // 長名稱折行，不省略
+    let long = text_of(&staged(&format!("{EIGHT}@ring=6")), WidgetSize::Tall2x4);
+    assert!(long.contains("九十一二"), "{long}");
+}
+
+/// 開、關任何一個鬧鐘，清單裡的鍵都不移動；鬧鐘少的卡片補上「本週」。
+#[test]
+fn row_keys_stay_put_when_alarms_are_switched() {
+    for size in [
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        for count in 1..=8 {
+            let on: Vec<&str> = EIGHT.split('|').map(str::trim).take(count).collect();
+            let on = on.join("|");
+            let mut w = staged(&on);
+            let bottom = size.dip_dimensions().1 - 16.0;
+            for p in layout(&w, size) {
+                assert!(p.y + p.height <= bottom + 0.5, "{size:?} {count}: {p:?}");
+            }
+            let before = buttons(&w, size);
+            for action in before.keys().filter(|k| k.starts_with("toggle:")) {
+                assert!(w.on_action(action));
+                assert_eq!(buttons(&w, size), before, "{size:?} {count} {action}");
+            }
+            if count <= 2 || size == WidgetSize::XLarge6x4 {
+                assert!(text_of(&w, size).contains("本週"), "{size:?} {count}");
+            }
+        }
+    }
+}
+
+/// 「本週」寫當天最早的時間與另外幾個；沒有的日子是「–」，窄卡片改用圓點與次數。
+#[test]
+fn the_week_shows_the_first_time_of_each_day() {
+    let week = |size, use_24h: bool| -> Vec<String> {
+        let mut w = staged("1;22;0;31;1;吃藥|2;7;30;16;1;起床");
+        w.on_config_changed(&format!("use_24h={use_24h}"))
+            .expect("config");
+        let all = text_of(&w, size);
+        let after = all.split_once("本週").expect("week").1;
+        after
+            .lines()
+            .map(|t| t.trim_start_matches("[center]").to_string())
+            .filter(|t| !t.is_empty())
+            .skip(7)
+            .collect()
+    };
+    let ten = "22:00";
+    assert_eq!(
+        week(WidgetSize::Large4x4, true)[..8],
+        [ten, ten, ten, ten, "07:30", "–", "–", "+1"]
+    );
+    let twelve = week(WidgetSize::Large4x4, false);
+    assert_eq!(twelve[3..7], ["10:00", "7:30", "–", "–"]);
+    assert_eq!(twelve[7..12], ["下午", "下午", "下午", "下午", "上午+1"]);
+    assert_eq!(
+        week(WidgetSize::Tall2x4, true)[..8],
+        ["●", "●", "●", "●", "●", "–", "–", "×2"]
+    );
+}
+
 #[test]
 fn rows_keep_their_order_while_time_passes() {
     let mut w = widget(EIGHT);
@@ -625,10 +700,18 @@ fn rows_keep_their_order_while_time_passes() {
 fn words_for_when_and_repeats() {
     let w = staged("2;7;30;31;1;起床@missed=2");
     let small = text_of(&w, WidgetSize::Small2x2);
-    assert!(small.contains("今天 07:30 沒有響"), "{small}");
+    assert!(
+        small.contains("07:30") && small.contains("今天沒有響"),
+        "{small}"
+    );
     let w = staged("2;7;30;31;1;起床@game=2");
     let small = text_of(&w, WidgetSize::Small2x2);
-    assert!(small.contains("07:30 遊戲中沒響"), "{small}");
+    assert!(small.contains("\n遊戲中沒響"), "{small}");
+    // 清單的一行裡仍看得到是哪一個鬧鐘
+    for size in [WidgetSize::Medium4x2, WidgetSize::Tall2x4] {
+        let rows = text_of(&w, size);
+        assert!(rows.contains("遊戲中沒響 · 起床"), "{size:?}: {rows}");
+    }
     let medium = text_of(&staged(EIGHT), WidgetSize::Medium4x2);
     // 23:18 之後最近的是 23:45
     assert!(medium.contains("27 分後"), "{medium}");

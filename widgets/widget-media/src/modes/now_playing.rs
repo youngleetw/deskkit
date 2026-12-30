@@ -18,7 +18,7 @@ use crate::panel::preset_payload;
 use crate::shared::{
     MixerDevice, PACKAGE_ID, adjust_listed_device, apply_device_push, card, centered, column,
     fit_font_size, flatten, icon_button, label, row, sync_default_device, text_fits,
-    trailing_value, value, volume_from_payload, volume_slider, volume_text, wrap_title,
+    trailing_value, value, volume_color, volume_from_payload, volume_slider, wrap_title,
 };
 
 mod compact;
@@ -69,6 +69,8 @@ pub struct NowPlayingMode {
     volume_step: u8,
     /// 宿主找到的歌詞
     lyrics: lyrics::Lyrics,
+    /// 最近一次找完的結果是沒有歌詞
+    wordless: bool,
     /// 這次聽過的其他歌，新的在前
     recent: Vec<(String, String)>,
 }
@@ -91,6 +93,7 @@ impl Default for NowPlayingMode {
             outputs: OutputPicker::default(),
             volume_step: 5,
             lyrics: lyrics::Lyrics::default(),
+            wordless: false,
             recent: Vec::new(),
         }
     }
@@ -128,7 +131,10 @@ impl NowPlayingMode {
                             _ => PlayerStyle::Classic,
                         };
                     }
-                    "lyrics_state" => self.lyrics = lyrics::Lyrics::parse(val),
+                    "lyrics_state" => {
+                        self.lyrics = lyrics::Lyrics::parse(val);
+                        self.wordless = self.lyrics.wordless().unwrap_or(self.wordless);
+                    }
                     "show_source_app" => {
                         self.show_source_app = val == "true" || val == "1";
                     }
@@ -220,20 +226,21 @@ impl NowPlayingMode {
         self.show_timeline && self.media.as_ref().is_some_and(|m| m.duration_secs > 0)
     }
 
-    /// 封面佔位（目前沒有專輯圖片來源）：`@<邊長>` 指定顯示尺寸，圓角隨邊長放大；沒有曲目時為灰色。
+    /// 專輯封面：像素由宿主填入，沒有封面時宿主畫音符；沒有曲目時不要求封面，只畫灰色音符。
     fn cover(&self, side: u16) -> UiNode {
-        let tone = if self.media.is_some() {
-            ""
+        let asset_id = if self.media.is_some() {
+            format!("cover@{side}")
         } else {
-            ":secondary"
+            format!("icon:music:secondary@{side}")
         };
         UiNode::Image {
-            asset_id: format!("icon:music{tone}@{side}"),
-            corner_radius: (f32::from(side) * 0.21).clamp(10.0, 20.0),
+            asset_id,
+            corner_radius: (f32::from(side) * 0.1).clamp(8.0, 14.0),
         }
     }
 
-    /// 來源播放器與播放狀態（例：`Spotify · 正在播放`）；兩者皆無時為空字串。
+    /// 來源播放器（例：`Spotify`），暫停時加上狀態（`Spotify · 已暫停`）：播放中看播放鍵就知道。
+    /// 都沒有時為空字串。
     /// 剛才的裝置切換失敗時，短暫改為「無法切換」。
     fn source_line(&self) -> String {
         if self.outputs.failed() {
@@ -244,9 +251,7 @@ impl NowPlayingMode {
 
     /// 來源與播放狀態，不管切換裝置有沒有失敗（同一張卡片上的裝置清單會說明）。
     fn source_state(&self) -> String {
-        let status = if self.is_playing() {
-            "正在播放"
-        } else if self.media.is_some() {
+        let status = if self.media.is_some() && !self.is_playing() {
             "已暫停"
         } else {
             ""
@@ -367,6 +372,7 @@ impl NowPlayingMode {
     }
 
     /// 上一首／播放暫停／下一首：只有播放鍵有底色（有曲目時為強調色實心膠囊），副鍵為無底色圖示。
+    /// 沒有曲目時只有播放鍵。
     fn transport(&self, keys: TransportKeys) -> UiNode {
         let key = |action: &str, icon: &str, width: f32| {
             let button = icon_button(action, icon).with_width(width);
@@ -375,11 +381,15 @@ impl NowPlayingMode {
                 None => button,
             }
         };
+        let play = key("play_pause", self.play_icon(), keys.main);
+        if self.media.is_none() {
+            return row(0.0, vec![play]);
+        }
         row(
             keys.gap,
             vec![
                 key("prev", "prev:plain", keys.side),
-                key("play_pause", self.play_icon(), keys.main),
+                play,
                 key("next", "next:plain", keys.side),
             ],
         )
@@ -398,7 +408,7 @@ impl NowPlayingMode {
                 value(icon, 13.0, 500, SemanticColor::Secondary),
                 volume_slider(self.volume_pct, self.muted).with_flex_share(1.0),
                 trailing_value(
-                    value(self.volume_text(), 13.0, 600, SemanticColor::Primary),
+                    value(self.volume_text(), 13.0, 600, volume_color(self.muted)),
                     VOLUME_TEXT_WIDTH,
                 ),
             ],
@@ -407,7 +417,7 @@ impl NowPlayingMode {
 
     fn volume_text(&self) -> String {
         self.volume_pct
-            .map_or_else(String::new, |pct| volume_text(pct, self.muted))
+            .map_or_else(String::new, |pct| format!("{pct}%"))
     }
 
     fn parse_devices_state(&mut self, raw: &str) {
@@ -507,9 +517,29 @@ impl NowPlayingMode {
         row(HEADER_GAP_DIP, children)
     }
 
+    /// 四格高的卡片選輸出裝置時，留在清單上方的曲目與音量，以及它們的高度。
+    fn above_outputs(&self, width: f32) -> (UiNode, f32) {
+        const COVER: u16 = 44;
+        let header = self.header_row(width, COVER, &[15.0, 14.0, 13.0], 2, "", None);
+        let mut items = vec![header];
+        let mut height = f32::from(COVER);
+        if self.volume_pct.is_some() {
+            items.push(self.volume_row());
+            height += 6.0 + VOLUME_ROW_DIP;
+        }
+        (column(6.0, items), height)
+    }
+
     /// 4×2：封面與曲目資訊在上，進度與控制列貼底。
     /// 極簡曲目改為滿高封面；錄音室混音以全寬音量滑桿取代進度條，播放時間仍在控制列兩端。
     fn render_medium(&self, width: f32) -> UiNode {
+        if self.media.is_none() {
+            return if self.volume_pct.is_some() {
+                self.render_medium_idle(width)
+            } else {
+                self.render_waiting(WidgetSize::Medium4x2)
+            };
+        }
         if self.style == PlayerStyle::Minimal {
             return self.render_medium_minimal(width);
         }
@@ -562,9 +592,10 @@ impl NowPlayingMode {
             gap: 16.0,
             padding: CARD_PADDING_DIP,
             children: vec![
-                self.cover(FULL_COVER_DIP),
+                // 兩欄都是直欄時才等高：曲目貼頂、按鍵貼底，和封面對齊
+                column(0.0, vec![self.cover(FULL_COVER_DIP)]).with_width(f32::from(FULL_COVER_DIP)),
                 column(
-                    10.0,
+                    0.0,
                     vec![
                         row(
                             0.0,
@@ -575,12 +606,13 @@ impl NowPlayingMode {
                                 self.source_name(),
                             )],
                         ),
-                        self.transport(TransportKeys {
+                        UiNode::Spacer,
+                        centered(self.transport(TransportKeys {
                             side: 36.0,
                             main: 60.0,
                             gap: 8.0,
                             height: None,
-                        }),
+                        })),
                     ],
                 )
                 .with_flex_share(1.0),
@@ -618,11 +650,14 @@ const SMALL_COVER_DIP: u16 = 48;
 /// 4×2 標頭封面邊長 (DIP)。
 const MEDIUM_COVER_DIP: u16 = 56;
 /// 4×2 極簡曲目的封面邊長 (DIP)：卡片扣除上下內距的高度。
-const FULL_COVER_DIP: u16 = 96;
+const FULL_COVER_DIP: u16 = 128;
 /// 封面與曲目文字的間距 (DIP)。
 const HEADER_GAP_DIP: f32 = 12.0;
 /// 音量百分比的固定寬度 (DIP)：數字變動時滑桿長度不變。
 const VOLUME_TEXT_WIDTH: f32 = 40.0;
+/// 音量列的高度 (DIP)：宿主滑桿的標準高度。
+const VOLUME_ROW_DIP: f32 = 28.0;
+
 impl Widget for NowPlayingMode {
     fn id(&self) -> &'static str {
         PACKAGE_ID
@@ -760,7 +795,12 @@ impl Widget for NowPlayingMode {
         self.timeline_drawn.set(false);
         // 1×2 與 2×1 放不下清單
         if self.outputs.is_open(&self.devices) && !ctx.size.is_slim() {
-            return self.outputs.render(ctx, &self.devices);
+            let width = ctx.width_dip - 2.0 * CARD_PADDING_DIP;
+            let above = (ctx.height_dip > 200.0).then(|| self.above_outputs(width));
+            // 四格寬以上仍可換歌與暫停
+            let below = matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4)
+                .then(|| (self.large_keys(), large::KEYS_DIP));
+            return self.outputs.render(ctx, &self.devices, above, below);
         }
         let width = ctx.width_dip - 2.0 * ctx.size.card_padding();
         if matches!(

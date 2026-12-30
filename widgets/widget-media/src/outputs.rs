@@ -10,6 +10,7 @@ use deskkit_sdk::{
     SemanticColor, UiNode, WidgetSize, host_open_uri,
 };
 
+use crate::panel::{self, Detail, ROW_DIP, ROW_GAP_DIP, TALL_ROW_DIP};
 use crate::shared::{MixerDevice, card, column, icon_button, label, name_with_suffix, row, value};
 
 /// 改用某個裝置的動作前綴，後面接宿主的裝置代碼。
@@ -162,24 +163,62 @@ impl OutputPicker {
     #[must_use]
     pub fn title(&self) -> UiNode {
         if self.failed {
-            label("無法切換", 13.0, 600, SemanticColor::Warning)
+            label(
+                "無法切換",
+                FONT_SECONDARY_MIN_DIP,
+                600,
+                SemanticColor::Warning,
+            )
         } else {
-            label("輸出裝置", 13.0, 600, SemanticColor::Secondary)
+            label(
+                "輸出裝置",
+                FONT_SECONDARY_MIN_DIP,
+                600,
+                SemanticColor::Secondary,
+            )
         }
     }
 
-    /// 整張卡片的裝置清單：關閉、標題與翻頁在上，每個裝置一顆按鈕。
+    /// 裝置清單：關閉、標題與翻頁在上，每個裝置一顆按鈕。
+    ///
+    /// `above` 與 `below` 是四格高的卡片留在清單上方與底部的內容與高度：
+    /// 選裝置時仍看得到正在播什麼與音量，也按得到控制鍵。
     #[must_use]
-    pub fn render(&self, ctx: &FrameContext, devices: &[MixerDevice]) -> UiNode {
+    pub fn render(
+        &self,
+        ctx: &FrameContext,
+        devices: &[MixerDevice],
+        above: Option<(UiNode, f32)>,
+        below: Option<(UiNode, f32)>,
+    ) -> UiNode {
         let width = ctx.width_dip - 2.0 * CARD_PADDING_DIP;
-        let tall = ctx.height_dip > 200.0;
-        // 4×2 超過三個裝置時分成兩欄
-        let columns = if ctx.size == WidgetSize::Medium4x2 && devices.len() > SHORT_ROWS {
-            2
-        } else {
-            1
+        // 四格高的窄卡片每台兩行：名稱與音量
+        let tall = ctx.size == WidgetSize::Tall2x4;
+        let row_dip = if tall { TALL_ROW_DIP } else { ROW_DIP };
+        // 四格寬、兩格高與六格寬的卡片一欄放不下時分成兩欄
+        let wide = matches!(ctx.size, WidgetSize::Medium4x2 | WidgetSize::XLarge6x4);
+        // 清單能用的高度：扣掉上下的內容、分隔線、標題列與之間的距離
+        let taken = above.as_ref().map_or(0.0, |(_, dip)| dip + 1.0);
+        let whole = ctx.height_dip - 2.0 * CARD_PADDING_DIP - taken - HEADER_DIP - 4.0 * GAP_DIP;
+        let count = |room: f32, gap: f32| {
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            let rows = ((room + gap) / (row_dip + gap)) as usize;
+            rows.clamp(MIN_ROWS, MAX_ROWS)
         };
-        let rows = if tall { TALL_ROWS } else { SHORT_ROWS };
+        let one_page = |rows: usize| devices.len() <= if wide { 2 * rows } else { rows };
+        let (mut room, mut rows) = (whole, count(whole, GAP_DIP));
+        // 底部的控制鍵：只有它會害清單多翻一頁時才不留；放不下時列與列先貼近一點
+        let below = below.filter(|(_, dip)| {
+            let left = whole - dip - GAP_DIP;
+            let (loose, tight) = (count(left, GAP_DIP), count(left, 0.0));
+            if one_page(rows) && !one_page(tight) {
+                return false;
+            }
+            room = left;
+            rows = if devices.len() <= loose { loose } else { tight };
+            true
+        });
+        let columns = if wide && devices.len() > rows { 2 } else { 1 };
         let per_page = rows * columns;
         let pages = devices.len().div_ceil(per_page).max(1);
         let active = devices.iter().position(|d| d.is_default).unwrap_or(0);
@@ -210,35 +249,52 @@ impl OutputPicker {
                 key(NEXT_PAGE, "chevron_right:plain"),
             ]);
         }
-        let gap = if tall { 6.0 } else { 4.0 };
-        let height = if tall { TALL_ROW_DIP } else { SHORT_ROW_DIP };
         let columns_f = if columns == 2 { 2.0 } else { 1.0 };
         let column_width = (width - COLUMN_GAP_DIP * (columns_f - 1.0)) / columns_f;
-        // 窄的欄位只寫名稱：勾號已經標示使用中
-        let status = column_width >= STATUS_MIN_DIP;
-        let shown: Vec<&MixerDevice> = devices
+        // 和收合時同樣的欄位；最窄的欄只寫名稱，勾號已經標示使用中
+        let line = |idx: usize, device: &MixerDevice| match column_width {
+            _ if tall => panel::tall_row(device, column_width),
+            w if w < DETAIL_MIN_DIP => device_button(device, w, ROW_DIP),
+            w if w < LEVEL_MIN_DIP => panel::block(idx, device, w, Detail::Mute),
+            w if w < WIDE_MIN_DIP => panel::block(idx, device, w, Detail::Level),
+            w => panel::block(idx, device, w, Detail::Wide),
+        };
+        let shown: Vec<(usize, &MixerDevice)> = devices
             .iter()
+            .enumerate()
             .skip(page * per_page)
             .take(per_page)
             .collect();
+        // 底部有控制鍵時清單只在中段：台數少就拉開，台數多就貼近
+        #[allow(clippy::cast_precision_loss)]
+        let gap = if below.is_some() {
+            let lines = devices.len().min(rows) as f32;
+            ((room - GAP_DIP - lines * row_dip) / (lines - 1.0).max(1.0)).clamp(0.0, LOOSE_GAP_DIP)
+        } else {
+            GAP_DIP
+        };
         let mut lists: Vec<UiNode> = shown
             .chunks(rows)
             .map(|part| {
-                let buttons = part
-                    .iter()
-                    .map(|device| device_button(device, column_width, height, status));
-                column(gap, buttons.collect())
+                let lines = part.iter().map(|(idx, device)| line(*idx, device));
+                column(gap, lines.collect())
             })
             .collect();
         while lists.len() < columns {
             lists.push(column(0.0, Vec::new()).with_width(column_width));
         }
         let list = if columns == 1 {
-            column(gap, lists)
+            column(0.0, lists)
         } else {
             row(COLUMN_GAP_DIP, lists)
         };
-        card(gap, vec![row(2.0, header), list, UiNode::Spacer])
+        let mut items = Vec::with_capacity(6);
+        if let Some((node, _)) = above {
+            items.extend([node, UiNode::divider()]);
+        }
+        items.extend([row(2.0, header), list, UiNode::Spacer]);
+        items.extend(below.map(|(node, _)| node));
+        card(GAP_DIP, items)
     }
 }
 
@@ -252,39 +308,26 @@ fn turned_page(start: usize, turned: i32, pages: usize) -> usize {
 
 /// 清單比這更窄時，標題列只放得下標題或翻頁其中之一。
 const NARROW_LIST_DIP: f32 = 200.0;
-/// 2×2 與 4×2 一欄幾個裝置。
-const SHORT_ROWS: usize = 3;
-/// 2×4、4×4 與 6×4 一頁幾個裝置。
-const TALL_ROWS: usize = 6;
-const SHORT_ROW_DIP: f32 = 28.0;
-/// 2×4、4×4 與 6×4 裝置按鈕的高度 (DIP)。
-const TALL_ROW_DIP: f32 = 36.0;
+/// 一欄最少與最多幾個裝置。
+const MIN_ROWS: usize = 3;
+const MAX_ROWS: usize = 6;
+const GAP_DIP: f32 = ROW_GAP_DIP;
+/// 裝置少時，列與列之間最多拉開到這麼寬 (DIP)。
+const LOOSE_GAP_DIP: f32 = 16.0;
 const COLUMN_GAP_DIP: f32 = 10.0;
-/// 按鈕至少這麼寬才寫出音量或「使用中」。
-const STATUS_MIN_DIP: f32 = 200.0;
-
-/// 「使用中」（靜音時一併寫出），或其他裝置的音量。
-fn status_text(device: &MixerDevice) -> String {
-    match (device.is_default, device.muted) {
-        (true, true) => "· 使用中 · 靜音".to_string(),
-        (true, false) => "· 使用中".to_string(),
-        (false, _) => format!("· {}", device.value_text()),
-    }
-}
+/// 一欄至少這麼寬才放得下靜音鍵與百分比、音量條，以及每台的加減鍵。
+const DETAIL_MIN_DIP: f32 = 200.0;
+const LEVEL_MIN_DIP: f32 = 280.0;
+const WIDE_MIN_DIP: f32 = 400.0;
 
 /// 一個裝置的按鈕：使用中為勾號，其餘為裝置圖示；名稱過長時只縮短名稱的尾端。
 #[must_use]
-pub fn device_button(device: &MixerDevice, width: f32, height: f32, status: bool) -> UiNode {
-    let suffix = if status {
-        status_text(device)
-    } else {
-        String::new()
-    };
+pub fn device_button(device: &MixerDevice, width: f32, height: f32) -> UiNode {
     UiNode::Button {
         action_id: format!("{SET_DEVICE}{}", device.id),
         label: name_with_suffix(
             &device.name,
-            &suffix,
+            "",
             width - LABEL_INSET_DIP,
             FONT_SECONDARY_MIN_DIP,
         )
@@ -394,7 +437,8 @@ pub fn name_buttons(flat: &mut [FlatUiNode], devices: &[MixerDevice]) {
                 if let Some(id) = id.strip_prefix(SET_DEVICE) {
                     devices.iter().find(|d| d.id == id).map(|d| {
                         if d.is_default {
-                            format!("{}，使用中，{}", d.name, d.value_text())
+                            let muted = if d.muted { "，靜音" } else { "" };
+                            format!("{}，使用中，{}{muted}", d.name, d.value_text())
                         } else {
                             format!("改用 {}", d.name)
                         }

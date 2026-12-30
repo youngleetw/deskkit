@@ -12,9 +12,9 @@ use deskkit_sdk::{
 };
 
 use crate::canvas::{Canvas, Rect};
-use crate::frame::{Face, Key, hint, note};
-use crate::sections::{heading, rule, stats};
-use crate::shared::{Style, clock_text, label, row, value};
+use crate::frame::{Face, Key, centered, hint, note};
+use crate::sections::{heading, rule};
+use crate::shared::{Style, clock_text, label, ratio, row, value};
 
 /// 狀態在隔離 KV 中的鍵名。
 pub const STATE_KV_KEY: &str = "timer_stopwatch";
@@ -22,6 +22,12 @@ pub const STATE_KV_KEY: &str = "timer_stopwatch";
 const MAX_LAPS: usize = 99;
 /// 碼錶最長走到 99:59:59，之後停住。
 const MAX_MS: u64 = 360_000_000 - 1;
+
+/// 6×4 至多幾段時，統計放在右欄下方。
+const FEW_LAPS: usize = 5;
+/// 這時分段列共用的高度，以及一列最高多少 (DIP)。
+const LAP_SPACE: f32 = 165.0;
+const LAP_PITCH_MAX: f32 = 48.0;
 
 /// 還沒有分段時的說明。
 const LAP_HINT: &str = "按旗子記下時間";
@@ -221,6 +227,7 @@ impl Stopwatch {
             } else {
                 "已暫停"
             },
+            title_color: SemanticColor::Secondary,
             // 還沒有分段時「這一段」就是全部的時間，不再寫一次
             tag: if self.laps.is_empty() {
                 String::new()
@@ -280,21 +287,17 @@ impl Stopwatch {
             WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => {
                 format!("這一段 {}", self.current_text())
             }
-            // 超過一小時的窄卡片每分鐘才更新一次，不寫會變舊的秒數
-            _ if !self.running || slim_hour => format!("共 {count} 段"),
-            _ => format!("{} · {}", count + 1, self.current_text()),
+            _ if !self.running => format!("共 {count} 段"),
+            // 超過一小時的窄卡片每分鐘才更新一次，不寫會變舊的秒數；這一段超過一小時時標題旁也寫不下
+            _ if slim_hour || self.current_ms() >= 3_600_000 => format!("第 {} 段", count + 1),
+            _ => format!("第 {} 段 {}", count + 1, self.current_text()),
         }
     }
 
     /// 依尺寸排版；碼錶沒有總長，兩種風格都是大數字。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
-        let face = self.face(size);
-        if self.laps.is_empty() && matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
-            // 還沒有分段可列：時間放大，用滿整張卡片
-            return face.render_hero(size);
-        }
-        face.render(size, |c| match size {
+        self.face(size).render(size, |c| match size {
             WidgetSize::Medium4x2 => {
                 let Some(last) = self.laps.len().checked_sub(1) else {
                     return;
@@ -309,29 +312,92 @@ impl Stopwatch {
                 }
             }
             WidgetSize::Tall2x4 => self.lap_rows(c, (0.0, 172.0, 128.0), 3, 22.0, false),
-            WidgetSize::Large4x4 => self.lap_rows(c, (0.0, 119.0, 304.0), 5, 23.0, true),
+            WidgetSize::Large4x4 => {
+                self.lap_rows(c, (0.0, 119.0, 304.0), 4, 23.0, true);
+                self.summary_line(c, (0.0, 241.0, 304.0));
+            }
+            // 段數少時統計放在右欄下方，不留三分之二的空白；分段列平分其餘的高度
             WidgetSize::XLarge6x4 => {
-                self.lap_rows(c, (172.0, 0.0, 308.0), 9, 24.0, true);
-                rule(c, 172.0, 246.0, 308.0);
-                stats(c, (172.0, 258.0, 308.0), &self.summary());
+                let laps = self.laps.len();
+                if (1..=FEW_LAPS).contains(&laps) {
+                    #[allow(clippy::cast_precision_loss)] // 最多 5 段
+                    let pitch = (LAP_SPACE / laps as f32).floor().min(LAP_PITCH_MAX);
+                    self.lap_rows(c, (172.0, 0.0, 308.0), FEW_LAPS, pitch, true);
+                    self.summary_grid(c, (172.0, 193.0, 308.0));
+                } else {
+                    self.lap_rows(c, (172.0, 0.0, 308.0), 10, 28.0, true);
+                    self.summary_rows(c, (0.0, 138.0, 140.0));
+                }
             }
             _ => {}
         })
     }
 
+    /// 段數、平均與最快；有分段時才用。
     fn summary(&self) -> [(String, &'static str); 3] {
         let count = u64::try_from(self.laps.len()).unwrap_or(0);
-        let none = || "—".to_string();
-        let average = self.laps.last().zip((count > 0).then_some(count));
+        let total = self.laps.last().copied().unwrap_or(0);
         let fastest = (0..self.laps.len()).map(|i| self.split_ms(i)).min();
         [
             (count.to_string(), "段數"),
-            (
-                average.map_or_else(none, |(total, n)| tenth_text(total / n)),
-                "平均",
-            ),
-            (fastest.map_or_else(none, tenth_text), "最快"),
+            (tenth_text(total / count.max(1)), "平均"),
+            (tenth_text(fastest.unwrap_or(0)), "最快"),
         ]
+    }
+
+    /// 4×4 分段下面的一行統計；高 18。
+    fn summary_line(&self, c: &mut Canvas, (x, y, width): (f32, f32, f32)) {
+        if self.laps.is_empty() {
+            return;
+        }
+        rule(c, x, y - 6.0, width);
+        let cell = width / 3.0;
+        let mut left = x;
+        for (text, name) in self.summary() {
+            let cells = vec![
+                note(name),
+                value(text, 13.0, 500, SemanticColor::Primary),
+                UiNode::Spacer,
+            ];
+            c.put(Rect::new(left, y, cell, 18.0), row(6.0, cells));
+            left += cell;
+        }
+    }
+
+    /// 6×4 右欄下方的四格統計，兩列兩欄：數值在上、名稱在下；高 108。
+    fn summary_grid(&self, c: &mut Canvas, (x, y, width): (f32, f32, f32)) {
+        rule(c, x, y, width);
+        let slowest = (0..self.laps.len()).map(|i| self.split_ms(i)).max();
+        let slowest = (tenth_text(slowest.unwrap_or(0)), "最慢");
+        let cell = width / 2.0;
+        let cells = self.summary().into_iter().chain([slowest]).enumerate();
+        for (index, (text, name)) in cells {
+            let left = if index % 2 == 0 { x } else { x + cell };
+            let top = y + if index < 2 { 10.0 } else { 62.0 };
+            c.put(
+                Rect::new(left, top, cell, 29.0),
+                value(text, 22.0, 500, SemanticColor::Primary),
+            );
+            c.put(Rect::new(left, top + 29.0, cell, 17.0), note(name));
+        }
+    }
+
+    /// 6×4 左欄時間下面的統計，一列一項；每列高 24。
+    fn summary_rows(&self, c: &mut Canvas, (x, y, width): (f32, f32, f32)) {
+        if self.laps.is_empty() {
+            return;
+        }
+        rule(c, x, y, width);
+        let mut top = y + 10.0;
+        for (text, name) in self.summary() {
+            let cells = vec![
+                note(name),
+                UiNode::Spacer,
+                value(text, 13.0, 500, SemanticColor::Primary),
+            ];
+            c.put(Rect::new(x, top, width, 24.0), row(6.0, cells));
+            top += 24.0;
+        }
     }
 
     /// 最近的 `count` 段，新的在上；只寫編號，最快與最慢用文字標出。
@@ -344,9 +410,35 @@ impl Stopwatch {
         totals: bool,
     ) {
         let laps = self.laps.len();
-        let more = (laps > count || (totals && laps > 0)).then(|| format!("共 {laps} 段"));
-        heading(c, (x, y, width), "分段", more);
+        if totals {
+            // 段數寫在統計列，這裡是兩欄數字的名稱
+            heading(c, (x, y, width - 176.0), "分段", None);
+            if laps > 0 {
+                let right = x + width;
+                c.put_right(Rect::new(right - 156.0, y, 64.0, 17.0), hint("累計"));
+                c.put_right(Rect::new(right - 72.0, y, 72.0, 17.0), hint("單段"));
+            }
+        } else {
+            let more = (laps > count).then(|| format!("共 {laps} 段"));
+            heading(c, (x, y, width), "分段", more);
+        }
         let mut top = y + 21.0;
+        if laps == 0 && totals {
+            // 大卡片還沒有分段：提示放在空白的中央（4×4 到按鍵上緣，6×4 到底）
+            let bottom = if y > 0.0 { 262.0 } else { 304.0 };
+            let middle = f32::midpoint(top, bottom);
+            let icon = value("[flag]", 24.0, 500, SemanticColor::Tertiary);
+            let icon = row(0.0, vec![UiNode::Spacer, icon, UiNode::Spacer]);
+            c.put(Rect::new(x, middle - 28.0, width, 32.0), icon);
+            let text = centered(
+                LAP_HINT,
+                FONT_SECONDARY_MIN_DIP,
+                500,
+                SemanticColor::Secondary,
+            );
+            c.put(Rect::new(x, middle + 10.0, width, 17.0), text);
+            return;
+        }
         if laps == 0 {
             let text = label(
                 LAP_HINT,
@@ -381,8 +473,23 @@ impl Stopwatch {
             }
             let right = x + width;
             if totals {
+                // 與最慢的一段相比的長短
+                let longest = slowest.map_or(0, |i| self.split_ms(i));
+                let color = if tag == "最快" {
+                    SemanticColor::Accent
+                } else {
+                    SemanticColor::Tertiary
+                };
+                let bar = UiNode::RangeBar {
+                    start: ratio(tenths(self.split_ms(index)), tenths(longest)),
+                    end: 0.0,
+                    marker: None,
+                    start_color: color,
+                    end_color: color,
+                };
+                c.put(Rect::new(x + 58.0, top, width - 222.0, pitch), bar);
                 c.put_right(
-                    Rect::new(right - 176.0, top, 84.0, pitch),
+                    Rect::new(right - 156.0, top, 64.0, pitch),
                     value(
                         tenth_text(self.laps[index]),
                         FONT_SECONDARY_MIN_DIP,
@@ -403,6 +510,10 @@ impl Stopwatch {
             top += pitch;
         }
     }
+}
+
+fn tenths(ms: u64) -> u32 {
+    u32::try_from(ms / 100).unwrap_or(u32::MAX)
 }
 
 fn secs(ms: u64) -> u32 {

@@ -1,11 +1,12 @@
-//! 官方整合小工具「電力與裝置」（`com.deskkit.power`）：本機電池與無線週邊的電量。
+//! 官方小工具「裝置電量」（`com.deskkit.power`）：本機電池與無線週邊的電量。
 //!
-//! - `multi-device`：所有裝置的總覽，電量低者優先；
-//! - `single-device`：專注一部裝置（自動追蹤最低電量、本機、指定順位或依名稱關鍵字）。
+//! 內容只有一種，由兩個設定決定樣子：「顯示裝置」（全部、電量最低的或指定的一部）與「顯示風格」
+//! （清單、圓環、同心圓、直條、大數字）。以前分成兩種內容時的設定由宿主在讀取時換成這兩個
+//! （`deskkit_common::host_options::upgrade`）。
 //!
 //! 低電量通知由宿主依這張卡片的設定送出（`low_battery_notify`、`low_battery_warn`），卡片看不到時也有效。
 //!
-//! 兩種模式共用同一份遙測資料、配色門檻與狀態字詞（[`shared`]），模式之間沒有各自的執行狀態。
+//! 各種風格共用同一份遙測資料、配色門檻與狀態字詞（[`shared`]），沒有各自的執行狀態。
 
 // `export_widget!` 產生的 WIT 膠合程式含 `unsafe`，只有編成元件時放行；各模組另外一律 forbid。
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -23,16 +24,19 @@ use deskkit_sdk::{
 };
 
 use history::History;
-use modes::{Mode, multi_device, single_device};
+use modes::Settings;
 use shared::{Card, PowerData};
 
-/// 「電力與裝置」小工具。
+/// 管理中心預覽與離屏稽核的示意電量紀錄：`preview_state = battery_history|<一部裝置的紀錄>`。
+///
+/// 桌面上的設定檔沒有這個鍵；收到之後不再把紀錄寫進 KV。
+const PREVIEW_KEY: &str = "preview_state";
+
+/// 「裝置電量」小工具。
 #[derive(Debug, Default)]
 pub struct PowerWidget {
-    mode: Mode,
     data: PowerData,
-    multi: multi_device::Settings,
-    single: single_device::Settings,
+    settings: Settings,
 }
 
 impl PowerWidget {
@@ -41,28 +45,26 @@ impl PowerWidget {
         for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
             let (key, value) = (key.trim(), value.trim());
             match key {
-                "mode" => self.mode = Mode::parse(value),
                 "low_battery_warn" => {
                     if let Ok(percent) = value.parse::<u8>() {
                         self.data.low_battery_warn = percent.clamp(5, 40);
                     }
                 }
                 refresh::RESULT_KEY => self.data.refresh.apply_result(Some(value)),
+                PREVIEW_KEY => {
+                    if let Some((history::KV_KEY, line)) = value.split_once('|') {
+                        self.data.preview_history(line);
+                    }
+                }
                 DEVICES_WAITING_KEY => self.data.waiting = value.parse().unwrap_or(0),
                 "show_protocol" => self.data.show_protocol = shared::parse_bool(value),
-                _ => {
-                    self.multi.apply(key, value);
-                    self.single.apply(key, value);
-                }
+                _ => self.settings.apply(key, value),
             }
         }
     }
 
     fn card(&self, ctx: &FrameContext) -> Card {
-        match self.mode {
-            Mode::MultiDevice => multi_device::render(&self.data, &self.multi, ctx.size),
-            Mode::SingleDevice => single_device::render(&self.data, &self.single, ctx.size),
-        }
+        modes::render(&self.data, &self.settings, ctx.size)
     }
 }
 

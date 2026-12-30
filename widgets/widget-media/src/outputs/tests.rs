@@ -1,4 +1,4 @@
-use deskkit_sdk::{MaskedTelemetryBatch, ThemeMode, Widget};
+use deskkit_sdk::{MaskedTelemetryBatch, MediaSnapshot, ThemeMode, Widget};
 
 use super::*;
 use crate::modes::{now_playing::NowPlayingMode, volume_mixer::VolumeMixerMode};
@@ -95,7 +95,12 @@ fn the_list_opens_inside_the_card_and_choosing_moves_the_check() {
                 [format!("{SET_DEVICE}{A}"), format!("{SET_DEVICE}{B}")]
             );
             assert_eq!(checked(&*w, size), [format!("{SET_DEVICE}{A}")]);
-            let names: Vec<String> = buttons(&*w, size).into_iter().map(|b| b.3).collect();
+            // 寬的清單每台另有靜音與加減鍵
+            let names: Vec<String> = buttons(&*w, size)
+                .into_iter()
+                .filter(|b| b.0 == CLOSE || b.0.starts_with(SET_DEVICE))
+                .map(|b| b.3)
+                .collect();
             assert_eq!(
                 names,
                 [
@@ -126,6 +131,45 @@ fn the_list_opens_inside_the_card_and_choosing_moves_the_check() {
         // 不在清單裡的代碼不處理
         for bad in ["", "0", "1", "{0.0.0.00000000}", "d9"] {
             assert!(!w.on_action(&format!("{SET_DEVICE}{bad}")), "{bad}");
+        }
+    }
+}
+
+/// 展開後不比收合時少：除了 2×2，每台都有音量條與百分比。
+#[test]
+fn the_open_list_still_shows_every_volume() {
+    for mut w in modes(&two(false)) {
+        assert!(w.on_action(OPEN));
+        for size in SIZES.into_iter().skip(1) {
+            let bars = flat(&*w, size)
+                .iter()
+                .filter(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+                .count();
+            assert_eq!(bars, 2, "{size:?}");
+            assert!(says(&*w, size, "82%") && says(&*w, size, "55%"), "{size:?}");
+        }
+    }
+}
+
+/// 4×4 與 6×4 打開清單後仍有底部的控制鍵：正在播放是播放鍵，音量是快速設定；
+/// 快速設定會害清單多翻一頁時不留。
+#[test]
+fn the_open_list_keeps_the_bottom_keys() {
+    let sizes = [WidgetSize::Large4x4, WidgetSize::XLarge6x4];
+    for (count, expected) in [(2, [true, true]), (9, [false, false])] {
+        let mut both = modes(&many(count));
+        assert!(both.iter_mut().all(|w| w.on_action(OPEN)));
+        let (volume, playing) = (&both[0], &both[1]);
+        for (size, expected) in sizes.into_iter().zip(expected) {
+            let presets = buttons(&**volume, size)
+                .iter()
+                .any(|b| b.0.starts_with("volume_preset:"));
+            assert_eq!(presets, expected, "{count} {size:?}");
+            assert!(
+                buttons(&**playing, size)
+                    .iter()
+                    .any(|b| b.0 == "play_pause")
+            );
         }
     }
 }
@@ -277,6 +321,13 @@ fn the_output_key_shows_the_kind_of_device_in_use() {
         let mut w = NowPlayingMode::default();
         let config = format!("audio_devices_state = a|LG TV|50|1|1{kind};b|B|50|0|0");
         assert!(w.on_init(&config).is_ok());
+        w.on_telemetry(&MaskedTelemetryBatch {
+            media: Some(MediaSnapshot {
+                title: "Midnight City".to_string(),
+                ..MediaSnapshot::default()
+            }),
+            ..MaskedTelemetryBatch::default()
+        });
         for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
             let key = buttons(&w, size).into_iter().find(|b| b.0 == OPEN);
             assert_eq!(

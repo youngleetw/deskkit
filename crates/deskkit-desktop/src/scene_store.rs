@@ -11,10 +11,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::env;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use deskkit_common::atomic_file::{backup_path, write_atomic};
 use serde::{Deserialize, Serialize};
@@ -284,19 +283,6 @@ const fn is_bidi_control(c: char) -> bool {
     )
 }
 
-/// 預設的情境檔路徑（與版面檔同一個資料夾）。
-#[must_use]
-pub fn default_scenes_path() -> PathBuf {
-    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-        if !local_app_data.trim().is_empty() {
-            return PathBuf::from(local_app_data)
-                .join("DeskKit")
-                .join("scenes.json");
-        }
-    }
-    env::temp_dir().join("DeskKit").join("scenes.json")
-}
-
 /// 解析情境檔內容；格式不符或版本較新時回傳 `None`。
 #[must_use]
 pub fn parse_scene_file(raw: &[u8]) -> Option<SceneFile> {
@@ -364,6 +350,9 @@ pub fn save_scenes(path: &Path, file: &SceneFile) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::path::PathBuf;
+
     use super::*;
 
     fn temp_path(tag: &str) -> PathBuf {

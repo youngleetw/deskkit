@@ -9,11 +9,11 @@ use deskkit_sdk::{MaskedTelemetryBatch, PerformanceBatch, SemanticColor, UiNode,
 use crate::history::{History, Presence};
 use crate::ranking::{Ranking, Shape, SortBy};
 use crate::shared::{
-    Blank, Fact, LABEL_SIZE, LARGE_HERO, Levels, bar, caption, card, celsius, chart, clock,
-    display_mhz, empty_card, equal_rows, fact_rows, fixed_column, flex_column, hero, line_meter,
-    note, number, percent, plain_trend, read_bool, read_threshold, right_number, ring,
-    ring_summary, row, section_card, section_column, side_column, split_card, stack, stat_row,
-    summary, text, title, trend_block, whole_pct,
+    Fact, LABEL_SIZE, LARGE_HERO, LIST_GAP, Levels, RING_DIP, bar, caption, card, celsius, chart,
+    clock, display_mhz, empty_card, equal_rows, fact_rows, fact_tiles, fixed_column, flex_column,
+    hero, line_meter, note, number, percent, plain_trend, read_bool, read_threshold, right_number,
+    ring, ring_summary, row, section_card, section_column, side_column, split_card, stack,
+    stat_row, summary, text, title, trend_block, whole_pct,
 };
 use crate::slim::{Look, Slim};
 
@@ -74,7 +74,7 @@ impl Default for Cpu {
             now_ms: 0,
             frequency_mhz: 0,
             temperature: None,
-            history: History::seconds(),
+            history: History::recent(),
             ranking: Ranking::default(),
             cores_drawn: Cell::new(true),
             clocks_drawn: Cell::new(true),
@@ -251,13 +251,7 @@ impl Cpu {
         self.cores_drawn.set(false);
         self.clocks_drawn.set(false);
         let Some(pct) = self.total_pct() else {
-            let names = &["時脈", "溫度", "最忙"];
-            let blank = if self.style == Style::Ring {
-                Blank::Ring(names)
-            } else {
-                Blank::Chart(names)
-            };
-            return empty_card(size, HEADING, waiting, blank);
+            return empty_card(size, HEADING, "cpu", waiting);
         };
         // 讀不到逐核心資料時，逐核心風格改以走勢呈現，不留空白清單
         let style = if self.style == Style::Cores && self.cores.is_empty() {
@@ -328,7 +322,7 @@ impl Cpu {
     }
 
     /// 逐核心清單排成 `columns` 欄，由上至下、再由左至右，每列附編號。
-    fn core_lines(&self, columns: usize, shows_clock: bool) -> UiNode {
+    fn core_lines(&self, columns: usize, shows_clock: bool, gap: f32) -> UiNode {
         self.cores_drawn.set(true);
         self.clocks_drawn.set(shows_clock);
         let columns = columns.max(1);
@@ -367,7 +361,7 @@ impl Cpu {
                     .enumerate()
                     .map(|(at, pct)| line(first + at, *pct))
                     .collect();
-                flex_column(1.0, lines)
+                flex_column(gap, lines)
             })
             .collect();
         while out.len() < columns {
@@ -412,6 +406,15 @@ impl Cpu {
 
     fn top(&self, count: usize, shape: Shape) -> Option<UiNode> {
         self.ranking.block(SortBy::Cpu, TOP_HEADING, count, shape)
+    }
+
+    /// 同 [`Self::top`] 的名稱與數值，另外指定列距；不知道用量時不出現。
+    fn spaced_top(&self, count: usize, gap: f32) -> Option<UiNode> {
+        // 仍記下需要這份排行：讀到用量時才會重繪
+        let block = self
+            .ranking
+            .spaced_block(SortBy::Cpu, TOP_HEADING, count, Shape::Names, gap);
+        block.filter(|_| self.ranking.knows_cpu())
     }
 
     fn render_slim(&self, size: WidgetSize, style: Style, pct: f32) -> UiNode {
@@ -545,7 +548,6 @@ impl Cpu {
                         10.0,
                         vec![
                             title(HEADING),
-                            note(self.detail().unwrap_or_default()),
                             UiNode::Spacer,
                             number(percent(pct), 20.0, 600, self.levels().text_color(pct)),
                         ],
@@ -553,7 +555,12 @@ impl Cpu {
                     UiNode::Spacer,
                 ];
                 children.extend(self.core_grid(4, MAX_GRID_COLUMNS));
-                card(6.0, children)
+                children.push(UiNode::Spacer);
+                let mut foot: Vec<UiNode> = self.detail().map(note).into_iter().collect();
+                foot.push(UiNode::Spacer);
+                foot.extend(self.busiest_text().map(|t| note(format!("最忙 {t}"))));
+                children.push(row(10.0, foot));
+                card(2.0, children)
             }
         }
     }
@@ -594,8 +601,22 @@ impl Cpu {
             0..=12 => 2,
             _ => 3,
         };
-        blocks.extend(self.top(places, Shape::Names));
+        match self.top(places, Shape::Names) {
+            Some(top) => blocks.push(top),
+            None if style != Style::Trend => blocks.push(self.without_ranking(style, pct)),
+            None => {}
+        }
         section_card(blocks)
+    }
+
+    /// 2×4 讀不到程式排行時，那塊高度改放的內容：圓環風格為走勢，逐核心風格為三項統計。
+    fn without_ranking(&self, style: Style, pct: f32) -> UiNode {
+        if style == Style::Ring {
+            return plain_trend("", &self.history, self.levels().color(pct));
+        }
+        let mut facts = self.facts();
+        facts.retain(|(label, _)| matches!(*label, "平均" | "峰值" | "最忙"));
+        stack(2.0, fact_rows(facts))
     }
 
     fn tall_cores(&self, pct: f32) -> UiNode {
@@ -611,7 +632,7 @@ impl Cpu {
             children.extend(self.detail().map(note));
         }
         if self.cores.len() <= 12 {
-            children.push(self.core_lines(1, false));
+            children.push(self.core_lines(1, false, 1.0));
         } else {
             children.push(stack(0.0, self.core_grid(12, 3)));
         }
@@ -643,20 +664,23 @@ impl Cpu {
                     vec![title(HEADING), ring_summary(self.ring(pct), facts)],
                 )];
                 blocks.extend(self.core_section());
-                blocks.extend(self.top(4, Shape::Bars(96.0)));
+                blocks.push(
+                    self.top(4, Shape::Bars(96.0))
+                        .unwrap_or_else(|| self.trend(pct, 3)),
+                );
                 blocks
             }
             Style::Cores => {
                 let columns = self.cores.len().div_ceil(CORE_LINES);
-                let mut bottom = vec![flex_column(0.0, vec![self.narrow_trend(pct)])];
-                bottom.extend(
-                    self.top(self.places_below(columns), Shape::Names)
-                        .map(|b| b.with_flex_share(1.0)),
-                );
-                vec![
-                    stack(8.0, vec![self.core_header(pct), self.all_cores(columns, 2)]),
-                    row(16.0, bottom),
-                ]
+                let cores = stack(8.0, vec![self.core_header(pct), self.all_cores(columns, 2)]);
+                if let Some(top) = self.top(self.places_below(columns), Shape::Names) {
+                    let trend = flex_column(0.0, vec![self.narrow_trend(pct)]);
+                    vec![cores, row(16.0, vec![trend, top.with_flex_share(1.0)])]
+                } else {
+                    // 讀不到程式排行：走勢改為全寬，下方補上統計
+                    facts.retain(|(label, _)| !matches!(*label, "時脈" | "溫度"));
+                    vec![cores, self.trend(pct, 3), fact_tiles(facts, 3)]
+                }
             }
         };
         section_card(blocks)
@@ -693,7 +717,7 @@ impl Cpu {
     fn all_cores(&self, columns: usize, max_columns: usize) -> UiNode {
         if columns <= max_columns {
             // 欄數至少兩欄，四核心也不會只剩左半邊一條長清單
-            self.core_lines(columns.max(2), max_columns > 2 && columns <= 2)
+            self.core_lines(columns.max(2), max_columns > 2 && columns <= 2, 1.0)
         } else {
             stack(0.0, self.core_grid(CORE_LINES, MAX_GRID_COLUMNS))
         }
@@ -723,32 +747,68 @@ impl Cpu {
         )
     }
 
-    /// 6×4 圓環：左欄為整體負載與細節；右側是每一個核心與排行並列，下方為走勢。
+    /// 6×4 圓環：左欄為整體負載與細節，右側是每一個核心與排行並列。
+    /// 走勢放在高度較多的一欄：核心清單很長時在左欄，否則在清單下方。
     fn wide_ring(&self, pct: f32) -> UiNode {
-        let left = side_column(
-            stack(6.0, vec![title(HEADING), self.ring(pct)]),
-            self.facts(),
-            None,
-        );
+        let count = self.cores.len();
+        let per_column = if count > 12 { count.div_ceil(2) } else { count };
+        let crowded = per_column > CORE_LINES;
+        let gap = if crowded { 7.0 } else { 1.0 };
         let mut lists = Vec::with_capacity(2);
-        if !self.cores.is_empty() {
-            let count = self.cores.len();
+        if count > 0 {
             let (cores, group) = match count {
-                0..=12 => (self.core_lines(1, false), 1),
-                13..=24 => (self.core_lines(2, false), 1),
-                _ => (stack(0.0, self.core_grid(12, 6)), self.grid_group(72)),
+                0..=12 => (self.core_lines(1, false, gap), 1),
+                13..=24 => (self.core_lines(2, false, gap), 1),
+                _ => (stack(gap, self.core_grid(12, 6)), self.grid_group(72)),
             };
             lists.push(stack(2.0, vec![section_label(count, group), cores]).with_flex_share(1.3));
         }
-        lists.extend(
-            self.top(8, Shape::Names)
-                .map(|top| top.with_flex_share(1.0)),
-        );
+        let mut facts = self.facts();
+        let left = if crowded {
+            let system = |label: &str| matches!(label, "處理序" | "執行緒");
+            let totals: Vec<Fact> = facts.iter().filter(|f| system(f.0)).cloned().collect();
+            // 核心數寫在清單標題，峰值寫在走勢上方，兩項總數移到排行下方
+            facts.retain(|(label, _)| !system(label) && !matches!(*label, "邏輯核心" | "峰值"));
+            if let Some(top) = self.spaced_top(8, gap) {
+                let mut blocks = vec![top];
+                if !totals.is_empty() {
+                    blocks.push(stack(LIST_GAP, fact_rows(totals)));
+                }
+                lists.push(section_column(blocks).with_flex_share(1.0));
+            }
+            section_column(vec![
+                stack(
+                    6.0,
+                    vec![
+                        title(HEADING),
+                        row(
+                            0.0,
+                            vec![
+                                UiNode::Spacer,
+                                fixed_column(RING_DIP, 0.0, vec![self.ring(pct)]),
+                                UiNode::Spacer,
+                            ],
+                        ),
+                    ],
+                ),
+                stack(LIST_GAP, fact_rows(facts)),
+                self.narrow_trend(pct),
+            ])
+        } else {
+            lists.extend(
+                self.top(8, Shape::Names)
+                    .map(|top| top.with_flex_share(1.0)),
+            );
+            let focus = stack(6.0, vec![title(HEADING), self.ring(pct)]);
+            side_column(focus, facts, None)
+        };
         let mut right = Vec::with_capacity(2);
         if !lists.is_empty() {
             right.push(row(18.0, lists));
         }
-        right.push(self.trend(pct, 2));
+        if !crowded {
+            right.push(self.trend(pct, 2));
+        }
         split_card(
             16.0,
             vec![
