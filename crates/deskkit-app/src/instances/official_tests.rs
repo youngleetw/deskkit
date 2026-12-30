@@ -247,7 +247,7 @@ fn a_disabled_widget_comes_back_only_for_its_own_mode_in_either_order() {
             }
         }
     }
-    assert_eq!(checked, 2 * (5 * 4 + 3 * 2 + 2 + 4 * 3 + 3 * 2 + 2));
+    assert_eq!(checked, 2 * (5 * 4 + 3 * 2 + 4 * 3 + 3 * 2 + 2));
 }
 
 /// 沒有保留的同一種小工具：停用的正在播放仍留著，新的音量拿到自己的序號，正在播放之後照樣找得回來。
@@ -280,10 +280,9 @@ fn another_mode_gets_its_own_key_and_a_blank_primary_is_used_first() {
     // 從未用過：直接用第一個實例，並寫入模式
     let power = id("power");
     assert_eq!(
-        world.add(&mut layout, &power, "single-device"),
+        world.add(&mut layout, &power, "multi-device"),
         Some(power.clone())
     );
-    assert_eq!(world.mode(&power).as_deref(), Some("single-device"));
     assert_eq!(
         world.mode("com.deskkit.media").as_deref(),
         Some("now-playing")

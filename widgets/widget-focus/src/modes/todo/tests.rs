@@ -93,7 +93,7 @@ fn cloud_caption_shows_message_or_connected_accounts() {
     assert!(
         texts(&render_large(&w2))
             .iter()
-            .any(|(t, _)| t == "雲端同步：2 個帳號")
+            .any(|(t, _)| t == "2 個帳號")
     );
     // 無任何雲端狀態：不顯示狀態列
     let mut w3 = TodoMode::default();
@@ -101,7 +101,7 @@ fn cloud_caption_shows_message_or_connected_accounts() {
     assert!(
         !texts(&render_large(&w3))
             .iter()
-            .any(|(t, _)| t.starts_with("雲端同步"))
+            .any(|(t, _)| t.contains("帳號") || t.contains("同步"))
     );
 }
 
@@ -132,7 +132,7 @@ fn account_message_rendered_until_ttl_expires() {
     w.last_timestamp_ms = 1_200_000;
     let shown = texts(&render(&w));
     assert!(!shown.iter().any(|(t, _)| t == "iCloud 憑證保存失敗"));
-    assert!(shown.iter().any(|(t, _)| t == "雲端同步：2 個帳號"));
+    assert!(shown.iter().any(|(t, _)| t == "2 個帳號"));
     // 下一次沒有附訊息的狀態推送：舊訊息失效
     let mut w2 = TodoMode::default();
     assert!(
@@ -162,7 +162,7 @@ fn todo_host_actions_forward_to_host() {
 
 #[test]
 fn empty_list_says_so_at_every_size() {
-    // 從沒存過的新清單是空的：標題、「+」與一行「沒有待辦事項」（1×2 與 2×1 沒有標題，寫短句）
+    // 從沒存過的新清單是空的：標題、「+」與一行「還沒有待辦」（1×2 與 2×1 沒有標題，寫短句）
     let mut empty = TodoMode::default();
     assert!(empty.on_init("mode=todo").is_ok());
     assert!(empty.is_empty());
@@ -183,7 +183,7 @@ fn empty_list_says_so_at_every_size() {
             "沒有待辦"
         } else {
             assert_eq!(all[0].0, TITLE);
-            "沒有待辦事項"
+            "還沒有待辦"
         };
         let said = all.iter().filter(|(t, _)| t == line).count();
         assert_eq!(said, 1, "{size:?}");
@@ -267,7 +267,7 @@ fn empty_state_illustration_only_when_nothing_is_listed() {
         assert!(all.iter().any(|(t, _)| t == "全部完成"), "{size:?}");
         assert!(!all.iter().any(|(t, _)| t == "寄信"), "{size:?}");
     }
-    // 清單為空：灰色圖示與「沒有待辦事項」，不是完成插圖
+    // 清單為空：灰色圖示與「還沒有待辦」，不是完成插圖
     let mut empty = TodoMode::default();
     assert!(empty.on_config_changed("").is_ok());
     let flat = empty
@@ -282,7 +282,7 @@ fn empty_state_illustration_only_when_nothing_is_listed() {
             .iter()
             .any(|n| matches!(&n.kind, FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("icon:check:")))
     );
-    assert!(texts(&flat).iter().any(|(t, _)| t == "沒有待辦事項"));
+    assert!(texts(&flat).iter().any(|(t, _)| t == "還沒有待辦"));
 }
 
 fn texts(flat: &[FlatUiNode]) -> Vec<(String, SemanticColor)> {
@@ -359,7 +359,7 @@ const STYLES: [NotesStyle; 3] = [
     NotesStyle::FocusTop,
 ];
 
-/// 沒列出來的項目一定計入「還有 N 項」，不論有沒有紀錄、是哪種樣式。
+/// 沒列出來的項目一定計入「還有 N 項」（高兩格為標題的待完成數），不論有沒有紀錄、是哪種樣式。
 #[test]
 fn every_item_is_listed_or_counted() {
     for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
@@ -382,6 +382,21 @@ fn every_item_is_listed_or_counted() {
                             if !short && pending > 0 {
                                 assert_eq!(shown + hidden_count(&all), pending, "{at}");
                             }
+                        } else if short {
+                            let rows = if size == WidgetSize::Medium4x2
+                                && style == NotesStyle::CompactGrid
+                            {
+                                6
+                            } else {
+                                3
+                            };
+                            assert_eq!(shown, (pending + done).min(rows), "{at}");
+                            let title = match (pending, done) {
+                                (0, 0) => TITLE.to_string(),
+                                (0, _) => "全部完成".to_string(),
+                                _ => format!("{pending} 項待辦"),
+                            };
+                            assert_eq!(all[0].0, title, "{at}");
                         } else {
                             assert_eq!(shown + hidden_count(&all), pending + done, "{at}");
                         }
@@ -451,6 +466,31 @@ fn week_section_appears_only_with_real_records() {
     assert!(!has_week(&w, WidgetSize::Large4x4));
 }
 
+/// 清單 6×4：待辦很少、已完成較多時兩欄各半，已完成的長標題一項一行。
+#[test]
+fn few_open_items_share_the_wide_card_with_finished_ones() {
+    let widths = |pending, done| {
+        let mut w = styled(NotesStyle::Checklist, pending, done);
+        for item in &mut w.items {
+            item.text = "整理下半年度跨部門合作專案的會議紀錄並寄給所有與會者確認".to_string();
+        }
+        let ctx = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
+        let flat = w.on_render_flat(&ctx);
+        let finished = texts(&flat)
+            .into_iter()
+            .filter(|(text, color)| *color == SemanticColor::Secondary && text.contains("年度"))
+            .count();
+        let half = flat
+            .iter()
+            .filter(|n| n.style.width_dip.is_some_and(|w| (w - 223.5).abs() < 0.1))
+            .count();
+        (half, finished)
+    };
+    assert_eq!(widths(1, 4), (2, 4));
+    assert_eq!(widths(3, 3).0, 0);
+    assert_eq!(widths(4, 9).0, 0);
+}
+
 /// 只連結一個帳號時標題列已寫出來源，每一列不再重複；來自不同帳號時才標。
 #[test]
 fn accounts_are_named_on_rows_only_when_they_differ() {
@@ -466,7 +506,9 @@ fn accounts_are_named_on_rows_only_when_they_differ() {
         w.items.reverse();
         let ctx = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
         let all = texts(&w.on_render_flat(&ctx));
-        let count = |name: &str| all.iter().filter(|(t, _)| t == name).count();
+        // 右欄的「待辦來源」是次要色，每一列的標示是第三級
+        let tag = |name: &str| (name.to_string(), SemanticColor::Tertiary);
+        let count = |name: &str| all.iter().filter(|t| **t == tag(name)).count();
         (count("Google"), count("Microsoft"))
     };
     assert_eq!(tags("g"), (0, 0));
@@ -550,14 +592,13 @@ fn styles_differ_at_every_size_where_they_are_offered() {
             if pending > 5 {
                 assert_eq!(list_columns(&grid, pending), two, "{at}");
             }
-            // 只有「焦點」把待完成的數量放在卡面上，而且不列已完成的項目
+            // 只有「焦點」有大數字（高兩格）或已完成的圓環，而且不列已完成的項目
             let has_count = |node: &UiNode| {
                 let flat = node.to_flat_nodes();
                 texts(&flat).iter().any(|(t, _)| *t == pending.to_string())
-                    || flat.iter().any(|n| {
-                        matches!(&n.kind, FlatNodeKind::RingGauge { value_text, .. }
-                            if *value_text == pending.to_string())
-                    })
+                    || flat
+                        .iter()
+                        .any(|n| matches!(&n.kind, FlatNodeKind::RingGauge { .. }))
             };
             assert!(
                 has_count(&focus) && !has_count(&list) && !has_count(&grid),
@@ -570,16 +611,15 @@ fn styles_differ_at_every_size_where_they_are_offered() {
     }
 }
 
-/// 雙欄左右平均，放不下的項目仍計入「還有 N 項」。
+/// 雙欄左右平均，放不下的項目仍計入標題的數量。
 #[test]
 fn two_columns_are_balanced_and_count_the_rest() {
     let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
-    for (count, shown, more) in [(3, 3, None), (6, 6, None), (9, 5, Some("還有 4 項"))] {
+    for (count, shown) in [(3, 3), (6, 6), (9, 6)] {
         let w = styled(NotesStyle::CompactGrid, count, 0);
         assert_eq!(toggles(&w, WidgetSize::Medium4x2), shown);
         let all = texts(&w.on_render_flat(&ctx));
-        let rest = all.iter().find(|(t, _)| t.starts_with("還有"));
-        assert_eq!(rest.map(|(t, _)| t.as_str()), more);
+        assert_eq!(all[0].0, format!("{count} 項待辦"));
     }
 }
 
@@ -635,7 +675,49 @@ fn small_sizes_only_give_up_a_row_for_messages() {
         w.on_config_changed("todo_state=v1;st=err;msg=同步失敗")
             .is_ok()
     );
-    assert_eq!(toggles(&w, WidgetSize::Small2x2), 1);
+    assert_eq!(toggles(&w, WidgetSize::Small2x2), 2);
+}
+
+/// 圓環的弧與中央的數字說同一件事（已完成），旁邊寫明「已完成」與還有幾項。
+#[test]
+fn the_ring_and_its_number_both_say_what_is_done() {
+    for size in SIZES
+        .into_iter()
+        .filter(|size| !matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2))
+    {
+        for (pending, done, small, large) in [
+            (2, 1, "1/3", "1/3"),
+            (15, 5, "5/20", "5/20"),
+            (90, 30, "25%", "30/120"),
+        ] {
+            let w = styled(NotesStyle::FocusTop, pending, done);
+            let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
+            let rings: Vec<_> = flat
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::RingGauge {
+                        ratio, value_text, ..
+                    } => Some((*ratio, value_text.as_str())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rings.len(), 1, "{size:?} {rings:?}");
+            let (ratio, text) = rings[0];
+            assert_eq!(text, if size.is_slim() { small } else { large }, "{size:?}");
+            #[allow(clippy::cast_precision_loss)]
+            let expected = done as f32 / (pending + done) as f32;
+            assert!((ratio - expected).abs() < 1e-6, "{size:?}");
+            let all = texts(&flat);
+            assert!(all.iter().any(|(t, _)| t == "已完成"), "{size:?} {all:?}");
+            // 小尺寸只放得下圓環與下一項
+            let left = format!("{pending} 項待辦");
+            assert_eq!(
+                all.iter().any(|(t, _)| *t == left),
+                !size.is_slim(),
+                "{size:?}"
+            );
+        }
+    }
 }
 
 /// 1×2 與 2×1：待完成的數量加上一個可勾選的下一項，勾掉後換下一個，全部完成時可以新增。
@@ -650,15 +732,19 @@ fn slim_sizes_tick_the_next_item_until_everything_is_done() {
         ] {
             let mut w = styled(style, 2, 1);
             let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
-            for (next, left) in [("項目 1", "2"), ("項目 2", "1")] {
+            for (next, left, ring) in [
+                ("項目 1", ["2", "2 項待辦"], "1/3"),
+                ("項目 2", ["1", "1 項待辦"], "2/3"),
+            ] {
                 let flat = w.on_render_flat(&ctx);
-                let mut shown: Vec<String> = texts(&flat).into_iter().map(|(t, _)| t).collect();
-                shown.extend(flat.iter().filter_map(|n| match &n.kind {
-                    FlatNodeKind::RingGauge { value_text, .. } => Some(value_text.clone()),
-                    _ => None,
-                }));
+                let shown: Vec<String> = texts(&flat).into_iter().map(|(t, _)| t).collect();
                 assert!(shown.iter().any(|t| t == next), "{size:?} {shown:?}");
-                assert!(shown.iter().any(|t| t == left), "{size:?} {shown:?}");
+                let counted = shown.iter().any(|t| left.contains(&t.as_str()));
+                let ringed = flat.iter().any(|n| {
+                    matches!(&n.kind, FlatNodeKind::RingGauge { value_text, .. } if value_text == ring)
+                });
+                let focus = style == NotesStyle::FocusTop;
+                assert!(if focus { ringed } else { counted }, "{size:?} {shown:?}");
                 let mut keys = actions(&flat);
                 // 點文字是改內容，勾選圈才是完成
                 keys.retain(|key| !key.starts_with("rename:"));
@@ -696,7 +782,7 @@ fn slim_sizes_show_cloud_trouble() {
     }
 }
 
-/// 高四格的卡片：完成進度（進度條或圓環）只畫一次。
+/// 高四格的卡片：完成進度（進度條或圓環）只畫一次，數字一定寫出來；2×4 的清單只有數字。
 #[test]
 fn progress_is_drawn_once() {
     for size in [
@@ -708,8 +794,14 @@ fn progress_is_drawn_once() {
             for (pending, done) in [(2, 1), (9, 3)] {
                 let w = styled(style, pending, done);
                 let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
-                let gauges = w
-                    .on_render_flat(&ctx)
+                let nodes = w.on_render_flat(&ctx);
+                let count = format!("{done}/{}", pending + done);
+                let said = nodes.iter().any(|n| {
+                    matches!(&n.kind, FlatNodeKind::Text { content, .. }
+                        | FlatNodeKind::RingGauge { value_text: content, .. } if *content == count)
+                });
+                assert!(said, "{size:?} {style:?} {count}");
+                let gauges = nodes
                     .iter()
                     .filter(|n| {
                         matches!(
@@ -718,7 +810,12 @@ fn progress_is_drawn_once() {
                         )
                     })
                     .count();
-                assert_eq!(gauges, 1, "{size:?} {style:?} {pending}+{done}");
+                let bare = size == WidgetSize::Tall2x4 && style != NotesStyle::FocusTop;
+                assert_eq!(
+                    gauges,
+                    usize::from(!bare),
+                    "{size:?} {style:?} {pending}+{done}"
+                );
             }
         }
     }
@@ -729,8 +826,8 @@ fn progress_is_drawn_once() {
 fn narrow_column_counts_the_accounts() {
     let ctx = FrameContext::for_size(WidgetSize::Tall2x4, ThemeMode::Dark, 1.0);
     for (wire, said) in [
-        ("g=connected", "雲端同步：Google"),
-        ("g=connected;a=connected", "雲端同步：2 個帳號"),
+        ("g=connected", "Google"),
+        ("g=connected;a=connected", "2 個帳號"),
     ] {
         let mut w = with_items(2);
         assert!(
@@ -958,14 +1055,13 @@ fn overdue_items_come_first_and_are_marked() {
             "{size:?} {shown:?}"
         );
         // 完成的項目不再標示逾期
-        assert_eq!(
-            shown.iter().filter(|(t, _)| t.starts_with("逾期")).count(),
-            1
-        );
+        assert_eq!(shown.iter().filter(|(t, _)| *t == label).count(), 1);
     }
     for size in [WidgetSize::Narrow1x2, WidgetSize::Short2x1] {
         assert!(
-            lines(&w, size).iter().any(|(t, _)| t.ends_with("逾期")),
+            lines(&w, size)
+                .iter()
+                .any(|(t, _)| t == "逾期" || t == "逾 3 天"),
             "{size:?}"
         );
     }
@@ -1584,6 +1680,6 @@ fn saving_an_item_does_not_move_the_other_rows() {
     assert!(
         lines(&w, WidgetSize::Large4x4)
             .iter()
-            .any(|(t, _)| t == "雲端同步：3 個帳號")
+            .any(|(t, _)| t == "3 個帳號")
     );
 }

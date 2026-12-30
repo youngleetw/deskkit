@@ -3,12 +3,14 @@
 //! 直欄中的列只取內容高度（見 `fit_rows_to_content`），剩餘高度由走勢圖與 `Spacer` 使用。
 
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_PADDING_SLIM_DIP, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP,
-    FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
+    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, DataWait, FONT_BODY_MIN_DIP,
+    FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, NO_DATA_TEXT, SemanticColor, UiNode, WidgetSize,
+    empty_state,
 };
 
 use crate::shared::{
     Flow, FlowHistory, Rate, arrow, colored, column, detail_row, flow_hero, note, row, secondary,
+    title,
 };
 
 /// 大卡片主要速率的字級 (DIP)：與 2×2 相同，不隨卡片放大。
@@ -62,9 +64,12 @@ pub fn heading(title: impl Into<String>, trailing: Option<String>) -> UiNode {
     row(CARD_GAP_COMPACT_DIP, children)
 }
 
-/// 有標題的走勢圖，佔用同一直欄剩下的高度。
+/// 有說明列的走勢圖，佔用同一直欄剩下的高度；說明是最淡的一層，不與數字搶眼。
 pub fn chart_block(title: impl Into<String>, trailing: Option<String>, chart: UiNode) -> UiNode {
-    column(3.0, vec![heading(title, trailing), chart]).with_flex_share(1.0)
+    let caption = |content| text(content, FONT_CAPTION_MIN_DIP, 500, SemanticColor::Tertiary);
+    let mut line = vec![caption(title.into()), UiNode::Spacer];
+    line.extend(trailing.map(caption));
+    column(3.0, vec![row(CARD_GAP_COMPACT_DIP, line), chart]).with_flex_share(1.0)
 }
 
 /// 固定直徑的圓環，水平置中。
@@ -96,7 +101,7 @@ pub fn long_chart(history: &FlowHistory, rate: impl Fn(u64) -> Rate) -> Option<U
     history.session.long_chart().map(|(chart, top)| {
         chart_block(
             "過去 15 分鐘",
-            Some(format!("最高 {}", rate(top).text())),
+            Some(format!("峰值 {}", rate(top).text())),
             chart,
         )
     })
@@ -320,6 +325,52 @@ pub fn inline_cells(facts: impl IntoIterator<Item = (&'static str, String)>) -> 
     )
 }
 
+/// 整張卡片沒有資料可顯示的原因。
+#[derive(Debug, Clone, Copy)]
+pub struct Blank {
+    /// 卡片標題；1×2 與 2×1 用 `short`
+    pub heading: &'static str,
+    pub short: &'static str,
+    /// 主程式的圖示名稱
+    pub symbol: &'static str,
+}
+
+impl Blank {
+    /// 等待第一筆資料；等太久時改說拿不到。
+    pub fn waiting(self, size: WidgetSize, wait: &DataWait) -> UiNode {
+        if wait.label() != NO_DATA_TEXT {
+            return self.card(size, wait.label(), None, SemanticColor::Tertiary);
+        }
+        if size.is_slim() {
+            return self.card(size, "無法取得", None, SemanticColor::Tertiary);
+        }
+        let message = format!("無法取得{}", self.heading);
+        let detail = Some("稍後會自動重試");
+        self.card(size, &message, detail, SemanticColor::Tertiary)
+    }
+
+    /// 標題列以下置中說明原因；`color` 只用在 1×2 與 2×1。
+    pub fn card(
+        self,
+        size: WidgetSize,
+        message: &str,
+        detail: Option<&str>,
+        color: SemanticColor,
+    ) -> UiNode {
+        if size.is_slim() {
+            return slim_notice(size, self.short, message, color);
+        }
+        UiNode::VStack {
+            gap: 0.0,
+            padding: CARD_PADDING_DIP,
+            children: vec![
+                title(self.heading),
+                empty_state(size, self.symbol, message, detail, None),
+            ],
+        }
+    }
+}
+
 /// 1×2 與 2×1 沒有資料時的說明：上為卡片名稱，下為狀態。1×2 一行放得下四個字。
 pub fn slim_notice(size: WidgetSize, name: &str, message: &str, color: SemanticColor) -> UiNode {
     let mut children = vec![
@@ -392,20 +443,22 @@ pub fn slim_flows(size: WidgetSize, flows: &[(Flow, Rate); 2], chart: Option<UiN
         return slim_card(children);
     }
     let named = chart.is_none();
+    // 數字與單位各有固定的欄寬：兩列的數字右緣、單位左緣都對齊
+    let (size, number_width, unit_width) = if named {
+        (18.0, 42.0, 34.0)
+    } else {
+        (15.0, 34.0, 32.0)
+    };
     let line = |(flow, rate): &(Flow, Rate)| {
         let mut nodes = vec![arrow(*flow, rate)];
         if named {
             nodes.push(secondary(flow.label));
         }
         nodes.push(UiNode::Spacer);
-        nodes.push(text(
-            rate.number.clone(),
-            if named { 18.0 } else { 15.0 },
-            600,
-            SemanticColor::Primary,
-        ));
-        nodes.push(secondary(rate.unit).with_width(if named { 34.0 } else { 32.0 }));
-        row(4.0, nodes)
+        let number = text(rate.number.clone(), size, 600, SemanticColor::Primary);
+        nodes.push(right(number).with_width(number_width));
+        nodes.push(secondary(rate.unit).with_width(unit_width));
+        row(if named { 4.0 } else { 2.0 }, nodes)
     };
     let mut lines = vec![UiNode::Spacer, line(&flows[0])];
     lines.push(pad(if named { 2.0 } else { 6.0 }));

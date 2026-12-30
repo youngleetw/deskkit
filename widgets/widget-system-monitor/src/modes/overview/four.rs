@@ -1,4 +1,4 @@
-//! 四環：處理器、記憶體、顯示卡與磁碟同樣大小、同一個顏色，負載過高的那一環才變色。
+//! 四環：處理器、記憶體、顯示卡與磁碟同樣大小、同一個顏色，負載偏高的那一環才變色（門檻與其他風格相同）。
 //!
 //! 沒有顯示卡或讀不到磁碟時少一環，不補空的圓環。
 
@@ -8,9 +8,8 @@ use super::{ChartStyle, Metric, Overview, Reading};
 use crate::history::visible_slots;
 use crate::ranking::{Shape, SortBy};
 use crate::shared::{
-    LABEL_SIZE, TITLE_SIZE, bar, caption, card, centered, chart, fixed_column, flex_column,
-    format_bytes, format_pair, note, number, percent, plain_trend, ring, row, section_card,
-    section_column, slim_card, split_card, spread, stack, text, title,
+    LABEL_SIZE, card, centered, fixed_column, flex_column, format_bytes, format_pair, note,
+    percent, plain_trend, ring, row, section_card, slim_card, spread, stack, title,
 };
 
 /// 磁碟這一項的名稱。
@@ -47,24 +46,20 @@ impl Overview {
         })
     }
 
-    /// 只有超過提醒門檻的圓環變色。
-    fn four_color(&self, m: &Metric) -> SemanticColor {
-        if m.pct >= self.high_load_threshold {
-            SemanticColor::Warning
-        } else {
-            SemanticColor::Accent
-        }
-    }
-
     fn four_ring(&self, m: &Metric, value: String, diameter: f32, font: f32, line: f32) -> UiNode {
-        ring("", m.pct, value, self.four_color(m))
+        ring("", m.pct, value, self.levels().color(m.pct))
             .with_value_font_size(font)
             .with_stroke_width(line)
             .with_width(diameter)
     }
 
-    /// 圓環置中，名稱在下面；`detail` 為名稱底下的一行補充。
-    fn four_cell(&self, m: &Metric, diameter: f32, font: f32, line: f32, detail: bool) -> UiNode {
+    /// 圓環置中，名稱在下面；`words` 為名稱底下的一行補充。
+    fn four_cell(
+        &self,
+        m: &Metric,
+        (diameter, font, line): (f32, f32, f32),
+        words: Option<&str>,
+    ) -> UiNode {
         let ring = self.four_ring(m, percent(m.pct), diameter, font, line);
         let mut lines = vec![
             row(0.0, vec![UiNode::Spacer, ring, UiNode::Spacer]),
@@ -73,7 +68,9 @@ impl Overview {
                 centered(m.name, LABEL_SIZE, 600, SemanticColor::Secondary),
             ),
         ];
-        if let Some(words) = m.short.first().filter(|_| detail) {
+        if let Some(words) = words {
+            // 讀不到明細時保留那一行：各環的大小與基線才一致
+            let words = if words.is_empty() { " " } else { words };
             lines.push(even_line(
                 FONT_CAPTION_MIN_DIP,
                 centered(words, FONT_CAPTION_MIN_DIP, 400, SemanticColor::Secondary),
@@ -84,17 +81,25 @@ impl Overview {
 
     /// 兩欄兩列的圓環。
     fn four_grid(&self, metrics: &[Metric], cell: (f32, f32, f32), detail: bool) -> Vec<UiNode> {
-        let (diameter, font, line) = cell;
         metrics
             .chunks(2)
             .map(|pair| {
                 let cells = pair
                     .iter()
-                    .map(|m| self.four_cell(m, diameter, font, line, detail))
+                    .map(|m| self.four_cell(m, cell, detail.then(|| m.brief())))
                     .collect();
                 row(8.0, cells)
             })
             .collect()
+    }
+
+    /// 4×2：圓環並排，名稱與一行明細在下面。
+    pub(super) fn medium_rings(&self, metrics: &[Metric], diameter: f32) -> UiNode {
+        let cells = metrics
+            .iter()
+            .map(|m| self.four_cell(m, (diameter, 17.0, 6.0), Some(m.brief())))
+            .collect();
+        card(0.0, vec![UiNode::Spacer, row(8.0, cells), UiNode::Spacer])
     }
 
     pub(super) fn render_four(&self, size: WidgetSize, metrics: &[Metric]) -> UiNode {
@@ -104,7 +109,7 @@ impl Overview {
                 let cells = metrics
                     .iter()
                     .take(2)
-                    .map(|m| self.four_cell(m, 46.0, LABEL_SIZE, 4.0, false))
+                    .map(|m| self.four_cell(m, (46.0, LABEL_SIZE, 4.0), None))
                     .collect();
                 slim_card(0.0, spread(cells))
             }
@@ -126,42 +131,36 @@ impl Overview {
                 0.0,
                 spread(self.four_grid(metrics, (46.0, LABEL_SIZE, 4.0), false)),
             ),
-            WidgetSize::Medium4x2 => {
-                let cells = metrics
-                    .iter()
-                    .map(|m| self.four_cell(m, 70.0, 17.0, 6.0, true))
-                    .collect();
-                card(0.0, vec![UiNode::Spacer, row(8.0, cells), UiNode::Spacer])
-            }
+            WidgetSize::Medium4x2 => self.medium_rings(metrics, 70.0),
             WidgetSize::Tall2x4 => {
                 let rows = metrics
                     .iter()
                     .map(|m| {
-                        let ring = self.four_ring(m, String::new(), 56.0, LABEL_SIZE, 5.0);
-                        let mut words = vec![
-                            text(m.name, LABEL_SIZE, 600, SemanticColor::Secondary),
-                            number(percent(m.pct), 20.0, 500, SemanticColor::Primary),
-                        ];
-                        words.extend(m.short.first().map(caption));
-                        row(12.0, vec![ring, flex_column(0.0, words)])
+                        let ring = self.four_ring(m, percent(m.pct), 44.0, LABEL_SIZE, 4.0);
+                        let mut words = vec![title(m.name)];
+                        words.extend(m.short.first().map(note));
+                        row(10.0, vec![ring, flex_column(0.0, words)])
                     })
                     .collect();
-                card(0.0, spread(rows))
+                match self.top(SortBy::Cpu, 4, Shape::Names) {
+                    Some(top) => section_card(vec![stack(4.0, rows), top]),
+                    None => card(0.0, spread(rows)),
+                }
             }
             WidgetSize::Large4x4 => {
                 let mut blocks = vec![stack(
                     10.0,
                     self.four_grid(metrics, (82.0, 20.0, 7.0), true),
                 )];
-                blocks.push(row(12.0, Self::four_trends(metrics)));
+                blocks.push(row(12.0, self.four_trends(metrics)));
                 section_card(blocks)
             }
             WidgetSize::XLarge6x4 => self.four_wide(metrics),
         }
     }
 
-    /// 會變動的幾項各一張小走勢圖，等寬、同色；磁碟用量幾乎不動，不畫走勢。
-    fn four_trends(metrics: &[Metric]) -> Vec<UiNode> {
+    /// 會變動的幾項各一張小走勢圖，等寬；磁碟用量幾乎不動，不畫走勢。
+    fn four_trends(&self, metrics: &[Metric]) -> Vec<UiNode> {
         metrics
             .iter()
             .filter(|m| m.name != DISK)
@@ -172,71 +171,21 @@ impl Overview {
                     vec![plain_trend(
                         &format!("{} · ", m.name),
                         m.history,
-                        SemanticColor::Accent,
+                        self.levels().color(m.pct),
                     )],
                 )
             })
             .collect()
     }
 
-    /// 左邊四環，右邊每項一列（數值、走勢與明細）與最忙的程式。
+    /// 6×4：四環一列附完整明細，中間為走勢，下方為兩份排行。
     fn four_wide(&self, metrics: &[Metric]) -> UiNode {
-        let rings = self.four_grid(metrics, (88.0, 21.0, 7.5), true);
-        let mut rows: Vec<UiNode> = metrics
+        let cells = metrics
             .iter()
-            .map(|m| {
-                let graphic = if m.name == DISK {
-                    bar(m.pct / 100.0, self.four_color(m))
-                } else {
-                    m.history.show_last(visible_slots(WidgetSize::Medium4x2));
-                    chart(m.history, SemanticColor::Accent, 0)
-                };
-                let side = if m.name == DISK {
-                    vec![UiNode::Spacer, graphic, UiNode::Spacer]
-                } else {
-                    vec![graphic]
-                };
-                row(
-                    12.0,
-                    vec![
-                        fixed_column(
-                            92.0,
-                            0.0,
-                            vec![
-                                row(
-                                    6.0,
-                                    vec![
-                                        title(m.name),
-                                        UiNode::Spacer,
-                                        number(
-                                            percent(m.pct),
-                                            TITLE_SIZE,
-                                            600,
-                                            SemanticColor::Primary,
-                                        ),
-                                    ],
-                                ),
-                                note(m.detail.clone()),
-                            ],
-                        ),
-                        flex_column(0.0, side),
-                    ],
-                )
-            })
+            .map(|m| self.four_cell(m, (64.0, 16.0, 5.5), Some(&m.detail)))
             .collect();
-        rows.extend(self.top(SortBy::Cpu, 3, Shape::Counted));
-        split_card(
-            16.0,
-            vec![
-                fixed_column(196.0, 0.0, {
-                    let mut left = vec![UiNode::Spacer];
-                    left.extend(spread(rings));
-                    left.push(UiNode::Spacer);
-                    left
-                }),
-                UiNode::v_divider(),
-                section_column(rows).with_flex_share(1.0),
-            ],
-        )
+        let mut blocks = vec![row(8.0, cells), row(16.0, self.four_trends(metrics))];
+        blocks.extend(self.both_tops(5, Shape::Counted, 24.0));
+        section_card(blocks)
     }
 }

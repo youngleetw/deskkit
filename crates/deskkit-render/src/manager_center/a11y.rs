@@ -19,6 +19,7 @@ use super::gallery::{self, SidebarRow};
 use super::gallery_paint;
 use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
 use super::instances::{self, InstanceState};
+use super::size_picker::SizeLevel;
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::update_rate_ui;
 use super::{
@@ -324,6 +325,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::WidgetDuplicate(w) => format!("w{w}:duplicate"),
         HitId::WidgetRemove(w) => format!("w{w}:remove"),
         HitId::WidgetSizeSeg(w, s) => format!("w{w}:size:{s}"),
+        HitId::WidgetSizeLevel(w, level) => format!("w{w}:level:{}", level.key()),
         HitId::ConfigChoice(w, k, o) => format!("w{w}:cfg:{k}:{o}"),
         HitId::ConfigBool(w, k) | HitId::ConfigDropdown(w, k) => format!("w{w}:cfg:{k}"),
         // 項目的識別碼由選單產生（見 `menu_items`），這裡只求唯一
@@ -376,6 +378,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::ToggleCommunityCheck => "community:check".to_string(),
         HitId::ShelfOthers(w, mode) => format!("g{w}:others:{}", mode.as_deref().unwrap_or("-")),
         HitId::ShelfSize(size) => format!("shelf:size:{}", size_key(*size)),
+        HitId::ShelfSizeLevel(level) => format!("shelf:level:{}", level.key()),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
         HitId::ToneSwatch(ToneTarget::Global, i) => format!("tone:swatch:{i}"),
         HitId::ToneSwatch(ToneTarget::Widget(w), i) => format!("w{w}:tone:swatch:{i}"),
@@ -755,7 +758,12 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
         HitId::ShelfSize(size) => Description::radio(
             gallery::size_name(*size),
             ui.shelf.size == *size,
-            radio_group("shelf:sizes".to_string(), "卡片尺寸"),
+            radio_group("shelf:sizes".to_string(), "卡片形狀"),
+        ),
+        HitId::ShelfSizeLevel(level) => Description::radio(
+            level.label(),
+            SizeLevel::of(ui.shelf.size) == *level,
+            radio_group("shelf:levels".to_string(), "卡片尺寸"),
         ),
         _ => return None,
     };
@@ -1232,7 +1240,15 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             Description::radio(
                 size_label_zh(size),
                 entry.selected_size == size,
-                radio_group(format!("w{w}:size"), "尺寸"),
+                radio_group(format!("w{w}:size"), "形狀"),
+            )
+        }
+        HitId::WidgetSizeLevel(w, level) => {
+            let entry = ui.widgets.get(*w)?;
+            Description::radio(
+                level.label(),
+                SizeLevel::of(entry.selected_size) == *level,
+                radio_group(format!("w{w}:level"), "尺寸"),
             )
         }
         HitId::ConfigBool(w, k) => {
@@ -1594,7 +1610,7 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
         (HitId::WidgetAdvancedToggle(_) | HitId::WidgetAppearanceToggle(_), _) => {
             (bounds.inflate(-4.0), RingShape::Inset { radius: 8.0 })
         }
-        (HitId::SidebarView(_) | HitId::ShelfSize(_), _) => {
+        (HitId::SidebarView(_) | HitId::ShelfSize(_) | HitId::ShelfSizeLevel(_), _) => {
             (bounds, RingShape::Inset { radius: 4.5 })
         }
         (HitId::ShelfFold(..), _) => (bounds.inflate(-3.0), RingShape::Inset { radius: 8.0 }),
@@ -3622,9 +3638,14 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let medium = WidgetSize::Medium4x2;
         ui.hits = vec![
             zone(HitId::CloseButton, 776.0, 6.0, 812.0, 34.0),
-            zone(HitId::GallerySearch, 248.0, 42.0, 592.0, 70.0),
+            zone(HitId::GallerySearch, 248.0, 42.0, 470.0, 70.0),
         ];
-        let mut left = 604.0;
+        let mut left = 480.0;
+        for level in SizeLevel::ALL {
+            let id = HitId::ShelfSizeLevel(level);
+            ui.hits.push(zone(id, left, 42.0, left + 40.0, 70.0));
+            left += 40.0;
+        }
         for size in gallery::SHELF_SIZES {
             let id = HitId::ShelfSize(size);
             ui.hits.push(zone(id, left, 42.0, left + 48.0, 70.0));
@@ -3679,7 +3700,10 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert_eq!(item(&ui, "shelf:size:2x2").selected, Some(false));
         let group = size.container.as_ref().expect("group");
         assert_eq!(group.kind, ContainerKind::RadioGroup);
-        assert_eq!(group.name, "卡片尺寸");
+        assert_eq!(group.name, "卡片形狀");
+        let level = item(&ui, "shelf:level:medium");
+        assert_eq!((level.role, level.selected), (Role::Radio, Some(true)));
+        assert_eq!(item(&ui, "shelf:level:small").selected, Some(false));
         // 小工具的畫面是預覽圖：不是鍵盤停駐點
         let card = item(&ui, "g0:card:cpu:4x2");
         assert_eq!((card.role, card.focusable), (Role::Text, false));
@@ -3730,7 +3754,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let items = focus_items(&ui.a11y_items);
         let mut order = Vec::new();
         let mut current: Option<String> = None;
-        for _ in 0..7 {
+        for _ in 0..8 {
             current = next_tab_stop(&items, current.as_ref(), TabDirection::Forward);
             order.push(current.clone().unwrap_or_default());
         }
@@ -3739,6 +3763,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             [
                 "nav:0",
                 SEARCH_KEY,
+                "shelf:level:medium",
                 "shelf:size:4x2",
                 "g0:fold:cpu",
                 "g0:add:cpu:4x2",

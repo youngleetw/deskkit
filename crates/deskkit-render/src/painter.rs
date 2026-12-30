@@ -456,20 +456,6 @@ impl PaintResourceCache {
         }
         metrics.width.clamp(0.0, max_width)
     }
-
-    /// 查詢指定字族目前是否可供繪製使用（記憶體內已匯入字型或系統字型）。
-    #[must_use]
-    pub fn has_font_family(&self, family: &str) -> bool {
-        self.fonts.has_family(family)
-    }
-
-    /// 查詢指定字族是否已由 DirectWrite 成功載入於使用者匯入字型集合（不含系統字型）。
-    ///
-    /// 匯入後以此確認檔案真的能被 DirectWrite 使用，避免偽造或損毀檔被當成「已套用」。
-    #[must_use]
-    pub fn has_custom_font_family(&self, family: &str) -> bool {
-        self.fonts.has_custom_family(family)
-    }
 }
 
 /// 自訂字型比系統字型寬時，繪製階段最多縮小到原字級的這個比例；再放不下才省略。
@@ -803,6 +789,24 @@ impl WidgetSurface {
         result
     }
 
+    /// 卡片離開桌面：整個表面淡出並以中心縮小，內容不重畫（**不呼叫 `Commit()`**）。
+    ///
+    /// # Errors
+    /// 見 [`Self::set_composition_motion`]。
+    pub fn set_exit_motion(&mut self, opacity: f32, scale: f32) -> Result<(), RenderError> {
+        #[allow(clippy::cast_precision_loss)]
+        let shift = |px: u32| px as f32 * 0.5 * (1.0 - scale);
+        let shrunk = Matrix3x2 {
+            M11: scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale,
+            M31: shift(self.width_px),
+            M32: shift(self.height_px),
+        };
+        self.set_composition_motion(opacity, &shrunk)
+    }
+
     /// 桌面輕量提示這一幀的進退場動態（[`crate::toast::composition_matrix`]；**不呼叫 `Commit()`**）。
     ///
     /// # Errors
@@ -894,6 +898,17 @@ impl WidgetSurface {
     /// 拖移或滑移中：透明卡片只有顏色隨桌布微調時，不必每一格都重畫。
     pub fn set_roaming(&mut self, roaming: bool) {
         self.frames.roam(roaming);
+    }
+
+    /// 內容換成另一種樣子時的交叉淡化：`left` 為舊畫面還剩多少（[`crate::WidgetAnimator::content_fade`]），
+    /// 每次 [`Self::draw_frame`] 之前設定。大於 0 的第一格把目前的畫面留成一張位圖，回到 0 就釋放。
+    pub const fn set_content_fade(&mut self, left: f32) {
+        self.frames.fade_from(left);
+    }
+
+    /// 釋放交叉淡化留著的舊畫面：桌面長時間看不到時使用，回來後直接畫目前的內容。
+    pub fn release_outgoing(&mut self) {
+        self.frames.drop_old();
     }
 
     /// 顏色還沒跟上目前的位置，下一次仍要呼叫 [`Self::draw_frame`]。
@@ -2050,7 +2065,6 @@ unsafe fn draw_part(
                 ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
             }
             let photo_scene = photo_paint::PhotoScene::new(primitives);
-            let photos = packet.photos.as_deref();
             resources.cover.clone_from(&packet.cover);
             let cells = match part {
                 Part::Moving(_) | Part::Glass => None,
@@ -2116,8 +2130,7 @@ unsafe fn draw_part(
                             resources.ink = Some(inks[0].clone());
                         }
                     }
-                    if let Some(scene) = &photo_scene {
-                        let y = scene.luma_behind(photos, primitive).unwrap_or(0.5);
+                    if photo_scene.is_some() {
                         match &primitive.kind {
                             // 照片已經畫在底下
                             PrimitiveKind::Image { asset_id, .. }
@@ -2142,7 +2155,7 @@ unsafe fn draw_part(
                             }
                             _ => {}
                         }
-                        palette = photo_paint::text_palette(&palette, y);
+                        palette = photo_paint::text_palette(&palette);
                     } else if let PrimitiveKind::Button { icon, .. } = &primitive.kind {
                         if crate::icons::is_hover_only(icon.as_deref()) {
                             if packet.card_hover <= 0.004 {
@@ -2779,8 +2792,8 @@ unsafe fn draw_primitive(
                         primitive,
                         sec,
                         max_val,
-                        palette.success,
-                        false,
+                        palette.resolve_line_semantic(SemanticColor::Success),
+                        None,
                         glass::chart_stroke(palette, false),
                     )?;
                 }
@@ -2793,8 +2806,8 @@ unsafe fn draw_primitive(
                     primitive,
                     primary,
                     max_val,
-                    palette.resolve_semantic(*color),
-                    true,
+                    palette.resolve_line_semantic(*color),
+                    Some(palette.resolve_semantic(*color)),
                     glass::chart_stroke(palette, true),
                 )?;
             }
@@ -2824,9 +2837,17 @@ unsafe fn draw_primitive(
                     control_paint::draw_cover(ctx, primitive, palette, hover, press)?;
                     return Ok(());
                 }
-                // 按壓時整顆按鈕等比縮到 0.96（Apple 觸控回饋），無描邊純填色
-                let shrink_x = press * primitive.width * 0.02;
-                let shrink_y = press * primitive.height * 0.02;
+                let (inline_icon, clean_label) = split_inline_icon(label);
+                let chosen_icon = icon_base.or(inline_icon);
+                // 按壓時整顆按鈕等比縮小，圖示與膠囊一起；有文字的鍵縮得少
+                let shrink = press
+                    * if clean_label.is_empty() {
+                        control_paint::PRESS_ICON
+                    } else {
+                        control_paint::PRESS_SOFT
+                    };
+                let shrink_x = shrink * primitive.width * 0.5;
+                let shrink_y = shrink * primitive.height * 0.5;
                 let pill_rect = D2D_RECT_F {
                     left: primitive.x + shrink_x,
                     top: primitive.y + shrink_y,
@@ -2935,13 +2956,10 @@ unsafe fn draw_primitive(
                     ctx.DrawRoundedRectangle(&raw const pill, &outline_brush, 1.0, None);
                 }
 
-                let (inline_icon, clean_label) = split_inline_icon(label);
-                let chosen_icon = icon_base.or(inline_icon);
-
                 if let Some(icon_name) = chosen_icon.filter(|_| quiet && clean_label.is_empty()) {
                     // 更新按鈕：14 DIP 的淡色圖示，滑鼠移上去才變清楚；更新中轉動，完成時短暫換成勾號
                     let (spin, check) = button_busy_state(button_states, action_id);
-                    let half = 7.0 * (1.0 - 0.04 * press);
+                    let half = 7.0 * (1.0 - shrink);
                     let center = (
                         primitive.x + primitive.width * 0.5,
                         primitive.y + primitive.height * 0.5,
@@ -2993,7 +3011,11 @@ unsafe fn draw_primitive(
                             icon_surface,
                         )?;
                     }
-                } else if let Some(on) = chosen_icon.and_then(control_paint::switch_state) {
+                } else if let Some(on) = chosen_icon.and_then(crate::animator::switch_state) {
+                    let sliding = button_states.iter().find(|b| b.action_id == *action_id);
+                    let on = sliding
+                        .and_then(|b| b.toggle)
+                        .unwrap_or(f32::from(u8::from(on)));
                     control_paint::draw_switch(ctx, primitive, palette, on, disabled, press)?;
                 } else if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
@@ -3009,14 +3031,15 @@ unsafe fn draw_primitive(
                         _ => palette.text_primary,
                     };
                     if clean_label.is_empty() {
-                        let sz = if checkbox {
-                            22.0 * (1.0 - 0.06 * press)
+                        let size = if checkbox {
+                            22.0
                         } else if plain {
                             // 無底色的圖示按鈕只靠圖形本身辨識：比膠囊內的圖示大一階
-                            (primitive.height * 0.62).clamp(14.0, 24.0) * (1.0 - 0.04 * press)
+                            (primitive.height * 0.62).clamp(14.0, 24.0)
                         } else {
-                            (primitive.height * 0.52).clamp(12.0, 22.0) * (1.0 - 0.04 * press)
+                            (primitive.height * 0.52).clamp(12.0, 22.0)
                         };
+                        let sz = size * (1.0 - shrink);
                         let ix = primitive.x + (primitive.width - sz) * 0.5;
                         let iy = primitive.y + (primitive.height - sz) * 0.5;
                         draw_icon(
@@ -3456,14 +3479,12 @@ unsafe fn draw_radial_gauge(
         GAUGE_LABEL_BAND
     };
     let avail = primitive.width.min(primitive.height - label_band);
-    let stroke_w = stroke_width
-        .filter(|w| w.is_finite())
-        .map_or_else(|| (avail * 0.092).clamp(5.0, 12.0), |w| w.clamp(3.0, 18.0));
-    let radius = ((avail - stroke_w) * 0.5 - 1.0).max(14.0);
-    // 圓環內可容納文字的寬度與基準字級（支援小工具指定，預設約直徑 22%，FP-162）
-    // 40 DIP 以下的小圓環留白少一些，才放得下「40%」
-    let inner_margin = if avail <= 40.0 { 6.0 } else { 10.0 };
-    let inner_width = (2.0 * (radius - stroke_w * 0.5) - inner_margin).max(16.0);
+    let crate::layout::GaugeRoom {
+        stroke: stroke_w,
+        radius,
+        inner: inner_width,
+    } = crate::layout::gauge_room(avail, stroke_width);
+    // 基準字級支援小工具指定，預設約直徑 22%（FP-162）
     let value_font = value_font_size.filter(|s| s.is_finite()).map_or_else(
         || (avail * 0.22).clamp(13.0, 42.0),
         |s| s.clamp(deskkit_common::design::FONT_CAPTION_MIN_DIP, 56.0),
@@ -3766,7 +3787,7 @@ unsafe fn draw_sparkline_series(
     points: &[f32],
     max_val: f32,
     color: ColorRgba,
-    fill_area: bool,
+    fill: Option<ColorRgba>,
     stroke: f32,
 ) -> Result<(), RenderError> {
     if points.len() < 2 || primitive.width <= 1.0 || primitive.height <= 1.0 {
@@ -3804,7 +3825,7 @@ unsafe fn draw_sparkline_series(
         min_y: primitive.y + 1.0,
         max_y: (bottom_y - 1.0).max(primitive.y + 1.0),
     };
-    let gradient = |stops: &[(f32, f32)], start: Vector2, end: Vector2| {
+    let gradient = |color: ColorRgba, stops: &[(f32, f32)], start: Vector2, end: Vector2| {
         let stops: Vec<D2D1_GRADIENT_STOP> = stops
             .iter()
             .map(|(position, alpha)| D2D1_GRADIENT_STOP {
@@ -3832,7 +3853,7 @@ unsafe fn draw_sparkline_series(
     // SAFETY: 於有效 `ctx` 建立平滑三次貝茲折線與選配半透明漸層填色路徑。
     unsafe {
         let end = coords.len() - 1;
-        if fill_area {
+        if let Some(fill) = fill {
             let area = curve.path(gpu, 0..=end, Some(bottom_y))?;
             // 漸層從折線最高點起算往下淡出：數值長期偏高時填色也不會變成一整塊實心色
             let crest_y = coords
@@ -3846,6 +3867,7 @@ unsafe fn draw_sparkline_series(
             };
             // 面積填色由頂端 0.22 往下淡到透明；約一半處就接近透明，像 Apple 股市的面積圖，而不是實心色塊
             let fill = gradient(
+                fill,
                 &[(0.0, 0.22), (0.45, 0.07), (0.85, 0.0), (1.0, 0.0)],
                 at(crest_y),
                 at(bottom_y),
@@ -3866,7 +3888,7 @@ unsafe fn draw_sparkline_series(
             return Ok(());
         }
         // 最新資料點標記：主、次曲線都畫（次曲線略小），兩條線的樣式才一致
-        let radius = if fill_area { 2.6 } else { 2.2 };
+        let radius = if fill.is_some() { 2.6 } else { 2.2 };
         let dot = D2D1_ELLIPSE {
             point: coords[end],
             radiusX: radius,
@@ -4288,7 +4310,21 @@ unsafe fn draw_analog_clock(
             if palette.high_contrast { 1.5 } else { 1.0 },
             None,
         );
-        if !minimal_face {
+        if minimal_face {
+            // 只有指針的錶面：十二、三、六、九點四個刻度，看得出方向
+            let tick_brush = make_brush(ctx, palette.text_secondary)?;
+            let width = (radius * 0.05).clamp(1.5, 3.0);
+            for quarter in 0..4_u8 {
+                let angle = f32::from(quarter) * PI * 0.5;
+                ctx.DrawLine(
+                    pt(angle, radius * 0.86),
+                    pt(angle, radius * 0.96),
+                    &tick_brush,
+                    width,
+                    None,
+                );
+            }
+        } else {
             // 刻度：60 分刻度 + 12 時刻度（每五格加重加長）
             let hour_tick_brush = make_brush(ctx, hand_color)?;
             let minute_tick_color = if palette.high_contrast {
@@ -4322,14 +4358,14 @@ unsafe fn draw_analog_clock(
                     None,
                 );
             }
-            // 1–12 數字：置於時刻度內側（0.76R），於各自位置水平垂直置中（前景色，
+            // 1–12 數字：置於時刻度內側（0.71R），於各自位置水平垂直置中（前景色，
             // 與高對比外環同色，維持高對比下的可讀性）
             let number_color = palette.text_primary;
-            let number_font_size = (radius * 0.16).clamp(8.0, 18.0);
-            let number_box = radius * 0.28;
+            let number_font_size = (radius * 0.2).clamp(9.0, 22.0);
+            let number_box = radius * 0.36;
             for n in 1..=12_u8 {
                 let angle = f32::from(n) / 12.0 * 2.0 * PI - PI * 0.5;
-                let center = pt(angle, radius * 0.76);
+                let center = pt(angle, radius * 0.71);
                 let rect = D2D_RECT_F {
                     left: center.X - number_box * 0.5,
                     top: center.Y - number_box * 0.5,
@@ -4563,7 +4599,9 @@ unsafe fn draw_range_bar(
 
         if let Some(m) = marker {
             let mx = (primitive.x + primitive.width * m.clamp(0.0, 1.0))
-                .clamp(seg_left + bar_r, seg_right - bar_r);
+                // 最短的膠囊兩端相等，捨入後可能顛倒：不能用 `clamp`
+                .max(seg_left + bar_r)
+                .min(seg_right - bar_r);
             let my = bar_y + bar_r;
             let dot_r = 3.0_f32;
             let halo = D2D1_ELLIPSE {

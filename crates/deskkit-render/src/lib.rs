@@ -256,6 +256,8 @@ pub struct ButtonVisualState {
     pub spin: Option<f32>,
     /// 剛完成的勾號不透明度（`0.0..=1.0`）
     pub check: f32,
+    /// 開關圓鈕滑動中的位置（`0.0` 關、`1.0` 開）；停著時為 `None`，依圖示決定
+    pub toggle: Option<f32>,
 }
 
 impl RenderPacket<'_> {

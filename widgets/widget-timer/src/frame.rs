@@ -13,9 +13,6 @@ use crate::canvas::{Canvas, Rect};
 use crate::sections::strut;
 use crate::shared::{Style, clock_text, column, label, row, value};
 
-/// 畫得出來的最大字級 (DIP)。
-const HERO_DIP: f32 = 96.0;
-
 /// 一個尺寸的按鍵矩形（內容座標）；沒有的鍵為 `None`。
 #[derive(Debug, Clone, Copy)]
 pub struct Keys {
@@ -108,6 +105,8 @@ pub struct Face {
     pub style: Style,
     /// 標題
     pub title: &'static str,
+    /// 標題的顏色：平常是次要色，結束後等著使用者時跟著圓環變色
+    pub title_color: SemanticColor,
     /// 2×2 標題列的補充（第幾輪、第幾段）
     pub tag: String,
     /// 主角：時間（秒）
@@ -175,36 +174,11 @@ impl Face {
         c.into_root(width, height, padding)
     }
 
-    /// 4×4、6×4 沒有明細可列時：時間放大，用滿按鍵以上的空間；按鍵的位置與 [`Self::render`] 相同。
-    #[must_use]
-    pub fn render_hero(&self, size: WidgetSize) -> UiNode {
-        let mut c = Canvas::default();
-        let (width, height, padding) = content_area(size);
-        let wide = size == WidgetSize::XLarge6x4;
-        let (font, long_font) = match self.secs {
-            // `99:59:59.9` 在 4×4 只放得下 72
-            36_000.. if !wide => (72.0, 72.0),
-            _ if wide => (HERO_DIP, HERO_DIP),
-            _ => (HERO_DIP, 76.0),
-        };
-        c.put(Rect::new(0.0, 0.0, width, 21.0), heading_title(self.title));
-        c.put(
-            Rect::new(0.0, 64.0, width, 132.0),
-            self.big_time(font, long_font, true),
-        );
-        c.put(
-            Rect::new(0.0, 204.0, width, 17.0),
-            centered_note(self.status.clone()),
-        );
-        self.place_keys(&mut c, &keys(size));
-        c.into_root(width, height, padding)
-    }
-
     fn place_keys(&self, c: &mut Canvas, keys: &Keys) {
         if let Some(rect) = keys.left {
             let reset = Key {
                 action: "reset",
-                icon: "refresh",
+                icon: "reset",
                 enabled: self.can_reset,
             };
             c.put(rect, plain_key(reset, rect.h));
@@ -226,6 +200,11 @@ impl Face {
             c.put(less, solid_key(minus, less.h));
             c.put(more, solid_key(plus, more.h));
         }
+    }
+
+    /// 卡片標題。
+    fn heading(&self) -> UiNode {
+        label(self.title, 13.0, 600, self.title_color)
     }
 
     /// 進度比例與風格決定主角：圓環，或大數字加進度條。
@@ -366,7 +345,7 @@ impl Face {
     fn small(&self, c: &mut Canvas) {
         let steppers = self.steppers.is_some();
         let width = if steppers { 62.0 } else { 128.0 };
-        let mut header = vec![title(self.title)];
+        let mut header = vec![self.heading()];
         if !steppers {
             header.push(UiNode::Spacer);
         }
@@ -375,15 +354,19 @@ impl Face {
                 self.tag.clone(),
                 FONT_SECONDARY_MIN_DIP,
                 500,
-                SemanticColor::Tertiary,
+                SemanticColor::Secondary,
             ));
         }
         c.put(Rect::new(0.0, 0.0, width, 28.0), row(4.0, header));
         if let Some(ratio) = self.ring_ratio() {
+            // 時間寫在環外才夠大；與 1×2、2×1 相同，環內只放圖示
+            let long = if self.secs >= 36_000 { 19.0 } else { 23.0 };
             c.put(
-                Rect::new(34.0, 33.0, 60.0, 60.0),
-                self.ring(15.0, 12.0, 6.0, ratio),
+                Rect::new(0.0, 30.0, 86.0, 42.0),
+                self.big_time(30.0, long, false),
             );
+            c.put(Rect::new(88.0, 32.0, 40.0, 40.0), self.mini_ring(ratio));
+            c.put(Rect::new(0.0, 75.0, 128.0, 17.0), note(self.status.clone()));
         } else if self.ratio.is_some() {
             c.put(
                 Rect::new(0.0, 29.0, 128.0, 46.0),
@@ -416,10 +399,7 @@ impl Face {
                 self.big_time(44.0, 32.0, false),
             );
         }
-        c.put(
-            Rect::new(148.0, 0.0, 156.0, 21.0),
-            heading_title(self.title),
-        );
+        c.put(Rect::new(148.0, 0.0, 156.0, 21.0), self.heading());
         c.put(
             Rect::new(148.0, 22.0, 156.0, 17.0),
             note(self.status.clone()),
@@ -428,7 +408,7 @@ impl Face {
     }
 
     fn tall(&self, c: &mut Canvas) {
-        c.put(Rect::new(0.0, 0.0, 66.0, 28.0), title(self.title));
+        c.put(Rect::new(0.0, 0.0, 66.0, 28.0), self.heading());
         if let Some(ratio) = self.ring_ratio() {
             c.put(
                 Rect::new(12.0, 34.0, 104.0, 104.0),
@@ -457,7 +437,7 @@ impl Face {
         c.put(Rect::new(0.0, 112.0, 304.0, 1.0), UiNode::divider());
         if self.ratio.is_none() {
             // 碼錶沒有圓環：時間橫跨整張卡片
-            c.put(Rect::new(0.0, 0.0, 304.0, 21.0), heading_title(self.title));
+            c.put(Rect::new(0.0, 0.0, 304.0, 21.0), self.heading());
             c.put(
                 Rect::new(0.0, 21.0, 304.0, 70.0),
                 self.big_time(52.0, 44.0, true),
@@ -480,10 +460,7 @@ impl Face {
             );
             self.bar(c, 0.0, 80.0, 104.0);
         }
-        c.put(
-            Rect::new(120.0, 0.0, 184.0, 21.0),
-            heading_title(self.title),
-        );
+        c.put(Rect::new(120.0, 0.0, 184.0, 21.0), self.heading());
         c.put(
             Rect::new(120.0, 22.0, 184.0, 17.0),
             note(self.status.clone()),
@@ -501,7 +478,7 @@ impl Face {
     }
 
     fn wide(&self, c: &mut Canvas) {
-        c.put(Rect::new(0.0, 0.0, 140.0, 18.0), title(self.title));
+        c.put(Rect::new(0.0, 0.0, 140.0, 18.0), self.heading());
         c.put(Rect::new(156.0, 0.0, 1.0, 304.0), UiNode::v_divider());
         if let Some(ratio) = self.ring_ratio() {
             c.put(
@@ -510,14 +487,14 @@ impl Face {
             );
         } else {
             if self.ratio.is_none() {
-                // 碼錶沒有「−」「＋」：時間與狀態放大，置中在標題與按鍵之間
+                // 碼錶沒有「−」「＋」：時間放大，下面接著統計
                 let long = if self.secs >= 36_000 { 32.0 } else { 36.0 };
                 c.put(
-                    Rect::new(0.0, 98.0, 140.0, 66.0),
+                    Rect::new(0.0, 36.0, 140.0, 66.0),
                     self.big_time(48.0, long, true),
                 );
                 c.put(
-                    Rect::new(0.0, 166.0, 140.0, 17.0),
+                    Rect::new(0.0, 104.0, 140.0, 17.0),
                     centered_note(self.status.clone()),
                 );
                 return;
@@ -552,16 +529,6 @@ impl Face {
             );
         }
     }
-}
-
-/// 卡片標題（13 / 600 次要色）。
-fn title(text: &str) -> UiNode {
-    label(text, 13.0, 600, SemanticColor::Secondary)
-}
-
-/// 較大的標題（右欄）。
-fn heading_title(text: &str) -> UiNode {
-    label(text, 15.0, 600, SemanticColor::Primary)
 }
 
 /// 次要說明（12）。

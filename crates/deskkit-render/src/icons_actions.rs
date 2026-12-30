@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1DeviceContext,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows_numerics::Vector2;
 
@@ -25,6 +26,8 @@ pub fn is_action_icon(name: &str) -> bool {
         "plus"
             | "checkmark"
             | "refresh"
+            | "reset"
+            | "barometer"
             | "lock"
             | "copy"
             | "gear"
@@ -106,10 +109,10 @@ impl<'a> IconPen<'a> {
         end_deg: f32,
     ) -> Result<(), RenderError> {
         // SAFETY: 由呼叫端保證位於有效繪製階段。
-        unsafe { self.stroke_arc(radius, start_deg, end_deg, None) }
+        unsafe { self.stroke_arc(radius, start_deg, end_deg, None, false) }
     }
 
-    /// 圓弧加上弧端的箭頭（兩臂長 `arm`，向左與向上）。
+    /// 圓弧加上弧端的箭頭（兩臂長 `arm`，向左與向上）；`mirror` 左右相反，成為逆時針。
     ///
     /// 同一個幾何一次畫完：半透明的顏色在交接處才不會疊出亮點。
     unsafe fn arc_arrow(
@@ -118,9 +121,10 @@ impl<'a> IconPen<'a> {
         start_deg: f32,
         end_deg: f32,
         arm: f32,
+        mirror: bool,
     ) -> Result<(), RenderError> {
         // SAFETY: 由呼叫端保證位於有效繪製階段。
-        unsafe { self.stroke_arc(radius, start_deg, end_deg, Some(arm)) }
+        unsafe { self.stroke_arc(radius, start_deg, end_deg, Some(arm), mirror) }
     }
 
     unsafe fn stroke_arc(
@@ -129,10 +133,12 @@ impl<'a> IconPen<'a> {
         start_deg: f32,
         end_deg: f32,
         arrow: Option<f32>,
+        mirror: bool,
     ) -> Result<(), RenderError> {
         let rad = self.r * radius;
+        let side = if mirror { -1.0 } else { 1.0 };
         let at = |deg: f32| Vector2 {
-            X: self.cx + rad * deg.to_radians().cos(),
+            X: self.cx + side * rad * deg.to_radians().cos(),
             Y: self.cy + rad * deg.to_radians().sin(),
         };
         // SAFETY: 路徑幾何於本區塊建立、關閉並立即繪製。
@@ -153,7 +159,11 @@ impl<'a> IconPen<'a> {
                     height: rad,
                 },
                 rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                sweepDirection: if mirror {
+                    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                } else {
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE
+                },
                 arcSize: if (end_deg - start_deg).abs() > 180.0 {
                     D2D1_ARC_SIZE_LARGE
                 } else {
@@ -166,7 +176,7 @@ impl<'a> IconPen<'a> {
                 let arm = self.r * arm;
                 sink.BeginFigure(
                     Vector2 {
-                        X: tip.X - arm,
+                        X: tip.X - side * arm,
                         Y: tip.Y,
                     },
                     D2D1_FIGURE_BEGIN_HOLLOW,
@@ -270,7 +280,23 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
             }
             "refresh" => {
                 // Apple SF Symbols arrow.clockwise：順時針圓弧 + 弧端的 V 形箭頭
-                pen.arc_arrow(0.68, 30.0, 315.0, 0.42)?;
+                pen.arc_arrow(0.68, 30.0, 315.0, 0.42, false)?;
+            }
+            "reset" => {
+                // 回到起點：逆時針的弧，中間的點和「重新整理」一眼分開
+                pen.arc_arrow(0.72, 45.0, 315.0, 0.42, true)?;
+                pen.dot(0.0, 0.0, 0.20);
+            }
+            "barometer" => {
+                // 圓錶面、上半圈刻度與指針
+                pen.arc(0.86, 0.0, 180.0)?;
+                pen.arc(0.86, 180.0, 360.0)?;
+                for deg in [180.0_f32, 235.0, 0.0] {
+                    let (sin, cos) = deg.to_radians().sin_cos();
+                    pen.line(cos * 0.50, sin * 0.50, cos * 0.54, sin * 0.54);
+                }
+                pen.line(0.0, 0.18, 0.34, -0.40);
+                pen.dot(0.0, 0.18, 0.18);
             }
             "lock" => {
                 pen.round_rect(-0.58, -0.08, 0.58, 0.80, 0.20, true);

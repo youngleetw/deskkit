@@ -97,7 +97,7 @@ pub use occlusion::{
     query_desktop_pause_state, query_fullscreen_pause_state,
 };
 pub use power_notice::is_battery_saver_on;
-pub use presence::{last_input_tick, session_is_active};
+pub use presence::{last_input_tick, session_is_active, session_is_unlocked};
 pub use runtime_loop::{
     ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, foreground_event_count,
     pump_pending_messages, register_ui_thread, spawn_waking_relay, thread_cpu_time, ui_vsync_count,
@@ -150,36 +150,4 @@ pub enum DesktopError {
     /// Win32 API 呼叫失敗
     #[error("Win32 API call failed: {0}")]
     Win32(#[from] windows::core::Error),
-}
-
-/// 依據 Windows Build 版本提供診斷性桌面宿主推斷（實際掛載仍以視窗階層偵測為準）。
-#[must_use]
-#[allow(dead_code)]
-pub(crate) const fn detect_flavor_from_build(build_number: u32) -> DesktopHostFlavor {
-    if build_number >= 26100 {
-        DesktopHostFlavor::Win11RaisedDesktop
-    } else {
-        DesktopHostFlavor::LegacyWorkerW
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_win11_24h2_and_later() {
-        assert_eq!(
-            detect_flavor_from_build(26100),
-            DesktopHostFlavor::Win11RaisedDesktop
-        );
-        assert_eq!(
-            detect_flavor_from_build(26300),
-            DesktopHostFlavor::Win11RaisedDesktop
-        );
-        assert_eq!(
-            detect_flavor_from_build(22631),
-            DesktopHostFlavor::LegacyWorkerW
-        );
-    }
 }

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(super) use crate::layout::GAUGE_LABEL_BAND;
 use std::sync::Arc;
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig};
@@ -18,8 +19,6 @@ use crate::layout::{DrawPrimitive, PrimitiveKind};
 use crate::theme::ThemePalette;
 use crate::wallpaper::WallpaperBlurCache;
 
-/// 圓環下方保留給標籤的高度（DIP）。
-pub(super) const GAUGE_LABEL_BAND: f32 = 18.0;
 /// 同一欄的邊緣最多相差多少（DIP）。
 const ALIGNED: f32 = 2.0;
 /// 圖示不和文字一起換濃度：代替字級的編號。

@@ -7,16 +7,18 @@
 
 use super::compact::{fit_price, narrow_pct, text_width};
 use super::{
-    CARD_PADDING_DIP, Entry, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, Quote, SemanticColor,
-    StockStyle, StocksWidget, Trend, UiNode, column, detail_row, flush_right, format_pct,
-    format_price, in_session, is_tw_symbol, is_us_symbol, opens, period_caption, row, small_text,
-    text_node,
+    CARD_PADDING_DIP, Entry, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, PERIOD_LABEL, Quote,
+    SemanticColor, StockStyle, StocksWidget, Trend, UiNode, WidgetSize, column, detail_row,
+    flush_right, format_pct, format_price, in_session, is_tw_symbol, is_us_symbol, opens,
+    period_caption, row, small_text, text_node,
 };
 
 /// 大卡片內容的高度 (DIP)。
 const CONTENT_HEIGHT: f32 = 304.0;
-/// 標題列或頁尾，與相鄰內容的間距。
+/// 標題列、摘要（含分隔線）與頁尾，各連同與相鄰內容的間距。
 const TITLE_DIP: f32 = 26.0;
+const SUMMARY_DIP: f32 = 50.0;
+const FOOTER_DIP: f32 = 22.0;
 /// 清單各區之間的距離：六檔有走勢線時剛好放得下。
 const LIST_GAP: f32 = 6.0;
 /// 有走勢線的清單至多幾檔；再多就一行一檔。
@@ -44,7 +46,7 @@ impl Quote {
     }
 
     /// 最近五個交易日的漲跌幅（%）。
-    fn week_change(&self) -> Option<f64> {
+    pub(crate) fn week_change(&self) -> Option<f64> {
         let from = self.closes.len().checked_sub(RECENT_DAYS + 1)?;
         change_pct(*self.closes.get(from)?, *self.closes.last()?)
     }
@@ -113,9 +115,9 @@ impl StocksWidget {
         }
     }
 
-    fn period_pct(&self, entry: &Entry, pct: f64) -> UiNode {
+    pub(crate) fn period_pct(&self, entry: &Entry, text: String, pct: f64) -> UiNode {
         text_node(
-            format_pct(pct),
+            text,
             FONT_SECONDARY_MIN_DIP,
             600,
             self.period_color(entry, pct),
@@ -124,10 +126,13 @@ impl StocksWidget {
     }
 
     /// 走勢圖上方的說明：左為期間、右為期間漲跌幅。
-    pub(crate) fn period_row(&self, entry: &Entry) -> UiNode {
-        let mut cells = vec![period_caption(), UiNode::Spacer];
+    pub(crate) fn period_row(&self, label: &str, entry: &Entry) -> UiNode {
+        let mut cells = vec![
+            small_text(label, FONT_SECONDARY_MIN_DIP, false),
+            UiNode::Spacer,
+        ];
         let month = entry.quote.as_ref().and_then(Quote::month_change);
-        cells.extend(month.map(|pct| self.period_pct(entry, pct)));
+        cells.extend(month.map(|pct| self.period_pct(entry, format_pct(pct), pct)));
         row(6.0, cells)
     }
 
@@ -137,20 +142,12 @@ impl StocksWidget {
         let color = month.map_or(SemanticColor::Secondary, |pct| {
             self.period_color(entry, pct)
         });
-        self.colored_spark(entry, color)
-    }
-
-    fn period_spark_or_spacer(&self, entry: &Entry) -> UiNode {
-        if Self::has_spark(entry) {
-            self.period_spark(entry)
-        } else {
-            UiNode::Spacer
-        }
+        Self::colored_spark(entry, color)
     }
 
     pub(crate) fn render_large(&self, first: &Entry, now_ms: u64) -> UiNode {
         match self.shown_style() {
-            StockStyle::Watchlist => self.large_list(now_ms),
+            StockStyle::Watchlist => self.large_list(first, now_ms),
             StockStyle::Focus => self.large_focus(first, now_ms),
         }
     }
@@ -180,58 +177,63 @@ impl StocksWidget {
         live.then_some("交易中")
     }
 
-    /// 4×4 清單：摘要、全部股票，左下角是更新時間。不另寫標題，走勢的期間與更新按鈕放在頁尾，
-    /// 六檔有走勢線或三檔有明細時才都放得下。
-    fn large_list(&self, now_ms: u64) -> UiNode {
-        let detailed = self.entries.len() <= DETAILED_ROWS && !self.is_empty();
+    /// 4×4 清單：摘要、全部股票，左下角是更新時間。平時摘要就在標題列的位置，六檔有走勢線時才放得下；
+    /// 報價過期或沒有更新成功時改為標題與狀態——過去的漲跌家數沒有意義。
+    fn large_list(&self, first: &Entry, now_ms: u64) -> UiNode {
+        const PLACE: (WidgetSize, f32) = (WidgetSize::Large4x4, 304.0);
         let entries = &self.entries;
-        let summary = self.summary().filter(|_| !detailed);
-        let mut footer = vec![self.status_node(now_ms), UiNode::Spacer];
-        let mut children = Vec::new();
-        let mut available = CONTENT_HEIGHT - TITLE_DIP;
+        let current = self.title_mark(first, PLACE.0, now_ms).is_none();
+        let summary = self.summary(true).filter(|_| current);
+        let footer = self.footer(now_ms);
+        if entries.len() <= DETAILED_ROWS {
+            let mut children = vec![self.list_title(first, PLACE, None, now_ms)];
+            children.extend(self.detailed_rows(entries, now_ms));
+            children.push(footer);
+            return card(children, LIST_GAP, false);
+        }
+        let mut children = Vec::with_capacity(4);
+        let mut available = CONTENT_HEIGHT - FOOTER_DIP;
         if let Some(summary) = summary {
             children.extend([summary, DIVIDER]);
-            available -= 50.0;
-        }
-        footer.extend(Self::detailed_period(entries, detailed));
-        footer.push(self.refresh.button());
-        if detailed {
-            children.extend(self.detailed_rows(entries, now_ms));
-            children.push(row(8.0, footer));
-            return card(children, 8.0, false);
-        }
-        if entries.len() > CHART_ROWS {
-            children.push(self.line_rows(entries, available, now_ms));
+            available -= SUMMARY_DIP;
         } else {
-            children.push(self.chart_rows(entries, true, now_ms));
+            children.push(self.list_title(first, PLACE, None, now_ms));
+            available -= TITLE_DIP;
         }
-        children.push(row(8.0, footer));
+        children.push(if entries.len() > CHART_ROWS {
+            self.line_rows(entries, available, now_ms)
+        } else {
+            self.chart_rows(entries, (78.0, 56.0, PRICE_WIDTH), now_ms)
+        });
+        children.push(footer);
         card(children, LIST_GAP, false)
     }
 
     /// 6×4 清單：左側是第一檔的明細，右側是摘要與其他全部股票。
     fn wide_list(&self, first: &Entry, now_ms: u64) -> UiNode {
         const LEFT: f32 = 184.0;
-        let mut left = vec![self.symbol_name_row(first, 18, now_ms)];
-        if self.is_empty() {
-            left.extend([self.empty_message(now_ms), self.period_spark(first)]);
+        let place = (WidgetSize::XLarge6x4, LEFT);
+        let mut left = vec![
+            row(6.0, self.symbol_title_cells(first, 18, place, now_ms)),
+            self.hero_price(first, LEFT),
+        ];
+        if Self::has_spark(first) {
+            left.push(column(
+                4.0,
+                vec![
+                    self.period_row(PERIOD_LABEL, first),
+                    self.period_spark(first),
+                ],
+            ));
         } else {
-            left.push(self.hero_price(first, LEFT));
-            if Self::has_spark(first) {
-                left.push(column(
-                    4.0,
-                    vec![self.period_row(first), self.period_spark(first)],
-                ));
-            } else {
-                left.push(UiNode::Spacer);
-            }
-            left.push(column(3.0, self.facts(first, 5, now_ms)));
-            left.push(self.status_node(now_ms));
+            left.push(UiNode::Spacer);
         }
+        left.push(column(3.0, self.facts(first, 5, now_ms)));
+        left.push(self.footer(now_ms));
         let rest = self.entries.get(1..).unwrap_or_default();
-        let detailed = rest.len() <= DETAILED_ROWS && !self.is_empty();
+        let detailed = rest.len() <= DETAILED_ROWS;
         let right_gap = if detailed { 8.0 } else { LIST_GAP };
-        let summary = self.summary().filter(|_| !detailed);
+        let summary = self.summary(false).filter(|_| !detailed);
         // 摘要算的是全部股票，標題也寫全部
         let heading = if summary.is_some() {
             format!("全部 {} 檔", self.entries.len())
@@ -242,7 +244,6 @@ impl StocksWidget {
             text_node(heading, 13.0, 600, SemanticColor::Secondary, false),
             UiNode::Spacer,
         ];
-        title.extend(Self::detailed_period(rest, detailed && rest.len() > 1));
         title.push(self.refresh.button());
         let mut right = vec![row(8.0, title)];
         if let ([only], true) = (rest, detailed) {
@@ -258,12 +259,12 @@ impl StocksWidget {
             let mut available = CONTENT_HEIGHT - TITLE_DIP;
             if let Some(summary) = summary {
                 right.extend([summary, DIVIDER]);
-                available -= 50.0;
+                available -= SUMMARY_DIP;
             }
             right.push(if rest.len() > CHART_ROWS {
                 self.line_rows(rest, available, now_ms)
             } else {
-                self.chart_rows(rest, false, now_ms)
+                self.chart_rows(rest, (63.0, 54.0, 61.0), now_ms)
             });
         }
         card(
@@ -279,11 +280,8 @@ impl StocksWidget {
 
     /// 4×4 焦點：當日報價與昨收、一個月走勢與區間、最近五個交易日。
     fn large_focus(&self, first: &Entry, now_ms: u64) -> UiNode {
-        let mut children = vec![self.symbol_title_row(first, 24, None, now_ms)];
-        if self.is_empty() {
-            children.extend([self.empty_message(now_ms), self.period_spark(first)]);
-            return card(children, 8.0, false);
-        }
+        let place = (WidgetSize::Large4x4, 304.0);
+        let mut children = vec![self.symbol_title_row(first, 24, place, now_ms)];
         children.push(row(
             16.0,
             vec![
@@ -292,7 +290,7 @@ impl StocksWidget {
             ],
         ));
         children.extend(self.history(first));
-        let mut footer = vec![self.status_node(now_ms), UiNode::Spacer];
+        let mut footer = vec![self.footer(now_ms), UiNode::Spacer];
         footer.extend(Self::market_and_currency(first, now_ms));
         children.push(row(8.0, footer));
         card(children, 8.0, false)
@@ -301,7 +299,15 @@ impl StocksWidget {
     /// 6×4 焦點：左欄是報價與各期間的數字，右欄是走勢、區間與最近五個交易日。
     fn wide_focus(&self, first: &Entry, now_ms: u64) -> UiNode {
         const LEFT: f32 = 168.0;
-        let mut left = vec![self.symbol_name_row(first, 14, now_ms)];
+        let place = (WidgetSize::XLarge6x4, LEFT);
+        let left = vec![
+            row(6.0, self.symbol_title_cells(first, 14, place, now_ms)),
+            self.hero_price(first, LEFT),
+            DIVIDER,
+            column(6.0, self.facts(first, 7, now_ms)),
+            UiNode::Spacer,
+            self.footer(now_ms),
+        ];
         let mut head = Vec::new();
         if Self::has_spark(first) {
             head.push(period_caption());
@@ -310,25 +316,18 @@ impl StocksWidget {
         head.extend(Self::market_and_currency(first, now_ms));
         head.push(self.refresh.button());
         let mut right = vec![row(8.0, head)];
-        if self.is_empty() {
-            left.extend([self.empty_message(now_ms), UiNode::Spacer]);
-            right.push(self.period_spark(first));
-        } else {
-            left.extend([
-                self.hero_price(first, LEFT),
-                DIVIDER,
-                column(3.0, self.facts(first, 7, now_ms)),
-                UiNode::Spacer,
-                self.status_node(now_ms),
-            ]);
-            let mut history = self.history(first);
-            // 期間說明已經在右欄頂端
-            if Self::has_spark(first) {
-                history.remove(0);
-                history[0] = column(4.0, vec![self.period_spark(first), Self::range_row(first)]);
-            }
-            right.extend(history);
+        let mut history = self.history(first);
+        if Self::has_spark(first) {
+            // 期間說明已經在右欄頂端；圖夠大，另外標出兩端
+            history.remove(0);
+            let end = |text| text_node(text, 11.5, 500, SemanticColor::Tertiary, false);
+            let ends = row(0.0, vec![end("1 個月前"), UiNode::Spacer, end("最新")]);
+            history[0] = column(
+                4.0,
+                vec![self.period_spark(first), ends, Self::range_row(first)],
+            );
         }
+        right.extend(history);
         card(
             vec![
                 column(8.0, left).with_width(LEFT),
@@ -373,13 +372,13 @@ impl StocksWidget {
         }
         if quote.time_s > 0 {
             let time = self.format_local_time(quote.time_s, now_ms);
-            rows.push(detail_row("報價", time));
+            rows.push(detail_row("報價時間", time));
         }
         rows
     }
 
-    /// 期間明細，由重要到次要，至多 `limit` 列；沒有的數字不列。
-    fn facts(&self, entry: &Entry, limit: usize, now_ms: u64) -> Vec<UiNode> {
+    /// 期間明細（2×4 為四列、6×4 焦點為七列），由重要到次要，至多 `limit` 列；沒有的數字不列。
+    pub(crate) fn facts(&self, entry: &Entry, limit: usize, now_ms: u64) -> Vec<UiNode> {
         let Some(quote) = &entry.quote else {
             return Vec::new();
         };
@@ -406,13 +405,13 @@ impl StocksWidget {
                 extremes.map(|(_, low)| low).filter(|p| *p < 0.0),
             ),
             (quote.time_s > 0)
-                .then(|| detail_row("報價", self.format_local_time(quote.time_s, now_ms))),
+                .then(|| detail_row("報價時間", self.format_local_time(quote.time_s, now_ms))),
         ];
         rows.into_iter().flatten().take(limit).collect()
     }
 
     /// 期間漲跌明細：與當日漲跌相同的紅綠與箭頭。
-    fn change_row(&self, entry: &Entry, label: &str, pct: f64) -> UiNode {
+    pub(crate) fn change_row(&self, entry: &Entry, label: &str, pct: f64) -> UiNode {
         row(
             8.0,
             vec![
@@ -507,7 +506,7 @@ impl StocksWidget {
             column(
                 4.0,
                 vec![
-                    self.period_row(entry),
+                    self.period_row(PERIOD_LABEL, entry),
                     self.period_spark(entry),
                     Self::range_row(entry),
                 ],
@@ -518,7 +517,8 @@ impl StocksWidget {
     }
 
     /// 漲跌家數、表現最好與最差的一檔；有漲跌的股票不到四檔時清單本身就看得出來。
-    fn summary(&self) -> Option<UiNode> {
+    /// `refresh` 時最右邊放更新按鈕（摘要就是卡片的第一列）。
+    fn summary(&self, refresh: bool) -> Option<UiNode> {
         let mut ranked: Vec<(&Entry, f64, Trend)> = self
             .entries
             .iter()
@@ -552,29 +552,33 @@ impl StocksWidget {
             counts.push(tally(format!("平 {flat}"), Trend::Flat));
         }
         counts.push(UiNode::Spacer);
-        let mover = |title: &str, (entry, pct, _): &(&Entry, f64, Trend)| {
-            column(
-                1.0,
-                vec![
-                    label(title),
-                    row(
-                        4.0,
-                        vec![
-                            Self::symbol_node(entry, FONT_SECONDARY_MIN_DIP, 8),
-                            text_node(
-                                narrow_pct(*pct),
-                                FONT_SECONDARY_MIN_DIP,
-                                600,
-                                self.entry_color(entry),
-                                true,
-                            ),
-                            UiNode::Spacer,
-                        ],
-                    ),
-                ],
-            )
-            .with_flex_share(1.0)
-        };
+        let mover =
+            |title: &str, button: Option<UiNode>, (entry, pct, _): &(&Entry, f64, Trend)| {
+                column(
+                    1.0,
+                    vec![
+                        match button {
+                            Some(button) => row(4.0, vec![label(title), UiNode::Spacer, button]),
+                            None => label(title),
+                        },
+                        row(
+                            4.0,
+                            vec![
+                                Self::symbol_node(entry, FONT_SECONDARY_MIN_DIP, 8),
+                                text_node(
+                                    narrow_pct(*pct),
+                                    FONT_SECONDARY_MIN_DIP,
+                                    600,
+                                    self.entry_color(entry),
+                                    true,
+                                ),
+                                UiNode::Spacer,
+                            ],
+                        ),
+                    ],
+                )
+                .with_flex_share(1.0)
+            };
         Some(row(
             8.0,
             vec![
@@ -583,27 +587,29 @@ impl StocksWidget {
                 } else {
                     64.0
                 }),
-                mover("表現最佳", ranked.first()?),
-                mover("表現最差", ranked.last()?),
+                mover("表現最佳", None, ranked.first()?),
+                mover(
+                    "表現最差",
+                    refresh.then(|| self.refresh.button()),
+                    ranked.last()?,
+                ),
             ],
         ))
     }
 
-    /// 一檔兩行、中間是走勢線；`month` 時走勢線旁另列一個月漲跌幅。
-    fn chart_rows(&self, entries: &[Entry], month: bool, now_ms: u64) -> UiNode {
-        const NAME: f32 = 78.0;
-        const MONTH: f32 = 56.0;
+    /// 一檔兩行：名稱、走勢線、一個月漲跌幅、現價與當日漲跌。走勢線與
+    /// 一個月的數字用次要色，紅綠只有「今日」一欄：同一列不會一紅一綠，與 2×4 的清單相同。
+    /// `widths` 為名稱、一個月漲跌幅與價格三欄的寬度。
+    fn chart_rows(&self, entries: &[Entry], widths: (f32, f32, f32), now_ms: u64) -> UiNode {
+        let (name, month, price_w) = widths;
         let mut rows = Vec::with_capacity(entries.len() + 1);
         if entries.iter().any(Self::has_spark) {
             rows.push(row(
                 8.0,
                 vec![
-                    row(0.0, vec![UiNode::Spacer]).with_width(NAME),
+                    row(0.0, vec![UiNode::Spacer]).with_width(name),
                     period_caption().with_flex_share(1.0),
-                    right_cell(
-                        small_text("今日", FONT_SECONDARY_MIN_DIP, false),
-                        PRICE_WIDTH,
-                    ),
+                    right_cell(small_text("今日", FONT_SECONDARY_MIN_DIP, false), price_w),
                 ],
             ));
         }
@@ -614,27 +620,27 @@ impl StocksWidget {
                 slot.push(UiNode::Spacer);
                 column(0.0, slot)
             };
-            let (price, size) = Self::price_in(entry, 13.0, 13.0, PRICE_WIDTH);
-            let mut cells = vec![
+            let (price, size) = Self::price_in(entry, 13.0, 13.0, price_w);
+            let change = entry.quote.as_ref().and_then(Quote::month_change);
+            let change = change.map(|pct| {
+                let text = format_pct(pct);
+                let color = SemanticColor::Secondary;
+                flush_right(text_node(text, FONT_SECONDARY_MIN_DIP, 500, color, true))
+            });
+            let cells = vec![
                 middle(vec![
                     Self::symbol_node(entry, 13.0, 12),
                     self.name_node(entry, FONT_SECONDARY_MIN_DIP, 12, now_ms),
                 ])
-                .with_width(NAME),
-                self.period_spark(entry).with_flex_share(1.0),
-            ];
-            if month {
-                let pct = entry.quote.as_ref().and_then(Quote::month_change);
-                let cell = pct.map(|pct| flush_right(self.period_pct(entry, pct)));
-                cells.push(middle(cell.into_iter().collect()).with_width(MONTH));
-            }
-            cells.push(
+                .with_width(name),
+                Self::neutral_spark(entry).with_flex_share(1.0),
+                middle(change.into_iter().collect()).with_width(month),
                 middle(vec![
                     flush_right(text_node(price, size, 500, self.price_color(entry), true)),
                     flush_right(self.pct_node(entry, FONT_SECONDARY_MIN_DIP)),
                 ])
-                .with_width(PRICE_WIDTH),
-            );
+                .with_width(price_w),
+            ];
             opens(entry, row(8.0, cells))
         }));
         column(0.0, rows)
@@ -666,23 +672,17 @@ impl StocksWidget {
         column(gap, rows.collect())
     }
 
-    /// 每檔列明細時沒有欄首，走勢期間寫在標題列（4×4 是頁尾）。
-    fn detailed_period(entries: &[Entry], detailed: bool) -> Option<UiNode> {
-        (detailed && entries.iter().any(Self::has_spark)).then(period_caption)
-    }
-
     /// 代號、名稱、現價與漲跌幅同一行。
     fn quote_row(&self, entry: &Entry, now_ms: u64) -> UiNode {
         let (price, size) = Self::price_in(entry, 15.0, 13.0, 84.0);
-        let line = row(
-            8.0,
-            vec![
-                self.symbol_name_row(entry, 12, now_ms).with_flex_share(1.0),
-                text_node(price, size, 600, self.price_color(entry), true),
-                self.pct_node(entry, FONT_BODY_MIN_DIP),
-            ],
-        );
-        opens(entry, line)
+        let mut cells = vec![
+            self.symbol_name_row(entry, 12, now_ms).with_flex_share(1.0),
+            text_node(price, size, 600, self.price_color(entry), true),
+        ];
+        if entry.quote.is_some() {
+            cells.push(self.pct_node(entry, FONT_BODY_MIN_DIP));
+        }
+        opens(entry, row(8.0, cells))
     }
 
     /// 三檔以內：每一檔有自己的走勢圖與明細，之間以細線分開。
@@ -705,7 +705,8 @@ impl StocksWidget {
                 block.push(row(
                     14.0,
                     vec![
-                        self.period_spark_or_spacer(entry).with_flex_share(1.0),
+                        // 上面那一行寫的是當日漲跌，走勢線自己標一個月的
+                        column(2.0, self.month_spark(entry)).with_flex_share(1.0),
                         column(0.0, facts).with_width(144.0),
                     ],
                 ));

@@ -250,6 +250,8 @@ impl Visit<'_> {
         self.terminal.send(COMMAND);
         let mut sent = Instant::now();
         let mut retyped = false;
+        // 從哪一刻起看得到 `/usage`，而選單沒有標示停在哪裡
+        let mut bare: Option<Instant> = None;
         // 輸入列剛好是 `/usage`，而且選單（有的話）也停在它上面
         loop {
             let lines = done!(self.next());
@@ -257,12 +259,19 @@ impl Visit<'_> {
             let menu = suggestion(&lines);
             if typed.as_deref() == Some(COMMAND) {
                 match menu {
-                    Some(COMMAND) => break,
-                    // 沒有選單的版本：等一下確定不會再出現
-                    None if sent.elapsed() > self.pace.again => break,
-                    _ => {}
+                    Some(COMMAND) if marked(&lines) => break,
+                    // 沒有選單或沒有標示選項的版本：可能只畫到一半，等一下確定不會再變。
+                    // 由看到字的時候算起，電腦很忙時字本來就晚到，選單可能緊接在後
+                    Some(COMMAND) | None => {
+                        if bare.get_or_insert_with(Instant::now).elapsed() > self.pace.again {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(_) => {}
                 }
             }
+            bare = None;
             if sent.elapsed() > 2 * self.pace.again {
                 // 剛啟動時的按鍵可能沒有收到；只有輸入列還是空的才重新輸入
                 if retyped || typed.as_deref() != Some("") {
@@ -399,6 +408,17 @@ fn suggestion(lines: &[String]) -> Option<&str> {
         .chain(menu.iter().map(|line| plain(line)))
         .find(|line| line.starts_with('/'))
         .and_then(|line| line.split_whitespace().next())
+}
+
+/// 指令選單有 `❯` 標示目前的選項。
+fn marked(lines: &[String]) -> bool {
+    let below = lines.iter().rposition(|line| rule(line));
+    below.is_some_and(|at| {
+        lines[at + 1..]
+            .iter()
+            .filter_map(|line| selected(line))
+            .any(|line| line.starts_with('/'))
+    })
 }
 
 /// 用量畫面的文字（從分頁標題開始）；不是用量畫面時為 `None`。

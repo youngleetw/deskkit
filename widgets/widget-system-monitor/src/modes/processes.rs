@@ -3,15 +3,16 @@
 use std::cell::Cell;
 
 use deskkit_sdk::{
-    MemoryDetailSnapshot, PerformanceBatch, ProcessSample, SemanticColor, UiNode, WidgetSize,
+    MaskedTelemetryBatch, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, SemanticColor,
+    UiNode, WidgetSize,
 };
 
 use crate::ranking::{
-    MAX_ENTRIES, Ranking, Shape, SortBy, bar_ratio, fit_missing, list_row, load_color, name_parts,
-    name_text, value_text,
+    MAX_ENTRIES, Ranking, Shape, SortBy, fit_missing, list_row, load_color, name_parts, name_text,
+    value_text,
 };
 use crate::shared::{
-    Blank, Fact, LABEL_SIZE, bar, caption, card, centered, display_bytes, empty_card, fact_rows,
+    Fact, LABEL_SIZE, bar, caption, card, centered, display_bytes, empty_card, fact_rows,
     fact_tiles, fixed_column, flex_column, format_bytes, format_pair, hero, meter, note, ratio_of,
     row, section_card, slim_card, split_card, spread, stack, text, title,
 };
@@ -125,6 +126,14 @@ impl Processes {
         !self.ranking.is_empty()
     }
 
+    /// 收下已使用的記憶體；回傳看得見的內容是否改變。
+    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        batch
+            .memory
+            .as_ref()
+            .is_some_and(|memory| self.ranking.set_memory_used(memory.used_bytes))
+    }
+
     /// 收下一筆進階效能資料；回傳看得見的內容是否改變。
     pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
         let mut dirty = self.ranking.performance(batch);
@@ -149,8 +158,23 @@ impl Processes {
         }
     }
 
-    /// 前 `count` 名的比例橫條：處理器以 100% 為全長，記憶體沒有上限而以第一名為全長。
-    fn bar_rows(sort: SortBy, entries: &[ProcessSample], count: usize) -> Vec<UiNode> {
+    /// 1×2 一行放得下的標題。
+    const fn brief_heading(sort: SortBy) -> &'static str {
+        match sort {
+            SortBy::Cpu => "處理器",
+            SortBy::Memory => "記憶體",
+        }
+    }
+
+    const fn other(sort: SortBy) -> SortBy {
+        match sort {
+            SortBy::Cpu => SortBy::Memory,
+            SortBy::Memory => SortBy::Cpu,
+        }
+    }
+
+    /// 前 `count` 名的比例橫條。
+    fn bar_rows(&self, sort: SortBy, entries: &[ProcessSample], count: usize) -> Vec<UiNode> {
         entries
             .iter()
             .take(count)
@@ -158,7 +182,7 @@ impl Processes {
                 meter(
                     &entry.name,
                     value_text(sort, entry),
-                    bar_ratio(sort, entries, entry),
+                    self.ranking.bar_ratio(sort, entry),
                     load_color(sort, entry, SemanticColor::Accent),
                     LABEL_SIZE,
                 )
@@ -167,12 +191,12 @@ impl Processes {
     }
 
     /// 全系統的合計：處理序、執行緒與已配置的記憶體。
-    fn totals(&self, pair: bool) -> Vec<Fact> {
+    fn totals(&self, pair: bool, threads: bool) -> Vec<Fact> {
         self.memory_drawn.set(true);
         let mut facts: Vec<Fact> = Vec::with_capacity(3);
-        if let Some((processes, threads)) = self.ranking.counts() {
-            facts.push(("處理序", processes));
-            facts.push(("執行緒", threads));
+        facts.extend(self.ranking.process_count().map(|count| ("處理序", count)));
+        if threads {
+            facts.extend(self.ranking.counts().map(|(_, count)| ("執行緒", count)));
         }
         facts.extend(self.memory_detail.as_ref().map(|m| {
             let value = if pair {
@@ -192,8 +216,8 @@ impl Processes {
         self.memory_drawn.set(false);
         let sort = self.sort_by;
         let count = match size {
-            WidgetSize::Narrow1x2 => 2,
-            WidgetSize::Short2x1 | WidgetSize::Small2x2 => 3,
+            WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => 2,
+            WidgetSize::Small2x2 => 3,
             WidgetSize::Medium4x2 => 6,
             WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => MAX_ENTRIES,
         };
@@ -203,14 +227,12 @@ impl Processes {
             if size == WidgetSize::XLarge6x4 && !self.ranking.is_empty() {
                 return self.render_wide(waiting);
             }
-            let heading = match (size, sort) {
-                (WidgetSize::Narrow1x2, SortBy::Cpu) => "處理器",
-                (WidgetSize::Narrow1x2, SortBy::Memory) => "記憶體",
-                _ => Self::heading(sort),
+            let heading = if size == WidgetSize::Narrow1x2 {
+                Self::brief_heading(sort)
+            } else {
+                Self::heading(sort)
             };
-            let rows = if size == WidgetSize::Medium4x2 { 4 } else { 6 };
-            let blank = Blank::Tracks(&[""; 6][..rows]);
-            return empty_card(size, heading, waiting, blank);
+            return empty_card(size, heading, "processes", waiting);
         };
         match (size, self.style) {
             (WidgetSize::Narrow1x2, _) => self.render_narrow(entries),
@@ -228,16 +250,21 @@ impl Processes {
             }
             (WidgetSize::Small2x2, Style::Bars) => {
                 let mut children = vec![title(Self::heading(sort)), UiNode::Spacer];
-                children.extend(Self::bar_rows(sort, entries, 3));
+                children.extend(self.bar_rows(sort, entries, 3));
                 card(3.0, children)
             }
             (WidgetSize::Medium4x2, Style::List) => {
-                let left = vec![
+                let mut left = vec![
                     title(Self::heading(sort)),
-                    UiNode::Spacer,
                     row(5.0, name_parts(leader, 15.0, 600)),
-                    hero_value(sort, leader, 36.0),
+                    hero_value(sort, leader, 34.0),
+                    UiNode::Spacer,
                 ];
+                left.extend(
+                    self.ranking
+                        .process_count()
+                        .map(|count| note(format!("{count} 個處理序"))),
+                );
                 let mut right =
                     spread(rest.iter().map(|e| list_row(sort, e, 12.5, true)).collect());
                 if rest.len() < 5 {
@@ -249,7 +276,7 @@ impl Processes {
                 )
             }
             (WidgetSize::Medium4x2, Style::Bars) => {
-                let mut rows = Self::bar_rows(sort, entries, 6);
+                let mut rows = self.bar_rows(sort, entries, 6);
                 let right = rows.split_off(rows.len().min(3));
                 let mut columns = vec![flex_column(2.0, spread(rows))];
                 if !right.is_empty() {
@@ -263,16 +290,20 @@ impl Processes {
         }
     }
 
-    /// 直條放前兩名：名稱與數值，橫條風格再加上比例。
+    /// 直條放排序依據與前兩名：名稱與數值，橫條風格再加上比例。
     fn render_narrow(&self, entries: &[ProcessSample]) -> UiNode {
         let sort = self.sort_by;
         // 「1,023 MB」等級的容量在 52 DIP 裡只放得下較小的字
         let size = if sort == SortBy::Cpu { 17.0 } else { 13.0 };
-        let mut children = Vec::with_capacity(3);
+        let mut children = Vec::with_capacity(5);
+        children.push(centered(
+            Self::brief_heading(sort),
+            LABEL_SIZE,
+            600,
+            SemanticColor::Secondary,
+        ));
         for entry in entries {
-            if !children.is_empty() {
-                children.push(UiNode::Spacer);
-            }
+            children.push(UiNode::Spacer);
             let mut block = vec![
                 centered(&entry.name, LABEL_SIZE, 400, SemanticColor::Secondary),
                 centered(
@@ -284,7 +315,7 @@ impl Processes {
             ];
             if self.style == Style::Bars {
                 block.push(bar(
-                    bar_ratio(sort, entries, entry),
+                    self.ranking.bar_ratio(sort, entry),
                     load_color(sort, entry, SemanticColor::Accent),
                 ));
             }
@@ -293,43 +324,46 @@ impl Processes {
         slim_card(2.0, children)
     }
 
-    /// 橫條放前三名，一名一行。
+    /// 橫條放標題與前兩名，一名一行。
     fn render_short(&self, entries: &[ProcessSample]) -> UiNode {
         let sort = self.sort_by;
-        let rows = entries
-            .iter()
-            .map(|entry| {
-                if self.style == Style::List {
-                    return list_row(sort, entry, LABEL_SIZE, false);
-                }
-                crate::shared::line_meter(
-                    name_text(entry, LABEL_SIZE, 400),
-                    value_text(sort, entry),
-                    bar_ratio(sort, entries, entry),
-                    load_color(sort, entry, SemanticColor::Accent),
-                    (46.0, 46.0),
-                )
-            })
-            .collect();
-        slim_card(1.0, rows)
+        let rows = entries.iter().map(|entry| {
+            if self.style == Style::List {
+                return list_row(sort, entry, LABEL_SIZE, false);
+            }
+            crate::shared::line_meter(
+                name_text(entry, LABEL_SIZE, 400),
+                value_text(sort, entry),
+                self.ranking.bar_ratio(sort, entry),
+                load_color(sort, entry, SemanticColor::Accent),
+                (46.0, 46.0),
+            )
+        });
+        let mut children = vec![title(Self::heading(sort))];
+        children.extend(rows);
+        slim_card(0.0, children)
     }
 
-    /// 2×4：整份排行與全系統合計。
+    /// 2×4：整份排行與全系統合計；清單風格再列出另一種排行的前兩名。
     fn render_tall(&self, entries: &[ProcessSample]) -> UiNode {
         let sort = self.sort_by;
         let mut children = vec![title(Self::heading(sort))];
         if self.style == Style::List {
             children.extend(entries.iter().map(|e| list_row(sort, e, LABEL_SIZE, false)));
         } else {
-            children.extend(Self::bar_rows(sort, entries, 6));
+            children.extend(self.bar_rows(sort, entries, 7));
         }
-        let gap = if self.style == Style::List { 8.0 } else { 3.0 };
+        let gap = if self.style == Style::List { 2.0 } else { 1.0 };
         let mut blocks = vec![stack(gap, children)];
-        let mut totals = self.totals(false);
-        if self.style == Style::Bars {
-            // 橫條一名兩行：合計只留處理序與執行緒
-            totals.truncate(2);
+        if self.style == Style::List {
+            let other = Self::other(sort);
+            blocks.extend(
+                self.ranking
+                    .block(other, Self::heading(other), 2, Shape::Names),
+            );
         }
+        // 橫條一名兩行：合計只留處理序與已配置
+        let mut totals = self.totals(false, self.style == Style::List);
         for fact in &mut totals {
             if fact.0 == COMMITTED {
                 fact.0 = "已配置";
@@ -344,10 +378,7 @@ impl Processes {
     /// 4×4 清單：前 8 名同時列出處理器與記憶體，下方是另一種排行的前三名與全系統合計。
     fn large_list(&self, sort: SortBy) -> UiNode {
         const COLUMNS: [&str; 2] = ["處理器", "記憶體"];
-        let other = match sort {
-            SortBy::Cpu => SortBy::Memory,
-            SortBy::Memory => SortBy::Cpu,
-        };
+        let other = Self::other(sort);
         let mut blocks = Vec::with_capacity(3);
         blocks.extend(self.ranking.spaced_block(
             sort,
@@ -360,20 +391,25 @@ impl Processes {
             self.ranking
                 .block(other, Self::heading(other), 3, Shape::Counted),
         );
-        let totals = self.totals(false);
+        let totals = self.totals(false, true);
         if !totals.is_empty() {
             blocks.push(fact_tiles(totals, 3));
         }
         section_card(blocks)
     }
 
-    /// 4×4 橫條：兩種排行各六名，最下為全系統合計。
-    fn large_bars(&self, waiting: &str) -> UiNode {
-        let order = match self.sort_by {
+    /// 兩份排行都列出時的先後：設定的排序依據在前。
+    const fn order(&self) -> [SortBy; 2] {
+        match self.sort_by {
             SortBy::Cpu => [SortBy::Cpu, SortBy::Memory],
             SortBy::Memory => [SortBy::Memory, SortBy::Cpu],
-        };
-        let mut blocks: Vec<UiNode> = order
+        }
+    }
+
+    /// 4×4 橫條：兩種排行各六名，最下為全系統合計。
+    fn large_bars(&self, waiting: &str) -> UiNode {
+        let mut blocks: Vec<UiNode> = self
+            .order()
             .into_iter()
             .map(|sort| self.list_or_waiting(sort, (6, 2.0), Shape::Bars(110.0), waiting))
             .collect();
@@ -401,10 +437,10 @@ impl Processes {
             .unwrap_or_else(|| stack(4.0, vec![crate::shared::section(heading), note(waiting)]))
     }
 
-    /// 6×4：兩份排行並列，下方是全系統合計。清單風格每一名同時列出處理器與記憶體。
+    /// 6×4：兩份排行並列，下方是全系統合計。
     fn render_wide(&self, waiting: &str) -> UiNode {
         let shape = match self.style {
-            Style::List => Shape::Table(["處理器", "記憶體"]),
+            Style::List => Shape::Mini,
             Style::Bars => Shape::Bars(84.0),
         };
         let gap = if self.style == Style::List {
@@ -416,12 +452,10 @@ impl Processes {
             self.list_or_waiting(sort, (MAX_ENTRIES, gap), shape, waiting)
                 .with_flex_share(1.0)
         };
-        let lists = row(
-            16.0,
-            vec![list(SortBy::Cpu), UiNode::v_divider(), list(SortBy::Memory)],
-        );
+        let [first, second] = self.order().map(list);
+        let lists = row(16.0, vec![first, UiNode::v_divider(), second]);
         let mut blocks = vec![lists];
-        let mut totals = self.totals(true);
+        let mut totals = self.totals(true, true);
         let commit = self
             .memory_detail
             .as_ref()

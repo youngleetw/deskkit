@@ -50,11 +50,11 @@ pub struct Away {
     display_off: bool,
     /// 工作階段已中斷：遠端桌面關閉連線、切換到別的使用者
     disconnected: bool,
-    /// 螢幕關閉或中斷的時間，與當時最後一次輸入的時間（`GetTickCount`）
+    /// 鎖定、螢幕關閉或中斷的時間，與當時最後一次輸入的時間（`GetTickCount`）
     left: Option<(Instant, Option<u32>)>,
 }
 
-/// 螢幕關閉或中斷期間多久確認一次使用者是不是回來了。正常由 Windows 的通知告知，這只是保底。
+/// 鎖定、螢幕關閉或中斷期間多久確認一次使用者是不是回來了。正常由 Windows 的通知告知，這只是保底。
 const PRESENCE_CHECK: Duration = Duration::from_secs(60);
 /// 剛收到通知時，查詢的結果可能還沒更新；關螢幕的那一下按鍵也算輸入。
 const PRESENCE_GRACE: Duration = Duration::from_secs(5);
@@ -66,20 +66,22 @@ impl Away {
         self.locked || self.asleep || self.display_off || self.disconnected
     }
 
-    /// 下一次該醒來確認使用者是不是回來了的時間。鎖定或睡眠中不必：解除鎖定時全部清除。
+    /// 下一次該醒來確認使用者是不是回來了的時間。睡眠中不必：喚醒時一定有通知。
     #[must_use]
     pub fn check_at(&self, now: Instant) -> Option<Instant> {
-        let watched = (self.display_off || self.disconnected) && !self.locked && !self.asleep;
+        let watched = (self.locked || self.display_off || self.disconnected) && !self.asleep;
         watched.then(|| now + PRESENCE_CHECK)
     }
 
-    /// 螢幕關閉之後又有輸入、或中斷的工作階段其實使用中：通知沒有收到，解除那個原因。
+    /// 螢幕關閉之後又有輸入、中斷的工作階段其實使用中，或 Windows 說並沒有鎖定：通知沒有收到，
+    /// 解除那個原因（遠端桌面重新連線時，解除鎖定的通知可能漏掉）。
     /// 回傳是否有改變。
     fn recheck(
         &mut self,
         now: Instant,
         last_input: impl FnOnce() -> Option<u32>,
         connected: impl FnOnce() -> bool,
+        unlocked: impl FnOnce() -> bool,
     ) -> bool {
         let Some((since, input_then)) = self.left else {
             return false;
@@ -99,13 +101,17 @@ impl Away {
         if self.disconnected && connected() {
             self.disconnected = false;
         }
+        if self.locked && unlocked() {
+            // 與收到解除鎖定的通知相同：有人在螢幕前面，其他原因也不再算數
+            *self = Self::default();
+        }
         self.note_left(now, || None);
         before != *self
     }
 
-    /// 記下離開的時間；沒有螢幕關閉也沒有中斷時清除。
+    /// 記下離開的時間；沒有鎖定、螢幕關閉也沒有中斷時清除。
     fn note_left(&mut self, now: Instant, input: impl FnOnce() -> Option<u32>) {
-        if !self.display_off && !self.disconnected {
+        if !self.locked && !self.display_off && !self.disconnected {
             self.left = None;
         } else if self.left.is_none() {
             self.left = Some((now, input()));
@@ -195,6 +201,34 @@ impl CacheRelease {
         let release = self.due().is_some_and(|due| now >= due);
         self.done |= release;
         release
+    }
+}
+
+/// 啟動後多久才交還啟動時的暫存。
+const TRIM_AFTER: Duration = Duration::from_secs(10);
+
+/// 啟動時的暫存只交還一次。不為它另外喚醒主迴圈：到時間後的第一輪順便做。
+#[derive(Debug)]
+pub struct StartupTrim {
+    due: Option<Instant>,
+}
+
+impl StartupTrim {
+    /// 由啟動完成的時間算起。
+    #[must_use]
+    pub fn new(now: Instant) -> Self {
+        Self {
+            due: Some(now + TRIM_AFTER),
+        }
+    }
+
+    /// 主迴圈每一輪呼叫；`calm` 表示沒有動畫。回傳 `true` 時立即交還。
+    pub fn tick(&mut self, calm: bool, now: Instant) -> bool {
+        let trim = calm && self.due.is_some_and(|due| now >= due);
+        if trim {
+            self.due = None;
+        }
+        trim
     }
 }
 
@@ -292,13 +326,14 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
     true
 }
 
-/// 每次醒來時呼叫：螢幕開啟或重新連線的通知沒有收到時，仍能發現使用者已經回來。
+/// 每次醒來時呼叫：螢幕開啟、解除鎖定或重新連線的通知沒有收到時，仍能發現使用者已經回來。
 pub fn recheck_presence(t: &mut LifecycleTargets<'_>) {
     let mut away = *t.away;
     if !away.recheck(
         Instant::now(),
         deskkit_desktop::last_input_tick,
         deskkit_desktop::session_is_active,
+        deskkit_desktop::session_is_unlocked,
     ) {
         return;
     }
@@ -370,6 +405,16 @@ fn apply(effect: LifecycleEffect, flags: PauseFlags, t: &mut LifecycleTargets<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_leftovers_are_returned_once_when_nothing_moves() {
+        let start = Instant::now();
+        let mut trim = StartupTrim::new(start);
+        assert!(!trim.tick(true, start + Duration::from_secs(9)), "還太早");
+        assert!(!trim.tick(false, start + TRIM_AFTER), "動畫中");
+        assert!(trim.tick(true, start + Duration::from_secs(30)));
+        assert!((31..99).all(|s| !trim.tick(true, start + Duration::from_secs(s))));
+    }
 
     #[test]
     fn only_an_explicit_user_quit_installs_a_pending_update() {
@@ -652,23 +697,42 @@ mod tests {
             (start, Some(60_000)),
             (later, None),
         ] {
-            assert!(!away.recheck(at, || input, || true), "{input:?}");
+            assert!(!away.recheck(at, || input, || true, || false), "{input:?}");
         }
-        assert!(away.recheck(later, || Some(50_000), || true));
+        assert!(away.recheck(later, || Some(50_000), || true, || false));
         assert!(!away.any());
         assert_eq!(away.check_at(later), None);
 
         // 計數繞回一圈也算得對
         away.display_off = true;
         away.note_left(start, || Some(u32::MAX - 10));
-        assert!(!away.recheck(later, || Some(u32::MAX - 500), || true));
-        assert!(away.recheck(later, || Some(9_000), || true));
+        assert!(!away.recheck(later, || Some(u32::MAX - 500), || true, || false));
+        assert!(away.recheck(later, || Some(9_000), || true, || false));
 
         away.disconnected = true;
         away.note_left(start, || None);
-        assert!(!away.recheck(later, || None, || false));
-        assert!(away.recheck(later, || None, || true));
+        assert!(!away.recheck(later, || None, || false, || false));
+        assert!(away.recheck(later, || None, || true, || false));
         assert!(!away.any());
+    }
+
+    #[test]
+    fn a_missed_unlock_never_leaves_the_cards_frozen() {
+        let start = Instant::now();
+        let mut away = Away {
+            locked: true,
+            display_off: true,
+            ..Away::default()
+        };
+        away.note_left(start, || Some(1_000));
+        assert_eq!(away.check_at(start), Some(start + PRESENCE_CHECK));
+        // 剛鎖定時查詢的結果可能還沒更新；真的鎖著就維持暫停
+        assert!(!away.recheck(start, || None, || false, || true));
+        let later = start + PRESENCE_CHECK;
+        assert!(!away.recheck(later, || None, || false, || false));
+        assert!(away.any());
+        assert!(away.recheck(later, || None, || false, || true));
+        assert_eq!(away, Away::default());
     }
 
     #[test]
@@ -691,14 +755,14 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_polled_while_locked_asleep_or_present() {
+    fn presence_is_checked_once_a_minute_and_never_while_asleep_or_present() {
         let now = Instant::now();
         let mut away = Away::default();
         assert_eq!(away.check_at(now), None);
-        away.display_off = true;
+        // 鎖定時整個行程每分鐘最多喚醒 2 次（`FP-11`）：這裡只用一次
         away.locked = true;
-        assert_eq!(away.check_at(now), None);
-        away.locked = false;
+        assert_eq!(away.check_at(now), Some(now + Duration::from_secs(60)));
+        away.display_off = true;
         away.asleep = true;
         assert_eq!(away.check_at(now), None);
     }

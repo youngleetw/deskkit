@@ -201,6 +201,9 @@ impl WindowRuntime<'_, '_> {
                     // 匯入工作表：Esc = 取消
                     self.close_import_sheet(super::ManagerImportChoice::Cancel);
                     self.after_input(hwnd);
+                } else if self.ui.info_popover.take().is_some() {
+                    // 「關於」面板：Esc 只關閉面板
+                    self.after_input(hwnd);
                 } else if self.escape_accounts(hwnd)
                     || self.escape_home(hwnd)
                     || self.escape_list(hwnd)

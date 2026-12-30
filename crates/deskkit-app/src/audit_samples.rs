@@ -290,6 +290,7 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         "com.deskkit.alarm" => vec![format!("{ALARM_KEY} = {DEMO_ALARMS}")],
         "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
         "com.deskkit.timer" => vec![timer_wires(now_ms)],
+        "com.deskkit.power" => battery_history_wires(now_ms, &DEMO_BATTERY_TRACKS),
         "com.deskkit.media" => vec![format!("lyrics_state = {DEMO_LYRICS}")],
         "com.deskkit.io-network" => vec![format!("net_quality_state = {DEMO_LINK}")],
         _ => Vec::new(),
@@ -336,6 +337,46 @@ fn timer_wires(now_ms: u64) -> String {
     ]
     .map(|state| format!("preview_state = {state}"))
     .join("\n")
+}
+
+/// 一部裝置前七小時的示意電量：名稱、每小時一個數字（中間以直線相連）、最後幾小時在充電。
+type BatteryTrack = (&'static str, [u8; 8], usize);
+
+/// 最後一筆與示意電量相同；走勢圖才看得出樣子。
+const DEMO_BATTERY_TRACKS: [BatteryTrack; 4] = [
+    ("本機", [97, 95, 92, 90, 85, 83, 80, 76], 0),
+    ("Keychron K3 Pro", [41, 39, 38, 35, 34, 32, 43, 54], 2),
+    ("AirPods Pro", [100, 100, 92, 83, 83, 79, 71, 64], 0),
+    ("MX Master 3S", [84, 83, 83, 82, 81, 80, 79, 78], 0),
+];
+
+/// 裝置電量的示意紀錄，每部一行。
+///
+/// 格式與小工具自己保存的紀錄相同：名稱、最後一格（15 分鐘）的編號、每格兩個字元（充電中加上 0x80）。
+fn battery_history_wires(now_ms: u64, tracks: &[BatteryTrack]) -> Vec<String> {
+    const CHARGING: u8 = 0x80;
+    tracks
+        .iter()
+        .map(|(name, hours, charged)| {
+            let (charged, first_charge) = (*charged, hours.len() - 1 - *charged);
+            let mut levels = String::new();
+            let mut push = |percent: u8, charging: bool| {
+                let byte = percent | if charging { CHARGING } else { 0 };
+                levels.push(char::from(b'A' + (byte >> 4)));
+                levels.push(char::from(b'A' + (byte & 0x0f)));
+            };
+            for (hour, pair) in hours.windows(2).enumerate() {
+                for quarter in 0..4_u16 {
+                    let mixed = u16::from(pair[0]) * (4 - quarter) + u16::from(pair[1]) * quarter;
+                    let percent = u8::try_from(mixed / 4).unwrap_or(100);
+                    push(percent, charged > 0 && hour >= first_charge);
+                }
+            }
+            push(hours[hours.len() - 1], charged > 0);
+            let slot = now_ms / (15 * MINUTE_MS);
+            format!("preview_state = battery_history|{name}\t{slot}\t{levels}")
+        })
+        .collect()
 }
 
 /// 天氣：宿主沒有資料，也沒有正在進行的更新。
@@ -386,6 +427,13 @@ pub fn quotes_with_price_length(wire: &str, busy: bool) -> String {
     out
 }
 
+/// 示意城市（台北）某天的日出與日落（當天的第幾分鐘），與日照風格自己推算的一致。
+fn demo_sun(epoch_day: i64, offset_min: i64) -> (i64, i64) {
+    let minute = |secs: i64| (secs.div_euclid(60) + offset_min).rem_euclid(1_440);
+    deskkit_common::sky::sun_times(epoch_day, 25.04, 121.56)
+        .map_or((398, 1_028), |(rise, set)| (minute(rise), minute(set)))
+}
+
 /// 天氣資料。`current` 為 `城市|氣溫|體感|濕度|風速|天氣代碼|最高|最低`，`extra` 為 `氣壓|陣風|風向|能見度`
 /// （逗號分隔），`days` 為今天起每天的（天氣代碼, 最高, 最低, 降雨機率）；日期以「今天」往後推算
 /// （本地時區），星期才會連續。逐時的數值由當天的高低溫與降雨機率推得，與每天那幾列一致。
@@ -418,10 +466,11 @@ fn weather_wire(
             };
             let tenths_mm = rain.map_or(0, |pct| u32::from(pct.saturating_sub(20)) * 2);
             let rain = rain.map(|pct| pct.to_string()).unwrap_or_default();
-            let (rise, set) = (398 + index / 2, 1_028 + index / 2);
+            let (rise, set) = demo_sun(epoch_day, offset_min);
             format!("{label},{code},{high},{low},{rain},{rise},{set},5,{tenths_mm},24,38")
         })
         .collect();
+    let (rise, set) = demo_sun(today, offset_min);
     let first_hour = now_min.div_euclid(60);
     let hours: Vec<String> = (first_hour..first_hour + 26)
         .filter_map(|hour| {
@@ -441,7 +490,7 @@ fn weather_wire(
     format!(
         "weather_live_state = {current}|{}|{extra},{}|{},{offset_min}|{}",
         daily.join(";"),
-        u8::from((398..1_028).contains(&now_min.rem_euclid(1_440))),
+        u8::from((rise..set).contains(&now_min.rem_euclid(1_440))),
         first_hour * 60 - offset_min,
         hours.join(";")
     )
@@ -479,6 +528,36 @@ fn ai_windows(session: u8, weekly: u8) -> [AiQuota; 2] {
         ("", AI_5H, session, Some(2 * 3_600 + 6 * 60)),
         ("", AI_WEEK, weekly, Some(3 * 86_400 + 11 * 3_600)),
     ]
+}
+
+/// 一週裡每次成功更新的內容，由舊到新：小工具只從自己收到的更新累積走勢。
+///
+/// 最近一天每小時一次，再早每四小時一次；`all` 為 `false` 時只有 Claude。
+fn ai_week_of_updates(now_ms: u64, all: bool) -> Vec<String> {
+    let earlier = (1..=36_u64).rev().map(|n| 24 + n * 4);
+    earlier
+        .chain((0..=24).rev())
+        .map(|ago| {
+            let at_ms = now_ms - ago * 3_600_000;
+            let hour = 168 - ago;
+            // 每天只有前半天在用
+            let busy = hour / 24 * 12 + (hour % 24).min(12);
+            let entry = |provider: &str, plan: &str, phase: u64, weekly: u64| {
+                // 五小時的額度用完會重置，每週的額度一路累積
+                let session = 8 + (hour + phase) % 5 * 17;
+                let pct = |value: u64| u8::try_from(value.min(100)).unwrap_or(100);
+                let quotas = ai_windows(pct(session), pct(weekly));
+                ai_entry(provider, "ok", plan, &quotas, at_ms)
+            };
+            let claude = entry("claude", "", 0, 12 + busy * 70 / 84);
+            if !all {
+                return ai_wire(at_ms, "ok", &[&claude]);
+            }
+            let codex = entry("codex", "ChatGPT Plus", 1, busy * 58 / 84);
+            let gemini = entry("gemini", "Google AI Pro", 3, busy * 36 / 84);
+            ai_wire(at_ms, "ok", &[&codex, &claude, &gemini])
+        })
+        .collect()
 }
 
 /// 全部服務都登入後的 AI 用量（開發用的管理中心預覽圖使用）。
@@ -714,6 +793,10 @@ fn ai_usage() -> Vec<AuditSample> {
             ])],
         ),
         sample("four-providers", std::slice::from_ref(&four)),
+        // 一週的紀錄累積出來的走勢圖
+        sample("history", &ai_week_of_updates(now, true)).with_config("active_provider", "claude"),
+        sample("history-one", &ai_week_of_updates(now, false))
+            .with_config("active_provider", "claude"),
         sample("six-providers", &[linked(6)]),
         sample("ten-providers", &[linked(10)]),
         sample("all-providers", &[linked(usize::MAX)]).with_config("metric_mode", "used"),
@@ -1112,6 +1195,16 @@ fn io_network() -> Vec<AuditSample> {
         link("link-measuring", ""),
         link("link-offline", "v1;4.5.3.n.n;14:02;14:02,14:03"),
         link("link-silent", "v1;x.x.x;;14:01,14:02"),
+        // 品質圖：只有一筆、斷了一陣子剛恢復、三十次都沒有回應
+        link("link-first", "v1;18;14:32;"),
+        link(
+            "link-recovered",
+            "v1;4.5.4.6.4.5.x.x.x.x.x.x.x.x.5;14:32;14:24,14:25,14:26,14:27",
+        ),
+        link(
+            "link-all-lost",
+            "v1;x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x;14:02;14:30,14:31",
+        ),
         link(
             "link-unstable",
             "v1;120.x.480.95._._.1000.x.x.210.640.x.88.1000;23:59;22:01,22:14,22:31,22:48,23:02,23:17,23:40,23:58",
@@ -1237,11 +1330,47 @@ fn power() -> Vec<AuditSample> {
             }
         })
     };
+    // 有起伏的電量紀錄：大尺寸才會畫出走勢圖
+    let tracks = [
+        DEMO_BATTERY_TRACKS[0],
+        (
+            "會議室共用無線降噪耳機（三樓東側）",
+            [60, 57, 54, 50, 62, 75, 90, 100],
+            4,
+        ),
+        (
+            "設計部人體工學藍牙滑鼠第二代",
+            [20, 18, 17, 15, 14, 12, 10, 8],
+            0,
+        ),
+        (
+            "客廳機械式無線鍵盤青軸紀念版",
+            [66, 65, 63, 62, 60, 58, 56, 54],
+            0,
+        ),
+    ];
+    let with_trend = |sample: AuditSample| {
+        battery_history_wires(DEMO_NOW_MS, &tracks)
+            .into_iter()
+            .fold(sample, AuditSample::push)
+    };
     vec![
+        with_trend(sample("trend-one", 1, false)),
+        with_trend(sample("trend-two", 2, false)),
+        with_trend(sample("trend-three", 3, false)),
+        with_trend(sample("trend-host", 3, true)),
+        with_trend(sample("trend-earbuds", 1, true)).tune(|batch, _| {
+            for dev in batch.wireless_devices.iter_mut().flatten() {
+                dev.details = Some(earbuds([(Some(100), true); 3], None));
+            }
+        }),
+        with_trend(sample("trend-chosen", 3, true)).with_config("shown_devices", "auto_lowest"),
         sample("no-devices", 0, false),
         sample("devices-waiting", 0, false).with_config("devices_waiting", "12"),
         sample("one-device", 1, false),
+        sample("two-devices", 2, false),
         sample("three-devices", 3, true),
+        sample("four-devices", 4, false),
         sample("seven-devices", 7, true),
         // 只回報刻度或字詞的裝置：「約 N%」與「低／中／高」
         sample("coarse-levels", 7, false).tune(|batch, _| {
@@ -1278,6 +1407,27 @@ fn power() -> Vec<AuditSample> {
                 ));
             }
         }),
+        // 只看一部：畫面是另一套版面，大尺寸另外列出其他裝置
+        sample("chosen-device", 7, true).with_config("shown_devices", "slot_1"),
+        sample("chosen-low-device", 3, true).with_config("shown_devices", "auto_lowest"),
+        sample("chosen-host", 1, true).with_config("shown_devices", "host"),
+        sample("chosen-earbuds", 3, true)
+            .with_config("shown_devices", "slot_1")
+            .tune(|batch, _| {
+                if let Some(dev) = batch.wireless_devices.iter_mut().flatten().next() {
+                    dev.details = Some(earbuds(
+                        [(Some(12), false), (Some(100), true), (None, false)],
+                        None,
+                    ));
+                }
+            }),
+        sample("chosen-coarse", 2, false)
+            .with_config("shown_devices", "slot_1")
+            .tune(|batch, _| {
+                if let Some(dev) = batch.wireless_devices.iter_mut().flatten().next() {
+                    dev.set_source("XInput", BatteryPrecision::Step);
+                }
+            }),
         AuditSample::new("no-readings", &[]).no_readings(),
         sample("low-battery", 0, true).tune(|batch, _| {
             if let Some(battery) = &mut batch.battery {
@@ -1545,6 +1695,8 @@ fn alarm() -> Vec<AuditSample> {
         scene("bin-pressed", "armed=2"),
         sample("ringing-long", format!("{}@ring=7", long.join("|"))),
         sample("editing-long", format!("{}@edit=7", long.join("|"))),
+        sample("one", "1;7;30;0;1;起床".to_string()),
+        sample("two", "1;7;30;0;1;起床|2;22;0;31;1;吃藥".to_string()),
         // 只有一個、只響一次：沒有「接下來」
         sample("one-ringing", "1;7;30;0;1;起床@ring=1".to_string()),
         twelve(sample("empty-12h", String::new())),

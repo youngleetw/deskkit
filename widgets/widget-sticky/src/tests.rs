@@ -147,13 +147,82 @@ fn every_icon_button_has_a_spoken_name() {
 
 #[test]
 fn lines_break_like_chinese_text() {
-    let lines = wrap::lines("今天要買牛奶，雞蛋。", 10.0, 60.0, 4);
+    let (lines, whole) = wrap::lines("今天要買牛奶，雞蛋。", 10.0, 60.0, 4);
     assert_eq!(lines, ["今天要買牛", "奶，雞蛋。"], "句讀不放到行首");
-    assert_eq!(wrap::lines("一二三四五六七八", 10.0, 40.0, 1), ["一二三…"]);
-    assert_eq!(wrap::lines("   ", 10.0, 40.0, 2), [""; 0]);
+    assert!(whole);
+    let (lines, whole) = wrap::lines("一二三四五六七八", 10.0, 40.0, 1);
+    assert_eq!(
+        (lines.as_slice(), whole),
+        (&["一二三…".to_string()][..], false)
+    );
+    assert_eq!(wrap::lines("   ", 10.0, 40.0, 2).0, [""; 0]);
     let link = "https://example.com/".repeat(4);
     assert!(
-        wrap::lines(&link, 10.0, 60.0, 20).len() > 4,
+        wrap::lines(&link, 10.0, 60.0, 20).0.len() > 4,
         "沒有空白的長字也會換行"
     );
+}
+
+fn sizes(widget: &StickyWidget, size: WidgetSize) -> Vec<(String, f32, u16)> {
+    drawn(widget, size)
+        .into_iter()
+        .filter_map(|p| match p.kind {
+            PrimitiveKind::Text {
+                content,
+                size,
+                weight,
+                ..
+            } => Some((content, size, weight)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 大卡片的標題與內文分得出層級；大字只給一行寫得完的短句，自己以「…」結尾的不算被截短。
+#[test]
+fn titles_and_short_lines_stand_out_on_large_cards() {
+    let mut w = widget("");
+    say(&mut w, "add", "週末採買：牛奶、雞蛋");
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let all = sizes(&w, size);
+        let of = |t: &str| all.iter().find(|(c, ..)| c == t).map(|(_, s, w)| (*s, *w));
+        let (title, body) = (
+            of("週末採買").expect("title"),
+            of("牛奶、雞蛋").expect("body"),
+        );
+        assert!(
+            title.0 > body.0 && title.1 == 600 && body.1 == 400,
+            "{all:?}"
+        );
+    }
+    for (note, expected) in [("繳房租", 28.0), ("繳房租…", 28.0)] {
+        say(&mut w, "edit", note);
+        assert!(
+            sizes(&w, WidgetSize::Large4x4)
+                .iter()
+                .any(|(c, s, _)| c == note && (s - expected).abs() < 0.1),
+            "{note}"
+        );
+    }
+}
+
+/// 略過放不下的字級只是省下運算，選到的字級與逐一嘗試相同。
+#[test]
+fn skipping_sizes_never_changes_the_result() {
+    let base = "買牛奶, Wi-Fi 分享給客人（第二組）  https://example.com/a ";
+    for count in 1..400 {
+        let note: String = base.chars().cycle().take(count).collect();
+        let total = wrap::ink_ems(&note);
+        for size in [15.0, 17.0, 20.0, 22.0] {
+            for rows in [1_u8, 3, 6] {
+                let (_, whole) = wrap::lines(&note, size, 128.0, usize::from(rows));
+                if whole {
+                    assert!(
+                        total * size <= 128.0 * f32::from(rows) + 0.5,
+                        "{count} {size}"
+                    );
+                }
+            }
+        }
+    }
 }

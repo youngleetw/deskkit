@@ -306,12 +306,13 @@ fn rounds_and_next_steps_read_correctly() {
         completed_sessions: 1,
         ..PomodoroMode::default()
     };
-    assert_eq!(p.status_text(&CLOCK), "第 2/4 輪 · 準備開始");
+    assert_eq!(p.status_text(&CLOCK, true), "第 2/4 輪 · 準備開始");
+    assert_eq!(p.status_text(&CLOCK, false), "準備開始");
     assert_eq!(p.next_text(), "接下來短休息 5 分鐘");
     p.completed_sessions = 4;
     p.enter(PomodoroPhase::LongBreak);
-    assert_eq!(p.status_text(&CLOCK), "第 4/4 輪 · 準備開始");
+    assert_eq!(p.status_text(&CLOCK, true), "第 4/4 輪 · 準備開始");
     assert_eq!(p.next_text(), "接下來專注 25 分鐘");
     p.finished = Some(PomodoroPhase::Focus);
-    assert_eq!(p.status_text(&CLOCK), "接下來長休息 15 分鐘");
+    assert_eq!(p.status_text(&CLOCK, true), "接下來長休息 15 分鐘");
 }

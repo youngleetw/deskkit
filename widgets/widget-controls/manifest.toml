@@ -2,14 +2,14 @@
 id = "com.deskkit.controls"
 name = "快速控制"
 version = "0.1.0"
-min_host_version = "0.10.0"
+min_host_version = "0.12.0"
 wit_version = "0.6.0"
 sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "Wi-Fi、藍牙、深色模式、HDR、亮度與音量"
 author = "DeskKit Official"
 accent_color = "#0A84FF"
-category = "system"
+category = "tools"
 family = "controls"
 variant = "controls"
 

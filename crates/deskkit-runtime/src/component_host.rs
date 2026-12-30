@@ -894,6 +894,11 @@ impl WasmComponentHost {
         config.memory_guard_size(64 * 1024);
         config.memory_init_cow(true);
         config.max_wasm_stack(128 * 1024);
+        // 程式碼整份放在私有記憶體：不附只供除錯的「機器碼 → wasm 位移」對照表（約佔 13%）。
+        // 附或不附的產物都能載入，已安裝的舊套件不受影響
+        config.generate_address_map(false);
+        #[cfg(feature = "jit")]
+        config.cranelift_opt_level(wasmtime::OptLevel::SpeedAndSize);
 
         // 預編譯產物（`.cwasm`）要能拿到別台電腦載入：不採用建置機器偵測到的 CPU 擴充指令集，
         // 固定以 Windows 11 硬體需求保證具備的指令集（SSE4.2 / POPCNT）為上限。
@@ -1685,12 +1690,6 @@ impl SandboxedComponentWidget {
     #[must_use]
     pub fn kv_disk_writes(&self) -> u64 {
         self.store.data().storage.disk_writes()
-    }
-
-    /// 隔離 KV 是否有尚未寫入磁碟的變更（宿主據此縮短主迴圈等待，讓間隔到期後準時寫入）。
-    #[must_use]
-    pub fn has_unsaved_storage(&self) -> bool {
-        self.store.data().storage.is_dirty()
     }
 
     /// 尚未寫入的隔離 KV 下一次會寫入的時間（沒有未寫入的變更時 `None`）。

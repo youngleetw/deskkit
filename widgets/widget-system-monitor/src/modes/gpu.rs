@@ -11,7 +11,7 @@ use deskkit_sdk::{
 use crate::gap::GpuGap;
 use crate::history::{History, MAX_GAP_MS, Presence, visible_slots};
 use crate::shared::{
-    Blank, Fact, LABEL_SIZE, LARGE_HERO, Levels, card, celsius, chart, display_bytes, empty_card,
+    Fact, LABEL_SIZE, LARGE_HERO, Levels, card, celsius, chart, display_bytes, empty_card,
     fact_rows, fixed_column, flex_column, format_bytes, format_pair, hero, line_meter, meter, note,
     percent, plain_trend, ratio_of, read_bool, read_threshold, ring, ring_summary, row, section,
     section_card, section_column, short_adapter_name, side_column, split_card, stack, stat_row,
@@ -56,8 +56,8 @@ impl Default for Gpu {
             detail: None,
             detail_ms: 0,
             gap: GpuGap::default(),
-            history: History::seconds(),
-            memory_history: History::seconds(),
+            history: History::recent(),
+            memory_history: History::recent(),
             presence: Presence::default(),
             arrived: false,
             missing: false,
@@ -304,16 +304,11 @@ impl Gpu {
         self.memory_history.begin_frame(size);
         let Some(d) = &self.detail else {
             let message = if self.missing {
-                "未偵測到顯示卡"
+                "沒有顯示卡"
             } else {
                 waiting
             };
-            let names = &["專用記憶體", "共用記憶體"];
-            let blank = match self.style {
-                Style::Trend => Blank::Chart(names),
-                Style::Ring => Blank::Ring(names),
-            };
-            return empty_card(size, HEADING, message, blank);
+            return empty_card(size, HEADING, "gpu", message);
         };
         let load = overall_pct(d);
         let pct = load.unwrap_or(0.0);
@@ -597,6 +592,24 @@ impl Gpu {
         )
     }
 
+    /// 第一種以外的記憶體，每項一行，與引擎清單的列高相同。
+    fn other_pool(&self, d: &GpuDetailSnapshot) -> Vec<UiNode> {
+        let Some((label, used, total)) = Self::memory_pools(d).get(1).copied() else {
+            return Vec::new();
+        };
+        let pct = whole_pct(ratio_of(used, total) * 100.0);
+        let color = self.levels().color(pct);
+        let mut lines = vec![line_meter(
+            note(label),
+            percent(pct),
+            pct / 100.0,
+            color,
+            (62.0, 34.0),
+        )];
+        lines.extend(fact_rows(Self::pool_facts(used, total)));
+        lines
+    }
+
     /// 6×4 圓環：左半是負載與引擎，右半是視訊記憶體，兩邊排法相同。
     fn wide_ring(&self, d: &GpuDetailSnapshot, color: SemanticColor) -> UiNode {
         let Some((label, used, total)) = Self::memory_pools(d).first().copied() else {
@@ -606,47 +619,43 @@ impl Gpu {
         let slots = visible_slots(WidgetSize::Medium4x2);
         self.history.show_last(slots);
         self.memory_history.show_last(slots);
+        // 兩邊的列數補成一樣多：圓環、走勢與最下方的清單才會左右對齊
+        let mut load_facts = self.facts(d);
+        let mut pool_facts = Self::pool_facts(used, total);
+        pool_facts.push(("平均", percent(self.memory_history.average())));
+        let fact_count = load_facts.len().max(pool_facts.len());
+        for facts in [&mut load_facts, &mut pool_facts] {
+            facts.resize_with(fact_count, || (" ", " ".to_string()));
+        }
+        let mut engines = self.engine_lines(d, 4);
+        let mut others = self.other_pool(d);
+        let line_count = engines.len().max(others.len());
+        for lines in [&mut engines, &mut others] {
+            if !lines.is_empty() {
+                lines.resize_with(line_count, || note(" "));
+            }
+        }
         let mut left = vec![
             stack(
                 8.0,
                 vec![
                     title(short_adapter_name(&d.adapter_name)),
-                    ring_summary(self.focus(d, 0.0), self.facts(d)),
+                    ring_summary(self.focus(d, 0.0), load_facts),
                 ],
             ),
             trend_block("負載 · ", &self.history, color, 2),
         ];
-        left.extend(Self::block(None, self.engine_lines(d, 4)));
+        left.extend(Self::block(None, engines));
         let left = section_column(left);
         let pct = whole_pct(ratio_of(used, total) * 100.0);
         let memory_ring = ring("", pct, percent(pct), self.levels().color(pct));
         let mut right = vec![
             stack(
                 8.0,
-                vec![
-                    title(label),
-                    ring_summary(memory_ring, Self::pool_facts(used, total)),
-                ],
+                vec![title(label), ring_summary(memory_ring, pool_facts)],
             ),
             trend_block("記憶體 · ", &self.memory_history, self.memory_color(d), 2),
         ];
-        let others: Vec<UiNode> = Self::memory_pools(d)
-            .into_iter()
-            .skip(1)
-            .flat_map(|(label, used, total)| {
-                let ratio = ratio_of(used, total);
-                [
-                    meter(
-                        label,
-                        format_pair(used, total),
-                        ratio,
-                        self.levels().color(ratio * 100.0),
-                        LABEL_SIZE,
-                    ),
-                    stat_row("可用", format_bytes(total.saturating_sub(used)), LABEL_SIZE),
-                ]
-            })
-            .collect();
         right.extend(Self::block(None, others));
         split_card(
             16.0,

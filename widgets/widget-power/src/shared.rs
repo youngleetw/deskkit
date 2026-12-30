@@ -1,17 +1,18 @@
-//! 兩種模式共用的資料、狀態字詞、配色與版面元件。
+//! 各版面共用的資料、狀態字詞、配色與版面元件。
 
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CARD_GAP_TIGHT_DIP,
-    CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, DataWait, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP,
-    FlatUiNode, MaskedTelemetryBatch, Refresh, SemanticColor, UiNode, WidgetSize,
-    WirelessDeviceBattery, WirelessDeviceKind, host_kv_set, refresh::Outcome,
+    BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, CARD_PADDING_DIP,
+    CARD_PADDING_SLIM_DIP, DataWait, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatNodeKind,
+    FlatUiNode, Hue, MaskedTelemetryBatch, NO_DATA_TEXT, Refresh, SemanticColor, UiNode,
+    WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, empty_state, host_kv_set,
+    refresh::Outcome,
 };
 
-use crate::history::{History, KV_KEY};
+use crate::history::{History, KV_KEY, Trend};
 
-/// 多裝置總覽與沒有裝置時的卡片標題。
+/// 全部裝置與沒有裝置時的卡片標題。
 pub const TITLE: &str = "電池";
 
 /// 兩次「立即更新」的最短間隔：讀取本機資料，不受網路服務限制。
@@ -22,6 +23,14 @@ const RING_MIN_DIP: f32 = 64.0;
 
 /// 剩餘高度的分配權重倍率：遠大於引擎給格線與圓環列的下限 1，分配結果只取決於 [`Card`] 的設計值。
 const GROW_SCALE: f32 = 1_000.0;
+
+/// 同心圓由外到內各圈的顏色：避開紅色與橙色，它們只表示電量偏低；綠色會被讀成「正常」，排在最後。
+pub const RING_TINTS: [SemanticColor; 4] = [
+    SemanticColor::Hue(Hue::Sky),
+    SemanticColor::Hue(Hue::Violet),
+    SemanticColor::Hue(Hue::Pink),
+    SemanticColor::Success,
+];
 
 /// 解析布林設定值。
 pub fn parse_bool(value: &str) -> bool {
@@ -42,7 +51,7 @@ pub struct Device {
     /// 給人看的電量（`85%`、`約 70%`、`低`）
     level: String,
     /// 圓環與電量條的填滿比例（百分之一）
-    fill_pct: u8,
+    pub fill_pct: u8,
     /// 電量的精確程度
     precision: BatteryPrecision,
     /// 是否充電中（本機為接上電源）
@@ -55,6 +64,8 @@ pub struct Device {
     pub parts: Option<[Part; 3]>,
     /// 沿用的舊讀數是幾分鐘前讀到的；目前的讀數為 `None`
     pub age_mins: Option<u64>,
+    /// 每一台都是同一個時間的舊讀數：時間只寫在標題旁，各列不重複
+    pub age_in_title: bool,
     /// 來源有說明是否充電中
     charging_known: bool,
 }
@@ -152,6 +163,7 @@ impl Device {
             host: None,
             parts: earbuds(dev, age_mins.is_none()),
             age_mins,
+            age_in_title: false,
             charging_known: !dev.charging_unknown(),
         }
     }
@@ -177,6 +189,7 @@ impl Device {
             }),
             parts: None,
             age_mins: None,
+            age_in_title: false,
             charging_known: true,
         })
     }
@@ -201,12 +214,15 @@ impl Device {
         }
     }
 
-    /// 「N 分鐘前」；目前的讀數為 `None`。
+    /// 「N 分鐘前」；目前的讀數與已經寫在標題旁的為 `None`。
     pub fn age_text(&self) -> Option<String> {
-        self.age_mins.map(|mins| match mins {
-            0..60 => format!("{mins} 分鐘前"),
-            _ => format!("{} 小時前", mins / 60),
-        })
+        self.age_mins.filter(|_| !self.age_in_title).map(age)
+    }
+
+    /// 同一部裝置，時間已經寫在標題旁。
+    pub fn dated_in_title(mut self) -> Self {
+        self.age_in_title = true;
+        self
     }
 
     /// 確定現在使用電池：不是舊讀數，而且來源說明了沒有在充電。
@@ -278,6 +294,14 @@ fn join(items: impl Iterator<Item = String>, separator: &str) -> String {
     items.collect::<Vec<_>>().join(separator)
 }
 
+/// 多久以前的讀數。
+pub fn age(mins: u64) -> String {
+    match mins {
+        0..60 => format!("{mins} 分鐘前"),
+        _ => format!("{} 小時前", mins / 60),
+    }
+}
+
 /// 剩餘時間文字。
 pub fn duration_text(mins: u32) -> String {
     match (mins / 60, mins % 60) {
@@ -295,7 +319,7 @@ fn remaining_text(dev: &Device) -> Option<String> {
         .map(|mins| format!("剩餘 {}", duration_text(mins)))
 }
 
-/// 兩種模式共用的遙測資料與共用設定。
+/// 遙測資料與各版面共用的設定。
 #[derive(Debug)]
 pub struct PowerData {
     battery: Option<BatterySnapshot>,
@@ -312,6 +336,8 @@ pub struct PowerData {
     pub refresh: Refresh,
     /// 小工具自己記下的電量紀錄
     pub history: History,
+    /// 紀錄是示意資料：不保存
+    preview: bool,
 }
 
 impl Default for PowerData {
@@ -325,6 +351,7 @@ impl Default for PowerData {
             waiting: 0,
             refresh: Refresh::new("refresh", REFRESH_GAP_MS),
             history: History::default(),
+            preview: false,
         }
     }
 }
@@ -365,6 +392,32 @@ impl PowerData {
         self.wait.observe(batch.timestamp_ms, has_data) || changed
     }
 
+    /// 放進一部裝置的示意紀錄。
+    pub fn preview_history(&mut self, line: &str) {
+        self.preview = true;
+        self.history.preview(line);
+    }
+
+    /// 值得畫成圖的走勢；讀數太少或電量幾乎沒有變化時為 `None`。
+    pub fn trend(&self, dev: &Device) -> Option<Trend> {
+        self.history
+            .trend(&dev.name)
+            .filter(|trend| trend.steady().is_none())
+    }
+
+    /// 電量幾乎沒有變化時的一句話，例如「近 7 小時維持在 54%」。
+    pub fn steady_text(&self, dev: &Device) -> Option<String> {
+        let trend = self.history.trend(&dev.name)?;
+        let (low, high) = trend.steady()?;
+        let about = if dev.is_step() { "約 " } else { "" };
+        let range = if low == high {
+            format!("{low}%")
+        } else {
+            format!("{low}–{high}%")
+        };
+        Some(format!("近 {} 小時維持在 {about}{range}", trend.hours))
+    }
+
     /// 把這一批讀數記進電量紀錄；換到新的一格時保存，並回傳 `true`（走勢圖需要重畫）。
     fn record(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         if batch.battery.is_none() && batch.wireless_devices.is_none() {
@@ -388,7 +441,7 @@ impl PowerData {
                 self.history.record(&dev.name, dev.percent, dev.charging);
             }
         }
-        if moved {
+        if moved && !self.preview {
             // 一格只保存一次；超出配額時留在記憶體，下一格再試
             let _ = host_kv_set(KV_KEY, &self.history.serialize());
         }
@@ -403,11 +456,6 @@ impl PowerData {
         }
         all.sort_by_key(|other| other.percent);
         all
-    }
-
-    /// 還沒有資料時的說法。
-    pub const fn waiting_label(&self) -> &'static str {
-        self.wait.label()
     }
 
     /// 首筆電池資料尚未到達，也沒有任何無線裝置。桌機沒有電池時資料仍會到達，不算載入中。
@@ -448,7 +496,9 @@ impl PowerData {
         if let Some(age) = dev.age_text() {
             return age;
         }
-        let state = if dev.charging {
+        let state = if dev.age_in_title {
+            dev.kind
+        } else if dev.charging {
             if dev.percent == 100 && matches!(dev.precision, BatteryPrecision::Exact) {
                 "已充飽"
             } else {
@@ -494,10 +544,12 @@ impl PowerData {
         self.status_lines(dev).join(" · ")
     }
 
-    /// 狀態文字的顏色：只有需要處理的低電量用警示色。
+    /// 狀態文字的顏色：低電量與舊讀數用警示色。
     pub const fn status_color(&self, dev: &Device) -> SemanticColor {
         if self.is_low(dev) {
             SemanticColor::Danger
+        } else if dev.age_mins.is_some() && !dev.age_in_title {
+            SemanticColor::Warning
         } else {
             SemanticColor::Secondary
         }
@@ -506,6 +558,12 @@ impl PowerData {
     /// 狀態文字節點。
     pub fn status_node(&self, dev: &Device, size: f32) -> UiNode {
         label(self.status(dev), size, 500, self.status_color(dev))
+    }
+
+    /// 一行的清單裡取代名稱：舊讀數的時間，或電量偏低的本機還能用多久；圖示已經看得出是哪一種。
+    pub fn notice_label(&self, dev: &Device) -> Option<UiNode> {
+        let text = self.notice(dev)?;
+        Some(label(text, FONT_BODY_MIN_DIP, 500, self.status_color(dev)))
     }
 
     /// 清單的第二行：舊讀數的時間，其次為耳機各部位的電量，否則為狀態。
@@ -528,10 +586,28 @@ impl PowerData {
         }
     }
 
+    /// 同心圓中左耳、右耳與充電盒三圈的顏色。
+    pub fn part_tints(&self, dev: &Device, parts: &[Part; 3]) -> [SemanticColor; 3] {
+        let [left, right, case, _] = RING_TINTS;
+        let tint = |part: &Part, tint| match self.part_color(dev, part) {
+            SemanticColor::Primary => tint,
+            SemanticColor::Danger => SemanticColor::Danger,
+            _ => SemanticColor::Tertiary,
+        };
+        let [a, b, c] = parts;
+        [tint(a, left), tint(b, right), tint(c, case)]
+    }
+
     /// 左耳、右耳與充電盒三欄，各為名稱在上、電量在下；沒有分開回報的裝置為 `None`。
-    pub fn parts_row(&self, dev: &Device) -> Option<UiNode> {
+    /// `tinted` 時名稱與同心圓的圈同色。
+    pub fn parts_row(&self, dev: &Device, tinted: bool) -> Option<UiNode> {
         let parts = dev.parts?;
-        let cell = |part: &Part| {
+        let tints = if tinted {
+            self.part_tints(dev, &parts)
+        } else {
+            [SemanticColor::Secondary; 3]
+        };
+        let cell = |(part, tint): (&Part, SemanticColor)| {
             let color = self.part_color(dev, part);
             let mut value = vec![part_number(part, FONT_BODY_MIN_DIP, color)];
             if part.charging {
@@ -541,12 +617,12 @@ impl PowerData {
             let name = label(
                 part.name,
                 FONT_SECONDARY_MIN_DIP,
-                400,
-                SemanticColor::Secondary,
+                if tinted { 600 } else { 400 },
+                tint,
             );
             column(0.0, vec![name, row(0.0, value)]).with_flex_share(1.0)
         };
-        Some(row(4.0, parts.iter().map(cell).collect()))
+        Some(row(4.0, parts.iter().zip(tints).map(cell).collect()))
     }
 
     /// 一個部位的電量條；沒有回報時是空的。
@@ -709,8 +785,18 @@ pub fn centered_icon(dev: &Device, dip: u8) -> UiNode {
 
 /// 左為圓環、右為標題與內容的卡面：標題列貼齊上緣，更新按鈕與其他尺寸在同一個位置。
 pub fn beside_ring(ring: UiNode, title: Vec<UiNode>, details: Vec<UiNode>) -> Card {
+    beside_graph(ring, 128.0, title, details)
+}
+
+/// 同 [`beside_ring`]，左側圖形的寬度為 `width_dip`。
+pub fn beside_graph(
+    graph: UiNode,
+    width_dip: f32,
+    title: Vec<UiNode>,
+    details: Vec<UiNode>,
+) -> Card {
     // 兩邊都是直欄時各欄等高並對齊上緣
-    let ring = column(0.0, vec![ring]).with_width(128.0);
+    let ring = column(0.0, vec![graph]).with_width(width_dip);
     // 橫列也會分走剩餘高度：留白的份量遠大於它，標題列才會貼齊上緣
     let space = || UiNode::Spacer.with_flex_share(GROW_SCALE);
     let mut info = title;
@@ -732,6 +818,11 @@ pub fn with_bolt(status: UiNode, size: f32) -> UiNode {
     row(2.0, vec![status, bolt(size), UiNode::Spacer])
 }
 
+/// 水平置中；整組寬度等於所在的直欄。
+pub fn center(node: UiNode) -> UiNode {
+    row(0.0, vec![UiNode::Spacer, node, UiNode::Spacer])
+}
+
 /// 橫列。
 pub fn row(gap: f32, children: Vec<UiNode>) -> UiNode {
     UiNode::HStack {
@@ -747,6 +838,15 @@ pub fn column(gap: f32, children: Vec<UiNode>) -> UiNode {
         gap,
         padding: 0.0,
         children,
+    }
+}
+
+/// 固定高度的留白：沒有內容的直欄，高度就是上下內距。
+pub const fn gap(dip: f32) -> UiNode {
+    UiNode::VStack {
+        gap: 0.0,
+        padding: dip / 2.0,
+        children: Vec::new(),
     }
 }
 
@@ -901,12 +1001,7 @@ impl Card {
 
     /// 固定高度的留白，不隨剩餘高度伸縮。
     pub fn pad(self, dip: f32) -> Self {
-        // 沒有內容的直欄，高度就是上下內距
-        self.fixed(UiNode::VStack {
-            gap: 0.0,
-            padding: dip / 2.0,
-            children: Vec::new(),
-        })
+        self.fixed(gap(dip))
     }
 
     /// 直徑約 `diameter_dip` 的圓環列。
@@ -947,8 +1042,30 @@ impl Card {
         for (node, grow) in children.zip(grows) {
             node.style.flex_grow = grow;
         }
+        for node in &mut flat {
+            if let FlatNodeKind::Image { asset_id, .. } = &node.kind
+                && let Some(label) = graph_label(asset_id)
+            {
+                node.accessible_label = Some(label);
+            }
+        }
         flat
     }
+}
+
+/// 同心圓與直條唸出來的內容；其他圖形為 `None`。
+fn graph_label(asset_id: &str) -> Option<String> {
+    let levels = asset_id
+        .strip_prefix("nested:")
+        .or_else(|| asset_id.strip_prefix("cell:"))?;
+    let levels = levels.split(['@', ':']).next()?;
+    let percents = levels
+        .split('.')
+        .filter_map(|level| level.split('-').next());
+    Some(format!(
+        "電量 {}",
+        join(percents.map(|percent| format!("{percent}%")), "、")
+    ))
 }
 
 /// 開啟設定頁的動作。
@@ -961,228 +1078,117 @@ pub struct Notice {
     pub headline: String,
     /// `1x2` 用的短句（一行四個字以內）
     pub short: Vec<String>,
-    /// 說明；每段一行，2×2 放不下時省略
-    pub details: &'static [&'static str],
+    /// 補充說明；2×2 的一行放得下
+    pub detail: Option<&'static str>,
     /// 標題；`None` 為小工具的名稱
     pub title: Option<String>,
-    /// 點了說明文字就開啟設定頁
+    /// 圖示；空字串為電池
+    pub icon: &'static str,
+    /// 有按鈕可以開啟設定頁
     pub opens_settings: bool,
 }
 
 impl Notice {
     /// 首筆資料尚未到達，或等不到資料。
     pub fn loading(data: &PowerData) -> Self {
+        if data.wait.label() == NO_DATA_TEXT {
+            return Self::plain("無法取得電量", &["無法取得", "電量"], "稍後會自動重試");
+        }
         Self {
-            headline: data.waiting_label().to_string(),
+            headline: data.wait.label().to_string(),
             ..Self::default()
         }
     }
 
-    /// 固定的說明；`short` 與 `details` 見各欄位。
-    pub fn plain(headline: &str, short: &[&str], details: &'static [&'static str]) -> Self {
+    /// 固定的說明；`short` 與 `detail` 見各欄位。
+    pub fn plain(headline: &str, short: &[&str], detail: &'static str) -> Self {
         Self {
             headline: headline.to_string(),
             short: short.iter().map(ToString::to_string).collect(),
-            details,
+            detail: Some(detail),
             ..Self::default()
         }
     }
 
     /// 沒有電池也沒有無線裝置（例如桌機）。
-    /// 有認得、等著開啟讀取的裝置時改說有幾個，點了就開啟設定頁。
+    /// 有認得、等著開啟讀取的裝置時改說有幾個，並可以開啟設定頁。
     pub fn no_devices(data: &PowerData) -> Self {
         let count = data.waiting;
         if count == 0 {
-            return Self::plain(
-                "沒有可顯示的裝置",
-                &["沒有可顯", "示的裝置"],
-                &["連接藍牙或無線裝置", "後會顯示電量"],
-            );
+            return Self::plain("沒有可顯示的裝置", &["沒有裝置"], "連接藍牙或無線裝置");
         }
         Self {
-            headline: format!("有 {count} 個裝置可以開啟讀取"),
+            headline: format!("{count} 個裝置可以讀取"),
             short: vec![format!("{count} 個裝置"), "可以讀取".to_string()],
-            details: &["點這裡開啟設定"],
             opens_settings: true,
             ..Self::default()
         }
     }
 
-    /// 排成幾行的主文字；`width_dip` 放不下時換行。
-    fn headline_lines(&self, size: f32, width_dip: f32) -> Vec<String> {
-        match self.headline.split_once("可以") {
-            // 在詞的中間換行很難讀：固定斷在「可以」之前
-            Some((count, rest)) if self.opens_settings => {
-                vec![count.to_string(), format!("可以{rest}")]
-            }
-            _ => wrap_name_anywhere(&self.headline, size, width_dip),
-        }
-    }
-
-    /// 說明文字；有設定可以開啟時整塊都能點。
-    fn tappable(&self, lines: UiNode) -> UiNode {
-        if self.opens_settings {
-            lines.clickable(SETTINGS_ACTION)
+    fn symbol(&self) -> &'static str {
+        if self.icon.is_empty() {
+            "battery"
         } else {
-            lines
+            self.icon
         }
     }
 
-    /// 與有資料時相同的骨架：標題、空的圓環與說明，沒有任何數值。
+    /// 五種風格共用的空狀態。不畫空的圓環，看起來會像載入中。
     pub fn card(self, data: &PowerData, size: WidgetSize) -> Card {
-        let lines = |align: &str, headline_dip: f32| {
-            // 4×2 的說明只有半張卡片寬：能開啟設定的那句分成兩行才放得下
-            let headline = if size == WidgetSize::Medium4x2 && self.opens_settings {
-                self.headline_lines(headline_dip, MEDIUM_INFO_DIP)
+        let slim_lines = |align: &str, width_dip| {
+            let lines = self.short_lines(width_dip).into_iter().map(|line| {
+                label(
+                    format!("{align}{line}"),
+                    FONT_SECONDARY_MIN_DIP,
+                    500,
+                    SemanticColor::Secondary,
+                )
+            });
+            let lines = column(0.0, lines.collect());
+            if self.opens_settings {
+                lines.clickable(SETTINGS_ACTION)
             } else {
-                vec![self.headline.clone()]
-            };
-            let mut lines: Vec<UiNode> = headline
-                .iter()
-                .map(|line| {
-                    label(
-                        format!("{align}{line}"),
-                        headline_dip,
-                        500,
-                        SemanticColor::Secondary,
-                    )
-                })
-                .collect();
-            if size != WidgetSize::Small2x2 && !size.is_slim() {
-                lines.extend(self.details.iter().map(|line| {
-                    label(
-                        format!("{align}{line}"),
-                        FONT_SECONDARY_MIN_DIP,
-                        400,
-                        SemanticColor::Secondary,
-                    )
-                }));
+                lines
             }
-            lines
         };
         match size {
-            WidgetSize::Small2x2 => Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(refresh_header(
-                    data,
-                    self.heading(),
-                    size.content_dimensions().0,
+            WidgetSize::Narrow1x2 => Card::slim(0.0)
+                .space(1.0)
+                .fixed(center(icon(self.symbol(), 28)))
+                .pad(8.0)
+                .fixed(slim_lines("[center]", SLIM_RING_DIP))
+                .space(1.0),
+            WidgetSize::Short2x1 => Card::slim(0.0)
+                .space(1.0)
+                .fixed(row(
+                    12.0,
+                    vec![
+                        icon(self.symbol(), 28),
+                        slim_lines("", 100.0).with_flex_share(1.0),
+                    ],
                 ))
-                .rings(
-                    row(0.0, vec![empty_ring()]),
-                    if self.opens_settings { 68.0 } else { 86.0 },
-                )
-                .fixed(self.tappable(if self.opens_settings {
-                    let lines = self.headline_lines(FONT_BODY_MIN_DIP, 128.0);
-                    notice_lines(&lines, "[center]", FONT_BODY_MIN_DIP)
-                } else {
-                    column(0.0, lines("[center]", FONT_BODY_MIN_DIP))
-                })),
-            WidgetSize::Narrow1x2 => self.narrow_card(),
-            WidgetSize::Short2x1 => self.short_card(),
-            WidgetSize::Tall2x4 => self.tall_card(data),
-            WidgetSize::Medium4x2 => beside_ring(
-                empty_ring(),
-                vec![refresh_header(data, self.heading(), MEDIUM_INFO_DIP)],
-                vec![self.tappable(column(2.0, lines("", 15.0)))],
-            ),
-            // 圓環不隨卡片放大：沒有資料時整組置中
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => Card::new(CARD_GAP_TIGHT_DIP)
-                .fixed(refresh_header(
-                    data,
-                    self.heading(),
-                    size.content_dimensions().0,
-                ))
-                .space(60.0)
-                .rings(row(0.0, vec![empty_ring()]), 96.0)
-                .space(4.0)
-                .fixed(self.tappable(column(2.0, lines("[center]", 15.0))))
-                .space(70.0),
+                .space(1.0),
+            _ => {
+                let title = self.title.as_deref().unwrap_or(TITLE);
+                let action = self.opens_settings.then(|| UiNode::Button {
+                    action_id: SETTINGS_ACTION.to_string(),
+                    label: "開啟設定".to_string(),
+                    icon: None,
+                });
+                let body = empty_state(size, self.symbol(), &self.headline, self.detail, action);
+                Card::new(0.0)
+                    .fixed(refresh_header(data, title, size.content_dimensions().0))
+                    .grow(body, 1.0)
+            }
         }
     }
 
-    fn heading(&self) -> String {
-        self.title.clone().unwrap_or_else(|| TITLE.to_string())
-    }
-
-    fn narrow_card(&self) -> Card {
-        // 一行放得下四個字：較長的主文字改用短句
-        let short = if self.short.is_empty() {
-            wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 52.0)
+    /// 1×2 與 2×1 的短句。
+    fn short_lines(&self, width_dip: f32) -> Vec<String> {
+        if self.short.is_empty() {
+            wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, width_dip)
         } else {
             self.short.clone()
-        };
-        Card::slim(CARD_GAP_TIGHT_DIP)
-            .space(1.0)
-            .fixed(row(0.0, vec![empty_ring().with_width(SLIM_RING_DIP)]))
-            .fixed(self.tappable(notice_lines(&short, "[center]", FONT_SECONDARY_MIN_DIP)))
-            .space(1.0)
+        }
     }
-
-    fn short_card(&self) -> Card {
-        let lines = if self.short.is_empty() {
-            wrap_name_anywhere(&self.headline, FONT_SECONDARY_MIN_DIP, 86.0)
-        } else {
-            self.short.clone()
-        };
-        Card::slim(0.0)
-            .space(1.0)
-            .fixed(row(
-                10.0,
-                vec![
-                    empty_ring().with_width(44.0),
-                    self.tappable(notice_lines(&lines, "", FONT_SECONDARY_MIN_DIP))
-                        .with_flex_share(1.0),
-                ],
-            ))
-            .space(1.0)
-    }
-
-    fn tall_card(&self, data: &PowerData) -> Card {
-        let headline = self.headline_lines(FONT_BODY_MIN_DIP, 128.0);
-        let details = self.details.iter().map(|line| {
-            label(
-                format!("[center]{line}"),
-                FONT_SECONDARY_MIN_DIP,
-                400,
-                SemanticColor::Secondary,
-            )
-        });
-        Card::new(CARD_GAP_TIGHT_DIP)
-            .fixed(refresh_header(data, self.heading(), 128.0))
-            .space(24.0)
-            .rings(row(0.0, vec![empty_ring()]), 128.0)
-            .space(8.0)
-            .fixed(
-                self.tappable(column(
-                    2.0,
-                    std::iter::once(notice_lines(&headline, "[center]", FONT_BODY_MIN_DIP))
-                        .chain(details)
-                        .collect(),
-                )),
-            )
-            .space(40.0)
-    }
-}
-
-/// 沒有資料時的空圓環。
-fn empty_ring() -> UiNode {
-    UiNode::RingGauge {
-        label: String::new(),
-        ratio: 0.0,
-        value_text: String::new(),
-        color: SemanticColor::Tertiary,
-    }
-}
-
-/// 已經換好行的主文字。
-fn notice_lines(lines: &[String], align: &str, size_dip: f32) -> UiNode {
-    let line = |line: &String| {
-        label(
-            format!("{align}{line}"),
-            size_dip,
-            500,
-            SemanticColor::Secondary,
-        )
-    };
-    column(0.0, lines.iter().map(line).collect())
 }

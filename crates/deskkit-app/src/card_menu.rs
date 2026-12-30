@@ -10,8 +10,9 @@ use deskkit_common::{WidgetConfigField, WidgetManifest};
 use deskkit_desktop::WidgetMenuSetting;
 
 use super::{
-    InstalledApplyEnv, InstalledApplyState, ManagerActionTrigger, SpawnContext, card_dialogs,
-    dispatch_host_actions, dispatch_manager_actions, save_status, sync_telemetry_worker,
+    InstalledApplyEnv, InstalledApplyState, ManagerActionTrigger, Restyled, SpawnContext,
+    card_dialogs, dispatch_host_actions, dispatch_manager_actions, save_status,
+    sync_telemetry_worker,
 };
 
 /// 一張卡片的選單上，小工具自己的項目。索引與選單指令相同。
@@ -140,6 +141,8 @@ pub(super) fn set_option(
         .sandbox
         .on_config_changed(&serialize_config_kv(&w.config_values));
     w.card_changed_settings.remove(key);
+    w.restyled = Restyled::Settings;
+    w.animator.note_user_change();
     w.next_wakeup_due_ms = 0;
     w.dirty = true;
     let follow_up = w.sandbox.take_host_actions();

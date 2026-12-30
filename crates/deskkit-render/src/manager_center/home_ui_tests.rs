@@ -308,9 +308,9 @@ fn every_state_paints_with_unique_names() {
         ..ManagerHomeView::default()
     };
     for (view, expected, absent) in [
-        (view(), "檯燈，書房，開啟", "還沒有加入裝置"),
-        (scanned, "加入 192.168.1.31", "還沒有加入裝置"),
-        (empty, "還沒有加入裝置", "新增場景"),
+        (view(), "檯燈，書房，開啟", "還沒有裝置"),
+        (scanned, "加入 192.168.1.31", "還沒有裝置"),
+        (empty, "還沒有裝置", "新增場景"),
     ] {
         drive(view, |rt, _| {
             paint_offscreen(&gpu, &mut rt.ui);

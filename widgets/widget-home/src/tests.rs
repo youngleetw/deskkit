@@ -211,7 +211,7 @@ fn a_broken_update_keeps_the_last_state() {
         .expect("config");
     assert!(texts(&w, WidgetSize::Medium4x2).contains(&"落地燈".to_string()));
     w.on_config_changed("home_state=").expect("config");
-    assert!(texts(&w, WidgetSize::Medium4x2).contains(&"還沒有加入裝置".to_string()));
+    assert!(texts(&w, WidgetSize::Medium4x2).contains(&"還沒有裝置".to_string()));
 }
 
 #[test]
@@ -497,10 +497,10 @@ fn the_chosen_device_is_shown_or_asked_for() {
 #[test]
 fn empty_states_offer_one_way_forward() {
     for (wire, words) in [
-        ("", "還沒有加入裝置"),
+        ("", "還沒有裝置"),
         (
             "home_state={\"v\":1,\"status\":\"no_devices\"}",
-            "還沒有加入裝置",
+            "還沒有裝置",
         ),
         (
             "home_state={\"v\":1,\"status\":\"scanning\"}",
@@ -533,7 +533,7 @@ fn refresh_spins_until_the_next_state() {
         .expect("state");
     assert_eq!(
         icon_of(&w, size, "refresh").as_deref(),
-        Some("refresh:hover")
+        Some("refresh:quiet")
     );
 }
 
@@ -699,6 +699,93 @@ fn long_texts_end_at_their_own_quote() {
     }
 }
 
+/// 名稱很長、只差最後幾個字的兩台裝置，在每一種尺寸都分得出來。
+#[test]
+fn long_names_stay_apart() {
+    let changes = [
+        ("落地燈", "二樓主臥室靠窗的讀書燈 1"),
+        ("插座", "二樓主臥室靠窗的讀書燈 2"),
+    ];
+    let w = widget("overview", &state(&changes));
+    for size in [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Tall2x4,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        let words = texts(&w, size);
+        for end in ["燈 1", "燈 2"] {
+            assert!(words.iter().any(|t| t.ends_with(end)), "{size:?} {words:?}");
+        }
+    }
+}
+
+/// 名稱開頭的房間：有房間小標時不重複；沒有小標時放得下就照寫，另一間有同名的裝置時留著。
+#[test]
+fn the_room_is_not_said_twice() {
+    let w = widget("overview", &state(&[("落地燈", "客廳落地燈")]));
+    let shows = |w: &HomeWidget, size, name: &str| texts(w, size).contains(&name.to_string());
+    assert!(shows(&w, WidgetSize::Large4x4, "落地燈"));
+    assert!(shows(&w, WidgetSize::Medium4x2, "客廳落地燈"));
+    assert!(shows(&w, WidgetSize::Small2x2, "落地燈"));
+    let twins = [("落地燈", "客廳落地燈"), ("溫度計", "臥室落地燈")];
+    let words = texts(&widget("overview", &state(&twins)), WidgetSize::Small2x2);
+    for start in ["客", "臥"] {
+        assert!(words.iter().any(|t| t.starts_with(start)), "{words:?}");
+    }
+    // 剩下的只有編號時不拿掉房間
+    let w = widget("overview", &state(&[("落地燈", "客廳2")]));
+    assert!(shows(&w, WidgetSize::Large4x4, "客廳2"));
+}
+
+/// 大數值已經寫著的讀數不再列一次；選項有讀數可看時，大數值是讀數。
+#[test]
+fn a_reading_is_written_once() {
+    let mut w = widget(
+        "device",
+        &state(&[(
+            r#""value":26.4,"unit":"°C"}"#,
+            r#""value":26.4,"unit":"°C"},{"key":"h","label":"濕度","type":"value","value":58,"unit":"%"}"#,
+        )]),
+    );
+    w.on_config_changed("device=c").expect("config");
+    for size in WidgetSize::ALL {
+        let words = texts(&w, size);
+        let count = |text: &str| words.iter().filter(|t| *t == text).count();
+        assert_eq!(
+            count("26.4°C") + count("26.4°C · 58%"),
+            1,
+            "{size:?} {words:?}"
+        );
+        assert!(count("58%") <= 1, "{size:?} {words:?}");
+    }
+}
+
+/// 四個讀數的感測器：底板與其他裝置都留在卡片的內距以內。
+#[test]
+fn a_sensor_with_four_readings_fits() {
+    let more = r#""value":26.4,"unit":"°C"},{"key":"h","label":"濕度","type":"value","value":58,"unit":"%"},{"key":"p","label":"PM2.5","type":"value","value":8,"unit":"μg/m³"},{"key":"c","label":"二氧化碳","type":"value","value":1204,"unit":"ppm"}"#;
+    for readings in [r#""value":26.4,"unit":"°C"}"#, more] {
+        let mut w = widget(
+            "device",
+            &state(&[(r#""value":26.4,"unit":"°C"}"#, readings)]),
+        );
+        w.on_config_changed("device=c").expect("config");
+        for size in [
+            WidgetSize::Tall2x4,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let bottom = size.dip_dimensions().1 - 15.5;
+            for p in drawn(&w, size) {
+                let whole_card = p.height > bottom;
+                assert!(whole_card || p.y + p.height <= bottom, "{size:?} {p:?}");
+            }
+        }
+    }
+}
+
 /// 打開電暖器：宿主要求再點一次時，同一個位置說明，第二下送出同樣的操作。
 #[test]
 fn a_heater_asks_for_a_second_tap_in_the_same_place() {
@@ -726,7 +813,12 @@ fn a_heater_asks_for_a_second_tap_in_the_same_place() {
     }
     let scene = [("\"icon\":\"moon\"", "\"icon\":\"moon\",\"ask\":true")];
     let mut w = widget("scenes", &state(&scene));
-    assert!(texts(&w, WidgetSize::Medium4x2).contains(&"再點一次".to_string()));
+    let words = texts(&w, WidgetSize::Medium4x2);
+    assert!(
+        ["睡前", "再點一次"]
+            .iter()
+            .all(|t| words.contains(&t.to_string()))
+    );
     assert!(w.on_action("scene:s1"));
     assert_eq!(take_open_uri_calls(), ["deskkit-action://home/scene?id=s1"]);
 }

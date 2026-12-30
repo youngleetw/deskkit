@@ -213,22 +213,6 @@ pub(crate) fn picture(name: &str) -> Option<Picture> {
     })
 }
 
-/// 卡片尺寸的示意圖：依格數的比例畫出卡片外形。
-pub(crate) fn size_picture(cols: f32, rows: f32) -> Picture {
-    const CELL: f32 = 7.0;
-    let (w, h) = (cols * CELL, rows * CELL);
-    Picture {
-        shapes: vec![block(
-            (COMPACT_W - w) * 0.5,
-            (COMPACT_H - h) * 0.5,
-            w,
-            h,
-            Ink::Soft,
-        )],
-        compact: true,
-    }
-}
-
 const fn block(x: f32, y: f32, w: f32, h: f32, ink: Ink) -> Shape {
     Shape::Block(x, y, w, h, ink)
 }
@@ -643,26 +627,44 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             }
         }
         "battery_rings" => {
-            for (x, frac, ink) in [
-                (15.0, 0.2, Red),
-                (37.0, 0.55, Green),
-                (59.0, 0.75, Green),
-                (81.0, 0.8, Green),
-            ] {
-                s.push(Shape::Ring(x, 28.0, 8.0, 3.0, frac, ink));
-                s.push(block(x - 5.0, 46.0, 10.0, 3.0, Strong));
+            for (x, frac, ink) in [(20.0, 0.2, Red), (48.0, 0.55, Green), (76.0, 0.8, Green)] {
+                s.push(Shape::Ring(x, 27.0, 10.5, 3.5, frac, ink));
+                s.push(block(x - 6.0, 46.0, 12.0, 3.0, Strong));
             }
         }
-        "battery_ring" => {
-            s.push(Shape::Ring(31.0, 32.0, 19.0, 5.0, 0.76, Green));
-            s.push(centered(31.0, 32.0, "76", 14.0, 500));
-            s.push(block(62.0, 24.0, 24.0, 4.0, Strong));
-            s.push(block(62.0, 34.0, 16.0, 3.0, Soft));
+        "battery_nested" => {
+            for (index, (radius, frac, ink)) in
+                [(21.5, 0.8, Green), (15.5, 0.55, Accent), (9.5, 0.2, Red)]
+                    .into_iter()
+                    .enumerate()
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let y = 20.0 + index as f32 * 12.0;
+                s.push(Shape::Ring(32.0, 32.0, radius, 4.5, frac, ink));
+                s.push(Shape::Dot(66.0, y, 2.5, ink));
+                s.push(block(72.0, y - 1.5, 14.0, 3.0, Strong));
+            }
+        }
+        "battery_columns" => {
+            for (x, frac, ink) in [
+                (11.0, 0.2, Red),
+                (32.0, 0.55, Green),
+                (53.0, 0.75, Green),
+                (74.0, 1.0, Green),
+            ] {
+                let fill = 38.0 * frac;
+                s.push(block(x + 3.0, 7.0, 5.0, 2.0, Track));
+                s.push(block(x, 10.0, 11.0, 38.0, Track));
+                s.push(block(x, 48.0 - fill, 11.0, fill, ink));
+                s.push(block(x + 1.0, 53.0, 9.0, 3.0, Soft));
+            }
         }
         "battery_value" => {
-            s.push(block(10.0, 11.0, 26.0, 3.0, Soft));
-            s.push(digits(9.0, 15.0, "76%", 24.0, 500));
-            meter(&mut s, 10.0, 51.0, 76.0, 4.0, 0.76, Green);
+            s.push(digits(8.0, 8.0, "76%", 30.0, 600));
+            for x in [10.0, 40.0] {
+                s.push(Shape::Dot(x + 2.5, 52.5, 2.5, Soft));
+                s.push(block(x + 8.0, 51.0, 14.0, 3.0, Soft));
+            }
         }
         // ---- 媒體 ----
         "player" | "player_volume" => {
@@ -1234,7 +1236,8 @@ mod tests {
         "values_two",
         "battery_bars",
         "battery_rings",
-        "battery_ring",
+        "battery_nested",
+        "battery_columns",
         "battery_value",
         "player",
         "player_volume",

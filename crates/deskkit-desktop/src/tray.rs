@@ -837,12 +837,6 @@ impl SystemTrayHost {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &raw const nid);
         }
     }
-
-    /// 是否成功註冊 `Ctrl+Alt+H` 全域快捷鍵。
-    #[must_use]
-    pub const fn is_hotkey_active(&self) -> bool {
-        self.hotkey_registered
-    }
 }
 
 impl SystemTrayHost {

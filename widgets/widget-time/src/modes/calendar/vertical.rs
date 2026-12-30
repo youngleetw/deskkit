@@ -233,15 +233,19 @@ impl Calendar {
                 0.0,
                 vec![
                     Self::vertical_heading(today),
-                    day_node(today, 72.0),
+                    day_node(today, 56.0),
+                    UiNode::divider(),
+                    UiNode::Spacer,
+                    centered_row(
+                        0.0,
+                        vec![Self::vertical_lunar(today, 24.0, FONT_BODY_MIN_DIP, true)],
+                    ),
                     UiNode::Spacer,
                     UiNode::divider(),
                     UiNode::Spacer,
-                    centered_row(0.0, vec![Self::vertical_lunar(today, 26.0, 15.0, true)]),
-                    UiNode::Spacer,
                     vstack(
-                        0.0,
-                        self.upcoming_days(today, 1)
+                        CARD_GAP_COMPACT_DIP,
+                        self.upcoming_days(today, 3)
                             .iter()
                             .map(|moment| moment_tiny(moment, day))
                             .collect(),
@@ -285,8 +289,8 @@ impl Calendar {
         moments
     }
 
-    /// 只在今天、初一、十五、節日與節氣的格子下寫農曆的月曆。
-    fn sparse_month(&self, today: &Today) -> UiNode {
+    /// 每天都寫農曆的月曆：這個風格以農曆為主，不受「顯示農曆」影響。
+    fn lunar_month(&self, today: &Today) -> UiNode {
         month(
             today.date.year,
             today.date.month,
@@ -294,7 +298,6 @@ impl Calendar {
             DayStyle {
                 today: today.date.epoch_day,
                 notes: true,
-                sparse: true,
                 min_weeks: 0,
                 marked: &|day| self.show_events && self.events.has_mark(day),
             },
@@ -304,30 +307,24 @@ impl Calendar {
     /// 左：月曆與接下來的日子；右：今天的大字與直排農曆。
     fn vertical_large(&self, today: &Today) -> UiNode {
         let day = today.date.epoch_day;
-        // 跨六週的月份少列一個日子
+        // 每天都有農曆小字：清單只留兩個日子（跨六週時一個），列距才夠
         let weeks = weeks_in_month(today.date.year, today.date.month, self.start_monday);
-        let left = vec![
-            section(&year_month(today)),
-            self.sparse_month(today),
-            UiNode::Spacer,
-        ];
         let next = self
-            .upcoming_days(today, if weeks > 5 { 2 } else { 3 })
+            .upcoming_days(today, if weeks > 5 { 1 } else { 2 })
             .iter()
             .map(|moment| moment_line(moment, day))
             .collect();
-        card(
-            if weeks > 5 { 3.0 } else { 7.0 },
+        let left = vec![
+            section(&year_month(today)),
+            self.lunar_month(today),
+            UiNode::divider(),
+            vstack(CARD_GAP_COMPACT_DIP, next),
+        ];
+        card_row(
+            14.0,
             vec![
-                hstack(
-                    14.0,
-                    vec![
-                        vstack(3.0, left).with_flex_share(1.0),
-                        Self::vertical_today(today, 72.0),
-                    ],
-                ),
-                UiNode::divider(),
-                vstack(CARD_GAP_COMPACT_DIP, next),
+                vstack(5.0, left).with_flex_share(1.0),
+                Self::vertical_today(today, 72.0),
             ],
         )
     }
@@ -360,7 +357,7 @@ impl Calendar {
     /// 左：今天；中：月曆；右：接下來的節日與節氣。
     fn vertical_wide(&self, today: &Today) -> UiNode {
         let day = today.date.epoch_day;
-        let middle = vec![section(&year_month(today)), self.sparse_month(today)];
+        let middle = vec![section(&year_month(today)), self.lunar_month(today)];
         let next = self
             .upcoming_days(today, 6)
             .iter()

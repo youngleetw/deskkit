@@ -1443,8 +1443,8 @@ fn 改名的設定與手寫的對照一致() {
         let manifest = WidgetManifest::from_toml_str(&fs::read_to_string(path).unwrap()).unwrap();
         for (key, value) in &expected {
             let field = manifest.config.iter().find(|f| f.key == *key);
-            if field.is_none() && key == "mode" && *new == "focus" {
-                // 待辦只有一種內容，不宣告模式；設定檔裡留著的值不影響它
+            if field.is_none() && key == "mode" && ["focus", "power"].contains(new) {
+                // 待辦與裝置電量只有一種內容，不宣告模式；電量的舊模式在讀取時換成新的設定
                 continue;
             }
             let field = field.unwrap_or_else(|| unreachable!("{new} 沒有設定 {key}"));

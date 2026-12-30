@@ -48,14 +48,14 @@ fn key_table(size: WidgetSize, layout: &str) -> Vec<(&'static str, [f32; 2])> {
             return vec![("toggle", [20.0, 76.0]), ("next", [20.0, 116.0])];
         }
         (WidgetSize::Short2x1, _) => (24.0, 20.0),
-        (WidgetSize::Small2x2, _) => (24.0, 116.0),
-        (WidgetSize::Medium4x2, "collage") => (28.0, 116.0),
-        (WidgetSize::Medium4x2, _) => (112.0, 116.0),
-        (WidgetSize::Tall2x4, "collage") => (24.0, 123.0),
-        (WidgetSize::Tall2x4, _) => (24.0, 292.0),
-        (WidgetSize::Large4x4, "collage") => (112.0, 178.0),
-        (WidgetSize::Large4x4, _) | (WidgetSize::XLarge6x4, "collage") => (112.0, 292.0),
-        (WidgetSize::XLarge6x4, _) => (200.0, 292.0),
+        (WidgetSize::Small2x2, _) => (24.0, 64.0),
+        (WidgetSize::Medium4x2, "collage") => (28.0, 64.0),
+        (WidgetSize::Medium4x2, _) => (112.0, 64.0),
+        (WidgetSize::Tall2x4, "collage") => (24.0, 68.0),
+        (WidgetSize::Tall2x4, _) => (24.0, 152.0),
+        (WidgetSize::Large4x4, "collage") => (112.0, 95.0),
+        (WidgetSize::Large4x4, _) | (WidgetSize::XLarge6x4, "collage") => (112.0, 152.0),
+        (WidgetSize::XLarge6x4, _) => (200.0, 152.0),
     };
     ["prev", "toggle", "next"]
         .into_iter()
@@ -159,10 +159,11 @@ fn cloud_only_photos_are_explained_with_a_retry_key() {
     }
 }
 
+/// 說明的行數相同時按鈕在同一個位置；多一行補充時整組一起移動，仍然置中。
 #[test]
 fn the_folder_button_stays_put_in_every_empty_state() {
     for size in SIZES {
-        let mut first: Option<[f32; 4]> = None;
+        let mut first: [Option<[f32; 4]>; 3] = [None; 3];
         for state in [
             "none",
             "scanning",
@@ -172,12 +173,17 @@ fn the_folder_button_stays_put_in_every_empty_state() {
             "unreadable",
         ] {
             let config = format!("album_state=v1;{state};0;0;0;;0");
-            let found = keys(&drawn(size, &config));
+            let prims = drawn(size, &config);
+            let found = keys(&prims);
+            let lines = prims
+                .iter()
+                .filter(|p| matches!(p.kind, PrimitiveKind::Text { .. }))
+                .count();
             assert_eq!(found.len(), 1, "{size:?} {state}: {found:?}");
             let (id, rect) = &found[0];
             assert_eq!(id, "pick");
             assert!(
-                near(*rect, *first.get_or_insert(*rect), 0.5),
+                near(*rect, *first[lines].get_or_insert(*rect), 0.5),
                 "{size:?} {state}"
             );
             let (width, height) = size.dip_dimensions();
@@ -186,16 +192,33 @@ fn the_folder_button_stays_put_in_every_empty_state() {
             } else {
                 16.0
             };
+            let wide = if size.dip_dimensions().0 > 200.0 {
+                32.0
+            } else {
+                30.0
+            };
             let want = match size {
                 WidgetSize::Short2x1 => [width - pad - 30.0, 21.0, 30.0, 30.0],
-                WidgetSize::Medium4x2 => [(width - 132.0) / 2.0, height - pad - 30.0, 132.0, 30.0],
-                WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => {
-                    [(width - 132.0) / 2.0, 186.0, 132.0, 30.0]
+                WidgetSize::Narrow1x2 => [pad, height - pad - 30.0, width - pad * 2.0, 30.0],
+                WidgetSize::Small2x2 | WidgetSize::Tall2x4 => {
+                    [pad, rect[1], width - pad * 2.0, 30.0]
                 }
-                WidgetSize::Tall2x4 => [pad, 186.0, width - pad * 2.0, 30.0],
-                _ => [pad, height - pad - 30.0, width - pad * 2.0, 30.0],
+                _ => [(width - 132.0) / 2.0, rect[1], 132.0, wide],
             };
             assert!(near(*rect, want, 1.0), "{size:?} {state} {rect:?} {want:?}");
+            // 圖示上方與按鈕下方的留白相同
+            if !size.is_slim() {
+                let icon = prims.iter().find(|p| {
+                    matches!(&p.kind, PrimitiveKind::Image { asset_id, .. }
+                        if asset_id.starts_with("icon:"))
+                });
+                let above = icon.expect("icon").y;
+                let below = height - rect[1] - rect[3];
+                assert!(
+                    (above - below).abs() < 1.0,
+                    "{size:?} {state} {above} {below}"
+                );
+            }
         }
         let missing = keys(&drawn(size, "album_state=v1;missing;0;0;0;;0"));
         let retry = missing.iter().any(|(id, _)| id == "rescan");
@@ -218,7 +241,7 @@ fn tall_cards_keep_the_button_right_under_the_text() {
                 _ => None,
             });
             let gap = keys(&prims)[0].1[1] - text.fold(0.0, f32::max);
-            assert!((gap - 12.0).abs() < 1.0, "{size:?} {state}: {gap}");
+            assert!((gap - 6.0).abs() < 1.0, "{size:?} {state}: {gap}");
         }
     }
 }
@@ -282,19 +305,34 @@ fn state_and_dates_are_read_strictly() {
 }
 
 #[test]
-fn caption_sits_at_the_design_position() {
-    let prims = drawn(
-        WidgetSize::Small2x2,
-        "show_date=true\nalbum_state=v1;ok;1;9;1;2023-11-18;0",
-    );
-    let caption = prims
-        .iter()
-        .find(|p| matches!(&p.kind, PrimitiveKind::Text { .. }))
-        .expect("caption");
-    assert!(
-        (caption.x - 12.0).abs() < 0.5 && (caption.y - 10.0).abs() < 1.0,
-        "{caption:?}"
-    );
+fn the_caption_sits_at_the_bottom_left_and_clears_the_keys() {
+    for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
+        for (layout, total) in [("collage", 9), ("collage", 1), ("single", 9)] {
+            let prims = drawn(
+                size,
+                &format!(
+                    "layout={layout}\nshow_date=true\nalbum_state=v1;ok;1;{total};1;2023-11-18;0"
+                ),
+            );
+            let caption = prims
+                .iter()
+                .find(|p| matches!(&p.kind, PrimitiveKind::Text { .. }))
+                .expect("caption");
+            let first = collage(size).first();
+            let bottom = match first {
+                Some((_, y, _, h)) if layout == "collage" && total > 1 => y + h,
+                _ => size.dip_dimensions().1,
+            };
+            assert!((caption.x - 14.0).abs() < 0.5, "{size:?} {caption:?}");
+            assert!(
+                (caption.y + caption.height - (bottom - 12.0)).abs() < 1.0,
+                "{size:?} {layout} {total} {caption:?}"
+            );
+            for (id, [_, y, _, h]) in keys(&prims) {
+                assert!(y + h + 8.0 <= caption.y, "{size:?} {id}");
+            }
+        }
+    }
 }
 
 #[test]

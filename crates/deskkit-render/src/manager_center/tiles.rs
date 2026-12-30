@@ -1,4 +1,4 @@
-//! 圖磚選項（`presentation = "tiles"` 與「尺寸」）：上方示意圖、下方短標籤，選中的有強調色外框與勾選標記。
+//! 圖磚選項（`presentation = "tiles"`）：上方示意圖、下方短標籤，選中的有強調色外框與勾選標記。
 //!
 //! 版面是純計算（[`TileGrid`]），列高、繪製與命中區共用同一份結果。
 
@@ -72,24 +72,6 @@ impl TileGrid {
             (inline, false)
         } else {
             (stacked, true)
-        }
-    }
-
-    /// 「尺寸」的圖磚：標題固定在左側；放不下時先略微變窄，太窄才換成兩列。
-    pub(super) fn sizes(count: usize, title_w: f32, inner: f32) -> Self {
-        /// 最寬的 6×4 圖形兩側仍有留白。
-        const MIN_W: f32 = 50.0;
-        let room = inner - title_w - TITLE_GAP;
-        let count = count.max(1);
-        let each = ((room + GAP_X) / count as f32 - GAP_X).min(COMPACT_W);
-        if each < MIN_W {
-            return Self::fit(count, true, room);
-        }
-        Self {
-            count,
-            cols: count,
-            tile_w: each,
-            pic_h: COMPACT_H,
         }
     }
 
@@ -370,15 +352,6 @@ mod tests {
             let art = art_colors(&ManagerColors::high_contrast(&palette), false, false);
             assert_ne!(art.green, art.red);
             assert_ne!(art.track, art.accent);
-        }
-    }
-
-    #[test]
-    fn size_tiles_leave_room_for_the_title() {
-        for (count, inner, cols) in [(4, 516.0, 4), (7, 516.0, 7), (7, 436.0, 4), (3, 436.0, 3)] {
-            let grid = TileGrid::sizes(count, 26.0, inner);
-            assert_eq!(grid.cols, cols, "{count} in {inner}");
-            assert!(grid.width() <= inner - 26.0 - TITLE_GAP + 0.01);
         }
     }
 

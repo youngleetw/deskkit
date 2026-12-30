@@ -1,7 +1,7 @@
 //! 大尺寸共用的區塊：輸出裝置面板、事實列、快速設定與分隔線。
 //!
-//! 裝置一台一列、沒有底色：圖示、名稱、類型與音量各在固定的欄位，每台左右對齊，使用中的打勾。
-//! 音量條與「− / + / 靜音」只在需要調整每台音量的卡片出現；放不下時最後一列打開完整清單。
+//! 裝置一台一列、沒有底色：圖示、名稱與音量各在固定的欄位，每台左右對齊，使用中的打勾。
+//! 「− / + / 靜音」只在橫跨 6×4 的列出現；放不下時最後一列打開完整清單。
 
 #![forbid(unsafe_code)]
 
@@ -10,24 +10,28 @@ use deskkit_sdk::{
 };
 
 use crate::outputs::{self, OutputPicker};
-use crate::shared::{DeviceKind, MixerDevice, column, icon_button, label, row, value};
+use crate::shared::{
+    DeviceKind, MixerDevice, column, icon_button, label, row, value, volume_color,
+};
 
 /// 直接設定主音量的動作前綴，後面接百分比。
 pub const PRESET: &str = "volume_preset:";
 /// 快速設定的音量；不含 100%，避免誤按時突然很大聲。
 const PRESETS: [u8; 4] = [20, 40, 60, 80];
 /// 裝置按鈕與快速設定鍵的高度 (DIP)。
-const ROW_DIP: f32 = 28.0;
+pub const ROW_DIP: f32 = 28.0;
 /// 裝置列小圖示鍵的寬度 (DIP)。
 const KEY_DIP: f32 = 26.0;
 /// 裝置列內欄位的間距 (DIP)。
 const CELL_GAP_DIP: f32 = 4.0;
-/// 第二行（類型與音量條）的高度 (DIP)。
-const LEVEL_DIP: f32 = 16.0;
-/// 名稱從列首算起的位置 (DIP)：宿主的按鈕在圖示後面留的空間；第二行對齊這裡。
+/// 每台之間至少的距離 (DIP)。
+pub const ROW_GAP_DIP: f32 = 4.0;
+/// 名稱從列首算起的位置 (DIP)：宿主的按鈕在圖示後面留的空間；下一行對齊這裡。
 const NAME_LEFT_DIP: f32 = 32.0;
 /// 類型的欄寬 (DIP)：最長的「音訊輸出」。
 const KIND_DIP: f32 = 50.0;
+/// 四格寬的列中，音量條的欄寬 (DIP)。
+const LEVEL_BAR_DIP: f32 = 64.0;
 /// 一列完整寫法中，名稱的欄寬 (DIP)。
 const WIDE_NAME_DIP: f32 = 190.0;
 /// 標題列與下方間距的高度 (DIP)。
@@ -47,44 +51,20 @@ pub enum Detail {
     Plain,
     /// 名稱、靜音鍵與音量（窄欄）
     Mute,
-    /// 名稱、「− / + / 靜音」與音量
-    Keys,
-    /// 同 `Keys`，第二行是類型與音量條
-    Bars,
-    /// 全寬一列：名稱、類型、音量條、「− / + / 靜音」與音量
+    /// 名稱、音量條、靜音鍵與音量（四格寬）
+    Level,
+    /// 全寬一列：名稱、音量條、「− / + / 靜音」與音量
     Wide,
 }
 
-impl Detail {
-    /// (一台的高度, 間距)
-    const fn metrics(self) -> (f32, f32) {
-        match self {
-            Self::Bars => (ROW_DIP + LEVEL_DIP, 6.0),
-            _ => (ROW_DIP, 4.0),
-        }
-    }
-
-    /// 音量條放不下時只留按鍵。
-    fn fitting(self, count: usize, height: f32) -> Self {
-        if self == Self::Bars && self.height(count) > height {
-            Self::Keys
-        } else {
-            self
-        }
-    }
-
-    /// 用多出來的高度把間距拉開，最多加 8 DIP，並留一些給上方的分隔線。
-    #[allow(clippy::cast_precision_loss)]
-    fn gap(self, count: usize, height: f32) -> f32 {
-        let spare = (height - SPARE_DIP - self.height(count)).max(0.0);
-        self.metrics().1 + (spare / count.saturating_sub(1).max(1) as f32).min(8.0)
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn height(self, count: usize) -> f32 {
-        let (each, gap) = self.metrics();
-        each + (each + gap) * count.saturating_sub(1) as f32
-    }
+/// 用多出來的高度把間距拉開一點，並留一些給上方的分隔線；裝置少時空間留在清單外面。
+#[allow(clippy::cast_precision_loss)]
+fn row_gap(count: usize, height: f32, detail: Detail) -> f32 {
+    let most = if detail == Detail::Wide { 8.0 } else { 4.0 };
+    let gaps = count.saturating_sub(1) as f32;
+    let used = ROW_DIP + (ROW_DIP + ROW_GAP_DIP) * gaps;
+    let spare = (height - SPARE_DIP - used).max(0.0);
+    ROW_GAP_DIP + (spare / gaps.max(1.0)).min(most)
 }
 
 /// 裝置種類；Windows 沒有明確回報時不猜是喇叭。
@@ -190,10 +170,8 @@ pub fn output_panel(
 /// 每台裝置一列；放不下時最後一列打開完整的清單。
 #[must_use]
 fn device_blocks(devices: &[MixerDevice], width: f32, height: f32, detail: Detail) -> UiNode {
-    let detail = detail.fitting(devices.len(), height);
-    let (each, gap) = detail.metrics();
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    let rows = (((height + gap) / (each + gap)) as usize).max(2);
+    let rows = (((height + ROW_GAP_DIP) / (ROW_DIP + ROW_GAP_DIP)) as usize).max(2);
     let overflow = devices.len() > rows;
     let max = if overflow { rows - 1 } else { devices.len() };
     let shown = outputs::shown_devices(devices, max);
@@ -201,7 +179,7 @@ fn device_blocks(devices: &[MixerDevice], width: f32, height: f32, detail: Detai
     if overflow {
         nodes.push(more_key(devices.len() - shown.len(), width));
     }
-    column(detail.gap(nodes.len(), height), nodes)
+    column(row_gap(nodes.len(), height, detail), nodes)
 }
 
 fn blocks(devices: &[MixerDevice], shown: &[usize], width: f32, detail: Detail) -> Vec<UiNode> {
@@ -222,23 +200,24 @@ pub fn two_columns(
     let overflow = devices.len() > 2 * rows;
     let shown = outputs::shown_devices(devices, 2 * rows - usize::from(overflow));
     let per_column = devices.len().min(2 * rows).div_ceil(2);
-    let detail = Detail::Mute;
-    let mut left = blocks(devices, &shown, width, detail);
+    let mut left = blocks(devices, &shown, width, Detail::Mute);
     if overflow {
         left.push(more_key(devices.len() - shown.len(), width));
     }
     let right = left.split_off(per_column);
-    let gap = detail.gap(per_column, height);
+    let gap = row_gap(per_column, height, Detail::Mute);
     (
         column(gap, left).with_width(width),
         column(gap, right).with_width(width),
     )
 }
 
+/// [`tall_row`] 的高度 (DIP)。
+pub const TALL_ROW_DIP: f32 = 44.0;
 /// 2×4 最多列出的裝置數。
 const TALL_ROWS: usize = 3;
 
-/// 2×4 的輸出裝置：按下改用；其他裝置在下方寫自己的音量，使用中的就是主音量。
+/// 2×4 的輸出裝置：按下改用；每台下方都是自己的音量。
 /// 放不下時最後一列打開完整的清單；只有一台時寫出它的類型與狀態。
 #[must_use]
 pub fn tall_panel(picker: &OutputPicker, devices: &[MixerDevice], width: f32) -> UiNode {
@@ -256,24 +235,24 @@ pub fn tall_panel(picker: &OutputPicker, devices: &[MixerDevice], width: f32) ->
     let shown = outputs::shown_devices(devices, TALL_ROWS - usize::from(overflow));
     let mut rows: Vec<UiNode> = shown
         .iter()
-        .filter_map(|&idx| {
-            let dev = devices.get(idx)?;
-            let button = outputs::device_button(dev, width, ROW_DIP, false);
-            if dev.is_default {
-                return Some(button);
-            }
-            let indent = column(0.0, Vec::new()).with_width(NAME_LEFT_DIP);
-            let level = column(0.0, vec![level_bar(dev)]).with_flex_share(1.0);
-            Some(column(
-                0.0,
-                vec![button, row(0.0, vec![indent, level, level_text(dev)])],
-            ))
-        })
+        .filter_map(|&idx| Some(tall_row(devices.get(idx)?, width)))
         .collect();
     if overflow {
         rows.push(more_key(devices.len() - shown.len(), width));
     }
-    column(6.0, vec![picker.title(), column(8.0, rows)])
+    column(6.0, vec![picker.title(), column(4.0, rows)])
+}
+
+/// 兩格寬的一台裝置：名稱一行，下面是它的音量。高度為 [`TALL_ROW_DIP`]。
+#[must_use]
+pub fn tall_row(dev: &MixerDevice, width: f32) -> UiNode {
+    let button = outputs::device_button(dev, width, ROW_DIP);
+    let indent = column(0.0, Vec::new()).with_width(NAME_LEFT_DIP);
+    let level = column(0.0, vec![level_bar(dev)]).with_flex_share(1.0);
+    column(
+        0.0,
+        vec![button, row(0.0, vec![indent, level, level_text(dev)])],
+    )
 }
 
 /// 「其他 N 台裝置」：打開完整的清單。
@@ -306,14 +285,16 @@ fn mute_key(idx: usize, dev: &MixerDevice) -> UiNode {
     )
 }
 
-/// 裝置自己的音量條：使用中為強調色，其餘為中性色。
+/// 裝置自己的音量條：使用中為強調色，其餘為中性色，靜音時變灰。
 #[must_use]
 pub fn level_bar(dev: &MixerDevice) -> UiNode {
     UiNode::ProgressBar {
         label: String::new(),
         ratio: dev.ratio(),
         value_text: String::new(),
-        color: if dev.is_default {
+        color: if dev.muted {
+            SemanticColor::Tertiary
+        } else if dev.is_default {
             SemanticColor::Accent
         } else {
             SemanticColor::Secondary
@@ -325,7 +306,7 @@ pub fn level_bar(dev: &MixerDevice) -> UiNode {
 #[must_use]
 pub fn level_text(dev: &MixerDevice) -> UiNode {
     let (weight, color) = if dev.is_default {
-        (600, SemanticColor::Primary)
+        (600, volume_color(dev.muted))
     } else {
         (500, SemanticColor::Secondary)
     };
@@ -335,9 +316,14 @@ pub fn level_text(dev: &MixerDevice) -> UiNode {
     )
 }
 
+/// 裝置種類；靜音時改寫「靜音」，這種列沒有靜音鍵可以看。
 fn kind_cell(dev: &MixerDevice) -> UiNode {
     let text = label(
-        kind_text(dev.kind),
+        if dev.muted {
+            "靜音"
+        } else {
+            kind_text(dev.kind)
+        },
         FONT_CAPTION_MIN_DIP,
         500,
         SemanticColor::Tertiary,
@@ -345,8 +331,9 @@ fn kind_cell(dev: &MixerDevice) -> UiNode {
     row(0.0, vec![text]).with_width(KIND_DIP)
 }
 
-/// 一台裝置。按下名稱改用；名稱、類型、音量條與百分比在每一列都是同一個位置。
-fn block(idx: usize, dev: &MixerDevice, width: f32, detail: Detail) -> UiNode {
+/// 一台裝置。按下名稱改用；每個欄位在每一列都是同一個位置。
+#[must_use]
+pub fn block(idx: usize, dev: &MixerDevice, width: f32, detail: Detail) -> UiNode {
     let keys = |with_volume: bool| {
         let mut keys = Vec::with_capacity(3);
         if with_volume {
@@ -361,43 +348,28 @@ fn block(idx: usize, dev: &MixerDevice, width: f32, detail: Detail) -> UiNode {
     let (cells, used) = match detail {
         Detail::Plain => (vec![kind_cell(dev)], KIND_DIP + CELL_GAP_DIP),
         Detail::Mute => (keys(false), key_dip),
-        Detail::Keys | Detail::Bars => (keys(true), 3.0 * key_dip),
+        Detail::Level => {
+            let bar = column(0.0, vec![level_bar(dev)]).with_width(LEVEL_BAR_DIP);
+            (
+                vec![bar, mute_key(idx, dev)],
+                LEVEL_BAR_DIP + CELL_GAP_DIP + key_dip,
+            )
+        }
         Detail::Wide => {
-            let mut cells = vec![
-                kind_cell(dev),
-                column(0.0, vec![level_bar(dev)]).with_flex_share(1.0),
-            ];
+            let mut cells = vec![column(0.0, vec![level_bar(dev)]).with_flex_share(1.0)];
             cells.extend(keys(true));
             (cells, width - WIDE_NAME_DIP - VALUE_DIP - CELL_GAP_DIP)
         }
     };
     let name_dip = width - used - VALUE_DIP - CELL_GAP_DIP;
-    let mut line = vec![outputs::device_button(dev, name_dip, ROW_DIP, false)];
+    let mut line = vec![outputs::device_button(dev, name_dip, ROW_DIP)];
     line.extend(cells);
     line.push(level_text(dev));
-    let line = row(CELL_GAP_DIP, line);
-    if detail != Detail::Bars {
-        return line;
-    }
-    column(
-        0.0,
-        vec![
-            line,
-            row(
-                0.0,
-                vec![
-                    column(0.0, Vec::new()).with_width(NAME_LEFT_DIP),
-                    kind_cell(dev),
-                    column(0.0, vec![level_bar(dev)]).with_flex_share(1.0),
-                    column(0.0, Vec::new()).with_width(VALUE_DIP + CELL_GAP_DIP),
-                ],
-            ),
-        ],
-    )
+    row(CELL_GAP_DIP, line)
 }
 
 /// 區塊標題的文字。
 #[must_use]
 pub fn section_title(text: &str) -> UiNode {
-    label(text, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary)
+    label(text, FONT_SECONDARY_MIN_DIP, 600, SemanticColor::Secondary)
 }

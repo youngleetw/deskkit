@@ -255,15 +255,6 @@ impl Spec {
         service.properties.iter().find(|x| x.iid == p.piid)
     }
 
-    /// 屬性所屬服務的短名稱。
-    #[must_use]
-    pub fn service_name(&self, siid: u32) -> &str {
-        self.services
-            .iter()
-            .find(|s| s.iid == siid)
-            .map_or("", |s| short_name(&s.urn))
-    }
-
     /// 主電源：優先取與裝置同類的服務，避免抓到指示燈或童鎖的開關。
     #[must_use]
     pub fn power(&self) -> Option<Prop> {

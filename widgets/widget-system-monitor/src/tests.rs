@@ -335,7 +335,7 @@ fn overview_without_a_gpu_shows_two_metrics_and_no_gap() {
         only_gpu.on_telemetry(&batch);
     }
     let shown = texts(&flat(&only_gpu, WidgetSize::Medium4x2));
-    assert!(shown.iter().any(|t| t.contains("未偵測到顯示卡")));
+    assert!(shown.iter().any(|t| t.contains("沒有顯示卡")));
 }
 
 /// 沒有溫度與逐核心資料：對應文字不出現，也不留下空的橫列或空字串。
@@ -396,10 +396,7 @@ fn a_missing_gpu_gets_an_explanation_instead_of_old_values() {
         }
         assert!(redrawn);
         let shown = texts(&flat(&widget, WidgetSize::Medium4x2));
-        assert!(
-            shown.iter().any(|t| t.contains("未偵測到顯示卡")),
-            "{shown:?}"
-        );
+        assert!(shown.iter().any(|t| t.contains("沒有顯示卡")), "{shown:?}");
         assert!(widget.on_performance(&performance(40.0)), "重新出現");
         let shown = texts(&flat(&widget, WidgetSize::Medium4x2));
         assert!(shown.contains(&"40%".to_string()));
@@ -757,7 +754,7 @@ fn four_rings_share_one_colour_and_never_invent_a_ring() {
             .collect();
         let shown = if size == WidgetSize::Narrow1x2 { 2 } else { 4 };
         assert_eq!(colors.len(), shown, "{size:?}");
-        assert_eq!(colors[1], SemanticColor::Warning);
+        assert_eq!(colors[1], SemanticColor::Danger);
         assert_eq!(
             colors
                 .iter()
@@ -925,7 +922,8 @@ fn trends_move_one_step_per_beat_through_a_gap() {
         let mut last: Vec<Vec<f32>> = Vec::new();
         for seq in 0..60_u16 {
             let pct = f32::from(seq % 40) + 1.0;
-            let (mut batch, mut perf) = (telemetry(pct, u64::from(seq)), performance(pct));
+            // 走勢每 2 秒一格
+            let (mut batch, mut perf) = (telemetry(pct, u64::from(seq) * 2), performance(pct));
             if [50, 55, 56].contains(&seq) {
                 (batch.gpu, perf.gpu_detail) = (None, None);
             }

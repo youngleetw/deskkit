@@ -17,11 +17,12 @@ use deskkit_sdk::{
     FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
 };
 
+use crate::almanac::{Moment, fact, moment_tiny};
 use crate::lunar::{format_lunar_date, format_lunar_short, lunar_from_epoch_day};
 use crate::shared::{
     Env, MINUTE_MS, baseline_pad, caption, card, card_row, centered, centered_caption,
-    centered_row, flexible_text, hstack, is_on, middle_column, slim_card, text, title, vstack,
-    weekday_text,
+    centered_row, flexible_text, hstack, is_on, middle_column, slim_card, subtitle, text, title,
+    vstack, weekday_text,
 };
 
 /// `cities` 設定的預設值（同 `manifest.toml`）。清單沒有動過時照原本的規則挑城市，
@@ -45,8 +46,8 @@ const ORIGINAL_ORDER: [&str; 12] = [
 ];
 /// 小卡片列出的城市，以及可以代表本機時區的城市，只取前六座。
 const ORIGINAL_MAIN: usize = 6;
-/// 清單沒動過時，2×2 與 4×2 世界時鐘的三座城市。
-const ORIGINAL_COMPACT: [&str; 3] = ["taipei", "tokyo", "san_francisco"];
+/// 清單沒動過時，2×2（前三座）與 4×2 世界時鐘的城市。
+const ORIGINAL_COMPACT: [&str; 4] = ["taipei", "tokyo", "san_francisco", "london"];
 
 fn cities_by_id<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'static City> {
     ids.into_iter()
@@ -100,6 +101,9 @@ const STYLES: [(&str, Style); 12] = [
     ("world_dials", Style::WorldDials),
 ];
 
+/// 「農曆」4×2 左欄的寬度 (DIP)：放得下 `丙午馬年 冬月十六` 與完整日期。
+const EDITORIAL_COLUMN_DIP: f32 = 148.0;
+
 /// 大字下方光學補償空白的字級比例：抵銷數字上方行距造成的視覺重心偏低。
 const OPTICAL_PAD_RATIO: f32 = 0.10;
 /// 補償空白行高下限為 14 DIP，字級低於此值時補償反而過頭。
@@ -131,8 +135,8 @@ struct DayCache {
     day: Option<i64>,
     /// 目前的節氣；沒有時為空字串
     term: Option<&'static str>,
-    /// 接下來的節氣與節日，共 [`large::MAX_OCCASIONS`] 行
-    occasions: Option<Vec<UiNode>>,
+    /// 接下來的節氣與節日，共 [`large::MAX_OCCASIONS`] 個
+    occasions: Option<Vec<Moment>>,
     /// 接下來七天，`[沒有小字, 有小字]`
     week: [Option<UiNode>; 2],
     /// 帶農曆的整個月
@@ -285,17 +289,10 @@ impl Clock {
             Style::MinimalGiant => face.giant(),
             Style::EditorialLunar => face.editorial(),
             Style::AnalogFull => face.analog(),
-            // 「指針」刻意只有表盤：小尺寸不加文字
-            Style::AnalogHands if size.is_slim() => {
-                // 表盤的版面框比圓大一圈：放在橫列裡才會在卡片正中央
-                UiNode::HStack {
-                    gap: 0.0,
-                    padding: CARD_PADDING_SLIM_DIP,
-                    children: vec![UiNode::Spacer, slim_dial(env), UiNode::Spacer],
-                }
-            }
-            // 高型放得下兩面：本地與另一個時區
-            Style::AnalogHands if size == WidgetSize::Tall2x4 => face.two_faces(),
+            Style::AnalogHands if size.is_slim() => face.slim_hands(),
+            // 高型放得下兩面、橫式三面：本地與其他時區
+            Style::AnalogHands if size == WidgetSize::Tall2x4 => face.faces(1, 2),
+            Style::AnalogHands if size == WidgetSize::Medium4x2 => face.faces(3, 1),
             Style::AnalogHands => card(0.0, vec![dial(env, true)]),
             Style::Digits => face.digits(),
             _ => face.classic(),
@@ -425,6 +422,43 @@ impl<'a> Face<'a> {
         two
     }
 
+    /// 「指針」的窄卡：本地與第一個城市。兩面錶要寫名稱才分得出來；沒有城市時只有一面。
+    fn slim_hands(&self) -> UiNode {
+        let local = slim_dial(self.env);
+        let Some(city) = self.cities(1).first().copied() else {
+            // 表盤的版面框比圓大一圈：放在橫列裡才會在卡片正中央
+            return UiNode::HStack {
+                gap: 0.0,
+                padding: CARD_PADDING_SLIM_DIP,
+                children: vec![UiNode::Spacer, local, UiNode::Spacer],
+            };
+        };
+        let name =
+            |label: &str| centered(label, FONT_SECONDARY_MIN_DIP, 600, SemanticColor::Primary);
+        let remote = |side: f32| centered_row(0.0, vec![self.city_hands(city).with_width(side)]);
+        if self.size == WidgetSize::Narrow1x2 {
+            return slim_card(
+                0.0,
+                vec![
+                    centered_row(0.0, vec![local]),
+                    name(self.local_label),
+                    UiNode::Spacer,
+                    remote(SLIM_DIAL_DIP),
+                    name(city.label),
+                ],
+            );
+        }
+        // 橫條：本地的大錶在左，城市的小錶與名稱在右
+        UiNode::HStack {
+            gap: 12.0,
+            padding: CARD_PADDING_SLIM_DIP,
+            children: vec![
+                local,
+                middle_column(0.0, vec![remote(34.0), name(city.label)]).with_flex_share(1.0),
+            ],
+        }
+    }
+
     // ---- 主時間 ----
 
     /// 依內容長度（秒數、AM/PM）挑選字級：`(時分, 時分秒, 時分 PM, 時分秒 PM)`。
@@ -530,25 +564,28 @@ impl<'a> Face<'a> {
         )
     }
 
-    /// 與本地的時差；不同日時加上「昨天／明天」（窄卡只寫「昨天／明天」）。
-    fn city_diff(&self, city: &City) -> String {
-        let remote = city_offset_at(city, self.env.now_ms);
-        let hours = if remote == self.env.offset_minutes {
-            if city.label == self.local_label {
+    /// 與本地的時差，不寫是哪一天。
+    fn hour_diff(&self, city: &City) -> String {
+        let diff = city_offset_at(city, self.env.now_ms) - self.env.offset_minutes;
+        if diff == 0 {
+            return if city.label == self.local_label {
                 "本地時間".to_string()
             } else {
                 "時間相同".to_string()
-            }
-        } else {
-            let diff = remote - self.env.offset_minutes;
-            let sign = if diff > 0 { '+' } else { '−' };
-            let whole = diff.abs() / 60;
-            match diff.abs() % 60 {
-                0 => format!("{sign}{whole} 小時"),
-                30 => format!("{sign}{whole}.5 小時"),
-                rest => format!("{sign}{whole} 時 {rest} 分"),
-            }
-        };
+            };
+        }
+        let sign = if diff > 0 { '+' } else { '−' };
+        let whole = diff.abs() / 60;
+        match diff.abs() % 60 {
+            0 => format!("{sign}{whole} 小時"),
+            30 => format!("{sign}{whole}.5 小時"),
+            rest => format!("{sign}{whole} 時 {rest} 分"),
+        }
+    }
+
+    /// 與本地的時差；不同日時加上「昨天／明天」（窄卡只寫「昨天／明天」）。
+    fn city_diff(&self, city: &City) -> String {
+        let hours = self.hour_diff(city);
         // 窄欄放不下兩者：時間已經寫在旁邊，「昨天／明天」比時差重要
         let narrow = match self.size {
             WidgetSize::Small2x2
@@ -581,26 +618,54 @@ impl<'a> Face<'a> {
         )
     }
 
-    /// 直式：城市、時間、時差（橫向並排，各欄等寬）。
-    fn city_card(&self, city: &City, time_size: f32) -> UiNode {
-        vstack(
-            0.0,
-            vec![
-                city_name(city),
-                text(self.city_time(city), time_size, 400, SemanticColor::Primary),
-                caption(self.city_diff(city)),
-            ],
-        )
-        .with_flex_share(1.0)
-    }
-
-    fn city_cards(&self, cities: &[&City], time_size: f32) -> UiNode {
+    /// 4×2 直式並排的城市：名稱、時間、時差，各欄等寬。
+    ///
+    /// 四座時一欄只有 70 DIP：AM/PM 縮成小字接在時間後，不同日的城市只寫「昨天／明天」。
+    fn city_cards(&self, cities: &[&City]) -> UiNode {
+        let twelve = !self.clock.use_24h;
+        let four = cities.len() > 3;
+        let size = match (cities.len(), twelve) {
+            (4.., true) => 20.0,
+            (4.., false) => 27.0,
+            (3, true) => 19.0,
+            (3, false) => 32.0,
+            (2, true) => 28.0,
+            (2, false) => 44.0,
+            _ => 48.0,
+        };
+        let card = |city: &&City| {
+            let offset = city_offset_at(city, self.env.now_ms);
+            let time = match self.clock.format_time(self.env.now_ms, offset, false) {
+                (digits, Some(suffix)) if four => hstack(
+                    2.0,
+                    vec![
+                        text(digits, size, 400, SemanticColor::Primary),
+                        vstack(
+                            0.0,
+                            vec![
+                                UiNode::caption(
+                                    "",
+                                    baseline_pad(size, FONT_CAPTION_MIN_DIP),
+                                    false,
+                                ),
+                                text(suffix, FONT_CAPTION_MIN_DIP, 500, SemanticColor::Secondary),
+                            ],
+                        ),
+                        UiNode::Spacer,
+                    ],
+                ),
+                _ => text(self.city_time(city), size, 400, SemanticColor::Primary),
+            };
+            let diff = match self.day_word(city) {
+                Some(day) if four => day.to_string(),
+                _ => self.city_diff(city),
+            };
+            let gap = if cities.len() > 2 { 4.0 } else { 0.0 };
+            vstack(gap, vec![city_name(city), time, caption(diff)]).with_flex_share(1.0)
+        };
         hstack(
-            12.0,
-            cities
-                .iter()
-                .map(|c| self.city_card(c, time_size))
-                .collect(),
+            if four { 8.0 } else { 12.0 },
+            cities.iter().map(card).collect(),
         )
     }
 
@@ -627,7 +692,7 @@ impl<'a> Face<'a> {
                     UiNode::Spacer,
                     self.hero(self.pick((46.0, 30.0, 36.0, 24.0))),
                     UiNode::Spacer,
-                    caption(&*self.short_date),
+                    subtitle(&*self.short_date),
                 ];
                 children.extend(self.lunar_short.as_deref().map(caption));
                 card(0.0, children)
@@ -637,7 +702,7 @@ impl<'a> Face<'a> {
                     title(self.local_label),
                     self.hero(self.pick((48.0, 34.0, 44.0, 28.0))),
                     UiNode::Spacer,
-                    caption(&*self.short_date),
+                    subtitle(&*self.short_date),
                 ];
                 left.extend(self.lunar_short.as_deref().map(caption));
                 let time_size = if self.clock.use_24h { 18.0 } else { 16.0 };
@@ -707,7 +772,7 @@ impl<'a> Face<'a> {
         let mut top = vec![
             title(self.local_label),
             self.hero(self.pick((46.0, 30.0, 36.0, 24.0))),
-            caption(&*self.short_date),
+            subtitle(&*self.short_date),
         ];
         top.extend(self.lunar_short.as_deref().map(caption));
         let mut children = vec![vstack(0.0, top), UiNode::Spacer, UiNode::divider()];
@@ -792,7 +857,8 @@ impl<'a> Face<'a> {
         let twelve = !self.clock.use_24h;
         let slots = match self.size {
             WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => 2,
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => 3,
+            WidgetSize::Small2x2 => 3,
+            WidgetSize::Medium4x2 => 4,
             WidgetSize::Tall2x4 => 6,
             WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => return self.large(),
         };
@@ -825,23 +891,11 @@ impl<'a> Face<'a> {
                 2.0,
                 shown.iter().map(|city| self.short_city(city)).collect(),
             ),
-            WidgetSize::Medium4x2 => {
-                let size = match (shown.len(), twelve) {
-                    (3, true) => 19.0,
-                    (3, false) => 32.0,
-                    (2, true) => 28.0,
-                    (2, false) => 44.0,
-                    _ => 48.0,
-                };
-                card(
-                    0.0,
-                    vec![
-                        self.city_cards(&shown, size),
-                        UiNode::Spacer,
-                        caption(self.long_footnote()),
-                    ],
-                )
-            }
+            // 上、中、下留一樣的空白，不集中成一條空帶
+            WidgetSize::Medium4x2 => card(
+                0.0,
+                Self::spaced(vec![self.city_cards(&shown), caption(self.long_footnote())]),
+            ),
             WidgetSize::Small2x2 if shown.len() == 1 => self.only_city(shown[0]),
             _ if full => {
                 let mut rows = Vec::with_capacity(slots * 2);
@@ -906,7 +960,7 @@ impl<'a> Face<'a> {
                 ];
                 children.extend(self.stacked((86.0, 60.0)));
                 children.push(UiNode::Spacer);
-                children.push(caption(format!("[center]{}", self.short_date)));
+                children.push(subtitle(format!("[center]{}", self.short_date)));
                 children.extend(
                     self.lunar_short
                         .as_deref()
@@ -928,7 +982,7 @@ impl<'a> Face<'a> {
                     UiNode::Spacer,
                     hstack(6.0, row),
                     UiNode::Spacer,
-                    caption(format!("[center]{}", self.long_footnote())),
+                    subtitle(format!("[center]{}", self.long_footnote())),
                 ],
             );
         }
@@ -938,7 +992,7 @@ impl<'a> Face<'a> {
             self.hero(self.giant_size()),
             UiNode::Spacer,
         ];
-        children.push(caption(&*self.short_date));
+        children.push(subtitle(&*self.short_date));
         children.extend(self.lunar_short.as_deref().map(caption));
         card(0.0, children)
     }
@@ -1038,12 +1092,32 @@ impl<'a> Face<'a> {
             format!("{} · {}", self.long_date, self.weekday)
         };
         let size = self.pick(match self.size {
-            WidgetSize::Medium4x2 => (56.0, 52.0, 56.0, 48.0),
+            WidgetSize::Medium4x2 => (56.0, 38.0, 46.0, 31.0),
             _ => (44.0, 30.0, 36.0, 24.0),
         });
-        let mut children = vec![heading, UiNode::Spacer, self.hero(size), UiNode::Spacer];
-        children.push(caption(date));
-        card(0.0, children)
+        let children = vec![
+            heading,
+            UiNode::Spacer,
+            self.hero(size),
+            UiNode::Spacer,
+            subtitle(date),
+        ];
+        if small {
+            return card(0.0, children);
+        }
+        let facts = self
+            .lunar_facts()
+            .into_iter()
+            .map(|(label, value)| fact(&label, value))
+            .collect();
+        card_row(
+            14.0,
+            vec![
+                vstack(0.0, children).with_width(EDITORIAL_COLUMN_DIP),
+                UiNode::v_divider(),
+                middle_column(10.0, facts).with_flex_share(1.0),
+            ],
+        )
     }
 
     fn analog_narrow(&self) -> UiNode {
@@ -1085,13 +1159,27 @@ impl<'a> Face<'a> {
         )];
         date.extend(self.shown_lunar_full().map(caption));
         let mut children = vec![dial(self.env, false), vstack(2.0, date)];
-        for (index, city) in self.remote_cities().into_iter().take(2).enumerate() {
-            if index == 0 {
-                children.push(UiNode::divider());
-            }
+        children.push(UiNode::divider());
+        let cities = self.remote_cities();
+        for city in cities.iter().take(2) {
             children.push(self.city_row(city, self.narrow_time_size()));
         }
+        children.extend(self.tiny_occasions(4_usize.saturating_sub(2 * cities.len())));
         card(12.0, children)
+    }
+
+    /// 窄欄沒有城市可列時，改放接下來的節氣與節日；`count` 為 0 時沒有。
+    fn tiny_occasions(&self, count: usize) -> Option<UiNode> {
+        let today = self.now().epoch_day;
+        (count > 0).then(|| {
+            vstack(
+                7.0,
+                self.moments(count)
+                    .iter()
+                    .map(|moment| moment_tiny(moment, today))
+                    .collect(),
+            )
+        })
     }
 
     /// 圓形時鐘：正方形尺寸由表盤填滿；橫式尺寸左為表盤，右為日期、農曆與其他城市。
@@ -1117,9 +1205,14 @@ impl<'a> Face<'a> {
             SemanticColor::Primary,
         )];
         right.extend(self.shown_lunar_full().map(caption));
-        for city in self.remote_cities().into_iter().take(cities) {
+        let remote = self.remote_cities();
+        for city in remote.iter().take(cities) {
             right.push(UiNode::Spacer);
             right.push(self.city_row(city, time_size));
+        }
+        if remote.is_empty() {
+            right.push(UiNode::Spacer);
+            right.extend(self.tiny_occasions(3));
         }
         card_row(
             gap,
@@ -1468,6 +1561,83 @@ mod tests {
         assert_eq!(square[0], "下午 7:56");
     }
 
+    /// 世界錶面 1×2 只有 52 DIP 寬：最長的時間、上下午與時差各占一行，不能被省略。
+    #[test]
+    fn narrow_world_dial_shows_the_whole_time() {
+        for city in ["honolulu", "san_francisco", "kathmandu", "auckland"] {
+            for hour in 0..24 {
+                let config =
+                    format!("clock_display_style = world_dials\nuse_24h = false\ncities = {city}");
+                let at = env(NOW_MS + hour * 3_600_000, 480);
+                let all = texts(&config, WidgetSize::Narrow1x2, at);
+                assert_eq!(all.len(), 4, "{all:?}");
+                assert!(all[1].contains(':'), "{all:?}");
+                assert!(all[2] == "上午" || all[2] == "下午", "{all:?}");
+                // 時間 13 級，其餘 12 級
+                assert!(crate::events::text_units(&all[1]) * 13 <= 5_200, "{all:?}");
+                for note in &all[2..] {
+                    assert!(crate::events::text_units(note) * 12 <= 5_200, "{all:?}");
+                }
+            }
+        }
+    }
+
+    /// 只有 6×4 錶面右欄那麼寬（約 219 DIP）的城市列：五個字的城市也放得下時差與時間。
+    #[test]
+    fn compact_city_lines_never_cut_the_difference() {
+        for use_24h in [true, false] {
+            for hour in 0..24 {
+                let c = clock(&format!(
+                    "clock_display_style = dial_simple\nuse_24h = {use_24h}"
+                ));
+                let at = env(NOW_MS + hour * 3_600_000 + 2 * 60_000, 480);
+                let face = Face::new(&c, WidgetSize::XLarge6x4, at);
+                for city in cities::all() {
+                    let line = visible_texts(&face.short_city_line(city));
+                    assert_eq!(line.len(), 3, "{line:?}");
+                    let (diff, time) = (&line[1], &line[2]);
+                    let gap = if use_24h { 8 } else { 4 };
+                    let time_size = if use_24h { 17 } else { 14 };
+                    let units = crate::events::text_units;
+                    let need = 8_400 + units(diff) * 12 + units(time) * time_size + 300 * gap;
+                    assert!(need <= 21_900, "{need} {line:?}");
+                }
+            }
+        }
+    }
+
+    /// 4×4 的八座城市：每格兩行，列與列之間才有空間；時差與「昨天」都還在。
+    #[test]
+    fn eight_cities_use_two_lines_each() {
+        let c = clock("clock_display_style = world_clock");
+        let node = c.render(WidgetSize::Large4x4, env(NOW_MS, 480));
+        let children = |node: &UiNode| match node {
+            UiNode::HStack { children, .. } | UiNode::VStack { children, .. } => children.clone(),
+            UiNode::Sized { node, .. } => match &**node {
+                UiNode::VStack { children, .. } => children.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let rows: Vec<_> = children(&node)
+            .iter()
+            .map(children)
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        for cell in rows.iter().flatten() {
+            assert_eq!(children(cell).len(), 2, "{cell:?}");
+        }
+        let all = texts(
+            "clock_display_style = world_clock",
+            WidgetSize::Large4x4,
+            env(NOW_MS, 480),
+        );
+        for expected in ["本地", "−16 小時", "+3 小時"] {
+            assert!(all.iter().any(|t| t == expected), "{all:?}");
+        }
+    }
+
     fn city(id: &str) -> &'static City {
         cities::find(id).expect("city")
     }
@@ -1653,6 +1823,10 @@ mod tests {
             names(WidgetSize::Medium4x2, "classic"),
             ["台北", "東京", "倫敦", "紐約"]
         );
+        assert_eq!(
+            names(WidgetSize::Medium4x2, "world_clock"),
+            ["台北", "東京", "舊金山", "倫敦"]
+        );
         let large = names(WidgetSize::Large4x4, "world_clock");
         assert_eq!(large[..6], original);
         assert_eq!(large[6..], ["雪梨", "巴黎"]);
@@ -1682,7 +1856,7 @@ mod tests {
         order.insert(0, "台北");
         for (size, count) in [
             (WidgetSize::Small2x2, 3),
-            (WidgetSize::Medium4x2, 3),
+            (WidgetSize::Medium4x2, 4),
             (WidgetSize::Tall2x4, 6),
             (WidgetSize::Large4x4, 8),
             (WidgetSize::XLarge6x4, 9),
@@ -1768,11 +1942,8 @@ mod tests {
                     })
                     .count();
                 assert_eq!(dials, 1, "{style} {size:?}");
-                // 只有指針的小尺寸與 2×2 只有表盤；有兩面以上表盤時各自寫出城市
-                let many = matches!(
-                    size,
-                    WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
-                );
+                // 只有指針的 2×2 只有表盤；有兩面以上表盤時各自寫出城市
+                let many = size != WidgetSize::Small2x2;
                 assert_eq!(
                     visible_texts(&node).is_empty(),
                     (minimal && !many) || size == WidgetSize::Small2x2,
@@ -1801,6 +1972,31 @@ mod tests {
             ]
         );
         assert!(!side("clock_show_lunar = false").join("|").contains("冬月"));
+    }
+
+    /// 只有指針：每秒更新的只有本地那一面，其他城市在同一分鐘內不變。
+    #[test]
+    fn only_the_local_hands_move_every_second() {
+        let faces = |config: &str, size, second: u64| {
+            clock(&format!("clock_display_style = analog_hands\n{config}"))
+                .render(size, env(NOW_MS + second * 1_000, 480))
+                .to_flat_nodes()
+                .into_iter()
+                .filter(|n| matches!(n.kind, FlatNodeKind::AnalogClock { .. }))
+                .map(|n| n.kind)
+                .collect::<Vec<_>>()
+        };
+        // 新加坡與本地同時區，也不走秒針
+        for config in ["", "cities = taipei,singapore,tokyo"] {
+            for size in ALL_SIZES {
+                let (before, after) = (faces(config, size, 1), faces(config, size, 2));
+                assert_eq!(before.len() > 1, size != WidgetSize::Small2x2, "{size:?}");
+                let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+                assert_eq!(moved, 1, "{config} {size:?}");
+            }
+        }
+        // 沒有城市：窄卡只有本地一面
+        assert_eq!(faces("cities = taipei", WidgetSize::Short2x1, 1).len(), 1);
     }
 
     #[test]
@@ -1868,7 +2064,10 @@ mod tests {
         let c = clock("clock_display_style = editorial_lunar\nshow_seconds = true");
         let shown = |at: u64| visible_texts(&c.render(WidgetSize::Large4x4, env(at, 480)));
         let _ = shown(NOW_MS);
-        c.almanac.borrow_mut().occasions = Some(vec![caption("記下的")]);
+        c.almanac.borrow_mut().occasions = Some(vec![Moment {
+            name: "記下的".to_string(),
+            day: 20_800,
+        }]);
         assert!(shown(NOW_MS + 1_000).iter().any(|t| t == "記下的"));
         assert!(!shown(NOW_MS + 86_400_000).iter().any(|t| t == "記下的"));
     }

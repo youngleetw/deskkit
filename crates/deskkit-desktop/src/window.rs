@@ -564,16 +564,6 @@ impl WidgetWindow {
         }
     }
 
-    /// 切換是否處於拖移狀態（拖移時暫時放寬 `HWND_BOTTOM` 鎖定以利流暢移動）。
-    pub fn set_dragging(&mut self, dragging: bool) {
-        // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且獨佔可變存取。
-        unsafe {
-            if !self.state_ptr.is_null() {
-                (*self.state_ptr).dragging = dragging;
-            }
-        }
-    }
-
     /// 將此小工具視窗壓回桌面底層（非 Peek 模式下位於所有一般應用程式之下）。
     pub fn send_to_bottom(&self) {
         // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
@@ -1677,7 +1667,7 @@ mod tests {
         let state = test_window_state();
         assert!(!right_click_needs_cancel(&state));
 
-        // 外部標記拖移中（`set_dragging(true)` 而無按壓）也必須取消並結束拖移
+        // 外部標記拖移中（`dragging` 而無按壓）也必須取消並結束拖移
         let mut external = test_window_state();
         external.dragging = true;
         assert!(right_click_needs_cancel(&external));

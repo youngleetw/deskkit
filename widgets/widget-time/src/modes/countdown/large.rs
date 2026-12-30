@@ -3,12 +3,12 @@
 use deskkit_sdk::time::civil_from_days;
 use deskkit_sdk::{CARD_GAP_COMPACT_DIP, FONT_BODY_MIN_DIP, SemanticColor, UiNode};
 
-use super::{Countdown, Style, Target, short_date};
+use super::{Countdown, Style, Target, fit_digits, short_date};
 use crate::almanac::{
     Moment, date_with_weekday, fact, holidays_from, iso_week, moment_line, moment_row, section,
     segments, tile, weekdays_between,
 };
-use crate::shared::{caption, card, card_row, flexible_text, hstack, vstack};
+use crate::shared::{caption, card, card_row, flexible_text, hstack, subtitle, text, vstack};
 
 /// 清單裡小圓環的直徑 (DIP)。
 const SMALL_RING_DIP: f32 = 46.0;
@@ -16,18 +16,18 @@ const SMALL_RING_DIP: f32 = 46.0;
 impl Countdown {
     pub(super) fn render_large(&self, target: &Target) -> UiNode {
         match self.style {
-            Style::Ring => self.ring_large(target),
+            _ if self.is_ring(target) => self.ring_large(target),
             Style::Precise if target.days_left > 0 => self.precise_large(target),
             // 到了或過了的日子沒有時與分
-            Style::Days | Style::Precise => self.days_large(target),
+            _ => self.days_large(target),
         }
     }
 
     pub(super) fn render_xlarge(&self, target: &Target) -> UiNode {
         match self.style {
-            Style::Ring => self.ring_wide(target),
+            _ if self.is_ring(target) => self.ring_wide(target),
             Style::Precise if target.days_left > 0 => self.precise_wide(target),
-            Style::Days | Style::Precise => self.days_wide(target),
+            _ => self.days_wide(target),
         }
     }
 
@@ -68,7 +68,7 @@ impl Countdown {
     }
 
     /// 由目標日換算的資訊：還沒到時為剩餘的週數與平日，過了則為下一個週年。
-    fn facts(target: &Target) -> Vec<(&'static str, String)> {
+    pub(super) fn facts(target: &Target) -> Vec<(&'static str, String)> {
         let today = Self::today(target);
         let weeks = |days: i64| match (days / 7, days % 7) {
             (0, rest) => format!("{rest} 天"),
@@ -77,15 +77,14 @@ impl Countdown {
         };
         if target.days_left > 0 {
             let workdays = weekdays_between(today, target.epoch_day);
-            let elapsed = Self::elapsed_days(target);
             let mut facts = vec![
                 ("換算", weeks(target.days_left)),
                 ("平日", format!("{workdays} 天")),
                 ("週末", format!("{} 天", target.days_left - workdays)),
             ];
             // 還有一年以上時沒有「已過」可說
-            if elapsed > 0 {
-                facts.push(("已過", format!("{elapsed} 天")));
+            if Self::has_progress(target) {
+                facts.push(("已過", Self::elapsed_text(target).replace("已過 ", "")));
             }
             facts.push(("週數", format!("第 {} 週", iso_week(target.epoch_day))));
             return facts;
@@ -102,48 +101,45 @@ impl Countdown {
         facts
     }
 
-    fn fact_column(target: &Target, count: usize) -> UiNode {
-        vstack(
-            5.0,
+    pub(super) fn fact_column(target: &Target, count: usize) -> UiNode {
+        vstack(5.0, Self::fact_rows(target, count))
+    }
+
+    /// 三格並排的換算；放在沒有進度條的 4×2 底部。
+    pub(super) fn fact_tiles(target: &Target) -> UiNode {
+        hstack(
+            12.0,
             Self::facts(target)
                 .into_iter()
-                .take(count)
-                .map(|(label, value)| fact(label, value))
+                .take(3)
+                .map(|(label, value)| tile(label, value, 15.0).with_flex_share(1.0))
                 .collect(),
         )
+    }
+
+    fn fact_rows(target: &Target, count: usize) -> Vec<UiNode> {
+        Self::facts(target)
+            .into_iter()
+            .take(count)
+            .map(|(label, value)| fact(label, value))
+            .collect()
     }
 
     // ---- 積木 ----
 
     /// 起算日到目標日的十二個月；已經過去、或還有一年以上的日子沒有刻度。
     fn months(target: &Target, width: f32) -> Option<UiNode> {
-        if target.days_left <= 0 || Self::elapsed_days(target) == 0 {
+        if !Self::has_progress(target) {
             return None;
         }
         let (_, month, _) = civil_from_days(Self::span_start(target));
         let labels: Vec<String> = (0..12)
             .map(|index| ((month - 1 + index) % 12 + 1).to_string())
             .collect();
-        Some(segments(
-            &labels,
-            (1.0 - Self::remaining_ratio(target)) * 12.0,
-            width,
-        ))
+        Some(segments(&labels, Self::elapsed_ratio(target) * 12.0, width))
     }
 
-    /// 名稱與日期的標題列。
-    fn heading(&self, target: &Target) -> UiNode {
-        hstack(
-            CARD_GAP_COMPACT_DIP,
-            vec![
-                flexible_text(self.display_title(), 15.0, 600, SemanticColor::Primary),
-                UiNode::Spacer,
-                caption(self.date_text(target)),
-            ],
-        )
-    }
-
-    /// 小圓環加名稱與日期；圓環是一年之中剩下的比例。
+    /// 小圓環加名稱與日期；圓環是一年之中已過的比例，越近越滿。
     fn ring_cell(moment: &Moment, today: i64) -> UiNode {
         let days = moment.day - today;
         let target = Target {
@@ -151,16 +147,28 @@ impl Countdown {
             days_left: days,
             minutes_left: days * 1_440,
         };
+        let number = days.to_string();
+        let ring = if Self::has_progress(&target) {
+            UiNode::RingGauge {
+                label: String::new(),
+                ratio: Self::elapsed_ratio(&target),
+                value_text: number,
+                color: SemanticColor::Accent,
+            }
+        } else {
+            // 還有一年以上：只寫數字，不畫空環
+            let size = fit_digits(17.0, number.len(), SMALL_RING_DIP);
+            text(
+                format!("[center]{number}"),
+                size,
+                600,
+                SemanticColor::Primary,
+            )
+        };
         hstack(
             8.0,
             vec![
-                UiNode::RingGauge {
-                    label: String::new(),
-                    ratio: Self::remaining_ratio(&target),
-                    value_text: days.to_string(),
-                    color: SemanticColor::Accent,
-                }
-                .with_width(SMALL_RING_DIP),
+                ring.with_width(SMALL_RING_DIP),
                 vstack(
                     0.0,
                     vec![
@@ -210,11 +218,11 @@ impl Countdown {
     fn days_large(&self, target: &Target) -> UiNode {
         let today = Self::today(target);
         let mut children = vec![
-            self.heading(target),
+            self.header(target),
             hstack(
                 16.0,
                 vec![
-                    vstack(0.0, vec![self.headline_node(target, 64.0, 156.0)]).with_flex_share(1.0),
+                    vstack(0.0, vec![self.headline_node(target, 56.0, 156.0)]).with_flex_share(1.0),
                     Self::fact_column(target, 4).with_width(130.0),
                 ],
             ),
@@ -239,14 +247,25 @@ impl Countdown {
         let mut left = vec![vstack(
             0.0,
             vec![
-                flexible_text(self.display_title(), 17.0, 600, SemanticColor::Primary),
-                caption(self.date_text(target)),
-                self.headline_node(target, 72.0, 216.0),
+                self.title_node(),
+                subtitle(self.date_text(target)),
+                self.headline_node(target, 56.0, 216.0),
             ],
         )];
-        left.extend(Self::months(target, 216.0));
+        if let Some(months) = Self::months(target, 216.0) {
+            left.push(Self::elapsed_row(target));
+            left.push(months);
+        }
         left.push(UiNode::divider());
-        left.push(Self::fact_column(target, 5));
+        // 列與列之間平分剩下的高度：沒有刻度時才不會空出下半欄
+        left.push(UiNode::Spacer);
+        // 「已過」已經寫在刻度上方
+        let facts = Self::facts(target)
+            .into_iter()
+            .filter(|(label, _)| *label != "已過")
+            .map(|(label, value)| fact(label, value))
+            .collect();
+        left = Self::spaced(left, facts);
         left.push(UiNode::Spacer);
         let rows = self
             .moments(target, 7)
@@ -257,7 +276,7 @@ impl Countdown {
         card_row(
             20.0,
             vec![
-                vstack(8.0, left).with_width(216.0),
+                vstack(4.0, left).with_width(216.0),
                 UiNode::v_divider(),
                 vstack(0.0, right).with_flex_share(1.0),
             ],
@@ -267,6 +286,9 @@ impl Countdown {
     // ---- 圓環 ----
 
     fn ring_large(&self, target: &Target) -> UiNode {
+        let facts = Self::fact_rows(target, 5);
+        // 圓環跟著右欄的高度縮放：少一列時由列距補足
+        let gap = if facts.len() > 4 { 5.0 } else { 12.0 };
         let top = hstack(
             18.0,
             vec![
@@ -279,13 +301,13 @@ impl Countdown {
                     ],
                 )
                 .with_width(108.0),
-                Self::fact_column(target, 5).with_flex_share(1.0),
+                vstack(gap, facts).with_flex_share(1.0),
             ],
         );
         card(
             CARD_GAP_COMPACT_DIP,
             vec![
-                self.heading(target),
+                self.header(target),
                 top,
                 UiNode::divider(),
                 vstack(6.0, self.ring_rows(target, 6)),
@@ -297,10 +319,7 @@ impl Countdown {
         let left = vec![
             vstack(
                 0.0,
-                vec![
-                    flexible_text(self.display_title(), 17.0, 600, SemanticColor::Primary),
-                    caption(self.date_text(target)),
-                ],
+                vec![self.title_node(), subtitle(self.date_text(target))],
             ),
             self.ring_node(target).with_value_font_size(44.0),
             Self::fact_column(target, 4),
@@ -323,19 +342,16 @@ impl Countdown {
 
     /// 天、時、分三格。
     fn parts_row(target: &Target, size: f32, width: f32) -> UiNode {
-        let parts = [
-            ("天", target.minutes_left / 1_440),
-            ("小時", target.minutes_left % 1_440 / 60),
-            ("分鐘", target.minutes_left % 60),
-        ];
-        // 天數可達五位數：整列字級一起縮小
-        let digits = parts[0].1.to_string().len();
-        let size = super::fit_digits(size, digits, width / 3.0 - 8.0);
+        let (widths, size) = Self::part_columns(target, size, width - 24.0, 0.0);
         hstack(
             12.0,
-            parts
+            Self::precise_parts(target)
                 .into_iter()
-                .map(|(label, value)| tile(label, value.to_string(), size).with_flex_share(1.0))
+                .zip(["天", "小時", "分鐘"])
+                .zip(widths)
+                .map(|(((value, _), label), width)| {
+                    tile(label, value.to_string(), size).with_width(width)
+                })
                 .collect(),
         )
     }
@@ -371,33 +387,39 @@ impl Countdown {
     fn precise_large(&self, target: &Target) -> UiNode {
         let today = Self::today(target);
         let mut children = vec![
-            self.heading(target),
-            Self::parts_row(target, 46.0, 304.0),
+            self.header(target),
+            Self::parts_row(target, 44.0, 304.0),
             UiNode::divider(),
             vstack(5.0, Self::total_rows(target, 2, 6)),
         ];
         children.extend(Self::months(target, 304.0));
         children.push(UiNode::divider());
+        // 沒有刻度時多兩行
+        let (count, gap) = if Self::has_progress(target) {
+            (3, 8.0)
+        } else {
+            (5, 5.0)
+        };
         let rows = self
-            .moments(target, if Self::elapsed_days(target) > 0 { 3 } else { 4 })
+            .moments(target, count)
             .iter()
             .map(|moment| moment_line(moment, today))
             .collect();
-        children.push(vstack(8.0, rows));
+        children.push(vstack(gap, rows));
         card(6.0, children)
     }
 
     fn precise_wide(&self, target: &Target) -> UiNode {
         let today = Self::today(target);
         let mut children = vec![
-            self.heading(target),
-            Self::parts_row(target, 52.0, 480.0),
+            self.header(target),
+            Self::parts_row(target, 44.0, 480.0),
             vstack(5.0, Self::total_rows(target, 3, 6)),
         ];
         children.extend(Self::months(target, 480.0));
         children.push(UiNode::divider());
         let rows = self
-            .moments(target, 4)
+            .moments(target, if Self::has_progress(target) { 4 } else { 6 })
             .chunks(2)
             .map(|pair| {
                 hstack(

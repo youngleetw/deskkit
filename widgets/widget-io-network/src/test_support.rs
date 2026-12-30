@@ -46,7 +46,7 @@ fn collect<T>(node: &UiNode, pick: impl Fn(FlatNodeKind) -> Option<T>) -> Vec<T>
 /// 所有文字，依繪製順序；圓環與進度條的標籤也算卡面文字。
 pub fn texts(node: &UiNode) -> Vec<String> {
     collect(node, |kind| match kind {
-        FlatNodeKind::Text { content, .. } => Some(content),
+        FlatNodeKind::Text { content, .. } => Some(content.replace("[center]", "")),
         FlatNodeKind::RingGauge {
             label, value_text, ..
         } => Some(if value_text == "--" {

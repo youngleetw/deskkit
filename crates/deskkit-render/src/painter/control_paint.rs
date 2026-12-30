@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     ID2D1DeviceContext, ID2D1RenderTarget,
 };
@@ -39,14 +39,11 @@ const EDGE_NEAR: (f32, f32) = (0.22, 0.62);
 /// 直條上方的圓角 (DIP)。
 const COLUMN_RADIUS: f32 = 2.0;
 
-/// 圖示名稱代表的開關狀態；不是開關時為 `None`。
-pub(super) fn switch_state(icon: &str) -> Option<bool> {
-    match icon {
-        "switch_on" => Some(true),
-        "switch_off" => Some(false),
-        _ => None,
-    }
-}
+/// 按到底時縮小的比例，全部按鈕共用兩級：有文字的鍵與底板縮得少，只有圖示的鍵縮得多。
+pub(super) const PRESS_SOFT: f32 = 0.03;
+pub(super) const PRESS_ICON: f32 = 0.06;
+/// 按著開關時圓鈕變寬多少 (DIP)。
+const KNOB_STRETCH: f32 = 3.0;
 
 /// 主要按鈕與開啟的開關的底色：透明卡片上維持原本的強調色，不隨桌布調亮或調暗，上面的白字才清楚。
 pub(super) fn accent_fill(palette: &ThemePalette) -> ColorRgba {
@@ -194,8 +191,9 @@ pub(super) unsafe fn draw_panel(
     hover: f32,
     press: f32,
 ) -> Result<(), RenderError> {
-    // 四邊縮進同樣的距離，寬窄不同的底板按下時看起來一致
-    let shrink = press * 1.5;
+    // 四邊縮進同樣的距離；大的底板不超過 1.5 DIP，整塊才不會跳動
+    let side = primitive.width.max(primitive.height);
+    let shrink = press * (side * PRESS_SOFT * 0.5).min(1.5);
     let radius = (primitive.height / 2.0).min(PANEL_RADIUS);
     let shape = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
@@ -308,7 +306,8 @@ pub(super) unsafe fn draw_edge(
     Ok(())
 }
 
-/// 開關：開 = 強調色底、圓鈕在右；關 = 中性底軌、圓鈕在左。在按鈕範圍內置中。
+/// 開關：開（`on` 為 1）= 強調色底、圓鈕在右；關（0）= 中性底軌、圓鈕在左；滑動中介於兩者之間。
+/// 在按鈕範圍內置中。
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
@@ -316,12 +315,12 @@ pub(super) unsafe fn draw_switch(
     ctx: &ID2D1DeviceContext,
     primitive: &DrawPrimitive,
     palette: &ThemePalette,
-    on: bool,
+    on: f32,
     disabled: bool,
     press: f32,
 ) -> Result<(), RenderError> {
-    let scale = 1.0 - 0.04 * press;
-    let (width, height, knob) = (SWITCH.0 * scale, SWITCH.1 * scale, SWITCH.2 * scale);
+    let on = on.clamp(0.0, 1.0);
+    let (width, height, knob) = SWITCH;
     let (cx, cy) = (
         primitive.x + primitive.width * 0.5,
         primitive.y + primitive.height * 0.5,
@@ -338,11 +337,17 @@ pub(super) unsafe fn draw_switch(
     };
     let fade = if disabled { 0.45 } else { 1.0 };
     let dim = |c: ColorRgba| ColorRgba { a: c.a * fade, ..c };
-    let travel = (width - height) * 0.5;
-    let handle = D2D1_ELLIPSE {
-        point: Vector2 {
-            X: cx + if on { travel } else { -travel },
-            Y: cy,
+    // 按著時圓鈕往中間變寬，外框不動
+    let stretch = KNOB_STRETCH * press;
+    let travel = (width - height - stretch) * 0.5;
+    let center = cx + travel * (2.0 * on - 1.0);
+    let half = knob.midpoint(stretch);
+    let handle = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: center - half,
+            top: cy - knob * 0.5,
+            right: center + half,
+            bottom: cy + knob * 0.5,
         },
         radiusX: knob * 0.5,
         radiusY: knob * 0.5,
@@ -352,35 +357,34 @@ pub(super) unsafe fn draw_switch(
         let knob_color = if palette.high_contrast {
             // 高對比：關的時候只畫外框，圓鈕用前景色
             let base = make_brush(ctx, dim(palette.text_primary))?;
-            if on {
-                let fill = make_brush(ctx, dim(palette.accent))?;
-                ctx.FillRoundedRectangle(&raw const pill, &fill);
+            if on > 0.0 {
+                let accent = palette.accent;
+                let fill = ColorRgba {
+                    a: accent.a * on,
+                    ..accent
+                };
+                ctx.FillRoundedRectangle(&raw const pill, &make_brush(ctx, dim(fill))?);
             }
             ctx.DrawRoundedRectangle(&raw const pill, &base, 1.0, None);
             // 開著時圓鈕疊在強調色上
-            palette
-                .solid_ink(SemanticColor::Accent)
-                .filter(|_| on)
-                .unwrap_or(palette.text_primary)
+            let over = palette.solid_ink(SemanticColor::Accent);
+            mix_color(
+                palette.text_primary,
+                over.unwrap_or(palette.text_primary),
+                on,
+            )
         } else {
-            let fill = if on {
-                accent_fill(palette)
-            } else {
-                palette.gauge_track
-            };
+            let accent = accent_fill(palette);
+            let fill = mix_color(palette.gauge_track, accent, on);
             ctx.FillRoundedRectangle(&raw const pill, &make_brush(ctx, dim(fill))?);
             // 關的時候沒有強調色，細邊只跟著墨色
-            let color = if on {
-                fill
-            } else {
-                ColorRgba::new(9.0, 9.0, 9.0, 1.0)
-            };
-            if let Some(edge) = accent_edge(palette, color) {
-                draw_edge(ctx, &pill, dim(edge))?;
+            let off = accent_edge(palette, ColorRgba::new(9.0, 9.0, 9.0, 1.0));
+            if let Some((off, lit)) = off.zip(accent_edge(palette, accent)) {
+                draw_edge(ctx, &pill, dim(mix_color(off, lit, on)))?;
             }
             ColorRgba::new(1.0, 1.0, 1.0, 1.0)
         };
-        ctx.FillEllipse(&raw const handle, &make_brush(ctx, dim(knob_color))?);
+        ctx.FillRoundedRectangle(&raw const handle, &make_brush(ctx, dim(knob_color))?);
     }
     Ok(())
 }

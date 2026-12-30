@@ -687,6 +687,13 @@ impl WindowRuntime<'_, '_> {
                 self.ui.animating = true;
                 false
             }
+            HitId::ShelfSizeLevel(level) => {
+                if let Some(size) = level.pick(self.ui.shelf.size, &gallery::SHELF_SIZES) {
+                    gallery_paint::choose_size(&mut self.ui, size);
+                    self.ui.animating = true;
+                }
+                false
+            }
             HitId::ShelfTree(ref id) => {
                 self.toggle_tree(id);
                 false
@@ -1766,6 +1773,10 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         a11y::refresh(&mut ui);
         assert_eq!(gallery_paint::size_tip(&ui), None);
         for size in gallery::SHELF_SIZES {
+            // 先選好那一級，形狀才會列出來
+            ui.shelf.size = size;
+            paint_offscreen(&gpu, &mut ui);
+            a11y::refresh(&mut ui);
             let hit = HitId::ShelfSize(size);
             let item = ui.a11y_items.iter().find(|i| i.hit.as_ref() == Some(&hit));
             let (cols, rows) = size.grid_span();

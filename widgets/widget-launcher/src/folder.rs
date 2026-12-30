@@ -8,14 +8,13 @@ use deskkit_sdk::tile_icon::{TileFill, TileGlyph, TileIcon};
 use deskkit_sdk::{CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, SemanticColor, UiNode, WidgetSize};
 
 use crate::large::Section;
-use crate::recent::Recent;
 use crate::{ADD_ACTION_ID, LauncherWidget, Slot};
 
 /// 展開或收合。
 pub(crate) const TOGGLE_ACTION_ID: &str = "folder_toggle";
-/// 前一頁與下一頁。
 /// 打開大卡片上的其中一組：後面接第幾組。
 pub(crate) const GROUP_ACTION_PREFIX: &str = "folder_group:";
+/// 前一頁與下一頁。
 pub(crate) const PREV_ACTION_ID: &str = "page_prev";
 pub(crate) const NEXT_ACTION_ID: &str = "page_next";
 /// 沒有自訂名稱時的群組名稱。
@@ -76,16 +75,34 @@ impl Page {
     }
 }
 
-/// 打開的大卡片：`(欄, 列, 圖示邊長, 間距)`。項目越少圖示越大、欄數越少，填滿同一塊地方。
+/// 打開的大卡片上，一列清單的高度 (DIP) 與每欄最多幾列。
+const LINE_DIP: f32 = 48.0;
+const LINES: usize = 5;
+
+/// 項目不多時排成附說明的清單，傳回欄數；放不下時為 `None`，改用 [`open_grid`]。
+pub(crate) fn open_list(items: usize, wide: bool) -> Option<usize> {
+    let columns = items.div_ceil(LINES).max(if wide { 2 } else { 1 });
+    (columns <= if wide { 3 } else { 2 }).then_some(columns)
+}
+
+/// 打開的大卡片上的圖示格：`(欄, 列, 圖示邊長, 間距)`，填到底列上方。
 pub(crate) const fn open_grid(items: usize, wide: bool) -> (u8, u8, u8, f32) {
     match (items, wide) {
-        (0..=4, _) => (2, 2, 64, 24.0),
-        (5..=6, _) => (3, 2, 64, 24.0),
-        (7..=8, true) => (4, 2, 64, 24.0),
-        (7..=12, false) => (4, 3, 44, 10.0),
-        (9..=18, true) => (6, 3, 48, 10.0),
+        (0..=12, false) => (4, 3, 48, 8.0),
+        (0..=18, true) => (6, 3, 48, 8.0),
         (_, false) => (4, 4, 36, 4.0),
         (_, true) => (6, 4, 36, 4.0),
+    }
+}
+
+/// 分組鍵上的短名稱：四組要排在同一行。
+fn short_title(title: &'static str) -> &'static str {
+    match title {
+        "App 與捷徑" => "App",
+        "網站與郵件" => "網站",
+        "無法開啟" => "失效",
+        FILES_TITLE => "檔案",
+        other => other,
     }
 }
 
@@ -129,21 +146,18 @@ impl LauncherWidget {
         };
         match size {
             WidgetSize::Narrow1x2 => {
-                let mut lines = Vec::new();
-                let (first, second) = crate::large::wrap_name(name, 52.0);
-                lines.push(centred(first, 12.0, 600, SemanticColor::Primary));
-                if let Some(second) = second {
-                    lines.push(centred(second, 12.0, 600, SemanticColor::Primary));
-                }
-                lines.push(space(4.0));
-                lines.push(centred(&count, 11.5, 400, SemanticColor::Tertiary));
                 let mut out = vec![
-                    space(12.0),
-                    row(0.0, vec![UiNode::Spacer, folder_icon(24.0), UiNode::Spacer]),
+                    UiNode::Spacer,
+                    self.tray(Preview::new(2, 2, 20, 2.0), 5.0),
                     space(10.0),
                 ];
-                out.extend(lines);
-                out.extend([UiNode::Spacer, handle(), space(2.0), whole()]);
+                let (first, second) = crate::large::wrap_name(name, 52.0);
+                for line in std::iter::once(first).chain(second) {
+                    out.push(centred(line, 12.0, 600, SemanticColor::Primary));
+                }
+                out.push(space(3.0));
+                out.push(centred(&count, 11.5, 400, SemanticColor::Tertiary));
+                out.extend([UiNode::Spacer, whole()]);
                 out
             }
             WidgetSize::Short2x1 => {
@@ -168,7 +182,7 @@ impl LauncherWidget {
                 vec![
                     row(4.0, head),
                     space(6.0),
-                    self.tray(2, 2, 28, 5.0, 8.0),
+                    self.tray(Preview::new(2, 2, 32, 6.0), 8.0),
                     UiNode::Spacer,
                     whole(),
                 ]
@@ -189,18 +203,18 @@ impl LauncherWidget {
                             ],
                         )
                         .with_width(92.0),
-                        self.tray(4, 2, 32, 10.0, 12.0).with_width(200.0),
+                        self.tray(Preview::new(4, 2, 36, 8.0), 12.0)
+                            .with_width(200.0),
                     ],
                 ),
                 UiNode::Spacer,
                 whole(),
             ],
             WidgetSize::Tall2x4 => vec![
-                title(name),
+                row(4.0, vec![title(name).with_flex_share(1.0), quiet(&count)]),
                 space(8.0),
-                self.tray(2, 5, 36, 8.0, 8.0),
+                self.tray(Preview::new(2, 5, 40, 8.0), 12.0),
                 UiNode::Spacer,
-                quiet(&count),
                 whole(),
             ],
             WidgetSize::Large4x4 => self.closed_large(false),
@@ -246,8 +260,7 @@ impl LauncherWidget {
         let half = |columns| Preview::new(columns, 2, 34, 6.0);
         match (groups.len(), wide) {
             (0 | 1, _) => {
-                let (columns, side) = if wide { (6, 48) } else { (4, 48) };
-                let look = Preview::new(columns, 3, side, 14.0);
+                let look = Preview::new(if wide { 6 } else { 4 }, 4, 44, 9.0);
                 out.push(line(vec![tray(0, look)]));
             }
             (2, true) => {
@@ -309,10 +322,6 @@ impl LauncherWidget {
     fn group_tray(at: usize, group: &Section<'_>, look: Preview) -> UiNode {
         let shown = usize::from(look.columns) * usize::from(look.rows);
         let slots: Vec<&Slot> = group.slots.iter().copied().take(shown).collect();
-        let rows = slots.len().div_ceil(usize::from(look.columns)).max(1);
-        let missing = usize::from(look.rows).saturating_sub(rows);
-        let blank = f32::from(u8::try_from(missing).unwrap_or(0))
-            * (f32::from(look.side) + TILE_EXTRA + look.gap);
         let count = format!("{} 項", group.slots.len());
         UiNode::VStack {
             gap: 0.0,
@@ -330,8 +339,7 @@ impl LauncherWidget {
                     ],
                 ),
                 space(8.0),
-                Self::icon_grid(slots.into_iter(), look.columns, look.side, look.gap, false),
-                space(blank),
+                Self::preview_grid(&slots, look),
                 UiNode::Button {
                     action_id: format!("{GROUP_ACTION_PREFIX}{at}"),
                     label: String::new(),
@@ -342,10 +350,36 @@ impl LauncherWidget {
     }
 
     /// 收合時的縮圖格：最前面的幾個圖示，不寫名稱。
-    fn tray(&self, columns: u8, rows: u8, side: u8, gap: f32, padding: f32) -> UiNode {
-        let shown = usize::from(columns) * usize::from(rows);
-        let grid = Self::icon_grid(self.slots.iter().take(shown), columns, side, gap, false);
-        tray_of(padding, vec![grid])
+    fn tray(&self, look: Preview, padding: f32) -> UiNode {
+        let shown = usize::from(look.columns) * usize::from(look.rows);
+        let slots: Vec<&Slot> = self.slots.iter().take(shown).collect();
+        UiNode::VStack {
+            gap: 0.0,
+            padding,
+            children: vec![
+                UiNode::Image {
+                    asset_id: "panel:tray".to_string(),
+                    corner_radius: TRAY_RADIUS,
+                },
+                Self::preview_grid(&slots, look),
+            ],
+        }
+    }
+
+    /// 縮圖；項目少時仍留滿全部的列，收納格的大小不隨項目數改變。
+    fn preview_grid(slots: &[&Slot], look: Preview) -> UiNode {
+        let rows = slots.len().div_ceil(usize::from(look.columns)).max(1);
+        let missing = usize::from(look.rows).saturating_sub(rows);
+        let blank = f32::from(u8::try_from(missing).unwrap_or(0))
+            * (f32::from(look.side) + TILE_EXTRA + look.gap);
+        let icons = slots.iter().copied();
+        column(
+            0.0,
+            vec![
+                Self::icon_grid(icons, look.columns, look.side, look.gap, false),
+                space(blank),
+            ],
+        )
     }
 
     fn small_icons(&self, range: std::ops::Range<usize>, side: u8) -> Vec<UiNode> {
@@ -361,13 +395,13 @@ impl LauncherWidget {
     fn folder_open_body(&self, size: WidgetSize) -> Vec<UiNode> {
         match size {
             WidgetSize::Narrow1x2 => {
-                let mut out = vec![self.paged_grid(3, 1, 28, 3.0, false), UiNode::Spacer];
+                let mut out = vec![self.paged_grid(3, 1, 28, 3.0), UiNode::Spacer];
                 out.push(row(0.0, vec![close_key(30.0).with_width(52.0)]));
                 out
             }
             WidgetSize::Short2x1 => {
                 let mut cells: Vec<UiNode> = self
-                    .paged_tiles(3, 32, false)
+                    .paged_tiles(3, 32)
                     .into_iter()
                     .map(|tile| tile.with_width(32.0))
                     .collect();
@@ -375,46 +409,90 @@ impl LauncherWidget {
                 cells.push(close_key(CLOSE_DIP));
                 vec![UiNode::Spacer, row(4.0, cells), UiNode::Spacer]
             }
-            WidgetSize::Small2x2 => vec![
-                open_head(self.folder_name()),
-                space(4.0),
-                self.paged_grid(9, 3, 26, 3.0, false),
-            ],
-            WidgetSize::Medium4x2 => vec![
-                open_head(self.folder_name()),
-                space(1.0),
-                self.paged_grid(12, 6, 28, 2.0, true),
-            ],
+            // 和收合時一樣是兩欄，加上名稱；標題列放不下翻頁與名稱兩樣，要翻頁時只放翻頁
+            WidgetSize::Small2x2 => {
+                let paged = self.slots.len() > 4;
+                self.named_page(if paged { "" } else { self.folder_name() }, 2)
+            }
+            // 四欄才寫得下常見的名稱；其餘的翻頁
+            WidgetSize::Medium4x2 => self.named_page(self.folder_name(), 4),
             WidgetSize::Tall2x4 => {
                 let all: Vec<&Slot> = self.slots.iter().collect();
                 let (shown, foot) = self.footed(&all, 7);
-                let mut out = vec![open_head(self.folder_name())];
+                let mut out = vec![open_head(self.folder_name(), None)];
                 out.extend(shown.iter().map(|slot| Self::item_row(slot, 24, 34.0)));
                 out.extend([UiNode::Spacer, foot]);
                 out
             }
-            WidgetSize::Large4x4 => self.open_large(false),
-            WidgetSize::XLarge6x4 => self.beside_recent(|wide| self.open_large(wide)),
+            WidgetSize::Large4x4 => self.open_large(false, true),
+            WidgetSize::XLarge6x4 => self.beside_recent(|wide| self.open_large(wide, false)),
         }
     }
 
-    /// 大卡片打開的那一組：項目不多時圖示較大，不留半張空白。
-    fn open_large(&self, wide: bool) -> Vec<UiNode> {
-        let mut groups = self.folder_groups();
-        let grouped = groups.len() > 1;
-        let last = groups.len().saturating_sub(1);
-        let group = (!groups.is_empty()).then(|| groups.swap_remove(self.folder_group.min(last)));
-        let (name, slots) = group.map_or(("", Vec::new()), |g| (g.title, g.slots));
-        let name = if grouped { name } else { self.folder_name() };
-        let (columns, rows, side, gap) = open_grid(slots.len(), wide);
-        let (shown, foot) = self.footed(&slots, usize::from(columns) * usize::from(rows));
+    /// 高兩格的一頁：標題列與兩列有名稱的圖示。
+    fn named_page(&self, name: &str, columns: u8) -> Vec<UiNode> {
+        let capacity = usize::from(columns) * 2;
+        let (at, pages) = self.page.of(self.slots.len(), capacity);
+        let shown = self.slots.iter().skip(at * capacity).take(capacity);
         vec![
-            open_head(name),
-            space(4.0),
-            Self::icon_grid(shown.into_iter(), columns, side, gap, true),
-            UiNode::Spacer,
-            foot,
+            open_head(name, (pages > 1).then_some((at, pages))),
+            space(1.0),
+            Self::icon_grid(shown, columns, 28, 2.0, true),
         ]
+    }
+
+    /// 大卡片打開的那一組：標題列可以直接換組；項目不多時是附說明的清單。
+    /// `recent_below`：清單很短時，下方放最近開過的項目（6×4 另有一欄）。
+    fn open_large(&self, wide: bool, recent_below: bool) -> Vec<UiNode> {
+        let groups = self.folder_groups();
+        let at = self.folder_group.min(groups.len().saturating_sub(1));
+        let head = if groups.len() > 1 {
+            let mut cells: Vec<UiNode> = groups
+                .iter()
+                .enumerate()
+                .map(|(i, group)| {
+                    UiNode::Button {
+                        action_id: format!("{GROUP_ACTION_PREFIX}{i}"),
+                        label: short_title(group.title).to_string(),
+                        icon: (i == at).then(|| ":primary".to_string()),
+                    }
+                    .with_size_hint(CLOSE_DIP)
+                })
+                .collect();
+            cells.extend([UiNode::Spacer, close_key(CLOSE_DIP)]);
+            row(6.0, cells)
+        } else {
+            open_head(self.folder_name(), None)
+        };
+        let slots = groups.get(at).map_or(&[][..], |group| &group.slots);
+        let mut recent = Vec::new();
+        let (body, foot) = if let Some(columns) = open_list(slots.len(), wide) {
+            let lines = |i: usize| {
+                let column_slots = slots.iter().skip(i * LINES).take(LINES);
+                let lines = column_slots
+                    .map(|slot| Self::detail_row(slot, 32, LINE_DIP, &slot.detail()))
+                    .collect();
+                column(0.0, lines).with_flex_share(1.0)
+            };
+            if recent_below {
+                #[allow(clippy::cast_precision_loss)]
+                let free = (LINES - slots.len().min(LINES)) as f32 * LINE_DIP;
+                recent = self.recent_grid(2, free);
+            }
+            let (_, foot) = self.footed(slots, slots.len());
+            (row(12.0, (0..columns).map(lines).collect()), foot)
+        } else {
+            let (columns, rows, side, gap) = open_grid(slots.len(), wide);
+            let (shown, foot) = self.footed(slots, usize::from(columns) * usize::from(rows));
+            (
+                Self::icon_grid(shown.into_iter(), columns, side, gap, true),
+                foot,
+            )
+        };
+        let mut out = vec![head, space(4.0), body, UiNode::Spacer];
+        out.extend(recent);
+        out.push(foot);
+        out
     }
 
     /// 有底列的尺寸：這一頁的項目，以及「‹ 1/2 ›」與「加入」。
@@ -432,9 +510,9 @@ impl LauncherWidget {
     }
 
     /// 沒有底列的尺寸：放不下時最後一格是「下一頁」。
-    fn paged_tiles(&self, capacity: usize, side: u8, labels: bool) -> Vec<UiNode> {
+    fn paged_tiles(&self, capacity: usize, side: u8) -> Vec<UiNode> {
         if self.slots.len() <= capacity {
-            return Self::folder_tiles(&self.slots.iter().collect::<Vec<_>>(), side, labels);
+            return Self::folder_tiles(&self.slots.iter().collect::<Vec<_>>(), side, false);
         }
         let per_page = capacity - 1;
         let (at, _) = self.page.of(self.slots.len(), per_page);
@@ -444,7 +522,7 @@ impl LauncherWidget {
             .skip(at * per_page)
             .take(per_page)
             .collect();
-        let mut tiles = Self::folder_tiles(&shown, side, labels);
+        let mut tiles = Self::folder_tiles(&shown, side, false);
         // 最後一頁沒有放滿時，「下一頁」仍在同一格
         while tiles.len() < per_page {
             tiles.push(UiNode::HStack {
@@ -455,11 +533,7 @@ impl LauncherWidget {
         }
         tiles.push(UiNode::Button {
             action_id: NEXT_ACTION_ID.to_string(),
-            label: if labels {
-                "下一頁".to_string()
-            } else {
-                String::new()
-            },
+            label: String::new(),
             icon: Some(
                 TileIcon {
                     side_dip: side,
@@ -472,12 +546,12 @@ impl LauncherWidget {
         tiles
     }
 
-    fn paged_grid(&self, capacity: usize, columns: u8, side: u8, gap: f32, labels: bool) -> UiNode {
+    fn paged_grid(&self, capacity: usize, columns: u8, side: u8, gap: f32) -> UiNode {
         UiNode::Grid {
             columns,
             gap,
             padding: 0.0,
-            children: self.paged_tiles(capacity, side, labels),
+            children: self.paged_tiles(capacity, side),
         }
     }
 
@@ -522,11 +596,28 @@ impl LauncherWidget {
             .map(|tile| tile.with_width(f32::from(side)))
             .collect();
         cells.push(text(slot.label(), 13.0, 500, SemanticColor::Primary).with_flex_share(1.0));
-        cells.push(UiNode::Button {
-            action_id: launcher::open_tile_action(slot.slot),
-            label: String::new(),
-            icon: Some("link:cover".to_string()),
-        });
+        cells.push(open_cover(slot));
+        cells.push(tall(height));
+        row(8.0, cells)
+    }
+
+    /// 圖示、名稱與下面一行小字，整列可以點。
+    pub(crate) fn detail_row(slot: &Slot, side: u8, height: f32, detail: &str) -> UiNode {
+        let mut cells: Vec<UiNode> = Self::folder_tiles(&[slot], side, false)
+            .into_iter()
+            .map(|tile| tile.with_width(f32::from(side)))
+            .collect();
+        cells.push(
+            column(
+                1.0,
+                vec![
+                    text(slot.label(), 13.0, 500, SemanticColor::Primary),
+                    text(detail, 11.5, 400, SemanticColor::Tertiary),
+                ],
+            )
+            .with_flex_share(1.0),
+        );
+        cells.push(open_cover(slot));
         cells.push(tall(height));
         row(8.0, cells)
     }
@@ -536,30 +627,8 @@ impl LauncherWidget {
     /// 6×4 右欄：最近開過的五項，不必先展開就能點。
     pub(crate) fn recent_column(&self) -> UiNode {
         let mut out = vec![title("最近開過"), space(8.0)];
-        let recents: Vec<(&Slot, Recent)> = self.recents(5);
-        for (slot, recent) in recents {
-            let detail = self.last_opened(recent);
-            let mut cells: Vec<UiNode> = Self::folder_tiles(&[slot], 28, false)
-                .into_iter()
-                .map(|tile| tile.with_width(28.0))
-                .collect();
-            cells.push(
-                column(
-                    1.0,
-                    vec![
-                        text(slot.label(), 13.0, 500, SemanticColor::Primary),
-                        text(&detail, 11.5, 400, SemanticColor::Tertiary),
-                    ],
-                )
-                .with_flex_share(1.0),
-            );
-            cells.push(UiNode::Button {
-                action_id: launcher::open_tile_action(slot.slot),
-                label: String::new(),
-                icon: Some("link:cover".to_string()),
-            });
-            cells.push(tall(50.0));
-            out.push(row(8.0, cells));
+        for (slot, recent) in self.recents(5) {
+            out.push(Self::detail_row(slot, 28, 50.0, &self.last_opened(recent)));
         }
         out.push(UiNode::Spacer);
         column(0.0, out)
@@ -581,9 +650,56 @@ pub(crate) fn pager(at: usize, pages: usize) -> [UiNode; 3] {
     ]
 }
 
-/// 展開時的標題列：名稱與收合鍵。
-fn open_head(name: &str) -> UiNode {
-    row(4.0, vec![title(name), UiNode::Spacer, close_key(CLOSE_DIP)])
+/// 展開時的標題列：名稱、翻頁（`(第幾頁, 共幾頁)`）與收合鍵；沒有名稱時翻頁靠左。
+fn open_head(name: &str, page: Option<(usize, usize)>) -> UiNode {
+    let mut pager: Vec<UiNode> = page
+        .into_iter()
+        .flat_map(|(at, pages)| pager(at, pages))
+        .collect();
+    let mut cells = if name.is_empty() {
+        std::mem::take(&mut pager)
+    } else {
+        vec![title(name)]
+    };
+    cells.push(UiNode::Spacer);
+    cells.extend(pager);
+    cells.push(close_key(CLOSE_DIP));
+    row(4.0, cells)
+}
+
+/// 蓋住整列的開啟鍵。
+pub(crate) fn open_cover(slot: &Slot) -> UiNode {
+    cover(launcher::open_tile_action(slot.slot))
+}
+
+fn cover(action_id: String) -> UiNode {
+    UiNode::Button {
+        action_id,
+        label: String::new(),
+        icon: Some("link:cover".to_string()),
+    }
+}
+
+/// 清單裡「新增」與「其他 N 個」的一列；`tile` 的名稱改寫在右邊。
+pub(crate) fn action_row(
+    mut tile: UiNode,
+    name: &str,
+    action_id: &str,
+    side: f32,
+    height: f32,
+) -> UiNode {
+    if let UiNode::Button { label, .. } = &mut tile {
+        label.clear();
+    }
+    row(
+        8.0,
+        vec![
+            tile.with_width(side),
+            text(name, 13.0, 500, SemanticColor::Secondary).with_flex_share(1.0),
+            cover(action_id.to_string()),
+            tall(height),
+        ],
+    )
 }
 
 fn close_key(side: f32) -> UiNode {
@@ -607,42 +723,7 @@ fn folder_icon(side: f32) -> UiNode {
     }
 }
 
-/// 收納格：淡色底，下緣一條小把手。
-fn tray_of(padding: f32, mut children: Vec<UiNode>) -> UiNode {
-    children.insert(
-        0,
-        UiNode::Image {
-            asset_id: "panel:tray".to_string(),
-            corner_radius: TRAY_RADIUS,
-        },
-    );
-    children.push(space(padding * 0.5));
-    children.push(handle());
-    UiNode::VStack {
-        gap: 0.0,
-        padding,
-        children,
-    }
-}
-
-/// 小把手：表示可以拉開。
-fn handle() -> UiNode {
-    let bar = UiNode::VStack {
-        gap: 0.0,
-        padding: 0.0,
-        children: vec![
-            UiNode::Image {
-                asset_id: "panel:handle".to_string(),
-                corner_radius: 1.5,
-            },
-            space(3.0),
-        ],
-    }
-    .with_width(24.0);
-    row(0.0, vec![UiNode::Spacer, bar, UiNode::Spacer])
-}
-
-fn title(content: &str) -> UiNode {
+pub(crate) fn title(content: &str) -> UiNode {
     text(content, 13.0, 600, SemanticColor::Secondary)
 }
 

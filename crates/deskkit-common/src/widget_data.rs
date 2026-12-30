@@ -140,7 +140,8 @@ pub const WIDGET_DATA: &[WidgetData] = &[
     },
     WidgetData {
         package: "com.deskkit.power",
-        config_keys: &["target_mode", "device_keyword"],
+        // 後兩個是合併成一種內容之前的設定
+        config_keys: &["shown_devices", "target_mode", "device_keyword"],
         folders: &[],
         in_scenes: true,
         lost: "累積的電量紀錄與指定顯示的裝置會刪除。",

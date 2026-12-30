@@ -415,7 +415,7 @@ pub use deskkit_common::resolve_effective_theme;
 
 /// 產生穩定螢幕拓撲指紋（結合工作區邏輯解析度與螢幕識別字串）。
 #[must_use]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn build_monitor_fingerprint(width: i32, height: i32, dpi: u32) -> String {
     let scale_pct = (u64::from(dpi.max(48)) * 100) / 96;
     format!("primary-{width}x{height}-{scale_pct}pct")

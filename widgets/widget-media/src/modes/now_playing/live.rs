@@ -17,7 +17,11 @@ use crate::shared::{card, centered, column, label, row, slim_card};
 const RECENT: usize = 5;
 const SHOWN_RECENT: usize = 3;
 /// 6×4 唱片右欄的寬度 (DIP)。
-const FACTS_DIP: f32 = 190.0;
+const FACTS_DIP: f32 = 196.0;
+/// 6×4 唱片左欄的寬度 (DIP)。
+const DISC_COLUMN_DIP: f32 = 264.0;
+/// 2×2 的唱片邊長 (DIP)：下方還要放歌名、演出者與控制鍵。
+const SMALL_DISC_DIP: u16 = 56;
 
 impl NowPlayingMode {
     /// 換歌時記下剛才那一首；只在記憶體。
@@ -36,12 +40,19 @@ impl NowPlayingMode {
         self.recent.truncate(RECENT);
     }
 
-    /// 專輯封面；沒有時宿主畫音符。
-    pub(super) fn live_cover(side: u16) -> UiNode {
-        UiNode::Image {
-            asset_id: format!("cover@{side}"),
-            corner_radius: (f32::from(side) * 0.1).clamp(8.0, 14.0),
+    /// 「最近播放」：標題與最多 `most` 首歌；還沒換過歌時為空。
+    pub(super) fn recent_songs(&self, most: usize) -> Vec<UiNode> {
+        if self.recent.is_empty() {
+            return Vec::new();
         }
+        let songs = self.recent.iter().take(most).map(|(title, artist)| {
+            let name = label(title, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Primary);
+            let by = label(artist, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Tertiary);
+            row(8.0, vec![name, UiNode::Spacer, by])
+        });
+        std::iter::once(section_title("最近播放"))
+            .chain(songs)
+            .collect()
     }
 
     /// 唱片；點一下播放或暫停。
@@ -89,12 +100,9 @@ impl NowPlayingMode {
         let mut lines = vec![self.title_block(text_width, &[16.0, 15.0, 14.0, 13.0], 1, false)];
         lines.extend(self.byline(FONT_SECONDARY_MIN_DIP, false));
         if side >= 48 {
-            lines.push(self.source_node());
+            lines.extend(self.source_node());
         }
-        let mut children = vec![
-            Self::live_cover(side),
-            column(1.0, lines).with_flex_share(1.0),
-        ];
+        let mut children = vec![self.cover(side), column(1.0, lines).with_flex_share(1.0)];
         children.extend(outputs::output_key(&self.devices).filter(|_| width > 200.0));
         row(12.0, children)
     }
@@ -148,16 +156,18 @@ impl NowPlayingMode {
                     ],
                 )],
             ),
-            WidgetSize::Small2x2 => card(
-                0.0,
-                vec![
-                    centered(Self::disc(70)),
+            WidgetSize::Small2x2 => {
+                let mut top = vec![Self::disc(SMALL_DISC_DIP), UiNode::Spacer];
+                top.extend(outputs::output_key(&self.devices));
+                let mut items = vec![
+                    row(0.0, top),
                     UiNode::Spacer,
-                    self.title_block(width, &[14.0, FONT_BODY_MIN_DIP], 1, true),
-                    UiNode::Spacer,
-                    centered(self.transport(SMALL_KEYS)),
-                ],
-            ),
+                    self.title_block(width, &[14.0, FONT_BODY_MIN_DIP], 1, false),
+                ];
+                items.extend(self.byline(FONT_SECONDARY_MIN_DIP, false));
+                items.extend([UiNode::Spacer, centered(self.transport(SMALL_KEYS))]);
+                card(0.0, items)
+            }
             WidgetSize::Medium4x2 => {
                 let text = width - 128.0 - 18.0;
                 let mut items = vec![self.title_block(text, &[16.0, 15.0, 14.0, 13.0], 2, false)];
@@ -166,6 +176,8 @@ impl NowPlayingMode {
                 if self.has_length() {
                     items.push(self.timeline());
                     items.push(UiNode::Spacer);
+                } else if self.media.is_none() && self.volume_pct.is_some() {
+                    items.extend([self.volume_line(), UiNode::Spacer]);
                 }
                 items.push(centered(self.transport(TransportKeys {
                     side: 34.0,
@@ -207,7 +219,7 @@ impl NowPlayingMode {
                 gap: 20.0,
                 padding: CARD_PADDING_DIP,
                 children: vec![
-                    column(0.0, self.vinyl_column(270.0)).with_width(270.0),
+                    column(0.0, self.vinyl_column(DISC_COLUMN_DIP)).with_width(DISC_COLUMN_DIP),
                     self.vinyl_facts(),
                 ],
             },
@@ -231,7 +243,10 @@ impl NowPlayingMode {
     ///
     /// 還沒換過歌時沒有「最近播放」，空間給輸出裝置。
     fn vinyl_facts(&self) -> UiNode {
-        let mut items = vec![section_title("正在播放")];
+        let mut items = Vec::with_capacity(12);
+        if self.media.is_some() {
+            items.push(section_title("正在播放"));
+        }
         for (name, text) in [
             ("專輯", self.album().to_string()),
             ("來源", self.source_name().to_string()),
@@ -241,7 +256,10 @@ impl NowPlayingMode {
             }
         }
         if self.volume_pct.is_some() {
-            items.extend([UiNode::Spacer, section_title("音量"), self.volume_line()]);
+            if !items.is_empty() {
+                items.push(UiNode::Spacer);
+            }
+            items.extend([section_title("音量"), self.volume_line()]);
         }
         let songs = self.recent.len().min(SHOWN_RECENT);
         #[allow(clippy::cast_precision_loss)]
@@ -259,15 +277,17 @@ impl NowPlayingMode {
             Detail::Mute,
         );
         if let Some(panel) = panel {
-            items.extend([UiNode::Spacer, panel]);
+            // 沒有曲目時只有兩段：靠上排在一起，留白集中在下面
+            let gap = if self.media.is_some() {
+                UiNode::Spacer
+            } else {
+                column(12.0, vec![column(0.0, Vec::new()), column(0.0, Vec::new())])
+            };
+            items.extend([gap, panel]);
         }
         if songs > 0 {
-            items.extend([UiNode::Spacer, section_title("最近播放")]);
-        }
-        for (title, artist) in self.recent.iter().take(songs) {
-            let name = label(title, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Primary);
-            let by = label(artist, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Tertiary);
-            items.push(row(8.0, vec![name, UiNode::Spacer, by]));
+            items.push(UiNode::Spacer);
+            items.extend(self.recent_songs(SHOWN_RECENT));
         }
         column(4.0, items).with_width(FACTS_DIP)
     }
@@ -316,9 +336,9 @@ impl NowPlayingMode {
             WidgetSize::Small2x2 => card(
                 0.0,
                 vec![
-                    self.title_block(width, &[14.0, FONT_BODY_MIN_DIP], 1, false),
+                    self.live_header(36, width),
                     UiNode::Spacer,
-                    Self::bars(18, 128, 66),
+                    Self::bars(18, 128, 46),
                     UiNode::Spacer,
                     centered(self.transport(SMALL_KEYS)),
                 ],
@@ -339,7 +359,7 @@ impl NowPlayingMode {
                 ],
             ),
             WidgetSize::Tall2x4 => {
-                let mut items = vec![Self::live_cover(128), UiNode::Spacer];
+                let mut items = vec![self.cover(128), UiNode::Spacer];
                 items.push(self.title_block(width, &[15.0, 14.0, 13.0], 1, false));
                 items.extend(self.byline(FONT_SECONDARY_MIN_DIP, false));
                 items.extend([
@@ -381,7 +401,7 @@ impl NowPlayingMode {
                     gap: 24.0,
                     padding: CARD_PADDING_DIP,
                     children: vec![
-                        self.live_side(Self::live_cover(150), 150.0),
+                        self.live_side(self.cover(150), 150.0),
                         column(5.0, right).with_flex_share(1.0),
                     ],
                 }
@@ -463,14 +483,26 @@ mod tests {
         }
     }
 
-    /// 現有三種風格不用會動的圖，宿主因此不必讀封面或聲音。
+    /// 經典、大封面與含音量顯示真正的封面，但沒有會動的圖；沒有曲目時不向宿主要封面。
     #[test]
-    fn the_old_styles_are_unchanged() {
+    fn still_styles_show_the_cover_and_nothing_that_moves() {
         for style in ["classic", "minimal", "studio", "unknown"] {
             let mode = mode(&format!("display_style = {style}"));
             for size in WidgetSize::ALL {
                 assert!(
                     assets(&nodes(&mode, size))
+                        .iter()
+                        .all(|a| a.starts_with("cover@")),
+                    "{style} {size:?}"
+                );
+            }
+            let idle = NowPlayingMode {
+                media: None,
+                ..mode
+            };
+            for size in WidgetSize::ALL {
+                assert!(
+                    assets(&nodes(&idle, size))
                         .iter()
                         .all(|a| a.starts_with("icon:music")),
                     "{style} {size:?}"
@@ -528,7 +560,34 @@ mod tests {
         };
         assert!(folder("pick;-1;"));
         assert!(!folder("none;-1;"));
-        assert!(shown("still;-1;第一行", WidgetSize::Medium4x2).contains("沒有提供播放位置"));
+        assert!(shown("still;-1;第一行", WidgetSize::Medium4x2).contains("無播放位置"));
+        assert!(shown("still;-1;第一行", WidgetSize::XLarge6x4).contains("沒有提供播放位置"));
+    }
+
+    /// 4×4：正在找歌詞時沿用上一次的版面，每換一首歌才不會來回跳；沒有歌詞時不畫第二條滑桿。
+    #[test]
+    fn looking_for_lyrics_keeps_the_layout() {
+        let devices = "audio_devices_state = a|A|62|0|1;b|B|50|0|0";
+        let mut mode = mode(&format!("display_style = lyrics\n{devices}"));
+        let mut cover = |state: &str| {
+            assert!(
+                mode.on_config_changed(&format!("lyrics_state = {state}"))
+                    .is_ok()
+            );
+            let shown = nodes(&mode, WidgetSize::Large4x4);
+            let sliders = shown.iter().filter_map(|node| match &node.kind {
+                FlatNodeKind::Slider { action_id, .. } => Some(action_id.as_str()),
+                _ => None,
+            });
+            assert!(!sliders.into_iter().any(|id| id == "volume_set"), "{state}");
+            assert!(texts(&shown).contains("00:30"), "{state}");
+            assets(&shown)[0].to_string()
+        };
+        assert_eq!(cover("look;-1;"), "cover@48");
+        assert_eq!(cover("none;-1;"), "cover@112");
+        assert_eq!(cover("look;-1;"), "cover@112");
+        assert_eq!(cover("ok;0;一"), "cover@48");
+        assert_eq!(cover("look;-1;"), "cover@48");
     }
 
     /// 換行時目前這一行留在同一格，下面的控制鍵不移動。

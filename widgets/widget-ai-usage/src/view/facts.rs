@@ -37,9 +37,17 @@ impl Pace {
 
     pub const fn color(self) -> SemanticColor {
         match self {
-            Self::New | Self::Slow | Self::Even => SemanticColor::Primary,
+            Self::New | Self::Slow | Self::Even => SemanticColor::Secondary,
             Self::Fast => SemanticColor::Warning,
             Self::Spent => SemanticColor::Danger,
+        }
+    }
+
+    /// 需要注意時才加粗。
+    pub const fn weight(self) -> u16 {
+        match self {
+            Self::New | Self::Slow | Self::Even => 500,
+            Self::Fast | Self::Spent => 600,
         }
     }
 }

@@ -7,7 +7,8 @@ use std::cell::Cell;
 use deskkit_sdk::{PerformanceBatch, ProcessSample, SemanticColor, UNKNOWN_PCT, UiNode, known_pct};
 
 use crate::shared::{
-    LABEL_SIZE, display_bytes, format_bytes, line_meter, number, right_number, row, section, stack,
+    LABEL_SIZE, bar, display_bytes, format_bytes, line_meter, number, right_number, row, section,
+    stack,
 };
 
 /// 處理器用量的警示起點（%）。
@@ -36,6 +37,8 @@ pub enum Shape {
     Counted,
     /// 名稱（指定欄寬）、比例橫條與數值
     Bars(f32),
+    /// 名稱、同名處理序數量、短橫條與數值
+    Mini,
     /// 名稱、處理器與記憶體兩欄數值；字串為兩欄的標題
     Table([&'static str; 2]),
 }
@@ -47,7 +50,8 @@ struct Drawn {
     memory: usize,
     /// 每一列同時寫出處理器與記憶體
     both: bool,
-    counts: bool,
+    processes: bool,
+    threads: bool,
 }
 
 /// 最耗處理器與最耗記憶體的程式。
@@ -55,9 +59,13 @@ struct Drawn {
 pub struct Ranking {
     cpu: Vec<ProcessSample>,
     memory: Vec<ProcessSample>,
+    /// 整台電腦已使用的記憶體，收斂到整數 GB：橫條看不出的變化不重繪
+    memory_used: u64,
     processes: u32,
     threads: u32,
     drawn: Cell<Drawn>,
+    /// 上一次畫面有沒有記憶體橫條
+    memory_bars: Cell<bool>,
 }
 
 impl Default for Ranking {
@@ -65,14 +73,17 @@ impl Default for Ranking {
         Self {
             cpu: Vec::new(),
             memory: Vec::new(),
+            memory_used: 0,
             processes: 0,
             threads: 0,
             drawn: Cell::new(Drawn {
                 cpu: MAX_ENTRIES,
                 memory: MAX_ENTRIES,
                 both: true,
-                counts: true,
+                processes: true,
+                threads: true,
             }),
+            memory_bars: Cell::new(true),
         }
     }
 }
@@ -202,16 +213,27 @@ pub fn list_row(sort: SortBy, entry: &ProcessSample, size: f32, show_instances: 
     row(6.0, children)
 }
 
-/// 橫條的長度：處理器以 100% 為全長，記憶體沒有上限而以第一名為全長。
-#[must_use]
-pub fn bar_ratio(sort: SortBy, entries: &[ProcessSample], entry: &ProcessSample) -> f32 {
-    match sort {
-        SortBy::Cpu => entry.cpu_pct.max(0.0) / 100.0,
-        SortBy::Memory => {
-            let full = entries.first().map_or(0, |e| e.memory_bytes);
-            crate::shared::ratio_of(entry.memory_bytes, full)
-        }
-    }
+/// 處理器橫條的滿格：第一名往上取到這幾級。刻度固定在幾個值，看得出 18% 離滿載還很遠。
+const CPU_SCALES: [f32; 3] = [25.0, 50.0, 100.0];
+
+fn mini_row(sort: SortBy, ratio: f32, entry: &ProcessSample) -> UiNode {
+    const BAR_DIP: f32 = 60.0;
+    let value = value_text(sort, entry);
+    let color = load_color(sort, entry, SemanticColor::Primary);
+    let mut children = name_parts(entry, LABEL_SIZE, 400);
+    children.extend([
+        UiNode::Spacer,
+        bar(ratio, load_color(sort, entry, SemanticColor::Accent)).with_width(BAR_DIP),
+        right_number(
+            fit_missing(
+                number(value.as_str(), LABEL_SIZE, 500, color),
+                &value,
+                LABEL_SIZE,
+            ),
+            VALUE_WIDTH,
+        ),
+    ]);
+    row(6.0, children)
 }
 
 fn table_row(sort: SortBy, entry: &ProcessSample) -> UiNode {
@@ -261,8 +283,35 @@ impl Ranking {
             cpu: 0,
             memory: 0,
             both: false,
-            counts: false,
+            processes: false,
+            threads: false,
         });
+        self.memory_bars.set(false);
+    }
+
+    /// 記下已使用的記憶體，作為記憶體橫條的滿格；回傳橫條是否改變。
+    pub fn set_memory_used(&mut self, bytes: u64) -> bool {
+        const GIB: u64 = 1 << 30;
+        let used = bytes.div_ceil(GIB) * GIB;
+        let changed = std::mem::replace(&mut self.memory_used, used) != used;
+        changed && self.memory_bars.get()
+    }
+
+    /// 橫條的比例：處理器的滿格見 [`CPU_SCALES`]，記憶體為佔已使用記憶體的多少。
+    pub fn bar_ratio(&self, sort: SortBy, entry: &ProcessSample) -> f32 {
+        match sort {
+            SortBy::Cpu => {
+                let most = self.cpu.first().map_or(0.0, |e| e.cpu_pct);
+                let full = CPU_SCALES.into_iter().find(|full| most <= *full);
+                entry.cpu_pct.max(0.0) / full.unwrap_or(100.0)
+            }
+            SortBy::Memory => {
+                self.memory_bars.set(true);
+                // 還不知道用量時，至少不小於列出的合計
+                let listed = self.memory.iter().map(|e| e.memory_bytes).sum();
+                crate::shared::ratio_of(entry.memory_bytes, self.memory_used.max(listed))
+            }
+        }
     }
 
     /// 收下一筆進階效能資料；回傳看得見的內容是否改變。
@@ -297,7 +346,8 @@ impl Ranking {
         dirty |= differs(&self.memory, &memory, SortBy::Memory, drawn.memory);
         self.memory = memory;
         let counts = (snapshot.process_count, snapshot.thread_count);
-        dirty |= drawn.counts && counts != (self.processes, self.threads);
+        dirty |= drawn.processes && counts.0 != self.processes;
+        dirty |= drawn.threads && counts.1 != self.threads;
         (self.processes, self.threads) = counts;
         dirty
     }
@@ -319,15 +369,21 @@ impl Ranking {
     #[must_use]
     pub fn counts(&self) -> Option<(String, String)> {
         self.drawn.set(Drawn {
-            counts: true,
+            threads: true,
             ..self.drawn.get()
         });
-        (self.processes > 0).then(|| {
-            (
-                group_thousands(self.processes),
-                group_thousands(self.threads),
-            )
-        })
+        let processes = self.process_count()?;
+        Some((processes, group_thousands(self.threads)))
+    }
+
+    /// 處理序總數；執行緒幾乎每秒都變，只列處理序的版面不必跟著重繪。
+    #[must_use]
+    pub fn process_count(&self) -> Option<String> {
+        self.drawn.set(Drawn {
+            processes: true,
+            ..self.drawn.get()
+        });
+        (self.processes > 0).then(|| group_thousands(self.processes))
     }
 
     /// 前 `count` 名，一名一列。
@@ -348,10 +404,11 @@ impl Ranking {
                 Shape::Bars(width) => line_meter(
                     name_text(entry, LABEL_SIZE, 400),
                     value_text(sort, entry),
-                    bar_ratio(sort, entries, entry),
+                    self.bar_ratio(sort, entry),
                     load_color(sort, entry, SemanticColor::Accent),
                     (width, VALUE_WIDTH),
                 ),
+                Shape::Mini => mini_row(sort, self.bar_ratio(sort, entry), entry),
                 Shape::Table(_) => table_row(sort, entry),
             })
             .collect()
@@ -431,6 +488,30 @@ mod tests {
         assert_eq!(format_cpu(9.96), "10%");
         assert_eq!(group_thousands(3140), "3,140");
         assert_eq!(group_thousands(12), "12");
+    }
+
+    /// 滿格是固定刻度：忙碌程度不高的第一名不會畫成全滿。
+    #[test]
+    fn bars_use_a_fixed_scale() {
+        let sample = |cpu_pct, gb: u64| ProcessSample {
+            name: String::new(),
+            instances: 1,
+            cpu_pct,
+            memory_bytes: gb << 30,
+        };
+        let mut ranking = Ranking::default();
+        for (most, ratio) in [(18.0, 0.72), (25.0, 1.0), (40.0, 0.8), (60.0, 0.6)] {
+            ranking.cpu = vec![sample(most, 1)];
+            let drawn = ranking.bar_ratio(SortBy::Cpu, &sample(most, 1));
+            assert!((drawn - ratio).abs() < 0.001, "{most} {drawn}");
+        }
+        ranking.memory = vec![sample(0.0, 4)];
+        ranking.begin_frame();
+        assert!(!ranking.set_memory_used(15 << 30), "沒有畫出橫條時不重繪");
+        let drawn = ranking.bar_ratio(SortBy::Memory, &sample(0.0, 3));
+        assert!((drawn - 0.2).abs() < 0.001, "{drawn}");
+        assert!(!ranking.set_memory_used((15 << 30) - 1), "看不出的變化");
+        assert!(ranking.set_memory_used(16 << 30));
     }
 
     /// 只有列出來的名次與欄位改變時才重繪。

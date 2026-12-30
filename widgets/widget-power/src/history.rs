@@ -59,6 +59,19 @@ pub struct Trend {
     pub used_pct: u32,
 }
 
+/// 這段時間的最高與最低相差不到幾個百分點，就算沒有變化。
+const FLAT_PCT: u8 = 2;
+
+impl Trend {
+    /// 電量幾乎沒有變化時的最低與最高百分比：畫出來只是一條水平線，改用一行字說明。
+    pub fn steady(&self) -> Option<(u8, u8)> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let percents = self.points.iter().map(|p| (p * 100.0).round() as u8);
+        let (low, high) = percents.fold((u8::MAX, 0), |(low, high), p| (low.min(p), high.max(p)));
+        (high >= low && high - low < FLAT_PCT).then_some((low, high))
+    }
+}
+
 /// 上次充電是什麼時候。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastCharge {
@@ -112,6 +125,14 @@ impl History {
             out.push('\n');
         }
         out
+    }
+
+    /// 放進一部裝置的示意紀錄（一行 [`Self::serialize`] 的格式），取代同名的紀錄。
+    pub fn preview(&mut self, line: &str) {
+        if let Some(track) = parse_track(line) {
+            self.tracks.retain(|other| other.key != track.key);
+            self.tracks.push(track);
+        }
     }
 
     /// 前進到 `now_ms`；換到新的一格時回傳 `true`，此時才需要保存與重畫。

@@ -745,6 +745,54 @@ pub unsafe fn paint_menu(
     Ok(())
 }
 
+/// 浮在內容上面的不透明面板：底色與邊線，不含陰影。
+unsafe fn paint_surface(
+    ctx: &ID2D1DeviceContext,
+    colors: &ManagerColors,
+    rect: FocusRect,
+    light: bool,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let rr = rounded(rect, RADIUS);
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.sheet_bg)?);
+        if colors.high_contrast {
+            stroke_inset_rounded(ctx, d2d(rect), RADIUS, colors.card_border, 2.0)
+        } else {
+            let edge = if light {
+                deskkit_common::ColorRgba::new(0.0, 0.0, 0.0, 0.10)
+            } else {
+                deskkit_common::ColorRgba::new(1.0, 1.0, 1.0, 0.14)
+            };
+            stroke_inset_rounded(ctx, d2d(rect), RADIUS, edge, 1.0)
+        }
+    }
+}
+
+/// 與選單相同的浮動面板（陰影、不透明的底與邊線），給不是選單的內容使用。
+///
+/// # Safety
+/// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
+pub unsafe fn paint_popover_surface(
+    ctx: &ID2D1DeviceContext,
+    colors: &ManagerColors,
+    rect: FocusRect,
+) -> Result<(), RenderError> {
+    let light = colors.window_bg.r > 0.5;
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        if !colors.high_contrast {
+            let alpha = if light {
+                SHADOW_ALPHA.0
+            } else {
+                SHADOW_ALPHA.1
+            };
+            let _ = draw_gaussian_shadow(ctx, &rounded(rect, RADIUS), SHADOW_SIGMA, alpha, 4.0);
+        }
+        paint_surface(ctx, colors, rect, light)
+    }
+}
+
 /// 選單底板、項目與捲動提示。
 unsafe fn paint_menu_body(
     ctx: &ID2D1DeviceContext,
@@ -757,18 +805,7 @@ unsafe fn paint_menu_body(
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證位於有效繪製階段；裁切成對推入與彈出。
     unsafe {
-        let rr = rounded(rect, RADIUS);
-        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.sheet_bg)?);
-        if colors.high_contrast {
-            stroke_inset_rounded(ctx, d2d(rect), RADIUS, colors.card_border, 2.0)?;
-        } else {
-            let edge = if light {
-                deskkit_common::ColorRgba::new(0.0, 0.0, 0.0, 0.10)
-            } else {
-                deskkit_common::ColorRgba::new(1.0, 1.0, 1.0, 0.14)
-            };
-            stroke_inset_rounded(ctx, d2d(rect), RADIUS, edge, 1.0)?;
-        }
+        paint_surface(ctx, colors, rect, light)?;
         let view = menu.list_view();
         ctx.PushAxisAlignedClip(&d2d(view), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         let painted = paint_menu_rows(ctx, gpu, stroke, colors, menu, view);

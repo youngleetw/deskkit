@@ -59,10 +59,24 @@ pub fn audit_styles(
     if widget_id != LAUNCHER_WIDGET_ID {
         return Vec::new();
     }
+    // 項目少時，大尺寸另外列出最近開啟的項目
+    let mut recent = demo_config(base, 5);
+    recent.insert(
+        "recent_preview_state".to_string(),
+        format!("2@{DEMO_NOW_MS},1@{DEMO_NOW_MS},5@{DEMO_NOW_MS}"),
+    );
     let mut styles = vec![
         ("示意項目 12 個".to_string(), demo_config(base, 12)),
-        ("示意項目 5 個".to_string(), demo_config(base, 5)),
+        ("示意項目 5 個".to_string(), recent.clone()),
     ];
+    for (count, name) in [(1, "1 個"), (5, "5 個"), (12, "12 個"), (32, "32 個")] {
+        let mut config = demo_config(base, count);
+        config.insert("display_style".to_string(), "list".to_string());
+        styles.push((format!("清單 {name}"), config));
+    }
+    let mut listed = recent;
+    listed.insert("display_style".to_string(), "list".to_string());
+    styles.push(("清單 5 個 有開啟紀錄".to_string(), listed));
     // 資料夾：收合與展開，項目很少與放滿
     for (count, name) in [(1, "1 個"), (5, "5 個"), (12, "12 個"), (32, "32 個")] {
         for open in [false, true] {
@@ -80,6 +94,7 @@ pub fn audit_styles(
     // 海報：有沒有開啟紀錄、放滿，以及選圖片的畫面
     for (count, recent, edit) in [
         (1, false, false),
+        (2, true, false),
         (3, true, false),
         (12, false, false),
         (12, true, false),
@@ -191,6 +206,7 @@ fn state(action_id: &str, hover: f32, press: f32) -> ButtonVisualState {
         press,
         spin: None,
         check: 0.0,
+        toggle: None,
     }
 }
 
@@ -264,6 +280,6 @@ mod tests {
         let config = demo_config(&BTreeMap::new(), 5);
         assert_eq!(config.len(), 5);
         assert_eq!(audit_styles("com.deskkit.clock", &config).len(), 0);
-        assert_eq!(audit_styles(LAUNCHER_WIDGET_ID, &config).len(), 16);
+        assert_eq!(audit_styles(LAUNCHER_WIDGET_ID, &config).len(), 22);
     }
 }

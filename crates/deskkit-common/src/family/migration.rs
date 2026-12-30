@@ -51,8 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::family::registry::{
-    FAMILIES, FAMILY_OTHER, MODE_CONFIG_KEY, WidgetFamily, WidgetVariant, family_by_id,
-    family_of_package, modes_of_package,
+    FAMILIES, FAMILY_OTHER, MODE_CONFIG_KEY, family_by_id, family_of_package, modes_of_package,
 };
 use crate::instance::{InstanceKey, next_free_index, package_of};
 use crate::{WidgetManifest, WidgetSize};
@@ -64,7 +63,8 @@ pub struct LegacyPackage {
     pub legacy_id: &'static str,
     /// 整合後的套件 ID（四個獨立領域套件與舊 ID 相同）
     pub package_id: &'static str,
-    /// 整合後的模式（[`WidgetVariant::id`]）
+    /// 整合當時的模式（[`WidgetVariant::id`]）；`single-device` 後來併進 `multi-device`，
+    /// 仍照舊寫入，讀取時由 [`crate::host_options::upgrade`] 換成新的設定
     pub mode: &'static str,
     /// 舊 Manifest 宣告的款式 ID（舊套件退役前仍須通過 [`check_manifest_family`]）
     pub legacy_variant: &'static str,
@@ -831,14 +831,6 @@ pub fn plan_package_moves(owners: &[String]) -> Vec<(&'static str, &'static str)
         .collect()
 }
 
-/// 解析實例鍵（含 `#n` 後綴）成（家族、款式）；多模式套件回傳預設模式（見 [`family_of_package`]）。
-///
-/// 未知套件回傳 `None`（呼叫端應使用後備家族 [`FAMILY_OTHER`]）。
-#[must_use]
-pub fn resolve_instance_key(key: &str) -> Option<(&'static WidgetFamily, &'static WidgetVariant)> {
-    family_of_package(key)
-}
-
 /// 驗證 Manifest 宣告的 `family`／`variant` 與註冊表的一致性。
 ///
 /// 規則：
@@ -911,7 +903,7 @@ fn is_valid_variant_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::registry::{VARIANTS, variant_by_id};
+    use crate::family::registry::{VARIANTS, resolve_variant, variant_by_id};
     use crate::instance;
     use crate::{ManifestRefreshSection, ManifestWidgetSection, RefreshMode, WidgetSize};
     use semver::Version;
@@ -1350,6 +1342,13 @@ mod tests {
         for (legacy_id, package_id, mode) in expected {
             let legacy = legacy_package(legacy_id).expect(legacy_id);
             assert_eq!((legacy.package_id, legacy.mode), (package_id, mode));
+            // 「單一裝置」已經併進「裝置電量」：讀取設定時由 `host_options::upgrade` 換掉
+            if mode == "single-device" {
+                assert!(variant_by_id(mode).is_none());
+                let shown = resolve_variant(legacy_id, None).expect("內容");
+                assert_eq!(shown.id, "multi-device");
+                continue;
+            }
             let variant = variant_by_id(mode).expect("模式必存在於註冊表");
             assert_eq!(variant.package_id, package_id, "{legacy_id}");
         }
@@ -1366,7 +1365,7 @@ mod tests {
         let modes: BTreeSet<&str> = LEGACY_MIGRATION_MAP.iter().map(|l| l.mode).collect();
         assert_eq!(modes.len(), expected.len());
         assert!(new_modes.iter().all(|mode| !modes.contains(mode)));
-        assert_eq!(modes.len() + new_modes.len(), VARIANTS.len());
+        assert_eq!(modes.len() + new_modes.len(), VARIANTS.len() + 1);
     }
 
     #[test]

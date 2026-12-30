@@ -446,14 +446,10 @@ pub const UPDATE_TITLE: &str = "軟體更新";
 pub const UPDATE_ROW_TITLE: &str = "DeskKit v{version}";
 /// 檢查更新按鈕。
 pub const UPDATE_BUTTON_CHECK: &str = "檢查更新";
-/// 檢查進行中的停用按鈕。
-pub const UPDATE_BUTTON_CHECKING: &str = "檢查中…";
 /// 失敗後重試的按鈕。
 pub const UPDATE_BUTTON_RETRY: &str = "再試一次";
 /// 有新版本時的主要動作。
 pub const UPDATE_BUTTON_INSTALL: &str = "下載並安裝";
-/// 下載進行中的停用按鈕。
-pub const UPDATE_BUTTON_DOWNLOADING: &str = "下載中…";
 /// 尚未檢查過。
 pub const UPDATE_NEVER_CHECKED: &str = "尚未檢查";
 /// 檢查進行中的說明。
@@ -485,8 +481,6 @@ pub const UPDATE_HASH_MISMATCH: &str =
 pub const UPDATE_FAILED_TITLE: &str = "無法完成更新";
 /// 不是由安裝程式安裝（開發版），不能在應用程式內更新。
 pub const UPDATE_UNSUPPORTED: &str = "這份 DeskKit 無法自動更新，請到下載頁取得新版本";
-/// 上次更新成功（`{version}` 為新版本）。
-pub const UPDATE_RESULT_UPDATED: &str = "已更新到 v{version}";
 /// 上次更新失敗並已還原（`{version}` 為目前版本，`{reason}` 為原因）。
 pub const UPDATE_RESULT_ROLLED_BACK: &str = "已還原為 v{version}。{reason}";
 /// 上次更新沒有完成時更新列的標題（警示）

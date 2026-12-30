@@ -28,15 +28,24 @@ use crate::photo::{
 use crate::theme::ThemePalette;
 use crate::{RenderError, RenderPacket};
 
-/// 比這個暗的照片直接用白字。
+/// 照片上的日期一律是白字；比這個暗的照片不必壓暗。
 const DARK_PHOTO: f32 = 0.35;
-/// 比這個亮的照片用深色字；兩者之間用白字，並把日期後方壓暗。
-const BRIGHT_PHOTO: f32 = 0.75;
-/// 深色字與按鈕底的顏色。
+/// 按鈕底的顏色。
 const INK: [f32; 3] = [12.0 / 255.0, 18.0 / 255.0, 32.0 / 255.0];
-/// 日期後方壓暗的高度：格高的比例與下限 (DIP)。
-const SHADE_SHARE: f32 = 0.40;
-const SHADE_MIN_DIP: f32 = 48.0;
+/// 日期後方壓暗的高度：格高的比例與上下限 (DIP)。
+const SHADE_SHARE: f32 = 0.45;
+const SHADE_DIP: (f32, f32) = (72.0, 96.0);
+/// 由下往上的漸層：（位置, 強度的比例）。兩端都平緩，看不出從哪裡開始變暗。
+const SHADE_CURVE: [(f32, f32); 6] = [
+    (0.0, 1.0),
+    (0.25, 0.94),
+    (0.45, 0.72),
+    (0.65, 0.38),
+    (0.85, 0.08),
+    (1.0, 0.0),
+];
+/// 壓暗的強度：剛好需要壓暗的照片與全白的照片。
+const SHADE_STRENGTH: (f32, f32) = (0.24, 0.66);
 /// 播放鍵圖示的邊長 (DIP)。
 const KEY_ICON_DIP: f32 = 16.0;
 
@@ -259,7 +268,7 @@ impl PhotoScene {
         Ok(())
     }
 
-    /// 中等亮度的照片：日期後方由上緣往下漸層壓暗。
+    /// 夠亮的照片：日期後方由下緣往上漸層壓暗。
     ///
     /// # Safety
     /// 同 [`Self::draw`]。
@@ -278,28 +287,23 @@ impl PhotoScene {
         let (Some(photo), Some(y)) = (photo, self.luma_behind(Some(photos), caption)) else {
             return Ok(());
         };
-        if y <= DARK_PHOTO || y > BRIGHT_PHOTO {
+        if y <= DARK_PHOTO {
             return Ok(());
         }
         let tone = darkened(photo.average());
         // 越亮壓得越深，白字在整個範圍內都讀得清楚
-        let strength = 0.38 + 0.26 * (y - DARK_PHOTO) / (BRIGHT_PHOTO - DARK_PHOTO);
-        let depth = ((cell.bottom - cell.top) * SHADE_SHARE).max(SHADE_MIN_DIP);
+        let strength = shade_strength(y);
+        let depth = ((cell.bottom - cell.top) * SHADE_SHARE).clamp(SHADE_DIP.0, SHADE_DIP.1);
         let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP {
             position,
             color: super::to_d2d_color(ColorRgba::new(tone[0], tone[1], tone[2], a)),
         };
-        let stops = [
-            stop(0.0, strength),
-            stop(0.5, strength * 0.72),
-            stop(1.0, 0.0),
-        ];
+        let stops = SHADE_CURVE.map(|(at, share)| stop(at, strength * share));
         // SAFETY: 由呼叫端保證。
         unsafe {
-            let from = (cell.left, cell.top);
-            let Some(brush) =
-                linear_gradient_brush(ctx, &stops, from, (cell.left, cell.top + depth))
-            else {
+            let from = (cell.left, cell.bottom);
+            let to = (cell.left, cell.bottom - depth);
+            let Some(brush) = linear_gradient_brush(ctx, &stops, from, to) else {
                 return Ok(());
             };
             clipped(ctx, &snap(cell, packet), || {
@@ -308,6 +312,13 @@ impl PhotoScene {
             })
         }
     }
+}
+
+/// 亮度 `y` 的照片要壓多深。
+fn shade_strength(y: f32) -> f32 {
+    let (least, most) = SHADE_STRENGTH;
+    let share = ((y - DARK_PHOTO) / (1.0 - DARK_PHOTO)).clamp(0.0, 1.0);
+    (most - least).mul_add(share, least)
 }
 
 /// 格子邊緣對齊實體像素，兩格之間的細縫才清楚。
@@ -405,20 +416,15 @@ fn darkened(average: [f32; 3]) -> [f32; 3] {
     average.map(|v| ((v - min) / (max - min)).mul_add(chroma, LIGHTNESS - chroma * 0.5))
 }
 
-/// 照片上的文字用的配色。
-pub(super) fn text_palette(palette: &ThemePalette, y: f32) -> ThemePalette {
+/// 照片上的文字用的配色：不論照片多亮都是白字，同一張照片在每個尺寸看起來才一致。
+pub(super) fn text_palette(palette: &ThemePalette) -> ThemePalette {
     let mut own = *palette;
     if own.high_contrast {
         return own;
     }
-    let (primary, secondary) = if y > BRIGHT_PHOTO {
-        (ink(0.90), ink(0.78))
-    } else {
-        (white(0.96), white(0.86))
-    };
-    own.text_primary = primary;
-    own.text_secondary = secondary;
-    own.text_tertiary = secondary;
+    own.text_primary = white(0.96);
+    own.text_secondary = white(0.86);
+    own.text_tertiary = own.text_secondary;
     own
 }
 
@@ -658,6 +664,58 @@ mod tests {
         let mut fresh = crate::painter::OffscreenRenderer::new(&gpu);
         let blank = fresh.render_to_frame(&gpu, &packet(&once), None);
         assert!(blank.expect("draw").bgra_pixels != expected);
+    }
+
+    /// 亮照片的下緣：越往下越暗、相鄰兩列差很少（看不到硬邊），上半部完全不動，日期讀得清楚。
+    #[test]
+    fn the_shade_rises_smoothly_from_the_bottom() {
+        use deskkit_common::{SemanticColor, ThemeMode, UiNode};
+
+        const SIDE: usize = 160;
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let white = PhotoImage::new(160, 160, vec![255; SIDE * SIDE * 4]).expect("photo");
+        let image = |flag: &str| UiNode::Image {
+            asset_id: format!("photo:0:fill{flag}"),
+            corner_radius: 0.0,
+        };
+        let caption = UiNode::Text {
+            content: "2024".to_string(),
+            size: 13.0,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: false,
+        };
+        let mut offscreen = crate::painter::OffscreenRenderer::new(&gpu);
+        let mut rows = |flag: &str| -> Vec<i32> {
+            let tree = UiNode::VStack {
+                gap: 0.0,
+                padding: 12.0,
+                children: vec![image(flag), UiNode::Spacer, caption.clone()],
+            };
+            let packet = RenderPacket {
+                photos: Some(Arc::new(PhotoSet::still([Arc::new(white.clone())]))),
+                ..RenderPacket::from_tree(160.0, 160.0, 1.0, ThemeMode::Dark, (0, 0), &tree)
+            };
+            let frame = offscreen.render_to_frame(&gpu, &packet, None);
+            let pixels = frame.expect("draw").bgra_pixels;
+            // 沒有文字的一直行
+            (2..SIDE - 2)
+                .map(|y| i32::from(pixels[(y * SIDE + 110) * 4 + 1]))
+                .collect()
+        };
+        let (plain, shaded) = (rows(""), rows(":shade"));
+        assert_eq!(plain[..80], shaded[..80]);
+        for pair in shaded.windows(2) {
+            assert!(
+                (0..=6).contains(&(pair[0] - pair[1])),
+                "{pair:?} {shaded:?}"
+            );
+        }
+        // 日期那一行：白字和背景的對比
+        let behind = f64::from(shaded[137]) / 255.0;
+        let light = ((behind + 0.055) / 1.055).powf(2.4);
+        assert!(1.05 / (light + 0.05) >= 3.5, "{behind}");
     }
 
     #[test]

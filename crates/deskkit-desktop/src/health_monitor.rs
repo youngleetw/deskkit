@@ -441,21 +441,27 @@ impl HealthStatus {
     }
 }
 
-/// 整理行程預設堆積：合併相鄰的空閒區塊並把大塊空閒記憶體歸還系統（`HeapCompact`）。
+/// 整理堆積，把空閒的記憶體歸還系統。
 ///
-/// 用在大量暫時配置剛釋放之後（例如關閉小工具庫，`FP-15`），讓 Private Bytes 回到接近之前的水準。
-/// 回傳整理後最大的已提交空閒區塊位元組數（無法取得堆積時為 0）。
-#[must_use]
-pub fn compact_process_heap() -> usize {
-    // SAFETY: `GetProcessHeap` 回傳本行程預設堆積的有效代碼（不需釋放）；`HeapCompact` 只整理該堆積，
-    // 不使任何已配置的區塊失效，Rust 的全域配置器對此堆積的使用不受影響。
+/// 用在大量暫時配置剛釋放之後（啟動完成、關閉管理中心，`FP-15`），讓 Private Bytes 回到接近之前的水準。
+pub fn compact_process_heap() {
+    use windows::Win32::System::Memory::{
+        GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation,
+    };
+    // `HEAP_OPTIMIZE_RESOURCES_INFORMATION`：版本 1、沒有旗標
+    let request = [1_u32, 0];
+    // SAFETY: `request` 與傳入的長度相符，在呼叫期間存活；不指定堆積時套用到整個行程。`GetProcessHeap`
+    // 回傳本行程預設堆積的有效代碼（不需釋放）。兩者都不使任何已配置的區塊失效。
     unsafe {
-        windows::Win32::System::Memory::GetProcessHeap().map_or(0, |heap| {
-            windows::Win32::System::Memory::HeapCompact(
-                heap,
-                windows::Win32::System::Memory::HEAP_FLAGS(0),
-            )
-        })
+        let _ = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some(request.as_ptr().cast()),
+            std::mem::size_of_val(&request),
+        );
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
     }
 }
 

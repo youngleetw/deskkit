@@ -138,6 +138,9 @@ impl Face<'_> {
                         self.city_row(city, if self.clock.use_24h { 18.0 } else { 15.0 })
                     }),
                 );
+                if self.cities(1).is_empty() {
+                    right.extend(self.tiny_occasions(2));
+                }
                 card_row(
                     20.0,
                     vec![
@@ -155,11 +158,10 @@ impl Face<'_> {
                     UiNode::divider(),
                 ];
                 let size = self.narrow_time_size();
-                children.extend(
-                    self.cities(2)
-                        .into_iter()
-                        .map(|city| self.city_row(city, size)),
-                );
+                let cities = self.cities(2);
+                children.extend(cities.iter().map(|city| self.city_row(city, size)));
+                // 一座城市的高度約等於兩個節日
+                children.extend(self.tiny_occasions(3_usize.saturating_sub(2 * cities.len())));
                 card(8.0, children)
             }
             WidgetSize::Large4x4 => self.dial_large(),
@@ -291,8 +293,15 @@ impl Face<'_> {
             4
         };
         let cities = self.cities(room);
-        if cities.is_empty() {
+        if cities.is_empty() && with_diff {
             children.push(vstack(CARD_GAP_COMPACT_DIP, self.occasions(room)));
+        } else if cities.is_empty() {
+            // 較窄的欄放不下節日的日期，而且左欄已經列出節日
+            let mut facts = self.day_facts();
+            facts.extend(self.sun_facts());
+            children.push(Self::fact_column(
+                facts.split_off(facts.len().saturating_sub(room)),
+            ));
         } else {
             children.push(vstack(
                 CARD_GAP_COMPACT_DIP,
@@ -300,7 +309,7 @@ impl Face<'_> {
                     .iter()
                     .map(|city| {
                         if with_diff {
-                            self.city_line(city)
+                            self.short_city_line(city)
                         } else {
                             self.plain_city_line(city)
                         }
@@ -324,10 +333,15 @@ impl Face<'_> {
     }
 
     /// 窄欄用的時差：不同日時只寫「昨天／明天」，否則 `+8 小時`。
-    fn short_diff(&self, city: &City) -> String {
+    pub(super) fn short_diff(&self, city: &City) -> String {
         if let Some(day) = self.day_word(city) {
             return day.to_string();
         }
+        self.short_hours(city)
+    }
+
+    /// 只有時差的短寫法，不寫是哪一天。
+    pub(super) fn short_hours(&self, city: &City) -> String {
         let diff = city_offset_at(city, self.env.now_ms) - self.env.offset_minutes;
         if diff == 0 {
             return if city.label == self.local_label {
@@ -337,9 +351,12 @@ impl Face<'_> {
             };
         }
         let sign = if diff > 0 { '+' } else { '−' };
+        let hours = diff.abs() / 60;
         match diff.abs() % 60 {
-            0 => format!("{sign}{} 小時", diff.abs() / 60),
-            _ => format!("{sign}{:.1} 小時", f64::from(diff.abs()) / 60.0),
+            0 => format!("{sign}{hours} 小時"),
+            30 => format!("{sign}{hours}.5 小時"),
+            // 差一刻鐘的時區不能四捨五入成小數
+            rest => format!("{sign}{hours}:{rest:02}"),
         }
     }
 
@@ -411,44 +428,32 @@ impl Face<'_> {
                 )
             }
             WidgetSize::Small2x2 => {
-                let mut side = vec![
-                    text(self.weekday, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary),
-                    caption(&*self.month_day),
+                // 一行字的框比數字高很多，上下疊放只能到 48：時在左上、分在右下錯開，
+                // 數字才夠大，四個角也都有內容
+                const FIGURE: f32 = 58.0;
+                let mut left = vec![self.figure(0, FIGURE), UiNode::Spacer];
+                let extras = self.figure_extras();
+                if extras.is_empty() {
+                    left.extend(self.lunar_short.as_deref().map(caption));
+                }
+                left.extend(extras);
+                let at_right = |node| hstack(0.0, vec![UiNode::Spacer, node]);
+                let weekday = text(self.weekday, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary);
+                let right = vec![
+                    at_right(weekday),
+                    at_right(caption(&*self.month_day)),
                     UiNode::Spacer,
+                    self.figure(1, FIGURE),
                 ];
-                side.extend(self.figure_extras());
-                card_row(
-                    CARD_GAP_COMPACT_DIP,
-                    vec![
-                        vstack(0.0, vec![self.figure(0, 47.0), self.figure(1, 47.0)])
-                            .with_flex_share(1.0),
-                        vstack(0.0, side).with_width(36.0),
-                    ],
-                )
-            }
-            WidgetSize::Medium4x2 => {
-                let mut side = self.figure_extras();
-                side.push(UiNode::Spacer);
-                side.push(text(
-                    self.weekday,
-                    FONT_BODY_MIN_DIP,
-                    600,
-                    SemanticColor::Primary,
-                ));
-                side.push(caption(&*self.month_day));
-                side.extend(self.lunar_short.as_deref().map(caption));
                 card_row(
                     0.0,
                     vec![
-                        vstack(
-                            0.0,
-                            vec![hstack(0.0, vec![self.figures_in_row(96.0), UiNode::Spacer])],
-                        )
-                        .with_flex_share(1.0),
-                        vstack(0.0, side).with_width(SIDE_COLUMN_DIP),
+                        vstack(0.0, left).with_flex_share(1.0),
+                        vstack(0.0, right).with_flex_share(1.0),
                     ],
                 )
             }
+            WidgetSize::Medium4x2 => card_row(0.0, self.figures_and_date(true)),
             WidgetSize::Tall2x4 => {
                 let mut children = vec![hstack(
                     0.0,
@@ -463,11 +468,9 @@ impl Face<'_> {
                 children.push(vstack(0.0, date));
                 children.push(UiNode::divider());
                 let size = self.narrow_time_size();
-                children.extend(
-                    self.cities(1)
-                        .into_iter()
-                        .map(|city| self.city_row(city, size)),
-                );
+                let cities = self.cities(1);
+                children.extend(cities.iter().map(|city| self.city_row(city, size)));
+                children.extend(self.tiny_occasions(2 - 2 * cities.len()));
                 card(6.0, children)
             }
             WidgetSize::Large4x4 => self.big_large(),
@@ -475,42 +478,60 @@ impl Face<'_> {
         }
     }
 
-    /// 左：時在上、分在下；右：今天的資訊與其他城市。
+    /// 橫式的大數字；右邊一欄上面是秒數或上下午，下面是日期。
+    fn figures_and_date(&self, lunar: bool) -> Vec<UiNode> {
+        let mut side = self.figure_extras();
+        side.push(UiNode::Spacer);
+        side.push(text(
+            self.weekday,
+            FONT_BODY_MIN_DIP,
+            600,
+            SemanticColor::Primary,
+        ));
+        side.push(caption(&*self.month_day));
+        side.extend(self.lunar_short.as_deref().filter(|_| lunar).map(caption));
+        vec![
+            vstack(
+                0.0,
+                vec![hstack(0.0, vec![self.figures_in_row(96.0), UiNode::Spacer])],
+            )
+            .with_flex_share(1.0),
+            vstack(0.0, side).with_width(SIDE_COLUMN_DIP),
+        ]
+    }
+
+    /// 上：同 4×2 的大數字與日期；下：左欄是今天的資訊，右欄是其他城市與節日。
     fn big_large(&self) -> UiNode {
-        let mut heading = vec![hstack(
-            6.0,
-            vec![
-                text(self.weekday, 20.0, 600, SemanticColor::Primary),
-                UiNode::Spacer,
-                title(&*self.month_day),
-            ],
-        )];
-        let extras = self.figure_extras();
-        let gap = if extras.is_empty() { 9.0 } else { 7.0 };
-        if !extras.is_empty() {
-            heading.push(hstack(6.0, extras));
-        }
         let mut facts = self.day_facts();
         facts.extend(self.sun_facts());
         facts.truncate(6);
-        let right = vec![
-            vstack(0.0, heading),
-            UiNode::divider(),
-            Self::fact_column(facts),
-            UiNode::divider(),
-            vstack(
-                CARD_GAP_COMPACT_DIP,
-                self.cities(3)
-                    .into_iter()
-                    .map(|city| self.plain_city_line(city))
-                    .collect(),
-            ),
-        ];
-        card_row(
-            16.0,
+        let cities = self.cities(3);
+        let moments = if cities.is_empty() {
+            super::large::MAX_OCCASIONS
+        } else {
+            2
+        };
+        let mut right: Vec<UiNode> = cities
+            .into_iter()
+            .map(|city| self.plain_city_line(city))
+            .collect();
+        if !right.is_empty() {
+            right.push(UiNode::divider());
+        }
+        right.extend(self.tiny_occasions(moments));
+        card(
+            13.0,
             vec![
-                vstack(0.0, vec![self.figure(0, 112.0), self.figure(1, 112.0)]).with_width(138.0),
-                middle_column(gap, right).with_flex_share(1.0),
+                hstack(0.0, self.figures_and_date(false)),
+                UiNode::divider(),
+                hstack(
+                    14.0,
+                    vec![
+                        middle_column(0.0, vec![Self::fact_column(facts)]).with_flex_share(1.0),
+                        UiNode::v_divider(),
+                        middle_column(7.0, right).with_flex_share(1.0),
+                    ],
+                ),
             ],
         )
     }
@@ -559,7 +580,8 @@ impl Face<'_> {
     pub(super) fn world_dials(&self) -> UiNode {
         let (slots, side) = match self.size {
             WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => (1, SLIM_DIAL_DIP),
-            WidgetSize::Small2x2 => (4, 46.0),
+            // 錶面縮小一點：城市名才不會貼到下一列的錶面
+            WidgetSize::Small2x2 => (4, 42.0),
             WidgetSize::Medium4x2 => (4, 68.0),
             WidgetSize::Tall2x4 => (4, 58.0),
             WidgetSize::Large4x4 => (6, 92.0),
@@ -583,16 +605,25 @@ impl Face<'_> {
             return self.dial_card();
         };
         match self.size {
-            WidgetSize::Narrow1x2 => slim_card(
-                0.0,
-                vec![
+            WidgetSize::Narrow1x2 => {
+                let offset = city_offset_at(first, self.env.now_ms);
+                let (time, half) = self.clock.format_time(self.env.now_ms, offset, false);
+                let mut children = vec![
                     centered_row(0.0, vec![self.city_face(first, side)]),
                     UiNode::Spacer,
                     centered(first.label, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary),
-                    centered_caption(&self.city_time(first)),
-                    centered_caption(&self.short_diff(first)),
-                ],
-            ),
+                    text(
+                        format!("[center]{time}"),
+                        FONT_BODY_MIN_DIP,
+                        600,
+                        SemanticColor::Primary,
+                    ),
+                ];
+                // 「下午 11:30」比卡片寬：上下午另起一行
+                children.extend(half.map(centered_caption));
+                children.push(centered_caption(&self.short_diff(first)));
+                slim_card(0.0, children)
+            }
             WidgetSize::Short2x1 => UiNode::HStack {
                 gap: 10.0,
                 padding: CARD_PADDING_SLIM_DIP,

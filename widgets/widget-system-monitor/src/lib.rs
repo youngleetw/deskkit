@@ -129,7 +129,7 @@ impl Widget for SystemMonitorWidget {
             Mode::Cpu => self.cpu.telemetry(batch),
             Mode::Memory => self.memory.telemetry(batch),
             Mode::Gpu => self.gpu.telemetry(batch),
-            Mode::Processes => false,
+            Mode::Processes => self.processes.telemetry(batch),
         };
         // 進階資料稍後才送達：這裡判斷的是到上一批為止有沒有資料
         self.wait.observe(batch.timestamp_ms, self.has_data()) || changed
@@ -161,7 +161,10 @@ impl Widget for SystemMonitorWidget {
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
-        let waiting = self.wait.label();
+        let waiting = match self.wait.label() {
+            deskkit_sdk::NO_DATA_TEXT => shared::UNREADABLE,
+            updating => updating,
+        };
         match self.mode {
             Mode::Overview => self.overview.render(ctx.size, waiting),
             Mode::Cpu => self.cpu.render(ctx.size, waiting),

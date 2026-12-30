@@ -95,6 +95,10 @@ impl Look {
     pub const fn is_on(self) -> bool {
         matches!(self, Self::On | Self::FailedOn)
     }
+
+    pub const fn failed(self) -> bool {
+        matches!(self, Self::FailedOn | Self::FailedOff)
+    }
 }
 
 /// 主音量。
@@ -110,6 +114,8 @@ pub struct Output {
     pub id: String,
     pub name: String,
     pub current: bool,
+    /// 種類的圖示
+    pub icon: &'static str,
 }
 
 /// 卡片要畫的全部內容。
@@ -165,17 +171,19 @@ impl Panel {
                 let id = parts.next()?.trim().to_string();
                 let name = short_name(parts.next()?);
                 let current = parts.nth(2).is_some_and(|v| v.trim() == "1");
-                (!id.is_empty() && !name.is_empty()).then_some(Output { id, name, current })
+                let icon = match parts.next().map(str::trim) {
+                    Some("headphones") => "headset",
+                    Some("display") => "monitor",
+                    _ => "speaker",
+                };
+                (!id.is_empty() && !name.is_empty()).then_some(Output {
+                    id,
+                    name,
+                    current,
+                    icon,
+                })
             })
             .collect();
-    }
-
-    /// 目前輸出裝置的名稱。
-    pub fn output_name(&self) -> Option<&str> {
-        self.outputs
-            .iter()
-            .find(|o| o.current)
-            .map(|o| o.name.as_str())
     }
 }
 

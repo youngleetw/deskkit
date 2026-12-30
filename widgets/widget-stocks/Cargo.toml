@@ -20,3 +20,6 @@ wasm-component = ["deskkit-sdk/wasm-component"]
 
 [dependencies]
 deskkit-sdk.workspace = true
+
+[dev-dependencies]
+deskkit-render.workspace = true

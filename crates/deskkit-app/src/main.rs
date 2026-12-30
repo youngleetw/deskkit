@@ -52,6 +52,7 @@ mod instances;
 mod launcher_host;
 mod launcher_posters;
 mod launcher_preview;
+mod leaving;
 mod live_thumbs;
 mod logging;
 mod low_battery;
@@ -102,6 +103,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -313,6 +315,10 @@ struct ActiveWidget {
     tone: WidgetToneConfig,
     /// 上次實際繪製於 GPU 的色調（色調變更時直接重用 `last_nodes` 走純 GPU 重繪，零 WASM 開銷）
     last_painted_tone: Option<WidgetToneConfig>,
+    /// 上次實際繪製於 GPU 的深淺色
+    last_painted_theme: Option<ThemeMode>,
+    /// 使用者剛改了這張卡片：下一次的內容要不要淡化過去
+    restyled: Restyled,
     /// 該小工具目前實際生效的自訂字族名稱（`None` = 系統預設）
     font_family: Option<String>,
     /// 上次實際繪製於 GPU 的字族名稱（`None` = 尚未繪製、`Some("")` = 系統預設）
@@ -322,6 +328,34 @@ struct ActiveWidget {
     /// 卡片內拖曳區域（manifest 的每個 `drag` 動作一塊）；
     /// 索引與注入視窗的拖曳區域清單一一對應，供拖曳取樣對應回 action id
     drag_zones: Vec<card_drag::DragZone>,
+}
+
+/// 使用者剛改了卡片的什麼（見 [`content_fades`]）；每秒的資料更新不算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Restyled {
+    #[default]
+    No,
+    /// 點了卡片上的按鈕（或管理中心的動作按鈕）
+    Action,
+    /// 換了設定
+    Settings,
+}
+
+/// 新的內容是否要從舊的樣子淡化過去：換設定時只要有任何不同，點按鈕時只有節點結構改變
+/// （只有文字、數值或開關不同時，各自有自己的動畫或直接更新）。
+fn content_fades(why: Restyled, old: &[FlatUiNode], new: &[FlatUiNode]) -> bool {
+    let same_shape = |a: &FlatUiNode, b: &FlatUiNode| {
+        a.id == b.id
+            && a.parent == b.parent
+            && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+    };
+    match why {
+        Restyled::No => false,
+        Restyled::Settings => old != new,
+        Restyled::Action => {
+            old.len() != new.len() || !old.iter().zip(new).all(|(a, b)| same_shape(a, b))
+        }
+    }
 }
 
 /// 讀取一個實例的設定（`instance_key` 為實例鍵；第一個實例即套件 ID）。
@@ -3236,6 +3270,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 沒有人看得到桌面的原因（鎖定、睡眠、螢幕關閉、工作階段中斷）
     let mut away = host_lifecycle::Away::default();
     let mut cache_release = host_lifecycle::CacheRelease::default();
+    let mut startup_trim = host_lifecycle::StartupTrim::new(Instant::now());
     let mut drop_preview = DropPreviewWindow::try_create();
 
     // 系統匣建立失敗（例如開機時 Explorer 尚未就緒）不結束程式：主迴圈依退避定期重試，
@@ -3616,6 +3651,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 || stack_toast.toast.is_animating()
                 || stack_ops.has_pending()
                 || scenes.needs_frames()
+                || leaving::active()
                 || any_live_widget,
         );
         if any_animating {
@@ -4463,13 +4499,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         sonoma_fade = persisted.sonoma_fade;
                                         invalidate_all_widgets(&mut widgets);
                                     }
-                                    // 切換情境時被移除的卡片淡出
-                                    let retiring = scenes.step_retiring(
-                                        &gpu,
-                                        &mut paint_resources,
-                                        wallpaper.as_ref(),
-                                        active_theme,
-                                    );
+                                    // 剛移除、改尺寸或因切換情境離開的卡片淡出
+                                    let retiring = leaving::step(&gpu);
                                     // 換成員的轉場與頁碼是在上面的維護中才開始：一併回報，
                                     // 管理中心才不會以閒置間隔（250 ms）等待而讓轉場卡住；
                                     // 提示的淡入淡出與排隊中的堆疊變更也一樣
@@ -5733,6 +5764,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 &fresh,
                                             );
                                             w.config_values = fresh;
+                                            w.restyled = Restyled::Settings;
+                                            w.animator.note_user_change();
                                         }
                                         // 模式可能改變：只採集目前模式需要的頻道
                                         sync_telemetry_worker(&worker, &widgets);
@@ -5759,7 +5792,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         } else if !gallery_drop.holds(w.id()) {
                                             w.window.show_no_activate();
                                         }
-                                        w.animator.snap_to_full_opacity();
+                                        // 拖曳分身到位的那一刻才換成真正的卡片：不再從頭淡入
+                                        if gallery_drop.holds(w.id()) {
+                                            w.animator.snap_to_full_opacity();
+                                        }
                                         w.diff_cache = FrameDiffCache::default();
                                         w.dirty = true;
                                     }
@@ -5899,7 +5935,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             );
                         }
                         store.manager_closed();
-                        let _ = deskkit_desktop::health_monitor::compact_process_heap();
+                        // 預覽圖用過的繪圖暫存也一併交還，不然會留在行程裡好一陣子
+                        gpu.release_unused();
+                        deskkit_desktop::health_monitor::compact_process_heap();
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
                         release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
                         if let Some(ref mut preview) = drop_preview {
@@ -6024,8 +6062,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
         if cache_release.tick(hidden_all || away.any() || last_suspended, Instant::now()) {
             paint_resources.release_rebuildable();
+            for surface in widgets.iter_mut().filter_map(|w| w.surface.as_mut()) {
+                surface.release_outgoing();
+            }
             gpu.release_unused();
             tracing::info!("暫停一段時間了，已釋放繪圖快取");
+        }
+        // 啟動時載入套件、解碼桌布與第一次繪製的暫存：畫面穩定後交還一次
+        let calm = !widgets.iter().any(|w| w.animator.is_animating());
+        if startup_trim.tick(calm, Instant::now()) {
+            gpu.release_unused();
+            deskkit_desktop::health_monitor::compact_process_heap();
         }
         // 本輪的指令（全部隱藏、鎖定、睡眠）剛進入暫停：立即暫停桌面圖示監看與事件註冊。
         // 暫停後主迴圈可能很久不再醒來，不能等到下一輪開頭才處理（`FP-13`）
@@ -6171,8 +6218,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if let Some(p) = perf.as_mut() {
             p.record_frames(&dummy_w, &dummy_d);
         }
-        // 切換情境時被移除的卡片淡出（`R-27`）
-        scenes.step_retiring(&gpu, &mut paint_resources, wallpaper.as_ref(), active_theme);
+        // 剛移除、改尺寸或因切換情境（`R-27`）離開的卡片淡出
+        leaving::step(&gpu);
         // Smart Stack（`FP-31`）：自動輪替、滾輪／圓點換成員與拖移疊放；之後重算頁碼圓點。
         // 接著顯示堆疊操作的提示（`FP-69`），按了「復原」時排入下一輪
         {
@@ -6237,6 +6284,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         backdrop_sync.recheck_if_due(opts, &gpu, &monitors, &mut wallpaper, &mut widgets);
         gpu_retry.watch(&gpu, &mut widgets, &mut gpu_lost, device_lost);
         if gpu_lost.is_some() && gpu_retry.rebuild_due(Instant::now()) {
+            leaving::clear();
             match gpu_recovery::rebuild(opts, wallpaper_area, &mut backdrop_sync, &mut widgets) {
                 Ok(rebuilt) => {
                     // 提示的視窗與表面綁著舊裝置：先丟掉（下次顯示時重新建立）
@@ -6274,6 +6322,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
     }
 
+    leaving::clear();
     if let Some(p) = perf.take() {
         let path = p.path().to_path_buf();
         let report = p.finish(&perf_report::ReportEnv {
@@ -6800,6 +6849,7 @@ fn step_desktop_widgets_frame(
             let Some(zone) = w.drag_zones.get(zone) else {
                 continue;
             };
+            w.animator.hold_slider(&zone.action_id);
             let ends = card_drag::ends(&w.pkg.manifest, &zone.action_id);
             let Some(payload) = zone.payload(step, ends) else {
                 continue;
@@ -6861,6 +6911,8 @@ fn step_desktop_widgets_frame(
                     } else {
                         None
                     };
+                    w.restyled = Restyled::Action;
+                    w.animator.note_user_change();
                     if let Ok((dirty, _)) = w.sandbox.on_action(action_id, payload.as_deref()) {
                         // 點擊可能改變小工具要的喚醒時間（例如「剛更新過」該何時收起），重新預約
                         w.next_wakeup_due_ms = 0;
@@ -6945,7 +6997,7 @@ fn step_desktop_widgets_frame(
     }
     album_host::step(widgets, configs_dir, paint_resources);
     home_host::step(widgets, configs_dir);
-    media_host::step(widgets, configs_dir);
+    media_host::step(widgets, configs_dir, paint_resources);
     net_quality::step(widgets);
     controls_host::step(widgets);
 
@@ -7508,6 +7560,8 @@ fn dispatch_manager_actions(
                 .on_action(&trigger.action_id, trigger.payload.as_deref());
             // 與卡片上的點擊相同：讓小工具重新預約喚醒時間
             w.next_wakeup_due_ms = 0;
+            w.restyled = Restyled::Action;
+            w.animator.note_user_change();
             let host_actions = w.sandbox.take_host_actions();
             if dispatch_host_actions(w, &host_actions, configs_dir, weather_tx) {
                 needs_refresh = true;
@@ -9429,8 +9483,9 @@ fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     shots
 }
 
-/// 「顯示哪部裝置」開啟中的選單：多部裝置（含很長的名稱與同名的兩部）、選了的裝置不在、沒有裝置。
+/// 「顯示裝置」開啟中的選單：多部裝置（含很長的名稱與同名的兩部）、選了的裝置不在、沒有裝置。
 fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    use deskkit_common::host_options::POWER_SHOWN_KEY;
     let Some(idx) = base
         .widgets
         .iter()
@@ -9475,10 +9530,9 @@ fn device_menu_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             let mut input = base.clone();
             input.theme = theme;
             let values = &mut input.widgets[idx].config_values;
-            values.insert("mode".to_string(), "single-device".to_string());
-            values.insert("target_mode".to_string(), value.to_string());
+            values.insert(POWER_SHOWN_KEY.to_string(), value.to_string());
             let overlay = ManagerPreviewOverlay {
-                open_dropdown: Some("target_mode".to_string()),
+                open_dropdown: Some(POWER_SHOWN_KEY.to_string()),
                 host_options: vec![list.clone()],
                 ..ManagerPreviewOverlay::default()
             };
@@ -11258,6 +11312,9 @@ fn probe_chart_drift(
     Ok((checked, drifting))
 }
 
+/// 稽核中的套件單次繪製用掉最多的運算步數；沙盒每次呼叫有上限，超過就中止。
+static AUDIT_PEAK_FUEL: AtomicU64 = AtomicU64::new(0);
+
 /// 以目前的狀態繪製套件支援的每個尺寸（順序同 Manifest 的 `sizes`）。
 fn render_all_sizes(
     sandbox: &mut SandboxedComponentWidget,
@@ -11267,7 +11324,7 @@ fn render_all_sizes(
     let mut rendered = Vec::with_capacity(pkg.manifest.widget.sizes.len());
     for size in &pkg.manifest.widget.sizes {
         let (width_dip, height_dip) = size.dip_dimensions();
-        let (mut nodes, _) = sandbox.on_render(ComponentFrameContext {
+        let (mut nodes, metrics) = sandbox.on_render(ComponentFrameContext {
             size: *size,
             width_dip,
             height_dip,
@@ -11276,6 +11333,7 @@ fn render_all_sizes(
             accent_rgba: 0x0A84_FFFF,
             timestamp_ms: now_ms,
         })?;
+        AUDIT_PEAK_FUEL.fetch_max(metrics.fuel_consumed, Ordering::Relaxed);
         media_host::dress_sample(&mut nodes);
         rendered.push(nodes);
     }
@@ -11762,6 +11820,16 @@ fn run_layout_audit(
             );
             render_all_sizes(&mut sandbox, pkg, now_ms)
         })?;
+        let peak_fuel = AUDIT_PEAK_FUEL.swap(0, Ordering::Relaxed);
+        let max_fuel = deskkit_runtime::SandboxLimits::default().max_fuel_per_call;
+        println!(
+            "[AUDIT] 運算量 {}：單次繪製最多 {peak_fuel} 步（上限 {max_fuel}）",
+            pkg.id()
+        );
+        // 留一成餘裕：超過上限的那次繪製會被中止，卡片就停在舊內容
+        if opts.audit_strict && peak_fuel > max_fuel / 10 * 9 {
+            bail!("{} 的單次繪製運算量超過上限的九成", pkg.id());
+        }
     }
     let AuditTally {
         cases,
@@ -12511,6 +12579,8 @@ fn mount_widget(
         card_changed_settings: BTreeSet::new(),
         tone: WidgetToneConfig::default(),
         last_painted_tone: None,
+        last_painted_theme: None,
+        restyled: Restyled::No,
         font_family: None,
         last_painted_font: None,
         stack: StackUi::for_new_widget(),
@@ -13028,7 +13098,7 @@ fn spawn_missing_widgets(
                 Duration::from_millis(45 * u64::try_from(order.min(12)).unwrap_or(0)),
             )
         } else {
-            WidgetAnimator::new_with_entrance(false)
+            WidgetAnimator::new_with_entrance(!ctx.opts.benchmark)
         };
         match mount_widget(ctx, pkg, key, size, mon, rect, animator) {
             Ok(widget) => widgets.push(widget),
@@ -13312,7 +13382,7 @@ fn reconcile_widgets_live(
 ) -> (WidgetNotes, usize) {
     // 先釋放已關閉或即將重建的舊視窗，騰出它們原本佔用的網格。
     // 除了 ID／版本／尺寸，也比對 Manifest 與實際載入的 .cwasm 內容：同版本重新安裝的新內容必須重建實例
-    widgets.retain(|w| {
+    let current = |w: &ActiveWidget| {
         let instance = InstanceIdentity {
             id: w.id(),
             version: w.pkg.version(),
@@ -13332,7 +13402,11 @@ fn reconcile_widgets_live(
                     cached_file_sha256(&pkg.cwasm_path).as_deref(),
                 )
         })
-    });
+    };
+    let (kept, removed) = std::mem::take(widgets).into_iter().partition(current);
+    *widgets = kept;
+    let removed: Vec<ActiveWidget> = removed;
+    removed.into_iter().for_each(leaving::retire);
     // 保留的小工具：設定實際改變時才跨 WASM 邊界通知（`FP-14`）
     for w in widgets.iter_mut() {
         let fresh = refreshed_widget_config(w, ctx.configs_dir);
@@ -13341,8 +13415,9 @@ fn reconcile_widgets_live(
             let _ = w.sandbox.on_config_changed(&kv);
             w.next_wakeup_due_ms = 0;
             w.config_values = fresh;
+            w.restyled = Restyled::Settings;
+            w.animator.note_user_change();
         }
-        w.animator.snap_to_full_opacity();
     }
     let first_new = widgets.len();
     let notes = spawn_missing_widgets(
@@ -13846,6 +13921,8 @@ fn render_dirty_widgets(
         let art_moved = media_host::take_moved(w);
         let gpu_only = step_due || glass_moved || tone_changed || font_changed || art_moved;
         if !w.dirty && !gpu_only {
+            // 點了按鈕而內容沒有變：之後的資料更新不算在這次操作裡
+            w.restyled = Restyled::No;
             continue;
         }
         match w.behind.paint(now) {
@@ -13855,6 +13932,14 @@ fn render_dirty_widgets(
         }
         let need_wasm = w.dirty || w.last_nodes.is_empty();
         w.dirty = false;
+        // 看不到、正在進場或換堆疊成員的卡片不淡化；第一次繪製沒有舊的樣子
+        let fades = !w.last_nodes.is_empty()
+            && w.last_painted_theme.is_some()
+            && !w.behind.hidden()
+            && !w.animator.content_transition_active()
+            && w.animator.opacity() >= 0.999;
+        let mut fade = fades && w.last_painted_theme != Some(theme);
+        let restyled = std::mem::take(&mut w.restyled);
 
         let dpi_scale = w.window.dpi_scale();
         let (w_dip, h_dip) = w.size.dip_dimensions();
@@ -13901,7 +13986,11 @@ fn render_dirty_widgets(
             w.window.set_accessible_info(&w.instance_key, &summary);
             w.number_watch
                 .check(&w.instance_key, &w.last_nodes, &nodes, now);
+            fade |= fades && content_fades(restyled, &w.last_nodes, &nodes);
             w.last_nodes = nodes;
+        }
+        if fade {
+            w.animator.start_content_fade();
         }
 
         // 儀表彈簧進行中才使用動畫器內的複本；其餘情況直接借用上一幀節點（零複製）
@@ -13912,6 +14001,7 @@ fn render_dirty_widgets(
         };
         w.last_paint_origin = Some((rect.x, rect.y));
         w.last_painted_tone = Some(w.tone);
+        w.last_painted_theme = Some(theme);
         w.last_painted_font = Some(w.font_family.clone().unwrap_or_default());
         // Smart Stack 換成員：轉場前半段畫上一個成員的內容（沿方向滑出），後半段畫新的
         let (stack_look, show_outgoing) = stack_visual(w);
@@ -13952,11 +14042,12 @@ fn render_dirty_widgets(
         }
         let draw_started = Instant::now();
         // 懸停、進場等互動動畫每一幀都改變整張卡片，分開畫沒有好處
-        let moving = if show_outgoing || w.animator.wants_vsync() {
+        let moving = if show_outgoing || !w.animator.only_values_move() {
             &[]
         } else {
             w.animator.moving_nodes()
         };
+        surface.set_content_fade(w.animator.content_fade());
         surface.set_roaming(w.window.is_dragging() || w.glide.is_some());
         let result = surface.draw_frame(gpu, resources, &packet, wallpaper, moving);
         let id = &w.instance_key;
@@ -14045,6 +14136,34 @@ fn bytes_to_mib(bytes: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_changes_the_user_made_fade_and_data_updates_never_do() {
+        use deskkit_common::UiNode;
+        let tree = |value: &str, extra: bool| {
+            let mut children = vec![UiNode::text(value, 28.0, true)];
+            if extra {
+                children.push(UiNode::text("暫停", 11.0, false));
+            }
+            UiNode::VStack {
+                gap: 4.0,
+                padding: 14.0,
+                children,
+            }
+            .to_flat_nodes()
+        };
+        let (old, tick, grown) = (tree("41%", false), tree("42%", false), tree("41%", true));
+        for (why, new, fades) in [
+            (Restyled::No, &tick, false),
+            (Restyled::No, &grown, false),
+            (Restyled::Action, &tick, false),
+            (Restyled::Action, &grown, true),
+            (Restyled::Settings, &old, false),
+            (Restyled::Settings, &tick, true),
+        ] {
+            assert_eq!(content_fades(why, &old, new), fades, "{why:?}");
+        }
+    }
+
     #[test]
     fn restart_command_line_keeps_options_and_quotes_paths() {
         let args: Vec<String> = [

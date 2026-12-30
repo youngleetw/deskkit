@@ -1,12 +1,12 @@
 [widget]
 id = "com.deskkit.power"
-name = "電力與裝置"
+name = "裝置電量"
 version = "0.1.0"
-min_host_version = "0.10.0"
+min_host_version = "0.12.0"
 wit_version = "0.6.0"
 sizes = ["narrow_1x2", "short_2x1", "small_2x2", "medium_4x2", "tall_2x4", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "本機電池與無線滑鼠、鍵盤、耳機的電量，可看總覽或專注一部裝置"
+description = "電腦、滑鼠、鍵盤與耳機的電量"
 author = "DeskKit Official"
 accent_color = "#30D158"
 category = "power"
@@ -27,64 +27,16 @@ mode = "telemetry_push"
 preferred_interval_ms = 10000
 
 [[config]]
-key = "mode"
-label = "顯示內容"
+key = "shown_devices"
+label = "顯示裝置"
 type = "choice"
-default = "multi-device"
-presentation = "tiles"
-
-[[config.options]]
-value = "multi-device"
-label = "裝置電量"
-description = "電腦、滑鼠、鍵盤與耳機的電量"
-picture = "icon:devices"
-
-[[config.options]]
-value = "single-device"
-label = "單一裝置"
-description = "專注看一部裝置的電量"
-picture = "icon:battery"
-
-[[config]]
-key = "multi_device_display_style"
-label = "顯示風格"
-type = "choice"
-default = "bars"
-presentation = "tiles"
-visible_when = { key = "mode", equals = "multi-device" }
-
-[[config.options]]
-value = "bars"
-label = "橫條"
-picture = "battery_bars"
-
-[[config.options]]
-value = "rings"
-label = "圓環"
-picture = "battery_rings"
-
-[[config]]
-key = "include_host_battery"
-label = "顯示本機電池"
-type = "bool"
-default = "true"
-visible_when = { key = "mode", equals = "multi-device" }
-
-[[config]]
-key = "show_wireless"
-label = "顯示無線裝置"
-type = "bool"
-default = "true"
-visible_when = { key = "mode", equals = "multi-device" }
-
-[[config]]
-key = "target_mode"
-label = "顯示哪部裝置"
-type = "choice"
-default = "auto_lowest"
+default = "all"
 presentation = "dropdown"
 options_from = "power.devices"
-visible_when = { key = "mode", equals = "single-device" }
+
+[[config.options]]
+value = "all"
+label = "全部裝置"
 
 [[config.options]]
 value = "auto_lowest"
@@ -111,30 +63,118 @@ label = "第 3 台無線裝置"
 legacy = true
 
 [[config]]
+key = "power_display_style"
+label = "顯示風格"
+type = "choice"
+default = "bars"
+presentation = "tiles"
+
+[[config.options]]
+value = "bars"
+label = "清單"
+picture = "battery_bars"
+
+[[config.options]]
+value = "rings"
+label = "圓環"
+picture = "battery_rings"
+
+[[config.options]]
+value = "concentric"
+label = "同心圓"
+picture = "battery_nested"
+
+[[config.options]]
+value = "columns"
+label = "直條"
+picture = "battery_columns"
+
+[[config.options]]
+value = "number"
+label = "大數字"
+picture = "battery_value"
+
+[[config]]
+key = "include_host_battery"
+label = "顯示本機電池"
+type = "bool"
+default = "true"
+visible_when = { key = "shown_devices", equals = "all" }
+
+[[config]]
+key = "show_wireless"
+label = "顯示無線裝置"
+type = "bool"
+default = "true"
+visible_when = { key = "shown_devices", equals = "all" }
+
+# 以下四項是分成「裝置電量」與「單一裝置」兩種內容時的設定：讀取時併入上面的「顯示裝置」與「顯示風格」
+[[config]]
+key = "target_mode"
+label = "顯示哪部裝置"
+type = "choice"
+default = "auto_lowest"
+presentation = "dropdown"
+tier = "internal"
+
+[[config.options]]
+value = "auto_lowest"
+label = "電量最低的裝置"
+
+[[config.options]]
+value = "host"
+label = "本機電池"
+
+[[config.options]]
+value = "slot_1"
+label = "第 1 台無線裝置"
+
+[[config.options]]
+value = "slot_2"
+label = "第 2 台無線裝置"
+
+[[config.options]]
+value = "slot_3"
+label = "第 3 台無線裝置"
+
+[[config]]
 key = "device_keyword"
 label = "依名稱指定裝置"
-description = "舊版的設定，讀取時併入「顯示哪部裝置」"
 type = "text"
 default = ""
 tier = "internal"
 
 [[config]]
+key = "multi_device_display_style"
+label = "裝置電量的風格"
+type = "choice"
+default = "bars"
+presentation = "dropdown"
+tier = "internal"
+
+[[config.options]]
+value = "bars"
+label = "橫條"
+
+[[config.options]]
+value = "rings"
+label = "圓環"
+
+[[config]]
 key = "single_device_display_style"
-label = "顯示風格"
+label = "單一裝置的風格"
 type = "choice"
 default = "ring"
-presentation = "tiles"
-visible_when = { key = "mode", equals = "single-device" }
+presentation = "dropdown"
+tier = "internal"
 
 [[config.options]]
 value = "ring"
 label = "圓環"
-picture = "battery_ring"
 
 [[config.options]]
 value = "horizontal_bar"
 label = "大數字"
-picture = "battery_value"
 
 [[config]]
 key = "low_battery_warn"

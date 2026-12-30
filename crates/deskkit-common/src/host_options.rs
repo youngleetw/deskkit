@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::family::registry::MODE_CONFIG_KEY;
 use crate::{
     BatterySnapshot, ConfigChoiceOption, WidgetConfigField, WidgetManifest, WirelessDeviceBattery,
     WirelessDeviceKind,
@@ -37,8 +38,16 @@ pub const UNREAD_WAITING: &str = "waiting";
 pub const DEVICES_WAITING_KEY: &str = "devices_waiting";
 /// 使用 [`POWER_DEVICES`] 需要的遙測權限。
 pub const POWER_DEVICES_PERMISSION: &str = "power.wireless_devices";
+/// 裝置電量「顯示裝置」的設定鍵，值見 [`DeviceChoice`]。
+pub const POWER_SHOWN_KEY: &str = "shown_devices";
+/// 裝置電量「顯示風格」的設定鍵。
+pub const POWER_STYLE_KEY: &str = "power_display_style";
 /// 以前另外指定裝置名稱的設定；[`upgrade`] 把它併進選項的值。
 const DEVICE_KEYWORD: &str = "device_keyword";
+/// 裝置電量以前分成兩種內容時的設定；[`upgrade`] 換成上面兩個。
+const OLD_TARGET: &str = "target_mode";
+const OLD_ALL_STYLE: &str = "multi_device_display_style";
+const OLD_ONE_STYLE: &str = "single_device_display_style";
 
 const NOT_CONNECTED: &str = "沒有連線";
 const NO_DEVICES: &str = "目前沒有偵測到無線裝置";
@@ -82,6 +91,8 @@ pub struct HostOptionList {
 /// 存在設定裡的「哪一部裝置」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceChoice {
+    /// 全部裝置
+    All,
     /// 電量最低的裝置
     Lowest,
     /// 本機電池
@@ -113,6 +124,7 @@ impl DeviceChoice {
             return Self::Matching(clean(text));
         }
         match value {
+            "all" => Self::All,
             "host" => Self::Host,
             "slot_1" => Self::Slot(0),
             "slot_2" => Self::Slot(1),
@@ -125,7 +137,7 @@ impl DeviceChoice {
     /// 不是指定某一部無線裝置，或那一部不在時為 `None`。
     pub fn position<'a>(&self, mut names: impl Iterator<Item = &'a str>) -> Option<usize> {
         match self {
-            Self::Lowest | Self::Host => None,
+            Self::All | Self::Lowest | Self::Host => None,
             Self::Slot(index) => names.nth(*index).map(|_| *index),
             Self::Named(name, nth) => names
                 .enumerate()
@@ -139,13 +151,13 @@ impl DeviceChoice {
         }
     }
 
-    /// 給人看的名稱；[`Self::Lowest`]、[`Self::Host`] 與 [`Self::Slot`] 沒有。
+    /// 給人看的名稱；只有指定名稱的才有。
     #[must_use]
     pub fn name(&self) -> Option<String> {
         match self {
             Self::Named(name, nth) => Some(label(name, *nth)),
             Self::Matching(text) => Some(text.clone()),
-            Self::Lowest | Self::Host | Self::Slot(_) => None,
+            Self::All | Self::Lowest | Self::Host | Self::Slot(_) => None,
         }
     }
 
@@ -165,6 +177,7 @@ impl DeviceChoice {
 impl fmt::Display for DeviceChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::All => f.write_str("all"),
             Self::Lowest => f.write_str("auto_lowest"),
             Self::Host => f.write_str("host"),
             Self::Named(name, 0) => write!(f, "device:{name}"),
@@ -392,7 +405,11 @@ pub fn fill(field: &mut WidgetConfigField, value: &mut String, lists: &[HostOpti
     }
 }
 
-/// 舊版另外一項的「依名稱指定裝置」併進選項的值；名稱優先於原本的選擇，與以前相同。
+/// 讀取舊的設定。可以重複呼叫：換過的舊設定回到預設值，之後的選擇不會再被它蓋掉。
+///
+/// - 另外一項的「依名稱指定裝置」併進選項的值；名稱優先於原本的選擇，與以前相同。
+/// - 「裝置電量」與「單一裝置」兩種內容（`mode`）換成 [`POWER_SHOWN_KEY`] 與 [`POWER_STYLE_KEY`]，
+///   顯示的裝置不變。
 pub fn upgrade(manifest: &WidgetManifest, values: &mut BTreeMap<String, String>) {
     let Some(field) = manifest
         .config
@@ -401,12 +418,43 @@ pub fn upgrade(manifest: &WidgetManifest, values: &mut BTreeMap<String, String>)
     else {
         return;
     };
+    let merged = field.key == POWER_SHOWN_KEY;
     let keyword = values.get_mut(DEVICE_KEYWORD).map(std::mem::take);
     let keyword = keyword.map(|text| clean(&text)).unwrap_or_default();
     if !keyword.is_empty() {
         let choice = DeviceChoice::Matching(keyword).to_string();
-        values.insert(field.key.clone(), choice);
+        let key = if merged { OLD_TARGET } else { &field.key };
+        values.insert(key.to_string(), choice);
     }
+    if merged {
+        merge_power_contents(values);
+    }
+}
+
+/// 裝置電量的兩種內容換成「顯示裝置」與「顯示風格」。只有舊版存的設定才有 `mode`；
+/// 沒有寫出 `mode` 的舊設定是總覽，看得出來的只有改過的樣式。
+fn merge_power_contents(values: &mut BTreeMap<String, String>) {
+    let mode = values.remove(MODE_CONFIG_KEY);
+    let mut take = |key: &str, default: &str| {
+        let old = values.get_mut(key)?;
+        Some(std::mem::replace(old, default.to_string())).filter(|value| value != default)
+    };
+    let target = take(OLD_TARGET, "auto_lowest");
+    let rings = take(OLD_ALL_STYLE, "bars").is_some_and(|style| style == "rings");
+    let number = take(OLD_ONE_STYLE, "ring").is_some_and(|style| style == "horizontal_bar");
+    let (shown, style) = match mode.as_deref() {
+        Some("single-device") => (
+            target.unwrap_or_else(|| DeviceChoice::Lowest.to_string()),
+            if number { "number" } else { "rings" },
+        ),
+        None if !rings => return,
+        _ => (
+            DeviceChoice::All.to_string(),
+            if rings { "rings" } else { "bars" },
+        ),
+    };
+    values.insert(POWER_SHOWN_KEY.to_string(), shown);
+    values.insert(POWER_STYLE_KEY.to_string(), style.to_string());
 }
 
 #[cfg(test)]
@@ -472,6 +520,7 @@ mod tests {
         assert_eq!(
             labels,
             [
+                "全部裝置|",
                 "電量最低的裝置|",
                 "本機電池|80%",
                 "AirPods Pro|51%",
@@ -479,7 +528,10 @@ mod tests {
             ]
         );
         let (labels, _) = shown("auto_lowest", &[power_devices(None, &[], 0)]);
-        assert_eq!(labels, ["電量最低的裝置|", "目前沒有偵測到無線裝置|"]);
+        assert_eq!(
+            labels,
+            ["全部裝置|", "電量最低的裝置|", "目前沒有偵測到無線裝置|"]
+        );
         let mut field = field();
         fill(
             &mut field,
@@ -488,7 +540,10 @@ mod tests {
         );
         assert!(field.options.last().is_some_and(|o| o.extra.disabled));
         // 宿主還沒給清單時不能說沒有裝置
-        assert_eq!(shown("auto_lowest", &[]).0, ["電量最低的裝置|"]);
+        assert_eq!(
+            shown("auto_lowest", &[]).0,
+            ["全部裝置|", "電量最低的裝置|"]
+        );
     }
 
     #[test]
@@ -497,7 +552,7 @@ mod tests {
         let (labels, value) = shown("device#2:AirPods Pro", &lists);
         assert_eq!(value, "device#2:AirPods Pro");
         assert_eq!(
-            labels[2..4],
+            labels[3..5],
             ["AirPods Pro|50%", "AirPods Pro（第 2 部）|52%"]
         );
         let names = ["AirPods Pro", "雷柏 VT9 Pro", "AirPods Pro"];
@@ -523,7 +578,7 @@ mod tests {
         // 桌機選了本機電池
         let (labels, value) = shown("host", &[power_devices(None, &[device("A", 9)], 0)]);
         assert_eq!(
-            (labels[1].as_str(), value.as_str()),
+            (labels[2].as_str(), value.as_str()),
             ("本機電池|沒有連線", "host")
         );
     }
@@ -550,21 +605,78 @@ mod tests {
         assert!(labels.contains(&"第 3 台無線裝置|沒有連線".to_string()));
 
         let values = |target: &str, keyword: &str| {
-            let mut values: BTreeMap<_, _> = [
-                ("target_mode".to_string(), target.to_string()),
-                (DEVICE_KEYWORD.to_string(), keyword.to_string()),
-            ]
-            .into();
-            upgrade(&manifest(), &mut values);
-            let again = values.clone();
-            upgrade(&manifest(), &mut values);
-            assert_eq!(values, again);
+            let old = [
+                ("mode", "single-device"),
+                (OLD_TARGET, target),
+                (DEVICE_KEYWORD, keyword),
+            ];
+            let values = upgraded(&old);
             assert_eq!(values[DEVICE_KEYWORD], "");
-            values["target_mode"].clone()
+            values[POWER_SHOWN_KEY].clone()
         };
         assert_eq!(values("slot_2", ""), "slot_2");
         assert_eq!(values("host", " AirPods "), "match:AirPods");
         assert_eq!(values("device:A", ""), "device:A");
+    }
+
+    /// 讀取設定檔的內容（以資訊清單的預設值補齊）；再讀一次的結果相同。
+    fn upgraded(stored: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let manifest = manifest();
+        let mut values = manifest.default_config_map();
+        let stored = stored.iter();
+        values.extend(stored.map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+        upgrade(&manifest, &mut values);
+        let again = values.clone();
+        upgrade(&manifest, &mut values);
+        assert_eq!(values, again, "再讀一次");
+        values
+    }
+
+    /// 兩種內容合併之前的卡片：看的裝置不變，樣式換成最接近的。
+    #[test]
+    fn the_two_old_power_contents_become_two_settings() {
+        for (stored, shown, style) in [
+            (&[][..], "all", "bars"),
+            (&[("mode", "multi-device")], "all", "bars"),
+            (&[(OLD_ALL_STYLE, "rings")], "all", "rings"),
+            (
+                &[("mode", "multi-device"), (OLD_ALL_STYLE, "rings")],
+                "all",
+                "rings",
+            ),
+            // 另一種內容留下的設定與現在的內容無關
+            (
+                &[
+                    ("mode", "multi-device"),
+                    (OLD_TARGET, "device:A"),
+                    (OLD_ONE_STYLE, "horizontal_bar"),
+                ],
+                "all",
+                "bars",
+            ),
+            (&[("mode", "single-device")], "auto_lowest", "rings"),
+            (
+                &[
+                    ("mode", "single-device"),
+                    (OLD_TARGET, "device#2:A"),
+                    (OLD_ONE_STYLE, "horizontal_bar"),
+                    (OLD_ALL_STYLE, "rings"),
+                ],
+                "device#2:A",
+                "number",
+            ),
+        ] {
+            let mut values = upgraded(stored);
+            assert_eq!(values[POWER_SHOWN_KEY], shown, "{stored:?}");
+            assert_eq!(values[POWER_STYLE_KEY], style, "{stored:?}");
+            assert_eq!(values.get("mode"), None, "{stored:?}");
+            // 之後的選擇不會被舊設定蓋回去
+            values.insert(POWER_SHOWN_KEY.to_string(), "host".to_string());
+            values.insert(POWER_STYLE_KEY.to_string(), "columns".to_string());
+            let chosen = values.clone();
+            upgrade(&manifest(), &mut values);
+            assert_eq!(values, chosen, "{stored:?}");
+        }
     }
 
     #[test]

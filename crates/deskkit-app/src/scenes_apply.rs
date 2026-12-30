@@ -258,7 +258,7 @@ impl SceneHost {
                     }
                 };
                 if let Some(outcome) = outcome {
-                    self.apply_layout(sc, &mut pending, outcome);
+                    Self::apply_layout(sc, &mut pending, outcome);
                     pending.stage = Stage::Spawning;
                 }
                 false
@@ -297,7 +297,6 @@ impl SceneHost {
 
     /// 第 2 段：改版面、移除的卡片淡出、保留的卡片套用新設定並滑到新位置。
     fn apply_layout(
-        &mut self,
         sc: &mut SceneCtx<'_, '_>,
         pending: &mut PendingApply,
         mut outcome: ConfigOutcome,
@@ -310,16 +309,13 @@ impl SceneHost {
         let reduce_motion = !deskkit_desktop::client_area_animations_enabled();
         let state = &mut *sc.state;
         *state.active_specs = resolve_active_packages(state.registry, state.persisted);
-        let retiring = self.retire();
         let (removed, kept) = split_removed(std::mem::take(state.widgets), state.active_specs);
         *state.widgets = kept;
         for w in removed {
-            let resized = state.active_specs.iter().any(|(_, _, key)| key == w.id());
-            // 尺寸改變（新的版面仍有同一個實例）或全部隱藏時直接銷毀：同一個實例鍵不能同時有兩個沙盒
-            if resized || sc.env.hidden_all {
+            if sc.env.hidden_all {
                 drop(w);
             } else {
-                retire_widget(w, retiring);
+                leaving::retire(w);
             }
         }
         for w in state.widgets.iter_mut() {
@@ -431,18 +427,6 @@ fn split_removed(
     })
 }
 
-/// 開始淡出：先把尚未寫入的 KV 寫入磁碟，淡出期間不再呼叫小工具。
-fn retire_widget(mut w: ActiveWidget, retiring: &mut Vec<ActiveWidget>) {
-    w.sandbox.flush_storage();
-    for parked in parked_sandboxes_mut(std::slice::from_mut(&mut w)) {
-        parked.flush_storage();
-    }
-    w.glide = None;
-    w.dirty = false;
-    w.animator.start_exit();
-    retiring.push(w);
-}
-
 /// 保留的卡片：背景合併好的設定直接套用（不在 UI 執行緒重新讀檔解密）；「復原」還原的設定檔
 /// 只重新讀被還原的那幾個。
 fn refresh_config_in_memory(w: &mut ActiveWidget, outcome: &ConfigOutcome, configs_dir: &Path) {
@@ -461,6 +445,9 @@ fn refresh_config_in_memory(w: &mut ActiveWidget, outcome: &ConfigOutcome, confi
     };
     let _ = w.sandbox.on_config_changed(&serialize_config_kv(&fresh));
     w.next_wakeup_due_ms = 0;
+    if fresh != w.config_values {
+        w.restyled = Restyled::Settings;
+    }
     w.config_values = fresh;
 }
 
@@ -500,8 +487,6 @@ fn spawn_next_batch(sc: &mut SceneCtx<'_, '_>, pending: &mut PendingApply) -> bo
     );
     pending.notes.extend(notes);
     for w in state.widgets.iter_mut().skip(first_new) {
-        // 新加入的卡片淡入（減少動態效果時只淡入，不縮放）
-        w.animator = WidgetAnimator::new_with_entrance(true);
         w.tone = state.persisted.effective_tone_for(w.id());
         w.font_family = state
             .persisted

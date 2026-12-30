@@ -12,7 +12,7 @@ use crate::place::{
     stack, text, title,
 };
 
-use SemanticColor::{Primary, Secondary, Tertiary, Warning};
+use SemanticColor::{Accent, Primary, Secondary, Tertiary, Warning};
 
 /// 畫清單需要的狀態。
 #[derive(Debug, Clone, Copy)]
@@ -144,21 +144,30 @@ impl<'a> View<'a> {
         }
     }
 
-    /// 要蓋過第二行的結果或稍後提醒。
+    /// 要蓋過第二行的結果或稍後提醒；鬧鐘的時間就在旁邊，不再寫一次。
     fn status(&self, alarm: &Alarm) -> Option<(String, SemanticColor)> {
         if let Some((kind, at)) = self.book.note(alarm.id) {
+            let day = self.day_name(at);
+            let earlier = if day == "今天" { "" } else { &day };
             return Some(match kind {
-                Note::Missed => (
-                    format!("{} {} 沒有響", self.day_name(at), self.clock_of(at)),
-                    Warning,
-                ),
-                Note::Asleep => (format!("{} 睡眠中沒響", self.clock_of(at)), Warning),
-                Note::InGame => (format!("{} 遊戲中沒響", self.clock_of(at)), Warning),
-                Note::Unanswered => (format!("{} 響過，沒有回應", self.clock_of(at)), Secondary),
+                Note::Missed => (format!("{day}沒有響"), Warning),
+                Note::Asleep => (format!("{earlier}睡眠中沒響"), Warning),
+                Note::InGame => (format!("{earlier}遊戲中沒響"), Warning),
+                Note::Unanswered => (format!("{earlier}響過，沒有回應"), Secondary),
             });
         }
         let until = self.book.snoozed_until(alarm.id)?;
         Some((format!("稍後到 {}", self.clock_of(until)), Secondary))
+    }
+
+    /// 只有一行說明的列：結果在前、名稱在後，名稱再長也不會擠掉結果。
+    fn status_line(&self, alarm: &Alarm) -> Option<(String, SemanticColor)> {
+        let (mut line, color) = self.status(alarm)?;
+        if !alarm.label.is_empty() {
+            line.push_str(" · ");
+            line.push_str(&alarm.label);
+        }
+        Some((line, color))
     }
 
     /// 1×2 放得下的寫法，一或兩行。
@@ -179,7 +188,7 @@ impl<'a> View<'a> {
         self.book.alarms().iter().any(|a| a.on)
     }
 
-    /// 標題列右邊的一句話：暫時的說明、幾個沒有響、多久以後。
+    /// 標題列右邊的一句話：暫時的說明、幾個沒有響、下一個是哪一個與多久以後。
     fn headline(&self, with_wait: bool) -> (String, SemanticColor) {
         if let Some((long, _)) = self.flash {
             return (long.to_string(), Secondary);
@@ -191,10 +200,10 @@ impl<'a> View<'a> {
         if !with_wait || self.book.alarms().is_empty() {
             return (String::new(), Secondary);
         }
-        let wait = self
-            .book
-            .next(self.now, self.zone)
-            .map_or_else(|| "全部關閉".to_string(), |(_, at)| self.long_wait(at));
+        let wait = self.book.next(self.now, self.zone).map_or_else(
+            || "全部關閉".to_string(),
+            |(_, at)| format!("下一個 {} · {}", self.clock_of(at), self.short_wait(at)),
+        );
         (wait, Secondary)
     }
 
@@ -214,11 +223,12 @@ impl<'a> View<'a> {
         (alarms.get(start..end).unwrap_or_default(), page, pages)
     }
 
-    fn row_color(alarm: &Alarm, next: Option<u32>) -> SemanticColor {
+    /// 列上時間的字重與顏色：開著的都是主要色，下一個會響的加粗，關閉的變淡。
+    fn row_ink(alarm: &Alarm, next: Option<u32>) -> (u16, SemanticColor) {
         match (alarm.on, next == Some(alarm.id)) {
-            (false, _) => Tertiary,
-            (true, true) => Primary,
-            (true, false) => Secondary,
+            (false, _) => (500, Tertiary),
+            (true, true) => (700, Primary),
+            (true, false) => (500, Primary),
         }
     }
 }
@@ -389,22 +399,15 @@ fn short(v: &View<'_>) -> Vec<UiNode> {
             ],
         )];
     };
-    let (caption, color) = match v.book.note(alarm.id) {
-        Some((Note::Missed, at)) => (format!("{} 沒有響", v.clock_of(at)), Warning),
-        Some((Note::Asleep, _)) => ("睡眠中沒響".to_string(), Warning),
-        Some((Note::InGame, _)) => ("遊戲中沒響".to_string(), Warning),
-        Some((Note::Unanswered, _)) => ("響過，沒有回應".to_string(), Secondary),
-        None => match v.status(alarm) {
-            Some(status) => status,
-            None => (
-                v.book.next_ring(alarm, v.now, v.zone).map_or_else(
-                    || "已關閉".to_string(),
-                    |at| format!("{} · {}", v.day_name(at), alarm.repeat_text()),
-                ),
-                Secondary,
+    let (caption, color) = v.status(alarm).unwrap_or_else(|| {
+        (
+            v.book.next_ring(alarm, v.now, v.zone).map_or_else(
+                || "已關閉".to_string(),
+                |at| format!("{} · {}", v.day_name(at), alarm.repeat_text()),
             ),
-        },
-    };
+            Secondary,
+        )
+    });
     let caption = v.flash.map_or(caption, |(_, short)| short.to_string());
     let ink = if alarm.on { Primary } else { Tertiary };
     let time = time_node(v.clock(alarm.hour, alarm.minute), 22.0, 500, ink);
@@ -442,14 +445,12 @@ fn small(v: &View<'_>) -> Vec<UiNode> {
     };
     let alarms = v.book.alarms();
     let index = alarms.iter().position(|a| a.id == alarm.id).unwrap_or(0) + 1;
-    let heading = row(
-        6.0,
-        vec![
-            title("鬧鐘"),
-            note(format!("{index}/{}", alarms.len()), Tertiary),
-            UiNode::Spacer,
-        ],
-    );
+    let mut heading = vec![title("鬧鐘")];
+    if alarms.len() > 1 {
+        heading.push(note(format!("{index}/{}", alarms.len()), Secondary));
+    }
+    heading.push(UiNode::Spacer);
+    let heading = row(6.0, heading);
     let (when, color) = match (v.flash, v.status(alarm)) {
         (Some((_, short)), _) => (short.to_string(), Secondary),
         (None, Some(status)) => status,
@@ -480,9 +481,10 @@ fn small(v: &View<'_>) -> Vec<UiNode> {
         ],
     );
     let lines = cell(0.0, 0.0, 128.0, clearable(v, alarm, lines));
-    let next = plain("next", alarms.len() > 1);
+    let next = plain("chevron_down", alarms.len() > 1);
     let controls = vec![
-        key_at(0.0, 0.0, 52.0, switch(alarm, "toggle_next", 30.0)),
+        // 開關在自己的寬度裡置中：與開關一樣寬，左緣才對齊上面的文字
+        key_at(0.0, 0.0, 34.0, switch(alarm, "toggle_next", 30.0)),
         key_at(56.0, 0.0, 38.0, key("view_next", "", &next, 30.0)),
         key_at(98.0, 0.0, 30.0, key("edit_shown", "", "more:plain", 30.0)),
     ];
@@ -493,8 +495,10 @@ fn small(v: &View<'_>) -> Vec<UiNode> {
     ]
 }
 
+/// 沒有底色的鍵；沒有作用時只變淡。
 fn plain(icon: &str, active: bool) -> String {
-    enabled(&format!("{icon}:plain"), active)
+    let suffix = if active { "" } else { ":disabled" };
+    format!("{icon}:plain{suffix}")
 }
 
 fn medium(v: &View<'_>) -> Vec<UiNode> {
@@ -513,7 +517,7 @@ fn medium(v: &View<'_>) -> Vec<UiNode> {
     let mut bands = vec![band(28.0, top), band(4.0, Vec::new())];
     let next = v.next_id();
     for alarm in shown {
-        let (line, color) = v.status(alarm).unwrap_or_else(|| {
+        let (line, color) = v.status_line(alarm).unwrap_or_else(|| {
             let color = if alarm.on { Secondary } else { Tertiary };
             (View::sub(alarm), color)
         });
@@ -544,12 +548,8 @@ fn medium(v: &View<'_>) -> Vec<UiNode> {
 
 fn row_time(v: &View<'_>, alarm: &Alarm, next: Option<u32>) -> UiNode {
     let size = if v.use_24h { 20.0 } else { 16.0 };
-    time_node(
-        v.clock(alarm.hour, alarm.minute),
-        size,
-        500,
-        View::row_color(alarm, next),
-    )
+    let (weight, ink) = View::row_ink(alarm, next);
+    time_node(v.clock(alarm.hour, alarm.minute), size, weight, ink)
 }
 
 /// 上一頁、下一頁；只有一頁時沒有。
@@ -578,20 +578,128 @@ fn pager(y: f32, x: (f32, f32), side: f32, page: usize, pages: usize) -> Vec<Cel
     ]
 }
 
-/// 2×4 上半部：標題、大字時間與下面一行，y 0–94。
-#[must_use]
-pub fn tall_top(heading: UiNode, corner: Option<Cell>, hero: UiNode, line: UiNode) -> Vec<UiNode> {
-    let mut head = vec![cell(0.0, 5.0, 96.0, heading)];
-    head.extend(corner);
+/// 清單裡一列最高多少。
+const ROOMY_ROW: f32 = 56.0;
+/// 「本週」的高度。
+const WEEK: f32 = 70.0;
+
+/// `room` 高的清單裡一列多高：一頁放得下時把空白分給各列，放得下「本週」時先留給它。
+///
+/// 只看鬧鐘的個數：開關與翻頁時，各列的鍵留在原地。
+fn row_height(v: &View<'_>, rows: usize, room: f32, least: f32) -> f32 {
+    let count = v.book.alarms().len().max(1);
+    if count > rows {
+        return least;
+    }
+    #[allow(clippy::cast_precision_loss)] // 最多 6 列
+    let count = count as f32;
+    let beside_week = ((room - WEEK) / count).floor();
+    if beside_week >= 50.0 {
+        beside_week.min(ROOMY_ROW)
+    } else {
+        (room / count).floor().clamp(least, ROOMY_ROW)
+    }
+}
+
+/// 清單下方剩下的高度：放得下就補上「本週」，其餘的空白留在最下面。
+fn below_rows(v: &View<'_>, spare: f32, width: f32) -> Vec<UiNode> {
+    if spare < WEEK {
+        return vec![band(spare, Vec::new())];
+    }
+    let mut bands = Vec::with_capacity(5);
+    bands.extend(week(v, width));
+    bands.push(band(spare - WEEK, Vec::new()));
+    bands
+}
+
+/// 「本週」一天至少要這麼寬，才寫得下時間 (DIP)。
+const WEEK_TIME_CELL: f32 = 40.0;
+
+/// 本週哪幾天會響，高 [`WEEK`]：每天寫最早的時間與還有幾個；窄欄寫不下時間，改為圓點與次數。
+fn week(v: &View<'_>, width: f32) -> [UiNode; 4] {
+    let today = usize::try_from(v.zone.local(v.now).weekday).unwrap_or(0);
+    let rings = v.book.week_rings(v.now, v.zone);
+    let timed = width / 7.0 >= WEEK_TIME_CELL;
+    let across = |pick: &dyn Fn(usize) -> (f32, UiNode)| {
+        let mut x = 0.0;
+        let mut out = Vec::with_capacity(7);
+        for i in 0..7 {
+            out.push(cells(x, width / 7.0, vec![pick(i)]));
+            x += width / 7.0;
+        }
+        out
+    };
+    [
+        band(
+            21.0,
+            vec![cell(0.0, 4.0, width, text("本週", 12.0, 600, Secondary))],
+        ),
+        band(
+            17.0,
+            across(&|i| {
+                let (weight, color) = if i == today {
+                    (600, Accent)
+                } else {
+                    (500, Secondary)
+                };
+                (0.0, centered(WEEKDAYS[i], 12.0, weight, color))
+            }),
+        ),
+        band(
+            16.0,
+            across(&|i| {
+                let ink = if i == today { Accent } else { Primary };
+                (
+                    0.0,
+                    match rings[i].1 {
+                        None => {
+                            centered("–", 12.0, 500, if i == today { Accent } else { Tertiary })
+                        }
+                        Some((hour, minute)) if timed => {
+                            centered(&v.clock(hour, minute).digits, 12.0, 600, ink)
+                        }
+                        Some(_) => centered("●", 11.0, 400, ink),
+                    },
+                )
+            }),
+        ),
+        band(
+            16.0,
+            across(&|i| {
+                let (count, first) = rings[i];
+                let mut below = Vec::with_capacity(2);
+                if timed {
+                    below.extend(first.and_then(|(hour, minute)| v.clock(hour, minute).half));
+                }
+                let more = match (count, timed) {
+                    (0 | 1, _) => String::new(),
+                    (_, true) => format!("+{}", count - 1),
+                    (_, false) => format!("×{count}"),
+                };
+                if !more.is_empty() {
+                    below.push(&more);
+                }
+                (0.0, centered(&below.concat(), 11.5, 500, Secondary))
+            }),
+        ),
+    ]
+}
+
+/// 2×4 上半部：標題、大字時間與下面一行，y 0–98。
+fn tall_top(v: &View<'_>, hero: UiNode, line: UiNode) -> Vec<UiNode> {
+    let head = vec![
+        cell(0.0, 5.0, 96.0, title("鬧鐘")),
+        key_at(100.0, 0.0, 28.0, add_key(v.book, 28.0)),
+    ];
     vec![
         band(28.0, head),
         band(46.0, vec![cell(0.0, 0.0, 128.0, hero)]),
         band(
-            20.0,
+            24.0,
             vec![cells(
                 0.0,
                 128.0,
-                vec![(0.0, line), (18.0, UiNode::divider())],
+                vec![(0.0, line), (22.0, UiNode::divider())],
             )],
         ),
     ]
@@ -599,7 +707,6 @@ pub fn tall_top(heading: UiNode, corner: Option<Cell>, hero: UiNode, line: UiNod
 
 fn tall(v: &View<'_>) -> Vec<UiNode> {
     let (shown, page, pages) = v.page_of(4);
-    let corner = Some(key_at(100.0, 0.0, 28.0, add_key(v.book, 28.0)));
     let (hero, line) = match v.focus() {
         None => (UiNode::Spacer, UiNode::Spacer),
         Some(alarm) => {
@@ -622,34 +729,19 @@ fn tall(v: &View<'_>) -> Vec<UiNode> {
             (time_node(clock, size, 500, ink), line)
         }
     };
-    let mut bands = tall_top(title("鬧鐘"), corner, hero, line);
+    let mut bands = tall_top(v, hero, line);
     let next = v.next_id();
+    let height = row_height(v, rows_of(WidgetSize::Tall2x4), 176.0, TALL_ROW);
     for alarm in shown {
-        bands.push(tall_row(
-            v,
-            alarm,
-            next,
-            vec![
-                key_at(
-                    60.0,
-                    0.0,
-                    34.0,
-                    switch(alarm, &format!("toggle:{}", alarm.id), 28.0),
-                ),
-                key_at(
-                    100.0,
-                    0.0,
-                    28.0,
-                    key(&format!("edit:{}", alarm.id), "", "more:plain", 28.0),
-                ),
-            ],
-        ));
+        bands.push(tall_row(v, alarm, next, height));
     }
     #[allow(clippy::cast_precision_loss)] // 最多 4 列
-    let rest = 180.0 - 45.0 * shown.len() as f32;
-    bands.push(band(rest, Vec::new()));
+    let spare = 176.0 - height * shown.len() as f32;
+    bands.extend(below_rows(v, spare, 128.0));
     let mut foot = pager(0.0, (0.0, 98.0), 30.0, page, pages);
-    if !foot.is_empty() {
+    if foot.is_empty() {
+        foot.push(cell(0.0, 8.0, 128.0, note(totals(v.book), Tertiary)));
+    } else {
         let place = format!("{}/{pages}", page + 1);
         let place = centered(&place, 12.0, 500, Secondary);
         foot.insert(1, cell(30.0, 7.0, 68.0, place));
@@ -658,40 +750,53 @@ fn tall(v: &View<'_>) -> Vec<UiNode> {
     bands
 }
 
+/// 2×4 一列的高度：兩行共 44。
+const TALL_ROW: f32 = 44.0;
+
 /// 2×4 的一列：時間與鍵一行，重複與標籤一行。
-#[must_use]
-pub fn tall_row(v: &View<'_>, alarm: &Alarm, next: Option<u32>, keys: Vec<Cell>) -> UiNode {
+fn tall_row(v: &View<'_>, alarm: &Alarm, next: Option<u32>, height: f32) -> UiNode {
     let (line, color) = v
-        .status(alarm)
+        .status_line(alarm)
         .unwrap_or_else(|| (View::sub(alarm), Tertiary));
-    let ink = View::row_color(alarm, next);
+    let (weight, ink) = View::row_ink(alarm, next);
     let clock = v.clock(alarm.hour, alarm.minute);
     let time = match clock.half {
-        None => text(clock.digits, 17.0, 600, ink),
+        None => text(clock.digits, 17.0, weight, ink),
         // 開關前面只有 60 寬：字小一點，仍是同一行
         Some(half) => row(
             1.0,
             vec![
                 text(half, HALF_SIZE, 500, ink),
-                text(clock.digits, 12.5, 600, ink),
+                text(clock.digits, 12.5, weight, ink),
                 UiNode::Spacer,
             ],
         ),
     };
-    let line = text(line, 11.5, 500, color);
-    let line = if keys.is_empty() {
-        line
-    } else {
-        clearable(v, alarm, line)
-    };
-    let mut cells = vec![cell(0.0, middle(28.0, &time), 60.0, time)];
-    cells.extend(keys);
+    let line = clearable(v, alarm, text(line, 11.5, 500, color));
+    let first = vec![
+        cell(0.0, middle(26.0, &time), 60.0, time),
+        key_at(
+            60.0,
+            0.0,
+            34.0,
+            switch(alarm, &format!("toggle:{}", alarm.id), 26.0),
+        ),
+        key_at(
+            100.0,
+            0.0,
+            28.0,
+            key(&format!("edit:{}", alarm.id), "", "more:plain", 26.0),
+        ),
+    ];
+    let above = (height - TALL_ROW) / 2.0;
+    // 說明緊跟著自己的時間，下面留白，才分得出是哪一個鬧鐘
     UiNode::VStack {
         gap: 0.0,
         padding: 0.0,
         children: vec![
-            band(28.0, cells),
-            band(17.0, vec![cell(0.0, 0.0, 128.0, line)]),
+            space(above),
+            band(26.0, first),
+            band(18.0 + above, vec![cell(0.0, 0.0, 128.0, line)]),
         ],
     }
 }
@@ -716,16 +821,10 @@ pub const LARGE_ROW: f32 = 43.0;
 /// 6×4 一列的高度。
 pub const WIDE_ROW: f32 = 41.0;
 
-/// 4×4 與 6×4 的一列（兩行）：`x` 為時間、名稱與兩個鍵的左緣；`keys` 為否時只看不能按。
-#[must_use]
-pub fn big_row(
-    v: &View<'_>,
-    alarm: &Alarm,
-    next: Option<u32>,
-    height: f32,
-    x: [f32; 4],
-    keys: bool,
-) -> UiNode {
+/// 4×4 與 6×4 的一列（兩行）：`x` 為時間、名稱與兩個鍵的左緣。
+fn big_row(v: &View<'_>, alarm: &Alarm, next: Option<u32>, height: f32, x: [f32; 4]) -> UiNode {
+    // 拉高的列把多出來的空白分在上下
+    let above = ((height - LARGE_ROW) / 2.0).max(0.0);
     let time = row_time(v, alarm, next);
     let name = text(
         name_of(alarm),
@@ -735,27 +834,28 @@ pub fn big_row(
     );
     let detail = match v.status(alarm) {
         None => day_letters(alarm),
-        Some((line, color)) if keys => clearable(v, alarm, note(line, color)),
-        Some((line, color)) => note(line, color),
+        Some((line, color)) => clearable(v, alarm, note(line, color)),
     };
-    let mut cells = vec![
-        cell(x[0], middle(35.0, &time), 74.0, time),
-        cells_two(x[1], x[2] - x[1] - 8.0, name, detail),
-    ];
-    if keys {
-        cells.push(key_at(
+    let cells = vec![
+        cell(x[0], above + middle(35.0, &time), 74.0, time),
+        cells(
+            x[1],
+            x[2] - x[1] - 8.0,
+            vec![(above, name), (above + 18.0, detail)],
+        ),
+        key_at(
             x[2],
-            3.0,
+            above + 3.0,
             34.0,
             switch(alarm, &format!("toggle:{}", alarm.id), 28.0),
-        ));
-        cells.push(key_at(
+        ),
+        key_at(
             x[3],
-            3.0,
+            above + 3.0,
             28.0,
             key(&format!("edit:{}", alarm.id), "", "more:plain", 28.0),
-        ));
-    }
+        ),
+    ];
     band(height, cells)
 }
 
@@ -786,8 +886,7 @@ fn totals(book: &Book) -> String {
 }
 
 /// 4×4 上半部：大字時間與右邊三行，y 28–100。
-#[must_use]
-pub fn large_top(hero: UiNode, lines: [UiNode; 3]) -> Vec<UiNode> {
+fn large_top(hero: UiNode, lines: [UiNode; 3]) -> Vec<UiNode> {
     let [first, second, third] = lines;
     vec![
         band(
@@ -843,18 +942,13 @@ fn large(v: &View<'_>) -> Vec<UiNode> {
         }
     }
     let next = v.next_id();
+    let height = row_height(v, rows_of(WidgetSize::Large4x4), 176.0, LARGE_ROW);
     for alarm in shown {
-        bands.push(big_row(
-            v,
-            alarm,
-            next,
-            LARGE_ROW,
-            [0.0, 76.0, 226.0, 276.0],
-            true,
-        ));
+        bands.push(big_row(v, alarm, next, height, [0.0, 76.0, 226.0, 276.0]));
     }
     #[allow(clippy::cast_precision_loss)] // 最多 4 列
-    bands.push(band(176.0 - LARGE_ROW * shown.len() as f32, Vec::new()));
+    let spare = 176.0 - height * shown.len() as f32;
+    bands.extend(below_rows(v, spare, 304.0));
     let mut foot = vec![cell(0.0, 6.0, 200.0, note(totals(v.book), Tertiary))];
     foot.extend(pager(0.0, (244.0, 276.0), 28.0, page, pages));
     bands.push(band(28.0, foot));
@@ -872,9 +966,9 @@ impl View<'_> {
     }
 }
 
-/// 「接下來」與最多三次響鈴，每行高 20、寬 140。
+/// 「接下來」（高 20）與最多 `count` 次響鈴（每行高 `pitch`），寬 140；`hero` 為上面已經寫出的那一次。
 #[must_use]
-pub fn coming(v: &View<'_>) -> Vec<UiNode> {
+pub fn coming(v: &View<'_>, hero: Option<(u32, u64)>, count: usize, pitch: f32) -> Vec<UiNode> {
     let mut lines = vec![band(
         20.0,
         vec![cell(0.0, 0.0, 140.0, text("接下來", 12.0, 600, Secondary))],
@@ -884,9 +978,9 @@ pub fn coming(v: &View<'_>) -> Vec<UiNode> {
         let ringing = v.book.ringing().is_some_and(|r| r.alarms.contains(&a.id));
         a.days == 0 && (ringing || v.book.snoozed_until(a.id).is_some())
     };
-    let mut coming = v.book.coming(v.now, v.zone, 3 + MAX_ALARMS);
-    coming.retain(|(_, a)| !last(a));
-    coming.truncate(3);
+    let mut coming = v.book.coming(v.now, v.zone, count + 1 + MAX_ALARMS);
+    coming.retain(|(at, a)| !last(a) && hero != Some((a.id, *at)));
+    coming.truncate(count);
     if coming.is_empty() {
         let line = note("沒有其他鬧鐘要響", Tertiary);
         lines.push(band(20.0, vec![cell(0.0, 2.0, 140.0, line)]));
@@ -895,7 +989,7 @@ pub fn coming(v: &View<'_>) -> Vec<UiNode> {
     for (at, alarm) in coming {
         let when = format!("{} {}", v.day_name(at), v.clock_of(at));
         lines.push(band(
-            20.0,
+            pitch,
             vec![
                 cell(0.0, 2.0, w, note(when, Primary)),
                 cell(
@@ -910,7 +1004,10 @@ pub fn coming(v: &View<'_>) -> Vec<UiNode> {
     lines
 }
 
-/// 6×4 左欄（寬 140，高 304）：下一個鬧鐘、接下來三次、本週每天幾個。
+/// 6×4 左欄上半的高度：標題、大字時間與兩行說明。
+const OVERVIEW_TOP: f32 = 134.0;
+
+/// 6×4 左欄（寬 140，高 304）：下一個鬧鐘與之後幾次。鬧鐘多時右欄滿了，「本週」放在這裡。
 fn overview(v: &View<'_>) -> Vec<UiNode> {
     let next = v.book.next(v.now, v.zone);
     let Some(alarm) = next.map(|(a, _)| a).or_else(|| v.book.alarms().first()) else {
@@ -919,68 +1016,32 @@ fn overview(v: &View<'_>) -> Vec<UiNode> {
     let ink = if alarm.on { Primary } else { Tertiary };
     let size = if v.use_24h { 44.0 } else { 36.0 };
     let hero = time_node(v.clock(alarm.hour, alarm.minute), size, 500, ink);
-    let mut lines = vec![(0.0, title("下一個鬧鐘")), (26.0, hero)];
-    // 全部關閉時少一行「多久以後」，下面的跟著往上
-    let top = if let Some((_, at)) = next {
-        lines.extend([
-            (89.0, text(v.dated(at), 13.0, 500, ink)),
-            (110.0, note(v.long_wait(at), Secondary)),
-            (130.0, note(View::sub(alarm), Tertiary)),
-        ]);
-        154.0
-    } else {
-        lines.extend([
-            (89.0, text("全部關閉", 13.0, 500, ink)),
-            (110.0, note(View::sub(alarm), Tertiary)),
-        ]);
-        142.0
-    };
-    let coming = coming(v);
-    #[allow(clippy::cast_precision_loss)] // 最多 4 行
-    let spare = 234.0 - top - 20.0 * coming.len() as f32;
-    let mut bands = vec![band(top, vec![cells(0.0, 140.0, lines)])];
+    let mut lines = vec![(5.0, title("下一個鬧鐘")), (28.0, hero)];
+    // 欄寬放不下「明天 週五 · 23 小時 59 分後」：星期省略，下面的「接下來」也是這樣寫日子
+    let when = next.map_or_else(
+        || "全部關閉".to_string(),
+        |(_, at)| format!("{} · {}", v.day_name(at), v.long_wait(at)),
+    );
+    lines.extend([
+        (89.0, note(when, Secondary)),
+        (108.0, note(View::sub(alarm), Tertiary)),
+    ]);
+    let mut bands = vec![band(OVERVIEW_TOP, vec![cells(0.0, 140.0, lines)])];
+    let hero = next.map(|(a, at)| (a.id, at));
+    if v.book.alarms().len() <= WEEK_BESIDE_LIST {
+        bands.extend(coming(v, hero, 6, 24.0));
+        return bands;
+    }
+    let coming = coming(v, hero, 4, 20.0);
+    #[allow(clippy::cast_precision_loss)] // 最多 5 行
+    let spare = 304.0 - OVERVIEW_TOP - 20.0 * coming.len() as f32;
     bands.extend(coming);
-    // 次數少時把空出來的高度分在「本週」上下，不集中成一個洞
-    bands.push(band(spare / 2.0, Vec::new()));
-    let today = usize::try_from(v.zone.local(v.now).weekday).unwrap_or(0);
-    let counts = v.book.week_counts(v.now, v.zone);
-    let across = |pick: &dyn Fn(usize) -> UiNode| {
-        let mut x = 0.0;
-        let mut out = Vec::with_capacity(7);
-        for i in 0..7 {
-            out.push(cell(x, 0.0, 20.0, pick(i)));
-            x += 20.0;
-        }
-        out
-    };
-    bands.push(band(
-        28.0,
-        vec![cell(0.0, 8.0, 140.0, text("本週", 12.0, 600, Secondary))],
-    ));
-    bands.push(band(
-        20.0,
-        across(&|i| {
-            let (weight, color) = if i == today {
-                (600, Primary)
-            } else {
-                (500, Secondary)
-            };
-            centered(WEEKDAYS[i], 12.0, weight, color)
-        }),
-    ));
-    bands.push(band(
-        22.0,
-        across(&|i| {
-            let count = if counts[i] == 0 {
-                "–".to_string()
-            } else {
-                counts[i].to_string()
-            };
-            centered(&count, 11.5, 500, Tertiary)
-        }),
-    ));
+    bands.extend(below_rows(v, spare, 140.0));
     bands
 }
+
+/// 6×4 右欄最多幾個鬧鐘時，下面放得下「本週」。
+const WEEK_BESIDE_LIST: usize = 3;
 
 /// 6×4：左欄由呼叫端決定（清單或響鈴），右欄是全部鬧鐘。
 #[must_use]
@@ -996,18 +1057,13 @@ pub fn wide(v: &View<'_>, padding: f32, left: Vec<UiNode>) -> UiNode {
         ],
     )];
     let next = v.next_id();
+    let height = row_height(v, rows_of(WidgetSize::XLarge6x4), 248.0, WIDE_ROW);
     for alarm in shown {
-        list.push(big_row(
-            v,
-            alarm,
-            next,
-            WIDE_ROW,
-            [0.0, 76.0, 240.0, 280.0],
-            true,
-        ));
+        list.push(big_row(v, alarm, next, height, [0.0, 76.0, 240.0, 280.0]));
     }
     #[allow(clippy::cast_precision_loss)] // 最多 6 列
-    list.push(band(248.0 - WIDE_ROW * shown.len() as f32, Vec::new()));
+    let spare = 248.0 - height * shown.len() as f32;
+    list.extend(below_rows(v, spare, 308.0));
     let mut foot = vec![cell(0.0, 6.0, 200.0, note(totals(v.book), Tertiary))];
     foot.extend(pager(0.0, (248.0, 280.0), 28.0, page, pages));
     list.push(band(28.0, foot));

@@ -8,7 +8,7 @@ use deskkit_sdk::{
 use super::compact::TALL_KEYS;
 use super::large::KEYS;
 use super::{NowPlayingMode, SMALL_KEYS, TransportKeys};
-use crate::shared::{card, centered, column, label, row, slim_card, wrap_lines};
+use crate::shared::{card, centered, column, label, row, slim_card, wrap_lines, wrap_title};
 
 /// 分隔各行歌詞的字元。
 const LINE_BREAK: char = '\u{1f}';
@@ -58,6 +58,11 @@ impl Lyrics {
                 .map(str::to_string)
                 .collect(),
         }
+    }
+
+    /// 確定沒有歌詞；還在找時為 `None`，版面維持上一首的樣子，換歌時才不會跳動。
+    pub(super) fn wordless(&self) -> Option<bool> {
+        (self.status != Status::Looking).then(|| !self.readable())
     }
 
     fn readable(&self) -> bool {
@@ -137,46 +142,54 @@ impl NowPlayingMode {
         column(0.0, slots)
     }
 
-    /// 沒有歌詞可以顯示時的說明；`lines` 為最多幾行。
-    fn verse_notice(&self, width: f32, lines: usize) -> UiNode {
-        let say = |main: &str, more: &str| {
-            let mut nodes: Vec<UiNode> = wrap_lines(main, width, FONT_BODY_MIN_DIP, 2)
-                .into_iter()
-                .map(|text| label(text, FONT_BODY_MIN_DIP, 500, SemanticColor::Secondary))
-                .collect();
-            if !more.is_empty() {
-                let left = lines.saturating_sub(nodes.len());
-                if left > 0 {
-                    nodes.extend(
-                        wrap_lines(more, width, FONT_CAPTION_MIN_DIP, left)
-                            .into_iter()
-                            .map(|text| {
-                                label(text, FONT_CAPTION_MIN_DIP, 500, SemanticColor::Tertiary)
-                            }),
-                    );
-                }
-            }
-            nodes.truncate(lines);
-            column(2.0, nodes)
+    /// 沒有歌詞可以顯示時的說明，放在歌詞區中央；矮的卡片靠左，和歌名對齊。
+    fn verse_notice(&self, look: Verse) -> UiNode {
+        let tall = look.slots > 3;
+        let (main_size, more_size) = if look.width > 304.0 {
+            (17.0, 13.0)
+        } else if look.width > 200.0 {
+            (15.0, FONT_SECONDARY_MIN_DIP)
+        } else {
+            (FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP)
         };
-        match self.lyrics.status {
-            Status::NoFolder => row(
-                0.0,
-                vec![
-                    UiNode::Button {
-                        action_id: "pick_lyrics".to_string(),
-                        label: "選擇歌詞資料夾".to_string(),
-                        icon: None,
-                    }
-                    .with_size_hint(30.0)
-                    .with_width(width.min(128.0)),
-                    UiNode::Spacer,
-                ],
-            ),
-            _ if self.media.is_none() => say("播放音樂時在這裡顯示歌詞", ""),
-            Status::Looking => say("正在找歌詞…", ""),
-            _ => say("找不到這首歌的歌詞", "檔名要是「歌手 - 歌名.lrc」"),
+        let lines = |text: &str, size: f32, weight: u16, color: SemanticColor| {
+            let mark = if tall { "[center]" } else { "" };
+            let (_, lines) = wrap_title(text, look.width, &[size], 2);
+            lines
+                .into_iter()
+                .map(move |line| label(format!("{mark}{line}"), size, weight, color))
+        };
+        let folder = self.lyrics.status == Status::NoFolder;
+        let (main, more) = match self.lyrics.status {
+            Status::NoFolder => ("還沒有歌詞資料夾", ""),
+            _ if self.media.is_none() => ("播放音樂時在這裡顯示歌詞", ""),
+            Status::Looking => ("正在找歌詞…", ""),
+            _ => ("找不到這首歌的歌詞", "檔名要是「歌手 - 歌名.lrc」"),
+        };
+        let mut nodes = vec![UiNode::Spacer];
+        // 2×1 只放得下按鈕
+        if !folder || look.slots > 2 {
+            nodes.extend(lines(main, main_size, 600, SemanticColor::Secondary));
         }
+        if !more.is_empty() {
+            nodes.extend(lines(more, more_size, 500, SemanticColor::Tertiary));
+        }
+        if folder {
+            let pick = UiNode::Button {
+                action_id: "pick_lyrics".to_string(),
+                label: "選擇歌詞資料夾".to_string(),
+                icon: None,
+            }
+            .with_size_hint(30.0)
+            .with_width(look.width.min(128.0));
+            nodes.push(if tall {
+                centered(pick)
+            } else {
+                row(0.0, vec![pick, UiNode::Spacer])
+            });
+        }
+        nodes.push(UiNode::Spacer);
+        column(if tall { 6.0 } else { 3.0 }, nodes)
     }
 
     /// 歌詞或說明，兩者佔同樣的高度，下面的控制鍵不會移動。
@@ -186,19 +199,18 @@ impl NowPlayingMode {
         if self.lyrics.readable() {
             return self.verse(look);
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let lines = (height / 18.0) as usize;
-        slot(
-            height,
-            Some(self.verse_notice(look.width, lines.clamp(1, 4))),
-        )
+        slot(height, Some(self.verse_notice(look)))
     }
 
-    /// 播放程式不提供位置時的說明。
-    fn still_note(&self) -> Option<UiNode> {
+    /// 播放程式不提供位置時的說明；窄的地方用短的寫法。
+    fn still_note(&self, short: bool) -> Option<UiNode> {
         (self.lyrics.status == Status::Still).then(|| {
             label(
-                "這個 App 沒有提供播放位置",
+                if short {
+                    "無播放位置"
+                } else {
+                    "這個 App 沒有提供播放位置"
+                },
                 FONT_CAPTION_MIN_DIP,
                 500,
                 SemanticColor::Tertiary,
@@ -220,7 +232,7 @@ impl NowPlayingMode {
     pub(super) fn render_lyrics(&self, size: WidgetSize, width: f32) -> UiNode {
         match size {
             // 太窄放不下歌詞：封面、歌名與播放鍵
-            WidgetSize::Narrow1x2 => self.live_narrow(Self::live_cover(52)),
+            WidgetSize::Narrow1x2 => self.live_narrow(self.cover(52)),
             WidgetSize::Short2x1 => {
                 let words = width - 44.0;
                 let body = if self.lyrics.readable() || self.lyrics.status == Status::NoFolder {
@@ -284,39 +296,29 @@ impl NowPlayingMode {
             ),
             WidgetSize::Medium4x2 => {
                 let words = width - 128.0 - 16.0;
-                let mut right = vec![
-                    self.song_line(),
-                    UiNode::Spacer,
-                    self.verse_area(Verse {
-                        width: words,
-                        slots: 3,
-                        before: 1,
-                        pitch: 24.0,
-                        size: 17.0,
-                        rest: 14.0,
-                    }),
-                    UiNode::Spacer,
+                let mut song = vec![self.song_line().with_flex_share(1.0)];
+                song.extend(self.still_note(true));
+                let verse = self.verse_area(Verse {
+                    width: words,
+                    slots: 3,
+                    before: 1,
+                    pitch: 22.0,
+                    size: 16.0,
+                    rest: FONT_BODY_MIN_DIP,
+                });
+                let right = vec![
+                    column(0.0, vec![row(8.0, song), verse]),
+                    centered(self.transport(TransportKeys {
+                        side: 34.0,
+                        main: 56.0,
+                        gap: 6.0,
+                        height: Some(32.0),
+                    })),
                 ];
-                let mut keys = vec![];
-                match self.still_note() {
-                    // 說明佔一行，控制鍵留在原處
-                    Some(note) => keys.push(note.with_flex_share(1.0)),
-                    None => keys.push(UiNode::Spacer),
-                }
-                keys.push(self.transport(TransportKeys {
-                    side: 30.0,
-                    main: 48.0,
-                    gap: 2.0,
-                    height: Some(28.0),
-                }));
-                right.push(row(4.0, keys));
                 UiNode::HStack {
                     gap: 16.0,
                     padding: CARD_PADDING_DIP,
-                    children: vec![
-                        Self::live_cover(128),
-                        column(0.0, right).with_flex_share(1.0),
-                    ],
+                    children: vec![self.cover(128), column(8.0, right).with_flex_share(1.0)],
                 }
             }
             WidgetSize::Tall2x4 => {
@@ -326,10 +328,10 @@ impl NowPlayingMode {
                     UiNode::Spacer,
                     self.verse_area(Verse {
                         width,
-                        slots: 9,
+                        slots: 8,
                         before: 2,
-                        pitch: 22.0,
-                        size: 14.0,
+                        pitch: 27.0,
+                        size: 16.0,
                         rest: FONT_BODY_MIN_DIP,
                     }),
                     UiNode::Spacer,
@@ -337,26 +339,38 @@ impl NowPlayingMode {
                 ]);
                 card(0.0, items)
             }
+            WidgetSize::Large4x4
+                if self.media.is_some() && self.wordless && !self.lyrics.readable() =>
+            {
+                let notice = self.verse_notice(Verse {
+                    width,
+                    slots: 7,
+                    before: 0,
+                    pitch: 0.0,
+                    size: 0.0,
+                    rest: 0.0,
+                });
+                self.render_large_wordless(width, notice)
+            }
             WidgetSize::Large4x4 => {
-                let mut items = vec![
-                    self.live_header(48, width),
-                    UiNode::Spacer,
-                    self.verse_area(Verse {
-                        width,
-                        slots: 7,
-                        before: 2,
-                        pitch: 24.0,
-                        size: 17.0,
-                        rest: FONT_BODY_MIN_DIP,
-                    }),
-                    UiNode::Spacer,
-                ];
-                if self.has_length() {
-                    items.push(self.progress_bar());
-                    items.push(UiNode::Spacer);
-                }
-                items.push(self.large_keys());
-                card(0.0, items)
+                let verse = self.verse_area(Verse {
+                    width,
+                    slots: 7,
+                    before: 2,
+                    pitch: 24.0,
+                    size: 17.0,
+                    rest: FONT_BODY_MIN_DIP,
+                });
+                card(
+                    0.0,
+                    vec![
+                        self.live_header(48, width),
+                        UiNode::Spacer,
+                        verse,
+                        UiNode::Spacer,
+                        self.lyrics_foot(),
+                    ],
+                )
             }
             WidgetSize::XLarge6x4 => {
                 let words = width - 150.0 - 24.0;
@@ -369,12 +383,12 @@ impl NowPlayingMode {
                     rest: 20.0,
                 })];
                 right.push(UiNode::Spacer);
-                right.extend(self.still_note());
+                right.extend(self.still_note(false));
                 UiNode::HStack {
                     gap: 24.0,
                     padding: CARD_PADDING_DIP,
                     children: vec![
-                        self.live_side(Self::live_cover(150), 150.0),
+                        self.live_side(self.cover(150), 150.0),
                         column(0.0, right).with_flex_share(1.0),
                     ],
                 }
@@ -382,7 +396,30 @@ impl NowPlayingMode {
         }
     }
 
-    /// 4×4 的控制鍵；有其他輸出裝置可選時在右邊放切換鍵，控制鍵維持置中。
+    /// 歌詞 4×4 的進度條與控制鍵，時間寫在控制鍵兩側；有沒有歌詞都在同一個位置。
+    pub(super) fn lyrics_foot(&self) -> UiNode {
+        if !self.has_length() {
+            return self.large_keys();
+        }
+        let (elapsed, total) = self.timeline_ends();
+        column(
+            6.0,
+            vec![
+                self.progress_bar(),
+                row(
+                    0.0,
+                    vec![
+                        row(0.0, vec![Self::time_node(elapsed), UiNode::Spacer])
+                            .with_flex_share(1.0),
+                        self.transport(KEYS),
+                        row(0.0, vec![UiNode::Spacer, Self::time_node(total)]).with_flex_share(1.0),
+                    ],
+                ),
+            ],
+        )
+    }
+
+    /// 4×4 的控制鍵。
     pub(super) fn large_keys(&self) -> UiNode {
         centered(self.transport(KEYS))
     }

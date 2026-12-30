@@ -10,11 +10,11 @@ use deskkit_sdk::{
 use crate::history::History;
 use crate::ranking::{Ranking, Shape, SortBy};
 use crate::shared::{
-    Blank, Fact, LABEL_SIZE, LARGE_HERO, Levels, bar, card, chart, display_bytes, empty_card,
-    fact_rows, fact_tiles, fixed_column, flex_column, format_bytes, format_pair, header, hero,
-    line_meter, meter, note, number, percent, plain_trend, ratio_of, read_threshold, ring,
-    ring_summary, row, section_card, section_column, side_column, split_card, stack, stat_row,
-    summary, text, title, trend_block, whole_pct,
+    Fact, LABEL_SIZE, LARGE_HERO, Levels, bar, card, chart, display_bytes, empty_card, fact_rows,
+    fact_tiles, fixed_column, flex_column, format_bytes, format_pair, header, hero, line_meter,
+    meter, note, number, percent, plain_trend, ratio_of, read_threshold, ring, ring_summary, row,
+    section_card, section_column, side_column, split_card, stack, stat_row, summary, text, title,
+    trend_block, whole_pct,
 };
 use crate::slim::{Look, Slim};
 
@@ -39,10 +39,8 @@ pub struct Memory {
     high_threshold: f32,
     latest: Option<MemorySnapshot>,
     detail: Option<MemoryDetailSnapshot>,
-    /// 小尺寸的走勢
+    /// 記憶體變化慢：每 40 秒一格，依尺寸顯示最近 13–30 分鐘
     history: History,
-    /// 大尺寸的走勢
-    long_history: History,
     ranking: Ranking,
 }
 
@@ -53,8 +51,7 @@ impl Default for Memory {
             high_threshold: 85.0,
             latest: None,
             detail: None,
-            history: History::minutes(),
-            long_history: History::half_hour(),
+            history: History::half_hour(),
             ranking: Ranking::default(),
         }
     }
@@ -101,7 +98,7 @@ impl Memory {
             ..memory.clone()
         };
         let scrolled = self.history.record(batch.timestamp_ms, next.used_pct)
-            | self.long_history.record(batch.timestamp_ms, next.used_pct);
+            | self.ranking.set_memory_used(memory.used_bytes);
         let changed = self.latest.as_ref() != Some(&next);
         self.latest = Some(next);
         changed || scrolled
@@ -137,8 +134,8 @@ impl Memory {
         }
     }
 
-    fn trend(&self, m: &MemorySnapshot, history: &History) -> UiNode {
-        trend_block("", history, self.levels().color(m.used_pct), 3)
+    fn trend(&self, m: &MemorySnapshot) -> UiNode {
+        trend_block("", &self.history, self.levels().color(m.used_pct), 3)
     }
 
     fn focus(&self, m: &MemorySnapshot, size: f32) -> UiNode {
@@ -262,16 +259,9 @@ impl Memory {
     #[must_use]
     pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         self.history.begin_frame(size);
-        self.long_history.begin_frame(size);
         self.ranking.begin_frame();
         let Some(m) = &self.latest else {
-            let names = &["可用", COMMIT_LABEL, "快取"];
-            let blank = match self.style {
-                Style::Ring => Blank::Ring(names),
-                Style::Trend => Blank::Chart(names),
-                Style::Bar => Blank::Tracks(&[""]),
-            };
-            return empty_card(size, HEADING, waiting, blank);
+            return empty_card(size, HEADING, "ram", waiting);
         };
         match size {
             WidgetSize::Narrow1x2 | WidgetSize::Short2x1 => self.render_slim(size, m),
@@ -361,7 +351,7 @@ impl Memory {
                     18.0,
                     vec![
                         fixed_column(100.0, 2.0, left),
-                        flex_column(0.0, vec![self.trend(m, &self.history)]),
+                        flex_column(0.0, vec![self.trend(m)]),
                     ],
                 )
             }
@@ -483,7 +473,7 @@ impl Memory {
                         ring_summary(self.ring(m), facts),
                     ],
                 ));
-                blocks.push(self.trend(m, &self.long_history));
+                blocks.push(self.trend(m));
                 blocks.extend(self.top(4, Shape::Bars(96.0)));
             }
             Style::Bar => {
@@ -500,7 +490,7 @@ impl Memory {
                     self.focus(m, LARGE_HERO),
                     self.facts_of(m, &["已使用", "可用", "快取"]),
                 ));
-                blocks.push(self.trend(m, &self.long_history));
+                blocks.push(self.trend(m));
                 let tiles = self.facts_of(m, &[COMMIT_LABEL, KERNEL_LABEL, "分頁檔"]);
                 if !tiles.is_empty() {
                     blocks.push(fact_tiles(tiles, 3));
@@ -534,12 +524,12 @@ impl Memory {
     /// 6×4 圓環：左欄為使用率與所有細節，右欄為走勢與排行。
     fn wide_ring(&self, m: &MemorySnapshot) -> UiNode {
         let mut facts = self.facts(m);
-        if !self.long_history.is_empty() {
-            facts.push(("平均", percent(self.long_history.average())));
-            facts.push(("峰值", percent(self.long_history.peak())));
+        if !self.history.is_empty() {
+            facts.push(("平均", percent(self.history.average())));
+            facts.push(("峰值", percent(self.history.peak())));
         }
         let left = side_column(stack(6.0, vec![title(HEADING), self.ring(m)]), facts, None);
-        let mut right = vec![self.trend(m, &self.long_history)];
+        let mut right = vec![self.trend(m)];
         right.extend(self.top(8, Shape::Bars(96.0)));
         split_card(
             16.0,
@@ -560,9 +550,9 @@ impl Memory {
         left.push(fact_tiles(
             {
                 let mut facts = self.facts_of(m, &["已使用", "可用", "分頁檔", "總量"]);
-                if !self.long_history.is_empty() {
-                    facts.push(("平均", percent(self.long_history.average())));
-                    facts.push(("峰值", percent(self.long_history.peak())));
+                if !self.history.is_empty() {
+                    facts.push(("平均", percent(self.history.average())));
+                    facts.push(("峰值", percent(self.history.peak())));
                 }
                 facts
             },
@@ -595,12 +585,12 @@ impl Memory {
                         note(Self::pair(m)),
                     ],
                 ),
-                flex_column(0.0, vec![self.trend(m, &self.long_history)]),
+                flex_column(0.0, vec![self.trend(m)]),
             ],
         );
         let mut usage = self.facts(m);
-        usage.push(("平均", percent(self.long_history.average())));
-        usage.push(("峰值", percent(self.long_history.peak())));
+        usage.push(("平均", percent(self.history.average())));
+        usage.push(("峰值", percent(self.history.peak())));
         let mut columns = vec![flex_column(2.0, fact_rows(usage))];
         if let Some(top) = self.top(8, Shape::Counted) {
             columns.push(UiNode::v_divider());

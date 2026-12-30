@@ -23,15 +23,14 @@ mod style_tests;
 use std::borrow::Cow;
 
 use deskkit_sdk::launcher::{
-    self, INVALID_TINT, LauncherEntry, MAX_LAUNCHER_ITEMS, MAX_TARGET_CHARS, TargetError,
-    TargetKind,
+    self, LauncherEntry, MAX_LAUNCHER_ITEMS, MAX_TARGET_CHARS, TargetError, TargetKind,
 };
 use deskkit_sdk::tile_icon::{TileFill, TileGlyph, TileIcon, side_for_cell_height};
 use deskkit_sdk::time::{HOST_TZ_CONFIG_KEY, parse_host_tz};
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, FONT_BODY_MIN_DIP,
+    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, FONT_BODY_MIN_DIP,
     FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget,
-    WidgetSize, host_open_uri,
+    WidgetSize, empty_state, host_open_uri,
 };
 
 /// 宿主動作 URI 前綴。
@@ -65,9 +64,6 @@ const LABEL_SIDE_ROOM: f32 = 12.0;
 const STRIP_SIDE: f32 = 44.0;
 /// 圖示邊長上限 (DIP)：放滿的網格與單列網格。
 const MAX_SIDE: f32 = 56.0;
-
-/// 2×4 以上的空白卡片「新增」的圖示邊長 (DIP)。
-const EMPTY_SIDE: u8 = 56;
 
 /// 卡片上一個項目：已通過驗證，或填了但不合規則。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,8 +332,9 @@ impl LauncherWidget {
                 })
             })
             .collect();
-        if let Some(wire) = opened {
-            self.sample_recent(wire);
+        match opened {
+            Some(wire) => self.sample_recent(wire),
+            None => self.leave_preview(),
         }
     }
 
@@ -384,7 +381,8 @@ impl LauncherWidget {
             }
             Item::Invalid { label, .. } => (
                 label.clone().unwrap_or_else(|| "無效項目".to_string()),
-                TileFill::Tint(INVALID_TINT),
+                // 和次要動作一樣淡：打不開的項目不該比正常的圖示搶眼
+                TileFill::Plain,
                 TileGlyph::Text("!".to_string()),
             ),
         };
@@ -453,77 +451,59 @@ impl LauncherWidget {
         }
     }
 
-    /// 尚未釘選任何項目：一個「新增」圖示磚與說明。橫向卡片（2×1、4×2）左右並列，其餘上下排列並置中。
-    fn render_empty(size: WidgetSize, width: f32, height: f32) -> UiNode {
-        const HEADLINE: &str = "釘選常用項目";
-        const HINT: &str = "加入網址、資料夾或 App";
-        let add_side = if Self::has_sections(size) {
-            EMPTY_SIDE
+    /// 尚未釘選任何項目：2×2 以上是共用的空狀態，最小的兩種只有「新增」圖示磚與一兩行字。
+    fn render_empty(&self, size: WidgetSize, width: f32, height: f32) -> UiNode {
+        const ACTION: &str = "釘選項目";
+        let caption = |text: &str| UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false);
+        if !size.is_slim() {
+            let symbol = if self.folder {
+                "folder"
+            } else if self.posters {
+                "photo"
+            } else if self.list {
+                "checklist"
+            } else {
+                "app_grid"
+            };
+            let add = UiNode::Button {
+                action_id: ADD_ACTION_ID.to_string(),
+                label: "新增".to_string(),
+                icon: Some("plus".to_string()),
+            }
+            .with_size_hint(28.0);
+            let hint = Some("網址、資料夾或 App");
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: size.card_padding(),
+                children: vec![empty_state(size, symbol, "還沒有釘選項目", hint, Some(add))],
+            };
+        }
+        let mut add = Self::add_tile(GridSpec::for_tiles(size, 1, width, height).side);
+        if let UiNode::Button { label, .. } = &mut add {
+            label.clear();
+        }
+        let content = if size == WidgetSize::Narrow1x2 {
+            UiNode::VStack {
+                gap: CARD_GAP_COMPACT_DIP,
+                padding: 0.0,
+                children: vec![add, Self::centered(caption(ACTION))],
+            }
         } else {
-            GridSpec::for_tiles(size, 1, width, height).side
-        };
-        let add = Self::add_tile(add_side);
-        let caption = |text: &str, size: f32| UiNode::caption(text, size, false);
-        // 圖示磚右邊的標題與說明
-        let beside = |gap: f32, title: UiNode, hint: UiNode| UiNode::HStack {
-            gap,
-            padding: 0.0,
-            children: vec![
-                add.clone(),
-                UiNode::VStack {
-                    gap: CARD_GAP_TIGHT_DIP,
-                    padding: 0.0,
-                    children: vec![title, hint],
-                },
-            ],
-        };
-        // 圖示磚下方的文字：彼此靠近，與圖示磚的名稱分開
-        let below = |gap: f32, lines: Vec<UiNode>| UiNode::VStack {
-            gap,
-            padding: 0.0,
-            children: vec![
-                add.clone(),
-                UiNode::VStack {
-                    gap: CARD_GAP_TIGHT_DIP,
-                    padding: 0.0,
-                    children: lines.into_iter().map(Self::centered).collect(),
-                },
-            ],
-        };
-        let content = match size {
-            WidgetSize::Narrow1x2 => below(
-                CARD_GAP_COMPACT_DIP,
-                vec![caption("釘選項目", FONT_SECONDARY_MIN_DIP)],
-            ),
-            WidgetSize::Short2x1 => beside(
-                CARD_GAP_TIGHT_DIP,
-                Self::headline("釘選項目", FONT_BODY_MIN_DIP),
-                caption("App 與網址", FONT_SECONDARY_MIN_DIP),
-            ),
-            WidgetSize::Small2x2 => below(
-                CARD_GAP_COMPACT_DIP,
-                vec![caption("常用 App 與網址", FONT_SECONDARY_MIN_DIP)],
-            ),
-            WidgetSize::Medium4x2 => beside(
-                CARD_PADDING_DIP,
-                Self::headline(HEADLINE, 15.0),
-                caption(HINT, FONT_BODY_MIN_DIP),
-            ),
-            // 一行放不下整句說明：只列出可以加入什麼
-            WidgetSize::Tall2x4 => below(
-                CARD_PADDING_DIP,
-                vec![
-                    Self::headline(HEADLINE, 15.0),
-                    caption("網址、資料夾、App", FONT_BODY_MIN_DIP),
+            UiNode::HStack {
+                gap: CARD_GAP_COMPACT_DIP,
+                padding: 0.0,
+                children: vec![
+                    add,
+                    UiNode::VStack {
+                        gap: CARD_GAP_TIGHT_DIP,
+                        padding: 0.0,
+                        children: vec![
+                            Self::headline(ACTION, FONT_BODY_MIN_DIP),
+                            caption("App 與網址"),
+                        ],
+                    },
                 ],
-            ),
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => below(
-                CARD_PADDING_DIP,
-                vec![
-                    Self::headline(HEADLINE, 17.0),
-                    caption(HINT, FONT_BODY_MIN_DIP),
-                ],
-            ),
+            }
         };
         UiNode::VStack {
             gap: 0.0,
@@ -635,12 +615,10 @@ impl Widget for LauncherWidget {
                 "{HOST_ACTION}{}",
                 launcher::open_action_path(slot)
             ));
-            if self.folder || self.posters {
-                // 開啟之後收合，並記下這一次
-                self.note_opened(slot);
-                self.folder_open = false;
-                return true;
-            }
+            // 開啟之後收合，並記下這一次（「最近開過」用）
+            self.note_opened(slot);
+            self.folder_open = false;
+            return true;
         }
         false
     }
@@ -663,6 +641,8 @@ impl Widget for LauncherWidget {
             for stack in flat.iter_mut().filter(|n| {
                 matches!(n.kind, FlatNodeKind::HStack | FlatNodeKind::VStack)
                     && n.parent.is_some_and(|parent| !rows.contains(&parent))
+                    // 共用的空狀態自己撐滿卡片並置中
+                    && !(self.slots.is_empty() && n.style.flex_basis_zero)
             }) {
                 stack.style.flex_grow = 0.0;
             }
@@ -694,6 +674,7 @@ impl Widget for LauncherWidget {
                     folder::PREV_ACTION_ID => Some("上一頁"),
                     folder::NEXT_ACTION_ID => Some("下一頁"),
                     posters::EDIT_ACTION_ID => Some("完成"),
+                    ADD_ACTION_ID => Some("新增"),
                     _ => None,
                 },
                 _ => None,
@@ -722,7 +703,7 @@ impl Widget for LauncherWidget {
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         if self.slots.is_empty() {
-            return Self::render_empty(ctx.size, ctx.width_dip, ctx.height_dip);
+            return self.render_empty(ctx.size, ctx.width_dip, ctx.height_dip);
         }
         let content_height = ctx.height_dip - 2.0 * ctx.size.card_padding();
         let content_width = ctx.width_dip - 2.0 * ctx.size.card_padding();
@@ -869,7 +850,7 @@ mod tests {
         assert_eq!(all[0].2, "tile:55:~:sym:folder");
         assert_eq!(all[1].1, "Github");
         assert_eq!(all[1].2, "tile:55:~:txt:G");
-        assert_eq!(all[2].2, "tile:55:8E8E93:txt:!");
+        assert_eq!(all[2].2, "tile:55:-:txt:!");
         assert_eq!(all[3].2, "tile:55:-:sym:plus");
     }
 
@@ -1050,8 +1031,8 @@ mod tests {
     #[test]
     fn actions_only_reference_configured_slots() {
         let mut w = widget("item_2=https://example.com");
-        // 不論點了什麼都不需要重繪：開啟交給宿主
-        assert!(!w.on_action("open:2"));
+        // 開啟交給宿主；記下開啟時間才需要重繪
+        assert!(w.on_action("open:2"));
         assert!(!w.on_action("open:5"));
         assert!(!w.on_action("open:../../x"));
         assert!(!w.on_action(ADD_ACTION_ID));
@@ -1078,6 +1059,10 @@ mod tests {
             assert_eq!(ids, ["open:1", ADD_ACTION_ID], "{size:?}");
             for count in [1, 3, 4, 6, 8, 9, 21, MAX_LAUNCHER_ITEMS] {
                 for (id, _, icon) in buttons(&widget(&many(count)), size) {
+                    if id == ADD_ACTION_ID && icon == "plus" {
+                        // 項目剛好排滿整列：「新增」是右下角的圓鍵
+                        continue;
+                    }
                     let side = TileIcon::parse(&icon).map_or(0, |t| t.side_dip);
                     assert!((32..=56).contains(&side), "{size:?} {count} {id}: {side}");
                 }

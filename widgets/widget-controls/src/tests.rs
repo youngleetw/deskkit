@@ -2,7 +2,7 @@
 
 use deskkit_render::{ApproxTextMeasurer, DrawPrimitive, PrimitiveKind, compute_layout_flat};
 use deskkit_sdk::notify_stub::take_open_uri_calls;
-use deskkit_sdk::{AudioSnapshot, FlatNodeKind, ThemeMode, WidgetSize};
+use deskkit_sdk::{AudioSnapshot, FlatNodeKind, SemanticColor, ThemeMode, WidgetSize};
 
 use super::*;
 
@@ -137,7 +137,11 @@ fn dragging_a_muted_volume_turns_the_sound_back_on() {
 #[test]
 fn choosing_an_output_uses_the_listed_device() {
     let mut w = widget(&format!("{ALL_OFF}\n{DEVICES}"));
-    assert_eq!(w.panel.output_name(), Some("Realtek Audio"));
+    let names: Vec<_> = w.panel.outputs.iter().map(|o| (&*o.name, o.icon)).collect();
+    assert_eq!(
+        names,
+        [("Realtek Audio", "speaker"), ("AirPods Pro", "headset")]
+    );
     w.on_action("output:0");
     w.on_action("output:7");
     assert!(calls().is_empty(), "已經在用的與不存在的");
@@ -204,5 +208,52 @@ fn switches_say_their_name_and_state() {
                 }
             }
         }
+    }
+}
+
+/// 開啟中的磚切換失敗時也要看得出來，不能和一般的「開啟」一樣。
+#[test]
+fn a_failed_switch_is_visible_even_while_on() {
+    let marks = |state: &str, size| {
+        let w = widget(&format!("controls_state={state}"));
+        drawn(&w, size)
+            .iter()
+            .filter(|p| {
+                matches!(&p.kind, PrimitiveKind::Text { content, .. }
+                    if matches!(content.as_str(), "!" | "[col]"))
+            })
+            .count()
+    };
+    for size in WidgetSize::ALL {
+        assert_eq!(
+            marks("wifi:on!;bluetooth:on;hdr:off;dark:on;light:5", size),
+            1,
+            "{size:?}"
+        );
+        assert_eq!(
+            marks("wifi:on;bluetooth:on;hdr:off;dark:on;light:5", size),
+            0,
+            "{size:?}"
+        );
+    }
+}
+
+/// 靜音時滑桿與數值留在原本的音量，每個有音量的尺寸都能切換靜音。
+#[test]
+fn muting_keeps_the_level_on_the_slider() {
+    let mut w = widget(ALL_OFF);
+    heard(&mut w, 62, true);
+    for size in WidgetSize::ALL
+        .into_iter()
+        .filter(|s| !s.is_slim() && *s != WidgetSize::Small2x2)
+    {
+        let shown = drawn(&w, size);
+        assert!(shown.iter().any(|p| matches!(&p.kind,
+            PrimitiveKind::Slider { action_id, ratio, color }
+                if action_id == "volume_set" && (*ratio - 0.62).abs() < 0.001 && *color == SemanticColor::Tertiary)), "{size:?}");
+        assert!(
+            keys(&w, size).iter().any(|(id, _)| id == "mute"),
+            "{size:?}"
+        );
     }
 }

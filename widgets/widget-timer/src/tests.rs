@@ -219,6 +219,10 @@ fn fixed_controls_do_not_move() {
                         .copied()
                         .collect();
                     assert_close(&keys, &expected(size, mode), 1.0, &label);
+                    if mode != TimerKind::Stopwatch {
+                        let ring = now.iter().any(|(n, _)| *n == "ring");
+                        assert_eq!(ring, style == Style::Ring, "{label}");
+                    }
                     match &first {
                         None => first = Some(now),
                         Some(first) => assert_close(&now, first, 0.5, &label),
@@ -326,7 +330,7 @@ fn laps_are_numbered_without_the_word_circle() {
     let shown = texts(&w, WidgetSize::Tall2x4);
     assert!(shown.iter().any(|t| t == "這一段 00:41"), "{shown:?}");
     let shown = texts(&w, WidgetSize::Small2x2);
-    assert!(shown.iter().any(|t| t == "4 · 00:41"), "{shown:?}");
+    assert!(shown.iter().any(|t| t == "第 4 段 00:41"), "{shown:?}");
 }
 
 /// 同一個時間在碼錶卡片上只寫一次；停下來後「這一段」也寫到十分之一秒。
@@ -354,6 +358,28 @@ fn stopwatch_never_writes_the_same_time_twice() {
                 assert!(shown.iter().any(|t| t == "00:41.9"), "{shown:?}");
             }
         }
+    }
+}
+
+/// 碼錶 6×4 不到六段時，右欄下方多出四格統計；段數多時沒有「最慢」一格。
+#[test]
+fn a_few_laps_leave_room_for_four_statistics() {
+    for laps in [1_u64, 5, 6, 99] {
+        // 越後面的段越長：最快是第一段，最慢是最後一段
+        let list: Vec<String> = (1..=laps).map(|n| (n * n * 1_000).to_string()).collect();
+        let mut w = widget(STOPWATCH);
+        let raw = format!("v1;0;9900000;0;{}", list.join(","));
+        assert!(w.stopwatch.restore(&raw));
+        let shown = texts(&w, WidgetSize::XLarge6x4);
+        let count = |name: &str| shown.iter().filter(|t| *t == name).count();
+        // 一段以上時分段列也標出最慢
+        let tags = usize::from(laps > 1);
+        assert_eq!((count("段數"), count("平均")), (1, 1), "{shown:?}");
+        assert_eq!(
+            count("最慢"),
+            usize::from(laps <= 5) + tags,
+            "{laps} {shown:?}"
+        );
     }
 }
 

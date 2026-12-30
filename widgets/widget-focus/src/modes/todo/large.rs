@@ -5,7 +5,7 @@
 use super::edit::{due_label, due_node, due_width};
 use super::{
     AccountLink, CHECK_GAP, COMPACT_TEXT_SIZE, Entry, HEADER_LIFT, NotesStyle, ROOMY_TEXT_SIZE,
-    ROOT_PADDING, TEXT_INDENT, TodoMode, TodoSource,
+    ROOT_PADDING, TEXT_INDENT, TITLE, TodoMode, TodoSource,
 };
 use crate::history::Day;
 use crate::sections::{
@@ -15,25 +15,27 @@ use crate::shared::{column, row, shown_text, wrap_point, wrap_two};
 use deskkit_sdk::{FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize};
 
 /// 標題列以下可用的高度 (DIP)。
-const BODY_HEIGHT: f32 = 268.0;
+const BODY_HEIGHT: f32 = 270.0;
 /// 緊密排列時的列高 (DIP)：等於勾選鈕的點擊範圍。
 const DENSE_ROW: f32 = 24.0;
-/// 標題排成兩行時的列高 (DIP)。
+/// 13 DIP 的標題排成兩行時的列高 (DIP)。
 const DENSE_ROW_WRAPPED: f32 = 36.0;
+/// 15 DIP 的標題排成兩行時的列高 (DIP)。
+const ROOMY_ROW_WRAPPED: f32 = 40.0;
 /// 小標題連同其下間距的高度 (DIP)。
 const HEADING: f32 = 18.0;
 /// 區塊之間的分隔線連同上下間距的高度 (DIP)。
 const BREAK: f32 = 13.0;
-/// 純進度條的高度 (DIP)。
-const BAR: f32 = 16.0;
 /// 2×4 雲端狀態列的高度 (DIP)；其他尺寸寫在標題列。
-const CLOUD: f32 = 18.0;
-/// 項目不多時的寬鬆列高 (DIP)：與排成兩行的列相同，有標題變長或加上標示時其他列不會移動。
-const ROOMY_ROW: f32 = DENSE_ROW_WRAPPED;
+const CLOUD: f32 = 22.0;
+/// 高度夠時的列高 (DIP)；不為了填滿卡片再拉大。
+const ROOMY_ROW: f32 = 30.0;
+/// 至多這麼多項時用 15 DIP。
+const LARGE_TEXT_ITEMS: usize = 5;
 /// 最近 7 天直條圖的直條高度 (DIP)。
 const CHART: f32 = 36.0;
-/// 標題列進度條的寬度 (DIP)。
-const HEADER_BAR: f32 = 96.0;
+/// 標題列進度條的寬度 (DIP)：4×2 與 4×4、6×4。2×4 放不下，只寫數字。
+const HEADER_BARS: [f32; 2] = [72.0, 96.0];
 /// 已完成的項目至少保留的列數：剛勾掉的項目看得到、可以改回來。
 const MIN_DONE_ROWS: usize = 2;
 /// 雙欄中，未完成超過此數時平均分到兩欄。
@@ -44,9 +46,17 @@ const NARROW_LIST: f32 = 200.0;
 const EDIT_HEIGHT: f32 = 104.0;
 /// 4×4 編輯畫面三列日期按鍵的間距 (DIP)：三列各 28 DIP。
 const EDIT_GAP: f32 = 10.0;
+/// 各來源數量的列高 (DIP)。
+const SOURCE_ROW: f32 = 21.0;
 /// 6×4 左右兩欄的寬度 (DIP)。
 const WIDE_LEFT: f32 = 296.0;
 const WIDE_RIGHT: f32 = 151.0;
+/// 6×4 待辦很少、已完成較多時兩欄各半的寬度 (DIP)。
+const WIDE_HALF: f32 = 223.5;
+/// 待辦至多這麼多項時可以改為各半。
+const FEW_OPEN: usize = 3;
+/// 「焦點」圓環的直徑 (DIP)。
+const RING: f32 = 64.0;
 /// 6×4「焦點」的左欄寬 (DIP)。
 const FOCUS_SIDE: f32 = 151.0;
 
@@ -94,13 +104,31 @@ impl Week {
 
 /// 一列待辦的排法。
 #[derive(Clone, Copy)]
-enum RowShape {
-    /// 13 DIP 一行
-    Dense,
-    /// 15 DIP 一行，列距較寬
-    Roomy,
-    /// 13 DIP，超過這個寬度時排成兩行；列高至少為後面的值
-    Wrap(f32, f32),
+struct RowShape {
+    size: f32,
+    height: f32,
+    /// 超過這個寬度時排成兩行；`None` 為一行
+    wrap: Option<f32>,
+}
+
+/// 一欄清單共用的字級與列高。
+#[derive(Clone, Copy)]
+struct ListStyle {
+    size: f32,
+    height: f32,
+    /// 放不下的標題排成兩行
+    wrap: bool,
+}
+
+impl ListStyle {
+    /// 並排的兩欄用同一種字級與列高：取較小的；換行與否各欄自己決定，列高變小時一定還放得下。
+    fn beside(self, other: Self) -> Self {
+        Self {
+            size: self.size.min(other.size),
+            height: self.height.min(other.height),
+            wrap: self.wrap,
+        }
+    }
 }
 
 /// 高度內可放的列數。
@@ -124,15 +152,6 @@ impl TodoMode {
         self.items.iter().filter(|it| !it.done).count()
     }
 
-    /// 前 `count` 個未完成的項目，可以直接勾選（番茄鐘的「待辦」區）。
-    #[must_use]
-    pub fn open_rows(&self, count: usize) -> Vec<UiNode> {
-        let open = self.items.iter().enumerate().filter(|(_, it)| !it.done);
-        open.take(count)
-            .map(|entry| self.dense_row(entry, RowShape::Dense, false, true))
-            .collect()
-    }
-
     /// 高四格的整張卡片。
     pub(super) fn render_tall(
         &self,
@@ -146,20 +165,29 @@ impl TodoMode {
         let mut height = BODY_HEIGHT;
         let mut body = Vec::new();
         let mut title_note = None;
+        // 清單的進度寫在標題列；「焦點」以圓環表示。較長的訊息先用掉這個位置
+        let message = self.cloud_message().is_some() || self.refresh_note().is_some();
+        let mut progress = self
+            .header_progress(size)
+            .filter(|_| size == WidgetSize::XLarge6x4 || !message);
         if narrow {
             if let Some(text) = status {
                 height -= CLOUD;
-                body.push(UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false));
+                let text = UiNode::caption(text, FONT_SECONDARY_MIN_DIP, false);
+                // 標題列已有更新按鈕，進度改放在這一列
+                body.push(match progress.take() {
+                    Some(count) => row(6.0, vec![text, UiNode::Spacer, count]),
+                    None => text,
+                });
+                body.push(space(2.0));
+            } else if self.accounts.any_linked() {
+                progress = None;
             }
         } else {
             title_note = status;
         }
-        // 6×4 的進度寫在標題列，清單用整張卡片的寬度；「焦點」以圓環表示
-        let wide = size == WidgetSize::XLarge6x4 && !self.items.is_empty();
-        let progress = (wide && self.style != NotesStyle::FocusTop)
-            .then(|| self.progress_row(Some(HEADER_BAR)));
         body.push(if self.items.is_empty() {
-            self.resting(Self::empty_list(), size)
+            self.resting(Self::empty_list(size), size)
         } else if self.style == NotesStyle::FocusTop && pending.is_empty() {
             self.resting(Self::finished_hint(), size)
         } else {
@@ -177,7 +205,7 @@ impl TodoMode {
             gap: 4.0,
             padding: ROOT_PADDING,
             children: vec![
-                self.header(title_note, progress),
+                self.header(TITLE, title_note, progress),
                 UiNode::VStack {
                     gap: 2.0,
                     padding: HEADER_LIFT,
@@ -258,11 +286,11 @@ impl TodoMode {
         })
     }
 
-    fn done_count(&self) -> usize {
+    pub(super) fn done_count(&self) -> usize {
         self.items.len() - self.open_count()
     }
 
-    fn done_ratio(&self) -> f32 {
+    pub(super) fn done_ratio(&self) -> f32 {
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         ratio(count(self.done_count()), count(self.items.len()))
     }
@@ -275,25 +303,30 @@ impl TodoMode {
         }
     }
 
-    /// 進度條，右側為「已完成 / 全部」；沒有指定寬度時填滿整列。
-    fn progress_row(&self, width: Option<f32>) -> UiNode {
+    /// 標題列的完成進度：進度條與「已完成／全部」；「焦點」以圓環表示，不在標題列。
+    pub(super) fn header_progress(&self, size: WidgetSize) -> Option<UiNode> {
+        if self.items.is_empty() || self.style == NotesStyle::FocusTop {
+            return None;
+        }
+        let count = value(
+            format!("{}/{}", self.done_count(), self.items.len()),
+            FONT_SECONDARY_MIN_DIP,
+            500,
+            SemanticColor::Secondary,
+        );
+        let [medium, large] = HEADER_BARS;
+        let width = match size {
+            WidgetSize::Tall2x4 => return Some(count),
+            WidgetSize::XLarge6x4 => large,
+            _ => medium,
+        };
         let bar = UiNode::ProgressBar {
             label: String::new(),
             ratio: self.done_ratio(),
             value_text: String::new(),
             color: self.done_color(),
         };
-        let count = value(
-            format!("{} / {}", self.done_count(), self.items.len()),
-            FONT_SECONDARY_MIN_DIP,
-            600,
-            SemanticColor::Primary,
-        );
-        let bar = match width {
-            Some(width) => bar.with_width(width),
-            None => bar.with_flex_share(1.0),
-        };
-        row(10.0, vec![bar, count])
+        Some(row(8.0, vec![bar.with_width(width), count]))
     }
 
     /// 項目是否來自兩個以上的雲端帳號；只有一個時標題列已經寫出是哪一個，每一列不再重複。
@@ -317,28 +350,16 @@ impl TodoMode {
     ) -> UiNode {
         let (weight, color) = if item.done {
             (400, SemanticColor::Secondary)
-        } else if matches!(shape, RowShape::Roomy) {
+        } else if shape.size > COMPACT_TEXT_SIZE {
             (500, SemanticColor::Primary)
         } else {
             // 緊密的清單用一般字重，整片才不會太重
             (400, SemanticColor::Primary)
         };
-        let (size, height, lines) = match shape {
-            RowShape::Dense => (
-                COMPACT_TEXT_SIZE,
-                DENSE_ROW,
-                vec![shown_text(&item.text).into()],
-            ),
-            RowShape::Roomy => (
-                ROOMY_TEXT_SIZE,
-                ROOMY_ROW,
-                vec![shown_text(&item.text).into()],
-            ),
-            RowShape::Wrap(width, height) => (
-                COMPACT_TEXT_SIZE,
-                height,
-                wrap_two(&item.text, COMPACT_TEXT_SIZE, width),
-            ),
+        let RowShape { size, height, wrap } = shape;
+        let lines = match wrap {
+            Some(width) => wrap_two(&item.text, size, width),
+            None => vec![shown_text(&item.text).into()],
         };
         let lines = lines
             .into_iter()
@@ -367,8 +388,19 @@ impl TodoMode {
         )
     }
 
-    /// 把幾區清單排進一欄；放得下全部項目時，用剩餘的高度把過長的標題排成兩行。
-    fn blocks(&self, blocks: Vec<Block<'_>>, width: f32, height: f32, source: bool) -> UiNode {
+    /// 一項的 `(是否寫出帳號, 只扣掉到期日的文字寬, 扣掉所有標示的文字寬)`。
+    fn text_widths(&self, item: &super::TodoItem, width: f32, source: bool) -> (bool, f32, f32) {
+        let short = width < NARROW_LIST;
+        let today = self.clock.today();
+        let tag = source && item.cloud.is_some();
+        let text = width - TEXT_INDENT - if tag { 62.0 } else { 0.0 };
+        // 列高只看到期日：儲存狀態出現或消失時，其他列不會移動
+        let due = due_label(item, today, short).map_or(0.0, |(text, _)| due_width(&text));
+        (tag, text - due, text - item.tags_width(today, short))
+    }
+
+    /// 這一欄放得下的最寬鬆的排法。
+    fn list_style(&self, blocks: &[Block<'_>], width: f32, height: f32, source: bool) -> ListStyle {
         #[allow(clippy::cast_precision_loss)]
         let breaks = blocks.len().saturating_sub(1) as f32 * BREAK;
         #[allow(clippy::cast_precision_loss)]
@@ -376,32 +408,55 @@ impl TodoMode {
         let used: f32 = blocks.iter().map(|b| rows_height(b.shown())).sum();
         let spare = height - used - breaks - headings;
         let complete = blocks.iter().all(|b| b.shown() == b.entries.len());
-        let short = width < NARROW_LIST;
-        let today = self.clock.today();
-        let layout = |entry: &Entry<'_>| {
-            let tag = source && entry.1.cloud.is_some();
-            let text = width - TEXT_INDENT - if tag { 62.0 } else { 0.0 };
-            // 列高只看到期日：儲存狀態出現或消失時，其他列不會移動
-            let due = due_label(entry.1, today, short).map_or(0.0, |(text, _)| due_width(&text));
-            (tag, text - due, text - entry.1.tags_width(today, short))
-        };
         let fits = |entry: &Entry<'_>, size: f32| {
-            wrap_point(&entry.1.text, size, layout(entry).1).is_none()
+            wrap_point(
+                &entry.1.text,
+                size,
+                self.text_widths(entry.1, width, source).1,
+            )
+            .is_none()
         };
         let entries = || blocks.iter().flat_map(|b| &b.entries);
-        // 只在全部放得下時才量：一百項長標題逐項量測會用掉大半的沙盒額度
-        let long = || {
-            entries()
-                .filter(|entry| !fits(entry, COMPACT_TEXT_SIZE))
-                .count()
-        };
         let count = entries().count();
         #[allow(clippy::cast_precision_loss)]
         let needs = |rows: usize, extra: f32| rows as f32 * extra <= spare;
-        // 項目不多時每列一樣寬鬆，寫不下大字的標題改為兩行小字；
-        // 項目多時緊密排列，放不下的標題全部都能排成兩行時才換行
-        let roomy = complete && needs(count, ROOMY_ROW - DENSE_ROW);
-        let wrap = complete && needs(long(), DENSE_ROW_WRAPPED - DENSE_ROW);
+        // 只在全部放得下時才量：一百項長標題逐項量測會用掉大半的沙盒額度
+        let long = |size| entries().filter(|entry| !fits(entry, size)).count();
+        // 高度夠時列高固定 30，項目少時用大字，寫不下的標題排成兩行；
+        // 不夠時緊密排列，放不下的標題全部都能排成兩行時才換行
+        #[allow(clippy::cast_precision_loss)]
+        let base = count as f32 * (ROOMY_ROW - DENSE_ROW);
+        #[allow(clippy::cast_precision_loss)]
+        let roomy = |size, wrapped: f32| {
+            let extra = |rows: usize| rows as f32 * (wrapped - ROOMY_ROW);
+            complete && base <= spare && base + extra(long(size)) <= spare
+        };
+        let (size, height, wrap) = if count <= LARGE_TEXT_ITEMS
+            && roomy(ROOMY_TEXT_SIZE, ROOMY_ROW_WRAPPED)
+        {
+            (ROOMY_TEXT_SIZE, ROOMY_ROW, true)
+        } else if roomy(COMPACT_TEXT_SIZE, DENSE_ROW_WRAPPED) {
+            (COMPACT_TEXT_SIZE, ROOMY_ROW, true)
+        } else {
+            let wrap = complete && needs(long(COMPACT_TEXT_SIZE), DENSE_ROW_WRAPPED - DENSE_ROW);
+            (COMPACT_TEXT_SIZE, DENSE_ROW, wrap)
+        };
+        ListStyle { size, height, wrap }
+    }
+
+    /// 把幾區清單依高度選出的排法排進一欄。
+    fn blocks(&self, blocks: Vec<Block<'_>>, width: f32, height: f32, source: bool) -> UiNode {
+        let style = self.list_style(&blocks, width, height, source);
+        self.styled_blocks(blocks, width, style, source)
+    }
+
+    fn styled_blocks(
+        &self,
+        blocks: Vec<Block<'_>>,
+        width: f32,
+        style: ListStyle,
+        source: bool,
+    ) -> UiNode {
         let mut children = Vec::new();
         for (index, block) in blocks.into_iter().enumerate() {
             if index > 0 {
@@ -411,18 +466,13 @@ impl TodoMode {
             let more = (hidden > 0).then(|| format!("還有 {hidden} 項"));
             children.push(heading(block.name.clone(), more.or(block.note.clone())));
             let rows = block.entries.iter().take(block.shown()).map(|entry| {
-                let (tag, _, text_width) = layout(entry);
-                let large = wrap_point(&entry.1.text, ROOMY_TEXT_SIZE, text_width).is_none();
-                let shape = if roomy && large {
-                    RowShape::Roomy
-                } else if roomy {
-                    RowShape::Wrap(text_width, ROOMY_ROW)
-                } else if wrap && !fits(entry, COMPACT_TEXT_SIZE) {
-                    RowShape::Wrap(text_width, DENSE_ROW)
-                } else {
-                    RowShape::Dense
+                let (tag, _, text_width) = self.text_widths(entry.1, width, source);
+                let shape = RowShape {
+                    size: style.size,
+                    height: style.height,
+                    wrap: style.wrap.then_some(text_width),
                 };
-                self.dense_row(*entry, shape, tag, short)
+                self.dense_row(*entry, shape, tag, width < NARROW_LIST)
             });
             children.push(column(0.0, rows.collect()));
         }
@@ -444,7 +494,7 @@ impl TodoMode {
         let mut blocks = Vec::new();
         if !pending.is_empty() {
             blocks.push(Block {
-                name: format!("待完成 {}", pending.len()),
+                name: format!("待辦 {}", pending.len()),
                 note: None,
                 entries: pending.to_vec(),
                 rows: rows - done_rows.min(rows),
@@ -471,7 +521,7 @@ impl TodoMode {
         Some(format!("今天 {} 項", week.today))
     }
 
-    /// 清單的一欄版面：完成進度（6×4 寫在標題列），其下為未完成與已完成，放得下時附最近 7 天。
+    /// 清單的一欄版面：未完成與已完成，放得下時附最近 7 天。
     fn list_column(
         &self,
         size: WidgetSize,
@@ -485,11 +535,6 @@ impl TodoMode {
             _ => 304.0,
         };
         let narrow = size == WidgetSize::Tall2x4;
-        let mut children = Vec::new();
-        if size != WidgetSize::XLarge6x4 {
-            children.extend([self.progress_row(None), space(4.0)]);
-            height -= BAR + 6.0;
-        }
         let chart = chart_height(CHART) + BREAK;
         let week = self
             .week()
@@ -498,17 +543,13 @@ impl TodoMode {
             height -= chart;
         }
         let note = self.today_note(week.is_some());
-        children.push(self.blocks(
+        let list = self.blocks(
             Self::open_and_done(pending, done, height, note),
             width,
             height,
             !narrow && self.mixed_sources(),
-        ));
-        if let Some(week) = week {
-            children.extend([UiNode::Spacer, UiNode::divider(), space(6.0)]);
-            children.push(week.titled_chart(narrow));
-        }
-        column(0.0, children).with_flex_share(1.0)
+        );
+        above_chart(list, week.map(|week| week.titled_chart(narrow)))
     }
 
     /// 全部列出（每項一行）需要的高度。
@@ -517,31 +558,68 @@ impl TodoMode {
         rows_height(pending.len() + done.len()) + HEADING + if both { HEADING + BREAK } else { 0.0 }
     }
 
-    /// 清單 6×4：一欄放得下時用整張卡片的寬度；放不下時左為未完成，右為已完成與最近 7 天。
+    /// 清單 6×4：左為未完成，右為已完成、各來源的數量與最近 7 天；右邊沒有內容時用整張卡片的寬度。
     fn list_wide(&self, pending: &[Entry<'_>], done: &[Entry<'_>], height: f32) -> UiNode {
-        if pending.is_empty() || done.is_empty() || Self::natural_height(pending, done) <= height {
+        let week = self.week();
+        let sources = self.sources();
+        if pending.is_empty() || (done.is_empty() && week.is_none() && sources.is_none()) {
             return self.list_column(WidgetSize::XLarge6x4, pending, done, height);
         }
-        let open = Block {
-            name: format!("待完成 {}", pending.len()),
+        let open = vec![Block {
+            name: format!("待辦 {}", pending.len()),
             note: None,
             entries: pending.to_vec(),
             rows: rows_in(height - HEADING),
+        }];
+        let mut left = height;
+        if week.is_some() {
+            left -= chart_height(CHART) + BREAK;
+        }
+        if let Some((_, tall)) = &sources {
+            left -= tall + BREAK;
+        }
+        let tagged = self.mixed_sources();
+        // 待辦的標題兩行內寫得完：變窄後不能看不到全文
+        let whole = |size: f32| {
+            pending.iter().all(|entry| {
+                let width = self.text_widths(entry.1, WIDE_HALF, tagged).2;
+                let lines = wrap_two(&entry.1.text, size, width);
+                lines
+                    .last()
+                    .is_none_or(|last| wrap_point(last, size, width).is_none())
+            })
         };
-        let week = self.week();
-        let chart = week.as_ref().map_or(0.0, |_| chart_height(CHART) + BREAK);
-        let done = Self::done_block(done, rows_in(height - HEADING - chart), None);
-        let mut right = vec![self.blocks(vec![done], WIDE_RIGHT, 0.0, false)];
-        right.extend(week.map(|week| week.titled_chart(true)));
+        let halves =
+            pending.len() <= FEW_OPEN && done.len() > pending.len() && whole(COMPACT_TEXT_SIZE);
+        let (open_width, side_width) = if halves {
+            (WIDE_HALF, WIDE_HALF)
+        } else {
+            (WIDE_LEFT, WIDE_RIGHT)
+        };
+        let mut open_style = self.list_style(&open, open_width, height, tagged);
+        if halves && !whole(ROOMY_TEXT_SIZE) {
+            open_style.size = COMPACT_TEXT_SIZE;
+        }
+        let mut right = Vec::new();
+        if !done.is_empty() {
+            let done = vec![Self::done_block(done, rows_in(left - HEADING), None)];
+            let mut own = self.list_style(&done, side_width, left, false);
+            // 各半時夠寬，已完成的一項一行，不讓做完的事比待辦高
+            own.wrap &= !halves;
+            open_style = open_style.beside(own);
+            right.push(self.styled_blocks(done, side_width, own.beside(open_style), false));
+        }
+        right.extend(sources.map(|(node, _)| node));
         side_by_side(
-            self.blocks(vec![open], WIDE_LEFT, height, self.mixed_sources())
-                .with_width(WIDE_LEFT),
-            stack(right).with_width(WIDE_RIGHT),
+            self.styled_blocks(open, open_width, open_style, tagged)
+                .with_width(open_width),
+            above_chart(stack(right), week.map(|week| week.titled_chart(true)))
+                .with_width(side_width),
         )
     }
 
-    /// 連結雲端帳號時，各來源還有幾項未完成。
-    fn sources(&self) -> Option<UiNode> {
+    /// 連結雲端帳號時，各來源還有幾項未完成，連同這一塊的高度。
+    fn sources(&self) -> Option<(UiNode, f32)> {
         let links = [
             (self.accounts.google, TodoSource::Google),
             (self.accounts.microsoft, TodoSource::Microsoft),
@@ -566,13 +644,14 @@ impl TodoMode {
                 .into_iter()
                 .map(|src| (src.label(), open(Some(src)))),
         );
-        Some(column(
-            3.0,
-            vec![heading("待完成來源", None), facts(3.0, rows)],
+        let height = HEADING + f32::from(u8::try_from(rows.len()).unwrap_or(4)) * SOURCE_ROW;
+        Some((
+            column(3.0, vec![heading("待辦來源", None), facts(3.0, rows)]),
+            height,
         ))
     }
 
-    /// 雙欄 4×4、6×4：上為進度（6×4 寫在標題列），左欄未完成、右欄接續與已完成。
+    /// 雙欄 4×4、6×4：左欄未完成、右欄接續與已完成。
     fn board(
         &self,
         size: WidgetSize,
@@ -582,7 +661,7 @@ impl TodoMode {
     ) -> UiNode {
         let wide = size == WidgetSize::XLarge6x4;
         let width = if wide { 223.0 } else { 135.0 };
-        let mut list_height = if wide { height } else { height - BAR - BREAK };
+        let mut list_height = height;
         let cap = rows_in(list_height - HEADING);
         // 未完成的平均分到兩欄，右欄放不下的移到左欄；只有幾項而且有已完成的項目時，左右各放一種
         let split = if done.is_empty() || pending.len() > BOARD_SPLIT {
@@ -607,7 +686,7 @@ impl TodoMode {
         } else {
             let (first, rest) = pending.split_at(split);
             let left = Block {
-                name: format!("待完成 {}", pending.len()),
+                name: format!("待辦 {}", pending.len()),
                 note: None,
                 entries: first.to_vec(),
                 rows: cap,
@@ -643,55 +722,46 @@ impl TodoMode {
             block.note = self.today_note(week.is_some());
         }
         let tagged = wide && self.mixed_sources();
+        let styles = [&left, &right].map(|side| self.list_style(side, width, list_height, tagged));
         let lists = row(
             16.0,
             vec![
-                self.blocks(left, width, list_height, tagged)
+                self.styled_blocks(left, width, styles[0].beside(styles[1]), tagged)
                     .with_flex_share(1.0),
                 UiNode::v_divider(),
-                self.blocks(right, width, list_height, tagged)
+                self.styled_blocks(right, width, styles[1].beside(styles[0]), tagged)
                     .with_flex_share(1.0),
             ],
         );
-        let mut children = Vec::new();
-        if !wide {
-            children.extend([self.progress_row(None), space(6.0)]);
-            children.extend([UiNode::divider(), space(6.0)]);
-        }
-        children.push(lists.with_flex_share(1.0));
-        if let Some(week) = week {
-            children.extend([space(6.0), UiNode::divider(), space(6.0)]);
-            children.push(week.titled_chart(false));
-        }
-        column(0.0, children).with_flex_share(1.0)
+        above_chart(
+            lists.with_flex_share(1.0),
+            week.map(|week| week.titled_chart(false)),
+        )
     }
 
-    /// 進度圓環，中央為待完成的數量。
-    fn focus_ring(&self) -> UiNode {
-        UiNode::RingGauge {
-            label: String::new(),
-            ratio: self.done_ratio(),
-            value_text: self.open_count().to_string(),
-            color: SemanticColor::Accent,
+    /// 圓環（直徑 `diameter`）與右側的說明：弧和中央的數字都是已完成，下面是還沒完成的數量。
+    fn focus_summary(&self, diameter: f32, gap: f32, today: bool) -> UiNode {
+        let note =
+            |text: String| label(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary);
+        let today = self.week().filter(|_| today).map(|week| week.today);
+        // 上下的留白固定，和圓環一樣高時垂直置中
+        let mut lines = vec![
+            space(if today.is_some() { 4.0 } else { 13.0 }),
+            label("已完成", COMPACT_TEXT_SIZE, 600, SemanticColor::Primary),
+            space(3.0),
+            note(format!("{} 項待辦", self.open_count())),
+        ];
+        if let Some(count) = today {
+            lines.push(space(2.0));
+            lines.push(note(format!("今天完成 {count} 項")));
         }
-        .with_value_font_size(24.0)
-        .with_stroke_width(7.0)
-    }
-
-    /// 「焦點」的明細：圓環已寫出待完成的數量；`all` 時連同最近 7 天。
-    fn focus_facts(&self, all: bool) -> Vec<(&'static str, String)> {
-        let mut rows = vec![(
-            "已完成",
-            format!("{} / {}", self.done_count(), self.items.len()),
-        )];
-        if let Some(week) = self.week() {
-            rows.push(("今天完成", format!("{} 項", week.today)));
-            if all {
-                rows.push(("近 7 天", format!("{} 項", week.total)));
-                rows.push(("連續", format!("{} 天", week.streak)));
-            }
-        }
-        rows
+        row(
+            gap,
+            vec![
+                self.progress_ring(diameter, 7.0, 20.0),
+                column(0.0, lines).with_flex_share(1.0),
+            ],
+        )
     }
 
     /// 下一項：較大的字，至多兩行，寫出來自哪個帳號。
@@ -740,16 +810,16 @@ impl TodoMode {
             }
     }
 
-    /// 「下一項」與其後的清單，放得下時附最近 7 天。
+    /// 「下一項」與其後的清單，以及放得下時最近 7 天的直條圖。
     fn focus_list(
         &self,
         size: WidgetSize,
         pending: &[Entry<'_>],
         width: f32,
         height: f32,
-    ) -> Vec<UiNode> {
+    ) -> (Vec<UiNode>, Option<UiNode>) {
         let Some((first, rest)) = pending.split_first() else {
-            return vec![Self::finished_hint()];
+            return (vec![Self::finished_hint()], None);
         };
         let mut left = height - Self::next_height(*first, width);
         let mut parts = vec![self.next_item(*first, width)];
@@ -760,7 +830,10 @@ impl TodoMode {
         } else {
             BREAK + HEADING + rows_height(rest.len())
         };
-        let week = self.week().filter(|_| needed + week_height <= left);
+        // 6×4 的直條圖在左欄的圓環下面
+        let week = self
+            .week()
+            .filter(|_| size != WidgetSize::XLarge6x4 && needed + week_height <= left);
         if week.is_some() {
             left -= week_height;
         }
@@ -769,79 +842,44 @@ impl TodoMode {
             let tagged = !narrow && self.mixed_sources();
             parts.push(self.blocks(vec![block], width, budget, tagged));
         }
-        parts.extend(week.map(|week| match size {
-            WidgetSize::Tall2x4 => week.titled_chart(true),
-            // 今天的數量已在圓環旁
-            WidgetSize::Large4x4 => {
+        let chart = week.map(|week| {
+            if narrow {
+                week.titled_chart(true)
+            } else {
+                // 今天的數量已在圓環旁
                 week.chart(CHART, "最近 7 天完成", Some(format!("{} 項", week.total)))
             }
-            _ => week.chart(CHART, "最近 7 天完成", None),
-        }));
-        parts
+        });
+        (parts, chart)
     }
 
-    /// 焦點 2×4、4×4：圓環與明細，其下為下一項與接下來的項目。
+    /// 焦點 2×4、4×4：圓環與說明，其下為下一項與接下來的項目。
     fn focus_column(&self, size: WidgetSize, pending: &[Entry<'_>], height: f32) -> UiNode {
-        let ring = column(0.0, vec![self.focus_ring()]);
-        let (width, top) = if size == WidgetSize::Tall2x4 {
-            let text = column(
-                0.0,
-                vec![
-                    UiNode::Spacer,
-                    label("待完成", 12.0, 500, SemanticColor::Secondary),
-                    value(
-                        format!("{} / {}", self.done_count(), self.items.len()),
-                        ROOMY_TEXT_SIZE,
-                        600,
-                        SemanticColor::Primary,
-                    ),
-                    label("已完成", 12.0, 500, SemanticColor::Secondary),
-                    UiNode::Spacer,
-                ],
-            );
-            let text = text.with_flex_share(1.0);
-            (128.0, row(10.0, vec![ring.with_width(64.0), text]))
-        } else {
-            let mut lines = vec![label(
-                "待完成",
-                ROOMY_TEXT_SIZE,
-                600,
-                SemanticColor::Primary,
-            )];
-            lines.push(facts(2.0, self.focus_facts(false)));
-            let text = column(4.0, lines).with_flex_share(1.0);
-            (304.0, row(18.0, vec![ring.with_width(64.0), text]))
-        };
-        let mut parts = vec![top];
-        parts.extend(self.focus_list(size, pending, width, height - 64.0 - BREAK));
-        stack(parts).with_flex_share(1.0)
+        let narrow = size == WidgetSize::Tall2x4;
+        let (width, gap) = if narrow { (128.0, 10.0) } else { (304.0, 14.0) };
+        let mut parts = vec![self.focus_summary(RING, gap, !narrow)];
+        let (list, chart) = self.focus_list(size, pending, width, height - RING - BREAK);
+        parts.extend(list);
+        above_chart(stack(parts), chart)
     }
 
-    /// 焦點 6×4：左為圓環與明細，右為下一項、接下來的項目與最近 7 天。
+    /// 焦點 6×4：左為圓環、最近 7 天與各來源的數量，右為下一項與接下來的項目。
     fn focus_wide(&self, pending: &[Entry<'_>], height: f32) -> UiNode {
-        let mut side = vec![
-            row(
-                10.0,
-                vec![
-                    column(0.0, vec![self.focus_ring()]).with_width(76.0),
-                    column(
-                        0.0,
-                        vec![
-                            space(30.0),
-                            label("待完成", COMPACT_TEXT_SIZE, 600, SemanticColor::Primary),
-                            space(30.0),
-                        ],
-                    )
-                    .with_flex_share(1.0),
-                ],
-            ),
-            facts(6.0, self.focus_facts(true)),
-        ];
-        side.extend(self.sources());
-        let side = stack(side);
+        let sources = self.sources();
+        // 三個帳號都連結時高度剛好，直條矮一些
+        let bars = if sources.is_some() { 20.0 } else { CHART };
+        let mut side = vec![self.focus_summary(RING, 12.0, false)];
+        side.extend(self.week().map(|week| {
+            let note = format!("7 天 {} 項", week.total);
+            week.chart(bars, &format!("今天 {} 項", week.today), Some(note))
+        }));
+        side.extend(sources.map(|(node, _)| node));
         let width = 480.0 - FOCUS_SIDE - 33.0;
-        let main = stack(self.focus_list(WidgetSize::XLarge6x4, pending, width, height));
-        side_by_side(side.with_width(FOCUS_SIDE), main.with_width(width))
+        let (list, _) = self.focus_list(WidgetSize::XLarge6x4, pending, width, height);
+        side_by_side(
+            stack(side).with_width(FOCUS_SIDE),
+            stack(list).with_width(width),
+        )
     }
 }
 
@@ -853,6 +891,15 @@ fn more_block<'a>(name: &str, entries: &[Entry<'a>], rows: usize) -> Option<Bloc
         entries: entries.to_vec(),
         rows,
     })
+}
+
+/// 內容在上，最近 7 天的直條圖固定在最下面。
+fn above_chart(top: UiNode, chart: Option<UiNode>) -> UiNode {
+    let mut children = vec![top];
+    if let Some(chart) = chart {
+        children.extend([UiNode::Spacer, UiNode::divider(), space(6.0), chart]);
+    }
+    column(0.0, children).with_flex_share(1.0)
 }
 
 /// 6×4 左右兩欄，中間以細線區隔。

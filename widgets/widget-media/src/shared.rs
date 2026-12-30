@@ -85,30 +85,26 @@ impl MixerDevice {
         self.kind_icon()
     }
 
-    /// 音量文字：百分比，或「靜音」。
+    /// 音量文字；靜音時仍是原本的音量，看得出解除之後會多大聲。
     #[must_use]
     pub fn value_text(&self) -> String {
-        volume_text(self.volume_pct, self.muted)
+        format!("{}%", self.volume_pct)
     }
 
-    /// 音量條比例；靜音時為 0。
+    /// 音量條比例；靜音時同樣留在原位，只換顏色。
     #[must_use]
     pub fn ratio(&self) -> f32 {
-        if self.muted {
-            0.0
-        } else {
-            f32::from(self.volume_pct) / 100.0
-        }
+        f32::from(self.volume_pct) / 100.0
     }
 }
 
-/// 音量文字：百分比，或「靜音」。
+/// 音量數字的顏色：靜音時淡一階。
 #[must_use]
-pub fn volume_text(volume_pct: u8, muted: bool) -> String {
+pub const fn volume_color(muted: bool) -> SemanticColor {
     if muted {
-        "靜音".to_string()
+        SemanticColor::Secondary
     } else {
-        format!("{volume_pct}%")
+        SemanticColor::Primary
     }
 }
 
@@ -390,7 +386,7 @@ pub fn icon_button(action_id: impl Into<String>, icon: &str) -> UiNode {
     }
 }
 
-/// 主音量滑桿（`volume_set`）：在整條滑桿上拖曳或點擊即設定音量，靜音時歸零並換成警示色。
+/// 主音量滑桿（`volume_set`）：在整條滑桿上拖曳或點擊即設定音量；靜音時停在原位並變灰。
 #[must_use]
 pub fn volume_slider(volume_pct: Option<u8>, muted: bool) -> UiNode {
     // 沒有音量可調：只有空的軌道，不把滑桿停在 0
@@ -405,13 +401,12 @@ pub fn volume_slider(volume_pct: Option<u8>, muted: bool) -> UiNode {
             }],
         );
     };
-    let ratio = f32::from(volume_pct) / 100.0;
     UiNode::Slider {
         action_id: "volume_set".to_string(),
         label: "音量".to_string(),
-        ratio: if muted { 0.0 } else { ratio },
+        ratio: f32::from(volume_pct) / 100.0,
         color: if muted {
-            SemanticColor::Warning
+            SemanticColor::Tertiary
         } else {
             SemanticColor::Accent
         },
@@ -542,14 +537,36 @@ pub fn wrap_title(
         let room = width_dip * 0.96;
         lines.iter().all(|line| title_width(line, size) <= room)
     };
-    (1..=max_lines)
+    let found = (1..=max_lines)
         .flat_map(|count| sizes.iter().map(move |&size| (count, size)))
         .map(|(count, size)| (size, wrap_lines(text, width_dip, size, count)))
-        .find(|(size, lines)| fits(lines, *size))
-        .unwrap_or_else(|| {
-            let size = sizes.last().copied().unwrap_or(FONT_BODY_MIN_DIP);
-            (size, wrap_lines(text, width_dip, size, max_lines))
-        })
+        .find(|(size, lines)| fits(lines, *size));
+    if let Some((size, lines)) = found {
+        return (size, even_lines(text, width_dip, size, lines));
+    }
+    let size = sizes.last().copied().unwrap_or(FONT_BODY_MIN_DIP);
+    (size, wrap_lines(text, width_dip, size, max_lines))
+}
+
+/// 最後一行太短（例如只剩一個字）時收窄前幾行，讓各行長度接近；行數不變。
+fn even_lines(text: &str, width_dip: f32, size: f32, lines: Vec<String>) -> Vec<String> {
+    let short = |lines: &[String]| match lines {
+        [first, .., last] => title_width(last, size) < title_width(first, size) * 0.5,
+        _ => false,
+    };
+    let (mut best, mut room) = (lines, width_dip);
+    while short(&best) {
+        room -= size * 0.5;
+        let next = wrap_lines(text, room, size, best.len());
+        let whole = next
+            .iter()
+            .all(|line| title_width(line, size) <= width_dip * 0.96);
+        if room <= size || next.len() != best.len() || !whole {
+            break;
+        }
+        best = next;
+    }
+    best
 }
 
 /// 從 `sizes`（由大到小）挑出能讓 `text` 放進 `width_dip` 的最大字級；都放不下時用最小的，

@@ -52,17 +52,18 @@ pub struct History {
 }
 
 impl History {
-    /// 每秒一格：依尺寸顯示最近 20–45 秒。
-    pub const fn seconds() -> Self {
+    /// 每 2 秒一格：依尺寸顯示最近 40–90 秒，剛才的尖峰不會一下子就滑出畫面。
+    pub const fn recent() -> Self {
+        Self::with_step(2_000)
+    }
+
+    /// 每秒一格，測試用的時間比較好算。
+    #[cfg(test)]
+    const fn seconds() -> Self {
         Self::with_step(1_000)
     }
 
-    /// 每 10 秒一格：給變化較慢的指標，`4×2` 為 5 分鐘。格長從頭到尾不變，曲線才能一直等速往左移。
-    pub const fn minutes() -> Self {
-        Self::with_step(10_000)
-    }
-
-    /// 每 40 秒一格、最長 30 分鐘：給大尺寸看長時間的變化。
+    /// 每 40 秒一格、最長 30 分鐘：給變化慢的指標。格長從頭到尾不變，曲線才能一直等速往左移。
     pub const fn half_hour() -> Self {
         Self::with_step(40_000)
     }
@@ -332,22 +333,22 @@ mod tests {
     /// 前面補的 0 只是畫面上的留白：不是讀數，不影響峰值與涵蓋時間，也不會自己要求重畫。
     #[test]
     fn padding_is_not_a_reading() {
-        let mut history = History::minutes();
+        let mut history = History::half_hour();
         history.begin_frame(WidgetSize::Medium4x2);
         assert!(history.points().is_empty(), "沒有讀數時不畫線");
         for second in 0..25_u64 {
-            history.record(START + second * 1_000, 40.0);
+            history.record(START + second * 4_000, 40.0);
         }
         let points = history.points();
         assert_eq!(points.len(), 30);
         let blank = points.iter().filter(|p| p.is_sign_negative()).count();
         assert!((26..=28).contains(&blank), "{blank}");
         assert!((history.peak() - 40.0).abs() < f32::EPSILON);
-        assert_eq!(history.span(), "過去 25 秒");
+        assert_eq!(history.span(), "過去 97 秒");
         for second in 25..400_u64 {
-            history.record(START + second * 1_000, 40.0);
+            history.record(START + second * 4_000, 40.0);
         }
-        assert_eq!(history.span(), "過去 5 分鐘");
+        assert_eq!(history.span(), "過去 20 分鐘");
     }
 
     /// 峰值與涵蓋時間只計畫面上看得到的那一段。

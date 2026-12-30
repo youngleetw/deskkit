@@ -51,6 +51,14 @@ fn trash(armed: bool, right: f32) -> Cell {
     key_at(right - 28.0, 0.0, 28.0, key("delete", "", icon, 28.0))
 }
 
+/// 最下面一列：左邊改標籤，右下角刪除。
+fn label_and_trash(armed: bool, right: f32) -> Vec<Cell> {
+    vec![
+        key_at(0.0, 0.0, 64.0, key("relabel", "標籤…", "", 28.0)),
+        trash(armed, right),
+    ]
+}
+
 /// 右上角的完成鍵；`right` 為內容的右緣。
 fn done(right: f32) -> Cell {
     let check = key("done", "", "checkmark:primary", 28.0);
@@ -146,13 +154,7 @@ fn medium(alarm: &Alarm, armed: bool) -> Vec<UiNode> {
         ),
         band(32.0, day_keys(alarm, 0.0, 0.0, 36.0, 0, 4)),
         band(36.0, day_keys(alarm, 0.0, 0.0, 36.0, 4, 3)),
-        band(
-            28.0,
-            vec![
-                key_at(0.0, 0.0, 64.0, key("relabel", "標籤…", "", 28.0)),
-                trash(armed, 156.0),
-            ],
-        ),
+        band(28.0, label_and_trash(armed, 156.0)),
     ];
     vec![band(
         128.0,
@@ -169,23 +171,16 @@ fn tall(alarm: &Alarm, armed: bool) -> Vec<UiNode> {
             32.0,
             vec![cell(0.0, 5.0, 96.0, heading(armed)), done(128.0)],
         ),
-        band(36.0, hour(alarm)),
-        band(42.0, minute(alarm)),
+        band(48.0, hour(alarm)),
+        band(56.0, minute(alarm)),
         band(
-            22.0,
+            24.0,
             vec![cell(0.0, 0.0, 128.0, text("重複", 12.0, 600, Secondary))],
         ),
-        band(32.0, day_keys(alarm, 0.0, 0.0, 40.0, 0, 3)),
-        band(32.0, day_keys(alarm, 0.0, 0.0, 40.0, 3, 3)),
-        band(36.0, day_keys(alarm, 0.0, 0.0, 40.0, 6, 1)),
-        band(
-            44.0,
-            vec![
-                cell(0.0, 6.0, 70.0, label_line(alarm, 12.0)),
-                key_at(76.0, 0.0, 52.0, key("relabel", "標籤…", "", 28.0)),
-            ],
-        ),
-        band(28.0, vec![trash(armed, 128.0)]),
+        band(34.0, day_keys(alarm, 0.0, 0.0, 29.0, 0, 4)),
+        band(40.0, day_keys(alarm, 0.0, 0.0, 29.0, 4, 3)),
+        band(42.0, vec![cell(0.0, 16.0, 128.0, label_line(alarm, 13.0))]),
+        band(28.0, label_and_trash(armed, 128.0)),
     ]
 }
 
@@ -193,9 +188,14 @@ fn large(v: &View<'_>, alarm: &Alarm, armed: bool) -> Vec<UiNode> {
     let clock = v.clock(alarm.hour, alarm.minute);
     let big = if clock.half.is_some() {
         let digits = time_node(clock, 44.0, 500, Primary);
-        cell(84.0, 4.0, 170.0, digits)
+        cell(84.0, 10.0, 170.0, digits)
     } else {
-        cell(0.0, 4.0, 304.0, centered(&clock.digits, 44.0, 500, Primary))
+        cell(
+            0.0,
+            10.0,
+            304.0,
+            centered(&clock.digits, 44.0, 500, Primary),
+        )
     };
     let caption = |t: &str| centered(t, 11.5, 500, Tertiary);
     vec![
@@ -203,9 +203,9 @@ fn large(v: &View<'_>, alarm: &Alarm, armed: bool) -> Vec<UiNode> {
             28.0,
             vec![cell(0.0, 5.0, 200.0, heading(armed)), done(304.0)],
         ),
-        band(72.0, vec![big]),
+        band(84.0, vec![big]),
         band(
-            34.0,
+            38.0,
             vec![
                 key_at(40.0, 0.0, 44.0, key("hour_dec", "", "minus", 32.0)),
                 key_at(92.0, 0.0, 44.0, key("hour_inc", "", "plus", 32.0)),
@@ -214,25 +214,19 @@ fn large(v: &View<'_>, alarm: &Alarm, armed: bool) -> Vec<UiNode> {
             ],
         ),
         band(
-            20.0,
+            36.0,
             vec![
                 cell(40.0, 0.0, 96.0, caption("時")),
                 cell(168.0, 0.0, 96.0, caption("分（每次 5 分）")),
             ],
         ),
         band(
-            22.0,
+            24.0,
             vec![cell(0.0, 0.0, 100.0, text("重複", 12.0, 600, Secondary))],
         ),
         band(40.0, day_keys(alarm, 0.0, 0.0, 40.0, 0, 7)),
-        band(
-            60.0,
-            vec![
-                cell(0.0, 5.0, 230.0, label_line(alarm, 13.0)),
-                key_at(240.0, 0.0, 64.0, key("relabel", "標籤…", "", 28.0)),
-            ],
-        ),
-        band(28.0, vec![trash(armed, 304.0)]),
+        band(26.0, vec![cell(0.0, 2.0, 304.0, label_line(alarm, 13.0))]),
+        band(28.0, label_and_trash(armed, 304.0)),
     ]
 }
 

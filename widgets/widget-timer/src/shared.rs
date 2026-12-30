@@ -72,10 +72,14 @@ pub fn length_text(secs: u32) -> String {
     }
 }
 
-/// 剩餘時間的寫法：「剩 12 分」（不足一分鐘算一分鐘）。
+/// 窄欄位裡的長度：單一單位寫字（「25 分鐘」「2 小時」），其餘寫成時間（「03:30」「1:30:00」），不會被截斷。
 #[must_use]
-pub fn left_text(secs: u32) -> String {
-    format!("剩 {} 分", secs.div_ceil(60))
+pub fn short_length(secs: u32) -> String {
+    if secs < 60 || secs % 3600 == 0 || (secs < 3600 && secs % 60 == 0) {
+        length_text(secs)
+    } else {
+        clock_text(secs)
+    }
 }
 
 /// 直欄。
@@ -236,6 +240,9 @@ mod tests {
         assert_eq!(length_text(45), "45 秒");
         assert_eq!(length_text(3_600), "1 小時");
         assert_eq!(length_text(5_400), "1 小時 30 分");
-        assert_eq!(left_text(721), "剩 13 分");
+        assert_eq!(short_length(1_500), "25 分鐘");
+        assert_eq!(short_length(210), "03:30");
+        assert_eq!(short_length(7_200), "2 小時");
+        assert_eq!(short_length(5_400), "1:30:00");
     }
 }

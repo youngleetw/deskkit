@@ -11,9 +11,9 @@ use deskkit_sdk::{
 use super::hourly::CurveLayout;
 use super::large::{FactKind, pair_row};
 use super::{
-    METRIC_ICON_SIZE, MISSING, Metric, RowLayout, WeatherData, WeatherStyle, WeatherWidget, at_end,
-    at_start, card, centered, column, divided_rows, empty_icon, icon_text, missing_text, note_text,
-    percent_text, rain_chip, spread,
+    METRIC_ICON_SIZE, MISSING, Metric, RowLayout, UPDATING_LABEL, WeatherData, WeatherStyle,
+    WeatherWidget, at_end, at_start, card, centered, column, divided_rows, empty_icon, icon_text,
+    missing_text, note_text, rain_chip, spread,
 };
 
 /// 2×4 主氣溫字級與天氣圖示邊長 (DIP)：華氏三位數與圖示仍在 128 DIP 以內。
@@ -53,7 +53,7 @@ fn caption(content: impl Into<String>, color: SemanticColor) -> UiNode {
 impl WeatherWidget {
     /// 天氣圖示；沒有天氣代碼時以灰色溫度計保住版面。
     fn icon_or_blank(data: &WeatherData, side: u8) -> UiNode {
-        Self::hero_icon(data, side).unwrap_or_else(|| empty_icon(side))
+        Self::hero_icon(data, side).unwrap_or_else(|| empty_icon("thermometer", side))
     }
 
     fn slim_temp(&self, data: &WeatherData, size: f32) -> UiNode {
@@ -97,31 +97,37 @@ impl WeatherWidget {
                         .map(|(_, desc, _)| centered(vec![caption(desc, SemanticColor::Secondary)]))
                 }));
                 children.push(UiNode::Spacer);
-                children.push(centered(vec![rain_chip(data.rain_today())]));
+                children.extend(rain_chip(data.rain_today()).map(|chip| centered(vec![chip])));
             }
             WeatherStyle::Minimal => {
                 children.push(icon(44));
                 children.push(UiNode::Spacer);
                 children.push(centered(vec![self.slim_temp(data, 24.0)]));
                 children.extend(status);
-                children.push(centered(vec![rain_chip(data.rain_today())]));
+                children.extend(rain_chip(data.rain_today()).map(|chip| centered(vec![chip])));
             }
             WeatherStyle::Metrics => {
                 children.push(status.unwrap_or_else(|| icon(24)));
                 children.push(centered(vec![self.slim_temp(data, 22.0)]));
                 children.push(UiNode::Spacer);
-                children.push(column(3.0, self.slim_metric_rows(data, false)));
+                children.push(column(3.0, self.slim_metric_rows(data, 3, false)));
             }
         }
         children.push(UiNode::Spacer);
         slim_card(children)
     }
 
-    /// 體感、濕度與降雨機率；`labels` 時圖示後面寫名稱。風速太長，放不下。
-    fn slim_metric_rows(&self, data: &WeatherData, labels: bool) -> Vec<UiNode> {
-        self.metrics(data, true)
+    /// 體感、降雨機率與濕度中的前 `count` 項；`labels` 時圖示後面寫名稱。風速太長，放不下。
+    fn slim_metric_rows(&self, data: &WeatherData, count: usize, labels: bool) -> Vec<UiNode> {
+        let mut metrics = self.metrics(data, data.rain_today().is_some());
+        metrics.retain(|metric| metric.icon != "breeze");
+        // 只放得下兩項時，會不會下雨比濕度重要
+        if metrics.len() > count {
+            metrics.swap_remove(1);
+        }
+        metrics
             .into_iter()
-            .take(3)
+            .take(count)
             .map(|metric| {
                 let mut children = vec![icon_text(metric.icon, metric.color, METRIC_ICON_SIZE)];
                 if labels {
@@ -143,7 +149,7 @@ impl WeatherWidget {
             .collect()
     }
 
-    /// 2×1：左為天氣圖示，中為氣溫與降雨機率，右為今天的高低溫；氣象指標右側改為三列明細。
+    /// 2×1：左為天氣圖示，中為氣溫與降雨機率，右為今天的高低溫；氣象指標右側改為兩列明細。
     pub(super) fn render_short(&self, data: &WeatherData) -> UiNode {
         let status = self.slim_status();
         let stale = self.last_failed && self.refresh.note().is_none();
@@ -155,9 +161,12 @@ impl WeatherWidget {
                     ]),
                     centered(vec![self.slim_temp(data, 20.0)]),
                 ];
+                let mut rows = spread(self.slim_metric_rows(data, 2, true));
+                rows.insert(0, UiNode::Spacer);
+                rows.push(UiNode::Spacer);
                 vec![
                     column(0.0, left).with_width(48.0),
-                    column(0.0, self.slim_metric_rows(data, true)).with_flex_share(1.0),
+                    column(0.0, rows).with_flex_share(1.0),
                 ]
             }
             WeatherStyle::Standard
@@ -167,10 +176,8 @@ impl WeatherWidget {
                 let minimal = self.style == WeatherStyle::Minimal;
                 let mut top = vec![self.slim_temp(data, 24.0)];
                 let mut bottom = if minimal {
-                    caption(
-                        format!("降雨機率 {}", percent_text(data.rain_today())),
-                        SemanticColor::Secondary,
-                    )
+                    data.rain_today()
+                        .map(|pct| caption(format!("降雨機率 {pct}%"), SemanticColor::Secondary))
                 } else {
                     rain_chip(data.rain_today())
                 };
@@ -197,7 +204,7 @@ impl WeatherWidget {
                 if let Some(status) = status {
                     if !stale {
                         // 幾秒就消失的更新狀態暫時換掉降雨機率
-                        bottom = status;
+                        bottom = Some(status);
                     } else if minimal {
                         top.push(status);
                     } else {
@@ -205,10 +212,9 @@ impl WeatherWidget {
                     }
                 }
                 let mut children = vec![Self::icon_or_blank(data, if minimal { 44 } else { 36 })];
-                children.push(
-                    column(0.0, vec![at_start(row(6.0, top)), at_start(bottom)])
-                        .with_flex_share(1.0),
-                );
+                let mut words = vec![at_start(row(6.0, top))];
+                words.extend(bottom.map(at_start));
+                children.push(column(0.0, words).with_flex_share(1.0));
                 if !minimal {
                     children.push(column(2.0, side).with_width(36.0));
                 }
@@ -248,11 +254,12 @@ impl WeatherWidget {
                 return tall_card(title, column(2.0, now), divided_rows(facts));
             }
         }
-        now.push(at_start(Self::rain_note(data)));
+        now.extend(Self::rain_note(data).map(at_start));
         if self.style == WeatherStyle::Minimal {
             let (width, _) = WidgetSize::Tall2x4.content_dimensions();
             let layout = CurveLayout {
                 width,
+                hours: super::hourly::CURVE_HOURS,
                 marks: 4,
                 icons: false,
                 rain_chart: false,
@@ -285,40 +292,40 @@ impl WeatherWidget {
 
     /// 1×2 與 2×1 沒有資料時的卡面：灰色圖示、城市與說明。
     pub(super) fn render_slim_empty(&self, size: WidgetSize) -> UiNode {
-        let text = self.empty_text();
+        let icon = empty_icon(self.empty_symbol(), 32);
         match size {
             WidgetSize::Narrow1x2 => {
-                // 一行最多四個字
-                let (first, second) = match text.char_indices().nth(4) {
-                    Some((at, _)) => text.split_at(at),
-                    None => (text, ""),
+                // 只放得下四個字
+                let text = if self.is_waiting() {
+                    UPDATING_LABEL
+                } else if self.last_failed {
+                    "無法更新"
+                } else {
+                    "沒有資料"
                 };
-                let mut children = vec![
+                slim_card(vec![
                     UiNode::Spacer,
-                    centered(vec![empty_icon(32)]),
+                    centered(vec![icon]),
                     UiNode::Spacer,
                     centered(vec![note_text(
                         self.city_query.clone(),
                         FONT_SECONDARY_MIN_DIP,
                         false,
                     )]),
-                ];
-                for line in [first, second].into_iter().filter(|l| !l.is_empty()) {
-                    children.push(centered(vec![caption(line, SemanticColor::Secondary)]));
-                }
-                children.push(UiNode::Spacer);
-                slim_card(children)
+                    centered(vec![caption(text, SemanticColor::Secondary)]),
+                    UiNode::Spacer,
+                ])
             }
             _ => slim_card(vec![
                 UiNode::Spacer,
                 row(
                     8.0,
                     vec![
-                        empty_icon(32),
+                        icon,
                         column(
                             2.0,
                             vec![
-                                note_text(text, FONT_BODY_MIN_DIP, false),
+                                note_text(self.empty_text(), FONT_BODY_MIN_DIP, false),
                                 note_text(self.city_query.clone(), FONT_SECONDARY_MIN_DIP, false),
                             ],
                         )

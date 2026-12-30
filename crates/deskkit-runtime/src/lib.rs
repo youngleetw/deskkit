@@ -32,10 +32,7 @@ pub use component_host::{
     SandboxedComponentWidget, WasmComponentHost, add_host_clock_step_ms, set_host_next_utc_change,
     set_host_utc_offset_minutes,
 };
-use isolation::{
-    DEFAULT_MAX_HTTP_BYTES_PER_WINDOW, DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW,
-    DEFAULT_MAX_ISOLATED_DIR_BYTES,
-};
+use isolation::DEFAULT_MAX_ISOLATED_DIR_BYTES;
 pub use isolation::{default_widget_data_root, sanitize_widget_dir_name};
 pub use link_policy::{ExternalLink, authorize_external_link};
 pub use notify_sink::{NotifyOrigin, NotifySink};
@@ -80,10 +77,6 @@ pub struct SandboxLimits {
     pub max_kv_bytes: usize,
     /// 單一小工具隔離資料目錄容量上限 (Bytes)，預設 4 MiB
     pub max_isolated_dir_bytes: u64,
-    /// 單一小工具每分鐘最大 HTTP 請求次數，預設 30 次
-    pub max_http_requests_per_min: usize,
-    /// 單一小工具每分鐘最大 HTTP 流量上限 (Bytes)，預設 2 MiB
-    pub max_http_bytes_per_min: u64,
 }
 
 impl Default for SandboxLimits {
@@ -101,8 +94,6 @@ impl Default for SandboxLimits {
             circuit_cooldown_ms: 30_000,
             max_kv_bytes: 64 * 1024,
             max_isolated_dir_bytes: DEFAULT_MAX_ISOLATED_DIR_BYTES,
-            max_http_requests_per_min: DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW,
-            max_http_bytes_per_min: DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
         }
     }
 }
@@ -236,7 +227,7 @@ impl WidgetCircuitBreaker {
 
     /// 判斷本次是否允許執行（`Closed`，或冷卻期滿且尚未放行探測的 `HalfOpen`）。
     #[must_use]
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn allow_execution(&self) -> bool {
         match self.state() {
             CircuitState::Closed => true,
@@ -322,7 +313,7 @@ impl WidgetCircuitBreaker {
     }
 
     /// [`Self::record_success_at`] 的現在時間版本。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn record_success(&mut self) {
         self.record_success_at(Instant::now());
     }
@@ -364,7 +355,7 @@ impl WidgetCircuitBreaker {
     }
 
     /// [`Self::record_fault_at`] 的現在時間版本。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn record_fault(&mut self, reason: impl Into<String>) {
         self.record_fault_at(reason, Instant::now());
     }
@@ -400,7 +391,6 @@ impl WidgetCircuitBreaker {
 
     /// 開路中時距離可以探測還有多久。
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn cooldown_remaining_at(&self, now: Instant) -> Option<Duration> {
         let at = self.opened_at?;
         Some(

@@ -1,4 +1,4 @@
-//! 多裝置總覽：所有尺寸都是電量低者優先；放不下的台數寫在標題列右側。
+//! 全部裝置：所有尺寸都是電量低者優先；放不下的台數寫在標題列右側。
 
 #![forbid(unsafe_code)]
 
@@ -7,115 +7,84 @@ use deskkit_sdk::{
     WidgetSize,
 };
 
-use super::large::{multi_large, multi_xlarge_bars, multi_xlarge_rings};
-use super::single_device::{Style as DeviceStyle, device_card};
+use super::large::{
+    cell_status, multi_large_bars, multi_large_rings, multi_xlarge_bars, multi_xlarge_rings,
+};
+use super::{Style, columns, concentric, focus};
 use crate::shared::{
-    Card, Device, Notice, PowerData, SLIM_RING_DIP, TITLE, bolt, centered_icon, column, icon,
-    label, parse_bool, row, text_width, with_bolt, wrap_name_anywhere,
+    Card, Device, PowerData, SLIM_RING_DIP, TITLE, age, bolt, center, centered_icon, column, icon,
+    label, row, text_width, wrap_name_anywhere,
 };
 
-/// 裝置的排法。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Style {
-    Bars,
-    Rings,
-}
-
-/// 這個模式的設定。
-#[derive(Debug)]
-pub struct Settings {
-    include_host: bool,
-    show_wireless: bool,
-    style: Style,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            include_host: true,
-            show_wireless: true,
-            style: Style::Bars,
+/// 至少兩台的卡面；`all` 電量低者在前。
+pub fn card(data: &PowerData, all: &[Device], style: Style, size: WidgetSize) -> Card {
+    // 每一台都是同一個時間的舊讀數：時間寫在標題旁一次就好
+    // 大數字的這兩種尺寸以裝置名稱為標題，時間留在各台的狀態
+    let named =
+        style == Style::Number && matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+    let dated: Vec<Device>;
+    let all = match all {
+        [first, rest @ ..]
+            if !size.is_slim()
+                && !named
+                && first.age_mins.is_some()
+                && rest.iter().all(|dev| dev.age_text() == first.age_text()) =>
+        {
+            dated = all.iter().cloned().map(Device::dated_in_title).collect();
+            &dated
         }
-    }
-}
-
-impl Settings {
-    /// 套用一個設定鍵；不屬於這個模式的鍵略過。
-    pub fn apply(&mut self, key: &str, value: &str) {
-        match key {
-            "include_host_battery" => self.include_host = parse_bool(value),
-            "show_wireless" => self.show_wireless = parse_bool(value),
-            "multi_device_display_style" => {
-                self.style = if value == "rings" {
-                    Style::Rings
-                } else {
-                    Style::Bars
-                };
-            }
-            _ => {}
-        }
-    }
-
-    /// 要顯示的裝置，電量低者優先；電量相同時本機在前，其餘維持宿主的順序。
-    pub fn devices(&self, data: &PowerData) -> Vec<Device> {
-        let host = data.host().filter(|_| self.include_host);
-        let wireless = data.wireless().filter(|_| self.show_wireless);
-        let mut devices: Vec<Device> = host.into_iter().chain(wireless).collect();
-        devices.sort_by_key(|d| d.percent);
-        devices
-    }
-}
-
-/// 多裝置總覽模式的卡面。
-pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
-    let devices = settings.devices(data);
-    match devices.as_slice() {
-        [] if data.is_loading() => Notice::loading(data).card(data, size),
-        [] if !settings.include_host && !settings.show_wireless => Notice::plain(
-            "沒有選擇裝置",
-            &["沒有選擇", "裝置"],
-            &["請在設定中開啟", "要顯示的裝置"],
-        )
-        .card(data, size),
-        [] => Notice::no_devices(data).card(data, size),
-        [only] => {
-            let style = match settings.style {
-                Style::Bars if size == WidgetSize::Medium4x2 || size == WidgetSize::Short2x1 => {
-                    DeviceStyle::Bar
-                }
-                _ => DeviceStyle::Ring,
-            };
-            device_card(data, only, style, size)
-        }
-        all => match (size, settings.style) {
-            (WidgetSize::Narrow1x2, Style::Bars) => narrow_bars(data, all),
-            (WidgetSize::Narrow1x2, Style::Rings) => narrow_rings(data, all),
-            (WidgetSize::Short2x1, Style::Bars) => short_bars(data, all),
-            (WidgetSize::Short2x1, Style::Rings) => short_rings(data, all),
-            (WidgetSize::Tall2x4, Style::Bars) => tall_bars(data, all),
-            (WidgetSize::Tall2x4, Style::Rings) => tall_rings(data, all),
-            (WidgetSize::Small2x2, Style::Bars) => small_list(data, all),
-            (WidgetSize::Small2x2, Style::Rings) => small_rings(data, all),
-            (WidgetSize::Medium4x2, Style::Bars) => medium_list(data, all),
-            (WidgetSize::Medium4x2, Style::Rings) => medium_rings(data, all),
-            (WidgetSize::Large4x4, style) => multi_large(data, all, style == Style::Rings),
-            (WidgetSize::XLarge6x4, Style::Bars) => multi_xlarge_bars(data, all),
-            (WidgetSize::XLarge6x4, Style::Rings) => multi_xlarge_rings(data, all),
-        },
+        _ => all,
+    };
+    match (style, size) {
+        (Style::Number, _) => focus::card(data, all, size),
+        (Style::Concentric, _) => concentric::card(data, all, size),
+        (Style::Columns, _) => columns::card(data, all, size),
+        (Style::Bars, WidgetSize::Narrow1x2) => narrow_bars(data, all),
+        (Style::Bars, WidgetSize::Short2x1) => short_bars(data, all),
+        (Style::Bars, WidgetSize::Small2x2) => small_list(data, all),
+        (Style::Bars, WidgetSize::Medium4x2) => medium_list(data, all),
+        (Style::Bars, WidgetSize::Tall2x4) => tall_bars(data, all),
+        (Style::Bars, WidgetSize::Large4x4) => multi_large_bars(data, all),
+        (Style::Bars, WidgetSize::XLarge6x4) => multi_xlarge_bars(data, all),
+        (Style::Rings, WidgetSize::Narrow1x2) => narrow_rings(data, all),
+        (Style::Rings, WidgetSize::Short2x1) => short_rings(data, all),
+        (Style::Rings, WidgetSize::Small2x2) => small_rings(data, all),
+        (Style::Rings, WidgetSize::Medium4x2) => medium_rings(data, all),
+        (Style::Rings, WidgetSize::Tall2x4) => tall_rings(data, all),
+        (Style::Rings, WidgetSize::Large4x4) => multi_large_rings(data, all),
+        (Style::Rings, WidgetSize::XLarge6x4) => multi_xlarge_rings(data, all),
     }
 }
 
 /// 標題列：有放不下的裝置時寫明台數，最右邊是更新按鈕；更新失敗等說明暫時取代台數。
-pub(super) fn title(data: &PowerData, total: usize, shown: usize) -> UiNode {
-    let hidden = total.saturating_sub(shown);
+/// 全部都是同一個時間的舊讀數時，時間緊接在標題後面。
+pub(super) fn title(data: &PowerData, devices: &[Device], shown: usize) -> UiNode {
+    let dated = devices.first().filter(|dev| dev.age_in_title);
+    // 2×2 放不下時間與台數：時間比較重要
+    let hidden = match dated {
+        Some(_) if shown <= 2 => 0,
+        _ => devices.len().saturating_sub(shown),
+    };
     let note = data.refresh.note().map_or_else(
         || (hidden > 0).then(|| format!("另有 {hidden} 台")),
         |note| Some(note.to_string()),
     );
-    let mut children =
-        vec![label(TITLE, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary).with_flex_share(1.0)];
-    children
-        .extend(note.map(|text| label(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Tertiary)));
+    let name = label(TITLE, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary);
+    let mut children = match dated.and_then(|dev| dev.age_mins) {
+        Some(mins) => {
+            let age = label(
+                age(mins),
+                FONT_SECONDARY_MIN_DIP,
+                500,
+                SemanticColor::Warning,
+            );
+            vec![name, age.with_flex_share(1.0)]
+        }
+        None => vec![name.with_flex_share(1.0)],
+    };
+    children.extend(
+        note.map(|text| label(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
+    );
     children.push(data.refresh.button());
     row(6.0, children)
 }
@@ -130,7 +99,12 @@ fn grid(columns: usize, gap: f32, children: Vec<UiNode>) -> UiNode {
 }
 
 /// 百分比與充電中的閃電圖示，水平置中。
-fn centered_percent(data: &PowerData, dev: &Device, size: f32, width_dip: f32) -> UiNode {
+pub(super) fn centered_percent(
+    data: &PowerData,
+    dev: &Device,
+    size: f32,
+    width_dip: f32,
+) -> UiNode {
     let size = dev.percent_size(size, width_dip);
     let mut children = vec![UiNode::Spacer, data.percent_node(dev, size)];
     if dev.charging {
@@ -178,6 +152,16 @@ pub(super) fn device_name(dev: &Device) -> UiNode {
         500,
         SemanticColor::Primary,
     )
+}
+
+/// 一組裝置名稱的字級：`width_dip` 放得下每一個名稱時用內文字級，否則一起縮小一級，各列才一致。
+pub(super) fn name_size<'a>(devices: impl IntoIterator<Item = &'a Device>, width_dip: f32) -> f32 {
+    let fits = |dev: &Device| text_width(&dev.name, FONT_BODY_MIN_DIP) <= width_dip;
+    if devices.into_iter().all(fits) {
+        FONT_BODY_MIN_DIP
+    } else {
+        FONT_SECONDARY_MIN_DIP
+    }
 }
 
 /// 靠右對齊的內容欄：寬度固定，各列的右緣與左側電量條都對齊。
@@ -344,7 +328,7 @@ fn tall_bars(data: &PowerData, devices: &[Device]) -> Card {
         column(0.0, block)
     });
     stacked_blocks(
-        Card::new(0.0).fixed(title(data, devices.len(), shown.len())),
+        Card::new(0.0).fixed(title(data, devices, shown.len())),
         blocks.collect(),
     )
 }
@@ -352,7 +336,7 @@ fn tall_bars(data: &PowerData, devices: &[Device]) -> Card {
 /// 2×4 圓環：兩三台由上往下排，環下為電量與名稱；四台與 4×4 相同，上為圓環、下為名稱清單。
 fn tall_rings(data: &PowerData, devices: &[Device]) -> Card {
     let shown = &devices[..devices.len().min(4)];
-    let card = Card::new(0.0).fixed(title(data, devices.len(), shown.len()));
+    let card = Card::new(0.0).fixed(title(data, devices, shown.len()));
     let (ring_dip, percent_size) = match shown.len() {
         2 => (84.0, 20.0),
         3 => (48.0, 15.0),
@@ -388,77 +372,109 @@ fn tall_ring_grid(data: &PowerData, shown: &[Device], card: Card) -> Card {
     let card = shown.chunks(2).fold(card, |card, pair| {
         let rings = pair
             .iter()
-            .map(|d| data.ring(d, &format!("[{}]", d.icon)).with_width(60.0))
+            .map(|d| {
+                let ring = data.ring(d, &format!("[{}]", d.icon)).with_width(44.0);
+                center(ring).with_flex_share(1.0)
+            })
             .collect();
         card.space(6.0)
             .fixed(row(8.0, rings))
             .fixed(percent_grid(data, pair, 8.0, 15.0, 128.0))
     });
-    let names = shown.iter().map(|dev| {
-        let (text, color) = brief(data, dev);
-        row(
-            6.0,
-            vec![
-                icon(dev.icon, 18),
-                label(text, FONT_SECONDARY_MIN_DIP, 500, color).with_flex_share(1.0),
-            ],
-        )
-    });
-    card.space(8.0).fixed(column(2.0, names.collect()))
+    let names = shown
+        .iter()
+        .map(|dev| name_entry(data, dev, FONT_SECONDARY_MIN_DIP));
+    card.space(6.0).fixed(column(1.0, names.collect()))
+}
+
+/// 2×4 圖形下方的對照：圖示，旁邊兩行為名稱與狀態。電量已經寫在圖形旁，這裡不重複。
+pub(super) fn name_entry(data: &PowerData, dev: &Device, size: f32) -> UiNode {
+    let status = label(
+        cell_status(data, dev, 104.0),
+        FONT_SECONDARY_MIN_DIP,
+        500,
+        data.status_color(dev),
+    );
+    let name = label(dev.name.clone(), size, 500, SemanticColor::Primary);
+    row(
+        6.0,
+        vec![
+            icon(dev.icon, 18),
+            column(0.0, vec![name, status]).with_flex_share(1.0),
+        ],
+    )
 }
 
 /// 窄欄裡的一行說明：裝置名稱；電量偏低的本機改寫還能用多久，舊讀數改寫時間，圖示已經看得出是哪一種。
-fn brief(data: &PowerData, dev: &Device) -> (String, SemanticColor) {
+pub(super) fn brief(data: &PowerData, dev: &Device) -> (String, SemanticColor) {
     data.notice(dev).map_or_else(
         || (dev.name.clone(), SemanticColor::Secondary),
         |text| (text, data.status_color(dev)),
     )
 }
 
-/// 2×2 條列：電量最低的兩台；名稱獨佔完整寬度，較長的排成兩行。
-fn small_list(data: &PowerData, devices: &[Device]) -> Card {
-    let shown = &devices[..devices.len().min(2)];
-    let names: Vec<Vec<String>> = shown
-        .iter()
-        .map(|d| {
-            if d.age_mins.is_some() || d.parts.is_some() {
-                // 下一行要寫時間或左右耳與充電盒，名稱只有一行
-                vec![d.name.clone()]
-            } else {
-                wrap_name_anywhere(&d.name, FONT_SECONDARY_MIN_DIP, 128.0)
-            }
-        })
-        .collect();
-    // 兩台的名稱（或名稱加剩餘時間）都要兩行時，百分比縮小一級才放得下
-    let two_lines =
-        |(dev, name): (&Device, &Vec<String>)| name.len() > 1 || second_line(data, dev).is_some();
-    let percent_size = if shown.iter().zip(&names).all(two_lines) {
-        15.0
+/// 同 [`brief`]，但時間在 `width_dip` 內要完整：先省略「剩餘」，再省略空白。
+pub(super) fn brief_in(data: &PowerData, dev: &Device, width_dip: f32) -> (String, SemanticColor) {
+    let (text, color) = brief(data, dev);
+    let fits = |text: &str| text_width(text, FONT_SECONDARY_MIN_DIP) <= width_dip;
+    if data.notice(dev).is_none() || fits(&text) {
+        return (text, color);
+    }
+    let short = text.trim_start_matches("剩餘 ");
+    let short = if fits(short) {
+        short.to_string()
     } else {
-        17.0
+        short.replace(' ', "")
     };
-    let mut card = Card::new(0.0).fixed(title(data, devices.len(), shown.len()));
-    for (dev, name) in shown.iter().zip(names) {
-        let mut top = vec![
-            icon(dev.icon, 20),
-            data.percent_node(dev, dev.percent_size(percent_size, 82.0)),
-        ];
-        if dev.charging {
-            top.push(bolt(FONT_BODY_MIN_DIP));
-        }
-        top.push(UiNode::Spacer);
-        let mut lines = vec![row(6.0, top)];
+    (short, color)
+}
+
+/// 2×2 條列：兩台時各為圖示、電量條與百分比，名稱獨佔完整寬度，較長的排成兩行；
+/// 三、四台時一台一行，不寫名稱。
+fn small_list(data: &PowerData, devices: &[Device]) -> Card {
+    let shown = &devices[..devices.len().min(4)];
+    let mut card = Card::new(0.0).fixed(title(data, devices, shown.len()));
+    if shown.len() > 2 {
+        let lines = shown.iter().zip(short_lines(data, shown));
+        return lines
+            .fold(card, |card, (dev, line)| {
+                card.space(1.0)
+                    .fixed(notice_line(data, dev).unwrap_or(line))
+            })
+            .space(0.4);
+    }
+    let long = |dev: &Device| text_width(&dev.name, FONT_SECONDARY_MIN_DIP) > 128.0;
+    for (dev, level) in shown.iter().zip(short_lines(data, shown)) {
+        let second = second_line(data, dev);
+        let name = if second.is_some() || shown.iter().all(long) {
+            // 下一行要寫時間或左右耳與充電盒，或兩台的名稱都很長：名稱只有一行
+            vec![dev.name.clone()]
+        } else {
+            wrap_name_anywhere(&dev.name, FONT_SECONDARY_MIN_DIP, 128.0)
+        };
+        let mut lines = vec![level];
         lines.extend(
             name.into_iter()
                 .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
         );
-        lines.extend(
-            second_line(data, dev)
-                .map(|(text, color)| label(text, FONT_SECONDARY_MIN_DIP, 500, color)),
-        );
+        lines.extend(second.map(|(text, color)| label(text, FONT_SECONDARY_MIN_DIP, 500, color)));
         card = card.space(1.0).fixed(column(0.0, lines));
     }
-    card
+    card.space(0.4)
+}
+
+/// 只有一行時，剩餘時間或讀取時間取代電量條；沒有這些時為 `None`。
+fn notice_line(data: &PowerData, dev: &Device) -> Option<UiNode> {
+    data.notice(dev)?;
+    let (text, color) = brief_in(data, dev, 60.0);
+    Some(row(
+        6.0,
+        vec![
+            icon(dev.icon, 18),
+            label(text, FONT_SECONDARY_MIN_DIP, 500, color).with_flex_share(1.0),
+            data.percent_node(dev, dev.percent_size(FONT_BODY_MIN_DIP, 44.0)),
+        ],
+    ))
 }
 
 /// 2×2 名稱下方的一行：剩餘時間或讀取時間，其次為耳機各部位的電量。
@@ -471,15 +487,32 @@ fn second_line(data: &PowerData, dev: &Device) -> Option<(String, SemanticColor)
         })
 }
 
-/// 2×2 圓環：電量最低的兩台，環下寫百分比。
+/// 2×2 圓環：環內為圖示，環下寫百分比；三、四台時排成兩列。
 fn small_rings(data: &PowerData, devices: &[Device]) -> Card {
-    let shown = &devices[..devices.len().min(2)];
+    const RING_DIP: f32 = 33.0;
+    let shown = &devices[..devices.len().min(4)];
+    if shown.len() > 2 {
+        let one = |dev: &Device| {
+            let ring = data.ring(dev, &format!("[{}]", dev.icon));
+            let percent = centered_percent(data, dev, FONT_SECONDARY_MIN_DIP, 60.0);
+            column(0.0, vec![center(ring.with_width(RING_DIP)), percent])
+        };
+        let rows = shown.chunks(2).map(|pair| {
+            let mut cells: Vec<UiNode> = pair.iter().map(one).collect();
+            // 三台時第四格留白，前三個的位置與四台時相同
+            cells.resize_with(2, || column(0.0, Vec::new()));
+            let cells = cells.into_iter().map(|cell| cell.with_flex_share(1.0));
+            row(8.0, cells.collect())
+        });
+        let card = Card::new(0.0).fixed(title(data, devices, shown.len()));
+        return rows.fold(card, |card, rings| card.space(1.0).fixed(rings));
+    }
     let pair = shown
         .iter()
         .map(|d| data.ring(d, &format!("[{}]", d.icon)).with_width(60.0))
         .collect();
     Card::new(CARD_GAP_TIGHT_DIP)
-        .fixed(title(data, devices.len(), shown.len()))
+        .fixed(title(data, devices, shown.len()))
         .space(1.0)
         .fixed(row(8.0, pair))
         .fixed(percent_grid(data, shown, 8.0, 15.0, 128.0))
@@ -499,7 +532,7 @@ fn medium_list(data: &PowerData, devices: &[Device]) -> Card {
             .collect()
     };
     Card::new(CARD_GAP_TIGHT_DIP)
-        .fixed(title(data, devices.len(), shown.len()))
+        .fixed(title(data, devices, shown.len()))
         .grow(column(0.0, rows), 1.0)
 }
 
@@ -516,7 +549,7 @@ pub(super) fn medium_row(data: &PowerData, dev: &Device, level_dip: f32) -> UiNo
             label(name, FONT_BODY_MIN_DIP, 500, SemanticColor::Primary).with_flex_share(1.0),
             // 舊讀數以時間取代電量條：名稱很長時也看得到
             dev.age_text().map_or_else(
-                || data.bar(dev).with_width(44.0),
+                || data.bar(dev).with_flex_share(1.0),
                 |age| label(age, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev)),
             ),
             percent_column(data, dev, FONT_BODY_MIN_DIP, level_dip),
@@ -576,7 +609,7 @@ fn roomy_row(data: &PowerData, dev: &Device, status_dip: f32) -> UiNode {
 fn medium_rings(data: &PowerData, devices: &[Device]) -> Card {
     let shown = &devices[..devices.len().min(4)];
     Card::new(2.0)
-        .fixed(title(data, devices.len(), shown.len()))
+        .fixed(title(data, devices, shown.len()))
         .space(4.0)
         .rings(icon_rings(data, shown, 12.0), 72.0)
         .fixed(percent_grid(data, shown, 12.0, 15.0, 304.0))
@@ -610,39 +643,4 @@ pub(super) fn compact_block(data: &PowerData, dev: &Device) -> UiNode {
             data.bar(dev),
         ],
     )
-}
-
-/// 6×4 四台時的一格：左側圓環，右側名稱與狀態。
-pub(super) fn tile(data: &PowerData, dev: &Device) -> UiNode {
-    let mut info: Vec<UiNode> = wrap_name_anywhere(&dev.name, FONT_BODY_MIN_DIP, 116.0)
-        .into_iter()
-        .map(|line| label(line, FONT_BODY_MIN_DIP, 600, SemanticColor::Primary))
-        .collect();
-    let mut status: Vec<UiNode> = data
-        .status_lines(dev)
-        .into_iter()
-        .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev)))
-        .collect();
-    if dev.charging {
-        status = status
-            .into_iter()
-            .map(|line| with_bolt(line, FONT_SECONDARY_MIN_DIP))
-            .collect();
-    }
-    info.extend(status);
-    info.extend(
-        dev.parts_line(116.0)
-            .map(|line| label(line, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary)),
-    );
-    column(
-        0.0,
-        vec![row(
-            12.0,
-            vec![
-                data.ring(dev, &dev.percent_text()).with_width(104.0),
-                column(2.0, info).with_flex_share(1.0),
-            ],
-        )],
-    )
-    .with_flex_share(1.0)
 }

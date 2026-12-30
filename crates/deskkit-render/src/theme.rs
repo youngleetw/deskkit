@@ -456,7 +456,7 @@ impl ThemePalette {
     /// 語意色用於「文字」時的實際色彩。
     ///
     /// 淺色卡面上，系統綠／橘／紅當小字只有約 2.2:1 的對比，比照 Apple 的無障礙版本
-    /// （#248A3D、約 #9E5A00、#D70015）壓暗；圓環、進度條、折線等圖形仍用 [`Self::resolve_semantic`] 的亮色。
+    /// （#248A3D、約 #9E5A00、#D70015）壓暗；圓環、進度條等圖形與走勢圖的填色仍用 [`Self::resolve_semantic`] 的亮色。
     /// 深色卡面、高對比與文字為淺色的著色卡面不變。
     #[must_use]
     pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
@@ -478,6 +478,17 @@ impl ThemePalette {
             _ => return base,
         };
         ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)
+    }
+
+    /// 語意色用於「走勢線」時的實際色彩：與旁邊的漲跌文字同色，同一列才不會有兩種綠。
+    ///
+    /// 通透卡片的狀態文字會隨桌布調整，線條不跟著變。
+    #[must_use]
+    pub fn resolve_line_semantic(self, semantic: SemanticColor) -> ColorRgba {
+        if self.status_ink(semantic).is_some() {
+            return self.resolve_semantic(semantic);
+        }
+        self.resolve_text_semantic(semantic)
     }
 
     /// 套用使用者自訂的小工具色調（色盤色相、飽和度、著色強度與卡片玻璃不透明度）。
@@ -1486,6 +1497,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lines_match_the_text_on_light_cards_and_stay_bright_elsewhere() {
+        use SemanticColor::{Accent, Danger, Success, Warning};
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        for color in [Success, Danger, Warning, Accent] {
+            let line = light.resolve_line_semantic(color);
+            assert_eq!(line, light.resolve_text_semantic(color));
+            for mode in [ThemeMode::Dark, ThemeMode::HighContrast] {
+                let pal = ThemePalette::for_mode(mode);
+                assert_eq!(
+                    pal.resolve_line_semantic(color),
+                    pal.resolve_semantic(color)
+                );
+            }
+        }
+        assert_ne!(
+            light.resolve_line_semantic(Success),
+            light.resolve_semantic(Success)
+        );
     }
 
     #[test]

@@ -1,13 +1,13 @@
 //! 音量的 4×4 與 6×4：主音量、快速設定，以及每台輸出裝置自己的音量。
 //!
-//! 4×4 由上而下是主音量與裝置清單；6×4 上方是橫跨整張卡片的主音量，下方每台裝置一列，
-//! 名稱、類型、音量條、按鍵與百分比各在自己的欄位（六台以上改為兩欄清單）。
+//! 4×4 由上而下是主音量與裝置清單；6×4 的主音量相同，下方每台裝置一列，
+//! 名稱、音量條、按鍵與百分比各在自己的欄位（六台以上改為兩欄清單）。
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode,
+    CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
 };
 
-use super::{ActiveOutput, VolumeMixerMode, mute_state_icon};
+use super::{ActiveOutput, MASTER_DIP, VolumeMixerMode, mute_state_icon};
 use crate::panel::{
     self, Detail, SECTION_DIP, fact, kind_text, output_panel, presets, section_break,
     section_title, state_text,
@@ -15,12 +15,6 @@ use crate::panel::{
 use crate::shared::{MixerDevice, card, column, icon_button, label, row};
 
 const CONTENT_DIP: f32 = 304.0;
-/// 主音量大數字 (DIP)：各尺寸相同，不隨卡片放大。
-const HERO_DIP: f32 = 36.0;
-/// 4×4 主音量區塊（標題、大數字與按鍵、滑桿）的高度 (DIP)。
-const MASTER_DIP: f32 = 94.0;
-/// 6×4 主音量區塊（一列主音量、一列快速設定）的高度 (DIP)。
-const WIDE_MASTER_DIP: f32 = 94.0;
 /// 6×4 一台一列最多幾台。
 const WIDE_ROWS: usize = 5;
 /// 快速設定列與上方間距 (DIP)。
@@ -29,6 +23,15 @@ const PRESET_DIP: f32 = 34.0;
 const KEYS_WIDTH: f32 = 124.0;
 /// 6×4 欄與分隔線的間距 (DIP)。
 const GUTTER_DIP: f32 = 16.0;
+
+/// 有沒有快速設定：裝置多到放不下時，空間留給清單。6×4 一台一列排滿時放不下，更多台改為兩欄又放得下。
+pub(super) const fn has_presets(size: WidgetSize, devices: usize) -> bool {
+    match size {
+        WidgetSize::Large4x4 => devices <= 4,
+        WidgetSize::XLarge6x4 => devices != WIDE_ROWS,
+        _ => false,
+    }
+}
 
 impl VolumeMixerMode {
     /// 主音量的「− / 靜音 / +」：只有圖示、不畫底色，讓大數字與滑桿最醒目。
@@ -65,30 +68,37 @@ impl VolumeMixerMode {
         )
     }
 
-    /// 4×4。
-    pub(super) fn render_large(&self, width: f32) -> UiNode {
-        let out = self.active_output();
+    /// 4×4 與 6×4 的上半部：裝置名稱、大數字與按鍵、全寬滑桿，需要時加上快速設定。
+    /// 另外回傳留給裝置清單的高度。
+    fn master_block(out: &ActiveOutput, quick: bool) -> (Vec<UiNode>, f32) {
         let mut items = vec![column(
             2.0,
             vec![
-                Self::master_heading(&out),
+                Self::master_heading(out),
                 row(
                     0.0,
                     vec![
-                        Self::hero(&out, HERO_DIP),
+                        Self::hero(out),
                         UiNode::Spacer,
-                        Self::quiet_keys(&out).with_width(KEYS_WIDTH),
+                        Self::quiet_keys(out).with_width(KEYS_WIDTH),
                     ],
                 ),
                 out.slider(),
             ],
         )];
         let mut height = CONTENT_DIP - MASTER_DIP - SECTION_DIP;
-        // 裝置不多時才放快速設定，裝置多時空間留給清單
-        if self.devices.len() <= 2 {
-            items.push(presets());
+        if quick {
+            items.extend([UiNode::Spacer, presets()]);
             height -= PRESET_DIP;
         }
+        (items, height)
+    }
+
+    /// 4×4。
+    pub(super) fn render_large(&self, width: f32) -> UiNode {
+        let out = self.active_output();
+        let quick = has_presets(WidgetSize::Large4x4, self.devices.len());
+        let (mut items, height) = Self::master_block(&out, quick);
         if let [only] = self.devices.as_slice() {
             section_break(&mut items);
             items.push(Self::single_facts(only, 8.0));
@@ -99,7 +109,7 @@ impl VolumeMixerMode {
             width,
             height,
             None,
-            Detail::Bars,
+            Detail::Level,
         ) {
             section_break(&mut items);
             items.push(panel);
@@ -113,35 +123,9 @@ impl VolumeMixerMode {
         if self.devices.len() <= 1 {
             return self.render_xlarge_single(&out, width);
         }
-        let mut items = vec![column(
-            6.0,
-            vec![
-                row(
-                    20.0,
-                    vec![
-                        column(0.0, vec![Self::title(), Self::hero(&out, HERO_DIP)])
-                            .with_width(92.0),
-                        column(
-                            2.0,
-                            vec![
-                                label(
-                                    &out.name,
-                                    FONT_SECONDARY_MIN_DIP,
-                                    500,
-                                    SemanticColor::Secondary,
-                                ),
-                                out.slider(),
-                            ],
-                        )
-                        .with_flex_share(1.0),
-                        Self::quiet_keys(&out).with_width(KEYS_WIDTH),
-                    ],
-                ),
-                presets(),
-            ],
-        )];
+        let quick = has_presets(WidgetSize::XLarge6x4, self.devices.len());
+        let (mut items, height) = Self::master_block(&out, quick);
         section_break(&mut items);
-        let height = CONTENT_DIP - WIDE_MASTER_DIP - SECTION_DIP;
         if self.devices.len() <= WIDE_ROWS {
             items.extend(output_panel(
                 &self.outputs,
@@ -164,17 +148,17 @@ impl VolumeMixerMode {
         // 兩欄都從頂端填到底端；中間只有一條直線，不在空白處畫分隔線
         let master = vec![
             Self::title(),
-            Self::hero(out, HERO_DIP),
+            Self::hero(out),
             out.slider(),
+            UiNode::Spacer,
             Self::quiet_keys(out),
             UiNode::Spacer,
-            section_title("快速設定"),
-            column(0.0, vec![presets()]),
+            Self::preset_grid(),
         ];
         let mut right: Vec<UiNode> = self
             .devices
             .first()
-            .map(|only| Self::single_facts(only, 32.0))
+            .map(|only| Self::single_facts(only, 20.0))
             .into_iter()
             .collect();
         right.push(UiNode::Spacer);
@@ -183,7 +167,7 @@ impl VolumeMixerMode {
             gap: GUTTER_DIP,
             padding: CARD_PADDING_DIP,
             children: vec![
-                column(18.0, master).with_width(LEFT),
+                column(4.0, master).with_width(LEFT),
                 UiNode::v_divider(),
                 column(0.0, right).with_width(right_width),
             ],
@@ -236,8 +220,8 @@ impl VolumeMixerMode {
         )
     }
 
-    /// 2×4 只有一台裝置：主音量、快速設定與裝置資料。
-    pub(super) fn render_tall_single(&self, out: &ActiveOutput) -> UiNode {
+    /// 窄欄的快速設定：兩個一列。
+    fn preset_grid() -> UiNode {
         let preset = |pct: [u8; 2]| {
             row(
                 8.0,
@@ -254,21 +238,26 @@ impl VolumeMixerMode {
                     .collect(),
             )
         };
-        let mut items = vec![
-            Self::title(),
-            Self::hero(out, HERO_DIP),
-            out.slider(),
-            row(8.0, Self::volume_keys(out, true)),
-        ];
-        section_break(&mut items);
-        items.push(column(
+        column(
             6.0,
             vec![
                 section_title("快速設定"),
                 preset([20, 40]),
                 preset([60, 80]),
             ],
-        ));
+        )
+    }
+
+    /// 2×4 只有一台裝置：主音量、快速設定與裝置資料。
+    pub(super) fn render_tall_single(&self, out: &ActiveOutput) -> UiNode {
+        let mut items = vec![
+            Self::title(),
+            Self::hero(out),
+            out.slider(),
+            row(8.0, Self::volume_keys(out, true)),
+        ];
+        section_break(&mut items);
+        items.push(Self::preset_grid());
         if let Some(only) = self.devices.first() {
             section_break(&mut items);
             items.push(column(

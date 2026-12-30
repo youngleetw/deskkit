@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use deskkit_common::poster_tile::PosterTile;
@@ -279,6 +280,8 @@ pub(crate) struct LayoutEngine {
     tree: TaffyTree<Option<PrimitiveKind>>,
     memo: Vec<LayoutMemoEntry>,
     memo_cursor: usize,
+    /// 量過的文字（只供 [`Self::compute_flat`]，與 `memo` 相同的前提）
+    measured: MeasureCache,
 }
 
 /// 排版結果快取容量（約為同時顯示的小工具數量上限；每筆僅保存一份節點與原語複本）。
@@ -302,6 +305,22 @@ fn same_digits(a: &str, b: &str) -> bool {
         && a.bytes()
             .zip(b.bytes())
             .all(|(a, b)| a == b || (a.is_ascii_digit() && b.is_ascii_digit()))
+}
+
+/// 區間條的位置；非有限值（第三方小工具除以零）視為 0，圓點則不畫。
+fn range_position(start: f32, end: f32, marker: Option<f32>) -> (f32, f32, Option<f32>) {
+    let share = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    (
+        share(start),
+        share(end),
+        marker.filter(|m| m.is_finite()).map(share),
+    )
 }
 
 /// 判斷兩個節點是否「排版等價」：只差在不影響任何節點位置與尺寸的內容。
@@ -417,6 +436,18 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
                 ..
             },
         ) => aa == ab && ca == cb,
+        (
+            FlatNodeKind::RangeBar {
+                start_color: sa,
+                end_color: ea,
+                ..
+            },
+            FlatNodeKind::RangeBar {
+                start_color: sb,
+                end_color: eb,
+                ..
+            },
+        ) => sa == sb && ea == eb,
         (ka, kb) => ka == kb,
     }
 }
@@ -510,6 +541,17 @@ fn patch_live_content(
                 *ratio = live.clamp(0.0, 1.0);
             }
             (
+                PrimitiveKind::RangeBar {
+                    start, end, marker, ..
+                },
+                FlatNodeKind::RangeBar {
+                    start: live_start,
+                    end: live_end,
+                    marker: live_marker,
+                    ..
+                },
+            ) => (*start, *end, *marker) = range_position(*live_start, *live_end, *live_marker),
+            (
                 PrimitiveKind::AnalogClock {
                     hour,
                     minute,
@@ -536,6 +578,74 @@ fn patch_live_content(
     }
 }
 
+/// 每一代最多記住幾次量測；滿了就只留下這一代與上一代。
+const MEASURE_GENERATION: usize = 512;
+
+/// 量過的文字：排版一張卡片時同一段文字會以不同的寬度量很多次，下一次更新時大多數文字也沒有變。
+#[derive(Debug, Default)]
+struct MeasureCache {
+    recent: HashMap<MeasureKey, (f32, f32)>,
+    older: HashMap<MeasureKey, (f32, f32)>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MeasureKey {
+    content: Box<str>,
+    size: u32,
+    weight: u16,
+    tabular_nums: bool,
+    max_width: Option<u32>,
+    variant: u8,
+}
+
+impl MeasureCache {
+    fn get_or(&mut self, key: MeasureKey, measure: impl FnOnce() -> (f32, f32)) -> (f32, f32) {
+        if let Some(size) = self.recent.get(&key) {
+            return *size;
+        }
+        let size = self.older.remove(&key).unwrap_or_else(measure);
+        if self.recent.len() >= MEASURE_GENERATION {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key, size);
+        size
+    }
+}
+
+/// 記得量過的結果的 [`TextMeasurer`]。
+struct CachedMeasurer<'a> {
+    inner: &'a dyn TextMeasurer,
+    seen: RefCell<MeasureCache>,
+}
+
+impl TextMeasurer for CachedMeasurer<'_> {
+    fn variant(&self) -> u8 {
+        self.inner.variant()
+    }
+
+    fn measure_text(
+        &self,
+        content: &str,
+        size: f32,
+        weight: u16,
+        tabular_nums: bool,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        let key = MeasureKey {
+            content: content.into(),
+            size: size.to_bits(),
+            weight,
+            tabular_nums,
+            max_width: max_width.map(f32::to_bits),
+            variant: self.variant(),
+        };
+        self.seen.borrow_mut().get_or(key, || {
+            self.inner
+                .measure_text(content, size, weight, tabular_nums, max_width)
+        })
+    }
+}
+
 impl Default for LayoutEngine {
     fn default() -> Self {
         Self::new()
@@ -550,6 +660,7 @@ impl LayoutEngine {
             tree: TaffyTree::with_capacity(64),
             memo: Vec::with_capacity(LAYOUT_MEMO_CAPACITY),
             memo_cursor: 0,
+            measured: MeasureCache::default(),
         }
     }
 
@@ -585,7 +696,13 @@ impl LayoutEngine {
             patch_live_content(&mut primitives, &hit.leaf_nodes, nodes);
             return Ok(primitives);
         }
-        let primitives = self.compute_flat_uncached(nodes, width_dip, height_dip, measurer)?;
+        let cached = CachedMeasurer {
+            inner: measurer,
+            seen: RefCell::new(std::mem::take(&mut self.measured)),
+        };
+        let primitives = self.compute_flat_uncached(nodes, width_dip, height_dip, &cached);
+        self.measured = cached.seen.into_inner();
+        let primitives = primitives?;
         let leaf_nodes = leaf_node_order(nodes);
         if leaf_nodes.len() != primitives.len() {
             // 節點清單不成樹（例如重複的 id）時無法可靠對應，直接回傳不進快取
@@ -1086,21 +1203,14 @@ impl LayoutEngine {
                     align_self: Some(AlignItems::Center),
                     ..Style::DEFAULT
                 };
+                let (start, end, marker) = range_position(*start, *end, *marker);
                 self.tree
                     .new_leaf_with_context(
                         sized(style),
                         Some(PrimitiveKind::RangeBar {
-                            start: if start.is_finite() {
-                                start.clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            },
-                            end: if end.is_finite() {
-                                end.clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            },
-                            marker: marker.filter(|m| m.is_finite()).map(|m| m.clamp(0.0, 1.0)),
+                            start,
+                            end,
+                            marker,
                             start_color: *start_color,
                             end_color: *end_color,
                         }),
@@ -1768,6 +1878,8 @@ pub enum LayoutIssueKind {
     TextOverlap,
     /// 文字因寬度不足以省略號截斷（設計上允許，但值得檢視）
     TextTruncated,
+    /// 數字、時間或單位被省略號截斷：讀者看到的是錯的值，一律算跑版
+    DataTruncated,
     /// 內容總高度略多於卡片，文字列被壓縮了一點行高（字仍完整，但列距比設計值緊）
     Squeezed,
     /// 內容比卡片的可用區域大，吃進了卡片內距（仍在卡片內，但貼近邊緣）
@@ -1798,6 +1910,244 @@ pub struct LayoutIssue {
     pub detail: String,
 }
 
+/// 圓環下方保留給標籤的高度（DIP）。
+pub(crate) const GAUGE_LABEL_BAND: f32 = 18.0;
+
+/// 圓環的線寬、半徑，以及環內放得下文字的寬度 (DIP)。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GaugeRoom {
+    pub stroke: f32,
+    pub radius: f32,
+    pub inner: f32,
+}
+
+/// 直徑 `avail` 的圓環；繪製與稽核共用。
+pub(crate) fn gauge_room(avail: f32, stroke_width: Option<f32>) -> GaugeRoom {
+    let stroke = stroke_width
+        .filter(|w| w.is_finite())
+        .map_or_else(|| (avail * 0.092).clamp(5.0, 12.0), |w| w.clamp(3.0, 18.0));
+    let radius = ((avail - stroke) * 0.5 - 1.0).max(14.0);
+    // 40 DIP 以下的小圓環留白少一些，才放得下「40%」
+    let margin = if avail <= 40.0 { 6.0 } else { 10.0 };
+    GaugeRoom {
+        stroke,
+        radius,
+        inner: (2.0 * (radius - stroke * 0.5) - margin).max(16.0),
+    }
+}
+
+/// 與數字一起出現的中文字詞；較長的排在前面。
+const DATA_WORDS: [&str; 57] = [
+    "更新於",
+    "分鐘",
+    "小時",
+    "星期",
+    "上午",
+    "下午",
+    "凌晨",
+    "早上",
+    "中午",
+    "晚上",
+    "今天",
+    "明天",
+    "昨天",
+    "後天",
+    "現在",
+    "剩餘",
+    "還剩",
+    "還有",
+    "已過",
+    "已用",
+    "可用",
+    "公里",
+    "年",
+    "月",
+    "日",
+    "號",
+    "週",
+    "一",
+    "二",
+    "三",
+    "四",
+    "五",
+    "六",
+    "天",
+    "時",
+    "分",
+    "秒",
+    "前",
+    "後",
+    "剩",
+    "約",
+    "共",
+    "個",
+    "次",
+    "筆",
+    "項",
+    "張",
+    "首",
+    "元",
+    "點",
+    "度",
+    "級",
+    "至",
+    "到",
+    "萬",
+    "億",
+    "兆",
+];
+
+/// 與數字一起出現的英文單位（小寫）。
+const DATA_UNITS: [&str; 51] = [
+    "am", "pm", "ms", "s", "m", "h", "d", "w", "b", "k", "g", "t", "kb", "mb", "gb", "tb", "kib",
+    "mib", "gib", "tib", "bps", "kbps", "mbps", "gbps", "hz", "khz", "mhz", "ghz", "rpm", "kw",
+    "v", "mv", "a", "ma", "wh", "mwh", "mah", "c", "f", "km", "kmh", "mph", "hpa", "fps", "db",
+    "dbm", "x", "usd", "twd", "nt", "us",
+];
+
+/// 整段文字只由數字、時間、單位與標點組成（`12:30`、`天後`、`下午 11:58`、`1.2 GB/s`）。
+///
+/// 名稱裡有數字（`WH-1000XM5`、`3 月會議`）不算：名稱可以加省略號。
+fn is_data_text(content: &str) -> bool {
+    let text = ["[center]", "[today]", "[dot]"]
+        .iter()
+        .find_map(|mark| content.strip_prefix(mark))
+        .unwrap_or_else(|| crate::icons::split_inline_icon(content).1);
+    let mut rest = text;
+    let mut meaning = false;
+    while let Some(first) = rest.chars().next() {
+        if first.is_ascii_alphabetic() {
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len());
+            let word = rest[..end].to_ascii_lowercase();
+            if !DATA_UNITS.contains(&word.as_str()) {
+                return false;
+            }
+            meaning = true;
+            rest = &rest[end..];
+        } else if first.is_alphabetic() {
+            let Some(after) = DATA_WORDS.iter().find_map(|w| rest.strip_prefix(w)) else {
+                return false;
+            };
+            meaning = true;
+            rest = after;
+        } else {
+            meaning |= first.is_ascii_digit();
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    meaning
+}
+
+/// 文字比框寬時的問題種類；省略號可以截短名稱，不能截短數值。
+fn cut_kind(content: &str, ellipsis: bool) -> LayoutIssueKind {
+    if !ellipsis {
+        LayoutIssueKind::TextOverflow
+    } else if is_data_text(content) {
+        LayoutIssueKind::DataTruncated
+    } else {
+        LayoutIssueKind::TextTruncated
+    }
+}
+
+/// 畫在其他元件裡的一段文字：內容、自然寬度、可用寬度、放不下時是否加省略號。
+type InnerText<'a> = (&'a str, f32, f32, bool);
+
+/// 按鈕、進度條與圓環自己畫的文字；字級與留白和繪製時相同。
+fn inner_texts<'a>(prim: &'a DrawPrimitive, measurer: &dyn TextMeasurer) -> Vec<InnerText<'a>> {
+    let wide = |text: &str, size: f32, weight: u16, digits: bool| {
+        measurer.measure_text(text, size, weight, digits, None).0
+    };
+    let (icon_of, mut texts) = (crate::icons::split_inline_icon, Vec::new());
+    match &prim.kind {
+        PrimitiveKind::Button { label, icon, .. } => {
+            let raw = icon.as_deref();
+            // 圖示磚與海報有自己的多行標題
+            if label.is_empty()
+                || raw
+                    .is_some_and(|i| TileIcon::parse(i).is_some() || PosterTile::parse(i).is_some())
+                || crate::icons::panel(raw).is_some()
+            {
+                return texts;
+            }
+            let (name, style) = crate::icons::button_style(raw);
+            let (inline, text) = icon_of(label);
+            if style == ButtonStyle::Cover || text.is_empty() {
+                return texts;
+            }
+            let glyph = (prim.height * 0.48).clamp(11.0, 15.0);
+            let (room, ellipsis) = if name.or(inline).is_some() {
+                (prim.width - glyph - 29.0, true)
+            } else {
+                (prim.width, false)
+            };
+            texts.push((text, wide(text, 12.0, 500, false), room, ellipsis));
+        }
+        PrimitiveKind::ProgressBar {
+            label, value_text, ..
+        } => {
+            let ((mark, name), (sign, value)) = (icon_of(label), icon_of(value_text));
+            let start = if mark.is_some() { 18.0 } else { 0.0 };
+            let value_w = if value.is_empty() {
+                0.0
+            } else {
+                wide(value, 11.5, 600, true)
+            };
+            texts.push((value, value_w, prim.width - start + 1.0, false));
+            if !name.is_empty() {
+                let taken = if value_text.is_empty() {
+                    0.0
+                } else {
+                    value_w + 9.0 + if sign.is_some() { 16.0 } else { 0.0 }
+                };
+                let room = prim.width - start - taken;
+                texts.push((name, wide(name, 11.5, 500, false), room, true));
+            }
+        }
+        PrimitiveKind::RingGauge {
+            label,
+            value_text,
+            stroke_width,
+            ..
+        }
+        | PrimitiveKind::ArcGauge {
+            label,
+            value_text,
+            stroke_width,
+            ..
+        } => {
+            let band = if label.is_empty() {
+                0.0
+            } else {
+                GAUGE_LABEL_BAND
+            };
+            let side = prim.width.min(prim.height - band);
+            // 數值會自動縮到輔助標註的下限；連下限都放不下才是問題。
+            // 畫字的框比環內寬 4 DIP，字的左右各有約 1 DIP 的空白
+            let room = gauge_room(side, *stroke_width).inner + 6.0;
+            let value = icon_of(value_text).1;
+            let (number, unit) = value
+                .rsplit_once(' ')
+                .filter(|(number, unit)| !number.contains(' ') && !unit.is_empty())
+                .unwrap_or((value, ""));
+            for (text, weight) in [(number, 540), (unit, 500)] {
+                if !text.is_empty() {
+                    let least = wide(text, FONT_CAPTION_MIN_DIP, weight, weight == 540);
+                    texts.push((text, least, room, false));
+                }
+            }
+            let (mark, name) = icon_of(label);
+            if !name.is_empty() {
+                let room = prim.width - if mark.is_some() { 16.5 } else { 0.0 };
+                texts.push((name, wide(name, 11.0, 500, false), room, true));
+            }
+        }
+        _ => {}
+    }
+    texts
+}
+
 /// 整張卡片都是同一個點擊範圍（收合的資料夾）：刻意鋪滿，不算吃進內距。
 fn covers_card(prim: &DrawPrimitive, width: f32, height: f32) -> bool {
     let PrimitiveKind::Button { icon, .. } = &prim.kind else {
@@ -1814,7 +2164,7 @@ fn covers_card(prim: &DrawPrimitive, width: f32, height: f32) -> bool {
 ///
 /// `measurer` 必須與排版時使用的量測器相同，才能判斷文字的自然寬度是否超過配置寬度。
 #[must_use]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn audit_primitives(
     primitives: &[DrawPrimitive],
     width_dip: f32,
@@ -1899,9 +2249,13 @@ pub(crate) fn audit_primitives_with_padding(
             }
         }
         let font_size = match &prim.kind {
-            // `[bar]` 是行程的彩色直條、`[col]` 是直條圖的一根，不是文字
+            // `[bar]` 是行程的彩色直條、`[col]` 是直條圖的一根，圓點是圖形，都不是文字
             PrimitiveKind::Text { content, size, .. }
-                if !content.trim().is_empty() && !matches!(content.as_str(), "[bar]" | "[col]") =>
+                if !content.trim().is_empty()
+                    && !matches!(
+                        content.trim_start_matches("[center]"),
+                        "[bar]" | "[col]" | "●" | "○"
+                    ) =>
             {
                 Some(*size)
             }
@@ -1941,6 +2295,17 @@ pub(crate) fn audit_primitives_with_padding(
                 });
             }
         }
+        for (text, natural, room, ellipsis) in inner_texts(prim, measurer) {
+            if natural > room + EPS {
+                issues.push(LayoutIssue {
+                    kind: cut_kind(text, ellipsis),
+                    detail: format!(
+                        "{what} 裡的「{text}」 需要 {natural:.1} DIP，只有 {:.1} DIP",
+                        room.max(0.0)
+                    ),
+                });
+            }
+        }
         if let PrimitiveKind::Text {
             content,
             size,
@@ -1975,11 +2340,7 @@ pub(crate) fn audit_primitives_with_padding(
                 });
             } else if natural_w > prim.width + EPS {
                 issues.push(LayoutIssue {
-                    kind: if *ellipsis {
-                        LayoutIssueKind::TextTruncated
-                    } else {
-                        LayoutIssueKind::TextOverflow
-                    },
+                    kind: cut_kind(content, *ellipsis),
                     detail: format!("{what} 需要 {natural_w:.1} DIP，只有 {:.1} DIP", prim.width),
                 });
             }
@@ -2099,7 +2460,7 @@ pub fn looks_like_widget_self_truncation(text: &str) -> bool {
 ///
 /// # Errors
 /// 排版失敗時回傳 [`RenderError::Layout`]。
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn compute_layout(
     root: &UiNode,
     width_dip: f32,
@@ -2296,6 +2657,115 @@ mod tests {
         assert_eq!(kinds(&[self_cut]), vec![LayoutIssueKind::TextTruncated]);
     }
 
+    #[test]
+    fn a_cut_number_time_or_unit_is_breakage_but_a_cut_name_is_not() {
+        for data in [
+            "12349",
+            "天",
+            "天後",
+            "時",
+            "[center]上午 11:30",
+            "下午 11:58",
+            "2060 年",
+            "1.2 GB/s",
+            "昨天 · −13 小時",
+            "[clock] 14:32",
+            "▲2.28%",
+            "12/6 週三",
+            "<1 ms",
+            "NT$1,234",
+            "−5°",
+        ] {
+            assert!(is_data_text(data), "{data}");
+        }
+        for name in [
+            "[center]斯德哥爾摩",
+            "WH-1000XM5",
+            "DELL U2723QE",
+            "3 月產品會議",
+            "全家旅行",
+            "",
+            " · ",
+            "—",
+            "0050 元大台灣50",
+            "Wi-Fi 7",
+            "RTX 4090",
+            "24 Hour Party",
+            "三天三夜",
+        ] {
+            assert!(!is_data_text(name), "{name}");
+        }
+        let kind = |content: &str, ellipsis| {
+            let prim = text_prim(content, 16.0, 16.0, 8.0, ellipsis);
+            let issues = audit_primitives(&[prim], 160.0, 160.0, &ApproxTextMeasurer);
+            assert_eq!(issues.len(), 1, "{content}");
+            issues[0].kind
+        };
+        assert_eq!(kind("天後", true), LayoutIssueKind::DataTruncated);
+        assert_eq!(kind("天後", false), LayoutIssueKind::TextOverflow);
+        assert_eq!(kind("斯德哥爾摩", true), LayoutIssueKind::TextTruncated);
+        assert!(LayoutIssueKind::DataTruncated.is_breakage());
+    }
+
+    #[test]
+    fn text_painted_inside_other_controls_is_audited() {
+        let kinds = |width: f32, height: f32, kind: PrimitiveKind| -> Vec<LayoutIssueKind> {
+            let prim = DrawPrimitive {
+                x: 16.0,
+                y: 16.0,
+                width,
+                height,
+                kind,
+            };
+            audit_primitives(&[prim], 336.0, 160.0, &ApproxTextMeasurer)
+                .into_iter()
+                .map(|i| i.kind)
+                .collect()
+        };
+        let button = |icon: Option<&str>| PrimitiveKind::Button {
+            action_id: "go".to_string(),
+            label: "重新連線".to_string(),
+            icon: icon.map(str::to_string),
+            size_hint: None,
+        };
+        assert_eq!(kinds(80.0, 28.0, button(None)), Vec::new());
+        assert_eq!(
+            kinds(40.0, 28.0, button(None)),
+            vec![LayoutIssueKind::TextOverflow]
+        );
+        assert_eq!(
+            kinds(80.0, 28.0, button(Some("reset"))),
+            vec![LayoutIssueKind::TextTruncated]
+        );
+        let bar = |value: &str| PrimitiveKind::ProgressBar {
+            label: "記憶體".to_string(),
+            ratio: 0.5,
+            value_text: value.to_string(),
+            color: SemanticColor::Accent,
+        };
+        assert_eq!(kinds(120.0, 30.0, bar("50%")), Vec::new());
+        assert_eq!(
+            kinds(70.0, 30.0, bar("120 / 256 GB")),
+            vec![
+                LayoutIssueKind::TextOverflow,
+                LayoutIssueKind::TextTruncated
+            ]
+        );
+        let ring = |value: &str| PrimitiveKind::RingGauge {
+            label: String::new(),
+            ratio: 0.5,
+            value_text: value.to_string(),
+            color: SemanticColor::Accent,
+            value_font_size: None,
+            stroke_width: None,
+        };
+        assert_eq!(kinds(80.0, 80.0, ring("12,349 天")), Vec::new());
+        assert_eq!(
+            kinds(40.0, 40.0, ring("12,349 天")),
+            vec![LayoutIssueKind::TextOverflow]
+        );
+    }
+
     /// 計數每次實際文字量測，用來確認快取命中時完全沒有重新排版。
     struct CountingMeasurer(std::cell::Cell<usize>);
 
@@ -2311,6 +2781,53 @@ mod tests {
             self.0.set(self.0.get() + 1);
             ApproxTextMeasurer.measure_text(content, size, weight, tabular_nums, max_width)
         }
+    }
+
+    /// 只有一段文字改變時只量那一段，結果與全部重量相同；記住的數量有上限。
+    #[test]
+    fn unchanged_text_is_not_measured_again() {
+        let list = |value: &str| {
+            let row = |name: &str, value: &str| UiNode::HStack {
+                gap: 6.0,
+                padding: 0.0,
+                children: vec![
+                    UiNode::text(name, 12.0, false),
+                    UiNode::text(value, 12.0, true),
+                ],
+            };
+            UiNode::VStack {
+                gap: 4.0,
+                padding: 14.0,
+                children: vec![
+                    row("處理器", value),
+                    row("記憶體", "31%"),
+                    row("磁碟", "62%"),
+                ],
+            }
+            .to_flat_nodes()
+        };
+        let measurer = CountingMeasurer(std::cell::Cell::new(0));
+        let mut engine = LayoutEngine::new();
+        let count = |engine: &mut LayoutEngine, value: &str| {
+            let before = measurer.0.get();
+            let got = engine
+                .compute_flat(&list(value), 160.0, 160.0, &measurer)
+                .expect("layout");
+            let calls = measurer.0.get() - before;
+            let fresh = LayoutEngine::new()
+                .compute_flat_uncached(&list(value), 160.0, 160.0, &ApproxTextMeasurer)
+                .expect("layout");
+            assert_eq!(got, fresh);
+            calls
+        };
+        let first = count(&mut engine, "7%");
+        let next = count(&mut engine, "100%");
+        assert!(next * 2 <= first, "{next} / {first}");
+        for at in 0..2 * MEASURE_GENERATION {
+            count(&mut engine, &format!("#{at}"));
+        }
+        let kept = engine.measured.recent.len() + engine.measured.older.len();
+        assert!(kept <= 2 * MEASURE_GENERATION, "{kept}");
     }
 
     /// 玻璃濃度改變字重後，同樣的內容要重新排版，不可沿用舊的寬度。
@@ -2347,6 +2864,42 @@ mod tests {
                 .width
         };
         assert_eq!([width(0), width(4), width(0)], [40.0, 44.0, 40.0]);
+    }
+
+    #[test]
+    fn range_bar_animation_reuses_cached_layout() {
+        let bar = |start, end, marker| UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                UiNode::text("週一", 13.0, false),
+                UiNode::RangeBar {
+                    start,
+                    end,
+                    marker,
+                    start_color: SemanticColor::Accent,
+                    end_color: SemanticColor::Warning,
+                },
+            ],
+        };
+        let measurer = CountingMeasurer(std::cell::Cell::new(0));
+        let mut engine = LayoutEngine::new();
+        engine
+            .compute_flat(&bar(0.1, 0.4, None).to_flat_nodes(), 160.0, 40.0, &measurer)
+            .expect("layout");
+        let calls = measurer.0.get();
+        for (start, end, marker) in [(0.2, 0.6, Some(0.3)), (f32::NAN, 2.0, Some(f32::NAN))] {
+            let nodes = bar(start, end, marker).to_flat_nodes();
+            let live = engine
+                .compute_flat(&nodes, 160.0, 40.0, &measurer)
+                .expect("layout");
+            assert_eq!((measurer.0.get(), engine.memo.len()), (calls, 1));
+            let fresh = LayoutEngine::new()
+                .compute_flat(&nodes, 160.0, 40.0, &measurer)
+                .expect("layout");
+            assert_eq!(live, fresh);
+            measurer.0.set(calls);
+        }
     }
 
     #[test]
@@ -2435,12 +2988,16 @@ mod tests {
                 *label = "資料磁碟".to_string();
             }
         }
-        let before = measurer.0.get();
-        let _ = engine
+        let live = engine
             .compute_flat(&changed, 336.0, 336.0, &measurer)
             .expect("layout succeeds");
-        assert!(measurer.0.get() > before);
-        assert_eq!(engine.memo.len(), 2);
+        assert_eq!(engine.memo.len(), 2, "重新排版");
+        assert_eq!(
+            live,
+            engine
+                .compute_flat_uncached(&changed, 336.0, 336.0, &measurer)
+                .expect("layout succeeds")
+        );
     }
 
     #[test]

@@ -5,10 +5,10 @@
 
 use super::{
     CARD_PADDING_DIP, CARD_PADDING_SLIM_DIP, Entry, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP,
-    NOT_FOUND, PLACEHOLDER, Quote, SemanticColor, StockStyle, StocksWidget, UPDATE_FAILED, UiNode,
-    WidgetSize, clip_name, column, detail_row, flush_right, format_pct, format_price,
-    group_thousands, index_alias, index_code, more_caption, opens, row, signed, small_text,
-    text_node,
+    NO_QUOTES, NOT_FOUND, PERIOD_LABEL, PERIOD_SHORT, PLACEHOLDER, Quote, SemanticColor,
+    StockStyle, StocksWidget, UPDATE_FAILED, UiNode, WidgetSize, clip_name, column, flush_right,
+    format_pct, format_price, group_thousands, index_alias, index_code, more_caption, opens,
+    period_caption, row, signed, small_text, text_node,
 };
 
 /// 1×2 的內容寬度 (DIP)。
@@ -118,75 +118,80 @@ fn card(padding: f32, gap: f32, children: Vec<UiNode>) -> UiNode {
 }
 
 impl StocksWidget {
-    /// 沒有代號時的 1×2 與 2×1。
-    pub(crate) fn slim_empty_card(size: WidgetSize) -> UiNode {
+    /// 沒有代號或完全沒有報價時的 1×2 與 2×1。
+    pub(crate) fn slim_empty_card(&self, size: WidgetSize) -> UiNode {
+        let narrow = size == WidgetSize::Narrow1x2;
+        let title = |text: &str| UiNode::Text {
+            content: if narrow {
+                format!("[center]{text}")
+            } else {
+                text.to_string()
+            },
+            size: FONT_BODY_MIN_DIP,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        };
+        let symbol = self.entries.first().map(|e| Self::narrow_names(e).0);
+        let (text, _) = self.empty_text();
+        let text = self.refresh.note().unwrap_or(text);
         let mut children = vec![UiNode::Spacer];
-        if size == WidgetSize::Narrow1x2 {
+        if narrow {
             let line = |text| centered(text, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Secondary);
-            children.extend([
-                centered("股市", FONT_BODY_MIN_DIP, 600, SemanticColor::Primary),
-                line("請在設定"),
-                line("輸入代號"),
-            ]);
+            children.push(row(
+                0.0,
+                vec![
+                    UiNode::Spacer,
+                    UiNode::Image {
+                        asset_id: "icon:stocks:secondary:plain@24".to_string(),
+                        corner_radius: 0.0,
+                    },
+                    UiNode::Spacer,
+                ],
+            ));
+            children.push(title(symbol.as_deref().unwrap_or("股市")));
+            if symbol.is_some() {
+                // 每行至多四個字
+                children.push(line(match text {
+                    "請稍後再試" => "請稍後",
+                    UPDATE_FAILED => "更新失敗",
+                    NO_QUOTES => "沒有報價",
+                    other => other,
+                }));
+            } else {
+                children.extend([line("請在設定"), line("輸入代號")]);
+            }
         } else {
-            children.extend([
-                text_node(
-                    "股市",
-                    FONT_BODY_MIN_DIP,
-                    600,
-                    SemanticColor::Primary,
-                    false,
-                ),
-                small_text("請在設定中輸入代號", FONT_SECONDARY_MIN_DIP, false),
-            ]);
+            children.push(title(symbol.as_deref().unwrap_or("股市")));
+            let text = if symbol.is_some() {
+                text
+            } else {
+                "請在設定中輸入代號"
+            };
+            children.push(small_text(text, FONT_SECONDARY_MIN_DIP, false));
         }
         children.push(UiNode::Spacer);
-        card(CARD_PADDING_SLIM_DIP, 2.0, children)
+        card(
+            CARD_PADDING_SLIM_DIP,
+            if narrow { 4.0 } else { 2.0 },
+            children,
+        )
     }
 
-    /// 完全沒有報價時的短句，1×2 每行至多四個字。
-    fn slim_empty_lines(&self) -> &'static [&'static str] {
-        if let Some(note) = self.refresh.note() {
-            return match note {
-                "請稍後再試" => &["請稍後", "再試"],
-                "更新失敗" => &["更新失敗"],
-                "剛更新過" => &["剛更新過"],
-                _ => &["更新中…"],
-            };
-        }
-        if self.last_failed {
-            &["無法取得", "報價"]
-        } else if self.syncing {
-            &["更新中…"]
-        } else if self.all_unknown() {
-            &[NOT_FOUND]
-        } else {
-            &["無資料"]
-        }
-    }
-
-    /// 需要注意的狀態，放在名稱的位置：更新的結果、過期的報價日期、沒有更新成功。
-    fn slim_mark(&self, first: &Entry, now_ms: u64) -> Option<(String, SemanticColor)> {
-        if let Some(note) = self.refresh.note() {
-            return Some((note.to_string(), SemanticColor::Secondary));
-        }
-        if let Some(date) = self.stale_date(now_ms) {
-            return Some((format!("{date} 報價"), SemanticColor::Warning));
-        }
-        self.small_mark(first, now_ms).or_else(|| {
+    /// 需要注意的狀態，放在名稱的位置：更新的結果、過期、沒有更新成功，或這一檔自己的報價時間。
+    fn slim_mark(
+        &self,
+        first: &Entry,
+        size: WidgetSize,
+        now_ms: u64,
+    ) -> Option<(String, String, SemanticColor)> {
+        self.title_mark(first, size, now_ms).or_else(|| {
             self.outdated_since(first).map(|at| {
-                (
-                    format!("{} 報價", self.format_local_short(at, now_ms)),
-                    SemanticColor::Secondary,
-                )
+                let time = self.format_local_short(at, now_ms);
+                (format!("{time} 報價"), time, SemanticColor::Secondary)
             })
         })
-    }
-
-    /// 過期報價的新舊，例如「4 天前」。
-    fn stale_age(&self, now_ms: u64) -> String {
-        let days = self.last_ok_s.map_or(1, |at| self.stale_days(at, now_ms));
-        format!("{days} 天前")
     }
 
     /// 1×2 頂端兩行：代號（指數為四個字以內的中文名稱，否則英文代碼）與放得下的名稱。
@@ -229,38 +234,25 @@ impl StocksWidget {
             ellipsis: true,
         }];
         let small = |text: &str, color| centered(text, FONT_SECONDARY_MIN_DIP, 500, color);
-        if self.is_empty() {
-            children.push(self.spark_node(first).with_width(NARROW_WIDTH));
-            children.extend(
-                self.slim_empty_lines()
-                    .iter()
-                    .map(|line| small(line, SemanticColor::Secondary)),
-            );
-            return card(CARD_PADDING_SLIM_DIP, 0.0, children);
-        }
-        match self.slim_mark(first, now_ms) {
-            // 「12/10 報價」放不下，單獨的日期看不出意思
-            Some((_, SemanticColor::Warning)) => {
-                children.push(small(&self.stale_age(now_ms), SemanticColor::Warning));
-            }
-            // 只有時間放得下
-            Some((mark, color)) => {
-                let mark = mark.strip_suffix(" 報價").unwrap_or(&mark);
-                if mark == "請稍後再試" {
-                    children.push(small("請稍後", color));
+        match self.slim_mark(first, WidgetSize::Narrow1x2, now_ms) {
+            Some((_, short, color)) => {
+                let short = if short == "請稍後再試" {
+                    "請稍後"
                 } else {
-                    children.push(small(mark, color));
-                }
+                    &short
+                };
+                children.push(small(short, color));
             }
             None if first.unknown => children.push(small(NOT_FOUND, SemanticColor::Secondary)),
             None if !name.is_empty() => children.push(small(&name, SemanticColor::Secondary)),
             None => {}
         }
-        children.push(if Self::has_spark(first) {
-            self.spark_node(first).with_width(NARROW_WIDTH)
+        if Self::has_spark(first) {
+            children.push(small(PERIOD_SHORT, SemanticColor::Tertiary));
+            children.push(Self::neutral_spark(first).with_width(NARROW_WIDTH));
         } else {
-            UiNode::Spacer
-        });
+            children.push(UiNode::Spacer);
+        }
         let (price, size) = Self::price_in(first, 17.0, 14.0, NARROW_WIDTH);
         let mut today = vec![centered(&price, size, 600, self.price_color(first))];
         if let Some((_, pct)) = first.quote.as_ref().and_then(Quote::change) {
@@ -277,48 +269,33 @@ impl StocksWidget {
 
     /// 2×1：上列代號與名稱，下列左為價格、右為漲跌幅。
     pub(crate) fn render_short(&self, first: &Entry, now_ms: u64) -> UiNode {
-        let hint = if self.is_empty() {
-            None
-        } else {
-            self.slim_mark(first, now_ms)
-                .map(|(text, color)| {
-                    let symbol = text_width(&first.symbol, 13.0);
-                    let fits = symbol + 6.0 + text_width(&text, FONT_SECONDARY_MIN_DIP);
-                    if color == SemanticColor::Warning && fits > SHORT_WIDTH {
-                        (self.stale_age(now_ms), color)
-                    } else {
-                        (text, color)
-                    }
-                })
-                .map(|(text, color)| text_node(text, FONT_SECONDARY_MIN_DIP, 500, color, true))
-        };
+        let hint =
+            self.slim_mark(first, WidgetSize::Short2x1, now_ms)
+                .map(|(long, short, color)| {
+                    let symbol = text_width(&Self::symbol_label(first, 14), 13.0);
+                    let left = SHORT_WIDTH - symbol - 6.0;
+                    let fits = text_width(&long, FONT_SECONDARY_MIN_DIP) <= left;
+                    let text = if fits { long } else { short };
+                    text_node(text, FONT_SECONDARY_MIN_DIP, 500, color, true)
+                });
         let head = row(6.0, self.symbol_name_cells(first, 14, hint, now_ms));
-        let body = if self.is_empty() {
-            let text = if self.last_failed && self.refresh.note().is_none() {
-                UPDATE_FAILED.to_string()
-            } else {
-                self.slim_empty_lines().concat()
-            };
-            small_text(text, 15.0, false)
-        } else {
-            let pct = first
-                .quote
-                .as_ref()
-                .and_then(Quote::change)
-                .map(|(_, pct)| format_pct(pct));
-            let taken = pct
-                .as_ref()
-                .map_or(0.0, |t| text_width(t, FONT_BODY_MIN_DIP) + 8.0);
-            let (price, size) = Self::price_in(first, 22.0, 15.0, SHORT_WIDTH - taken);
-            let mut cells = vec![
-                text_node(price, size, 600, self.price_color(first), true),
-                UiNode::Spacer,
-            ];
-            cells.extend(
-                pct.map(|t| text_node(t, FONT_BODY_MIN_DIP, 600, self.entry_color(first), true)),
-            );
-            row(4.0, cells)
-        };
+        let pct = first
+            .quote
+            .as_ref()
+            .and_then(Quote::change)
+            .map(|(_, pct)| format_pct(pct));
+        let taken = pct
+            .as_ref()
+            .map_or(0.0, |t| text_width(t, FONT_BODY_MIN_DIP) + 8.0);
+        let (price, size) = Self::price_in(first, 22.0, 15.0, SHORT_WIDTH - taken);
+        let mut cells = vec![
+            text_node(price, size, 600, self.price_color(first), true),
+            UiNode::Spacer,
+        ];
+        cells.extend(
+            pct.map(|t| text_node(t, FONT_BODY_MIN_DIP, 600, self.entry_color(first), true)),
+        );
+        let body = row(4.0, cells);
         card(
             CARD_PADDING_SLIM_DIP,
             2.0,
@@ -332,14 +309,14 @@ impl StocksWidget {
 
     pub(crate) fn render_tall(&self, first: &Entry, now_ms: u64) -> UiNode {
         match self.shown_style() {
-            StockStyle::Watchlist => self.tall_watchlist(now_ms),
+            StockStyle::Watchlist => self.tall_watchlist(first, now_ms),
             StockStyle::Focus => self.tall_focus(first, now_ms),
         }
     }
 
-    /// 2×4 清單：標題列、至多四檔、更新時間。四檔時走勢線在價格左側，三檔以下與 4×2 清單
+    /// 2×4 清單：標題列與至多四檔。四檔時走勢線在價格左側，三檔以下與 4×2 清單
     /// 相同為兩行報價，走勢線佔滿整行。
-    fn tall_watchlist(&self, now_ms: u64) -> UiNode {
+    fn tall_watchlist(&self, first: &Entry, now_ms: u64) -> UiNode {
         let compact = self.entries.len() >= TALL_COMPACT_FROM;
         let limit = if compact {
             TALL_COMPACT_ROWS
@@ -347,40 +324,34 @@ impl StocksWidget {
             TALL_ROWS
         };
         let shown = &self.entries[..self.entries.len().min(limit)];
-        let mut children = vec![self.tall_title(shown.len())];
+        let more = more_caption(self.entries.len(), shown.len());
+        let place = (WidgetSize::Tall2x4, TALL_WIDTH);
+        // 四檔時走勢線旁寫不下一個月漲跌幅：線用中性色，最下面說明一次期間
+        let charts = shown.len() == TALL_ROWS && shown.iter().any(Self::has_spark);
+        let (note, foot) = if charts { (None, more) } else { (more, None) };
+        let mut children = vec![self.list_title(first, place, note, now_ms)];
         children.extend(shown.iter().map(|entry| {
             if compact {
                 self.compact_row(entry, 10, now_ms)
             } else if shown.len() == TALL_ROWS {
                 self.tall_row(entry, now_ms)
             } else {
-                column(
-                    2.0,
-                    vec![self.compact_row(entry, 12, now_ms), self.spark_node(entry)],
-                )
+                let mut block = vec![self.compact_row(entry, 12, now_ms)];
+                block.extend(self.month_spark(entry));
+                column(2.0, block)
             }
         }));
-        children.push(self.compact_status_node(now_ms));
+        if charts {
+            let mut cells = vec![period_caption(), UiNode::Spacer];
+            cells.extend(foot);
+            children.push(row(6.0, cells));
+        }
         let gap = match shown.len() {
-            TALL_COMPACT_ROWS => 3.0,
-            TALL_ROWS => 9.0,
+            TALL_COMPACT_ROWS => 5.0,
+            TALL_ROWS => 7.0,
             _ => 12.0,
         };
         card(CARD_PADDING_DIP, gap, children)
-    }
-
-    /// 2×4 清單的標題列：「股市」、沒列出來的檔數與更新按鈕。
-    fn tall_title(&self, shown: usize) -> UiNode {
-        let mut children = vec![text_node(
-            "股市",
-            13.0,
-            600,
-            SemanticColor::Secondary,
-            false,
-        )];
-        children.extend(more_caption(self.entries.len(), shown));
-        children.extend([UiNode::Spacer, self.refresh.button()]);
-        row(6.0, children)
     }
 
     /// 2×4 四檔清單的一檔：上列代號與名稱，下列左為走勢線、右為價格與漲跌幅。
@@ -393,8 +364,7 @@ impl StocksWidget {
                 row(
                     8.0,
                     vec![
-                        self.spark_node(entry)
-                            .with_width(TALL_WIDTH - TALL_PRICE_WIDTH - 8.0),
+                        Self::neutral_spark(entry).with_width(TALL_WIDTH - TALL_PRICE_WIDTH - 8.0),
                         column(
                             0.0,
                             vec![
@@ -418,35 +388,27 @@ impl StocksWidget {
         opens(entry, lines)
     }
 
-    /// 2×4 單一焦點：名稱、價格、漲跌與昨收，中間是一個月走勢與期間高低價，底部是更新時間。
+    /// 2×4 單一焦點：名稱、價格與漲跌，中間是一個月走勢，底部是昨收與期間的明細。
     fn tall_focus(&self, first: &Entry, now_ms: u64) -> UiNode {
-        let mut children = vec![self.symbol_title_row(first, 12, None, now_ms)];
-        if self.is_empty() {
-            children.push(self.empty_message(now_ms));
-            children.push(self.spark_node(first));
-            return card(CARD_PADDING_DIP, 6.0, children);
-        }
         let (price, size) = Self::price_in(first, 30.0, 20.0, TALL_WIDTH);
-        let mut today = vec![
+        let today = vec![
             text_node(price, size, 500, self.price_color(first), true),
             self.change_or_pct(first, TALL_WIDTH),
         ];
-        if let Some(prev) = first.quote.as_ref().and_then(|q| q.prev_close) {
-            today.push(detail_row("昨收", format_price(prev)));
-        }
-        children.push(opens(first, column(2.0, today)));
-        // 期間說明、走勢線與高低價是同一組，與上面當日的數字分開
+        let mut children = vec![
+            self.symbol_title_row(first, 12, (WidgetSize::Tall2x4, TALL_WIDTH), now_ms),
+            opens(first, column(2.0, today)),
+        ];
+        let facts = column(3.0, self.facts(first, 4, now_ms));
         if Self::has_spark(first) {
-            let mut month = vec![self.period_row(first), self.period_spark(first)];
-            if let Some((high, low)) = first.quote.as_ref().and_then(|q| q.spark_range) {
-                month.push(detail_row("最高", format_price(high)));
-                month.push(detail_row("最低", format_price(low)));
-            }
-            children.push(column(2.0, month));
+            let month = vec![
+                self.period_row(PERIOD_LABEL, first),
+                self.period_spark(first),
+            ];
+            children.extend([column(2.0, month), facts]);
         } else {
-            children.push(UiNode::Spacer);
+            children.extend([facts, UiNode::Spacer]);
         }
-        children.push(self.compact_status_node(now_ms));
         card(CARD_PADDING_DIP, 8.0, children)
     }
 

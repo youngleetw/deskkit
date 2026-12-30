@@ -1,4 +1,4 @@
-//! 兩種模式的資料、字詞與版面測試；實際排版由宿主的版面稽核檢查。
+//! 各種風格的資料、字詞與版面測試；實際排版由宿主的版面稽核檢查。
 
 use deskkit_sdk::{
     BatteryPart, BatteryPartKind, BatteryPrecision, BatterySnapshot, FONT_CAPTION_MIN_DIP,
@@ -11,12 +11,33 @@ use crate::shared::{wrap_name, wrap_name_anywhere};
 
 const SIZES: [WidgetSize; 7] = WidgetSize::ALL;
 
-const STYLES: [&str; 4] = [
-    "mode = multi-device\nmulti_device_display_style = bars",
-    "mode = multi-device\nmulti_device_display_style = rings",
-    "mode = single-device\nsingle_device_display_style = ring",
-    "mode = single-device\nsingle_device_display_style = horizontal_bar",
+/// 全部裝置的每一種風格，順序與 [`Style`](crate::modes::Style) 相同。
+const ALL: [&str; 5] = [
+    "power_display_style = bars",
+    "power_display_style = rings",
+    "power_display_style = concentric",
+    "power_display_style = columns",
+    "power_display_style = number",
 ];
+const BARS: &str = ALL[0];
+const RINGS: &str = ALL[1];
+const CONCENTRIC: &str = ALL[2];
+const COLUMNS: &str = ALL[3];
+const NUMBER: &str = ALL[4];
+
+/// 只看一部裝置的每一種風格。
+const ONE: [&str; 5] = [
+    "shown_devices = auto_lowest\npower_display_style = bars",
+    "shown_devices = auto_lowest\npower_display_style = rings",
+    "shown_devices = auto_lowest\npower_display_style = concentric",
+    "shown_devices = auto_lowest\npower_display_style = columns",
+    "shown_devices = auto_lowest\npower_display_style = number",
+];
+
+/// 兩者合起來。
+fn styles() -> impl Iterator<Item = &'static str> {
+    ALL.into_iter().chain(ONE)
+}
 
 fn device(name: &str, percent: u8, charging: bool) -> WirelessDeviceBattery {
     WirelessDeviceBattery {
@@ -47,6 +68,11 @@ fn widget(config: &str, batch: &MaskedTelemetryBatch) -> PowerWidget {
     widget.on_init(config).expect("init");
     widget.on_telemetry(batch);
     widget
+}
+
+/// 只看一部的風格改為指定的裝置；全部裝置的不變。
+fn aimed(style: &str, target: &str) -> String {
+    style.replace("auto_lowest", target)
 }
 
 fn flat(widget: &PowerWidget, size: WidgetSize) -> Vec<FlatUiNode> {
@@ -92,6 +118,25 @@ fn rings(widget: &PowerWidget, size: WidgetSize) -> Vec<(f32, SemanticColor)> {
         .collect()
 }
 
+/// 宿主繪製的同心圓與直條（`nested:…`、`cell:…`）。
+fn graphs(widget: &PowerWidget, size: WidgetSize) -> Vec<String> {
+    flat(widget, size)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Image { asset_id, .. }
+                if asset_id.starts_with("nested:") || asset_id.starts_with("cell:") =>
+            {
+                assert!(
+                    n.accessible_label
+                        .is_some_and(|label| label.starts_with("電量 "))
+                );
+                Some(asset_id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn manifest_matches_the_code() {
     let manifest = WidgetManifest::from_toml_str(include_str!("../manifest.toml")).expect("toml");
@@ -107,13 +152,22 @@ fn manifest_matches_the_code() {
         Some(80),
         vec![device("A", 40, false), device("B", 60, true)],
     );
-    for mode in ["multi-device", "single-device"] {
-        let only_mode = widget(&format!("mode = {mode}"), &data);
-        let all_defaults = widget(&format!("{config}\nmode = {mode}"), &data);
-        for size in SIZES {
-            assert_eq!(flat(&only_mode, size), flat(&all_defaults, size));
-        }
+    let (bare, defaults) = (widget("", &data), widget(&config, &data));
+    for size in SIZES {
+        assert_eq!(flat(&bare, size), flat(&defaults, size));
     }
+    // 小工具庫與外觀選單列出的風格就是這五種
+    let offered = manifest
+        .config
+        .iter()
+        .find(|field| field.key == "power_display_style")
+        .map(|field| {
+            let values = field.options.iter();
+            values
+                .map(|o| format!("power_display_style = {}", o.value))
+                .collect::<Vec<_>>()
+        });
+    assert_eq!(offered.unwrap_or_default(), ALL);
 }
 
 /// 沒有裝置可顯示、但有認得的裝置等著開啟時說有幾個，點了開啟設定頁；已經有裝置的卡片完全不變。
@@ -127,7 +181,7 @@ fn waiting_devices_are_mentioned_only_on_an_empty_card() {
     };
     let empty = batch(None, Vec::new());
     let shown = batch(None, vec![device("A", 40, false)]);
-    for style in STYLES {
+    for style in styles() {
         let config = format!("{style}\n{WAITING}");
         for size in SIZES {
             let card = widget(&config, &empty);
@@ -150,33 +204,51 @@ fn waiting_devices_are_mentioned_only_on_an_empty_card() {
 }
 
 #[test]
-fn unknown_or_missing_mode_is_the_overview() {
+fn unknown_settings_are_the_defaults() {
     let data = batch(Some(80), vec![device("A", 40, false)]);
-    let expected = flat(&widget("mode = multi-device", &data), WidgetSize::Large4x4);
-    for config in ["", "mode = nope"] {
+    let expected = flat(&widget(BARS, &data), WidgetSize::Large4x4);
+    // 舊版的 `mode` 由宿主在讀取時換掉，小工具不認得
+    for config in ["", "power_display_style = nope", "mode = single-device"] {
         assert_eq!(flat(&widget(config, &data), WidgetSize::Large4x4), expected);
     }
 }
 
+/// 五種風格在每一種尺寸、每一種台數都不一樣，全部裝置與只看一部也不同。
 #[test]
-fn switching_modes_leaves_nothing_behind() {
+fn every_style_looks_different() {
+    for count in 1..=4_u8 {
+        let wireless = (0..count).map(|i| device(&format!("D{i}"), 20 + i, false));
+        let data = batch(None, wireless.collect());
+        for size in SIZES {
+            for looks in [ALL, ONE] {
+                let cards = looks.map(|style| flat(&widget(style, &data), size));
+                for (i, card) in cards.iter().enumerate() {
+                    assert!(!cards[..i].contains(card), "{size:?} {count} {}", looks[i]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn switching_settings_leaves_nothing_behind() {
     let data = batch(
         Some(80),
         vec![device("A", 40, false), device("B", 9, false)],
     );
-    let mut switched = widget("mode = single-device\ndevice_keyword = A", &data);
+    let mut switched = widget("shown_devices = device:A", &data);
     switched
-        .on_config_changed("mode = multi-device")
+        .on_config_changed("shown_devices = all")
         .expect("config");
-    let fresh = widget("mode = multi-device", &data);
+    let fresh = widget("", &data);
     for size in SIZES {
         assert_eq!(flat(&switched, size), flat(&fresh, size));
     }
-    // 只送出其他鍵時維持目前的模式
-    let mut single = widget("mode = single-device", &data);
+    // 只送出其他鍵時維持目前的選擇；兩個開關只影響「全部裝置」
+    let mut single = widget(ONE[1], &data);
     let before = flat(&single, WidgetSize::Small2x2);
     single
-        .on_config_changed("show_wireless = true")
+        .on_config_changed("show_wireless = false")
         .expect("ok");
     assert_eq!(flat(&single, WidgetSize::Small2x2), before);
 }
@@ -194,7 +266,7 @@ fn every_device_count_keeps_text_readable() {
             .collect();
         for host in [None, Some(55)] {
             let data = batch(host, wireless.clone());
-            for style in STYLES {
+            for style in styles() {
                 let widget = widget(style, &data);
                 for size in SIZES {
                     for node in flat(&widget, size) {
@@ -219,7 +291,7 @@ fn visible_devices(widget: &PowerWidget, size: WidgetSize, count: u8) -> usize {
 
 #[test]
 fn every_overview_shows_percentages_and_counts_the_rest() {
-    for style in &STYLES[..2] {
+    for style in ALL {
         for count in 2..=12_u8 {
             let wireless = (0..count).map(|i| device(&format!("D{i}"), 20 + i, false));
             let widget = widget(style, &batch(None, wireless.collect()));
@@ -245,10 +317,48 @@ fn style_changes_every_size() {
         .collect();
     for count in 2..=4 {
         let data = batch(None, wireless[..count].to_vec());
-        let [bars, rings_style] = [STYLES[0], STYLES[1]].map(|style| widget(style, &data));
+        let count_of = |style, size| {
+            let widget = widget(style, &data);
+            let graphs = graphs(&widget, size);
+            let nested = graphs.iter().filter(|g| g.starts_with("nested:")).count();
+            (rings(&widget, size).len(), nested, graphs.len() - nested)
+        };
         for size in SIZES {
-            assert!(rings(&bars, size).is_empty(), "{size:?}");
-            assert!(!rings(&rings_style, size).is_empty(), "{size:?}");
+            assert_eq!(count_of(BARS, size), (0, 0, 0), "{size:?}");
+            assert_eq!(count_of(NUMBER, size), (0, 0, 0), "{size:?}");
+            assert_eq!(count_of(CONCENTRIC, size), (0, 1, 0), "{size:?}");
+            let (rings, nested, cells) = count_of(RINGS, size);
+            assert!(rings >= 2 && nested + cells == 0, "{size:?}");
+            let (rings, nested, cells) = count_of(COLUMNS, size);
+            assert!(cells >= 2 && rings + nested == 0, "{size:?}");
+        }
+    }
+}
+
+/// 2×2 最多四台都看得到，五台以上才寫另有幾台。
+#[test]
+fn small_cards_show_up_to_four_devices() {
+    let size = WidgetSize::Small2x2;
+    for style in [BARS, RINGS, COLUMNS] {
+        for count in 2..=6_u8 {
+            let wireless = (0..count).map(|i| device(&format!("D{i}"), 20 + i, false));
+            let widget = widget(style, &batch(None, wireless.collect()));
+            let shown = visible_devices(&widget, size, count);
+            assert_eq!(shown, usize::from(count.min(4)), "{style}");
+            assert_eq!(says(&widget, size, "另有"), count > 4, "{style}");
+        }
+    }
+}
+
+/// 一台的 4×4 還沒有走勢時，細節一項一列，類型不寫兩次。
+#[test]
+fn one_device_without_a_trend_lists_its_details() {
+    let data = batch(None, vec![device("A", 40, false)]);
+    for style in ALL {
+        let all = texts(&widget(style, &data), WidgetSize::Large4x4);
+        assert_eq!(all.iter().filter(|t| *t == "滑鼠").count(), 1, "{style}");
+        for name in ["類型", "連線方式", "低電量提醒"] {
+            assert!(all.iter().any(|t| t == name), "{style} {name}");
         }
     }
 }
@@ -265,14 +375,14 @@ fn a_low_host_battery_shows_state_and_remaining_time() {
     // 本機與 1–3 台無線裝置一起、或單獨顯示時都要看得到還能用多久
     for others in 0..=3 {
         data.wireless_devices = Some((0..others).map(|i| device("A", 60 + i, false)).collect());
-        for style in STYLES {
-            let widget = widget(&format!("{style}\ntarget_mode = host"), &data);
+        for style in styles() {
+            let widget = widget(&aimed(style, "host"), &data);
             for size in SIZES {
-                // 4×2 與 2×2 的多台圓環只有圖示與百分比，沒有文字欄
+                // 小尺寸的多台圖形只有圖示與百分比，沒有文字欄
                 let icons_only = others > 0
-                    && STYLES[..2].contains(&style)
+                    && ALL.contains(&style)
                     && (size.is_slim()
-                        || style == STYLES[1]
+                        || [RINGS, CONCENTRIC, COLUMNS].contains(&style)
                             && matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2));
                 if !icons_only {
                     assert!(shows(&widget, size, "25 分鐘"), "{style} {size:?} {others}");
@@ -285,23 +395,18 @@ fn a_low_host_battery_shows_state_and_remaining_time() {
 }
 
 #[test]
-fn large_list_shows_the_fifth_device_percent() {
-    let wireless: Vec<_> = (0..5)
-        .map(|i| device(&format!("D{i}"), 50 + i, false))
-        .collect();
-    let widget = widget(STYLES[1], &batch(None, wireless));
-    assert_eq!(rings(&widget, WidgetSize::Large4x4).len(), 4);
-    assert!(has(&widget, WidgetSize::Large4x4, "54%"));
-}
-
-#[test]
 fn loading_differs_from_a_desktop_without_devices() {
-    for style in STYLES {
+    for style in styles() {
         let loading = PowerWidget::default();
         assert!(has(&loading, WidgetSize::Small2x2, "更新中…"));
         let desktop = widget(style, &batch(None, Vec::new()));
         for size in SIZES {
-            assert!(says(&desktop, size, "沒有可顯示的裝置"), "{style} {size:?}");
+            let text = if size.is_slim() {
+                "沒有裝置"
+            } else {
+                "沒有可顯示的裝置"
+            };
+            assert!(says(&desktop, size, text), "{style} {size:?}");
             assert!(!says(&desktop, size, "更新中…"));
         }
     }
@@ -320,7 +425,7 @@ fn coarse_levels_are_labelled_and_still_warn() {
     };
     let steps = batch(None, vec![coarse(70, BatteryPrecision::Step)]);
     let words = batch(None, vec![coarse(10, BatteryPrecision::Level)]);
-    for style in STYLES {
+    for style in styles() {
         let (steps, words) = (widget(style, &steps), widget(style, &words));
         for size in SIZES {
             assert!(has(&steps, size, "約 70%"), "{style} {size:?}");
@@ -342,7 +447,7 @@ fn waiting_for_too_long_becomes_no_data() {
     assert!(!widget.on_telemetry(&empty(1_000)));
     assert!(has(&widget, WidgetSize::Medium4x2, "更新中…"));
     assert!(widget.on_telemetry(&empty(6_000)));
-    assert!(has(&widget, WidgetSize::Medium4x2, "無資料"));
+    assert!(has(&widget, WidgetSize::Medium4x2, "無法取得電量"));
 }
 
 #[test]
@@ -357,7 +462,10 @@ fn colours_follow_the_threshold_and_charging() {
     let color = |percent, charging, config: &str| {
         let data = batch(None, vec![device("A", percent, charging)]);
         rings(
-            &widget(&format!("mode = single-device\n{config}"), &data),
+            &widget(
+                &format!("shown_devices = auto_lowest\npower_display_style = rings\n{config}"),
+                &data,
+            ),
             WidgetSize::Small2x2,
         )[0]
         .1
@@ -423,23 +531,23 @@ fn target_selection_and_keyword() {
     );
     let title = |config: &str| {
         texts(
-            &widget(&format!("mode = single-device\n{config}"), &data),
+            &widget(
+                &format!("shown_devices = auto_lowest\npower_display_style = rings\n{config}"),
+                &data,
+            ),
             WidgetSize::Small2x2,
         )[0]
         .clone()
     };
     // 充電中的裝置排在未充電之後
     assert_eq!(title(""), "K3");
-    assert_eq!(title("target_mode = host"), "本機");
-    assert_eq!(title("target_mode = slot_1"), "MX Master");
-    assert_eq!(title("target_mode = slot_2"), "AirPods");
-    assert_eq!(
-        title("target_mode = host\ndevice_keyword = airpods"),
-        "AirPods"
-    );
-    assert_eq!(title("target_mode = device:AirPods"), "AirPods");
-    assert_eq!(title("target_mode = match:mx"), "MX Master");
-    assert_eq!(title("target_mode = nope"), "K3");
+    assert_eq!(title("shown_devices = host"), "本機");
+    assert_eq!(title("shown_devices = slot_1"), "MX Master");
+    assert_eq!(title("shown_devices = slot_2"), "AirPods");
+    assert_eq!(title("shown_devices = match:airpods"), "AirPods");
+    assert_eq!(title("shown_devices = device:AirPods"), "AirPods");
+    assert_eq!(title("shown_devices = match:mx"), "MX Master");
+    assert_eq!(title("shown_devices = nope"), "K3");
 }
 
 /// 同名的兩部以順序分辨；選的那一部不在時說明，不改成另一部。
@@ -449,7 +557,7 @@ fn a_chosen_device_is_never_replaced_by_another() {
         Some(70),
         vec![device("AirPods", 8, false), device("AirPods", 64, false)],
     );
-    let second = "mode = single-device\ntarget_mode = device#2:AirPods";
+    let second = "shown_devices = device#2:AirPods";
     let one = batch(Some(70), vec![device("AirPods", 8, false)]);
     for size in SIZES {
         assert!(has(&widget(second, &both), size, "64%"), "{size:?}");
@@ -468,23 +576,23 @@ fn a_chosen_device_is_never_replaced_by_another() {
 fn missing_targets_explain_themselves() {
     let data = batch(None, vec![device("A", 50, false)]);
     let shows = |config: &str, text: &str| {
-        let widget = widget(&format!("mode = single-device\n{config}"), &data);
+        let widget = widget(
+            &format!("shown_devices = auto_lowest\npower_display_style = rings\n{config}"),
+            &data,
+        );
         SIZES.into_iter().all(|size| says(&widget, size, text))
     };
-    assert!(shows("target_mode = host", "未偵測到電池"));
-    assert!(shows("target_mode = slot_3", "這部裝置沒有連線"));
-    assert!(shows(
-        "target_mode = slot_3\ndevice_keyword = Buds",
-        "這部裝置沒有連線"
-    ));
-    let named = widget("mode = single-device\ndevice_keyword = Buds", &data);
+    assert!(shows("shown_devices = host", "沒有電池"));
+    assert!(shows("shown_devices = slot_3", "這部裝置沒有連線"));
+    assert!(shows("shown_devices = match:Buds", "這部裝置沒有連線"));
+    let named = widget("shown_devices = match:Buds", &data);
     assert!(has(&named, WidgetSize::Medium4x2, "Buds"));
 }
 
 #[test]
 fn host_facts_appear_only_when_reported() {
     let mut data = batch(Some(80), Vec::new());
-    let config = "mode = single-device\ntarget_mode = host";
+    let config = "shown_devices = host";
     let bare = texts(&widget(config, &data), WidgetSize::Large4x4);
     assert!(!bare.iter().any(|t| t == "電池健康度" || t == "剩餘時間"));
     if let Some(battery) = data.battery.as_mut() {
@@ -584,7 +692,7 @@ fn every_card_with_a_title_row_can_refresh() {
         ),
     ];
     for data in samples {
-        for style in STYLES {
+        for style in styles() {
             let mut widget = widget(style, &data);
             for size in SIZES {
                 let expected: &[(String, String)] = &[("refresh".into(), "refresh:quiet".into())];
@@ -623,7 +731,7 @@ fn the_refresh_button_is_in_the_top_row() {
         batch(Some(80), vec![device("A", 40, false)]),
     ];
     for data in samples {
-        for style in STYLES {
+        for style in styles() {
             let widget = widget(style, &data);
             for size in SIZES.into_iter().filter(|size| !size.is_slim()) {
                 let nodes = flat(&widget, size);
@@ -657,7 +765,7 @@ fn the_refresh_button_is_in_the_top_row() {
 #[test]
 fn a_charging_bolt_does_not_change_the_bar_length() {
     let data = batch(None, vec![device("A", 20, false), device("B", 100, true)]);
-    let nodes = flat(&widget(STYLES[0], &data), WidgetSize::Short2x1);
+    let nodes = flat(&widget(BARS, &data), WidgetSize::Short2x1);
     let widths: Vec<_> = nodes
         .iter()
         .filter(|n| matches!(n.kind, FlatNodeKind::HStack))
@@ -676,7 +784,7 @@ fn the_trend_starts_empty_and_grows_from_real_readings() {
             _ => None,
         })
     };
-    for style in STYLES {
+    for style in styles() {
         let mut widget = widget(style, &batch(Some(80), vec![device("A", 40, false)]));
         for size in SIZES {
             assert_eq!(chart(&widget, size), None, "{style} {size:?}");
@@ -696,6 +804,32 @@ fn the_trend_starts_empty_and_grows_from_real_readings() {
     }
 }
 
+/// 電量沒有變化時不畫一條水平線，改寫維持在多少；示意紀錄可以畫出走勢。
+#[test]
+fn a_flat_history_is_a_sentence_instead_of_a_line() {
+    let charted = |widget: &PowerWidget, size| {
+        let is_chart = |n: &FlatUiNode| matches!(n.kind, FlatNodeKind::Sparkline { .. });
+        flat(widget, size).iter().any(is_chart)
+    };
+    let size = WidgetSize::XLarge6x4;
+    for style in ONE {
+        let mut widget = widget(style, &batch(None, vec![device("A", 54, false)]));
+        for step in 0..8_u8 {
+            let mut data = batch(None, vec![device("A", 54 - step / 7, false)]);
+            data.timestamp_ms = 1_796_869_800_000 + u64::from(step) * 900_000;
+            widget.on_telemetry(&data);
+        }
+        assert!(!charted(&widget, size), "{style}");
+        assert!(says(&widget, size, "近 2 小時維持在 53–54%"), "{style}");
+        // 最後一格與目前的讀數同一個時段：60、57、54、53
+        let slot = (1_796_869_800_000_u64 + 7 * 900_000) / 900_000;
+        let line = format!("preview_state = battery_history|A\t{slot}\tDMDJDGDF");
+        widget.on_config_changed(&line).expect("config");
+        assert!(charted(&widget, size), "{style}");
+        assert!(has(&widget, size, "用掉 7%"), "{style}");
+    }
+}
+
 /// 單一裝置只寫那一部的細節：耳機的卡片不列出筆電的健康度。
 #[test]
 fn a_single_device_card_is_about_that_device() {
@@ -705,9 +839,9 @@ fn a_single_device_card_is_about_that_device() {
         battery.health_pct = Some(90);
         battery.full_charged_capacity_mwh = Some(60_000);
     }
-    for style in &STYLES[2..] {
+    for style in ONE {
         let wireless = widget(style, &data);
-        let host = widget(&format!("{style}\ntarget_mode = host"), &data);
+        let host = widget(&aimed(style, "host"), &data);
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
             assert!(!has(&wireless, size, "電池健康度"), "{style} {size:?}");
             assert!(has(&wireless, size, "連線方式"), "{style} {size:?}");
@@ -753,7 +887,7 @@ fn icons(widget: &PowerWidget, size: WidgetSize, name: &str) -> usize {
 #[test]
 fn earbuds_show_three_values_where_there_is_room() {
     let data = earbuds([(Some(9), false), (Some(71), false), (None, false)], None);
-    for style in &STYLES[2..] {
+    for style in ONE {
         let widget = widget(style, &data);
         for size in SIZES {
             assert!(has(&widget, size, "9%"), "{style} {size:?}");
@@ -773,15 +907,18 @@ fn earbuds_show_three_values_where_there_is_room() {
     let mut list = data;
     let others = [device("A", 50, false), device("B", 60, false)];
     list.wireless_devices.as_mut().expect("裝置").extend(others);
-    let tall = widget(&format!("{}\ndevice_keyword = airpods", STYLES[2]), &list);
+    let tall = widget(&aimed(ONE[1], "match:airpods"), &list);
     for text in ["左耳", "右耳", "充電盒"] {
         assert!(has(&tall, WidgetSize::Tall2x4, text), "{text}");
     }
-    let bars = widget(STYLES[0], &list);
+    let bars = widget(BARS, &list);
+    // 2×2 兩台時才有名稱與細節，三台以上一台一行
+    let mut pair = list.clone();
+    pair.wireless_devices.as_mut().expect("裝置").truncate(2);
     for (widget, size) in [
-        (&bars, WidgetSize::Small2x2),
+        (&widget(BARS, &pair), WidgetSize::Small2x2),
         (&bars, WidgetSize::Large4x4),
-        (&widget(STYLES[1], &list), WidgetSize::XLarge6x4),
+        (&widget(RINGS, &list), WidgetSize::XLarge6x4),
     ] {
         let line = texts(widget, size)
             .into_iter()
@@ -801,13 +938,13 @@ fn extra_large_cards_use_their_area() {
     if let Some(battery) = data.battery.as_mut() {
         battery.health_pct = Some(90);
     }
-    let pair = widget(STYLES[0], &data);
+    let pair = widget(BARS, &data);
     for text in ["電池健康度", "連線方式", "低電量提醒"] {
         assert!(has(&pair, WidgetSize::XLarge6x4, text), "{text}");
     }
     data.wireless_devices = Some(["A", "B", "C"].map(|n| device(n, 40, false)).to_vec());
     data.battery = batch(None, Vec::new()).battery;
-    let three = texts(&widget(STYLES[0], &data), WidgetSize::XLarge6x4);
+    let three = texts(&widget(BARS, &data), WidgetSize::XLarge6x4);
     assert_eq!(three.iter().filter(|t| *t == "藍牙").count(), 3);
 }
 
@@ -818,7 +955,7 @@ fn old_readings_are_dimmed_and_dated() {
         [(Some(9), true), (Some(71), true), (Some(45), true)],
         Some(12),
     );
-    for style in STYLES {
+    for style in styles() {
         let widget = widget(style, &data);
         for size in SIZES {
             assert!(says(&widget, size, "12 分鐘前"), "{style} {size:?}");
@@ -833,7 +970,7 @@ fn old_readings_are_dimmed_and_dated() {
     }
     let fresh = earbuds([(Some(9), true), (Some(71), true), (Some(45), true)], None);
     assert!(
-        widget(STYLES[2], &fresh)
+        widget(ONE[1], &fresh)
             .data
             .history
             .serialize()
@@ -844,7 +981,7 @@ fn old_readings_are_dimmed_and_dated() {
 #[test]
 fn an_old_reading_redraws_once_a_minute() {
     let mut data = earbuds([(Some(50), false); 3], Some(5));
-    let mut widget = widget(STYLES[2], &data);
+    let mut widget = widget(ONE[1], &data);
     let mut redraws = 0;
     for _ in 0..120 {
         data.timestamp_ms += 1_000;
@@ -866,7 +1003,7 @@ fn unknown_charging_is_left_out() {
     let plain = device("耳機", 60, false);
     let known = batch(None, vec![plain.clone(), plain]);
     let mut seen = false;
-    for style in STYLES {
+    for style in styles() {
         let (unknown, known) = (widget(style, &unknown), widget(style, &known));
         for size in SIZES {
             seen |= says(&known, size, "使用電池");
@@ -881,25 +1018,23 @@ fn unknown_charging_is_left_out() {
     assert!(seen, "知道的時候會寫");
 }
 
-#[path = "../../shown_telemetry.rs"]
-mod shown_telemetry;
-
-/// 看不到的頻道不該採集：Manifest 列出的尺寸與每一種外觀實際畫出來的一致。
+/// 同心圓：各圈與清單一樣低者在前、顏色跟著裝置走；電量偏低的那一圈變紅，由順序對回清單。
 #[test]
-fn the_manifest_knows_which_sizes_show_each_channel() {
-    let loads = [12, 90].map(|pct| {
-        vec![(
-            batch(Some(pct), vec![device("MX Master 3S", pct / 2, false)]),
-            deskkit_sdk::PerformanceBatch::default(),
-        )]
-    });
-    let mut looks = STYLES.map(str::to_string).to_vec();
-    for target in ["host", "slot_1", "slot_2"] {
-        looks.push(format!("mode = single-device\ntarget_mode = {target}"));
-    }
-    shown_telemetry::assert_manifest_matches_the_cards::<PowerWidget>(
-        include_str!("../manifest.toml"),
-        &looks,
-        &loads,
-    );
+fn ring_colours_follow_the_device() {
+    let nested = |levels: [(u8, bool); 3]| {
+        let names = ["A", "B", "C"];
+        let wireless = names
+            .into_iter()
+            .zip(levels)
+            .map(|(name, (percent, charging))| device(name, percent, charging));
+        graphs(
+            &widget(CONCENTRIC, &batch(None, wireless.collect())),
+            WidgetSize::Medium4x2,
+        )
+    };
+    let expected = |rings: &str| vec![format!("nested:{rings}@116")];
+    let first = nested([(80, false), (60, false), (40, true)]);
+    assert_eq!(first, expected("40-pink.60-violet.80-sky"));
+    let later = nested([(50, false), (60, false), (9, false)]);
+    assert_eq!(later, expected("9-danger.50-sky.60-violet"));
 }

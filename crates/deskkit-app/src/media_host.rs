@@ -1,6 +1,7 @@
 //! 媒體卡片會動的部分：唱片、頻譜、歌詞與專輯封面。
 //!
-//! - **沒有這些風格的卡片時什麼都不做**：不讀封面、不找歌詞、不讀聲音。
+//! - **沒有「正在播放」的卡片時什麼都不做**：不讀封面、不找歌詞、不讀聲音。
+//! - **封面每首歌只解碼一次**，大小剛好是桌面上最大的那一格；沒有播放時不留著。
 //! - **只在播放中、而且看得見時才動**：暫停、隱藏、鎖定、全螢幕、被蓋住、省電模式或關閉動畫時停在當下，
 //!   也不再醒來（[`next_due`] 沒有到期時間）；頻譜的聲音讀取同時結束。
 //! - **不重跑小工具**：角度與每一條的高度直接填進上一次的節點，只重畫那一塊；歌詞換行才更新卡片。
@@ -20,7 +21,8 @@ use std::time::{Duration, Instant};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{FlatNodeKind, FlatUiNode, WidgetSize, system_prefs, ui_copy};
 use deskkit_desktop::{current_thread_id, pick_folder_dialog_owned, wake_thread};
-use deskkit_render::live_art::{bar_count, with_levels, with_turn};
+use deskkit_render::PaintResourceCache;
+use deskkit_render::live_art::{bar_count, box_of, with_levels, with_turn};
 use deskkit_render::photo::{PhotoImage, sample_photos};
 use deskkit_render::photo_decode::PhotoDecoder;
 use deskkit_telemetry::media_live::{LiveMedia, live_media, want_cover};
@@ -39,21 +41,24 @@ const TURN_TIME: Duration = Duration::from_millis(250);
 const TURN: f32 = 1.0 / 32.0;
 /// 頻譜每一格最多降低多少：升得快、降得慢，看起來不會閃。
 const FALL: u8 = 16;
-/// 封面解碼的邊長（像素）。
-const COVER_PX: u32 = 400;
+/// 封面解碼的邊長上限（像素）。
+const MAX_COVER_PX: u32 = 400;
 /// 同一首歌找不到歌詞時，隔多久才再找一次（使用者可能剛放進檔案）。
 const LOOK_AGAIN: Duration = Duration::from_secs(120);
 
 /// 需要宿主幫忙的風格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Look {
+    /// 經典、大封面與含音量：只要封面，沒有會動的東西
+    Still,
     Vinyl,
     Lyrics,
     Spectrum,
 }
 
 enum Reply {
-    Cover(Option<Arc<PhotoImage>>),
+    /// 哪一份檔案解碼的結果
+    Cover(Arc<[u8]>, Option<Arc<PhotoImage>>),
     Lyrics(Search, Vec<Line>),
     Picked {
         key: String,
@@ -82,6 +87,8 @@ struct Host {
     /// 最近畫出來的高度（依條數分開）
     levels: Vec<Vec<u8>>,
     cover_source: Option<Arc<[u8]>>,
+    /// 已經要求解碼的邊長（像素）；還沒解碼過時為 0
+    cover_px: u32,
     cover: Option<Arc<PhotoImage>>,
     song: Option<(Search, Found)>,
     /// 內容改變、只需要重畫的卡片
@@ -104,6 +111,7 @@ impl Default for Host {
             drawn_at: None,
             levels: Vec::new(),
             cover_source: None,
+            cover_px: 0,
             cover: None,
             song: None,
             moved: HashSet::new(),
@@ -133,12 +141,35 @@ fn look_of(widget: &ActiveWidget) -> Option<Look> {
     if value("mode").is_some_and(|mode| mode != "now-playing") {
         return None;
     }
-    match value("display_style")? {
-        "vinyl" => Some(Look::Vinyl),
-        "lyrics" => Some(Look::Lyrics),
-        "spectrum" => Some(Look::Spectrum),
-        _ => None,
-    }
+    Some(match value("display_style") {
+        Some("vinyl") => Look::Vinyl,
+        Some("lyrics") => Look::Lyrics,
+        Some("spectrum") => Look::Spectrum,
+        _ => Look::Still,
+    })
+}
+
+/// 這些節點裡最大的封面在 `scale` 倍縮放時的邊長（像素）；沒有封面時為 0。
+fn cover_side(nodes: &[FlatUiNode], scale: f32) -> u32 {
+    let side = nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            FlatNodeKind::Image { asset_id, .. } if has_cover(asset_id) => {
+                let (w, h) = box_of(asset_id)?;
+                // 唱片上只有中間的標籤是封面
+                let share = if asset_id.starts_with("vinyl") {
+                    LABEL_SHARE
+                } else {
+                    1.0
+                };
+                Some(w.max(h) * share)
+            }
+            _ => None,
+        })
+        .fold(0.0, f32::max);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pixels = (side * scale).ceil() as u32;
+    pixels.min(MAX_COVER_PX)
 }
 
 fn visible(widget: &ActiveWidget) -> bool {
@@ -195,6 +226,8 @@ pub fn dress_frame(nodes: &mut [FlatUiNode], step: u8) {
     });
 }
 
+/// 唱片標籤佔直徑的比例，取略大於實際的值。
+const LABEL_SHARE: f32 = 0.5;
 /// 標明這張圖要用示意的封面（畫圖時忽略）。
 const SAMPLE_COVER: &str = ":sample@";
 
@@ -270,7 +303,16 @@ pub fn handle(widget: &ActiveWidget, action_path: &str) -> bool {
 }
 
 /// 主迴圈每一輪呼叫（桌面未暫停時）。
-pub fn step(widgets: &mut [ActiveWidget], configs_dir: &Path) {
+pub fn step(widgets: &mut [ActiveWidget], configs_dir: &Path, resources: &mut PaintResourceCache) {
+    let had_cover = HOST.with_borrow(|host| host.cover.is_some());
+    advance(widgets, configs_dir);
+    if had_cover && HOST.with_borrow(|host| host.cover.is_none()) {
+        // 沒有封面了：畫面上那份點陣圖也不留著
+        resources.trim_photos();
+    }
+}
+
+fn advance(widgets: &mut [ActiveWidget], configs_dir: &Path) {
     HOST.with_borrow_mut(|host| {
         let wanted = widgets.iter().any(|w| look_of(w).is_some());
         if !wanted && !host.busy && !host.picking {
@@ -295,6 +337,7 @@ impl Host {
         self.drawn_at = None;
         self.levels.clear();
         self.cover_source = None;
+        self.cover_px = 0;
         self.cover = None;
         self.song = None;
         self.moved.clear();
@@ -316,9 +359,9 @@ impl Host {
                 .any(|w| look_of(w) == Some(look) && visible(w))
         };
         let (vinyl, spectrum) = (shows(Look::Vinyl), shows(Look::Spectrum));
-        let any = vinyl || spectrum || shows(Look::Lyrics);
-        want_cover(any);
-        self.watch_cover(live);
+        // 被全螢幕蓋住時留著已經解碼的封面，回來時不必重來一次
+        want_cover(true);
+        self.watch_cover(widgets, live);
 
         let still = system_prefs::reduce_motion() || system_prefs::plain_motion();
         let (spin, listen) = moving([vinyl, spectrum], live.playing && !still);
@@ -347,7 +390,9 @@ impl Host {
             self.refresh_levels(widgets);
         }
         if turned || jumped || rest {
-            for widget in widgets.iter_mut().filter(|w| look_of(w).is_some()) {
+            let animated =
+                |w: &ActiveWidget| matches!(look_of(w), Some(Look::Vinyl | Look::Spectrum));
+            for widget in widgets.iter_mut().filter(|w| animated(w)) {
                 let (turn, levels) = (self.turn, &self.levels);
                 let moved = fill(&mut widget.last_nodes, turn, |count| {
                     levels
@@ -397,27 +442,49 @@ impl Host {
             .collect();
     }
 
-    /// 換了封面：在背景解碼成小圖。
-    fn watch_cover(&mut self, live: &LiveMedia) {
+    /// 換了封面，或出現更大的卡片：在背景解碼成最大那一格的大小。
+    fn watch_cover(&mut self, widgets: &[ActiveWidget], live: &LiveMedia) {
         let same = match (&self.cover_source, &live.cover) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if same {
-            return;
+        if !same {
+            self.cover_source.clone_from(&live.cover);
+            self.cover_px = 0;
         }
-        self.cover_source.clone_from(&live.cover);
-        let Some(bytes) = live.cover.clone() else {
-            self.cover = None;
+        let Some(bytes) = self.cover_source.clone() else {
+            if self.cover.take().is_some() {
+                self.repaint_covers(widgets);
+            }
             return;
         };
+        let side = widgets
+            .iter()
+            .filter(|w| look_of(w).is_some() && visible(w))
+            .map(|w| cover_side(&w.last_nodes, w.window.dpi_scale()))
+            .max()
+            .unwrap_or(0);
+        if side <= self.cover_px {
+            return;
+        }
+        self.cover_px = side;
+        // 解碼完成前照舊顯示上一張，不閃一下音符
         self.spawn("deskkit-cover", move || {
             let image = PhotoDecoder::new()
-                .and_then(|d| d.decode_bytes(&bytes, (COVER_PX, COVER_PX)).ok())
+                .and_then(|d| d.decode_bytes(&bytes, (side, side)).ok())
                 .map(|photo| Arc::new(photo.image));
-            Reply::Cover(image)
+            Reply::Cover(bytes, image)
         });
+    }
+
+    /// 封面換了：只重畫有封面的卡片。
+    fn repaint_covers(&mut self, widgets: &[ActiveWidget]) {
+        for widget in widgets.iter().filter(|w| look_of(w).is_some()) {
+            if cover_side(&widget.last_nodes, 1.0) > 0 {
+                self.moved.insert(widget.id().to_string());
+            }
+        }
     }
 
     fn spawn(&self, name: &str, work: impl FnOnce() -> Reply + Send + 'static) {
@@ -436,10 +503,12 @@ impl Host {
     fn collect(&mut self, widgets: &mut [ActiveWidget], configs_dir: &Path) {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
-                Reply::Cover(image) => {
-                    self.cover = image;
-                    for widget in widgets.iter().filter(|w| look_of(w).is_some()) {
-                        self.moved.insert(widget.id().to_string());
+                Reply::Cover(source, image) => {
+                    // 解碼期間又換了一首：這張已經過時
+                    let current = self.cover_source.as_ref();
+                    if current.is_some_and(|current| Arc::ptr_eq(current, &source)) {
+                        self.cover = image;
+                        self.repaint_covers(widgets);
                     }
                 }
                 Reply::Lyrics(search, lines) => {
@@ -618,6 +687,21 @@ mod tests {
         assert_eq!(asset(&nodes[2]), "cover@64");
         // 同樣的內容不算改變，不會重畫
         assert!(!fill(&mut nodes, 0.5, |n| vec![7; n]));
+    }
+
+    #[test]
+    fn covers_are_decoded_at_the_largest_size_on_screen() {
+        let nodes = [
+            image("cover@72"),
+            image("icon:music@200"),
+            image("cover@44"),
+        ];
+        assert_eq!(cover_side(&nodes, 1.0), 72);
+        assert_eq!(cover_side(&nodes, 1.5), 108);
+        assert_eq!(cover_side(&[image("vinyl:0.250@176")], 1.0), 88);
+        assert_eq!(cover_side(&[image("cover@160")], 4.0), MAX_COVER_PX);
+        // 沒有曲目的卡片不解碼
+        assert_eq!(cover_side(&[image("icon:music:secondary@72")], 2.0), 0);
     }
 
     #[test]

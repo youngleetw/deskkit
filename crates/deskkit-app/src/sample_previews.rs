@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use deskkit_common::host_options::POWER_SHOWN_KEY;
 use deskkit_common::launcher::item_key;
 use deskkit_common::package::serialize_config_kv;
 use deskkit_common::{MaskedTelemetryBatch, PerformanceBatch, WidgetManifest};
@@ -106,16 +107,14 @@ pub fn needs_sample(
         ("com.deskkit.media", "volume-mixer") => {
             t.audio.is_none() && wire("audio_devices_state").is_empty()
         }
-        ("com.deskkit.power", "multi-device") => {
-            !((on("include_host_battery") && battery()) || (on("show_wireless") && wireless() > 0))
-        }
-        ("com.deskkit.power", "single-device") => {
-            // 指定的那一部不在時由小工具說明；完全沒有裝置時才用示意內容
-            !match wire("target_mode") {
-                "host" => battery(),
-                _ => battery() || wireless() > 0,
+        // 指定的那一部不在時由小工具說明；完全沒有裝置時才用示意內容
+        ("com.deskkit.power", _) => !match wire(POWER_SHOWN_KEY) {
+            "" | "all" => {
+                (on("include_host_battery") && battery()) || (on("show_wireless") && wireless() > 0)
             }
-        }
+            "host" => battery(),
+            _ => battery() || wireless() > 0,
+        },
         ("com.deskkit.system-monitor", "gpu") => {
             p.gpu_detail.as_ref().is_none_or(|g| g.engines.is_empty())
         }
@@ -182,8 +181,11 @@ impl Sample {
             }
         }
         // 指定的無線裝置不會在示意內容裡
-        if let Some(value) = config.get_mut("target_mode").filter(|v| *v != "host") {
-            value.clear();
+        if let Some(value) = config
+            .get_mut(POWER_SHOWN_KEY)
+            .filter(|v| !["all", "auto_lowest", "host"].contains(&v.as_str()))
+        {
+            *value = "auto_lowest".to_string();
         }
         let mut set = |key: &str, value: &str| {
             config.insert(key.to_string(), value.to_string());
@@ -470,7 +472,6 @@ mod tests {
             ("media", "now-playing"),
             ("media", "volume-mixer"),
             ("power", "multi-device"),
-            ("power", "single-device"),
             ("io-network", "network"),
             ("io-network", "disk-space"),
             ("system-monitor", "overview"),
@@ -487,15 +488,16 @@ mod tests {
             battery.percent = None;
         }
         assert!(ask("power", "multi-device", &[], &desktop_pc));
-        assert!(ask("power", "single-device", &[], &desktop_pc));
+        let lowest = [(POWER_SHOWN_KEY, "auto_lowest")];
+        assert!(ask("power", "multi-device", &lowest, &desktop_pc));
         // 只有無線裝置、但選了本機
         let mut mouse_only = full.clone();
         mouse_only.battery = None;
-        assert!(!ask("power", "single-device", &[], &mouse_only));
+        assert!(!ask("power", "multi-device", &lowest, &mouse_only));
         assert!(ask(
             "power",
-            "single-device",
-            &[("target_mode", "host")],
+            "multi-device",
+            &[(POWER_SHOWN_KEY, "host")],
             &mouse_only
         ));
         assert!(ask(

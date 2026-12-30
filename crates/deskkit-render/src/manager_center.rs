@@ -72,8 +72,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPRIGHT, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW,
     LoadIconW, MINMAXINFO, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
     QS_ALLINPUT, RegisterClassExW, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     ShowWindow, TranslateMessage, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
@@ -126,6 +126,7 @@ mod search_field;
 mod shared_fields;
 mod sheet;
 mod shelf_drag;
+mod size_picker;
 mod stack_ui;
 mod text_cache;
 mod tiles;
@@ -270,6 +271,8 @@ const CARD_PAD: f32 = 16.0;
 const ROW_H: f32 = 40.0;
 const ROW_H_CAPTION: f32 = 52.0;
 const INFO_ROW_H: f32 = 36.0;
+/// 「關於」面板的值換行時一行的高度。
+const INFO_LINE_H: f32 = 17.0;
 /// 捲到「軟體更新」或「情境」時群組標題離視窗頂端的距離（DIP）。
 const GROUP_SCROLL_TOP: f32 = 64.0;
 const GROUP_GAP: f32 = 24.0;
@@ -1041,6 +1044,8 @@ enum HitId {
     /// 側邊欄列上的「從桌面移除」
     SidebarRemove(usize),
     WidgetSizeSeg(usize, usize),
+    /// 設定頁的「小／中／大」
+    WidgetSizeLevel(usize, size_picker::SizeLevel),
     ConfigBool(usize, String),
     ConfigChoice(usize, String, usize),
     /// 選項較多的設定：開啟下拉選單 `(小工具索引, 設定鍵)`
@@ -1115,8 +1120,10 @@ enum HitId {
     ShelfCard(usize, WidgetLook, WidgetSize),
     /// 「+ 加入」：以該樣子與尺寸在桌面上放一個 `(小工具, 樣子, 尺寸)`
     ShelfAdd(usize, WidgetLook, WidgetSize),
-    /// 展示架整頁共用的尺寸
+    /// 展示架整頁共用的尺寸（同一級的形狀）
     ShelfSize(WidgetSize),
+    /// 展示架的「小／中／大」
+    ShelfSizeLevel(size_picker::SizeLevel),
     /// 小工具庫的搜尋欄（原生 `EDIT` 子視窗位於其上）
     GallerySearch,
     /// 精選色盤圓點 `(目標, 色盤索引)`
@@ -1522,7 +1529,7 @@ fn instance_count(ui: &ManagerUiState, package_id: &str) -> usize {
     )
 }
 
-/// 展示架列出的套件，依顯示名稱（Windows 繁中語系排序），加入桌面後位置不變。
+/// 展示架列出的套件：官方依家族順序，其餘依顯示名稱（Windows 繁中語系排序）。加入桌面後位置不變。
 ///
 /// 每個套件只列一次（第一個實例）；整併後改名的舊官方套件不列（[`gallery::listed_on_shelf`]）。
 fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
@@ -1530,14 +1537,19 @@ fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
         .iter()
         .map(|w| w.manifest.widget.name.as_str())
         .collect();
-    gallery::sorted_by_name(&names, &collate::compare_display_names)
+    let mut order: Vec<usize> = gallery::sorted_by_name(&names, &collate::compare_display_names)
         .into_iter()
         .filter(|&i| {
             widgets.get(i).is_some_and(|w| {
                 w.is_primary_instance() && gallery::listed_on_shelf(&w.manifest.widget.id)
             })
         })
-        .collect()
+        .collect();
+    order.sort_by_key(|&i| {
+        let id = widgets.get(i).map(|w| w.manifest.widget.id.as_str());
+        gallery::shelf_rank(id.unwrap_or_default())
+    });
+    order
 }
 
 /// 「更多小工具」的順序：沒裝過的在前，移除過的在後，各自依名稱。
@@ -3832,7 +3844,10 @@ impl WindowRuntime<'_, '_> {
                     width,
                     height,
                 } => {
-                    // 加上 `SWP_NOOWNERZORDER` 防止移動 Owner `shadow_hwnd` 時 User32 同步重入調整 Owned `hwnd` 的 Z-order（P1-3）
+                    // 系統縮小全部視窗時陰影也會被縮小：管理中心還在就還原它
+                    if IsIconic(shadow).as_bool() {
+                        let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
+                    }
                     let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                     if !IsWindowVisible(shadow).as_bool() {
                         flags |= SWP_SHOWWINDOW;
@@ -3993,11 +4008,13 @@ impl WindowRuntime<'_, '_> {
         }
         let now = Instant::now();
         let outline = self.ui.end_card_hover(now);
+        // 「關於」面板指著標題列的按鈕：內容捲動時收起來，不跟著捲走
+        let closed = !in_sidebar && self.ui.info_popover.take().is_some();
         if !self.ui.animating {
             self.ui.animating = true;
             self.ui.last_frame = now;
         }
-        if outline {
+        if outline || closed {
             self.redraw(hwnd);
         } else {
             // 位置由計時器推進：這一刻還沒有東西改變，不必重畫
@@ -4833,6 +4850,7 @@ impl WindowRuntime<'_, '_> {
             | HitId::ShelfCard(..)
             | HitId::ShelfAdd(..)
             | HitId::ShelfSize(_)
+            | HitId::ShelfSizeLevel(_)
             | HitId::GallerySearch => {
                 live_changed = self.handle_gallery_click(hwnd, &hit);
             }
@@ -4999,9 +5017,19 @@ impl WindowRuntime<'_, '_> {
             | HitId::WidgetRemove(_)
             | HitId::SidebarDuplicate(_)
             | HitId::SidebarRemove(_) => self.handle_instance_click(hwnd, &hit),
-            HitId::WidgetSizeSeg(w_idx, s_idx) => {
+            HitId::WidgetSizeSeg(..) | HitId::WidgetSizeLevel(..) => {
+                let (HitId::WidgetSizeSeg(w_idx, _) | HitId::WidgetSizeLevel(w_idx, _)) = hit
+                else {
+                    return;
+                };
                 if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
-                    if let Some(&sz) = entry.manifest.widget.sizes.get(s_idx) {
+                    let sizes = &entry.manifest.widget.sizes;
+                    let picked = match hit {
+                        HitId::WidgetSizeLevel(_, level) => level.pick(entry.selected_size, sizes),
+                        HitId::WidgetSizeSeg(_, s_idx) => sizes.get(s_idx).copied(),
+                        _ => None,
+                    };
+                    if let Some(sz) = picked {
                         if entry.selected_size != sz {
                             entry.selected_size = sz;
                             self.ui.animating = true;
@@ -6545,8 +6573,9 @@ pub fn show_manager_center(
         let x = work_area.left + ((work_w - init_w) / 2).max(12);
         let y = work_area.top + ((work_h - init_h) / 2).max(12);
 
-        // 陰影視窗：滑鼠完全穿透、不搶焦點、不出現在工作列。它是卡片視窗的擁有者，
-        // 因此永遠緊貼在卡片視窗正下方，並隨卡片視窗一起被帶到前景。
+        // 陰影視窗：滑鼠完全穿透、不搶焦點、不出現在工作列。它不可以是卡片視窗的擁有者：系統縮小陰影時
+        // （顯示桌面、全部縮小）會連卡片視窗一起隱藏，切回來只拿到焦點而看不到畫面。
+        // 卡片視窗每次移動或改變前後順序都由 `sync_shadow_window` 把陰影放回正下方。
         let shadow_hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP
                 | WS_EX_LAYERED
@@ -6585,7 +6614,7 @@ pub fn show_manager_center(
             y,
             init_w,
             init_h,
-            shadow_hwnd,
+            None,
             None,
             Some(hinst.into()),
             Some(slot_ptr.cast::<c_void>()),
@@ -6671,8 +6700,7 @@ pub fn show_manager_center(
                 runtime.presenter = Presenter::Composition(host);
                 true
             } else {
-                // `shadow_hwnd` 是 `hwnd` 的 Owner：絕不可在 `hwnd` 存活期間先呼叫 `DestroyWindow(shadow)`，
-                // 否則 Win32 會連帶銷毀 `hwnd`；改為隱藏並留至結束銷毀 `hwnd` 後再一併釋放。
+                // 沒有合成器就不畫陰影：先隱藏，結束時與 `hwnd` 一併釋放。
                 if let Some(shadow) = shadow_hwnd {
                     let _ = ShowWindow(shadow, SW_HIDE);
                 }
@@ -7021,7 +7049,7 @@ pub fn show_manager_center(
 ///
 /// # Errors
 /// Direct2D 離屏繪製或 PNG 寫入失敗時回傳 [`RenderError`]。
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn render_manager_preview_png(
     gpu: &SharedGpuDevice,
     input: &ManagerCenterInput,
@@ -9843,8 +9871,9 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         // 圓形色樣：直徑即圓
         HitId::ToneSwatch(_, _) => (rect.right - rect.left).min(h) * 0.5,
         // 分段控制：膠囊（高度即直徑）
-        HitId::WidgetSizeSeg(..) | HitId::ConfigChoice(..) if h > CONTROL_H * 2.0 => tiles::RADIUS,
-        HitId::WidgetSizeSeg(_, _)
+        HitId::ConfigChoice(..) if h > CONTROL_H * 2.0 => tiles::RADIUS,
+        HitId::WidgetSizeSeg(..)
+        | HitId::WidgetSizeLevel(..)
         | HitId::WidgetToneMode(_, _)
         | HitId::WidgetFontMode(_, _)
         | HitId::ConfigChoice(_, _, _) => CONTROL_H * 0.5,
@@ -9870,7 +9899,10 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         // 展示架的卡片：與桌面卡片同比例縮小的圓角
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
-        HitId::SidebarView(_) | HitId::ShelfSize(_) | HitId::WidgetInfoToggle(_) => 6.0,
+        HitId::SidebarView(_)
+        | HitId::ShelfSize(_)
+        | HitId::ShelfSizeLevel(_)
+        | HitId::WidgetInfoToggle(_) => 6.0,
         HitId::ShelfCategory(_) | HitId::ShelfContent(_) | HitId::ShelfTree(_) => {
             SIDEBAR_PILL_RADIUS
         }
@@ -9891,6 +9923,8 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::WidgetAdvancedToggle(_)
         | HitId::WidgetAppearanceToggle(_)
         | HitId::NavTab(_) => 8.0,
+        // 一整塊區域不是膠囊：套用膠囊圓角會畫成半圓
+        _ if h > CONTROL_H * 2.0 => 8.0,
         // 其餘（重设 pill 等）：膠囊
         _ => h * 0.5,
     }
@@ -9908,7 +9942,9 @@ fn pressed_overlay_rect(ui: &ManagerUiState) -> Option<(D2D_RECT_F, f32)> {
             // 選單項目以反白表示，不另外疊按下狀態
             | HitId::MenuItem(_)
             | HitId::MenuPanel
+            // 面板外面的「點一下就關閉」不是按鈕：看不見的範圍不能顯示按下狀態
             | HitId::MenuBackdrop
+            | HitId::WidgetInfoDismiss
     ) {
         return None;
     }
@@ -12506,16 +12542,7 @@ unsafe fn paint_tab_widget_detail(
         let state = instances::instance_state(ui, &entry);
         let caption = instances::state_caption(state, &entry);
         let sizes = &manifest.widget.sizes;
-        let size_grid = tiles::TileGrid::sizes(
-            sizes.len(),
-            measure_ui_text(page.dwrite(), "尺寸", 13.0, 500),
-            page.x1 - page.x0 - CARD_PAD * 2.0,
-        );
-        let size_h = if sizes.is_empty() {
-            0.0
-        } else {
-            size_grid.height() + tiles::PAD_Y * 2.0
-        };
+        let size_h = if sizes.is_empty() { 0.0 } else { ROW_H_CAPTION };
         let state_h = instances::state_row_height(page, &caption);
         let form = visible_form(ui, &entry);
         let mode_rows = page.field_rows(ui, w_idx, &entry.config_values, form.mode.as_slice());
@@ -12527,23 +12554,31 @@ unsafe fn paint_tab_widget_detail(
             page.divider(y)?;
         }
         if !sizes.is_empty() {
-            let left = page.x1 - CARD_PAD - size_grid.width();
-            page.row_label(y, size_h, left - 12.0, "尺寸", "", colors.text_secondary)?;
-            for (s_i, &size) in sizes.iter().enumerate() {
-                let id = HitId::WidgetSizeSeg(w_idx, s_i);
-                let rect = size_grid.tile((left, y + tiles::PAD_Y), s_i);
-                let (cols, rows) = size.grid_span();
-                #[allow(clippy::cast_precision_loss)]
-                let picture = crate::option_art::size_picture(cols as f32, rows as f32);
-                let tile = tiles::Tile {
-                    label: &format!("{cols}×{rows}"),
-                    picture: Some(&picture),
-                    selected: size == entry.selected_size,
-                    hovered: ui.hovered.as_ref() == Some(&id),
-                };
-                tiles::paint_tile(page, rect, &tile)?;
-                ui.hits.push(HitZone { id, rect });
-            }
+            let right = page.x1 - CARD_PAD;
+            let left = right - size_picker::width(sizes);
+            let current = entry.selected_size;
+            page.row_label(
+                y,
+                size_h,
+                left - 12.0,
+                "尺寸",
+                gallery::size_name(current),
+                colors.text_secondary,
+            )?;
+            let top = y + (size_h - CONTROL_H) * 0.5;
+            let area = crate::focus::FocusRect::new(left, top, right, top + CONTROL_H);
+            let place = size_picker::layout(area, sizes, current);
+            size_picker::paint(
+                page,
+                ui,
+                &place,
+                current,
+                |level| HitId::WidgetSizeLevel(w_idx, level),
+                |size| {
+                    let at = sizes.iter().position(|s| *s == size);
+                    HitId::WidgetSizeSeg(w_idx, at.unwrap_or(0))
+                },
+            )?;
             y += size_h;
             page.divider(y)?;
         }
@@ -13950,23 +13985,27 @@ unsafe fn paint_info_popover(
             ("權限", permissions),
         ];
 
-        let panel_w = 280.0;
+        let panel_w = 300.0;
         let panel_right =
             (page.x1 - CARD_PAD).min(ui.window_width_dip - CAPTION_CONTROLS_RESERVE_DIP);
         let panel_left = panel_right - panel_w;
         let panel_top = page.top + 36.0;
+        // 權限可能有好幾項：全部寫出來，列高跟著行數
+        let value_w = panel_w - 80.0 - 14.0;
         #[allow(clippy::cast_precision_loss)]
-        let panel_h = 30.0 + INFO_ROW_H * rows.len() as f32 + CONTROL_H + 28.0;
-        // SAFETY: 呼叫端確保位於有效繪製階段。
-        draw_group_card(
+        let heights: Vec<f32> = rows
+            .iter()
+            .map(|(_, value)| {
+                let lines = measure_paragraph_lines(page.dwrite(), value, 12.0, value_w).max(1);
+                INFO_ROW_H + INFO_LINE_H * (lines - 1) as f32
+            })
+            .collect();
+        let panel_h = 30.0 + heights.iter().sum::<f32>() + CONTROL_H + 16.0;
+        // 疊在內容上面的面板：不透明的底（卡片的底色是半透明的，底下的圖示與按鈕會透上來）
+        dropdown::paint_popover_surface(
             page.ctx,
-            D2D_RECT_F {
-                left: panel_left,
-                top: panel_top,
-                right: panel_right,
-                bottom: panel_top + panel_h,
-            },
             colors,
+            crate::focus::FocusRect::new(panel_left, panel_top, panel_right, panel_top + panel_h),
         )?;
 
         // 「關於」標題
@@ -13988,7 +14027,8 @@ unsafe fn paint_info_popover(
 
         // 五列資訊：標題在左、值靠右（面板比全頁窄，手動繪製而非 value_row）
         let mut row_y = panel_top + 30.0;
-        for (i, (label, value)) in rows.iter().enumerate() {
+        for (i, ((label, value), &row_h)) in rows.iter().zip(&heights).enumerate() {
+            let wrapped = row_h > INFO_ROW_H;
             draw_ui_text(
                 page.ctx,
                 page.dwrite(),
@@ -14004,22 +14044,25 @@ unsafe fn paint_info_popover(
                 colors.text_secondary,
                 0,
             )?;
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                value,
-                12.0,
-                400,
-                D2D_RECT_F {
-                    left: panel_left + 80.0,
-                    top: row_y,
-                    right: panel_right - 14.0,
-                    bottom: row_y + INFO_ROW_H,
-                },
-                colors.text_secondary,
-                2,
-            )?;
-            row_y += INFO_ROW_H;
+            let area = D2D_RECT_F {
+                left: panel_left + 80.0,
+                top: row_y,
+                right: panel_right - 14.0,
+                bottom: row_y + row_h,
+            };
+            if wrapped {
+                // 第一行與左側的標題對齊
+                let area = D2D_RECT_F {
+                    top: row_y + (INFO_ROW_H - INFO_LINE_H) * 0.5,
+                    ..area
+                };
+                let (ctx, color) = (page.ctx, colors.text_primary);
+                draw_ui_paragraph_top(ctx, page.dwrite(), value, 12.0, area, color)?;
+            } else {
+                let color = colors.text_primary;
+                draw_ui_text(page.ctx, page.dwrite(), value, 12.0, 400, area, color, 2)?;
+            }
+            row_y += row_h;
             if i + 1 < rows.len() {
                 let line = D2D_RECT_F {
                     left: panel_left + 14.0,
@@ -19070,14 +19113,52 @@ label = "重新整理"
             (item(1).name.as_str(), item(1).selected),
             ("世界時間", Some(false))
         );
-        // 尺寸也是圖磚，朗讀的名稱仍是完整的尺寸名稱
-        let size = hit_rect(&ui, &HitId::WidgetSizeSeg(0, 1)).expect("size");
-        assert!(size.bottom - size.top > CONTROL_H * 2.0);
+        // 尺寸是一列「小／中／大」
+        let level = ui
+            .hits
+            .iter()
+            .find(|z| matches!(z.id, HitId::WidgetSizeLevel(..)));
+        let size = level.expect("size").rect;
+        assert!(size.bottom - size.top < CONTROL_H * 2.0);
         // 「顯示內容」緊接在預覽下方，其次是尺寸，再來才是複製與移除
         assert!((0..4).all(|i| tile(i).bottom < size.top));
         // 高度與內容一致
         let last = hit_rect(&ui, &HitId::WidgetUninstall(0)).expect("uninstall");
         assert!(ui.content_extent >= last.bottom && ui.content_extent - last.bottom <= 40.0);
+    }
+
+    /// 「關於」面板：權限全部寫得下，面板裡的按鈕優先於底下的內容；捲動內容時收起來。
+    #[test]
+    fn the_about_panel_holds_every_permission_and_closes_when_the_page_scrolls() {
+        let mut ui = form_ui(&[]);
+        ui.info_popover = Some(0);
+        with_form_runtime(ui, |rt| {
+            let copy = hit_rect(&rt.ui, &HitId::WidgetInfoCopyId(0)).expect("copy button");
+            let at = (
+                f32::midpoint(copy.left, copy.right),
+                f32::midpoint(copy.top, copy.bottom),
+            );
+            assert_eq!(rt.ui.hit_at(at.0, at.1), Some(HitId::WidgetInfoCopyId(0)));
+            // 按下面板外面：不可在整頁蓋上一塊按下狀態（曾經畫成一個大半圓）
+            let page = hit_rect(&rt.ui, &HitId::WidgetInfoDismiss).expect("outside");
+            let outside = (page.left + 4.0, page.top + 4.0);
+            assert_eq!(
+                rt.ui.hit_at(outside.0, outside.1),
+                Some(HitId::WidgetInfoDismiss)
+            );
+            let _ = rt.ui.press.press(Some(HitId::WidgetInfoDismiss));
+            assert!(rt.ui.press.shown().is_some());
+            assert!(pressed_overlay_rect(&rt.ui).is_none());
+            let _ = rt.ui.press.cancel();
+            // 其他一整塊的範圍按下時也不是膠囊
+            for zone in &rt.ui.hits {
+                let height = zone.rect.bottom - zone.rect.top;
+                let radius = press_overlay_radius(&zone.id, zone.rect);
+                assert!(height <= CONTROL_H * 2.0 || radius <= 20.0, "{:?}", zone.id);
+            }
+            rt.wheel_scroll(HWND::default(), false, 32.0);
+            assert_eq!(rt.ui.info_popover, None);
+        });
     }
 
     #[test]

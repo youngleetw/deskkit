@@ -360,7 +360,11 @@ impl AlarmWidget {
                     return false;
                 };
                 match verb {
-                    "toggle" => self.edit(id, |a| a.on = !a.on),
+                    "toggle" => {
+                        // 下一個鬧鐘可能換到別頁：先停在這一頁，剛按的開關不會跑掉
+                        self.turn_page(|page, _| page);
+                        self.edit(id, |a| a.on = !a.on);
+                    }
                     "seen" => self.note_seen(Some(id)),
                     "edit" => {
                         self.editing = Some(id);

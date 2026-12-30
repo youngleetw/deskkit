@@ -2269,7 +2269,9 @@ pub(crate) unsafe fn make_brush(
 
 #[cfg(test)]
 mod tests {
-    use super::{ButtonStyle, button_style, icon_stroke_width};
+    use deskkit_common::UiNode;
+
+    use super::{ButtonStyle, button_style, icon_stroke_width, is_supported_icon};
 
     #[test]
     fn panels_are_quiet_or_lit() {
@@ -2346,5 +2348,36 @@ mod tests {
         assert!((icon_stroke_width(32.0) - 1.75).abs() < 1e-5);
         let large = icon_stroke_width(48.0);
         assert!(large > 1.75 && large <= 2.6);
+    }
+
+    #[test]
+    fn metric_and_reset_icons_draw_their_own_shape() {
+        let gpu = crate::SharedGpuDevice::new_warp().expect("WARP");
+        let mut renderer = crate::OffscreenRenderer::new(&gpu);
+        let mut draw = |name: &str| {
+            let ui = UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![UiNode::Image {
+                    asset_id: format!("icon:{name}:primary:plain@24"),
+                    corner_radius: 0.0,
+                }],
+            };
+            let theme = deskkit_common::ThemeMode::Dark;
+            let packet = crate::RenderPacket::from_tree(56.0, 56.0, 1.0, theme, (0, 0), &ui);
+            let frame = renderer
+                .render_to_frame(&gpu, &packet, None)
+                .expect("render");
+            (16..40)
+                .flat_map(|y| (16..40).map(move |x| (x, y)))
+                .map(|(x, y)| frame.pixel_bgra(x, y).expect("pixel"))
+                .collect::<Vec<_>>()
+        };
+        let names = ["", "refresh", "reset", "barometer", "hdr", "monitor"];
+        let drawn = names.map(&mut draw);
+        for (at, name) in names.iter().enumerate().skip(1) {
+            assert!(is_supported_icon(name), "{name}");
+            assert!(!drawn[..at].contains(&drawn[at]), "{name}");
+        }
     }
 }

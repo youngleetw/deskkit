@@ -22,7 +22,8 @@ pub enum Tint {
 }
 
 impl Tint {
-    const ALL: [Self; 4] = [Self::Yellow, Self::Pink, Self::Green, Self::Blue];
+    /// 輪流的順序。
+    pub const ALL: [Self; 4] = [Self::Yellow, Self::Pink, Self::Green, Self::Blue];
 
     /// 設定值與色底識別碼共用的名稱。
     pub const fn id(self) -> &'static str {
@@ -87,6 +88,11 @@ impl Board {
             let at = (self.at + step) % count;
             (at, &self.notes[at])
         })
+    }
+
+    /// `(目前是第幾則, 共幾則)`，由 1 起算。
+    pub fn place(&self) -> (usize, usize) {
+        (self.at + 1, self.notes.len())
     }
 
     pub fn is_full(&self) -> bool {

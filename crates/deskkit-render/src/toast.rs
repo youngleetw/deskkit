@@ -118,7 +118,7 @@ pub(crate) const WALLPAPER_SATURATION: f32 = 0.2;
 /// 以 Direct2D 飽和度效果的矩陣（亮度權重 0.213／0.715／0.072）降低飽和度（純函式；測試與量測用，
 /// 繪製端由 `CLSID_D2D1Saturation` 計算）。
 #[must_use]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn desaturate(c: ColorRgba, saturation: f32) -> ColorRgba {
     let s = saturation.clamp(0.0, 1.0);
     let luma = 0.072_f32.mul_add(c.b, 0.213_f32.mul_add(c.r, 0.715 * c.g));
@@ -128,7 +128,7 @@ pub(crate) fn desaturate(c: ColorRgba, saturation: f32) -> ColorRgba {
 
 /// 色彩的彩度（RGB 最大值減最小值，0 = 完全中性；材質中性程度的量測用）。
 #[must_use]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn chroma(c: ColorRgba) -> f32 {
     c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)
 }

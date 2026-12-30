@@ -345,7 +345,7 @@ impl Widget for AiUsageWidget {
                 flat[at].style.flex_grow = 0.0;
             }
         }
-        view::describe(&mut flat);
+        view::describe(&mut flat, self.metric_mode);
         flat
     }
 
@@ -374,23 +374,20 @@ impl Widget for AiUsageWidget {
             if ctx.size.is_slim() {
                 return view.slim(&visible, ctx.size);
             }
-            return view.unlinked(ctx.size);
+            return view.state_card(&[], ctx.size);
         };
         if ctx.size.is_slim() {
             return view.slim(&visible, ctx.size);
         }
-        if ctx.size == WidgetSize::Small2x2 {
-            return view.small(current, visible.len());
-        }
         let (data, rest): (Vec<usize>, Vec<usize>) = visible
-            .into_iter()
-            .partition(|idx| matches!(self.usage.shown(*idx), Shown::Data { .. }));
+            .iter()
+            .partition(|idx| matches!(self.usage.shown(**idx), Shown::Data { .. }));
         if data.is_empty() {
-            return if ctx.size == WidgetSize::Tall2x4 {
-                view.tall_skeleton(&rest)
-            } else {
-                view.skeleton(&rest, ctx.size)
-            };
+            return view.state_card(&rest, ctx.size);
+        }
+        if ctx.size == WidgetSize::Small2x2 {
+            let others: Vec<usize> = visible.into_iter().filter(|idx| *idx != current).collect();
+            return view.small(current, &others);
         }
         let page = view::Page::new(&data, !rest.is_empty(), ctx.size, self.page);
         match ctx.size {

@@ -7,7 +7,7 @@ use super::{LARGE_SCOPES, Progress, Scope, ScopeProgress, header};
 use crate::almanac::{
     fact, holidays_from, iso_week, moment_line, section, segments, week_column, weekdays_between,
 };
-use crate::shared::{caption, card, card_row, hstack, text, title, vstack, weekday_text};
+use crate::shared::{caption, card, card_row, hstack, subtitle, text, title, vstack, weekday_text};
 
 impl Progress {
     /// 主要範圍以外的四個範圍。
@@ -105,7 +105,7 @@ impl Progress {
     }
 
     fn focus_text(&self, progress: ScopeProgress) -> UiNode {
-        caption(self.focus.remaining_text(progress))
+        subtitle(self.focus.remaining_text(progress))
     }
 
     // ---- 進度條 ----
@@ -126,7 +126,7 @@ impl Progress {
                             0.0,
                             vec![
                                 title(self.focus.label()),
-                                Self::number(progress, 48.0),
+                                Self::number(progress, 44.0),
                                 self.focus_text(progress),
                             ],
                         )
@@ -148,7 +148,7 @@ impl Progress {
             0.0,
             vec![
                 title(self.focus.label()),
-                Self::number(progress, 60.0),
+                Self::number(progress, 44.0),
                 self.focus_text(progress),
             ],
         )];
@@ -204,7 +204,7 @@ impl Progress {
     // ---- 圓環 ----
 
     /// 圓環下方是範圍名稱與剩餘時間。
-    fn labelled_ring(scope: Scope, progress: ScopeProgress) -> UiNode {
+    pub(super) fn labelled_ring(scope: Scope, progress: ScopeProgress) -> UiNode {
         let (amount, unit) = scope.remaining(progress);
         vstack(
             0.0,

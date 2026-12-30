@@ -4,15 +4,18 @@
 //! 含音量是小型播放器加上每台裝置自己的音量。沒有播放時，音量與裝置用掉曲目的空間。
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode,
+    CARD_PADDING_DIP, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, SemanticColor, UiNode, WidgetSize,
+    empty_state,
 };
 
 use super::{NowPlayingMode, PlayerStyle, SMALL_KEYS, TransportKeys, VOLUME_TEXT_WIDTH};
+use crate::outputs::{self, OUTPUT_KEY_DIP};
 use crate::panel::{
     self, Detail, SECTION_DIP, fact, heading, output_panel, section_break, section_title,
 };
 use crate::shared::{
-    card, centered, column, icon_button, label, row, trailing_value, value, volume_slider,
+    card, centered, column, icon_button, label, row, trailing_value, value, volume_color,
+    volume_slider,
 };
 
 /// 4×4 與 6×4 的內容高度 (DIP)。
@@ -30,7 +33,7 @@ pub(super) const KEYS: TransportKeys = TransportKeys {
     gap: 14.0,
     height: Some(36.0),
 };
-const KEYS_DIP: f32 = 36.0;
+pub(super) const KEYS_DIP: f32 = 36.0;
 
 impl NowPlayingMode {
     fn has_volume(&self) -> bool {
@@ -46,30 +49,10 @@ impl NowPlayingMode {
         }
     }
 
-    pub(super) fn source_node(&self) -> UiNode {
-        label(
-            self.panel_source(),
-            FONT_SECONDARY_MIN_DIP,
-            500,
-            SemanticColor::Tertiary,
-        )
-    }
-
-    /// 進度條，其下為已播、剩餘與總長。
-    fn full_timeline(&self) -> UiNode {
-        let (elapsed, total) = self.timeline_ends();
-        let mut ends = vec![Self::time_node(elapsed), UiNode::Spacer];
-        if let Some(left) = self.remaining() {
-            ends.push(value(
-                format!("剩餘 {left}"),
-                FONT_SECONDARY_MIN_DIP,
-                500,
-                SemanticColor::Tertiary,
-            ));
-            ends.push(UiNode::Spacer);
-        }
-        ends.push(Self::time_node(total));
-        column(1.0, vec![self.progress_bar(), row(8.0, ends)])
+    pub(super) fn source_node(&self) -> Option<UiNode> {
+        let source = self.panel_source();
+        (!source.is_empty())
+            .then(|| label(source, FONT_SECONDARY_MIN_DIP, 500, SemanticColor::Tertiary))
     }
 
     /// 還有多久播完；長度未知時為 `None`。
@@ -109,7 +92,7 @@ impl NowPlayingMode {
             self.volume_text(),
             FONT_BODY_MIN_DIP,
             600,
-            SemanticColor::Primary,
+            volume_color(self.muted),
         )
     }
 
@@ -149,7 +132,7 @@ impl NowPlayingMode {
     fn player_controls(&self, items: &mut Vec<UiNode>) -> f32 {
         let mut used = KEYS_DIP;
         if self.has_length() {
-            items.push(self.full_timeline());
+            items.push(self.timeline());
             items.push(UiNode::Spacer);
             used += TIMELINE_DIP;
         }
@@ -160,7 +143,7 @@ impl NowPlayingMode {
     /// 4×4。
     pub(super) fn render_large(&self, width: f32) -> UiNode {
         if self.media.is_none() {
-            return self.render_idle(width, Detail::Bars);
+            return self.render_idle(width, Detail::Level);
         }
         match self.style {
             PlayerStyle::Minimal => self.render_large_cover(width),
@@ -200,30 +183,14 @@ impl NowPlayingMode {
 
     /// 大封面：封面與曲目並排佔上半部，下面是進度、控制、音量與輸出裝置各一列。
     fn render_large_cover(&self, width: f32) -> UiNode {
-        const COVER: u16 = 120;
-        let text_width = width - f32::from(COVER) - 12.0;
-        let mut items = vec![
-            row(
-                12.0,
-                vec![
-                    self.cover(COVER),
-                    self.track_details(
-                        text_width,
-                        &[20.0, 17.0, 15.0],
-                        3,
-                        self.short_source(text_width, false),
-                    ),
-                ],
-            ),
-            UiNode::Spacer,
-        ];
+        let mut items = vec![self.cover_header(width, None), UiNode::Spacer];
         self.player_controls(&mut items);
         if self.has_volume() {
             section_break(&mut items);
             items.push(self.volume_line());
             items.push(UiNode::Spacer);
         }
-        match self.output_name_key(width) {
+        match self.output_name_key(width, 28.0) {
             Some(key) => {
                 items.push(key);
                 items.push(UiNode::Spacer);
@@ -238,13 +205,54 @@ impl NowPlayingMode {
         card(0.0, items)
     }
 
+    /// 4×4 找不到歌詞：封面與曲目放大，中間一句說明；下方和有歌詞時相同。
+    pub(super) fn render_large_wordless(&self, width: f32, notice: UiNode) -> UiNode {
+        card(
+            0.0,
+            vec![
+                self.cover_header(width, outputs::output_key(&self.devices)),
+                UiNode::Spacer,
+                notice,
+                UiNode::Spacer,
+                self.lyrics_foot(),
+            ],
+        )
+    }
+
+    /// 4×4 的大封面與旁邊的曲目資訊；`key` 放在最右邊。
+    fn cover_header(&self, width: f32, key: Option<UiNode>) -> UiNode {
+        const COVER: u16 = 112;
+        let mut text_width = width - f32::from(COVER) - 12.0;
+        if key.is_some() {
+            text_width -= OUTPUT_KEY_DIP + 12.0;
+        }
+        let mut children = vec![
+            self.cover(COVER),
+            self.track_details(
+                text_width,
+                &[20.0, 17.0, 15.0],
+                3,
+                self.short_source(text_width, false),
+            ),
+        ];
+        children.extend(key);
+        row(12.0, children)
+    }
+
     /// 其他輸出裝置與音量，合成一行；要改用時按上方的鍵。
     fn other_outputs(&self) -> Option<UiNode> {
         let others: Vec<String> = self
             .devices
             .iter()
             .filter(|d| !d.is_default)
-            .map(|d| format!("{} {}", d.name, d.value_text()))
+            .map(|d| {
+                // 只有文字、沒有圖示的一行：靜音要寫出來
+                if d.muted {
+                    format!("{} 靜音", d.name)
+                } else {
+                    format!("{} {}", d.name, d.value_text())
+                }
+            })
             .collect();
         (!others.is_empty()).then(|| {
             label(
@@ -258,7 +266,7 @@ impl NowPlayingMode {
 
     /// 含音量：小型播放器、主音量，以及每台裝置自己的音量。
     fn render_large_studio(&self, width: f32) -> UiNode {
-        const COVER: u16 = 56;
+        const COVER: u16 = 52;
         let mut items = vec![
             self.header_row(
                 width,
@@ -270,78 +278,69 @@ impl NowPlayingMode {
             ),
             UiNode::Spacer,
         ];
-        let mut used = f32::from(COVER) + 30.0 + VOLUME_DIP + SECTION_DIP;
-        let keys = self.transport(TransportKeys {
-            height: Some(30.0),
-            ..SMALL_KEYS
-        });
-        if self.has_length() {
-            let (elapsed, total) = self.timeline_ends();
-            items.push(self.progress_bar());
-            items.push(row(
-                8.0,
-                vec![
-                    Self::time_node(elapsed),
-                    UiNode::Spacer,
-                    keys,
-                    UiNode::Spacer,
-                    Self::time_node(total),
-                ],
-            ));
-            used += 16.0;
-        } else {
-            items.push(centered(keys));
-        }
+        let used = f32::from(COVER) + self.player_controls(&mut items) + VOLUME_DIP + SECTION_DIP;
         section_break(&mut items);
         items.push(self.volume_line());
         if !self.devices.is_empty() {
-            section_break(&mut items);
-            let height = CONTENT_DIP - used - SECTION_DIP;
-            items.extend(self.panel(width, height, Detail::Keys));
+            // 主音量與各台的音量是同一件事，中間不再畫線
+            items.push(UiNode::Spacer);
+            items.extend(self.panel(width, CONTENT_DIP - used - 8.0, Detail::Level));
         }
         card(0.0, items)
     }
 
-    /// 沒有播放：曲目縮成一列，其餘是音量與輸出裝置。
+    /// 沒有播放：曲目縮成一列，其餘是音量、剛才聽過的歌（沒有時為快速設定）與輸出裝置。
     fn render_idle(&self, width: f32, detail: Detail) -> UiNode {
         const COVER: u16 = 52;
+        const SONGS_DIP: f32 = 64.0;
+        const PRESETS_DIP: f32 = 34.0;
+        let size = if detail == Detail::Wide {
+            WidgetSize::XLarge6x4
+        } else {
+            WidgetSize::Large4x4
+        };
         if !self.has_volume() {
-            return self.render_waiting(width);
+            return self.render_waiting(size);
         }
         let header = row(
             12.0,
             vec![
                 self.cover(COVER),
                 column(0.0, vec![self.title_node(112.0, &[15.0])]).with_flex_share(1.0),
-                self.transport(SMALL_KEYS).with_width(SMALL_KEYS_WIDTH),
+                self.transport(SMALL_KEYS),
             ],
         );
         let mut items = vec![header];
         section_break(&mut items);
         items.push(self.volume_line());
+        let mut height = CONTENT_DIP - f32::from(COVER) - VOLUME_DIP - 2.0 * SECTION_DIP;
+        let songs = self.recent_songs(2);
+        if !songs.is_empty() && self.devices.len() <= 3 {
+            section_break(&mut items);
+            items.push(column(4.0, songs));
+            height -= SONGS_DIP + SECTION_DIP;
+        } else if self.devices.len() <= 4 {
+            items.extend([UiNode::Spacer, panel::presets()]);
+            height -= PRESETS_DIP;
+        }
         section_break(&mut items);
-        let height = CONTENT_DIP - f32::from(COVER) - VOLUME_DIP - 2.0 * SECTION_DIP;
         items.extend(self.panel(width, height, detail));
         card(0.0, items)
     }
 
-    /// 還沒有任何資料：封面、說明與控制鍵置中。
-    fn render_waiting(&self, width: f32) -> UiNode {
+    /// 沒有曲目也讀不到音量：一組置中的說明與播放鍵。
+    pub(super) fn render_waiting(&self, size: WidgetSize) -> UiNode {
+        let play = self.play_key(64.0, 32.0);
         let title = self.track_title();
         card(
-            12.0,
-            vec![
-                UiNode::Spacer,
-                centered(self.cover(72)),
-                label(
-                    format!("[center]{title}"),
-                    crate::shared::fit_font_size(title, width, &[17.0, 15.0]),
-                    600,
-                    self.title_color(),
-                ),
-                centered(self.transport(KEYS)),
-                UiNode::Spacer,
-            ],
+            0.0,
+            vec![empty_state(
+                size,
+                "music",
+                title,
+                Some("播放後會顯示在這裡"),
+                Some(play),
+            )],
         )
     }
 
@@ -378,12 +377,14 @@ impl NowPlayingMode {
         }
     }
 
-    /// 經典：上方是曲目、進度與控制，下方左邊是音量與來源、右邊是輸出裝置。
+    /// 經典：上方是曲目、進度與控制，下方左邊是音量與最近播放、右邊是輸出裝置。
+    /// 還沒換過歌時沒有「最近播放」，改寫來源與狀態。
     fn render_xlarge_classic(&self, width: f32) -> UiNode {
         const COVER: u16 = 128;
         const LEFT: f32 = 204.0;
         /// 曲名兩行時上半部的高度 (DIP)
         const PLAYER_DIP: f32 = 156.0;
+        const SONGS: usize = 2;
         let text_width = width - f32::from(COVER) - 16.0;
         let mut track = vec![self.title_block(text_width, &[22.0, 20.0, 17.0], 2, false)];
         let byline = self.artist_album();
@@ -395,9 +396,13 @@ impl NowPlayingMode {
                 SemanticColor::Secondary,
             ));
         }
+        let songs = self.recent_songs(SONGS);
+        if !songs.is_empty() {
+            track.extend(self.source_node());
+        }
         track.push(UiNode::Spacer);
         if self.has_length() {
-            track.push(self.full_timeline());
+            track.push(self.timeline());
         }
         track.push(centered(self.transport(KEYS)));
         let mut items = vec![row(
@@ -414,7 +419,11 @@ impl NowPlayingMode {
         let left = vec![
             self.volume_section(),
             UiNode::Spacer,
-            column(9.0, self.source_facts()),
+            if songs.is_empty() {
+                column(9.0, self.source_facts())
+            } else {
+                column(4.0, songs)
+            },
         ];
         let mut columns = vec![column(0.0, left).with_width(LEFT)];
         let height = CONTENT_DIP - PLAYER_DIP - SECTION_DIP;
@@ -456,12 +465,7 @@ impl NowPlayingMode {
                 self.cover(COVER),
                 column(
                     0.0,
-                    vec![self.track_details(
-                        left_width,
-                        &[17.0, 15.0],
-                        2,
-                        Some(self.source_node()),
-                    )],
+                    vec![self.track_details(left_width, &[17.0, 15.0], 2, self.source_node())],
                 ),
                 UiNode::Spacer,
             ],
@@ -549,6 +553,43 @@ impl NowPlayingMode {
         .collect()
     }
 
+    /// 4×2 沒有播放：左半是說明與播放鍵，右半是主音量與輸出裝置。
+    pub(super) fn render_medium_idle(&self, width: f32) -> UiNode {
+        const COVER: u16 = 56;
+        const LEFT: f32 = 132.0;
+        let right_width = width - LEFT - 2.0 * CARD_PADDING_DIP - 1.0;
+        let left = vec![
+            row(
+                10.0,
+                vec![
+                    self.cover(COVER),
+                    column(0.0, vec![self.title_node(66.0, &[15.0])]).with_flex_share(1.0),
+                ],
+            ),
+            UiNode::Spacer,
+            centered(self.transport(SMALL_KEYS)),
+        ];
+        let mut right = vec![self.volume_section(), UiNode::Spacer];
+        right.extend(self.output_name_key(right_width, 28.0).or_else(|| {
+            let only = self.devices.first()?;
+            Some(label(
+                &only.name,
+                FONT_SECONDARY_MIN_DIP,
+                500,
+                SemanticColor::Secondary,
+            ))
+        }));
+        UiNode::HStack {
+            gap: CARD_PADDING_DIP,
+            padding: CARD_PADDING_DIP,
+            children: vec![
+                column(0.0, left).with_width(LEFT),
+                UiNode::v_divider(),
+                column(0.0, right).with_width(right_width),
+            ],
+        }
+    }
+
     /// 2×4 沒有播放：說明與控制鍵、音量，以及每台裝置的音量。
     pub(super) fn render_tall_idle(&self, width: f32) -> UiNode {
         let mut items = vec![
@@ -572,6 +613,3 @@ impl NowPlayingMode {
         card(0.0, items)
     }
 }
-
-/// [`SMALL_KEYS`] 整組的寬度 (DIP)。
-const SMALL_KEYS_WIDTH: f32 = 128.0;

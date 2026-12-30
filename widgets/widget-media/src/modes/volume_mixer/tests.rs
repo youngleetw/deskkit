@@ -89,7 +89,7 @@ fn ids(w: &VolumeMixerMode, size: WidgetSize) -> Vec<String> {
     buttons(w, size).into_iter().map(|b| b.0).collect()
 }
 
-/// 每個尺寸都只有一條可拖曳的主音量滑桿（1×2 是加減鍵），靜音時歸零並換成警示色。
+/// 每個尺寸都只有一條可拖曳的主音量滑桿（1×2 是加減鍵），靜音時停在原位並變灰。
 #[test]
 fn the_master_volume_is_one_slider_at_every_size() {
     let mut w = mixer(TWO);
@@ -106,18 +106,26 @@ fn the_master_volume_is_one_slider_at_every_size() {
         assert_eq!(s[0].0, "volume_set");
         assert!((s[0].1 - 0.82).abs() < 0.001);
         assert_eq!(s[0].2, SemanticColor::Accent);
-        // 音量是大數字；4×4 與 6×4 的裝置列各寫自己的音量，使用中的也一樣
-        let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+        // 音量是大數字；四格高的裝置列各寫自己的音量，使用中的也一樣
+        let large = matches!(
+            size,
+            WidgetSize::Tall2x4 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4
+        );
         let times = texts(&w, size).iter().filter(|t| *t == "82%").count();
         assert_eq!(times, 1 + usize::from(large));
     }
     assert!(w.on_action("toggle_mute"));
     for size in SIZES {
         for s in sliders(&w, size) {
-            assert!(s.1.abs() < f32::EPSILON);
-            assert_eq!(s.2, SemanticColor::Warning);
+            assert!((s.1 - 0.82).abs() < 0.001);
+            assert_eq!(s.2, SemanticColor::Tertiary);
         }
-        assert!(has(&w, size, "靜音"), "{size:?}");
+        assert!(has(&w, size, "82%"), "{size:?}");
+        let mute = buttons(&w, size);
+        assert!(
+            mute.iter().any(|b| b.2.starts_with("speaker_mute")),
+            "{size:?}"
+        );
     }
 }
 
@@ -132,7 +140,7 @@ fn small_sizes_have_volume_keys_and_large_sizes_a_mute_key_per_device() {
         assert!(shows_device(&w, size, "Realtek Audio"));
     }
     assert!(w.on_action("toggle_mute:1"));
-    // 大尺寸：快速設定、使用中的裝置，以及另一台自己的三顆鍵與音量
+    // 大尺寸：快速設定、使用中的裝置，以及另一台自己的靜音鍵、音量條與音量；加減鍵只在 6×4
     for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
         let shown = ids(&w, size);
         for wanted in [
@@ -143,18 +151,20 @@ fn small_sizes_have_volume_keys_and_large_sizes_a_mute_key_per_device() {
             "volume_preset:80",
             "set_device:d1",
             "set_device:d2",
-            "vol_down:1",
-            "vol_up:1",
             "toggle_mute:1",
         ] {
             assert!(shown.iter().any(|id| id == wanted), "{size:?} {wanted}");
         }
-        assert!(has(&w, size, "靜音") && has(&w, size, "耳機"), "{size:?}");
+        assert!(has(&w, size, "55%"), "{size:?}");
+        for id in ["vol_down:1", "vol_up:1"] {
+            let steps = shown.iter().any(|shown| shown == id);
+            assert_eq!(steps, size == WidgetSize::XLarge6x4, "{size:?} {id}");
+        }
         let level = flat(&w, size)
             .iter()
             .filter(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
             .count();
-        assert!(level >= 1, "{size:?}");
+        assert_eq!(level, 2, "{size:?}");
     }
 }
 
@@ -241,12 +251,13 @@ fn device_pushes_follow_the_windows_default() {
     assert!(w.on_config_changed("audio_devices_state = ").is_ok());
     // 沒有東西可調：只有說明，不留下不能用的滑桿與按鍵
     for size in SIZES {
-        assert_eq!(texts(&w, size).concat(), "沒有輸出裝置", "{size:?}");
+        let shown = texts(&w, size).concat();
+        assert!(shown.starts_with("沒有輸出裝置"), "{size:?} {shown}");
         assert!(buttons(&w, size).is_empty() && sliders(&w, size).is_empty());
     }
 }
 
-/// 2×4：使用中的裝置只寫名稱，其他裝置各有自己的音量；放不下時最後一列打開完整清單。
+/// 2×4：每台都有自己的音量，使用中的也一樣；放不下時最後一列打開完整清單。
 #[test]
 fn the_tall_card_lists_each_device_with_its_volume() {
     let size = WidgetSize::Tall2x4;
@@ -263,7 +274,7 @@ fn the_tall_card_lists_each_device_with_its_volume() {
             ("DELL U2723QE".into(), "speaker_mute:plain".into()),
         ]
     );
-    assert!(has(&w, size, "55%") && has(&w, size, "靜音"));
+    assert!(has(&w, size, "55%") && has(&w, size, "40%"));
     let four = mixer(&format!("{TWO};d3|C|40|0|0;d4|D|30|0|0"));
     assert_eq!(list(&four).len(), 3);
     assert_eq!(list(&four)[2], ("其他 2 台".into(), "more:plain".into()));

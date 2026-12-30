@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
-use deskkit_common::host_options::DeviceChoice;
+use deskkit_common::host_options::{DeviceChoice, POWER_SHOWN_KEY};
 use deskkit_common::notify_policy::{ClickAction, Notification, Urgency};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry};
 use deskkit_common::{BatteryPrecision, WirelessDeviceKind};
@@ -59,27 +59,18 @@ impl Watch {
         if !on("low_battery_notify") {
             return None;
         }
-        let devices = if value("mode") == Some("single-device") {
-            let keyword = value("device_keyword").unwrap_or_default();
-            let choice = if keyword.is_empty() {
-                DeviceChoice::parse(value("target_mode").unwrap_or_default())
-            } else {
-                DeviceChoice::Matching(keyword.to_string())
-            };
-            // 「電量最低的裝置」會換來換去：全部都看
-            if choice == DeviceChoice::Lowest {
-                Devices::All {
-                    host: true,
-                    wireless: true,
-                }
-            } else {
-                Devices::One(choice)
-            }
-        } else {
-            Devices::All {
+        let choice = value(POWER_SHOWN_KEY).map_or(DeviceChoice::All, DeviceChoice::parse);
+        let devices = match choice {
+            DeviceChoice::All => Devices::All {
                 host: on("include_host_battery"),
                 wireless: on("show_wireless"),
-            }
+            },
+            // 「電量最低的裝置」會換來換去：全部都看
+            DeviceChoice::Lowest => Devices::All {
+                host: true,
+                wireless: true,
+            },
+            choice => Devices::One(choice),
         };
         let warn = value("low_battery_warn").and_then(|value| value.parse::<u8>().ok());
         Some(Self {
@@ -397,7 +388,7 @@ mod tests {
             ("com.deskkit.power#2", "low_battery_warn = 15"),
             (
                 "com.deskkit.power#3",
-                "mode = single-device\nlow_battery_warn = 5",
+                "shown_devices = auto_lowest\nlow_battery_warn = 5",
             ),
         ]
         .into_iter()
@@ -486,14 +477,17 @@ mod tests {
     fn each_card_keeps_its_own_switch_threshold_and_devices() {
         let two = wireless(vec![device("A", 8, false), device("B", 9, false)]);
         for (config, count) in [
-            ("mode = multi-device", 2),
-            ("mode = multi-device\nshow_wireless = false", 0),
-            ("mode = single-device", 2),
-            ("mode = single-device\ndevice_keyword = B", 1),
-            ("mode = single-device\ntarget_mode = slot_1", 1),
-            ("mode = single-device\ntarget_mode = device:B", 1),
-            ("mode = single-device\ntarget_mode = host", 0),
-            ("mode = multi-device\nlow_battery_warn = 5", 0),
+            ("", 2),
+            ("shown_devices = all", 2),
+            ("shown_devices = all\nshow_wireless = false", 0),
+            // 兩個開關只影響「全部裝置」，與卡片相同
+            ("shown_devices = auto_lowest", 2),
+            ("shown_devices = auto_lowest\nshow_wireless = false", 2),
+            ("shown_devices = match:B", 1),
+            ("shown_devices = slot_1", 1),
+            ("shown_devices = device:B\nshow_wireless = false", 1),
+            ("shown_devices = host", 0),
+            ("low_battery_warn = 5", 0),
             ("low_battery_notify = false", 0),
         ] {
             let watches: Vec<Watch> = watch(POWER, config).into_iter().collect();
@@ -521,7 +515,7 @@ mod tests {
         assert_eq!(of(&["low_battery_notify = false"]), []);
         assert_eq!(of(&[]), []);
         assert_eq!(
-            of(&["mode = single-device\ntarget_mode = host"]),
+            of(&["shown_devices = host"]),
             [TelemetryChannel::BatteryStatus]
         );
         assert_eq!(
