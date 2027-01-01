@@ -17,6 +17,10 @@ pub enum Style {
     Rainy75V2,
     /// WOB Zen65、PMO
     Pmo,
+    /// PMO Aurora80 接線：沒有先開始讀取階段就拒絕回答
+    Aurora80,
+    /// Aurora80 的 2.4G 接收器（韌體 1.07）：名稱寫明是哪一款鍵盤
+    Aurora80Receiver,
     /// PMO 的 2.4G 接收器：使用者說明是 PMO 鍵盤之後才問
     PmoReceiver,
 }
@@ -43,7 +47,10 @@ pub fn read(style: Style, link: &mut dyn Link, full: bool) -> LinkResult<State> 
         Style::Rainy75V2 => {
             talk(4 * 200).ask(link, &[0x00, 0xBE, 0xBB, 0x04, 0xED], |r| rainy(body(r)))?
         }
-        Style::PmoReceiver if full => return session(link),
+        Style::Aurora80 => return open_if_refused(link, State::Silent),
+        // 沒有回答時鍵盤多半睡著或不在 2.4G：不送「開始」，醒來之後再問
+        Style::Aurora80Receiver => return open_if_refused(link, State::Away),
+        Style::PmoReceiver if full => return open_if_refused(link, State::Away),
         Style::Pmo | Style::PmoReceiver => pmo(link)?,
     };
     Ok(state.unwrap_or(State::Silent))
@@ -89,7 +96,7 @@ fn battery(link: &mut dyn Link) -> LinkResult<Option<State>> {
         if byte(p, 7)? != 0x55 {
             return p.first_chunk().copied().map(State::Refused);
         }
-        // 充電位元組不可靠：充電中的鍵盤也回過 0，沒接線的也回過 1
+        // 下一個位元組是低電量旗標，不是充電狀態（Aurora80 韌體 1.16）
         Some(level(byte(p, 8)?, None))
     })
 }
@@ -109,9 +116,21 @@ fn pmo(link: &mut dyn Link) -> LinkResult<Option<State>> {
     Ok(None)
 }
 
+/// 先只問電量，被拒絕（`0F`）才開始讀取階段；沒有回答時回傳 `unheard`，不再送別的。
+///
+/// 有回答代表讀取階段已經由別的程式（例如 PMO HUB）開著，不可以替它結束。
+/// Aurora80 韌體 1.16：沒有開始就一律回答 `0F`；開始、讀取、結束都不寫入快閃記憶體，
+/// 沒有送出結束時 5 秒後自動結束。
+fn open_if_refused(link: &mut dyn Link, unheard: State) -> LinkResult<State> {
+    match pmo(link)? {
+        Some(State::Refused(reply)) if reply[7] == 0x0F => session(link),
+        Some(state) => Ok(state),
+        None => Ok(unheard),
+    }
+}
+
 /// 完整方式：開始、讀取、結束。只要「開始」可能已經送出，「結束」就一定送出剛好一次。
 fn session(link: &mut dyn Link) -> LinkResult<State> {
-    drain(link)?;
     // 程式正在結束或時間用完：還沒送出任何東西就停下
     link.pause(0)?;
     let opened = link.send(&Frame::Open.bytes());
@@ -175,7 +194,6 @@ fn rainy(p: &[u8]) -> Option<State> {
 pub fn entries() -> Vec<Entry> {
     const PMO: &[Model] = &[
         ("PMO", "80", &[], &[0x36B0_3012]),
-        ("PMO", "Aurora80", &[], &[0x36B0_3004]),
         ("PMO", "P75", &[], &[0x36B0_302B]),
         ("PMO", "WAVE 75", &[], &[0x36B0_3009]),
     ];
@@ -183,9 +201,17 @@ pub fn entries() -> Vec<Entry> {
     let make = |style, spot| seen(Keyboard, Odm::Qmk(style), spot);
     let pmo = Entry {
         place: Place::Prefer(set.both(0x00, exactly(65)), set.both(0x00, exactly(33))),
-        // 充電狀態不可靠，接線時也不推測
+        // 回答裡沒有充電狀態，接線時也不推測
         asks_power: true,
         ..make(Style::Pmo, set)
+    };
+    // 這個產品 ID 只在接著 USB 供電時出現。接線時鍵盤自己回報的電量不準：
+    // 韌體 1.16 不論實際電量，大約每 20 秒加 1，直到 100
+    let aurora = Entry {
+        asks_power: false,
+        rest_mins: 5,
+        protocol: Protocol::Odm(Odm::Qmk(Style::Aurora80)),
+        ..pmo
     };
     // 36B0:3002 與這個名稱由多個品牌共用：要使用者說明是 PMO 鍵盤才問，不受一般開關影響
     let own = set.mi(1);
@@ -196,6 +222,16 @@ pub fn entries() -> Vec<Entry> {
         protocol: Protocol::Odm(Odm::Qmk(Style::PmoReceiver)),
         ..pmo.held()
     };
+    // 接收器韌體 1.07 的名稱是鍵盤本身的名稱，不必再問使用者。
+    // 鍵盤回答之後會重新計算休眠時間，所以隔久一點
+    let named = Entry {
+        text: Text::Product("Aurora80 RGB"),
+        asks_model: false,
+        held: false,
+        rest_mins: 10,
+        protocol: Protocol::Odm(Odm::Qmk(Style::Aurora80Receiver)),
+        ..receiver
+    };
     let status = Spot::exact(0xFFFF, 0x0002).both(0x00, exactly(33));
     [
         models(
@@ -203,7 +239,9 @@ pub fn entries() -> Vec<Entry> {
             &[("WOB", "Rainy75 V2", &[0x36B0_3071], &[0x36B0_3075])],
         ),
         models(pmo, PMO),
+        models(aurora, &[("PMO", "Aurora80", &[], &[0x36B0_3004])]),
         models(receiver, &[("", "PMO 鍵盤（2.4G）", &[0x36B0_3002], &[])]),
+        models(named, &[("PMO", "Aurora80", &[0x36B0_3002], &[])]),
         models(pmo.held(), &[("WOB", "Zen65 RGB", &[0x36B0_3025], &[])]),
         models(
             make(Style::CustomValue, status).held(),
@@ -296,6 +334,9 @@ mod tests {
         let bytes = |p: &[u8]| State::Refused(*p[1..].first_chunk().expect("長度"));
         let whole: &[[u8; 6]] = &[OPEN, READ, CLOSE];
         let short: &[[u8; 6]] = &[OPEN, CLOSE];
+        // 完整方式先只問電量，被拒絕才開始
+        let whole = &[&[READ], whole].concat()[..];
+        let short = &[&[READ], short].concat()[..];
         for (open, level, wanted, sent) in [
             (Some(&opened), Some(&level), good.clone(), whole),
             (Some(&aurora), Some(&level), good, whole),
@@ -307,8 +348,8 @@ mod tests {
             (Some(&denied), None, bytes(&denied), short),
             (None, None, State::Silent, short),
         ] {
-            let mut link = Script::new();
-            for request in sent {
+            let mut link = Script::new().expect(&READ, &[&refused]);
+            for request in &sent[1..] {
                 let reply = match *request {
                     OPEN => open,
                     READ => level,
@@ -328,6 +369,36 @@ mod tests {
             Ok(bytes(&refused))
         );
         assert_eq!(link.sent(), [READ]);
+    }
+
+    /// 接線的 Aurora80：拒絕才開始；別的程式已經開始時不替它結束；沒有回答時不送別的。
+    #[test]
+    fn aurora80_opens_a_session_only_when_refused() {
+        let refused = answer(&[0xAA, 0x30, 0, 0, 0x18, 0, 0, 0x0F]);
+        let opened = answer(&[0xAA, 0x10, 0, 0, 0x18, 0, 0, 0x55]);
+        // 韌體 1.16 的回答：75%，後面是低電量旗標
+        let level = answer(&[0xAA, 0x30, 0, 0, 0x18, 0, 0, 0x55, 0x4B, 1]);
+        let closed = answer(&[0xAA, 0x11, 0, 0, 0x18, 0, 0, 0x55]);
+        let mut link = Script::new()
+            .expect(&READ, &[&refused])
+            .expect(&OPEN, &[&opened])
+            .expect(&READ, &[&level])
+            .expect(&CLOSE, &[&closed]);
+        let reading = only(read_as(0x36B0, 0x3004, &mut link));
+        assert_eq!((reading.percent, reading.charging), (Some(75), None));
+        link.finished();
+
+        let mut link = Script::new().expect(&READ, &[&level]);
+        assert_eq!(only(read_as(0x36B0, 0x3004, &mut link)).percent, Some(75));
+        assert_eq!(link.sent(), [READ]);
+
+        let mut link = Script::new();
+        assert_eq!(state(read_as(0x36B0, 0x3004, &mut link)), State::Silent);
+        assert_eq!(link.sent(), [READ, READ]);
+        // 接收器：同樣不開始，說明鍵盤不在線上
+        let mut link = Script::new();
+        assert_eq!(read(Style::PmoReceiver, &mut link, true), Ok(State::Away));
+        assert_eq!(link.sent(), [READ, READ]);
     }
 
     /// 三份固定的報告就是全部：`AA 31`（恢復原廠設定）與燈光指令組不出來。
