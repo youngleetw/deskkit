@@ -34,7 +34,7 @@ pub enum Receiver {
     Off,
     /// 是 PMO 鍵盤：只送出讀取電量的要求
     Read,
-    /// 完整方式：先送開始、再送結束。結束時鍵盤可能寫入自己的記憶體，因此很少讀取
+    /// 完整方式：被拒絕時先送開始、讀完再送結束。結束時鍵盤可能寫入自己的記憶體，因此很少讀取
     Full,
 }
 
@@ -317,7 +317,7 @@ impl Engine {
         let by_cable = pmo_on_cable(interfaces) && !self.notes.cable_refuses();
         let mut jobs = plan(interfaces, system_known, policy);
         // 由充電線讀取時不問接收器
-        jobs.retain(|job| !(by_cable && job.entry.asks_model));
+        jobs.retain(|job| !(by_cable && job.entry.is_pmo_receiver()));
         let standard = plan_standard(interfaces, system_known, &jobs);
         let present: HashSet<Key> = jobs
             .iter()
@@ -363,10 +363,11 @@ impl Engine {
                 continue;
             }
             if track.is_due(now) {
-                if in_session {
+                let status = ask_one(track, job, interfaces, policy, left, host);
+                // 鍵盤不在線上時沒有送出「開始」，不必等下一個 30 分鐘
+                if in_session && status != Some(Status::Away) {
                     self.session_at = Some(now);
                 }
-                let status = ask_one(track, job, interfaces, policy, left, host);
                 if let Some(status) = status {
                     self.notes.note(unit, &listed_name(job.entry), status);
                 }
@@ -602,7 +603,9 @@ fn note_unasked(
             notes.note(unit, first.name, status);
             continue;
         }
-        let status = if listed.iter().any(allowed) || !fits {
+        let status = if by_cable && first.is_pmo_receiver() && fits {
+            Status::OnCable
+        } else if listed.iter().any(allowed) || !fits {
             Status::NoPlace(describe(own.iter().map(|(_, hid)| *hid)))
         } else {
             Status::NeedsSwitch
@@ -1647,6 +1650,7 @@ mod tests {
         // 先被拒絕，再由使用者選擇完整方式：馬上讀取
         host.reply(&answer(&REFUSED));
         engine.round(&hids, &known, with(Receiver::Read), &mut host);
+        host.reply(&answer(&REFUSED));
         host.reply(&answer(&OPENED));
         host.reply(&answer(&LEVEL));
         let seen = engine.round(&hids, &known, full, &mut host);
@@ -1662,18 +1666,31 @@ mod tests {
             assert_eq!(count(&host, 0x10), 1, "{minute}");
         }
         assert_eq!(engine.receiver().expect("插著").why, Some(Why::Paused));
-        // 滿 30 分鐘再讀；沒有回答也要結束，而且一樣等 30 分鐘
-        for _ in 0..3 {
+        // 滿 30 分鐘時鍵盤睡著：只問電量，不送開始與結束
+        for _ in 0..20 {
+            host.advance(MINUTE_MS);
+            engine.round(&hids, &known, full, &mut host);
+        }
+        assert_eq!((count(&host, 0x10), count(&host, 0x11)), (1, 1));
+        assert_eq!(engine.receiver().expect("插著").why, Some(Why::Away));
+        // 醒來之後 5 分鐘內讀到；開始之後沒有回答也要結束，而且一樣等 30 分鐘
+        host.reply(&answer(&REFUSED));
+        for _ in 0..6 {
             host.advance(MINUTE_MS);
             engine.round(&hids, &known, full, &mut host);
         }
         assert_eq!((count(&host, 0x10), count(&host, 0x11)), (2, 2));
-        assert_eq!(engine.receiver().expect("插著").why, Some(Why::Silent));
-        for _ in 0..29 {
+        host.reply(&answer(&REFUSED));
+        for _ in 0..23 {
+            host.advance(MINUTE_MS);
+            engine.round(&hids, &known, full, &mut host);
+            assert_eq!(count(&host, 0x10), 2);
+        }
+        for _ in 0..8 {
             host.advance(MINUTE_MS);
             engine.round(&hids, &known, full, &mut host);
         }
-        assert_eq!(count(&host, 0x10), 3);
+        assert_eq!((count(&host, 0x10), count(&host, 0x11)), (3, 3));
         let sent = host.sent.borrow();
         assert!(
             sent.iter()
@@ -1689,6 +1706,7 @@ mod tests {
         let known = HashSet::new();
         let full = with(Receiver::Full);
         let other = [&OPENED[..], &[0, 0xB0, 0x36, 0x77, 0x30]].concat();
+        host.reply(&answer(&REFUSED));
         host.reply(&answer(&other));
         for _ in 0..100 {
             engine.round(&hids, &known, full, &mut host);
@@ -1696,7 +1714,7 @@ mod tests {
         }
         assert_eq!(
             (count(&host, 0x10), count(&host, 0x30), count(&host, 0x11)),
-            (1, 0, 1)
+            (1, 1, 1)
         );
         assert_eq!(engine.receiver().expect("插著").why, Some(Why::Foreign));
 
@@ -1768,7 +1786,7 @@ mod tests {
         assert_eq!(seen[0].name, "PMO Aurora80");
         assert_eq!(seen[0].reading.percent, Some(37));
 
-        assert_eq!(seen[0].reading.charging, None, "充電狀態不可靠");
+        assert_eq!(seen[0].reading.charging, Some(true), "接著線就有供電");
 
         let (mut engine, mut host) = (Engine::new(), Fake::default());
         let both = [aurora80(65), dongle(DONGLE, 65)].concat();
@@ -1779,25 +1797,62 @@ mod tests {
         assert_eq!(engine.receiver().and_then(|r| r.why), Some(Why::OnCable));
     }
 
+    /// 接收器韌體 1.07 的名稱就是鍵盤：不問「這是 PMO 鍵盤嗎？」，實機確認過所以預設就讀取，
+    /// 自動完成開始、讀取、結束；睡著時不送開始；由充電線讀到時不再問接收器。
+    #[test]
+    fn the_newer_receiver_names_its_keyboard() {
+        let known = HashSet::new();
+        let hids = dongle("Aurora80 RGB", 33);
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let usual = Policy::default();
+        engine.round(&hids, &known, usual, &mut host);
+        assert_eq!(engine.receiver(), None);
+        assert_eq!(engine.unread()[0].name, "PMO Aurora80");
+        assert_eq!(engine.unread()[0].why, Why::Away);
+        assert_eq!((count(&host, 0x30), count(&host, 0x10)), (2, 0));
+        host.advance(10 * MINUTE_MS);
+        host.reply(&answer(&REFUSED));
+        host.reply(&answer(&OPENED));
+        host.reply(&answer(&LEVEL));
+        let seen = engine.round(&hids, &known, usual, &mut host);
+        assert_eq!(seen[0].name, "PMO Aurora80");
+        assert_eq!(
+            (seen[0].reading.percent, seen[0].reading.charging),
+            (Some(78), None)
+        );
+        assert_eq!((count(&host, 0x10), count(&host, 0x11)), (1, 1));
+
+        let (mut engine, mut host) = (Engine::new(), Fake::default());
+        let both = [aurora80(65), hids].concat();
+        host.reply(&answer(&LEVEL));
+        let seen = engine.round(&both, &known, usual, &mut host);
+        assert_eq!((seen.len(), host.opened.len()), (1, 1), "只問充電線");
+    }
+
     /// 線插著、鍵盤切在 2.4G：充電線那邊拒絕提供電量時，下一輪改問接收器。
     #[test]
     fn a_cable_that_refuses_does_not_hide_the_receiver() {
-        let (mut engine, mut host) = (Engine::new(), Fake::default());
         let both = [aurora80(65), dongle(DONGLE, 65)].concat();
         let policy = with(Receiver::Read);
-        host.reply(&answer(&REFUSED));
-        assert_eq!(
-            engine
-                .round(&both, &HashSet::new(), policy, &mut host)
-                .len(),
-            0
-        );
-        assert_eq!(engine.receiver().and_then(|r| r.why), Some(Why::OnCable));
-        host.reply(&answer(&LEVEL));
-        let seen = engine.round(&both, &HashSet::new(), policy, &mut host);
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].name, "PMO 鍵盤（2.4G）");
-        assert_eq!(seen[0].reading.percent, Some(78));
+        // 拒絕或完全不回答（Aurora80 切在 2.4G 時不處理 USB 的要求）
+        for reply in [Some(&REFUSED), None] {
+            let (mut engine, mut host) = (Engine::new(), Fake::default());
+            if let Some(reply) = reply {
+                host.reply(&answer(reply));
+            }
+            assert_eq!(
+                engine
+                    .round(&both, &HashSet::new(), policy, &mut host)
+                    .len(),
+                0
+            );
+            assert_eq!(engine.receiver().and_then(|r| r.why), Some(Why::OnCable));
+            host.reply(&answer(&LEVEL));
+            let seen = engine.round(&both, &HashSet::new(), policy, &mut host);
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].name, "PMO 鍵盤（2.4G）");
+            assert_eq!(seen[0].reading.percent, Some(78));
+        }
     }
 
     /// 開關關閉：不開啟任何東西，但說得出是哪一款與原因。打開之後同一刻就詢問，不必等下一次。

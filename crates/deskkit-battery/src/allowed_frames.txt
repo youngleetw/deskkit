@@ -235,6 +235,8 @@ Odm(Pulsar(Dongle)) Cable: O 00 B4
 Odm(Pulsar(Dongle)) Radio: O 00 B4
 Odm(Pulsar(Sonix)) Cable: F 00 00 08 81 01 00*58 8A | G 00
 Odm(Pulsar(Sonix)) Radio: F 00 00 08 81 01 00*58 8A | F 00 00 08 83 01 00*58 8C | G 00
+Odm(Qmk(Aurora80)) Cable: O 00 AA 10 00 00 18 | O 00 AA 30 00 00 18 | O 00 AA 11 00 00 18
+Odm(Qmk(Aurora80Receiver)) Radio: O 00 AA 10 00 00 18 | O 00 AA 30 00 00 18 | O 00 AA 11 00 00 18
 Odm(Qmk(CustomValue)) Radio: O 00 08 00 07
 Odm(Qmk(Pmo)) Cable: O 00 AA 30 00 00 18
 Odm(Qmk(Pmo)) Radio: O 00 AA 30 00 00 18

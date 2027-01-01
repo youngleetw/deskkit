@@ -517,6 +517,15 @@ impl Entry {
         }
     }
 
+    /// 是否為 PMO 鍵盤的接收器：同一把鍵盤由充電線讀取時不必再問。
+    pub(crate) const fn is_pmo_receiver(&self) -> bool {
+        use odm::qmk::Style::{Aurora80Receiver, PmoReceiver};
+        matches!(
+            self.protocol,
+            Protocol::Odm(odm::Style::Qmk(PmoReceiver | Aurora80Receiver))
+        )
+    }
+
     /// 是否只聽不問。
     #[must_use]
     pub const fn is_passive(&self) -> bool {
@@ -691,12 +700,21 @@ pub struct Scene<'a> {
 /// 在實機上確認過讀數的產品：預設就會讀取，不必開啟「嘗試讀取未實測的裝置」。
 ///
 /// 只在真正的裝置上看過 DeskKit 顯示電量之後才加一行；`source` 寫明確認了什麼、還沒有確認什麼。
-pub const VERIFIED: &[Verified] = &[Verified {
-    id: (0x36B0, 0x3004),
-    name: "Aurora80",
-    date: "2026-12-26",
-    source: "使用者自己的裝置，接線使用：有顯示電量；數值還沒有與鍵盤本身的指示比對",
-}];
+pub const VERIFIED: &[Verified] = &[
+    Verified {
+        id: (0x36B0, 0x3004),
+        name: "Aurora80",
+        date: "2026-12-26",
+        source: "使用者自己的裝置，接線使用：有顯示電量；數值還沒有與鍵盤本身的指示比對",
+    },
+    Verified {
+        id: (0x36B0, 0x3002),
+        name: "Aurora80",
+        date: "2027-01-01",
+        source: "使用者自己的裝置，接收器韌體升級到 1.07 之後以 2.4G 使用：有顯示電量；\
+                 數值還沒有與鍵盤本身的指示比對",
+    },
+];
 
 /// 多個品牌共用的接收器：名稱不是列出的那幾款時，說明認得但還不能讀取。
 const SHARED_RECEIVERS: &[(u16, u16)] = &[(0x36B0, 0x3002)];
